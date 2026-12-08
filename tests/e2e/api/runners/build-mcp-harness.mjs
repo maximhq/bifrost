@@ -6692,6 +6692,23 @@ const ADM70 = folder("ADM-70 Per-user header flow submit", `Setup: ${HDR_TEXT("a
   ...hdrTeardown("ADM-70", "adm70"),
 ]);
 
+const ADM90 = folder("ADM-90 A config.json per_user_headers client with mixed-case keys", `Setup: admin credentials; fleet server adm90 (echo_tool, add_tool) requires x-key: good; ${BOOT_TEXT("adm90-h", "a per_user_headers", "adm90")}, per_user_header_keys ["X-Key"], tool_sync_interval "5s"; vk1, a VK granted every tool of adm90_h.`, [
+  ...freshServer("ADM-90", "adm90", ["echo_tool", "add_tool"]),
+  mockAuth("ADM-90", "adm90", "setup: adm90 requires x-key: good", { require_headers: { "x-key": "good" } }),
+  vkCreate("ADM-90", "setup: create vk1, granted every tool of it", { name: "ADM-90 adm90 vk1", mcp_configs: [{ mcp_client_name: "adm90_h", tools_to_execute: ["*"] }] }, "adm90_vk1"),
+  getClient("ADM-90", "adm90-h", "pending_verification, with the key stored lowercase", [clientState("pending_verification"), configField("per_user_header_keys", ["x-key"])]),
+  verifyHeaders("ADM-90", "verify-headers with X-Key good", "adm90-h", { "X-Key": "good" }, [A.status(200), A.jsonEquals("status", "success"), A.jsonEquals("tools_count", 2)]),
+  getClient("ADM-90", "adm90-h", "healthy, with an active headers credential", [clientState("healthy"), credKind("headers"), credStatus("active")]),
+  request("ADM-90", "adm90 adds extra_tool", "POST", "/control/adm90/tools/add", { base: CHAOS, noAuth: true, body: { tool: { name: "extra_tool" } }, asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('adm90_t0', Date.now());"] }),
+  getClient("ADM-90", "adm90-h", "the tool sync lists extra_tool within 20s and the client stays healthy", [clientState("healthy"), toolNamesAre(ADM86_TOOLS), seenWithin("adm90-h", 20)], { pre: pollClientsTools({ "adm90-h": 20 }, 3, "adm90_t0") }),
+  hdrFlow("ADM-90", "a call with vk1 opens a header flow", "adm90", "adm90_f"),
+  request("ADM-90", "the flow asks for the lowercase key", "GET", `${HDR_FLOWS}{{adm90_f}}`, { asserts: [A.status(200), A.custom("required_header_keys is [\"x-key\"]", ["pm.expect(pm.response.json().required_header_keys, 'body: ' + pm.response.text()).to.eql(['x-key']);"])] }),
+  hdrSubmit("ADM-90", "submit X-Key good", "adm90_f", { "X-Key": "good" }, [A.status(200)]),
+  sessionsHas("ADM-90", "vk1's sessions entry is active", "adm90-h", "s.kind === 'header' && s.status === 'active' && s.virtual_key && s.virtual_key.id === pm.collectionVariables.get('adm90_vk1_id')", "one header entry for vk1, active"),
+  execTool("ADM-90", "the call with vk1 now reaches adm90", "adm90_h-echo_tool", [A.status(200)], vkExec("adm90_vk1")),
+  ...hdrTeardown("ADM-90", "adm90"),
+]);
+
 const ADM71 = folder("ADM-71 Resubmission merges stored values", `Setup: ${HDR_TEXT("adm71")}, verified with verify-headers; vk1 submits x-key good plus x-other, as in ADM-70; key x-extra is then added and a call with vk1 opens a second flow.`, [
   ...hdrSetup("ADM-71", "adm71"),
   verifyHeaders("ADM-71", "setup: verify-headers", "adm71-h", { "x-key": "good" }, [A.status(200)]),
@@ -14157,7 +14174,7 @@ const collection = {
     { key: "admin_auth_header", value: "" },
   ],
   item: [
-    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89]),
+    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),

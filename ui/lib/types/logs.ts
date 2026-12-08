@@ -520,6 +520,7 @@ export interface OutputCostDetails {
 	reasoning_cost?: number;
 	citation_cost?: number;
 	search_queries_cost?: number;
+	avatar_cost?: number; // Azure Voice Live avatar time
 }
 
 export interface AdditionalCostDetails {
@@ -629,6 +630,7 @@ export interface GuardrailMatch {
 	phase?: string;
 	rule_id?: number;
 	rule_name?: string;
+	profile_id?: number; // Guardrail profile that matched; guardrail_name is its name.
 	guardrail_name?: string;
 	guardrail_provider?: string;
 	reason?: string;
@@ -648,8 +650,9 @@ export interface GuardrailMetadata {
 	interventions?: GuardrailMatch[];
 }
 
-// GuardrailOutcome values accepted by the logs API's guardrail_outcomes filter.
-export type GuardrailOutcome = "blocked" | "detected";
+// GuardrailMatchAction is what a guardrail did for one recorded match, as shown
+// to users; the logs API's guardrail_actions filter takes the same values.
+export type GuardrailMatchAction = "blocked" | "redacted" | "monitored" | "detected";
 
 export interface RoutingCall {
 	request_type?: string;
@@ -761,6 +764,15 @@ export interface PassthroughLogParams {
 	base_provider?: string; // wire format of a custom provider, when it differs from the row's provider
 	model_params?: ModelParameters; // model parameters parsed from the request body
 	multipart_summary?: boolean; // request body is a summary of the form fields and file sizes, not the raw upload
+}
+
+export type SafeguardVerdict = "flagged" | "not_flagged" | "unavailable";
+
+export interface LogSafeguards {
+	requested?: boolean; // Tool calls in this response were sent for review
+	stage?: number; // 1 classifier, 2 reviewer; set on classifier rows only
+	outcome?: SafeguardVerdict;
+	tool_uses?: Record<string, SafeguardVerdict>; // Tool use ID -> verdict
 }
 
 export interface LogEntry {
@@ -878,6 +890,7 @@ export interface LogEntry {
 	passthrough_request_body?: string; // Raw passthrough request body (UTF-8)
 	passthrough_response_body?: string; // Raw passthrough response body (UTF-8)
 	metadata?: Record<string, string>; // JSON metadata (e.g., isAsyncRequest)
+	safeguards?: LogSafeguards; // Gateway safeguard review: verdicts on a reviewed row, the stage on a classifier row
 	redaction_mapping?: RedactionMapping; // Phase-scoped placeholder-to-original mappings, present only when caller has Logs:Reveal
 	user_agent?: string; // Raw HTTP User-Agent of the calling client
 	client_ip?: string; // Caller IP: leftmost X-Forwarded-For, else X-Real-IP, else the TCP peer
@@ -927,7 +940,12 @@ export interface LogFilters {
 	status?: string[];
 	stop_reasons?: string[]; // For filtering by stop reason (stop, length, content_filter, refusal, tool_calls, etc.)
 	tool_call_names?: string[]; // Requests whose response called any of these function names
-	guardrail_outcomes?: GuardrailOutcome[]; // Requests a guardrail blocked and/or flagged (detect-only)
+	// Requests with one recorded guardrail match meeting every guardrail filter set: what the guardrail did,
+	// its rule and profile ids, and the phase. Values within one filter are OR-ed.
+	guardrail_actions?: GuardrailMatchAction[];
+	guardrail_rule_ids?: string[];
+	guardrail_profile_ids?: string[];
+	guardrail_phases?: string[];
 	complexity_tiers?: string[]; // For filtering by routing complexity tier (SIMPLE, MEDIUM, COMPLEX)
 	complexity_mechanisms?: string[]; // For filtering by complexity decision mechanism (semantic, decision, llm, session, skipped)
 	agent_names?: string[]; // Registered Agents whose context IDs correlate the matching logs
@@ -944,6 +962,7 @@ export interface LogFilters {
 	min_tokens?: number;
 	max_tokens?: number;
 	missing_cost_only?: boolean;
+	safeguard_classifier_only?: boolean; // Only safeguard classifier calls
 	cache_hit_types?: string[]; // For filtering by local-cache hit type ("direct", "semantic")
 	content_search?: string;
 	metadata_filters?: Record<string, string[]>; // metadata key to accepted values: any value per key, every key

@@ -127,3 +127,114 @@ func TestConvertContentBlockToGeminiPart_StillOmitsMimeForExtensionlessURI(t *te
 	require.NotNil(t, part.FileData)
 	assert.Empty(t, part.FileData.MIMEType, "no extension means no guess")
 }
+
+// YouTube is the one host-based type: Gemini reads the video itself, and Vertex rejects a typeless
+// fileData ("empty mimeType parameter in fileData"). video/mp4 is what LiteLLM sends and what both
+// backends accept; every other extensionless URI still gets no guess.
+func TestMimeTypeFromURI_YouTubeURLIsVideo(t *testing.T) {
+	cases := []struct {
+		uri  string
+		want string
+		why  string
+	}{
+		{"https://www.youtube.com/watch?v=jNQXAC9IVRw", "video/mp4", "the reported request"},
+		{"https://youtube.com/watch?v=abc", "video/mp4", ""},
+		{"https://m.youtube.com/watch?v=abc", "video/mp4", ""},
+		{"https://youtu.be/abc", "video/mp4", ""},
+		{"https://www.youtube.com/shorts/abc", "video/mp4", ""},
+		{"https://WWW.YouTube.com/watch?v=abc", "video/mp4", "host match ignores case"},
+		{"https://www.youtube.com:443/watch?v=abc", "video/mp4", "a port is not part of the host"},
+		{"https://user@youtu.be/abc", "video/mp4", "nor is userinfo"},
+		{"https://youtube.com@example.com/watch?v=abc", "", "userinfo naming YouTube does not make the host YouTube"},
+		{"youtube.com/watch?v=abc", "", "no scheme, so no host"},
+		{"https://youtube.com.example.com/watch?v=abc", "", "a lookalike host is not YouTube"},
+		{"https://example.com/youtube.com/watch?v=abc", "", "YouTube in the path is not YouTube"},
+		{"https://i.ytimg.com/vi/abc/hqdefault", "", "the thumbnail host serves images, not videos"},
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.want, mimeTypeFromURI(c.uri), "uri=%q %s", c.uri, c.why)
+	}
+	// Vertex forwards every host in this list instead of fetching it, so each one must get a type.
+	for host := range youTubeHosts {
+		assert.Equal(t, "video/mp4", mimeTypeFromURI("https://"+host+"/watch?v=abc"), "host=%q", host)
+	}
+}
+
+// The YouTube check runs on every untyped URL with no known extension, Files API links included,
+// so it must not allocate.
+func TestMimeTypeFromURI_ExtensionlessURIDoesNotAllocate(t *testing.T) {
+	for _, uri := range []string{"https://generativelanguage.googleapis.com/v1beta/files/abc", "https://www.youtube.com/watch?v=abc"} {
+		if allocs := testing.AllocsPerRun(100, func() { _ = mimeTypeFromURI(uri) }); allocs != 0 {
+			t.Errorf("mimeTypeFromURI(%q) allocates %.0f times, want 0", uri, allocs)
+		}
+	}
+}
+
+// Every converter that builds a Gemini fileData from a URL: a YouTube link sent without a type
+// must reach Vertex as video/mp4, and a type the caller set still wins.
+func TestYouTubeURLWithoutTypeReachesGeminiAsVideo(t *testing.T) {
+	youtube := "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+	t.Run("chat file block", func(t *testing.T) {
+		contents, _, err := convertBifrostMessagesToGemini([]schemas.ChatMessage{{
+			Role: schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
+				Type: schemas.ChatContentBlockTypeFile,
+				File: &schemas.ChatInputFile{FileURL: &youtube},
+			}}},
+		}})
+		require.NoError(t, err)
+		require.NotEmpty(t, contents)
+		require.NotNil(t, contents[0].Parts[0].FileData)
+		assert.Equal(t, "video/mp4", contents[0].Parts[0].FileData.MIMEType)
+	})
+
+	t.Run("responses input_file", func(t *testing.T) {
+		part, err := convertContentBlockToGeminiPart(schemas.ResponsesMessageContentBlock{
+			Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+			ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &youtube},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, part.FileData)
+		assert.Equal(t, "video/mp4", part.FileData.MIMEType)
+	})
+
+	t.Run("responses input_file keeps the caller's type", func(t *testing.T) {
+		declared := "video/webm"
+		part, err := convertContentBlockToGeminiPart(schemas.ResponsesMessageContentBlock{
+			Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+			ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &youtube, FileType: &declared},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, part.FileData)
+		assert.Equal(t, declared, part.FileData.MIMEType)
+	})
+
+	t.Run("interactions input_file", func(t *testing.T) {
+		item, err := toGeminiInteractionsFile(schemas.ResponsesMessageContentBlock{
+			Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+			ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &youtube},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, GeminiContentTypeVideo, item.Type, "a YouTube link is a video, not a PDF document")
+		require.NotNil(t, item.MimeType)
+		assert.Equal(t, "video/mp4", *item.MimeType)
+	})
+}
+
+// BenchmarkMimeTypeFromURI covers a known extension (the unchanged path), an extensionless URI
+// (now one url.Parse to rule out YouTube), and a YouTube URL.
+func BenchmarkMimeTypeFromURI(b *testing.B) {
+	for _, c := range []struct{ name, uri string }{
+		{"pdf_extension", "https://example.com/letters/2024ltr.pdf?sig=abc"},
+		{"files_api_no_extension", "https://generativelanguage.googleapis.com/v1beta/files/abc"},
+		{"youtube", "https://www.youtube.com/watch?v=jNQXAC9IVRw"},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = mimeTypeFromURI(c.uri)
+			}
+		})
+	}
+}

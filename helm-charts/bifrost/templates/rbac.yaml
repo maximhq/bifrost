@@ -36,3 +36,40 @@ roleRef:
   kind: Role
   name: {{ $podDiscoveryRoleName }}
 {{- end -}}
+
+{{- /* Cluster-bound Enterprise licenses read the kube-system namespace; clusterversions exists only on OpenShift. */ -}}
+{{- if .Values.rbac.licenseCheck.create }}
+{{- /* Cluster-scoped, so a namespace/release hash keeps the name unique. */ -}}
+{{- $licenseCheckRoleName := printf "%s-license-check-%s" (include "bifrost.fullname" . | trunc 30 | trimSuffix "-") (printf "%s/%s" .Release.Namespace .Release.Name | sha256sum | trunc 8) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $licenseCheckRoleName }}
+  labels:
+    {{- include "bifrost.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["kube-system"]
+    verbs: ["get"]
+  - apiGroups: ["config.openshift.io"]
+    resources: ["clusterversions"]
+    resourceNames: ["version"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $licenseCheckRoleName }}
+  labels:
+    {{- include "bifrost.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "bifrost.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $licenseCheckRoleName }}
+{{- end }}

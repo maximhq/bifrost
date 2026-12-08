@@ -57,6 +57,7 @@ type ModelCapabilities struct {
 	SupportsTaskBudgets             *bool `json:"supports_task_budgets,omitempty"`
 	SupportsReasoningBudget         *bool `json:"supports_reasoning_budget,omitempty"` // false ⇒ token thinking budget rejected, effort level only (Gemini 4)
 	SupportsEagerInputStreaming     *bool `json:"supports_eager_input_streaming,omitempty"`
+	SupportsStreamFunctionCallArgs  *bool `json:"supports_stream_function_call_arguments,omitempty"`
 	SupportsAdvancedToolUse         *bool `json:"supports_advanced_tool_use,omitempty"`
 	SupportsInputExamples           *bool `json:"supports_input_examples,omitempty"`
 	SupportsAdvisorTool             *bool `json:"supports_advisor_tool,omitempty"`

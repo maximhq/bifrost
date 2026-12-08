@@ -872,6 +872,7 @@ func (s *Store) computeCostFromInput(input costInput, routingInfo schemas.Routin
 	switch requestType {
 	case schemas.ChatCompletionRequest, schemas.TextCompletionRequest, schemas.ResponsesRequest, schemas.RealtimeRequest, schemas.CompactionRequest:
 		cost = computeTextCost(pricing, input.usage, input.tier)
+		cost = cost.Add(computeAvatarCost(pricing, input.avatar))
 	case schemas.BatchResultsRequest:
 		cost = computeBatchTextCost(pricing, input.usage, input.tier)
 	case schemas.EmbeddingRequest:
@@ -911,8 +912,8 @@ func (s *Store) computeCostFromInput(input costInput, routingInfo schemas.Routin
 	// the resolved pricing row carries one. It maps to no token category, so it
 	// folds into the input side (InputCostDetails.RequestCost) and the total.
 	// Deliberately added after the off-peak scaling: a flat per-request fee is
-	// not a usage charge and is not discounted. A live billing window is not a request.
-	if pricing.CostPerRequest != nil && requestType != schemas.LiveRequest {
+	// not a usage charge and is not discounted. A live billing window is not a request, nor is avatar time.
+	if pricing.CostPerRequest != nil && requestType != schemas.LiveRequest && input.avatar == nil {
 		if cost == nil {
 			cost = &schemas.BifrostCost{}
 		}
@@ -947,6 +948,7 @@ func extractCostInput(result *schemas.BifrostResponse) costInput {
 	case result.ResponsesResponse != nil && result.ResponsesResponse.Usage != nil:
 		input.usage = responsesUsageToBifrostUsage(result.ResponsesResponse.Usage)
 		input.audioSeconds = input.usage.AudioSeconds
+		input.avatar = result.ResponsesResponse.Usage.Avatar
 		input.tier = tierFromResponse(result.ResponsesResponse.ServiceTier, result.ResponsesResponse.Speed, result.ResponsesResponse.InferenceGeo)
 		if details := result.ResponsesResponse.Usage.InputTokensDetails; details != nil {
 			input.audioTokenDetails = &schemas.TranscriptionUsageInputTokenDetails{
@@ -2154,6 +2156,23 @@ func computeLiveCost(pricing *configstoreTables.TableModelPricing, seconds *floa
 	return newInputOutputCostWithDetails(cost, 0, &schemas.InputCostDetails{AudioCost: cost}, nil)
 }
 
+// computeAvatarCost bills realtime avatar time at the model's avatar rates. Custom avatar time falls back
+// to the standard rate when the custom rate is unset.
+func computeAvatarCost(pricing *configstoreTables.TableModelPricing, avatar *schemas.AvatarUsage) *schemas.BifrostCost {
+	if avatar == nil || avatar.Seconds <= 0 {
+		return nil
+	}
+	rate := pricing.OutputCostPerAvatarSecond
+	if avatar.Tier == schemas.AvatarTierCustom && pricing.OutputCostPerCustomAvatarSecond != nil {
+		rate = pricing.OutputCostPerCustomAvatarSecond
+	}
+	if rate == nil {
+		return nil
+	}
+	cost := avatar.Seconds * *rate
+	return newInputOutputCostWithDetails(0, cost, nil, &schemas.OutputCostDetails{AvatarCost: cost})
+}
+
 // computeOCRCost handles OCR requests, billing per page processed.
 // ocr_cost_per_page covers base processing; annotation_cost_per_page is added when set.
 func computeOCRCost(pricing *configstoreTables.TableModelPricing, ocrProcessedPages *int, ocrIsAnnotated *bool) *schemas.BifrostCost {
@@ -3275,6 +3294,7 @@ func scaleUsageCost(cost *schemas.BifrostCost, m float64) {
 		d.ImageCost *= m
 		d.ReasoningCost *= m
 		d.CitationCost *= m
+		d.AvatarCost *= m
 		cost.OutputCost *= m
 		cost.OutputCost += d.SearchQueriesCost
 	} else {

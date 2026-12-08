@@ -112,6 +112,13 @@ export class ProviderSettingsPage extends BasePage {
   }
 
   /**
+   * Get raw mode select (Debugging tab: "Apply To"), shown only while a raw toggle is on
+   */
+  getRawModeSelect(): Locator {
+    return this.page.getByTestId('provider-debugging-raw-mode-select')
+  }
+
+  /**
    * Fill a React controlled number input by using the native value setter
    * and dispatching an input event. This bypasses React's value tracker
    * to reliably update controlled input components.

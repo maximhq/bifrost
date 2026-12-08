@@ -386,6 +386,7 @@ import (
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/mcpcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/framework/objectstore"
 	"github.com/maximhq/bifrost/framework/vectorstore"
@@ -444,6 +445,33 @@ func TestLoadClientConfig_InferenceAuthSetup(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A tag config the runtime would reject must not reach the store: a stored copy would fail the next
+// startup too, even after the client section is removed from config.json.
+func TestLoadClientConfig_RejectedObjectStorageTagsAreNotStored(t *testing.T) {
+	SetLogger(&testLogger{})
+	store := &MockConfigStore{}
+	cfg := &Config{ConfigStore: store}
+	var first ConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"client":{"log_retention_days":7}}`), &first))
+	require.NoError(t, loadClientConfig(context.Background(), cfg, &first))
+	require.NotNil(t, store.clientConfig)
+	store.clientConfigUpdated = false
+
+	var bad ConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"client":{"log_retention_days":7,"object_storage_tags":{"logs":[{"key":"tool","field":"tool_name"}]}}}`), &bad))
+	err := loadClientConfig(context.Background(), cfg, &bad)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "object_storage_tags")
+	assert.False(t, store.clientConfigUpdated, "a rejected config is not written to the store")
+	assert.Nil(t, store.clientConfig.ObjectStorageTags)
+
+	// An env reference the node cannot resolve is not a reason to refuse the config.
+	var unset ConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"client":{"log_retention_days":7,"object_storage_tags":{"logs":[{"key":"env","value":"env.BIFROST_TEST_TAG_UNSET"}]}}}`), &unset))
+	require.NoError(t, loadClientConfig(context.Background(), cfg, &unset))
+	assert.True(t, store.clientConfigUpdated)
 }
 
 // Adding allowed_redirect_uris (or disable_vk_identity) to config.json on a
@@ -25041,6 +25069,41 @@ func TestLoadMCPConfig_PerUserDiscoveryFollowsSourceOfTruth(t *testing.T) {
 	}
 }
 
+// TestLoadMCPConfig_PerUserHeaderKeysAreLowercased: per_user_header_keys
+// declared with mixed case in config.json reach the runtime and the store
+// lowercase, on the boot that creates the client and on every boot after.
+func TestLoadMCPConfig_PerUserHeaderKeysAreLowercased(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+
+	fileMCP := func() *schemas.MCPConfig {
+		return &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{{
+			Name:              "notes",
+			ConnectionType:    schemas.MCPConnectionTypeHTTP,
+			ConnectionString:  schemas.NewSecretVar("http://localhost:3001/mcp"),
+			AuthType:          schemas.MCPAuthTypePerUserHeaders,
+			PerUserHeaderKeys: []string{"Authorization"},
+			ToolsToExecute:    schemas.WhiteList{"*"},
+		}}}
+	}
+	want := []string{"authorization"}
+	for _, sot := range []string{SourceOfTruthSplit, SourceOfTruthConfigJSON} {
+		t.Run(sot, func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, createTempDir(t))
+			for _, boot := range []string{"first boot", "second boot"} {
+				config := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+				loadMCPConfig(ctx, config, &ConfigData{SourceOfTruth: sot, MCP: fileMCP()})
+				require.Len(t, config.MCPConfig.ClientConfigs, 1, boot)
+				runtime := config.MCPConfig.ClientConfigs[0]
+				assert.Equal(t, want, runtime.PerUserHeaderKeys, "%s: runtime config", boot)
+				stored, err := store.GetMCPClientConfigByID(ctx, runtime.ID)
+				require.NoError(t, err)
+				assert.Equal(t, want, stored.PerUserHeaderKeys, "%s: stored config", boot)
+			}
+		})
+	}
+}
+
 // TestLoadMCPConfig_ConfigJSONKeepsTheStoredIDOfANameMatch: under config.json
 // a declaration is matched to a stored client by name first. When it also
 // declares the ID of a different stored client (a copied block, say), the
@@ -28154,6 +28217,35 @@ func relayNamesInStore(t *testing.T, store configstore.ConfigStore) map[string]*
 	return out
 }
 
+// TestLoadRelaysConfigKeepsRouteIDs checks a changed config.json relay keeps the IDs of routes it
+// still declares, since grants name routes by ID, and that a pinned ID is stored as written.
+func TestLoadRelaysConfigKeepsRouteIDs(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	config := &Config{ConfigStore: store}
+	const pinned = "bbbbbbbb-0000-4000-8000-000000000001"
+	declare := func(fee string) *ConfigData {
+		return parseConfigData(t, `{"relays": [{"name": "tavily", "base_url": "https://search.example.com", "auth": {"type": "none"},
+			"usage": {"cost_per_request": `+fee+`},
+			"routes": [{"method": "POST", "path": "/search"}, {"id": "`+pinned+`", "method": "POST", "path": "/extract"}]}]}`)
+	}
+	loadRelaysConfig(context.Background(), config, declare("0.001"))
+	first := relayNamesInStore(t, store)["tavily"]
+	require.NotNil(t, first)
+	require.Len(t, first.Routes, 2)
+	searchID := first.Routes[0].ID
+	require.NotEmpty(t, searchID)
+	assert.Equal(t, pinned, first.Routes[1].ID, "a pinned ID is kept as written")
+
+	loadRelaysConfig(context.Background(), config, declare("0.002"))
+	second := relayNamesInStore(t, store)["tavily"]
+	require.NotNil(t, second)
+	require.Len(t, second.Routes, 2)
+	assert.Equal(t, searchID, second.Routes[0].ID, "an unpinned route keeps its assigned ID when the file changes")
+	assert.Equal(t, pinned, second.Routes[1].ID)
+	assert.InDelta(t, 0.002, *second.Usage.CostPerRequest, 1e-12, "the change was applied")
+}
+
 func TestLoadRelaysConfig(t *testing.T) {
 	initTestLogger()
 	t.Setenv("TAVILY_KEY", "tvly-from-env")
@@ -28207,15 +28299,34 @@ func TestLoadRelaysConfig(t *testing.T) {
 	assert.Equal(t, "changed", stored["tavily"].Description, "a changed declaration updates the row")
 }
 
-// A key's relay_grants in config.json may repeat a name or name a relay that was never stored (a
-// typo, or a declaration skipped as invalid): both would be refused by the store and fail the
-// governance sync, so they are dropped before the store call, the unknown one with a warning.
-func TestGrantableRelayNames(t *testing.T) {
+// A key's relay_grants in config.json may repeat a relay, name a relay that was never stored (a
+// typo, or a declaration skipped as invalid) or name a route the relay does not have: the store
+// would refuse each and fail the governance sync, so they are dropped first, the unknown ones with
+// a warning.
+func TestGrantableRelayGrants(t *testing.T) {
 	initTestLogger()
-	stored := map[string]bool{"tavily": true, "textract": true}
-	assert.Equal(t, []string{"tavily", "textract"}, grantableRelayNames([]string{"tavily", "tavily", "textract", "tavi1y"}, stored, "vk-1", "search"))
-	assert.Equal(t, []string{}, grantableRelayNames([]string{"missing"}, stored, "vk-1", "search"))
-	assert.Equal(t, []string{}, grantableRelayNames(nil, stored, "vk-1", "search"), "no grants stays an explicit empty replacement")
+	const search, gone = "11111111-1111-4111-8111-111111111111", "99999999-9999-4999-8999-999999999999"
+	stored := map[string][]string{"tavily": {search}, "textract": nil}
+	grant := func(name string, routes ...string) configstoreTables.TableVirtualKeyRelayGrant {
+		g := configstoreTables.TableVirtualKeyRelayGrant{RelayName: name}
+		if routes != nil {
+			g.Routes = routes
+		}
+		return g
+	}
+	got := grantableRelayGrants([]configstoreTables.TableVirtualKeyRelayGrant{
+		grant("tavily", search, gone), grant("tavily"), grant("textract", "*"), grant("tavi1y"),
+	}, stored, "vk-1", "search")
+	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{
+		{RelayName: "tavily", Routes: schemas.WhiteList{search}},
+		{RelayName: "textract", Routes: schemas.WhiteList{"*"}},
+	}, got, "an unknown route is dropped from its grant")
+	assert.Empty(t, grantableRelayGrants([]configstoreTables.TableVirtualKeyRelayGrant{grant("tavily", gone)}, stored, "vk-1", "search"),
+		"a grant left with no route is skipped")
+	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{}, grantableRelayGrants(nil, stored, "vk-1", "search"), "no grants stays an explicit empty replacement")
+	empty := configstoreTables.TableVirtualKeyRelayGrant{RelayName: "textract", Routes: schemas.WhiteList{}}
+	assert.Empty(t, grantableRelayGrants([]configstoreTables.TableVirtualKeyRelayGrant{grant("textract"), empty}, stored, "vk-1", "search"),
+		"a missing or empty list allows no route, as allowed_models does, so the grant is skipped")
 }
 
 // loadRelayGrantsConfig writes config.json into dir with the given relays and virtual keys, runs
@@ -28280,7 +28391,11 @@ func TestRelayGrantsFromConfigFile(t *testing.T) {
 		ctx := context.Background()
 		config, err := LoadConfig(ctx, dir)
 		require.NoError(t, err)
-		require.NoError(t, config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, vkID, names))
+		grants := make([]configstoreTables.TableVirtualKeyRelayGrant, len(names))
+		for i, name := range names {
+			grants[i] = configstoreTables.TableVirtualKeyRelayGrant{RelayName: name, Routes: schemas.WhiteList{"*"}}
+		}
+		require.NoError(t, config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, vkID, grants))
 		config.Close(ctx)
 	}
 	search := vk("vk-search", "", `[{"relay_name": "tavily"}]`)
@@ -28318,6 +28433,45 @@ func TestRelayGrantsFromConfigFile_NewKeyUnknownRelay(t *testing.T) {
 		`"relays": [{"name": "tavily", "base_url": "https://api.tavily.com", "auth": {"type": "none"}}],`,
 		`[{"id": "vk-new", "name": "vk-new", "value": "sk-bf-new", "relay_grants": [{"relay_name": "tavily"}, {"relay_name": "tavi1y"}]}]`)
 	assert.Equal(t, map[string][]string{"vk-new": {"tavily"}}, got)
+}
+
+// TestRelayConfigsFromConfigFile checks relay_configs in config.json reads routes as allowed_models
+// does, that the deprecated relay_grants still grants whole relays, and that relay_configs wins when
+// a key sends both.
+func TestRelayConfigsFromConfigFile(t *testing.T) {
+	initTestLogger()
+	const search = "11111111-1111-4111-8111-111111111111"
+	dir := t.TempDir()
+	relays := `"relays": [
+		{"name": "tavily", "base_url": "https://api.tavily.com", "auth": {"type": "none"}, "routes": [{"id": "` + search + `", "method": "POST", "path": "/search"}]},
+		{"name": "exa", "base_url": "https://api.exa.ai", "auth": {"type": "none"}}
+	],`
+	loadRelayGrantsConfig(t, dir, "", relays, `[
+		{"id": "vk-all", "name": "vk-all", "value": "sk-bf-all", "relay_configs": [{"relay_name": "tavily", "routes": ["*"]}]},
+		{"id": "vk-some", "name": "vk-some", "value": "sk-bf-some", "relay_configs": [{"relay_name": "tavily", "routes": ["`+search+`"]}]},
+		{"id": "vk-none", "name": "vk-none", "value": "sk-bf-none", "relay_configs": [{"relay_name": "tavily"}, {"relay_name": "exa", "routes": []}]},
+		{"id": "vk-legacy", "name": "vk-legacy", "value": "sk-bf-legacy", "relay_grants": [{"relay_name": "tavily"}]},
+		{"id": "vk-both", "name": "vk-both", "value": "sk-bf-both", "relay_configs": [{"relay_name": "exa", "routes": ["*"]}], "relay_grants": [{"relay_name": "tavily"}]}
+	]`)
+
+	ctx := context.Background()
+	config, err := LoadConfig(ctx, dir)
+	require.NoError(t, err)
+	defer config.Close(ctx)
+	rdb, ok := config.ConfigStore.(*configstore.RDBConfigStore)
+	require.True(t, ok, "fixture check: a sqlite config store")
+	var rows []tables.TableVirtualKeyRelayGrant
+	require.NoError(t, rdb.DB().Find(&rows).Error)
+	got := map[string]schemas.WhiteList{}
+	for _, row := range rows {
+		got[row.VirtualKeyID+"/"+row.RelayName] = row.Routes
+	}
+	assert.Equal(t, map[string]schemas.WhiteList{
+		"vk-all/tavily":    {"*"},
+		"vk-some/tavily":   {search},
+		"vk-legacy/tavily": {"*"},
+		"vk-both/exa":      {"*"},
+	}, got, "no routes grants nothing, relay_grants grants the whole relay, and relay_configs wins over it")
 }
 
 // A relay edited in the dashboard keeps the edit across a restart in split mode when config.json is
@@ -28435,6 +28589,104 @@ func TestProcessProvider_KeyServiceTier(t *testing.T) {
 			}
 			if err != nil && !strings.Contains(err.Error(), "service_tier") {
 				t.Fatalf("expected the error to name service_tier, got %v", err)
+			}
+		})
+	}
+}
+
+// TestProcessProvider_RawRequestResponseMode pins that a config.json provider with an unknown
+// raw_request_response_mode is rejected at load instead of silently behaving as "all".
+func TestProcessProvider_RawRequestResponseMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode    schemas.RawRequestResponseMode
+		wantErr bool
+	}{
+		{mode: ""},
+		{mode: schemas.RawRequestResponseModeAll},
+		{mode: schemas.RawRequestResponseModeErrorsOnly},
+		{mode: "errors_onyl", wantErr: true},
+		{mode: "ERRORS_ONLY", wantErr: true},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			cfg := configstore.ProviderConfig{
+				Keys:                    []schemas.Key{{Name: "k", Value: *schemas.NewSecretVar("sk-1"), Weight: 1}},
+				StoreRawRequestResponse: true,
+				RawRequestResponseMode:  tc.mode,
+			}
+			err := processProvider(nil, "openai", cfg, map[schemas.ModelProvider]configstore.ProviderConfig{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("processProvider err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "raw_request_response_mode") {
+				t.Fatalf("expected the error to name raw_request_response_mode, got %v", err)
+			}
+		})
+	}
+}
+
+func TestSafeguardClassifierModelEligibility(t *testing.T) {
+	cfg := &Config{}
+	require.True(t, cfg.SupportsClassifierScore(schemas.OpenAI, "gpt-6-luna"))
+	require.True(t, cfg.SupportsClassifierScore(schemas.Typesafe, "laya"))
+	require.False(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-6-luna"))
+	require.True(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-4o-mini"))
+
+	// Classifier prompts are chat requests, so a completion-only model cannot serve them.
+	sheet := filepath.Join(t.TempDir(), "pricing.json")
+	require.NoError(t, os.WriteFile(sheet, []byte(`{
+		"gpt-3.5-turbo-instruct": {"provider": "openai", "mode": "completion", "input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06},
+		"gpt-4o-mini": {"provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06}
+	}`), 0o600))
+	ds := datasheet.New(nil, bifrost.NewNoOpLogger(), datasheet.Config{URL: "file://" + sheet})
+	require.NoError(t, ds.LoadFromURLIntoMemory(context.Background()))
+	cfg.ModelCatalog = modelcatalog.NewTestCatalogWithDatasheet(ds)
+	require.False(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-3.5-turbo-instruct"))
+	require.True(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-4o-mini"))
+}
+
+func TestSafeguardCustomTypesafeScore(t *testing.T) {
+	const custom = "my-typesafe"
+	cfg := &Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		custom: {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Typesafe}},
+	}}
+	require.True(t, cfg.UsesDecisionClassifier(custom, "laya"))
+	require.True(t, cfg.SupportsClassifierScore(custom, "laya"), "ten severity levels fit every native Decisions route")
+}
+
+func TestSafeguardReviewerNeedsChat(t *testing.T) {
+	const custom = "embeddings-only"
+	cfg := &Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		custom: {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, AllowedRequests: &schemas.AllowedRequests{Embedding: true}}},
+	}}
+	require.False(t, cfg.SupportsClassifierText(custom, "uncatalogued"), "a provider without chat cannot run classifier prompts")
+	require.False(t, cfg.SupportsClassifierScore(custom, "uncatalogued"))
+}
+
+func TestHasSafeguardModels(t *testing.T) {
+	pair := &schemas.SafeguardsClassifier{Classifier: schemas.ProviderModel{Provider: "openai", Model: "a"}, Reviewer: schemas.ProviderModel{Provider: "openai", Model: "b"}}
+	cfg := &Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}}
+	require.False(t, cfg.HasSafeguardModels())
+	cfg.Providers[schemas.Groq] = configstore.ProviderConfig{SafeguardsClassifier: pair}
+	require.True(t, cfg.HasSafeguardModels())
+	cfg = &Config{ClientConfig: &configstore.ClientConfig{SafeguardsClassifier: pair}}
+	require.True(t, cfg.HasSafeguardModels())
+}
+
+func BenchmarkSafeguardNativeScoreEligibility(b *testing.B) {
+	cfg := &Config{Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+		"my-typesafe": {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Typesafe}},
+	}}
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		model    string
+	}{
+		{schemas.OpenAI, "gpt-6-luna"},
+		{"my-typesafe", "laya"},
+	} {
+		b.Run(string(tc.provider), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				cfg.SupportsClassifierScore(tc.provider, tc.model)
 			}
 		})
 	}

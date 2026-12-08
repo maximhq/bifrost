@@ -325,6 +325,10 @@ func deepCopyResponsesMessage(original schemas.ResponsesMessage) schemas.Respons
 			copy.ResponsesToolMessage.Namespace = &copyNamespace
 		}
 
+		if original.ResponsesToolMessage.EncryptedFunctionArgs != nil {
+			copy.ResponsesToolMessage.EncryptedFunctionArgs = new(slices.Clone(*original.ResponsesToolMessage.EncryptedFunctionArgs))
+		}
+
 		copyOptionalStringFieldByName(copy.ResponsesToolMessage, original.ResponsesToolMessage, "Execution")
 
 		if original.ResponsesToolMessage.Async != nil {

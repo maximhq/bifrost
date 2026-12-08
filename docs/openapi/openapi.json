@@ -64700,12 +64700,41 @@
                               }
                             }
                           },
-                          "relay_grants": {
+                          "relay_configs": {
                             "type": "array",
-                            "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                            "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                             "items": {
                               "type": "object",
-                              "description": "One relay the holder may call at /relay/{relay_name}/....",
+                              "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                              "required": [
+                                "relay_name"
+                              ],
+                              "properties": {
+                                "relay_name": {
+                                  "type": "string",
+                                  "description": "Name of an existing relay."
+                                },
+                                "routes": {
+                                  "type": "array",
+                                  "uniqueItems": true,
+                                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                  "items": {
+                                    "type": "string",
+                                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                  }
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
+                          "relay_grants": {
+                            "type": "array",
+                            "deprecated": true,
+                            "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                            "items": {
+                              "type": "object",
+                              "deprecated": true,
+                              "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                               "required": [
                                 "relay_name"
                               ],
@@ -65192,12 +65221,41 @@
                       }
                     }
                   },
-                  "relay_grants": {
+                  "relay_configs": {
                     "type": "array",
-                    "description": "Relays that keys governed by this profile may call. Each relay_name must name an existing relay.",
+                    "description": "Relays that keys governed by this profile may call, and which of their routes. Each relay_name must name an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/....",
+                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "required": [
+                        "relay_name"
+                      ],
+                      "properties": {
+                        "relay_name": {
+                          "type": "string",
+                          "description": "Name of an existing relay."
+                        },
+                        "routes": {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "relay_grants": {
+                    "type": "array",
+                    "deprecated": true,
+                    "description": "Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.",
+                    "items": {
+                      "type": "object",
+                      "deprecated": true,
+                      "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                       "required": [
                         "relay_name"
                       ],
@@ -65651,12 +65709,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -66171,12 +66258,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -66707,12 +66823,41 @@
                       }
                     }
                   },
-                  "relay_grants": {
+                  "relay_configs": {
                     "type": "array",
-                    "description": "Replaces the profile's relay grants. Omit to leave them unchanged; [] clears them. Each relay_name must name an existing relay.",
+                    "description": "Replaces the profile's relay access. Omit to leave it unchanged; [] clears it. Each relay_name must name an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/....",
+                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "required": [
+                        "relay_name"
+                      ],
+                      "properties": {
+                        "relay_name": {
+                          "type": "string",
+                          "description": "Name of an existing relay."
+                        },
+                        "routes": {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "relay_grants": {
+                    "type": "array",
+                    "deprecated": true,
+                    "description": "Deprecated: use relay_configs. Replaces the profile's relay access with each named relay on every route; ignored when relay_configs is sent.",
+                    "items": {
+                      "type": "object",
+                      "deprecated": true,
+                      "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                       "required": [
                         "relay_name"
                       ],
@@ -67166,12 +67311,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -67753,12 +67927,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -68263,12 +68466,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -68793,12 +69025,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -68990,11 +69251,12 @@
                         "virtual_mcps",
                         "mcp_configs",
                         "agent_grants",
+                        "relay_configs",
                         "relay_grants",
                         "mcp_servers",
                         "mcp_tool_overrides"
                       ],
-                      "description": "mcp_configs is the current MCP field; mcp_servers and mcp_tool_overrides are retired aliases for it, accepted for back-compat. An unrecognized value, including the removed mcp_tool_groups, is refused."
+                      "description": "mcp_configs is the current MCP field; mcp_servers and mcp_tool_overrides are retired aliases for it, accepted for back-compat. relay_grants is the deprecated name for relay_configs. An unrecognized value, including the removed mcp_tool_groups, is refused."
                     },
                     "minItems": 1
                   },
@@ -70999,12 +71261,41 @@
                               "additionalProperties": false
                             }
                           },
-                          "relay_grants": {
+                          "relay_configs": {
                             "type": "array",
-                            "description": "Relays that requests scoped to this project may call. With access_rule intersect, no grants allow no relay; with union, the caller's own relay access remains available and these grants only add to it.",
+                            "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                             "items": {
                               "type": "object",
-                              "description": "One relay the holder may call at /relay/{relay_name}/....",
+                              "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                              "required": [
+                                "relay_name"
+                              ],
+                              "properties": {
+                                "relay_name": {
+                                  "type": "string",
+                                  "description": "Name of an existing relay."
+                                },
+                                "routes": {
+                                  "type": "array",
+                                  "uniqueItems": true,
+                                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                  "items": {
+                                    "type": "string",
+                                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                  }
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
+                          "relay_grants": {
+                            "type": "array",
+                            "deprecated": true,
+                            "description": "Deprecated: use relay_configs. The relays the project allows on every route; a relay allowed on only some routes is left out.",
+                            "items": {
+                              "type": "object",
+                              "deprecated": true,
+                              "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                               "required": [
                                 "relay_name"
                               ],
@@ -72078,12 +72369,41 @@
                       "additionalProperties": false
                     }
                   },
-                  "relay_grants": {
+                  "relay_configs": {
                     "type": "array",
-                    "description": "Relays that requests scoped to this project may call. Each relay_name must name an existing relay.",
+                    "description": "Relays that requests scoped to this project may call, and which of their routes. Each relay_name must name an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/....",
+                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "required": [
+                        "relay_name"
+                      ],
+                      "properties": {
+                        "relay_name": {
+                          "type": "string",
+                          "description": "Name of an existing relay."
+                        },
+                        "routes": {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "relay_grants": {
+                    "type": "array",
+                    "deprecated": true,
+                    "description": "Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.",
+                    "items": {
+                      "type": "object",
+                      "deprecated": true,
+                      "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                       "required": [
                         "relay_name"
                       ],
@@ -72774,12 +73094,41 @@
                             "additionalProperties": false
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that requests scoped to this project may call. With access_rule intersect, no grants allow no relay; with union, the caller's own relay access remains available and these grants only add to it.",
+                          "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the project allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -73865,12 +74214,41 @@
                             "additionalProperties": false
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that requests scoped to this project may call. With access_rule intersect, no grants allow no relay; with union, the caller's own relay access remains available and these grants only add to it.",
+                          "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the project allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -74288,7 +74666,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Read-then-patch. A field this body omits is left as stored. For `description`, `expires_at`, `disable_content_logging`, `rate_limit`, `budgets`, `provider_configs`, `mcp_configs` and `virtual_mcps`, an explicit `null` clears what is stored, and for the four list fields that means deleting every stored child. The remaining fields cannot be cleared: `null` reads the same as omitted. Child lists are matched to their stored rows by `id`, so restate the ids you read; a stored child the body does not name is deleted. A `members` field is ignored rather than refused.",
+                "description": "Read-then-patch. A field this body omits is left as stored. For `description`, `expires_at`, `disable_content_logging`, `rate_limit`, `budgets`, `provider_configs`, `mcp_configs`, `virtual_mcps`, `relay_configs` and `relay_grants`, an explicit `null` clears what is stored, and for the list fields that means deleting every stored child. A `null` `relay_configs` sent with a `relay_grants` list lets `relay_grants` apply instead. The remaining fields cannot be cleared: `null` reads the same as omitted. Child lists are matched to their stored rows by `id`, so restate the ids you read; a stored child the body does not name is deleted. A `members` field is ignored rather than refused.",
                 "properties": {
                   "name": {
                     "type": "string"
@@ -74944,13 +75322,43 @@
                       "additionalProperties": false
                     }
                   },
-                  "relay_grants": {
+                  "relay_configs": {
                     "type": "array",
                     "nullable": true,
-                    "description": "Replaces the project's relay grants. Omit to leave them unchanged; [] clears them.",
+                    "description": "Replaces the project's relay access. Omit to leave it unchanged; [] clears it. null also clears it, unless relay_grants is sent too, which then applies.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/....",
+                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "required": [
+                        "relay_name"
+                      ],
+                      "properties": {
+                        "relay_name": {
+                          "type": "string",
+                          "description": "Name of an existing relay."
+                        },
+                        "routes": {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "relay_grants": {
+                    "type": "array",
+                    "deprecated": true,
+                    "nullable": true,
+                    "description": "Deprecated: use relay_configs. Replaces the project's relay access with each named relay on every route; ignored when relay_configs is a list, including [].",
+                    "items": {
+                      "type": "object",
+                      "deprecated": true,
+                      "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                       "required": [
                         "relay_name"
                       ],
@@ -75645,12 +76053,41 @@
                             "additionalProperties": false
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that requests scoped to this project may call. With access_rule intersect, no grants allow no relay; with union, the caller's own relay access remains available and these grants only add to it.",
+                          "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the project allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -78413,12 +78850,41 @@
                               "additionalProperties": false
                             }
                           },
-                          "relay_grants": {
+                          "relay_configs": {
                             "type": "array",
-                            "description": "Relays that requests scoped to this project may call. With access_rule intersect, no grants allow no relay; with union, the caller's own relay access remains available and these grants only add to it.",
+                            "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                             "items": {
                               "type": "object",
-                              "description": "One relay the holder may call at /relay/{relay_name}/....",
+                              "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                              "required": [
+                                "relay_name"
+                              ],
+                              "properties": {
+                                "relay_name": {
+                                  "type": "string",
+                                  "description": "Name of an existing relay."
+                                },
+                                "routes": {
+                                  "type": "array",
+                                  "uniqueItems": true,
+                                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                  "items": {
+                                    "type": "string",
+                                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                  }
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
+                          "relay_grants": {
+                            "type": "array",
+                            "deprecated": true,
+                            "description": "Deprecated: use relay_configs. The relays the project allows on every route; a relay allowed on only some routes is left out.",
+                            "items": {
+                              "type": "object",
+                              "deprecated": true,
+                              "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                               "required": [
                                 "relay_name"
                               ],
@@ -83394,12 +83860,41 @@
                               }
                             }
                           },
-                          "relay_grants": {
+                          "relay_configs": {
                             "type": "array",
-                            "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                            "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                             "items": {
                               "type": "object",
-                              "description": "One relay the holder may call at /relay/{relay_name}/....",
+                              "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                              "required": [
+                                "relay_name"
+                              ],
+                              "properties": {
+                                "relay_name": {
+                                  "type": "string",
+                                  "description": "Name of an existing relay."
+                                },
+                                "routes": {
+                                  "type": "array",
+                                  "uniqueItems": true,
+                                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                  "items": {
+                                    "type": "string",
+                                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                  }
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
+                          "relay_grants": {
+                            "type": "array",
+                            "deprecated": true,
+                            "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                            "items": {
+                              "type": "object",
+                              "deprecated": true,
+                              "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                               "required": [
                                 "relay_name"
                               ],
@@ -83889,12 +84384,41 @@
                       }
                     }
                   },
-                  "relay_grants": {
+                  "relay_configs": {
                     "type": "array",
-                    "description": "Relays that keys governed by this profile may call. Each relay_name must name an existing relay.",
+                    "description": "Relays that keys governed by this profile may call, and which of their routes. Each relay_name must name an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/....",
+                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "required": [
+                        "relay_name"
+                      ],
+                      "properties": {
+                        "relay_name": {
+                          "type": "string",
+                          "description": "Name of an existing relay."
+                        },
+                        "routes": {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "relay_grants": {
+                    "type": "array",
+                    "deprecated": true,
+                    "description": "Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.",
+                    "items": {
+                      "type": "object",
+                      "deprecated": true,
+                      "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                       "required": [
                         "relay_name"
                       ],
@@ -84348,12 +84872,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -84871,12 +85424,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -85410,12 +85992,41 @@
                       }
                     }
                   },
-                  "relay_grants": {
+                  "relay_configs": {
                     "type": "array",
-                    "description": "Replaces the profile's relay grants. Omit to leave them unchanged; [] clears them. Each relay_name must name an existing relay.",
+                    "description": "Replaces the profile's relay access. Omit to leave it unchanged; [] clears it. Each relay_name must name an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/....",
+                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "required": [
+                        "relay_name"
+                      ],
+                      "properties": {
+                        "relay_name": {
+                          "type": "string",
+                          "description": "Name of an existing relay."
+                        },
+                        "routes": {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "relay_grants": {
+                    "type": "array",
+                    "deprecated": true,
+                    "description": "Deprecated: use relay_configs. Replaces the profile's relay access with each named relay on every route; ignored when relay_configs is sent.",
+                    "items": {
+                      "type": "object",
+                      "deprecated": true,
+                      "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                       "required": [
                         "relay_name"
                       ],
@@ -85869,12 +86480,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -86462,12 +87102,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -86975,12 +87644,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -87508,12 +88206,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -87708,11 +88435,12 @@
                         "virtual_mcps",
                         "mcp_configs",
                         "agent_grants",
+                        "relay_configs",
                         "relay_grants",
                         "mcp_servers",
                         "mcp_tool_overrides"
                       ],
-                      "description": "mcp_configs is the current MCP field; mcp_servers and mcp_tool_overrides are retired aliases for it, accepted for back-compat. An unrecognized value, including the removed mcp_tool_groups, is refused."
+                      "description": "mcp_configs is the current MCP field; mcp_servers and mcp_tool_overrides are retired aliases for it, accepted for back-compat. relay_grants is the deprecated name for relay_configs. An unrecognized value, including the removed mcp_tool_groups, is refused."
                     },
                     "minItems": 1
                   },
@@ -103386,6 +104114,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -104865,6 +105625,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -105272,6 +106064,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -105712,6 +106536,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -106142,6 +106998,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -106591,6 +107479,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -107060,6 +107980,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -107515,6 +108467,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -107949,6 +108933,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -108400,6 +109416,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -108880,6 +109928,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -109348,6 +110428,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -109832,6 +110944,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -110480,6 +111624,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -110907,6 +112083,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -111355,6 +112563,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -111891,6 +113131,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -112677,6 +113949,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -146636,7 +147940,12 @@
                   "default": "model"
                 },
                 "display_name": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "Human-readable name. A catalog display_name attribute wins over the provider name."
+                },
+                "description": {
+                  "type": "string",
+                  "description": "Short description from the catalog description attribute or the provider. Omitted when empty."
                 },
                 "created_at": {
                   "type": "string",
@@ -149742,6 +151051,465 @@
                 "type": "boolean",
                 "description": "Whether content logging is disabled"
               },
+              "object_storage_tags": {
+                "type": "object",
+                "description": "Tags written on log objects in object storage, per log table. A table left out keeps its default tags; an empty list writes no tags. At most 10 tags per table. S3 stores them as object tags, Azure and GCS as metadata.",
+                "properties": {
+                  "logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "mcp_logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "agent_logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "relay_logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
               "allow_per_request_content_storage_override": {
                 "type": "boolean",
                 "default": false,
@@ -150609,6 +152377,148 @@
           "is_logs_connected": {
             "type": "boolean"
           },
+          "is_object_storage_connected": {
+            "type": "boolean",
+            "description": "Whether the logs store offloads payloads to object storage."
+          },
+          "object_storage_tag_catalog": {
+            "type": "object",
+            "description": "Per log table, the fields an object storage tag can read and the default tags.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "fields": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "enterprise": {
+                        "type": "boolean",
+                        "description": "The field is only populated on Bifrost Enterprise."
+                      }
+                    }
+                  }
+                },
+                "defaults": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "description": "One tag on a stored log object. Set exactly one of field or value.",
+                    "required": [
+                      "key"
+                    ],
+                    "additionalProperties": false,
+                    "oneOf": [
+                      {
+                        "required": [
+                          "field"
+                        ],
+                        "not": {
+                          "required": [
+                            "value"
+                          ]
+                        }
+                      },
+                      {
+                        "required": [
+                          "value"
+                        ],
+                        "not": {
+                          "required": [
+                            "field"
+                          ]
+                        }
+                      }
+                    ],
+                    "properties": {
+                      "key": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                        "not": {
+                          "pattern": "^\\s*[aA][wW][sS]:"
+                        },
+                        "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                      },
+                      "field": {
+                        "type": "string",
+                        "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                      },
+                      "value": {
+                        "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "anyOf": [
+                              {
+                                "maxLength": 256,
+                                "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                              },
+                              {
+                                "pattern": "^env\\."
+                              }
+                            ]
+                          },
+                          {
+                            "type": "object",
+                            "description": "A literal.",
+                            "additionalProperties": false,
+                            "required": [
+                              "value"
+                            ],
+                            "properties": {
+                              "value": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 256,
+                                "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                              },
+                              "type": {
+                                "type": "string",
+                                "enum": [
+                                  "plain_text"
+                                ]
+                              }
+                            }
+                          },
+                          {
+                            "type": "object",
+                            "description": "An environment reference.",
+                            "additionalProperties": false,
+                            "required": [
+                              "ref"
+                            ],
+                            "properties": {
+                              "value": {
+                                "type": "string"
+                              },
+                              "ref": {
+                                "type": "string",
+                                "pattern": "^env\\."
+                              },
+                              "type": {
+                                "type": "string",
+                                "enum": [
+                                  "env"
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
           "proxy_config": {
             "type": "object",
             "description": "Global proxy configuration",
@@ -150706,6 +152616,465 @@
               "disable_content_logging": {
                 "type": "boolean",
                 "description": "Whether content logging is disabled"
+              },
+              "object_storage_tags": {
+                "type": "object",
+                "description": "Tags written on log objects in object storage, per log table. A table left out keeps its default tags; an empty list writes no tags. At most 10 tags per table. S3 stores them as object tags, Azure and GCS as metadata.",
+                "properties": {
+                  "logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "mcp_logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "agent_logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "relay_logs": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                      "type": "object",
+                      "description": "One tag on a stored log object. Set exactly one of field or value.",
+                      "required": [
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "oneOf": [
+                        {
+                          "required": [
+                            "field"
+                          ],
+                          "not": {
+                            "required": [
+                              "value"
+                            ]
+                          }
+                        },
+                        {
+                          "required": [
+                            "value"
+                          ],
+                          "not": {
+                            "required": [
+                              "field"
+                            ]
+                          }
+                        }
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$",
+                          "not": {
+                            "pattern": "^\\s*[aA][wW][sS]:"
+                          },
+                          "description": "Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces."
+                        },
+                        "field": {
+                          "type": "string",
+                          "description": "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+                        },
+                        "value": {
+                          "description": "Static tag value: a literal, or \"env.MY_VAR\" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {\"value\", \"type\": \"plain_text\"} for a literal, {\"value\", \"ref\", \"type\": \"env\"} for a reference, whose value is empty or redacted.",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1,
+                              "anyOf": [
+                                {
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                {
+                                  "pattern": "^env\\."
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "description": "A literal.",
+                              "additionalProperties": false,
+                              "required": [
+                                "value"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$"
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "plain_text"
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "description": "An environment reference.",
+                              "additionalProperties": false,
+                              "required": [
+                                "ref"
+                              ],
+                              "properties": {
+                                "value": {
+                                  "type": "string"
+                                },
+                                "ref": {
+                                  "type": "string",
+                                  "pattern": "^env\\."
+                                },
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "env"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                "additionalProperties": false
               },
               "allow_per_request_content_storage_override": {
                 "type": "boolean",
@@ -151820,6 +154189,15 @@
           "ignore_provider_cost": {
             "type": "boolean"
           },
+          "raw_request_response_mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "errors_only"
+            ],
+            "default": "all",
+            "description": "Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success"
+          },
           "custom_provider_config": {
             "type": "object",
             "description": "Custom provider configuration",
@@ -152344,6 +154722,15 @@
             "default": false,
             "description": "Ignore the provider-reported usage cost and price requests from Bifrost's model catalog instead"
           },
+          "raw_request_response_mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "errors_only"
+            ],
+            "default": "all",
+            "description": "Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success"
+          },
           "custom_provider_config": {
             "type": "object",
             "description": "Custom provider configuration",
@@ -152836,6 +155223,14 @@
           "ignore_provider_cost": {
             "type": "boolean",
             "description": "Ignore the provider-reported usage cost and price requests from Bifrost's model catalog instead"
+          },
+          "raw_request_response_mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "errors_only"
+            ],
+            "description": "Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success. Omit to keep the provider's current mode"
           },
           "custom_provider_config": {
             "description": "Send null to remove the custom provider configuration.",
@@ -158691,9 +161086,42 @@
             "type": "boolean",
             "description": "When true, this virtual key may use every configured provider. provider_configs still apply as optional per-provider overrides (budgets, rate limits, model allow/blacklists, key selection); a provider without a config gets all models, all keys, and no per-provider limits.\n"
           },
+          "relay_configs": {
+            "type": "array",
+            "description": "Relays this key may call and which of their routes. With none, the key may call no relay.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "virtual_key_id": {
+                  "type": "string"
+                },
+                "relay_name": {
+                  "type": "string"
+                },
+                "routes": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                  }
+                },
+                "created_at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "virtual_key_id",
+                "relay_name"
+              ]
+            }
+          },
           "relay_grants": {
             "type": "array",
-            "description": "Relays this key may call, one by one. With no grants, the key may call no relay.",
+            "deprecated": true,
+            "description": "Deprecated: use relay_configs. The relays this key may call on every route; a relay granted on only some routes is left out.",
             "items": {
               "type": "object",
               "properties": {
@@ -159325,9 +161753,34 @@
             "default": false,
             "description": "When true, this virtual key may use every configured provider. provider_configs remain optional per-provider overrides for budgets, rate limits, model allow/blacklists, and key selection.\n"
           },
+          "relay_configs": {
+            "type": "array",
+            "description": "Relays this key may call and which of their routes; with none, the key may call no relay. Each relay_name must be an existing relay and each route ID one of its routes; an unknown or duplicate name is rejected with 400.",
+            "items": {
+              "type": "object",
+              "required": [
+                "relay_name"
+              ],
+              "properties": {
+                "relay_name": {
+                  "type": "string"
+                },
+                "routes": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                  }
+                }
+              }
+            }
+          },
           "relay_grants": {
             "type": "array",
-            "description": "Relays this key may call, one by one; with no grants, the key may call no relay. Each relay_name must be an existing relay; an unknown or duplicate name is rejected with 400.",
+            "deprecated": true,
+            "description": "Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.",
             "items": {
               "type": "object",
               "required": [
@@ -159576,9 +162029,34 @@
             "type": "boolean",
             "description": "When true, this virtual key may use every configured provider. provider_configs remain optional per-provider overrides. Omit to leave the current setting unchanged.\n"
           },
+          "relay_configs": {
+            "type": "array",
+            "description": "Replaces the key's relay access. Omit to leave it unchanged; [] clears it. Each relay_name must be an existing relay and each route ID one of its routes; an unknown or duplicate name is rejected with 400.",
+            "items": {
+              "type": "object",
+              "required": [
+                "relay_name"
+              ],
+              "properties": {
+                "relay_name": {
+                  "type": "string"
+                },
+                "routes": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                  }
+                }
+              }
+            }
+          },
           "relay_grants": {
             "type": "array",
-            "description": "Replaces the key's relay grants. Omit to leave them unchanged; [] clears them. Each relay_name must be an existing relay; an unknown or duplicate name is rejected with 400.",
+            "deprecated": true,
+            "description": "Deprecated: use relay_configs. Replaces the key's relay access with each named relay on every route; ignored when relay_configs is sent.",
             "items": {
               "type": "object",
               "required": [
@@ -164723,6 +167201,16 @@
             "type": "number",
             "minimum": 0
           },
+          "output_cost_per_avatar_second": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Rate per billable second a realtime avatar runs."
+          },
+          "output_cost_per_custom_avatar_second": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Rate per billable second a custom avatar runs. Falls back to output_cost_per_avatar_second when unset."
+          },
           "output_cost_per_video_per_second_480p": {
             "type": "number",
             "minimum": 0,
@@ -167382,6 +169870,41 @@
                       "enum": [
                         "blocked",
                         "detected"
+                      ]
+                    }
+                  },
+                  "guardrail_actions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "blocked",
+                        "redacted",
+                        "detected",
+                        "monitored"
+                      ]
+                    },
+                    "description": "What a guardrail did on one recorded match; the guardrail rule, profile and phase filters must hold on that same match"
+                  },
+                  "guardrail_rule_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "guardrail_profile_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "guardrail_phases": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "input",
+                        "output"
                       ]
                     }
                   },
@@ -170557,8 +173080,13 @@
       },
       "RelayRouteConfig": {
         "type": "object",
-        "description": "One upstream operation. The most specific matching route wins, and listed order only breaks ties. Without `skip_route_check`, a request matching no route is refused with 404.\n",
+        "description": "One upstream operation. The most specific matching route wins, and routes of equal rank keep the order they were first added in. Without `skip_route_check`, a request matching no route is refused with 404.\n",
         "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "description": "Stable route ID (a lowercase UUID) that relay_configs name. On update, send a route's ID back to keep it; a route sent without one keeps the ID of the stored route with the same method, path and headers, or gets a new ID when none matches. An ID that is not one of the relay's routes is rejected with 400.\n"
+          },
           "method": {
             "type": "string",
             "enum": [

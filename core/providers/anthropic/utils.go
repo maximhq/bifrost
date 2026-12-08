@@ -1489,6 +1489,13 @@ func isFable52(model string) bool {
 	return strings.Contains(m, "fable") && (strings.Contains(m, "5-2") || strings.Contains(m, "5.2"))
 }
 
+// SupportsNativeSafeguards checks the serving surface and its model capability.
+func SupportsNativeSafeguards(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) bool {
+	model = schemas.ResolveCanonicalModel(ctx, model)
+	base := schemas.ResolveBaseProvider(ctx, provider)
+	return ProviderFeatures[base].Safeguards && schemas.ResolveModelCaps(provider, model).SupportsSafeguards(DefaultSupportsSafeguards(base, model))
+}
+
 // DefaultSupportsSafeguards is the name-detection fallback for the Claude Code
 // auto-mode server-side classifier (`safeguards` request field), gated on the
 // (provider, model) pair. It answers "would this pair accept the field on the

@@ -640,10 +640,9 @@ func TestConverseStreamRequiresMessageStop(t *testing.T) {
 					if len(testCase.payloads) > 0 {
 						assert.NotNil(t, streamError.ExtraFields.RawResponse)
 					}
-					if testCase.name == "usage_without_stop" {
-						require.NotNil(t, streamError.ExtraFields.BilledUsage)
-						assert.Equal(t, 2, streamError.ExtraFields.BilledUsage.TotalTokens)
-					}
+					// A stream Bedrock ends before messageStop is a failed turn: usage it
+					// reported earlier is not billed.
+					assert.Nil(t, streamError.ExtraFields.BilledUsage)
 				} else {
 					assert.Nil(t, streamError)
 				}

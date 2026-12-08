@@ -705,6 +705,7 @@ func (r *codexRelay) startTurn(frame []byte) error {
 	req := &schemas.BifrostRequest{RequestType: schemas.PassthroughStreamRequest, PassthroughRequest: passthroughReq}
 	h := r.handler
 	applyRealtimeRawStorageContext(turnCtx, h.client.ComputeRawStorageForProvider(turnCtx, schemas.OpenAI))
+	applyRealtimeRawModeContext(turnCtx, h.client.RawErrorsOnlyForProvider(schemas.OpenAI))
 	h.client.RunPreRequestHooks(turnCtx, req)
 	hooks, preErr := h.client.RunStreamPreHooks(turnCtx, req)
 	if preErr != nil {

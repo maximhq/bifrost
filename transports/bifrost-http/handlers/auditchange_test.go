@@ -142,6 +142,46 @@ func TestAuditChange_VirtualKeyUpdate(t *testing.T) {
 	requireNoSecret(t, change, value)
 }
 
+// reloadFailingAuditGovernanceManager fails ReloadVirtualKey once failReload is set.
+type reloadFailingAuditGovernanceManager struct {
+	auditTestGovernanceManager
+	failReload *bool
+}
+
+// ReloadVirtualKey fails after the test sets failReload, as a lost in-memory reload would.
+func (m reloadFailingAuditGovernanceManager) ReloadVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+	if *m.failReload {
+		return nil, errors.New("reload failed")
+	}
+	return m.auditTestGovernanceManager.ReloadVirtualKey(ctx, id)
+}
+
+// TestAuditChange_VirtualKeyUpdateRecordedWhenReloadFails pins that a committed key update is
+// audited even when the in-memory reload after it fails and the handler answers 500.
+func TestAuditChange_VirtualKeyUpdateRecordedWhenReloadFails(t *testing.T) {
+	h, store := newAuditVKHandler(t)
+	_, vkID, _ := createAuditVK(t, h, store)
+	failReload := true
+	h.governanceManager = reloadFailingAuditGovernanceManager{auditTestGovernanceManager: h.governanceManager.(auditTestGovernanceManager), failReload: &failReload}
+
+	ctx := newTestRequestCtx(`{"description":"second"}`)
+	ctx.SetUserValue("vk_id", vkID)
+	h.updateVirtualKey(ctx)
+	if code := ctx.Response.StatusCode(); code != fasthttp.StatusInternalServerError {
+		t.Fatalf("expected 500 from the reload, got %d: %s", code, ctx.Response.Body())
+	}
+	change := requireSingleAuditChange(t, ctx, "virtual_key.updated")
+	var after struct {
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(change.After, &after); err != nil {
+		t.Fatalf("decode after: %v", err)
+	}
+	if after.Description != "second" {
+		t.Fatalf("after snapshot got description %q, want the saved second", after.Description)
+	}
+}
+
 func TestAuditChange_VirtualKeyUpdateRejectedRecordsNothing(t *testing.T) {
 	h, store := newAuditVKHandler(t)
 	_, vkID, _ := createAuditVK(t, h, store)

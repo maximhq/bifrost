@@ -14,6 +14,20 @@ This is NOT the Go test harness in `core/internal/llmtests/` (that one is run vi
 `make test-core PROVIDER=...`). If the user seems to want Go-level scenario tests,
 confirm before proceeding.
 
+Relay changes (`/relay/{name}/{path}`, `/api/relays`, `/api/relay-logs`) do not go in
+`provider-harness.json`. Their cases live in the generated relay harness: add an `item({...})`
+to the topic module in `tests/e2e/api/runners/relay-harness/` (or a row to a table in
+`runners/lib/relay-harness.mjs`), follow the folder's existing cases for the request id,
+fixture checks and status tags, and validate with:
+
+```bash
+node tests/e2e/api/runners/build-relay-harness.mjs --out /tmp/relay-harness.json
+node tests/e2e/api/runners/lib/relay-harness.test.mjs
+```
+
+The live command is `make run-relay-harness-test [FOLDER="<folder>"]`. It boots its own
+gateway and the local relay fixture and calls no third party, so it costs nothing.
+
 ## Step 1 - Resolve the reference
 
 The argument may be a PR number, an issue number, or a GitHub URL.

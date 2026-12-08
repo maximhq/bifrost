@@ -4,9 +4,21 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.52
+**Latest Version:** 2.1.53
 
 ## Changelog
+
+### 2.1.53
+
+- Added `relay_configs` (`relay_configs`) to `bifrost.governance.virtualKeys[]`, `bifrost.governance.projects[]` and `bifrost.accessProfiles[]` to grant relays per route.
+- Added `bifrost.relays[].routes[].id` (`relays[].routes[].id`) to pin a route ID that `relay_configs` can reference.
+- Deprecated `relay_grants` on virtual keys, projects and access profiles in favour of `relay_configs`, which takes precedence when both are set.
+- Added `raw_request_response_mode` (`all` or `errors_only`) to `bifrost.providers.<name>` and `bifrost.governance.providers[]` (`raw_request_response_mode`).
+- Added `storage.logsStore.objectStorage.id` (`logs_store.object_storage.id`) and `storage.logsStore.objectStoragePeers` (`logs_store.object_storage_peers`) for read-only object stores of other regions. The chart refuses peers without `objectStorage.enabled` and an `id`.
+- Added `bifrost.warp.virtualKeyId` (`warp.virtual_key_id`) for the virtual key Warp uses when the caller has no user identity.
+- Added `bifrost.client.objectStorageTags` (`client.object_storage_tags`) to tag log objects in object storage per table, at most 10 per table.
+- Added `bifrost.client.mcpOAuthClientName`, `mcpOAuthClientUri` and `mcpOAuthLogoUri` (`client.mcp_oauth_client_name`, `mcp_oauth_client_uri`, `mcp_oauth_logo_uri`) for the client details sent to upstream MCP authorization servers.
+- Added `rbac.licenseCheck.create` (default `true`), which renders a ClusterRole and ClusterRoleBinding granting `get` on the `kube-system` namespace and OpenShift `clusterversions/version`. These are the chart's first cluster-scoped objects; set it to `false` if the account running `helm upgrade` cannot create them.
 
 ### 2.1.52
 

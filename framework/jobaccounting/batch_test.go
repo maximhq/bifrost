@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
@@ -102,7 +103,8 @@ func (s *fakeAccountingStore) GetProviderJob(ctx context.Context, jobID string) 
 	}
 	job, ok := s.jobs[jobID]
 	if !ok {
-		return nil, errors.New("missing batch job")
+		// The config store answers a missing row with ErrNotFound.
+		return nil, fmt.Errorf("missing batch job: %w", configstore.ErrNotFound)
 	}
 	copied := *job
 	return &copied, nil
@@ -244,6 +246,10 @@ func (s *fakeAccountingStore) MarkProviderJobUnpriceable(ctx context.Context, id
 }
 
 func (s *fakeAccountingStore) FailProviderJob(ctx context.Context, id, runnerID string, err error) error {
+	// A database call on a dead context fails, as the real one does.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	// Fenced on runnerID like the real finishProviderJob: a stale runner must not be
 	// able to release another runner's live claim.
 	entry, ownErr := s.ownedJob(id, runnerID)
@@ -792,6 +798,49 @@ func TestAccountBatchResults_RetryAfterCompleteFailureDoesNotReportGovernanceTwi
 	require.Len(t, reporter.reports, 1)
 }
 
+// cancelingUsageReporter ends the settle's context mid-report, as the inline settle timeout does.
+type cancelingUsageReporter struct {
+	cancel context.CancelFunc
+}
+
+// ReportUsage cancels the settle's context and fails with its error.
+func (r *cancelingUsageReporter) ReportUsage(ctx context.Context, report UsageReport) error {
+	r.cancel()
+	return ctx.Err()
+}
+
+// A settle whose context ends mid-way still releases its claim, so the next attempt retries
+// at once instead of waiting out the claim TTL.
+func TestAccountBatchResults_ReleasesClaimAfterContextEnds(t *testing.T) {
+	store := newFakeAccountingStore()
+	ctx, cancel := context.WithCancel(context.Background())
+	req := JobRequest{
+		ClaimedBy:     "test-node",
+		Provider:      schemas.OpenAI,
+		ProviderJobID: "batch_canceled",
+		FallbackModel: "gpt-4o-mini",
+		UsageReporter: &cancelingUsageReporter{cancel: cancel},
+		Payload: BatchPayload{
+			Results: []schemas.BatchResultItem{openAIResult(200, "gpt-4o-mini", 18, 9)},
+		},
+	}
+
+	_, err := AccountBatchResults(ctx, store, store, fakePricing{}, req)
+	require.ErrorIs(t, err, context.Canceled)
+	job := store.jobs[cstables.ProviderJobID(cstables.ProviderJobKindBatch, string(schemas.OpenAI), "batch_canceled")]
+	require.NotNil(t, job)
+	assert.Equal(t, cstables.ProviderJobAccountingStatusError, job.AccountingStatus, "the claim is released, not left processing")
+	assert.Nil(t, job.RunnerID)
+
+	reporter := &fakeUsageReporter{}
+	req.UsageReporter = reporter
+	summary, err := AccountBatchResults(context.Background(), store, store, fakePricing{}, req)
+	require.NoError(t, err)
+	require.NotNil(t, summary)
+	assert.True(t, summary.Accounted, "the retry claims the job straight away")
+	require.Len(t, reporter.reports, 1)
+}
+
 func TestAccountBatchResults_RecordsPartialPricingMetadata(t *testing.T) {
 	store := newFakeAccountingStore()
 	reporter := &fakeUsageReporter{}
@@ -1278,6 +1327,40 @@ func TestSweeper_SettlementFailureHitsPollAttemptCap(t *testing.T) {
 	assert.Equal(t, cstables.ProviderJobAccountingStatusUnpriceable, updated.AccountingStatus)
 	require.NotNil(t, updated.UnpriceableReason)
 	assert.Equal(t, UnpriceableReasonMaxPollAttempts, *updated.UnpriceableReason)
+}
+
+// A write-off that cannot save its marker releases its claim, so the next sweep retries at once.
+func TestSweeper_FailedWriteOffReleasesClaim(t *testing.T) {
+	store := newFakeAccountingStore()
+	store.failCompleteAlways = true
+	store.failUnpriceable = true
+	now := time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC)
+	jobID := cstables.ProviderJobID(cstables.ProviderJobKindBatch, string(schemas.OpenAI), "batch_writeoff")
+	job := &cstables.TableProviderJob{
+		ID:               jobID,
+		Provider:         string(schemas.OpenAI),
+		JobID:            "batch_writeoff",
+		Model:            "gpt-4o-mini",
+		AccountingStatus: cstables.ProviderJobAccountingStatusPending,
+		PollAttempts:     MaxPollAttempts - 1,
+		NextCheckAt:      &now,
+	}
+	require.NoError(t, store.UpsertProviderJob(context.Background(), job))
+	fetcher := &fakeBatchResultFetcher{
+		retrieveResp: &schemas.BifrostBatchRetrieveResponse{ID: "batch_writeoff", Status: schemas.BatchStatusCompleted},
+		resultsResp: &schemas.BifrostBatchResultsResponse{
+			BatchID: "batch_writeoff",
+			Results: []schemas.BatchResultItem{openAIResult(200, "gpt-4o-mini", 18, 9)},
+		},
+	}
+	sweeper := NewBatchSweeper(store, store, fakePricing{}, fetcher, nil, nil, SweeperConfig{Interval: time.Minute, Limit: 10})
+
+	sweeper.sweepJob(context.Background(), job, now)
+
+	updated := store.jobs[jobID]
+	require.NotNil(t, updated)
+	assert.NotEqual(t, cstables.ProviderJobAccountingStatusProcessing, updated.AccountingStatus, "the claim is released, not left processing")
+	assert.Nil(t, updated.RunnerID)
 }
 
 func openAIResult(status int, model string, promptTokens int, completionTokens int) schemas.BatchResultItem {
