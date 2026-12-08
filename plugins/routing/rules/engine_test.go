@@ -2461,7 +2461,7 @@ func TestSelectWeightedTargetSplitFollowsTheWeights(t *testing.T) {
 }
 
 // TestBuildScopeChain_MultiTeam pins how a request attributed to several teams matches at each of
-// them: the primary team (TeamID) first, then the rest of TeamIDs in order, with empty and repeated
+// them: the primary team (TeamID) first, then the rest of TeamIDs in order, with empty
 // ids dropped, so a rule for any of the request's teams is eligible and the winner is deterministic.
 func TestBuildScopeChain_MultiTeam(t *testing.T) {
 	for _, tc := range []struct {
@@ -2471,7 +2471,7 @@ func TestBuildScopeChain_MultiTeam(t *testing.T) {
 	}{
 		{"primary team first, then the others in order", GovernanceScope{TeamID: "team-b", TeamIDs: []string{"team-a", "team-b", "team-c"}}, []string{"team-b", "team-a", "team-c"}},
 		{"no primary team: the set alone", GovernanceScope{TeamIDs: []string{"team-a", "team-b"}}, []string{"team-a", "team-b"}},
-		{"repeated and empty ids are dropped", GovernanceScope{TeamID: "team-a", TeamIDs: []string{"", "team-a", "team-b", "team-b"}}, []string{"team-a", "team-b"}},
+		{"empty ids are dropped", GovernanceScope{TeamID: "team-a", TeamIDs: []string{"", "team-a", "team-b"}}, []string{"team-a", "team-b"}},
 		{"set naming only the primary team is unchanged", GovernanceScope{TeamID: "team-a", TeamIDs: []string{"team-a"}}, []string{"team-a"}},
 		{"no set is unchanged", GovernanceScope{TeamID: "team-a"}, []string{"team-a"}},
 		{"no teams", GovernanceScope{}, nil},

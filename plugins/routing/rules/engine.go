@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -429,8 +428,8 @@ func buildScopeChain(scope GovernanceScope) []ScopeLevel {
 	appendScope("virtual_key", scope.VirtualKeyID)
 	appendScope("user", scope.UserID)
 	appendScope("team", scope.TeamID)
-	for i, id := range scope.TeamIDs {
-		if id == scope.TeamID || slices.Contains(scope.TeamIDs[:i], id) {
+	for _, id := range scope.TeamIDs {
+		if id == scope.TeamID {
 			continue
 		}
 		appendScope("team", id)
