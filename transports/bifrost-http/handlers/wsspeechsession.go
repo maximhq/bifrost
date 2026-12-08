@@ -161,7 +161,7 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 	defer func() {
 		chars := 0
 		if run != nil {
-			chars = int(run.chars.Load())
+			chars = run.billedCharacters()
 			if failure == nil {
 				failure = run.failure
 			}
@@ -402,7 +402,7 @@ func (r *speechSessionRun) relayClient() error {
 		}
 		switch event.Type {
 		case schemas.SpeechSessionEventText:
-			// Only text the session accepted is counted, since only that is billed.
+			// Providers without an upstream meter bill the text the session accepted.
 			if err = r.speech.SendText(event.Text); err == nil {
 				r.chars.Add(int64(utf8.RuneCountInString(event.Text)))
 				r.text.add(event.Text)
@@ -422,12 +422,22 @@ func (r *speechSessionRun) relayClient() error {
 	}
 }
 
+func (r *speechSessionRun) billedCharacters() int {
+	if meter, ok := r.speech.(schemas.SpeechSessionInputMeter); ok {
+		return meter.SubmittedCharacters()
+	}
+	return int(r.chars.Load())
+}
+
 // relayEvents forwards the provider session's events to the client until the session is over: its
 // last event, speech.audio.done, carries the characters sent, and its events closing ends it too.
 func (r *speechSessionRun) relayEvents() error {
 	for event := range r.speech.Events() {
 		if event.Type == schemas.SpeechSessionEventAudioDone {
-			event.Usage = &schemas.SpeechUsage{InputChars: int(r.chars.Load())}
+			if event.Usage == nil {
+				event.Usage = &schemas.SpeechUsage{}
+			}
+			event.Usage.InputChars = r.billedCharacters()
 		}
 		if err := r.write(event); err != nil {
 			return err
