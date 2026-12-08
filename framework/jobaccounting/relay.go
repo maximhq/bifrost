@@ -44,10 +44,9 @@ func init() { RegisterLogNamespace(ProviderJobKindRelay, endpointJobLogNamespace
 // relayPollFallback spaces polls for a job whose snapshot cannot be read.
 const relayPollFallback = time.Minute
 
-// RelayJobPoller sends a job poll with the endpoint's credential. *relay.Manager
-// satisfies it.
+// RelayJobPoller sends a job poll with the relay's credential. The Bifrost client satisfies it.
 type RelayJobPoller interface {
-	PollJob(ctx *schemas.BifrostContext, endpointName string, poll relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError)
+	PollRelayJob(ctx *schemas.BifrostContext, relayName string, poll relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError)
 }
 
 // RelayJobLogStore writes the settlement row and reads it back. logstore.LogStore satisfies it.
@@ -365,7 +364,7 @@ func (s *RelaySettler) Poll(ctx context.Context, listed *cstables.TableProviderJ
 	pollCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	defer pollCtx.Cancel()
 	upstreamID := schemas.RelayUpstreamJobID(job.JobID)
-	resp, bErr := s.poller.PollJob(pollCtx, job.Provider, snap.PollRequest(upstreamID))
+	resp, bErr := s.poller.PollRelayJob(pollCtx, job.Provider, snap.PollRequest(upstreamID))
 	// A relay that is not loaded refuses the poll locally; anything else reached the upstream.
 	if bErr == nil || bErr.Error == nil || !errors.Is(bErr.Error.Error, relay.ErrRelayNotFound) {
 		s.countPoll(ctx, &job)

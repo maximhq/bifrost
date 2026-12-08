@@ -57,6 +57,16 @@ func (baseAccount *BaseAccount) GetConfigForMCPClientByName(string) (*schemas.MC
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (baseAccount *BaseAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (baseAccount *BaseAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
 // TestJsonParserPluginEndToEnd tests the integration of the JSON parser plugin with Bifrost.
 // It performs the following steps:
 // 1. Initializes the JSON parser plugin with AllRequests usage

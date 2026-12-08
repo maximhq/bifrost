@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -196,6 +197,31 @@ func (w deleteContractWebhooks) RemoveWebhookEndpoint(ctx context.Context, id st
 	return w.e.refresh(ctx, removeRef(livestore.KindWebhookEndpoint, id))
 }
 
+// deleteContractRelays is the relay manager of the relay delete route.
+type deleteContractRelays struct {
+	e *deleteContractEnv
+}
+
+// ValidateRelay is not reached by a delete.
+func (deleteContractRelays) ValidateRelay(*schemas.RelayConfig) error {
+	return errors.New("not reached by a delete")
+}
+
+// ReloadRelay is not reached by a delete.
+func (deleteContractRelays) ReloadRelay(context.Context, string, ...livestore.RefreshOption) error {
+	return errors.New("not reached by a delete")
+}
+
+// ServeRelay is not reached by a delete.
+func (deleteContractRelays) ServeRelay(*schemas.BifrostContext, relay.Request) (*relay.Result, *schemas.BifrostError) {
+	return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "not reached by a delete"}}
+}
+
+// RemoveRelay drops the relay; the keys that granted it are re-read through the grant link.
+func (r deleteContractRelays) RemoveRelay(ctx context.Context, name string) error {
+	return r.e.refresh(ctx, removeRef(livestore.KindRelay, name))
+}
+
 // deleteContractPrompts is the prompt manager of the folder and prompt version delete routes.
 type deleteContractPrompts struct {
 	e *deleteContractEnv
@@ -237,6 +263,7 @@ type deleteContractRoute struct {
 	name  string
 	noun  string // the change SendReloadFailure names
 	event string // the audit event the delete records
+	ok    int    // the status a successful delete answers; 200 when unset
 	// seed commits the row the route deletes and any record naming it, before the live store loads.
 	seed func(t *testing.T, ctx context.Context, store configstore.ConfigStore)
 	// call runs the route against the seeded row.
@@ -643,6 +670,35 @@ func deleteContractRoutes() []deleteContractRoute {
 				require.NoError(t, e.store.DeletePromptVersion(context.Background(), 2))
 			},
 		},
+		{
+			name: "relay", noun: "Relay deleted", event: "relay.deleted", ok: fasthttp.StatusNoContent,
+			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{
+					Name: "relay-del", BaseURL: "https://relay.example.com", Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
+					Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-relay")},
+				}, ""))
+				require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+					ID: "vk-relay", Name: "vk-relay", Value: *schemas.NewSecretVar("sk-bf-vk-relay"), IsActive: schemas.Ptr(true),
+					RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-relay", RelayName: "relay-del"}},
+				}))
+			},
+			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue("name", "relay-del")
+				(&RelaysHandler{manager: deleteContractRelays{e: e}, config: e.config}).delete(ctx)
+			},
+			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.Relays.Get("relay-del"); return ok },
+			names: func(e *deleteContractEnv) bool {
+				vk, ok := e.live.Collections.VirtualKeys.Get("vk-relay")
+				return ok && slices.Contains(registry.GrantedRelays(vk.Grants), "relay-del")
+			},
+			stored: func(t *testing.T, e *deleteContractEnv) bool {
+				_, err := e.store.GetRelay(context.Background(), "relay-del")
+				return exists(err)
+			},
+			drop: func(t *testing.T, e *deleteContractEnv) {
+				require.NoError(t, e.store.DeleteRelay(context.Background(), "relay-del"))
+			},
+		},
 	}
 }
 
@@ -663,7 +719,11 @@ func TestDeleteRoutesFollowTheDeleteRule(t *testing.T) {
 			ctx := newTestRequestCtx("")
 			route.call(t, e, ctx)
 
-			requireStatus(t, ctx, fasthttp.StatusOK)
+			want := fasthttp.StatusOK
+			if route.ok != 0 {
+				want = route.ok
+			}
+			requireStatus(t, ctx, want)
 			requireSingleAuditChange(t, ctx, route.event)
 			require.False(t, route.stored(t, e), "the row is deleted")
 			require.False(t, route.held(e), "the record leaves memory")

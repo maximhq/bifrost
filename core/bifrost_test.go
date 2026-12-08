@@ -1146,6 +1146,16 @@ func (ma *MockAccount) GetConfigForMCPClientByName(name string) (*schemas.MCPCli
 	return nil, fmt.Errorf("MCP client %s not configured", name)
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (ma *MockAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (ma *MockAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
 func (ma *MockAccount) GetKeysForProvider(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error) {
 	counter, _ := ma.keyLookups.LoadOrStore(provider, &atomic.Int64{})
 	counter.(*atomic.Int64).Add(1)

@@ -1627,4 +1627,15 @@ type Account interface {
 	// same value GetConfigForMCPClient returns and under the same rules: kept without copying,
 	// never edited in place. Bifrost resolves a tool call's client by name with it.
 	GetConfigForMCPClientByName(name string) (*MCPClientConfig, error)
+
+	// GetConfiguredRelays returns the names of the relays configured in the account. The relay
+	// runtime serves them when it is built and after the global proxy changes.
+	GetConfiguredRelays() ([]string, error)
+
+	// GetConfigForRelay returns the configuration of the relay with this name, under the rules
+	// GetConfigForMCPClient follows: the relay runtime keeps the returned value without copying
+	// it, so it must never be edited in place. To change a relay, serve the changed configuration
+	// as a new value, then tell the runtime to rebuild it. An account with no such relay returns an
+	// error or nil, and the runtime serves none under that name.
+	GetConfigForRelay(name string) (*RelayConfig, error)
 }

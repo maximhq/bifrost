@@ -2,6 +2,7 @@ package schemas
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -277,6 +278,22 @@ func (r RelayRouteConfig) EffectiveBodyOverrides(relay map[string]json.RawMessag
 		return r.BodyOverrides
 	}
 	return MergeRelayBodyOverrides(relay, r.BodyOverrides)
+}
+
+// RelaysConfig has Init build the relay runtime over the relays the account serves
+// (GetConfiguredRelays, GetConfigForRelay), reached through the Bifrost relay methods (ServeRelay,
+// ReloadRelay, RemoveRelay, ReloadRelays, ...).
+type RelaysConfig struct {
+	// GlobalProxy returns the proxy a relay with no proxy_config of its own inherits, nil for none.
+	// It is read each time such a relay is built, so a change reaches the relays on their next
+	// rebuild (ReloadRelays). An error refuses those relays rather than letting them connect
+	// directly around a proxy that is on but cannot be read. Nil inherits no proxy.
+	GlobalProxy func() (*ProxyConfig, error)
+	// JobLookup reports whether relayName started a job, open or settled, read by the status check
+	// routeKey names, with this upstream id, so only such a call is relayed free and can settle the
+	// job. A lookup that could not answer returns its error, never a plain false, so a real status
+	// check is not charged or refused over a blip. Nil relays no call as a status check.
+	JobLookup func(ctx context.Context, relayName, routeKey, jobID string) (bool, error)
 }
 
 // RelayConfig is one relay: a raw HTTP relay to a non-LLM API served at
