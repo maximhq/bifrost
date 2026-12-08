@@ -172,6 +172,8 @@ module "aws" {
   domain_name                  = var.domain_name
   certificate_arn              = var.certificate_arn
   create_cluster               = var.create_cluster
+  endpoint_public_access       = var.endpoint_public_access
+  public_access_cidrs          = var.public_access_cidrs
   kubernetes_namespace         = var.kubernetes_namespace
   node_count                   = var.node_count
   node_machine_type            = var.node_machine_type

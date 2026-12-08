@@ -240,3 +240,25 @@ variable "service_type" {
   type        = string
   default     = "ClusterIP"
 }
+
+variable "endpoint_public_access" {
+  description = "Whether the managed EKS cluster's API endpoint is reachable from the internet. Private endpoint access stays on either way; with false, Terraform and kubectl must run from inside the VPC (or a network peered or connected to it). Ignored when create_cluster is false."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "public_access_cidrs" {
+  description = "IPv4 CIDR blocks allowed to reach the managed EKS cluster's public API endpoint. null keeps the EKS default (0.0.0.0/0). Used only when endpoint_public_access is true and create_cluster is true."
+  type        = list(string)
+  default     = null
+  validation {
+    condition = var.public_access_cidrs == null ? true : (
+      length(var.public_access_cidrs) > 0 && alltrue([
+        for c in var.public_access_cidrs :
+        can(regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}$", c)) && try(cidrhost(c, 0) == split("/", c)[0], false)
+      ])
+    )
+    error_message = "public_access_cidrs must be null or a non-empty list of IPv4 network CIDR blocks with a prefix length and no host bits set, such as 203.0.113.0/24 or 198.51.100.7/32."
+  }
+}

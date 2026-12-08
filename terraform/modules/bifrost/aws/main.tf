@@ -398,6 +398,10 @@ module "eks" {
   node_machine_type    = var.node_machine_type
   volume_size_gb       = var.volume_size_gb
 
+  # API endpoint access of a managed cluster
+  endpoint_public_access = var.endpoint_public_access
+  public_access_cidrs    = var.public_access_cidrs
+
   # Features
   create_load_balancer         = var.create_load_balancer
   enable_autoscaling           = var.enable_autoscaling

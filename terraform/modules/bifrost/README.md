@@ -124,6 +124,17 @@ Every aws, gcp and azure target can provision its own PostgreSQL 16 and runtime 
 
 Setting either flag on the generic kubernetes target fails at plan time. The generated setup token is exposed through the `setup_token` output.
 
+### EKS API endpoint access
+
+A cluster the module creates (`create_cluster = true`) keeps its Kubernetes API endpoint public, with private access on, unless you set one of these. With the defaults the cluster is sent public access on, private access on and no CIDR list. With `create_cluster = false` both are accepted and change nothing.
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `endpoint_public_access` | `true` | `false` turns the public API endpoint off. Private access stays on, so the API is then reachable only from inside the VPC: Terraform (which talks to the API through the kubernetes provider) and `kubectl` must run from a host in the VPC or in a network connected to it (VPN, Direct Connect, peering, or AWS CloudShell in VPC mode). Being in the VPC is not enough on its own: the private endpoint admits only what the cluster's security groups allow, which is the EKS cluster security group (it admits its own members, the nodes) and the group the module attaches (it admits only `container_port`). Before turning this off, allow TCP 443 from the runner's security group or its network CIDR to the cluster security group (find it with `aws eks describe-cluster --name <name_prefix>-cluster --query cluster.resourcesVpcConfig.clusterSecurityGroupId`, then add the rule with `aws ec2 authorize-security-group-ingress` or an `aws_vpc_security_group_ingress_rule` in your own configuration), or Terraform and `kubectl` time out. The one-click script runs in regular CloudShell, which is outside the VPC, so leave this on there. |
+| `public_access_cidrs` | `null` | IPv4 CIDR blocks allowed to reach the public endpoint, for example your office or VPN range plus the address Terraform runs from. `null` keeps the EKS default (`0.0.0.0/0`). Ignored when `endpoint_public_access` is `false`. Each entry must be an IPv4 CIDR with a prefix length. |
+
+EKS encrypts Kubernetes Secrets with an AWS owned key from Kubernetes 1.28 on, which is what the module relies on; a customer managed KMS key for secrets encryption is not offered, because it cannot be removed from a cluster once set. The open endpoint and the default encryption are written as accepted findings on `aws_eks_cluster.this` for scanners; the acceptance of the encryption finding covers Kubernetes 1.28 and later only.
+
 > **Preview:** these targets have maintained Terraform implementations and mocked plan tests, but are not continuously deployed to live cloud accounts. Validate the generated plan, networking, IAM, persistence, and rollback in a non-production account before adoption.
 
 ## Configuration Merging
@@ -203,6 +214,8 @@ Test files are in `tests/` and cover all 7 deployment targets:
 | `network_inputs.tftest.hcl` | GCP/Azure: existing VPC and subnets must pair      |
 | `aws_database.tftest.hcl`   | RDS: final snapshot independent of deletion protection |
 | `aws_load_balancer.tftest.hcl` | ECS: ALB security group admits allowed_cidr, tasks admit only the ALB |
+| `aws_eks_endpoint.tftest.hcl` | EKS: API endpoint public by default, restricted CIDRs, public access off, CIDR validation, external cluster untouched |
+| `nested_plan.tftest.hcl` with `nested_plan.test.sh` | Resources planned inside nested modules, read from the plan JSON: the AKS subnet role assignment for every network input shape, and the EKS endpoint inputs passed through the root module |
 | `azure_database.tftest.hcl` | Flexible Server: version, storage tiers, firewall marker, delete lock, Key Vault ACL |
 | `azure_aci_container.tftest.hcl` | ACI: managed env and secure env on the container, registry credentials |
 | `gcp_database.tftest.hcl` | Cloud SQL: TLS-only private IP for GKE, connector for Cloud Run, Secret Manager copies for Cloud Run only |

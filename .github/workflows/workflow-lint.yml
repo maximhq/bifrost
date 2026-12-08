@@ -27,6 +27,7 @@ on:
       - "terraform/examples/*/terraform.tfvars.example"
       - "terraform/examples/*.test.sh"
       - "helm-charts/**"
+      - "terraform/**"
       - ".do/**"
       - "app.json"
       - "heroku.yml"
@@ -254,3 +255,42 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+
+  trivy-acceptances:
+    name: Written misconfiguration acceptances hold under the pinned trivy
+    # Same environment rule as check-egress-allowlist above.
+    environment: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || !contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association)) && 'pr-testing' || 'ci-trusted-branch' }}
+    runs-on: builder-8-32
+    timeout-minutes: 10
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            release-assets.githubusercontent.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      # The scan uses the misconfiguration checks embedded in this release
+      # (--skip-check-update), so after this download it needs no network.
+      - name: Download trivy
+        env:
+          TRIVY_VERSION: "0.77.0"
+          TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/trivy"
+          curl -fsSL -o "${RUNNER_TEMP}/trivy/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  ${RUNNER_TEMP}/trivy/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/trivy/trivy.tar.gz" -C "${RUNNER_TEMP}/trivy" trivy
+          echo "TRIVY=${RUNNER_TEMP}/trivy/trivy" >> "${GITHUB_ENV}"
+
+      - name: Check the misconfiguration acceptances
+        run: bash ./.github/workflows/scripts/trivy-acceptances.test.sh

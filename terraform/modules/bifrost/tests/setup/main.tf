@@ -103,6 +103,10 @@ module "bifrost" {
   node_machine_type    = var.node_machine_type
   volume_size_gb       = var.volume_size_gb
 
+  # AWS EKS API endpoint access
+  endpoint_public_access = var.endpoint_public_access
+  public_access_cidrs    = var.public_access_cidrs
+
   # Cloud-specific
   gcp_project_id            = var.gcp_project_id
   azure_resource_group_name = var.azure_resource_group_name

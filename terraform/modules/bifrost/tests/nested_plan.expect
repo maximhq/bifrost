@@ -26,3 +26,13 @@
 aks_subnet_role_with_module_network | module.aks[0].azurerm_role_assignment.aks_subnet_network_contributor[0] | role_definition_name | "Network Contributor"
 aks_subnet_role_with_existing_network | module.aks[0].azurerm_role_assignment.aks_subnet_network_contributor[0] | scope | "/subscriptions/0/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/shared/subnets/one"
 aks_subnet_role_with_computed_subnet_list | module.bifrost.module.aks[0].azurerm_role_assignment.aks_subnet_network_contributor[0] | scope | <unknown>
+
+# The root module passes the EKS API endpoint inputs down to the cluster.
+root_eks_endpoint_inputs_omitted | module.aws[0].module.eks[0].aws_eks_cluster.this[0] | vpc_config.0.endpoint_public_access | true
+root_eks_endpoint_inputs_omitted | module.aws[0].module.eks[0].aws_eks_cluster.this[0] | vpc_config.0.endpoint_private_access | true
+root_eks_endpoint_inputs_omitted | module.aws[0].module.eks[0].aws_eks_cluster.this[0] | vpc_config.0.public_access_cidrs | <unknown>
+root_eks_endpoint_public_off | module.aws[0].module.eks[0].aws_eks_cluster.this[0] | vpc_config.0.endpoint_public_access | false
+root_eks_endpoint_public_off | module.aws[0].module.eks[0].aws_eks_cluster.this[0] | vpc_config.0.endpoint_private_access | true
+root_eks_endpoint_public_cidrs | module.aws[0].module.eks[0].aws_eks_cluster.this[0] | vpc_config.0.endpoint_public_access | true
+root_eks_endpoint_public_cidrs | module.aws[0].module.eks[0].aws_eks_cluster.this[0] | vpc_config.0.public_access_cidrs | ["203.0.113.0/24", "198.51.100.7/32"]
+root_eks_endpoint_rejects_host_bits | - | - | <validation only>
