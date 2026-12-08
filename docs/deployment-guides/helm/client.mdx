@@ -352,7 +352,7 @@ bifrost:
 
 Adding an origin does not grant private-network access, and adding a host to the network allowlist does not approve a different runtime origin. If the card or OAuth server is also private, include its destination in `a2aPrivateAllowlist` too. See [Agent Gateway authentication](/features/agent-gateway/authentication#additional-agent-endpoints) for credentials and TLS examples.
 
-Agent entries use the config.json field names unchanged, including `credential_origins`, `allowed_caller_headers`, `denied_caller_headers` and `runtime_auth.token_exchange`; the client value uses the chart's camelCase name.
+Agent entries use the config.json field names unchanged, including `credential_origins`, `allowed_caller_headers`, `denied_caller_headers`, `runtime_auth.token_exchange` and `runtime_auth.per_user_oauth`; the client value uses the chart's camelCase name.
 
 On Bifrost Enterprise, an agent can call its upstream as each caller with `runtime_auth.type: token_exchange`. The `token_exchange` block takes the same fields as an MCP client's, in their config.json (snake_case) names:
 
@@ -381,4 +381,23 @@ bifrost:
         - idp.internal
 ```
 
-See [Agent Gateway token exchange](/features/agent-gateway/authentication#call-the-agent-as-the-caller-token-exchange). Registrations are reconciled at startup. See [source-of-truth behavior](/deployment-guides/config-json/source-of-truth) before managing the same agent through Helm and the dashboard.
+See [Agent Gateway token exchange](/features/agent-gateway/authentication#call-the-agent-as-the-caller-token-exchange).
+
+With `runtime_auth.type: per_user_oauth`, each caller signs in once at the agent's own authorization server and Bifrost sends the agent that caller's token. The `per_user_oauth` block is optional; leave out `client_id` to let Bifrost register itself at the first sign-in. Callers are sent back to `<a2aExternalClientUrl>/api/oauth/callback`, so set `bifrost.client.a2aExternalClientUrl`, including any `server.base_path` prefix:
+
+```yaml
+bifrost:
+  client:
+    a2aExternalClientUrl: https://bifrost.example.com
+  agents:
+    - name: travel-agent
+      agent_card_url: https://travel.example.com/.well-known/agent-card.json
+      runtime_auth:
+        type: per_user_oauth
+        per_user_oauth:
+          authorization_server_metadata_url: https://auth.travel.example.com/.well-known/oauth-authorization-server
+          scopes:
+            - trips.read
+```
+
+`discovery_auth` does not accept `per_user_oauth`, and the chart refuses `forward_accepted_credential_overrides_auth: true` with it, with `client_secret` but no `client_id`, and with `use_client_metadata_document: true` together with `client_id`. See [Agent Gateway per-user OAuth](/features/agent-gateway/authentication#each-caller-signs-in-per-user-oauth). Registrations are reconciled at startup. See [source-of-truth behavior](/deployment-guides/config-json/source-of-truth) before managing the same agent through Helm and the dashboard.

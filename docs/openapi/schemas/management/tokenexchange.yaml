@@ -133,6 +133,8 @@ TokenExchangeConfig:
         required: [profile]
       then:
         required: [resource_client_id]
+        properties:
+          resource_client_id: {$ref: './mcp.yaml#/MCPSecretSet'}
       description: The id_jag profile redeems the ID-JAG as a client of the upstream authorization server.
     - if:
         not:
@@ -147,6 +149,8 @@ TokenExchangeConfig:
               required: [profile]
       then:
         required: [client_id]
+        properties:
+          client_id: {$ref: './mcp.yaml#/MCPSecretSet'}
       description: |
         client_id is required unless use_idp_credentials is true or the profile
         is id_jag, in which cases the exchange uses the SSO login application's
