@@ -2794,8 +2794,9 @@ agent-oauth-reregister:
   post:
     operationId: agent_oauth_reregister_post
     summary: Re-register an agent's OAuth client
-    description: For a `per_user_oauth` agent, deletes the OAuth client Bifrost prepared at the authorization
-      server and the pending sign-ins, and marks every connection to the agent needs_reauth. The next sign-in
+    description: For a `per_user_oauth` agent, deletes Bifrost's record of the OAuth client it prepared and the
+      pending sign-ins, and marks the agent's active connections needs_reauth. The authorization server keeps
+      the client it registered. The next sign-in
       prepares a client for the gateway's current `a2a_external_client_url`. Use it after that URL or the
       authorization server changes. Disabled agents can be re-registered too.
     tags:

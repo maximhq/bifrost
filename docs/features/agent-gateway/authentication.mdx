@@ -387,6 +387,8 @@ Per-user OAuth is available for request authentication only: card discovery has 
 2. When the card advertises an OAuth authorization-code flow or an OpenID Connect scheme, **Request authentication** selects **OAuth (each caller signs in)** and fills in the authorization server metadata URL, authorization URL, token URL and scopes from the card. Otherwise, turn on **Configure manually** and choose **OAuth (each caller signs in)**.
 3. The form shows the **Redirect URI** and the **Client metadata document** to register Bifrost with. If it warns that the external URL is not set, set **External Client URL** in **Agent Settings** first.
 4. Leave **Client ID** empty to let Bifrost register itself at the authorization server. Enter a client ID, and a client secret for a confidential client, only for a client you registered by hand.
+
+   When the authorization URL and token URL are both filled in, as the card fills them for an OAuth authorization-code scheme, Bifrost discovers nothing else from the authorization server. To let it register itself, also enter the **Registration URL** of a server that supports Dynamic Client Registration, or turn on the client metadata document for a server that accepts it. You can instead clear the authorization or token URL to let Bifrost discover the endpoints.
 5. Save the registration.
 
 <Frame>
@@ -421,7 +423,7 @@ curl -X POST http://localhost:8080/api/agents \
   }'
 ```
 
-Responses mask `client_id` and `client_secret` as `<REDACTED>`. Send a masked value back on an update to keep the stored one. Secrets are encrypted at rest.
+Responses mask `client_id` and `client_secret` as `<REDACTED>`. Send a masked value back on an update to keep the stored one. Secrets are encrypted at rest when `encryption_key` or `BIFROST_ENCRYPTION_KEY` is set.
 </Tab>
 <Tab title="config.json">
 ```json
@@ -484,7 +486,7 @@ bifrost:
 | `authorization_server_metadata_url` | string | Authorization server metadata (RFC 8414) that endpoints left out are read from. A URL in the RFC 8414 or OpenID Connect well-known form must return metadata for the issuer it names. Without it, Bifrost discovers the authorization server from the agent's endpoint (RFC 9728, RFC 8414). |
 | `authorize_url` | string | Authorization endpoint. Overrides the discovered one. |
 | `token_url` | string | Token endpoint. Overrides the discovered one. |
-| `registration_url` | string | Dynamic Client Registration endpoint (RFC 7591). Overrides the discovered one. |
+| `registration_url` | string | Dynamic Client Registration endpoint (RFC 7591). Overrides the discovered one. When `authorize_url` and `token_url` are both set, nothing is discovered: set it for Bifrost to register itself by Dynamic Client Registration, or leave one of those endpoints out. |
 | `client_id` | string | A client registered by hand. Leave empty to let Bifrost register itself. Supports `env.` and `vault.` references. |
 | `client_secret` | string | Secret of a confidential client. Requires `client_id`. Supports `env.` and `vault.` references. |
 | `scopes` | array of strings | Scopes to request. When omitted and the endpoints are discovered, Bifrost requests the scopes the authorization server advertises. |
@@ -599,7 +601,7 @@ Bifrost keeps the client it prepared until a registration write or a re-register
 - **Dashboard**: in the agent's sheet, select **Re-register OAuth client** and confirm.
 - **API**: `POST /api/agents/{name}/oauth/reregister`.
 
-Re-registering deletes the prepared client and the pending sign-ins and marks every connection to the agent `needs_reauth`. The next sign-in prepares a client for the current URL. Until then, a sign-in after the external URL changed fails with `an admin must re-register it`.
+Re-registering deletes Bifrost's record of the prepared client and the pending sign-ins, and marks the agent's active connections `needs_reauth`. The authorization server keeps the client it registered: delete it there yourself if you no longer want it. The next sign-in prepares a client for the current URL. Until then, a sign-in after the external URL changed fails with `an admin must re-register it`.
 
 | Status | Meaning |
 | --- | --- |
@@ -636,6 +638,7 @@ Connecting from the dashboard's **Home** tab before a first call is a Bifrost En
 
 ### Things to know
 
+- **Stored secrets.** The client secret you enter, the client Bifrost prepares and each caller's tokens are encrypted at rest when `encryption_key` or `BIFROST_ENCRYPTION_KEY` is set. Without either, they are stored in plain text.
 - **Authorization server network access.** Metadata discovery, client registration, token and refresh requests follow the MCP **OAuth Private Network Allowlist**, not `a2a_private_allowlist`, the agent's `credential_origins` or its TLS settings. An authorization server on a private address must be in that allowlist, or sign-in cannot start.
 - **Permissions (Enterprise).** Listing connections, connecting and reconnecting need **Agent Gateway** View; re-registering an agent's client needs **Agent Gateway** Update; revoking another user's connection needs **Agent Gateway** Delete. A role sees the connections its data access covers.
 - **Clusters.** Upgrade every node before registering a per-user OAuth agent. A node running an older version does not know the type and fails every call to that agent. Its MCP access reconciles also mark agent connections as needing a new sign-in, which callers then have to do again.
