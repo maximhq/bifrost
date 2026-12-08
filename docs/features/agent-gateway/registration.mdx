@@ -211,7 +211,7 @@ Set `idp_client_id` on the `agents` entry:
 }
 ```
 
-On Helm, set `idp_client_id` on the entry in `bifrost.agents`. A configuration that moves a client ID from one agent to another is applied in a single load, whatever the order of the entries.
+On Helm, set `idp_client_id` on the entry in `bifrost.agents`. A configuration that moves a client ID from one agent to another is applied in a single load, whatever the order of the entries, as long as the agent it moves from releases it in the same configuration, including along a chain (A takes B's ID while B takes C's). A cycle, such as two agents swapping client IDs, is not: each agent in it is logged as `failed to update agent registration` and keeps its stored registration (an agent that is new is not created). Clear one of the links first, load that, then set the new client IDs.
 </Tab>
 </Tabs>
 
