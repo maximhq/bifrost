@@ -228,6 +228,30 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		openaiReq.filterOpenAISpecificParameters(caps)
 		openaiReq.renameAssistantReasoningToAlias()
 		return openaiReq
+	case schemas.Kimi:
+		// Kimi natively supports prediction and prompt_cache_key — the generic filter
+		// strips both, so preserve them.
+		prediction := openaiReq.ChatParameters.Prediction
+		promptCacheKey := openaiReq.ChatParameters.PromptCacheKey
+		openaiReq.filterOpenAISpecificParameters(caps)
+		openaiReq.ChatParameters.Prediction = prediction
+		openaiReq.ChatParameters.PromptCacheKey = promptCacheKey
+		// Reasoning content must be replayed verbatim on K-series assistant turns
+		// (Preserved Thinking), so do NOT strip reasoning here.
+		openaiReq.applyKimiReasoning(capModel)
+		return openaiReq
+	case schemas.Zhipu:
+		openaiReq.filterOpenAISpecificParameters(caps)
+		// GLM-5.2+ and GLM-4.7 (forced thinking) rely on reasoning_content replay for
+		// interleaved/preserved thinking — do NOT strip reasoning here.
+		openaiReq.applyZhipuReasoning(capModel)
+		return openaiReq
+	case schemas.Alibaba:
+		openaiReq.filterOpenAISpecificParameters(caps)
+		// qwen3.8-max (+ hosted deepseek-v4/glm) replay reasoning_content on multi-turn
+		// thinking flows — do NOT strip reasoning here.
+		openaiReq.applyAlibabaReasoning(capModel)
+		return openaiReq
 	case schemas.XAI:
 		openaiReq.filterOpenAISpecificParameters(caps)
 		openaiReq.applyXAICompatibility(caps)
@@ -383,9 +407,14 @@ func (req *OpenAIChatRequest) normalizeReasoningEffort(caps schemas.ModelCaps) {
 		reasoningCopy := *req.ChatParameters.Reasoning
 		req.ChatParameters.Reasoning = &reasoningCopy
 		if req.ChatParameters.Reasoning.Effort != nil {
-			// Native field is provided, use it (and clear max_tokens)
+			// Native field is provided, use it (and clear max_tokens).
+			// DeepSeek documents none/low/high/max plus compatibility aliases;
+			// preserve them rather than clamping onto the generic ladder.
 			effort := *req.ChatParameters.Reasoning.Effort
-			req.ChatParameters.Reasoning.Effort = schemas.Ptr(normalizeReasoningEffort(req.Provider, caps, effort))
+			if req.Provider != schemas.DeepSeek {
+				effort = normalizeReasoningEffort(req.Provider, caps, effort)
+			}
+			req.ChatParameters.Reasoning.Effort = schemas.Ptr(effort)
 			// Clear max_tokens since OpenAI doesn't use it
 			req.ChatParameters.Reasoning.MaxTokens = nil
 		} else if req.ChatParameters.Reasoning.MaxTokens != nil {
@@ -401,9 +430,12 @@ func (req *OpenAIChatRequest) normalizeReasoningEffort(caps schemas.ModelCaps) {
 			req.ChatParameters.Reasoning.MaxTokens = nil
 		}
 		// A model that always reasons rejects "none"; "minimal" normalizes to its lowest level.
-		if e := req.ChatParameters.Reasoning.Effort; e != nil && *e == schemas.ReasoningEffortNone &&
-			!caps.CanDisableReasoning(defaultCanDisableReasoning(caps.Model())) {
-			req.ChatParameters.Reasoning.Effort = schemas.Ptr(caps.NormalizeReasoningEffort(schemas.ReasoningEffortMinimal, defaultEffortControl(req.Provider, caps.Model())))
+		// DeepSeek accepts "none" as a documented value, so leave it untouched there.
+		if req.Provider != schemas.DeepSeek {
+			if e := req.ChatParameters.Reasoning.Effort; e != nil && *e == schemas.ReasoningEffortNone &&
+				!caps.CanDisableReasoning(defaultCanDisableReasoning(caps.Model())) {
+				req.ChatParameters.Reasoning.Effort = schemas.Ptr(caps.NormalizeReasoningEffort(schemas.ReasoningEffortMinimal, defaultEffortControl(req.Provider, caps.Model())))
+			}
 		}
 	}
 }

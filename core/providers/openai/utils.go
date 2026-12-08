@@ -172,6 +172,22 @@ func defaultEffortControl(provider schemas.ModelProvider, model string) *schemas
 	if acceptsMaxEffort(model) || provider == schemas.MiniMax || provider == schemas.Baseten {
 		levels = append(levels, schemas.ReasoningEffortMax)
 	}
+	// GLM-5.3 narrowed reasoning_effort to exactly max/high/low and rejects
+	// every other value on the General API (low is newly added; medium/minimal/
+	// none/xhigh are gone). Publishing the narrowed ladder lets the shared
+	// normalizer clamp wider tiers onto the nearest rung — mirroring Zhipu's
+	// own Coding Plan coercion table: xhigh→max, medium→high, minimal→low —
+	// on every OpenAI-dialect mount (zhipu, zai-style custom providers).
+	// "none" is unranked in the downgrade ladder by design (it disables
+	// reasoning rather than lowering it), so it reaches "low" through Renames,
+	// which is consulted before the ladder. GLM-5.2 keeps the full legacy enum;
+	// the vendor maps the extra tiers itself.
+	if isGLM53OrLater(bareModelLower(model)) {
+		return &schemas.EffortControl{
+			Levels:  []string{schemas.ReasoningEffortLow, schemas.ReasoningEffortHigh, schemas.ReasoningEffortMax},
+			Renames: map[string]string{schemas.ReasoningEffortNone: schemas.ReasoningEffortLow},
+		}
+	}
 	return &schemas.EffortControl{Levels: levels}
 }
 
@@ -207,6 +223,10 @@ func normalizeReasoningEffort(provider schemas.ModelProvider, caps schemas.Model
 // ladder is shared by every OpenAI-dialect provider, so non-OpenAI families
 // supporting the tier are recognised here too — otherwise their "xhigh" is
 // downgraded to "high" before the provider-specific compat pass ever runs.
+// qwen3.8-max's OpenAI-compatible enum tops out at xhigh
+// (none/minimal/low/medium/high/xhigh; the vendor 400'd "max" until ~2026-08-22),
+// so publishing xhigh here lets the shared normalizer clamp a requested "max"
+// down to xhigh instead of forwarding a value the vendor only lately tolerates.
 func acceptsXHighEffort(model string) bool {
 	modelLower := bareModelLower(model)
 	if schemas.SupportsGrokXHighReasoningEffort(modelLower) {
@@ -221,7 +241,8 @@ func acceptsXHighEffort(model string) bool {
 		strings.Contains(modelLower, "gpt-5.4") ||
 		strings.Contains(modelLower, "gpt-5.5") ||
 		strings.Contains(modelLower, "gpt-5.6") ||
-		strings.Contains(modelLower, "gpt-6")
+		strings.Contains(modelLower, "gpt-6") ||
+		strings.Contains(modelLower, "qwen3.8-max")
 }
 
 // defaultReasoningContexts is the name-based fallback for
@@ -271,13 +292,19 @@ func acceptsMinimalEffort(model string) bool {
 	return rest == "" || strings.HasPrefix(rest, "-2")
 }
 
-// acceptsMaxEffort reports models that natively accept "max" effort.
+// acceptsMaxEffort reports models that natively accept "max" effort
+// (e.g. GPT-5.6, DeepSeek V4, GLM-5.2+). qwen3.8-max is NOT here: its
+// OpenAI-compatible enum tops out at xhigh, and the gateway clamps a requested
+// "max" down to xhigh via the ladder published by acceptsXHighEffort.
 func acceptsMaxEffort(model string) bool {
 	modelLower := bareModelLower(model)
 	return strings.Contains(modelLower, "gpt-5.6") ||
 		strings.Contains(modelLower, "gpt-6") ||
 		strings.Contains(modelLower, "deepseek-v4") ||
-		strings.Contains(modelLower, "glm-5.2")
+		isGLM52OrLater(modelLower) ||
+		strings.Contains(modelLower, "kimi-k3") ||
+		// Kimi Code stable aliases for Kimi K3 (k3, k3-256k).
+		modelLower == "k3" || strings.HasPrefix(modelLower, "k3-")
 }
 
 // bareModelLower strips any provider prefix and lowercases, so the effort

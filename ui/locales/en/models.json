@@ -690,6 +690,7 @@
 			"githubEnterpriseHelp": "Leave blank for github.com",
 			"useAnthropicEndpoints": "Use Anthropic Endpoints",
 			"useAnthropicEndpointsHelp": "Routes chat completions and responses requests through Anthropic-compatible endpoints.",
+			"useAnthropicEndpointsCodingPlanRequired": "Requires a GLM Coding Plan base URL (…/api/coding/paas/v4). The Anthropic-compatible endpoint rejects General API keys.",
 			"useOpenaiEndpoints": "Use OpenAI Endpoints",
 			"useOpenaiEndpointsHelp": "Routes requests through Bedrock's OpenAI-compatible endpoints instead of Converse.",
 			"iamRoleInherited": "IAM Role (Inherited)",

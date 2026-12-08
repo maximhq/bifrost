@@ -151,6 +151,9 @@ var AnthropicProviderRequestDefaultsMap = map[schemas.ModelProvider]AnthropicPro
 		InlineURLSources: true,
 	},
 	schemas.DeepSeek: {},
+	schemas.Alibaba:  {},
+	schemas.Kimi:     {},
+	schemas.Zhipu:    {},
 	// Vertex publisher endpoint: model + region in URL, anthropic_version
 	// required, cache_control.scope stripped at marshal time, tool versions
 	// remapped. Betas go in the anthropic-beta header only: Vertex ignores the

@@ -690,6 +690,7 @@
 			"githubEnterpriseHelp": "github.com 請留空",
 			"useAnthropicEndpoints": "使用 Anthropic 端點",
 			"useAnthropicEndpointsHelp": "透過 Anthropic 相容端點路由聊天補全和 Responses 請求。",
+			"useAnthropicEndpointsCodingPlanRequired": "需要 GLM Coding Plan 的基礎 URL（…/api/coding/paas/v4）。Anthropic 相容端點會拒絕通用 API 金鑰。",
 			"useOpenaiEndpoints": "使用 OpenAI 端點",
 			"useOpenaiEndpointsHelp": "透過 Bedrock 的 OpenAI 相容端點而不是 Converse 路由請求。",
 			"iamRoleInherited": "IAM Role（繼承）",
