@@ -48,6 +48,7 @@ export const MATCH_ORDER = [
   // Ahead of openai, which Alchemy rows name in vendor-prefixed model ids like
   // alchemy/openai/whisper-large-v3-turbo and in folder descriptions.
   "alchemy",
+  "gnani",
   "vertex",
   "azure",
   "bedrock_mantle",
