@@ -12,6 +12,44 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 )
 
+func TestGetModelsForProvider_VLLMServedName(t *testing.T) {
+	mc := catalogForTest(t, nil)
+	key := schemas.Key{
+		ID:                "pinned",
+		Models:            schemas.WhiteList{"*"},
+		BlacklistedModels: schemas.BlackList{"blocked"},
+		Aliases: schemas.KeyAliases{
+			"wrong-target": {ModelID: "alias-b"},
+			"blocked":      {ModelID: "alias-a"},
+		},
+		VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "alias-a"},
+	}
+	other := schemas.Key{
+		ID: "other", Models: schemas.WhiteList{"alias-c", "blocked"},
+		VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "alias-c"},
+	}
+	mc.SetKeyConfigForProvider(schemas.VLLM, []schemas.Key{key, other})
+	mc.UpsertLive(schemas.VLLM, key.ID, false, []string{"alias-a"})
+	mc.UpsertLive(schemas.VLLM, key.ID, true, []string{"alias-a", "alias-b"})
+
+	got := mc.GetModelsForProvider(schemas.VLLM)
+	slices.Sort(got)
+	if want := []string{"alias-a", "alias-c"}; !slices.Equal(got, want) {
+		t.Errorf("filtered catalog with wildcard = %v, want %v", got, want)
+	}
+
+	key.Models = schemas.WhiteList{"alias-a", "alias-b", "wrong-target", "blocked"}
+	mc.SetKeyConfigForProvider(schemas.VLLM, []schemas.Key{key, other})
+	got = mc.GetModelsForProvider(schemas.VLLM)
+	slices.Sort(got)
+	if want := []string{"alias-a", "alias-c"}; !slices.Equal(got, want) {
+		t.Errorf("filtered catalog with explicit allowlist = %v, want %v", got, want)
+	}
+	if got, want := mc.GetUnfilteredModelsForProvider(schemas.VLLM), []string{"alias-a", "alias-b"}; !slices.Equal(got, want) {
+		t.Errorf("unfiltered catalog = %v, want %v", got, want)
+	}
+}
+
 func elevenlabsScribeCatalog(tb testing.TB) *ModelCatalog {
 	tb.Helper()
 	path := filepath.Join(tb.TempDir(), "pricing.json")

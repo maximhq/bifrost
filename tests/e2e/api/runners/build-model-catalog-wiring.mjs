@@ -494,12 +494,13 @@ const SCENARIOS = [...PROVIDERS.flatMap(scenariosFor), ...GLOBAL_SCENARIOS];
 function vllmServedNamesScenario() {
   const sid = "vllm-served-names";
   const cleanupName = `cleanup: delete provider [${sid}]`;
-  const key = (modelName) => ({
+  const key = (modelName, options = {}) => ({
     id: keyId(sid, "k1"),
     name: keyName(sid, "k1"),
     models: ["*"],
     weight: 1,
     vllm_key_config: { url: "{{vllm_fixture_url}}", model_name: modelName },
+    ...options,
   });
   const items = [];
   const add = (tag, method, path, body, script, query = []) => {
@@ -528,12 +529,29 @@ function vllmServedNamesScenario() {
   assertNames("configured-name-in-details", ["api", "models", "details"], "models", ["alias-a"]);
   assertNames("configured-name-in-inventory", ["v1", "models"], "data", ["alias-a"]);
   assertNames("unfiltered-names", ["api", "models"], "models", ["alias-a", "alias-b"], true);
-  add("change-served-name", "PUT", ["api", "providers", "vllm", "keys", keyId(sid, "k1")], key("alias-b"),
+  const keyPath = ["api", "providers", "vllm", "keys", keyId(sid, "k1")];
+  add("change-served-name", "PUT", keyPath, key("alias-b", { models: ["alias-a", "alias-b"] }),
     (name) => mutationTest(name, [200], cleanupName));
   assertNames("updated-name-in-catalog", ["api", "models"], "models", ["alias-b"]);
+  assertNames("updated-name-in-details", ["api", "models", "details"], "models", ["alias-b"]);
+  add("allow-only-key-aliases", "PUT", keyPath, key("alias-b", {
+    models: ["exact-b", "case-b", "regex-b", "blocked-b", "wrong-target"],
+    blacklisted_models: ["blocked-b"],
+    aliases: {
+      "exact-b": "alias-b",
+      "Case-B": "alias-b",
+      "regex:^regex-(b)$": "alias-$1",
+      "blocked-b": "alias-b",
+      "wrong-target": "alias-a",
+    },
+  }), (name) => mutationTest(name, [200], cleanupName));
+  // The catalog preserves both the alias spelling and the explicit allowlist spelling.
+  const allowedAliases = ["exact-b", "Case-B", "case-b", "regex-b"];
+  assertNames("key-aliases-in-catalog", ["api", "models"], "models", allowedAliases);
+  assertNames("key-aliases-in-details", ["api", "models", "details"], "models", allowedAliases);
   return {
     name: "vLLM configured served model names (#10831)",
-    description: "The local upstream lists alias-a and alias-b. Wildcard discovery must expose only the key's configured model_name, and refresh after it changes. Explicit unfiltered discovery exposes both names.",
+    description: "The local upstream lists alias-a and alias-b. Filtered discovery follows the configured model_name and alias allow/block lists after key updates. Unfiltered discovery exposes both upstream names.",
     // vLLM is a standard provider only. The runner supplies this URL when it boots a clean gateway.
     event: events(folderPrerequest(["vllm_fixture_url"]), null),
     item: [...items, { name: "Cleanup", item: [item(`catwiring-${sid}-cleanup`, cleanupName,

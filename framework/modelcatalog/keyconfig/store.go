@@ -36,6 +36,8 @@ type KeyEntry struct {
 	Allowed     schemas.WhiteList
 	Blacklisted schemas.BlackList
 	Aliases     schemas.KeyAliases
+
+	vllmModelName string
 }
 
 // AliasOwner identifies which key owns an alias and carries its AliasConfig.
@@ -236,6 +238,23 @@ func (s *Store) BlacklistedFor(provider schemas.ModelProvider) schemas.BlackList
 	return slices.Clone(st.blacklisted)
 }
 
+// FilterVLLMModels narrows the composed catalog in place when an enabled vLLM
+// key pins a served name. One key must satisfy the lists and served-name rule.
+func (s *Store) FilterVLLMModels(models []string) []string {
+	st := s.load(schemas.VLLM)
+	if st == nil || !slices.ContainsFunc(st.entries, func(entry KeyEntry) bool {
+		return entry.Enabled && entry.vllmModelName != "" && !entry.Blacklisted.IsBlockAll()
+	}) {
+		return models
+	}
+	return slices.DeleteFunc(models, func(model string) bool {
+		return !slices.ContainsFunc(st.entries, func(entry KeyEntry) bool {
+			return entry.Enabled && entry.Allowed.IsAllowed(model) && !entry.Blacklisted.IsBlocked(model) &&
+				entry.Aliases.MatchesVLLMServedName(model, entry.vllmModelName)
+		})
+	})
+}
+
 // IsAllowed reports whether at least one enabled key can actually serve the
 // model on this provider — a key whose allow-list permits it and whose
 // blacklist does not block it. Returns false for unknown providers (no state ⇒
@@ -383,12 +402,17 @@ func (s *Store) buildState(provider schemas.ModelProvider, keys []schemas.Key, k
 
 	for _, key := range keys {
 		enabled := key.Enabled == nil || *key.Enabled
+		var vllmModelName string
+		if provider == schemas.VLLM && key.VLLMKeyConfig != nil {
+			vllmModelName = key.VLLMKeyConfig.ModelName
+		}
 		entries = append(entries, KeyEntry{
-			KeyID:       key.ID,
-			Enabled:     enabled,
-			Allowed:     key.Models,
-			Blacklisted: key.BlacklistedModels,
-			Aliases:     key.Aliases,
+			KeyID:         key.ID,
+			Enabled:       enabled,
+			Allowed:       key.Models,
+			Blacklisted:   key.BlacklistedModels,
+			Aliases:       key.Aliases,
+			vllmModelName: vllmModelName,
 		})
 
 		if !enabled || key.BlacklistedModels.IsBlockAll() {

@@ -260,9 +260,8 @@ func TestVLLMConfiguredServedNameListing(t *testing.T) {
 	catalog.SetKeyConfigForProvider(schemas.VLLM, []schemas.Key{key})
 	log := bifrost.NewNoOpLogger()
 	SetLogger(log)
-	config := libtest.FileOnlyGovernance(t, &lib.Config{
-		ClientConfig: &configstore.ClientConfig{}, ModelCatalog: catalog,
-	}, map[schemas.ModelProvider]configstore.ProviderConfig{
+	config := libtest.WithSettings(t, &lib.Config{ModelCatalog: catalog}, libtest.Settings{Client: &configstore.ClientConfig{}})
+	config = libtest.FileOnlyGovernance(t, config, map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.VLLM: {
 			NetworkConfig:            &schemas.NetworkConfig{AllowPrivateNetwork: true},
 			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},

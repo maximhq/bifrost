@@ -140,6 +140,9 @@ func (mc *ModelCatalog) computeModelsForProvider(provider schemas.ModelProvider)
 			out = append(out, m)
 		}
 	}
+	if provider == schemas.VLLM {
+		out = mc.keyconf.FilterVLLMModels(out)
+	}
 	return out
 }
 
