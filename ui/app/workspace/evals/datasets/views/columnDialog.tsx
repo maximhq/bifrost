@@ -89,7 +89,7 @@ export function ColumnDialog({ open, onOpenChange, datasetId, columns, column }:
 					<div className="flex flex-col gap-2">
 						<Label htmlFor="column-type">{t("evals.datasets.columns.type")}</Label>
 						<Select value={type} onValueChange={(value) => setType(value as DatasetColumnType)}>
-							<SelectTrigger id="column-type" data-testid="dataset-column-type-select">
+							<SelectTrigger id="column-type" className="w-full" data-testid="dataset-column-type-select">
 								<SelectValue />
 							</SelectTrigger>
 							<SelectContent>

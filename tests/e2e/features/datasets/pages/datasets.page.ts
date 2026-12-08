@@ -61,11 +61,22 @@ export class DatasetsPage extends BasePage {
     return this.datasetId()
   }
 
+  /** Opens the menu that holds import, export, history and settings. */
+  async openActions(): Promise<void> {
+    await this.page.getByTestId('dataset-actions-btn').click()
+  }
+
+  /** Opens the import dialog from the actions menu. */
+  async openImport(): Promise<void> {
+    await this.openActions()
+    await this.page.getByTestId('dataset-import-btn').click()
+  }
+
   /** Imports CSV text through the import dialog, keeping the suggested column mapping. */
   async importCsv(csv: string): Promise<void> {
     const dialog = this.page.getByTestId('dataset-import-dialog')
     if (!(await dialog.isVisible().catch(() => false))) {
-      await this.page.getByTestId('dataset-import-btn').click()
+      await this.openImport()
     }
     await this.page.getByTestId('dataset-import-file-input').setInputFiles({
       name: 'rows.csv',
