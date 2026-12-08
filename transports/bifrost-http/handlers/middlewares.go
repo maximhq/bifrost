@@ -1644,8 +1644,10 @@ func applyHTTPRequestToCtx(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) b
 	// Apply headers
 	for key, value := range req.Headers {
 		// Set replaces only the first ordinary header value. Remove all original values
-		// only when conversion combined them into a single plugin-visible value.
-		if req.HeaderWasCombined(key) {
+		// only when conversion combined them into a single plugin-visible value. Set on
+		// Cookie adds to the parsed cookies instead of replacing them, so it is always
+		// removed first.
+		if req.HeaderWasCombined(key) || strings.EqualFold(key, fasthttp.HeaderCookie) {
 			ctx.Request.Header.Del(key)
 		}
 		ctx.Request.Header.Set(key, value)
