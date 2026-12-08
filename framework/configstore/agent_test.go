@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -507,6 +509,79 @@ func TestEveryUpstreamAuthSecretIsClonedMaskedAndEncrypted(t *testing.T) {
 	require.NoError(t, err)
 	require.ElementsMatch(t, secrets, secretValues(reflect.ValueOf(got.RuntimeAuth)))
 	require.Equal(t, auth.TokenExchange.Audience, got.RuntimeAuth.TokenExchange.Audience)
+}
+
+// An env or vault secret is stored as its reference alone, with encryption on or
+// off, on create and on update, and a read resolves the reference again.
+func TestUpstreamAuthSecretReferencesAreStoredWithoutTheirValue(t *testing.T) {
+	secrets := map[string]string{
+		"AGENT_REF_HEADER":          "resolved-header-value",
+		"AGENT_REF_CLIENT_ID":       "resolved-exchange-client",
+		"AGENT_REF_CLIENT_SECRET":   "resolved-exchange-secret",
+		"AGENT_REF_RESOURCE_SECRET": "resolved-resource-secret",
+		"AGENT_REF_OAUTH_SECRET":    "resolved-oauth-secret",
+	}
+	for name, value := range secrets {
+		t.Setenv(name, value)
+	}
+	registration := func(name string) *schemas.AgentRegistration {
+		now := time.Now().UTC()
+		return &schemas.AgentRegistration{
+			Name: name, AgentCardURL: "https://example.com", Enabled: true, CreatedAt: now, UpdatedAt: now,
+			DiscoveryAuth: &schemas.UpstreamAuth{
+				Type: schemas.MCPAuthTypeOauth,
+				OAuth: &schemas.UpstreamOAuthConfig{
+					TokenURL: "https://oauth.example/token", ClientID: schemas.NewSecretVar("literal-client"), ClientSecret: schemas.NewSecretVar("env.AGENT_REF_OAUTH_SECRET"),
+				},
+			},
+			RuntimeAuth: &schemas.UpstreamAuth{
+				Type:    schemas.MCPAuthTypeTokenExchange,
+				Headers: map[string]schemas.SecretVar{"X-Agent-Key": *schemas.NewSecretVar("env.AGENT_REF_HEADER")},
+				TokenExchange: &schemas.TokenExchangeConfig{
+					Audience:             "api://agent",
+					ClientID:             schemas.NewSecretVar("env.AGENT_REF_CLIENT_ID"),
+					ClientSecret:         schemas.NewSecretVar("env.AGENT_REF_CLIENT_SECRET"),
+					ResourceClientSecret: schemas.NewSecretVar("env.AGENT_REF_RESOURCE_SECRET"),
+				},
+			},
+		}
+	}
+	for _, encrypted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("encrypted=%t", encrypted), func(t *testing.T) {
+			if !encrypted {
+				encrypt.Init("", bifrost.NewDefaultLogger(schemas.LogLevelInfo))
+				t.Cleanup(func() { encrypt.Init(testEncryptionKey, bifrost.NewDefaultLogger(schemas.LogLevelInfo)) })
+			}
+			ctx := context.Background()
+			store := setupRDBTestStore(t)
+			reg := registration("secret-refs")
+			require.NoError(t, store.CreateAgentRegistration(ctx, reg))
+			require.Equal(t, "resolved-exchange-client", reg.RuntimeAuth.TokenExchange.ClientID.GetValue(), "the caller's registration keeps its resolved values")
+			check := func(step string) {
+				var raw struct {
+					DiscoveryAuth string
+					RuntimeAuth   string
+				}
+				require.NoError(t, store.DB().Table("config_agent_registrations").Select("discovery_auth", "runtime_auth").Where("name = ?", "secret-refs").Scan(&raw).Error)
+				for name, value := range secrets {
+					require.NotContains(t, raw.DiscoveryAuth+raw.RuntimeAuth, value, "%s: the resolved value of env.%s is not stored", step, name)
+					require.Contains(t, raw.DiscoveryAuth+raw.RuntimeAuth, `"env.`+name+`"`, "%s: the reference is stored", step)
+				}
+				got, err := store.GetAgentRegistration(ctx, "secret-refs")
+				require.NoError(t, err)
+				header := got.RuntimeAuth.Headers["X-Agent-Key"]
+				require.Equal(t, "resolved-header-value", header.GetValue(), step)
+				require.Equal(t, "resolved-exchange-client", got.RuntimeAuth.TokenExchange.ClientID.GetValue(), step)
+				require.Equal(t, "resolved-exchange-secret", got.RuntimeAuth.TokenExchange.ClientSecret.GetValue(), step)
+				require.Equal(t, "resolved-resource-secret", got.RuntimeAuth.TokenExchange.ResourceClientSecret.GetValue(), step)
+				require.Equal(t, "resolved-oauth-secret", got.DiscoveryAuth.OAuth.ClientSecret.GetValue(), step)
+				require.Equal(t, "literal-client", got.DiscoveryAuth.OAuth.ClientID.GetValue(), step)
+			}
+			check("create")
+			require.NoError(t, store.UpdateAgentRegistration(ctx, registration("secret-refs")))
+			check("update")
+		})
+	}
 }
 
 // A registration without token_exchange hashes as before; adding the block or
