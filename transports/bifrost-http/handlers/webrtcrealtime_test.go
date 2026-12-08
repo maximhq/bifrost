@@ -398,6 +398,45 @@ func TestRealtimeRawModeReachesTurnContexts(t *testing.T) {
 	}
 }
 
+// regionReportingProvider reports a fixed processing region, as an OpenAI provider pointed at a
+// data residency endpoint does.
+type regionReportingProvider struct{ region schemas.ProcessingRegion }
+
+func (p regionReportingProvider) ProcessingRegion() schemas.ProcessingRegion { return p.region }
+
+// TestUpstreamProcessingRegionReachesTurnContexts pins that the region recorded for a realtime
+// session's upstream (on the session context for WebSocket, on the relay for WebRTC) reaches every
+// turn context, including "no region", so core prices turns for the connection rather than the
+// provider's configuration at turn time.
+func TestUpstreamProcessingRegionReachesTurnContexts(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		provider any
+		want     schemas.ProcessingRegion
+	}{
+		{"regional endpoint", regionReportingProvider{schemas.ProcessingRegionEU}, schemas.ProcessingRegionEU},
+		{"provider without a region", struct{}{}, schemas.ProcessingRegionNone},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sessionCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			recordUpstreamProcessingRegion(sessionCtx, tt.provider)
+
+			requestCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			relayCtx, relayCancel := newRealtimeRelayContext(requestCtx)
+			defer relayCancel()
+			recordUpstreamProcessingRegion(relayCtx, tt.provider)
+
+			for _, base := range []*schemas.BifrostContext{sessionCtx, relayCtx} {
+				turn := newRealtimeTurnContext(base, "turn", "session", "", "", "", nil)
+				got, ok := schemas.ProcessingRegionFromContext(turn)
+				if !ok || got != tt.want {
+					t.Fatalf("turn region = %d (recorded %v), want %d", got, ok, tt.want)
+				}
+			}
+		})
+	}
+}
+
 // The SDP exchange runs on the relay, so the resolved alias must reach it for per-alias provider
 // overrides such as Azure's use_voice_live_endpoints.
 func TestNewRealtimeRelayContextCarriesResolvedAlias(t *testing.T) {

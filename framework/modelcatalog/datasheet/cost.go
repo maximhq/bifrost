@@ -565,6 +565,11 @@ func (s *Store) calculateBaseCost(result *schemas.BifrostResponse, scopes Lookup
 	// Extract usage data from the response (passthrough and native paths unified)
 	input := extractCostInput(result)
 	input.tier.voiceLive = extraFields.PricingSurface == schemas.PricingSurfaceVoiceLive
+	// A region the provider reported on the response wins; otherwise the region the
+	// attempt's provider configuration sends to (an OpenAI data residency endpoint).
+	if input.tier.inferenceGeo == "" {
+		input.tier.inferenceGeo = routingInfo.ProcessingRegion.InferenceGeo()
+	}
 
 	// A video is billed once, at settlement — the job may still be queued, may
 	// produce different dimensions than were asked for, and may fail outright. This

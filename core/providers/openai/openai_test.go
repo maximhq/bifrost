@@ -111,6 +111,39 @@ func oauthChat(t *testing.T, provider *openai.OpenAIProvider, key schemas.Key) *
 // TestOAuthKeyConfigMintsBearer pins the custom-provider OAuth path end to end through the
 // provider: a key with no value and an oauth_key_config mints a bearer from the token
 // endpoint, sends it as Authorization, and reuses it across requests.
+// The provider reports the processing region its base URL sends requests to, so
+// pricing applies the model's regional processing uplift.
+func TestProcessingRegionFromBaseURL(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		baseURL string
+		want    schemas.ProcessingRegion
+	}{
+		{"", schemas.ProcessingRegionNone},
+		{"https://api.openai.com", schemas.ProcessingRegionNone},
+		{"https://us.api.openai.com", schemas.ProcessingRegionUS},
+		{"https://us.api.openai.com/", schemas.ProcessingRegionUS},
+		{"https://US.API.OPENAI.COM/v1", schemas.ProcessingRegionUS},
+		{"https://eu.api.openai.com", schemas.ProcessingRegionEU},
+		{"https://eu.api.openai.com:443", schemas.ProcessingRegionEU},
+		{"https://my-proxy.example.com/us.api.openai.com", schemas.ProcessingRegionNone},
+		{"https://us.api.openai.com.example.com", schemas.ProcessingRegionNone},
+	}
+	for _, tc := range cases {
+		t.Run(tc.baseURL, func(t *testing.T) {
+			provider := openai.NewOpenAIProvider(&schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{BaseURL: tc.baseURL},
+			}, oauthTestLogger{})
+			if got := provider.ProcessingRegion(); got != tc.want {
+				t.Fatalf("ProcessingRegion() for %q = %d, want %d", tc.baseURL, got, tc.want)
+			}
+			if got := schemas.ProviderProcessingRegion(provider); got != tc.want {
+				t.Fatalf("ProviderProcessingRegion() for %q = %d, want %d", tc.baseURL, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestOAuthKeyConfigMintsBearer(t *testing.T) {
 	t.Parallel()
 	stub := newOAuthStub(t)
