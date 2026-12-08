@@ -120,6 +120,16 @@ describe("getMCPLogError", () => {
 	test("an error with neither leaves the message to the caller's fallback", () => {
 		expect(getMCPLogError(failure({ message: "" }))).toEqual({});
 	});
+
+	test("a refusal carries its status code and reason type", () => {
+		const refusal: BifrostError = {
+			is_bifrost_error: false,
+			status_code: 401,
+			type: "credential_required",
+			error: { message: "authentication required" },
+		};
+		expect(getMCPLogError(refusal)).toEqual({ message: "authentication required", code: "401", type: "credential_required" });
+	});
 });
 
 describe("splitMCPErrorMessage", () => {
