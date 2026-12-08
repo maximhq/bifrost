@@ -78,8 +78,10 @@
 		"agent": "Agent",
 		"relay": "Relay",
 		"relays": "Relays",
-		"dataset": "Dataset",
-		"datasets": "Datasets",
+		"dataset": "Datensatz",
+		"datasets": "Datensätze",
+		"evaluator": "Evaluator",
+		"evaluators": "Evaluatoren",
 		"modelRouters": "Router"
 	},
 	"aboutField": "über {{field}}",

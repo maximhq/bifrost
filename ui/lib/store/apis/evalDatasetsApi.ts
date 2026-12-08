@@ -1,4 +1,5 @@
 import { baseApi } from "@/lib/store/apis/baseApi";
+import { EVAL_LIST_PAGE_LIMIT, hasMorePages } from "@/lib/utils/evalPaging";
 import {
 	DatasetCellEditResult,
 	DatasetColumn,
@@ -16,6 +17,7 @@ import {
 	DatasetRow,
 	DatasetRowsPage,
 	DatasetSplit,
+	DatasetSummary,
 	DatasetVersion,
 	DatasetWriteResult,
 	ListDatasetRowsParams,
@@ -48,6 +50,21 @@ export const evalDatasetsApi = baseApi.injectEndpoints({
 	endpoints: (builder) => ({
 		getEvalDatasets: builder.query<ListDatasetsResponse, ListDatasetsParams | void>({
 			query: (params) => `${base}${queryString({ ...params })}`,
+			providesTags: ["EvalDatasets"],
+		}),
+
+		// Every dataset, read page by page, for a screen that lays them all out (the folder tree).
+		getAllEvalDatasets: builder.query<DatasetSummary[], void>({
+			async queryFn(_arg, _api, _extraOptions, baseQuery) {
+				const all: DatasetSummary[] = [];
+				for (;;) {
+					const result = await baseQuery(`${base}${queryString({ limit: EVAL_LIST_PAGE_LIMIT, offset: all.length })}`);
+					if (result.error) return { error: result.error };
+					const page = result.data as ListDatasetsResponse;
+					all.push(...page.datasets);
+					if (!hasMorePages(all.length, page.total, page.datasets.length)) return { data: all };
+				}
+			},
 			providesTags: ["EvalDatasets"],
 		}),
 
@@ -311,6 +328,7 @@ export const evalDatasetsApi = baseApi.injectEndpoints({
 
 export const {
 	useGetEvalDatasetsQuery,
+	useGetAllEvalDatasetsQuery,
 	useGetEvalDatasetQuery,
 	useCreateEvalDatasetMutation,
 	useUpdateEvalDatasetMutation,

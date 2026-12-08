@@ -1,3 +1,4 @@
+import { DatasetSelector } from "@/components/entitySelectors/datasetSelector";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -35,8 +36,8 @@ export function AddToDatasetDialog({ open, onOpenChange, logIds, sessionIds }: A
 	const sessions = (sessionIds?.length ?? 0) > 0;
 	const count = sessions ? (sessionIds?.length ?? 0) : (logIds?.length ?? 0);
 
-	const { data: datasetsData } = useGetEvalDatasetsQuery({ limit: 200 }, { skip: !open });
-	const datasets = datasetsData?.datasets ?? [];
+	// Only whether any dataset exists: the selector pages and searches the list itself.
+	const { data: datasetsData } = useGetEvalDatasetsQuery({ limit: 1 }, { skip: !open });
 	const [datasetId, setDatasetId] = useState("");
 	const [splitId, setSplitId] = useState(NO_SPLIT);
 	const { data: datasetData } = useGetEvalDatasetQuery(datasetId, { skip: !open || !datasetId });
@@ -79,7 +80,7 @@ export function AddToDatasetDialog({ open, onOpenChange, logIds, sessionIds }: A
 						{sessions ? t("evals.datasets.addTo.descriptionSessions") : t("evals.datasets.addTo.descriptionLogs")}
 					</DialogDescription>
 				</DialogHeader>
-				{datasetsData && datasets.length === 0 ? (
+				{datasetsData && datasetsData.total === 0 ? (
 					<p className="text-muted-foreground text-sm">
 						{t("evals.datasets.addTo.noDatasets")}{" "}
 						<Link to="/workspace/evals/datasets" className="underline" data-testid="add-to-dataset-create-link">
@@ -90,18 +91,14 @@ export function AddToDatasetDialog({ open, onOpenChange, logIds, sessionIds }: A
 					<div className="flex flex-col gap-4">
 						<div className="flex flex-col gap-2">
 							<Label htmlFor="add-to-dataset">{t("evals.datasets.addTo.dataset")}</Label>
-							<Select value={datasetId} onValueChange={setDatasetId}>
-								<SelectTrigger id="add-to-dataset" data-testid="add-to-dataset-select">
-									<SelectValue placeholder={t("evals.datasets.addTo.pickDataset")} />
-								</SelectTrigger>
-								<SelectContent>
-									{datasets.map((dataset) => (
-										<SelectItem key={dataset.id} value={dataset.id}>
-											{dataset.name}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
+							<div data-testid="add-to-dataset-select">
+								<DatasetSelector
+									id="add-to-dataset"
+									value={datasetId}
+									onChange={setDatasetId}
+									placeholder={t("evals.datasets.addTo.pickDataset")}
+								/>
+							</div>
 						</div>
 						{splits.length > 0 && (
 							<div className="flex flex-col gap-2">

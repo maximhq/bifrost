@@ -80,6 +80,8 @@
 		"relays": "ретрансляторы",
 		"dataset": "набор данных",
 		"datasets": "наборы данных",
+		"evaluator": "оценщик",
+		"evaluators": "оценщики",
 		"modelRouters": "маршрутизаторов"
 	},
 	"aboutField": "О поле {{field}}",

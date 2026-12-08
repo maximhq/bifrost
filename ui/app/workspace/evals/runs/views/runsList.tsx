@@ -26,10 +26,11 @@ import { useDebouncedValue } from "@/hooks/useDebounce";
 import {
 	getErrorMessage,
 	useDeleteEvalRunMutation,
-	useGetEvalDatasetsQuery,
+	useGetAllEvalDatasetsQuery,
 	useGetEvalRunsQuery,
 	useRerunEvalRunMutation,
 } from "@/lib/store";
+import { getLocale } from "@/lib/i18n";
 import type { Run, RunStatus } from "@/lib/types/evalRuns";
 import { showLoadError } from "@/lib/utils/loadError";
 import { Columns2, Download, FlaskConical, MoreHorizontal, Plus, RotateCw, Search, Trash2 } from "lucide-react";
@@ -119,8 +120,8 @@ export function RunsList({ canCreate, canUpdate, canDelete, onOpen, onCompare }:
 	// The list keeps itself fresh while a run on it is still going.
 	const active = runs.some((run) => isRunActive(run.status));
 	useGetEvalRunsQuery(params, { pollingInterval: active ? 2000 : 0, skip: !active });
-	const { data: datasetsData } = useGetEvalDatasetsQuery({ limit: 200 });
-	const datasetNames = useMemo(() => new Map((datasetsData?.datasets ?? []).map((dataset) => [dataset.id, dataset.name])), [datasetsData]);
+	const { data: datasetsData } = useGetAllEvalDatasetsQuery();
+	const datasetNames = useMemo(() => new Map((datasetsData ?? []).map((dataset) => [dataset.id, dataset.name])), [datasetsData]);
 	const [deleteRun] = useDeleteEvalRunMutation();
 	const [rerunRun] = useRerunEvalRunMutation();
 	const total = data?.total ?? 0;
@@ -392,7 +393,9 @@ export function RunsList({ canCreate, canUpdate, canDelete, onOpen, onCompare }:
 										<TableCell className="whitespace-nowrap">
 											<LogTimeCell timestamp={run.created_at} testId={`run-started-${run.name}`} opensDetails={false} />
 										</TableCell>
-										<TableCell className="text-muted-foreground tabular-nums">{formatDuration(runDurationMs(run, now))}</TableCell>
+										<TableCell className="text-muted-foreground tabular-nums">
+											{formatDuration(runDurationMs(run, now), getLocale())}
+										</TableCell>
 										<TableCell
 											// Pinned, so the row's menu stays in view while the table scrolls sideways.
 											className={`group-hover:bg-muted group-data-[state=selected]:bg-muted dark:bg-card dark:group-hover:bg-muted dark:group-data-[state=selected]:bg-muted sticky right-0 z-10 bg-white ${PIN_SHADOW_RIGHT}`}

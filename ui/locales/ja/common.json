@@ -80,6 +80,8 @@
 		"relays": "リレー",
 		"dataset": "データセット",
 		"datasets": "データセット",
+		"evaluator": "評価器",
+		"evaluators": "評価器",
 		"modelRouters": "ルーター"
 	},
 	"aboutField": "{{field}}について",

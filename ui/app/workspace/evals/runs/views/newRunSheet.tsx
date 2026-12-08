@@ -1,9 +1,10 @@
 import { Button } from "@/components/ui/button";
+import { DatasetSelector } from "@/components/entitySelectors/datasetSelector";
+import { EvaluatorSelector } from "@/components/entitySelectors/evaluatorSelector";
 import { ComboboxSelect } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ModelSelector } from "@/components/ui/modelSelector";
-import { MultiSelect } from "@/components/ui/multiSelect";
 import { ProviderSelector } from "@/components/ui/providerSelector";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
@@ -13,41 +14,27 @@ import {
 	getErrorMessage,
 	useCreateEvalRunMutation,
 	useGetEvalDatasetQuery,
-	useGetEvalDatasetsQuery,
 	useGetEvalDatasetVersionsQuery,
 	useGetEvalKeysQuery,
-	useGetEvaluatorsQuery,
 	useGetPromptsQuery,
 	useGetVersionsQuery,
 	useValidateEvalRunMutation,
 } from "@/lib/store";
-import { RUN_TARGET_TYPES, type Run, type RunCheck, type RunInput, type RunTargetType } from "@/lib/types/evalRuns";
-import type { EvaluatorType } from "@/lib/types/evals";
+import { baseApi } from "@/lib/store/apis/baseApi";
+import { RUN_TARGET_TYPES, type Run, type RunInput, type RunTargetType } from "@/lib/types/evalRuns";
 import { cn } from "@/lib/utils";
 import { Link } from "@tanstack/react-router";
 import { Database, FileText, Globe, Sparkles, type LucideIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useDispatch } from "react-redux";
 import { SectionCard } from "../../evaluators/views/evaluatorConfigFields";
-import { EvaluatorTypeIcon } from "../../evaluators/views/evaluatorTypeBadge";
+import { canStartRun, type CheckedRun } from "./runUtils";
 
 const CURRENT = "0";
 const ALL_ROWS = "__all__";
 const METHOD_OPTIONS = ["POST", "GET", "PUT"].map((method) => ({ value: method, label: method }));
 const TARGET_ICONS: Record<RunTargetType, LucideIcon> = { prompt: FileText, model: Sparkles, http: Globe, dataset: Database };
-
-// The picker takes an icon as a component, so each evaluator type gets one.
-const typeIcon = (type: EvaluatorType) =>
-	function TypeIcon({ className }: { className?: string }) {
-		return <EvaluatorTypeIcon type={type} className={className} />;
-	};
-const TYPE_ICONS: Record<EvaluatorType, ReturnType<typeof typeIcon>> = {
-	ai: typeIcon("ai"),
-	programmatic: typeIcon("programmatic"),
-	statistical: typeIcon("statistical"),
-	api: typeIcon("api"),
-	human: typeIcon("human"),
-};
 
 interface NewRunSheetProps {
 	open: boolean;
@@ -82,30 +69,21 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 	const [datasetVersion, setDatasetVersion] = useState(CURRENT);
 	const [splitId, setSplitId] = useState(ALL_ROWS);
 	const [evaluatorIds, setEvaluatorIds] = useState<string[]>([]);
-	const [check, setCheck] = useState<RunCheck | null>(null);
+	// The server's answer for the settings it was asked about, and a failure to get one.
+	const [checked, setChecked] = useState<CheckedRun | null>(null);
+	const [checkError, setCheckError] = useState<{ input: RunInput; message: string } | null>(null);
+	const [checkAttempt, setCheckAttempt] = useState(0);
+	const dispatch = useDispatch();
 
 	const { data: promptsData, refetch: refetchPrompts } = useGetPromptsQuery(undefined, { skip: !open });
 	const { data: versionsData } = useGetVersionsQuery(promptId, { skip: !open || !promptId });
 	const { data: keysData } = useGetEvalKeysQuery(undefined, { skip: !open });
-	const { data: datasetsData, refetch: refetchDatasets } = useGetEvalDatasetsQuery({ limit: 200 }, { skip: !open });
 	const { data: datasetData } = useGetEvalDatasetQuery(datasetId, { skip: !open || !datasetId });
 	const { data: datasetVersionsData } = useGetEvalDatasetVersionsQuery(datasetId, { skip: !open || !datasetId });
-	const { data: evaluatorsData, refetch: refetchEvaluators } = useGetEvaluatorsQuery({ limit: 200 }, { skip: !open });
 	const [validate] = useValidateEvalRunMutation();
 	const [createRun, { isLoading: creating }] = useCreateEvalRunMutation();
 
 	const providers = useMemo(() => [...new Set((keysData?.keys ?? []).map((key) => key.provider))].sort(), [keysData]);
-	const evaluatorOptions = useMemo(
-		() =>
-			(evaluatorsData?.evaluators ?? []).map((evaluator) => ({
-				value: evaluator.id,
-				label: evaluator.name,
-				description: evaluator.variables.join(", "),
-				icon: TYPE_ICONS[evaluator.type],
-			})),
-		[evaluatorsData],
-	);
-
 	const promptOptions = (promptsData?.prompts ?? []).map((prompt) => ({ value: prompt.id, label: prompt.name }));
 	const promptVersionOptions = [
 		{ value: CURRENT, label: t("evals.runs.form.latest") },
@@ -114,7 +92,6 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 			label: `v${version.version_number} · ${version.provider} / ${version.model}`,
 		})),
 	];
-	const datasetOptions = (datasetsData?.datasets ?? []).map((dataset) => ({ value: dataset.id, label: dataset.name }));
 	const datasetVersionOptions = [
 		{ value: CURRENT, label: t("evals.runs.form.currentVersion") },
 		...(datasetVersionsData?.versions ?? []).map((version) => ({ value: String(version.number), label: `v${version.number}` })),
@@ -129,17 +106,18 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 		if (!open) return;
 		const refresh = () => {
 			void refetchPrompts();
-			void refetchDatasets();
-			void refetchEvaluators();
+			// The dataset and evaluator pickers read again the next time they open.
+			dispatch(baseApi.util.invalidateTags(["EvalDatasets", "Evaluators"]));
 		};
 		window.addEventListener("focus", refresh);
 		return () => window.removeEventListener("focus", refresh);
-	}, [open, refetchPrompts, refetchDatasets, refetchEvaluators]);
+	}, [open, refetchPrompts, dispatch]);
 
 	useEffect(() => {
 		if (!open) return;
 		setName("");
-		setCheck(null);
+		setChecked(null);
+		setCheckError(null);
 		setEvaluatorIds([]);
 		setDatasetId(initialDataset ?? "");
 		setDatasetVersion(CURRENT);
@@ -204,18 +182,31 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 	const ready = open && settled.dataset_id !== "" && settled.evaluators.length > 0;
 	useEffect(() => {
 		if (!ready) {
-			setCheck(null);
+			setChecked(null);
+			setCheckError(null);
 			return;
 		}
 		let stale = false;
+		setCheckError(null);
 		validate(settled)
 			.unwrap()
-			.then((result) => !stale && setCheck(result))
-			.catch(() => !stale && setCheck(null));
+			.then((result) => !stale && setChecked({ input: settled, result }))
+			.catch((error) => {
+				if (stale) return;
+				setChecked(null);
+				setCheckError({ input: settled, message: getErrorMessage(error) });
+			});
 		return () => {
 			stale = true;
 		};
-	}, [ready, settled, validate]);
+		// checkAttempt re-asks the server for the same settings after a failure.
+	}, [ready, settled, validate, checkAttempt]);
+
+	// The approval counts only for the settings it was made for, so editing the form during the
+	// pause before the next check, or while it runs, turns "Start run" off until it answers.
+	const startable = canStartRun(checked, input);
+	const failure = checkError && checkError.input === input ? checkError.message : null;
+	const check = checked?.result;
 
 	const submit = async () => {
 		try {
@@ -448,17 +439,15 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 										{t("evals.datasets.form.create")}
 									</Link>
 								</div>
-								<ComboboxSelect
-									id="run-dataset"
-									options={datasetOptions}
-									value={datasetId}
-									onValueChange={(next) => setDatasetId(next ?? "")}
-									placeholder={t("evals.datasets.addTo.pickDataset")}
-									hideClear
-									noPortal
-									className="h-9"
-									data-testid="run-form-dataset-select"
-								/>
+								<div data-testid="run-form-dataset-select">
+									<DatasetSelector
+										id="run-dataset"
+										value={datasetId}
+										onChange={setDatasetId}
+										placeholder={t("evals.datasets.addTo.pickDataset")}
+										triggerClassName="h-9"
+									/>
+								</div>
 							</div>
 							<div className={field}>
 								<Label htmlFor="run-dataset-version" className="h-4">
@@ -503,24 +492,36 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 									{t("evals.editor.create")}
 								</Link>
 							</div>
-							<MultiSelect
+							<EvaluatorSelector
+								multiple
 								id="run-evaluators"
 								data-testid="run-form-evaluators-select"
-								options={evaluatorOptions}
-								defaultValue={evaluatorIds}
-								resetOnDefaultValueChange
-								onValueChange={setEvaluatorIds}
+								value={evaluatorIds}
+								onChange={setEvaluatorIds}
 								placeholder={t("evals.runs.form.pickEvaluators")}
-								emptyIndicator={t("evals.runs.form.noEvaluators")}
-								hideSelectAll
-								modalPopover
-								maxCount={8}
-								className="border-input text-foreground hover:bg-accent hover:text-accent-foreground min-h-9 w-full rounded-sm bg-transparent font-normal"
+								triggerClassName="!min-h-9"
 							/>
 						</div>
 					</SectionCard>
 				</div>
 				<SheetFooter className="bg-card sticky bottom-0 gap-3 border-t px-4 py-4 md:px-8">
+					{failure !== null && (
+						<div
+							className="bg-muted/40 flex flex-wrap items-center justify-between gap-2 rounded-sm border px-3 py-2 text-xs"
+							role="alert"
+							data-testid="run-form-check-error"
+						>
+							<span className="text-destructive">{t("evals.runs.form.checkFailed", { message: failure })}</span>
+							<Button
+								variant="outline"
+								size="sm"
+								onClick={() => setCheckAttempt((attempt) => attempt + 1)}
+								data-testid="run-form-check-retry-btn"
+							>
+								{tCommon("retry")}
+							</Button>
+						</div>
+					)}
 					{check && !check.valid && (
 						<div
 							className="bg-muted/40 max-h-32 overflow-y-auto rounded-sm border px-3 py-2 text-xs"
@@ -544,7 +545,7 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 							<Button variant="outline" onClick={() => onOpenChange(false)} data-testid="run-form-cancel-btn">
 								{tCommon("cancel")}
 							</Button>
-							<Button onClick={() => void submit()} disabled={!check?.valid || creating} data-testid="run-form-submit-btn">
+							<Button onClick={() => void submit()} disabled={!startable || creating} data-testid="run-form-submit-btn">
 								{t("evals.runs.form.start")}
 							</Button>
 						</span>
