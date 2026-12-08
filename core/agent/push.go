@@ -174,7 +174,13 @@ type PushStore interface {
 	// config identified by its ingress token hash and exact internal pending
 	// task id. It must not touch rows that have already been bound.
 	BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error
+	// GetAgentPushConfig is the delivery read: it returns the callback secrets.
 	GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
+	// GetAgentPushConfigMetadata is the protocol read: the same row without
+	// its callback secrets, which protocol responses never return.
+	GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
+	// The ingress lookup and both lists need only metadata; a store may leave
+	// the callback secrets out of their results.
 	GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*schemas.AgentPushConfig, error)
 	ListAgentPushConfigs(ctx context.Context, agentName, taskID string) ([]schemas.AgentPushConfig, error)
 	ListAgentPushConfigsPaginated(ctx context.Context, query schemas.AgentPushConfigQuery) ([]schemas.AgentPushConfig, int64, error)
@@ -559,7 +565,7 @@ func (h *proxyRequestHandler) GetTaskPushConfig(ctx context.Context, req *a2a.Ge
 	}
 	envelope := h.pushEnvelope(schemas.A2ARequestTypeGetTaskPushConfig, req.TaskID, req.ID, req)
 	return runPushLocal(ctx, h, envelope, func(ctx context.Context) (*a2a.PushConfig, error) {
-		stored, err := m.pushStore.GetAgentPushConfig(ctx, h.config.name, string(req.TaskID), req.ID)
+		stored, err := m.pushStore.GetAgentPushConfigMetadata(ctx, h.config.name, string(req.TaskID), req.ID)
 		if err != nil {
 			return nil, err
 		}
