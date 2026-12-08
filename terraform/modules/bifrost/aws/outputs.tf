@@ -41,3 +41,8 @@ output "cluster_region" {
   description = "Region the cluster was created in."
   value       = var.region
 }
+
+output "alb_dns_name" {
+  description = "DNS name of the Application Load Balancer (ECS with create_load_balancer); the target for the ecs_https_hostname DNS record. null otherwise."
+  value       = one(module.ecs[*].alb_dns_name)
+}

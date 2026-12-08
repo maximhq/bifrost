@@ -13,9 +13,7 @@ case_eks_example_endpoint_findings_accepted() {
   expect_absent eks-example AWS-0039 "$EKS_FILE"
   expect_absent eks-example AWS-0040 "$EKS_FILE"
   expect_absent eks-example AWS-0041 "$EKS_FILE"
-  # The shared AWS network findings of this root (open egress, public subnets)
-  # are not EKS cluster findings; nothing else may be reported.
-  expect_no_other_findings eks-example AWS-0104 AWS-0164
+  expect_no_other_findings eks-example
 }
 
 # case_eks_acceptance_does_not_hide_other_clusters: a cluster outside the

@@ -103,6 +103,11 @@ module "bifrost" {
   node_machine_type    = var.node_machine_type
   volume_size_gb       = var.volume_size_gb
 
+  # AWS ECS HTTPS listener and load balancer egress
+  ecs_enable_https              = var.ecs_enable_https
+  ecs_https_hostname            = var.ecs_https_hostname
+  restrict_load_balancer_egress = var.restrict_load_balancer_egress
+
   # AWS EKS API endpoint access
   endpoint_public_access = var.endpoint_public_access
   public_access_cidrs    = var.public_access_cidrs

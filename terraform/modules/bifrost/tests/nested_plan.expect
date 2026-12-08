@@ -36,3 +36,60 @@ root_eks_endpoint_public_off | module.aws[0].module.eks[0].aws_eks_cluster.this[
 root_eks_endpoint_public_cidrs | module.aws[0].module.eks[0].aws_eks_cluster.this[0] | vpc_config.0.endpoint_public_access | true
 root_eks_endpoint_public_cidrs | module.aws[0].module.eks[0].aws_eks_cluster.this[0] | vpc_config.0.public_access_cidrs | ["203.0.113.0/24", "198.51.100.7/32"]
 root_eks_endpoint_rejects_host_bits | - | - | <validation only>
+
+# The root module passes the ECS HTTPS and load balancer egress inputs down.
+root_ecs_inputs_omitted | module.aws[0].module.ecs[0].aws_lb_listener.https[0] | - | <absent>
+root_ecs_inputs_omitted | module.aws[0].module.ecs[0].aws_lb_listener_rule.http_redirect[0] | - | <absent>
+root_ecs_inputs_omitted | module.aws[0].module.ecs[0].aws_lb_listener.http[0] | default_action.0.type | "forward"
+root_ecs_inputs_omitted | module.aws[0].aws_vpc_security_group_ingress_rule.load_balancer_https[0] | - | <absent>
+root_ecs_inputs_omitted | module.aws[0].aws_vpc_security_group_egress_rule.load_balancer_all_outbound[0] | cidr_ipv4 | "0.0.0.0/0"
+root_ecs_inputs_omitted | module.aws[0].aws_vpc_security_group_egress_rule.load_balancer_all_outbound[0] | ip_protocol | "-1"
+root_ecs_inputs_omitted | output.alb_dns_name | - | <unknown>
+root_ecs_https_and_restricted_egress | module.aws[0].module.ecs[0].aws_lb_listener.https[0] | port | 443
+root_ecs_https_and_restricted_egress | module.aws[0].module.ecs[0].aws_lb_listener.https[0] | certificate_arn | "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+root_ecs_https_and_restricted_egress | module.aws[0].module.ecs[0].aws_lb_listener.http[0] | default_action.0.type | "forward"
+root_ecs_https_and_restricted_egress | module.aws[0].module.ecs[0].aws_lb_listener_rule.http_redirect[0] | action.0.type | "redirect"
+root_ecs_https_and_restricted_egress | module.aws[0].module.ecs[0].aws_lb_listener_rule.http_redirect[0] | action.0.redirect.0.host | "bifrost.example.com"
+root_ecs_https_and_restricted_egress | module.aws[0].aws_vpc_security_group_ingress_rule.load_balancer_https[0] | from_port | 443
+root_ecs_https_and_restricted_egress | module.aws[0].aws_vpc_security_group_egress_rule.load_balancer_all_outbound[0] | cidr_ipv4 | <unset>
+root_ecs_https_and_restricted_egress | module.aws[0].aws_vpc_security_group_egress_rule.load_balancer_all_outbound[0] | referenced_security_group_id | <unknown>
+root_ecs_https_and_restricted_egress | module.aws[0].aws_vpc_security_group_egress_rule.load_balancer_all_outbound[0] | ip_protocol | "tcp"
+root_ecs_https_and_restricted_egress | module.aws[0].aws_vpc_security_group_egress_rule.load_balancer_all_outbound[0] | from_port | 8080
+root_ecs_https_and_restricted_egress | module.aws[0].aws_vpc_security_group_egress_rule.load_balancer_all_outbound[0] | to_port | 8080
+root_ecs_https_and_restricted_egress | output.service_url | - | "https://bifrost.example.com"
+root_ecs_https_and_restricted_egress | output.alb_dns_name | - | <unknown>
+
+root_ecs_https_rejects_hostname_with_scheme | - | - | <validation only>
+root_ecs_https_rejects_blank_certificate | - | - | <validation only>
+root_ecs_https_rejects_missing_certificate | - | - | <validation only>
+
+# A certificate ARN computed in the same apply: every HTTPS resource is planned
+# and the ARN is left to apply, through ./aws and through the root module.
+ecs_https_with_computed_certificate | module.platform.module.ecs[0].aws_lb_listener.https[0] | certificate_arn | <unknown>
+ecs_https_with_computed_certificate | module.platform.module.ecs[0].aws_lb_listener_rule.http_redirect[0] | action.0.redirect.0.host | "bifrost.example.com"
+ecs_https_with_computed_certificate | module.platform.aws_vpc_security_group_ingress_rule.load_balancer_https[0] | from_port | 443
+ecs_https_with_computed_certificate | module.root.module.aws[0].module.ecs[0].aws_lb_listener.https[0] | certificate_arn | <unknown>
+ecs_https_with_computed_certificate | module.root.module.aws[0].module.ecs[0].aws_lb_listener_rule.http_redirect[0] | - | <present>
+ecs_https_with_computed_certificate | module.root.module.aws[0].aws_vpc_security_group_ingress_rule.load_balancer_https[0] | from_port | 443
+
+# Order of the HTTPS resources in the dependency graph: the redirect rule
+# depends on the HTTPS listener, and that listener on the 443 ingress rule. So
+# Terraform creates them rule last and destroys them rule first.
+graph | module.aws.module.ecs.aws_lb_listener_rule.http_redirect | depends on | module.aws.module.ecs.aws_lb_listener.https
+graph | module.aws.module.ecs.aws_lb_listener.https | depends on | module.aws.aws_vpc_security_group_ingress_rule.load_balancer_https
+
+# Turning ECS HTTPS on and off, applied one after the other on the same state.
+# On: the 443 rule, then the HTTPS listener, then the redirect; the port 80
+# listener is not touched. Off: the redirect goes first, so port 80 forwards
+# again before the HTTPS listener and the 443 rule are removed.
+apply:ecs_apply_http_only | module.ecs[0].aws_lb_listener.http[0] | action | "Create"
+apply:ecs_apply_http_only | module.ecs[0].aws_lb_listener.https[0] | action | <none>
+apply:ecs_apply_https_on | aws_vpc_security_group_ingress_rule.load_balancer_https[0] Create | before | module.ecs[0].aws_lb_listener.https[0] Create
+apply:ecs_apply_https_on | module.ecs[0].aws_lb_listener.https[0] Create | before | module.ecs[0].aws_lb_listener_rule.http_redirect[0] Create
+apply:ecs_apply_https_on | module.ecs[0].aws_lb_listener.http[0] | action | <none>
+apply:ecs_apply_https_off | module.ecs[0].aws_lb_listener_rule.http_redirect[0] Delete | before | module.ecs[0].aws_lb_listener.https[0] Delete
+apply:ecs_apply_https_off | module.ecs[0].aws_lb_listener.https[0] Delete | before | aws_vpc_security_group_ingress_rule.load_balancer_https[0] Delete
+apply:ecs_apply_https_off | module.ecs[0].aws_lb_listener.http[0] | action | <none>
+# Switching the load balancer egress mode replaces its rule; the new rule is
+# created before the old one is deleted, so the load balancer keeps egress.
+apply:ecs_apply_restrict_egress | aws_vpc_security_group_egress_rule.load_balancer_all_outbound[0] Create | before | aws_vpc_security_group_egress_rule.load_balancer_all_outbound[0] Delete
