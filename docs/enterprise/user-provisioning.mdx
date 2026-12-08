@@ -116,7 +116,7 @@ For the full picture of what each channel changes, and how removals work, see [H
 Bifrost's lifecycle model combines session refresh, background directory sync, and real-time SCIM push.
 
 - **Session refresh** - A sign-in session lasts the longer of the IdP token's lifetime and the **Minimum session lifetime** (`minSessionDuration`, default `30m`, from `5m` to `7d`). When it expires, Bifrost refreshes it with the IdP and re-applies the fresh claims. If a refresh fails and the IdP reports the user inactive, Bifrost removes the user. A longer lifetime means fewer IdP calls, but role changes and IdP-side disables take longer to reach a signed-in user. SCIM deprovisioning still signs the user out right away.
-- **Directory sync** - With directory API credentials configured, Bifrost re-reads users from the IdP every **Directory sync interval** (`bulkSyncInterval`, default `24h`, from `1h` to `30d`). It updates mapped roles, teams, business units, access profiles, and projects, and removes users that are disabled, unassigned, or no longer listed.
+- **Directory sync** - With directory API credentials configured, Bifrost re-reads users from the IdP every **Directory sync interval** (`bulkSyncInterval`, default `24h`, from `1h` to `30d`). It creates users it lists, restores deleted users the IdP lists as active, updates mapped roles, teams, business units, access profiles, and projects, and removes users that are disabled, unassigned, or no longer listed. With `skipUsersWithoutRole` on, it neither creates nor restores a user no attribute mapping gives a role.
 - **SCIM push** - When SCIM Provisioning is on, your IdP pushes every change, including deactivations and deletes, in real time.
 
 ---
@@ -157,6 +157,7 @@ Shared fields across providers:
 | `bulkSyncInterval` | Optional | How often directory sync runs, e.g. `12h` or `7d` (default `24h`, from `1h` to `30d`). Not used when SCIM Provisioning is on or without directory API credentials. |
 | `minSessionDuration` | Optional | Shortest lifetime of a sign-in session before Bifrost re-checks it with the IdP, e.g. `30m`, `8h` or `1d` (default `30m`, from `5m` to `7d`). A session lasts the longer of this and the IdP token's lifetime. Applies with SCIM Provisioning on or off. |
 | `disableClaimMerge` | Optional | `false` (default): an attribute a sign-in or refreshed token leaves out keeps its last known value. `true`: tokens are treated as complete, so an attribute a token leaves out removes what it granted. A missing role attribute removes the role, whether a token or a directory sync record leaves it out. No effect in SCIM only mode. See [Turning off claim merge](/enterprise/how-identity-sync-works#turning-off-claim-merge). |
+| `skipUsersWithoutRole` | Optional | `false` (default): directory sync creates every user it lists, and a user no attribute mapping gives a role is created without one, or with the default role picked for a **Sync users** run. `true`: such a user is not created, and a deleted one is not restored. An import's default role is ignored. Users who already exist are not affected. Not used when SCIM Provisioning is on. |
 | `claimScimAttributes` | Optional | Map of claim name -> `{ attributeType, attributeValue }`, defining per-claim SCIM interpretation. See [`claimScimAttributes`](#claimscimattributes-field). |
 
 Provider-specific fields (domain, tenant ID, server URL, service-account credentials) are documented in each IdP's setup guide.
@@ -279,7 +280,7 @@ Fields marked **env.\* supported** accept `"env.VAR_NAME"` in addition to a lite
 </Frame>
 
 4. Click **Verify** to test credentials end-to-end. Bifrost will reach the provider's JWKS / directory endpoint and report any failures.
-5. Optionally open **Advanced settings** to change the directory sync interval, the minimum session lifetime, or **Disable claim merge** (see [Turning off claim merge](/enterprise/how-identity-sync-works#turning-off-claim-merge)).
+5. Optionally open **Advanced settings** to change the directory sync interval, **Only create users with a role** (`skipUsersWithoutRole`), the minimum session lifetime, or **Disable claim merge** (see [Turning off claim merge](/enterprise/how-identity-sync-works#turning-off-claim-merge)).
 6. Configure **Attribute → Role / Team / Business Unit / Access Profile** mappings as needed.
 7. Toggle **Enabled** and click **Save Configuration**.
 

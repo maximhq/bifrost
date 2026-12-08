@@ -163,6 +163,7 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 | `auth.login`                 | A user signs in with a password or completes an SSO callback. Failed sign-ins are recorded too, with outcome `failure`. |
 | `auth.logout`                | A user signs out of the dashboard or ends an SSO session.                                          |
 | `auth.session_refreshed`     | The dashboard refreshes an SSO session token.                                                      |
+| `auth.session_ended`         | System event. Bifrost ended an SSO session because its token refresh failed, so the user signs in again. The message says why. |
 | `auth.setup_session_started` | The setup token is exchanged for a setup session while a new install is locked for setup.          |
 | `auth.agent_token_issued`    | An edge agent exchanges its enrollment credentials for an access token.                            |
 | `auth.agent_token_refreshed` | An edge agent refreshes its access token.                                                          |
@@ -265,7 +266,7 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 | Event                                | What it means and when it occurs                                                                  |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------- |
 | `user.created`                       | A user is created by an admin, or provisioned on their first sign-in.                             |
-| `user.deleted`                       | A user is deleted.                                                                                |
+| `user.deleted`                       | A user is deleted by an admin. Also a high-severity system event, with initiator `system:identity_deprovision`, when Bifrost removes a user your identity provider removed or deactivated: found by directory sync, background sync or a failed session refresh. The message says which. |
 | `user.role_assigned`                 | A user is given a different role. Severity `high`.                                                |
 | `user.teams_updated`                 | The set of teams a user belongs to changes.                                                       |
 | `user.access_profile_detached`       | An access profile is detached from a user.                                                        |

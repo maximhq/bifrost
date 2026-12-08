@@ -13230,6 +13230,9 @@
         "disableClaimMerge": {
           "$ref": "#/$defs/scim_disable_claim_merge"
         },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -13344,6 +13347,9 @@
         "disableClaimMerge": {
           "$ref": "#/$defs/scim_disable_claim_merge"
         },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -13441,6 +13447,9 @@
         },
         "disableClaimMerge": {
           "$ref": "#/$defs/scim_disable_claim_merge"
+        },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13552,6 +13561,9 @@
         "disableClaimMerge": {
           "$ref": "#/$defs/scim_disable_claim_merge"
         },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -13648,6 +13660,9 @@
         },
         "disableClaimMerge": {
           "$ref": "#/$defs/scim_disable_claim_merge"
+        },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13762,6 +13777,9 @@
         },
         "disableClaimMerge": {
           "$ref": "#/$defs/scim_disable_claim_merge"
+        },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13915,6 +13933,9 @@
         },
         "disableClaimMerge": {
           "$ref": "#/$defs/scim_disable_claim_merge"
+        },
+        "skipUsersWithoutRole": {
+          "$ref": "#/$defs/scim_skip_users_without_role"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -17472,6 +17493,11 @@
       "type": "boolean",
       "default": false,
       "description": "Treat the IdP's tokens as complete. When true, an attribute a token leaves out is removed instead of keeping its last known value. A missing role attribute removes the user's role, whether a token or a directory sync record leaves it out (a sign-in is also refused). Attributes a failed provider lookup could not read are still kept, unless a sign-in is refused. The login-only auth proxy is unaffected. Defaults to false (missing attributes keep their last known value). Inert in SCIM-only claims mode."
+    },
+    "scim_skip_users_without_role": {
+      "type": "boolean",
+      "default": false,
+      "description": "Directory sync skips creating or restoring a user no attribute mapping gives a role, and ignores an import's default role. Users who already exist are not affected. Defaults to false (such users are created without a role, or with the default role picked for a Sync users run). Not used when SCIM Provisioning is on."
     },
     "scim_attribute_business_unit_mappings": {
       "type": "array",
