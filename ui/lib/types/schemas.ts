@@ -2287,6 +2287,8 @@ export const agentPerUserOAuthFormSchema = z
 		}),
 	})
 	.superRefine(({ per_user_oauth: config }, ctx) => {
+		// With the client metadata document, the client fields are not sent.
+		if (config.use_client_metadata_document) return;
 		const hasSecret = !!(config.client_secret?.value || config.client_secret?.ref);
 		const hasClientID = !!(config.client_id?.value || config.client_id?.ref);
 		if (!hasSecret || hasClientID) return;

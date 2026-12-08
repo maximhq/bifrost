@@ -163,6 +163,18 @@ export function seededPerUserOAuth(
 	};
 }
 
+/**
+ * reseedsPerUserOAuth reports whether applying the card requirement next refills the
+ * per-user OAuth form from the card: on a change of requirement, not on fetching again
+ * the requirement already in use, so endpoints and scopes edited since are kept.
+ */
+export function reseedsPerUserOAuth(current: AgentUpstreamAuth, next: AgentUpstreamAuth): boolean {
+	if (!next.per_user_oauth) return false;
+	if (current.type !== "per_user_oauth") return true;
+	const names = (auth: AgentUpstreamAuth) => [...(auth.security_schemes ?? [])].sort().join("\n");
+	return names(current) !== names(next);
+}
+
 function requirementGap(result: InspectAgentCardResponse, index: number, t: TFunction<"observability">): string | null {
 	const names = result.security_requirements[index] ?? [];
 	const schemes = names.map((name) => result.security_schemes.find((scheme) => scheme.name === name));
@@ -296,12 +308,13 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 	});
 	const storedPerUserOAuthScopesText = (storedPerUserOAuth?.scopes ?? []).join(", ");
 	const [perUserOAuthScopesText, setPerUserOAuthScopesText] = useState(storedPerUserOAuthScopesText);
-	// Saving a changed block asks every caller to sign in again.
+	// Saving a changed block, or another card URL, asks every caller to sign in again.
 	const perUserOAuthValues = perUserOAuthForm.watch();
 	const perUserOAuthEdited =
 		!!storedPerUserOAuth &&
-		JSON.stringify(agentPerUserOAuthPayload(perUserOAuthValues, perUserOAuthScopesText)) !==
-			JSON.stringify(agentPerUserOAuthPayload(agentPerUserOAuthFormValues(storedPerUserOAuth), storedPerUserOAuthScopesText));
+		(agentCardUrl.trim() !== agent?.agent_card_url ||
+			JSON.stringify(agentPerUserOAuthPayload(perUserOAuthValues, perUserOAuthScopesText)) !==
+				JSON.stringify(agentPerUserOAuthPayload(agentPerUserOAuthFormValues(storedPerUserOAuth), storedPerUserOAuthScopesText)));
 	const { idpConfigured, isEntraIdp } = useIdentityProviderStatus();
 	const overridesAuthAllowed = canForwardedCredentialOverrideAuth(runtimeAuth);
 	const [inspection, setInspection] = useState<InspectAgentCardResponse | null>(null);
@@ -373,7 +386,7 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 		setSelectedRequirement(index);
 		const next = authForRequirement(result, index);
 		if (!next) return;
-		if (next.per_user_oauth) seedPerUserOAuth(next.per_user_oauth);
+		if (next.per_user_oauth && reseedsPerUserOAuth(runtimeAuth, next)) seedPerUserOAuth(next.per_user_oauth);
 		setRuntimeAuth((current) => ({
 			...next,
 			headers: Object.fromEntries(

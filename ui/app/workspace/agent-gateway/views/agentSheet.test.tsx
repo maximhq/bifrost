@@ -1,7 +1,7 @@
 import type { AgentSecurityScheme, InspectAgentCardResponse } from "@/lib/types/agents";
 import { describe, expect, it } from "vitest";
 import { agentPerUserOAuthFormValues } from "./agentAuthFields";
-import { authForRequirement, seededPerUserOAuth } from "./agentSheet";
+import { authForRequirement, reseedsPerUserOAuth, seededPerUserOAuth } from "./agentSheet";
 
 function inspected(scheme: AgentSecurityScheme): InspectAgentCardResponse {
 	return { capabilities: {}, signature_count: 0, security_schemes: [scheme], security_requirements: [[scheme.name]] };
@@ -72,5 +72,20 @@ describe("authForRequirement", () => {
 		expect(auth?.type).toBe("oauth");
 		expect(auth?.oauth?.token_url).toBe("https://as.example/token");
 		expect(auth?.per_user_oauth).toBeUndefined();
+	});
+});
+
+describe("reseedsPerUserOAuth", () => {
+	const perUserOAuth = (names: string[]) => ({
+		type: "per_user_oauth" as const,
+		per_user_oauth: { scopes: ["a"] },
+		security_schemes: names,
+	});
+
+	it("refills the form for a new requirement and keeps it when the same one is fetched again", () => {
+		expect(reseedsPerUserOAuth({ type: "none" }, perUserOAuth(["user"]))).toBe(true);
+		expect(reseedsPerUserOAuth(perUserOAuth(["user"]), perUserOAuth(["user"]))).toBe(false);
+		expect(reseedsPerUserOAuth(perUserOAuth(["user"]), perUserOAuth(["oidc"]))).toBe(true);
+		expect(reseedsPerUserOAuth(perUserOAuth(["user"]), { type: "headers", security_schemes: ["key"] })).toBe(false);
 	});
 });

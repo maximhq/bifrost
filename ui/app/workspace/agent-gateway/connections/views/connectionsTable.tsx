@@ -58,7 +58,16 @@ function StatusBadge({ connection }: { connection: AgentConnection }) {
 	);
 }
 
-export function ConnectionsTable({ connections, hasFilters }: { connections: AgentConnection[]; hasFilters: boolean }) {
+export function ConnectionsTable({
+	connections,
+	hasFilters,
+	loading,
+}: {
+	connections: AgentConnection[];
+	hasFilters: boolean;
+	/** The rows for the current filters are still loading. */
+	loading: boolean;
+}) {
 	const { t } = useTranslation("observability");
 	const [reauth, { isLoading: isReconnecting }] = useReauthAgentConnectionMutation();
 	const [revoke, { isLoading: isRevoking }] = useRevokeAgentConnectionMutation();
@@ -78,11 +87,13 @@ export function ConnectionsTable({ connections, hasFilters }: { connections: Age
 	};
 
 	const confirmRevoke = async () => {
-		if (!revokeTarget) return;
+		const target = revokeTarget;
+		if (!target) return;
 		try {
-			await revoke(revokeTarget.id).unwrap();
-			toast.success(isSignIn ? t("agentGateway.connections.signInCancelled") : t("agentGateway.connections.revoked"));
-			setRevokeTarget(null);
+			await revoke(target.id).unwrap();
+			toast.success(target.kind === "sign_in" ? t("agentGateway.connections.signInCancelled") : t("agentGateway.connections.revoked"));
+			// Close the dialog only if it still shows this row.
+			setRevokeTarget((current) => (current?.id === target.id ? null : current));
 		} catch (error) {
 			toast.error(getErrorMessage(error));
 		}
@@ -104,7 +115,13 @@ export function ConnectionsTable({ connections, hasFilters }: { connections: Age
 					</TableRow>
 				</TableHeader>
 				<TableBody>
-					{connections.length === 0 ? (
+					{connections.length === 0 && loading ? (
+						<TableRow>
+							<TableCell colSpan={8} className="text-muted-foreground h-24 text-center text-sm" data-testid="agent-connections-loading">
+								{t("loading", { ns: "common" })}
+							</TableCell>
+						</TableRow>
+					) : connections.length === 0 ? (
 						<TableRow>
 							<TableCell
 								colSpan={8}

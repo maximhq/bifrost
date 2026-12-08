@@ -128,7 +128,7 @@ export default function AgentConnectionsPage() {
 				{error ? <div className="text-destructive mb-3 text-sm">{getErrorMessage(error)}</div> : null}
 				<div className="flex grow flex-col overflow-hidden">
 					<div className="mb-2 grow overflow-hidden rounded-sm border">
-						<ConnectionsTable connections={connections} hasFilters={hasFilters} />
+						<ConnectionsTable connections={connections} hasFilters={hasFilters} loading={!currentData && isFetching} />
 					</div>
 					{totalCount > 0 ? (
 						<div className="flex shrink-0 items-center justify-between text-xs" data-testid="pagination">
