@@ -690,6 +690,7 @@
 			"githubEnterpriseHelp": "github.com의 경우 비워 두세요.",
 			"useAnthropicEndpoints": "Anthropic 엔드포인트 사용",
 			"useAnthropicEndpointsHelp": "Anthropic 호환 엔드포인트를 통해 채팅 완료 및 응답 요청을 라우팅해요.",
+			"useAnthropicEndpointsCodingPlanRequired": "GLM Coding Plan 기본 URL(…/api/coding/paas/v4)이 필요해요. Anthropic 호환 엔드포인트는 일반 API 키를 거부해요.",
 			"useOpenaiEndpoints": "OpenAI 엔드포인트 사용",
 			"useOpenaiEndpointsHelp": "Converse 대신 Bedrock의 OpenAI 호환 엔드포인트를 통해 요청을 라우팅해요.",
 			"iamRoleInherited": "IAM 역할(상속됨)",

@@ -140115,6 +140115,313 @@
       ]
     },
     {
+      "name": "58. Alibaba Model Studio takes an effort without thinking on raw passthrough (alibaba-raw-effort) (PR #6054) [SERIAL]",
+      "description": "Claude Code's own Messages body is forwarded as it is to a custom anthropic-type provider. Pointed at Model Studio's Anthropic mount, that body can carry thinking.budget_tokens beside output_config.effort, which the mount rejects together (\"'reasoning_effort' and 'thinking_budget' cannot be set simultaneously\"), so the gateway sends the effort alone. The built-in alibaba provider converts these requests instead, hence the custom provider the setup creates. Needs ALIBABA_API_KEY in the gateway's environment. alibabaAnthropicBaseUrl overrides the mount (default: the international endpoint).",
+      "item": [
+        {
+          "name": "58.R1 alibaba/qwen3.8-max setup: custom anthropic-type provider on the Model Studio mount (alibaba-raw-effort)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider\": \"{{alibabaRawProvider}}\",\n  \"custom_provider_config\": {\n    \"base_provider_type\": \"anthropic\"\n  },\n  \"network_config\": {\n    \"base_url\": \"{{alibabaAnthropicBaseUrl}}\",\n    \"max_retries\": 0\n  }\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var run = Date.now() + '-' + Math.floor(Math.random() * 1e6);",
+                  "pm.collectionVariables.set('alibabaRawProvider', 'harness-alibaba-raw-' + run);",
+                  "pm.collectionVariables.set('alibabaRawModel', 'claude-harness-alibaba-' + run);",
+                  "pm.collectionVariables.set('alibabaAnthropicBaseUrl', pm.environment.get('alibabaAnthropicBaseUrl') || 'https://dashscope-intl.aliyuncs.com/apps/anthropic');",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text() || '';",
+                  "pm.test('created the custom provider', function () { pm.expect(pm.response.code, text.slice(0, 600)).to.eql(200); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "58.R2 alibaba/qwen3.8-max setup: add the Model Studio key with a Claude-named alias (alibaba-raw-effort)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers/{{alibabaRawProvider}}/keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"{{alibabaRawProvider}}\",\n  \"value\": \"env.ALIBABA_API_KEY\",\n  \"models\": [\n    \"{{alibabaRawModel}}\"\n  ],\n  \"weight\": 1,\n  \"aliases\": {\n    \"{{alibabaRawModel}}\": {\n      \"model_id\": \"qwen3.8-max\"\n    }\n  }\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text() || '';",
+                  "pm.test('added the key', function () { pm.expect(pm.response.code, text.slice(0, 600)).to.eql(200); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "58.R3 alibaba/qwen3.8-max /anthropic/v1/messages Claude Code body with a thinking budget and an effort (alibaba-raw-effort)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.0.14 (external, cli)"
+              }
+            ],
+            "url": "{{baseUrl}}/anthropic/v1/messages",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{alibabaRawModel}}\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"enabled\",\n    \"budget_tokens\": 1024\n  },\n  \"output_config\": {\n    \"effort\": \"high\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text() || '';",
+                  "pm.test('Model Studio accepts the Claude Code body', function () { pm.expect(pm.response.code, text.slice(0, 600)).to.eql(200); });",
+                  "pm.test('the custom Model Studio provider served it', function () { pm.expect(pm.response.headers.get('x-bifrost-provider'), text.slice(0, 300)).to.eql(pm.collectionVariables.get('alibabaRawProvider')); });",
+                  "pm.test('a message came back', function () { pm.expect((pm.response.json().content || []).length, text.slice(0, 600)).to.be.above(0); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "58.R4 alibaba/qwen3.8-max /anthropic/v1/messages streamed Claude Code body with a thinking budget and an effort (alibaba-raw-effort)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.0.14 (external, cli)"
+              }
+            ],
+            "url": "{{baseUrl}}/anthropic/v1/messages",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{alibabaRawModel}}\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"enabled\",\n    \"budget_tokens\": 1024\n  },\n  \"output_config\": {\n    \"effort\": \"high\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"stream\": true\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text() || '';",
+                  "pm.test('Model Studio accepts the streamed Claude Code body', function () { pm.expect(pm.response.code, text.slice(0, 600)).to.eql(200); });",
+                  "pm.test('the custom Model Studio provider served it', function () { pm.expect(pm.response.headers.get('x-bifrost-provider'), text.slice(0, 300)).to.eql(pm.collectionVariables.get('alibabaRawProvider')); });",
+                  "pm.test('the stream finished', function () { pm.expect(text, text.slice(-600)).to.include('message_stop'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "58.R5 alibaba/qwen3.8-max cleanup: delete the custom provider (alibaba-raw-effort)",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers/{{alibabaRawProvider}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text() || '';",
+                  "pm.test('deleted the custom provider', function () { pm.expect(pm.response.code, text.slice(0, 600)).to.eql(200); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "58. Alibaba qwen3.8-max reasoning_effort xhigh top tier (PR #6054)",
+      "description": "PR #6054: qwen3.8-max on the Model Studio OpenAI-compatible mount natively accepts reasoning_effort none/minimal/low/medium/high/xhigh and 400'd \"max\" until ~2026-08-22 (vendor error: 'reasoning_effort' must be one of...). The gateway originally published the ladder [low, medium, high, max], so both a requested \"xhigh\" and \"max\" hit the wire as \"max\". The ladder now tops out at xhigh: xhigh forwards verbatim and max clamps down to xhigh via the shared effort normalizer (chat + responses paths). Chat completions do not reliably echo the effort, so the cases pin the absence of the vendor enum 400 and, when the vendor does echo, that it shows xhigh.",
+      "item": [
+        {
+          "name": "alibaba/qwen3.8-max /v1/chat/completions reasoning_effort=xhigh forwarded as the top tier (2xx, no enum 400) - PR #6054",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"alibaba/qwen3.8-max\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning_effort\": \"xhigh\",\n  \"max_tokens\": 64\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([401, 403, 429, 500, 502, 503, 504, 529].indexOf(pm.response.code) !== -1) { return; }",
+                  "pm.test('qwen3.8-max xhigh: 2xx (a 400 means the effort value was mangled before the wire)', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('qwen3.8-max xhigh: no vendor reasoning_effort enum 400', function () {",
+                  "  pm.expect(pm.response.text().indexOf(\"'reasoning_effort' must be one of\"), 'vendor rejected the effort: ' + pm.response.text()).to.eql(-1);",
+                  "});",
+                  "if (pm.response.code >= 400) { return; }",
+                  "var r = pm.response.json();",
+                  "pm.test('qwen3.8-max xhigh: echo consistent with xhigh when present', function () {",
+                  "  if (r.reasoning_effort) { pm.expect(r.reasoning_effort, 'echo: ' + pm.response.text()).to.eql('xhigh'); }",
+                  "  if (r.reasoning && r.reasoning.effort) { pm.expect(r.reasoning.effort, 'echo: ' + pm.response.text()).to.eql('xhigh'); }",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "alibaba/qwen3.8-max /v1/chat/completions reasoning_effort=max clamped to xhigh on the wire (2xx) - PR #6054",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"alibaba/qwen3.8-max\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"reasoning_effort\": \"max\",\n  \"max_tokens\": 64\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([401, 403, 429, 500, 502, 503, 504, 529].indexOf(pm.response.code) !== -1) { return; }",
+                  "pm.test('qwen3.8-max max: 2xx (a 400 means the effort value was mangled before the wire)', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('qwen3.8-max max: no vendor reasoning_effort enum 400', function () {",
+                  "  pm.expect(pm.response.text().indexOf(\"'reasoning_effort' must be one of\"), 'vendor rejected the effort: ' + pm.response.text()).to.eql(-1);",
+                  "});",
+                  "if (pm.response.code >= 400) { return; }",
+                  "var r = pm.response.json();",
+                  "pm.test('qwen3.8-max max: echo consistent with xhigh when present', function () {",
+                  "  if (r.reasoning_effort) { pm.expect(r.reasoning_effort, 'echo: ' + pm.response.text()).to.eql('xhigh'); }",
+                  "  if (r.reasoning && r.reasoning.effort) { pm.expect(r.reasoning.effort, 'echo: ' + pm.response.text()).to.eql('xhigh'); }",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "58. Typed embedding envelopes and SDK alias (PR #6335)",
       "item": [
         {

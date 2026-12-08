@@ -689,6 +689,7 @@
 			"githubEnterpriseHelp": "Laissez vide pour github.com",
 			"useAnthropicEndpoints": "Utiliser les endpoints Anthropic",
 			"useAnthropicEndpointsHelp": "Achemine les requêtes chat completions et responses via des endpoints compatibles Anthropic.",
+			"useAnthropicEndpointsCodingPlanRequired": "Nécessite une URL de base du GLM Coding Plan (…/api/coding/paas/v4). L'endpoint compatible Anthropic refuse les clés de l'API générale.",
 			"useOpenaiEndpoints": "Utiliser les endpoints OpenAI",
 			"useOpenaiEndpointsHelp": "Achemine les requêtes via les points de terminaison compatibles OpenAI de Bedrock au lieu de Converse.",
 			"iamRoleInherited": "Rôle IAM (hérité)",

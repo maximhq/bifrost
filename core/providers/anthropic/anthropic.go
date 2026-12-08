@@ -620,9 +620,9 @@ func (provider *AnthropicProvider) ChatCompletion(ctx *schemas.BifrostContext, k
 		ctx,
 		provider.client,
 		provider.buildRequestURL(ctx, "/v1/messages", schemas.ChatCompletionRequest),
-		request,
+		provider.normalizeChatRequestForConversion(request),
 		AnthropicRequestBuildConfig{
-			Provider:                  schemas.Anthropic,
+			Provider:                  provider.conversionProvider(),
 			IsStreaming:               false,
 			BetaHeaderOverrides:       provider.networkConfig.BetaHeaderOverrides,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
@@ -723,8 +723,8 @@ func (provider *AnthropicProvider) ChatCompletionStream(ctx *schemas.BifrostCont
 		return nil, keyErr
 	}
 
-	jsonData, bifrostErr := BuildAnthropicChatRequestBody(ctx, request, AnthropicRequestBuildConfig{
-		Provider:                  schemas.Anthropic,
+	jsonData, bifrostErr := BuildAnthropicChatRequestBody(ctx, provider.normalizeChatRequestForConversion(request), AnthropicRequestBuildConfig{
+		Provider:                  provider.conversionProvider(),
 		IsStreaming:               true,
 		ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 		ShouldSendBackRawResponse: provider.sendBackRawResponse,
@@ -1528,9 +1528,9 @@ func (provider *AnthropicProvider) Responses(ctx *schemas.BifrostContext, key sc
 		ctx,
 		provider.client,
 		provider.buildRequestURL(ctx, "/v1/messages", schemas.ResponsesRequest),
-		request,
+		provider.normalizeResponsesRequestForConversion(request),
 		AnthropicRequestBuildConfig{
-			Provider:                  schemas.Anthropic,
+			Provider:                  provider.conversionProvider(),
 			IsStreaming:               false,
 			BetaHeaderOverrides:       provider.networkConfig.BetaHeaderOverrides,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
@@ -1636,8 +1636,8 @@ func (provider *AnthropicProvider) ResponsesStream(ctx *schemas.BifrostContext, 
 		return nil, keyErr
 	}
 
-	jsonBody, err := BuildAnthropicResponsesRequestBody(ctx, request, AnthropicRequestBuildConfig{
-		Provider:                  schemas.Anthropic,
+	jsonBody, err := BuildAnthropicResponsesRequestBody(ctx, provider.normalizeResponsesRequestForConversion(request), AnthropicRequestBuildConfig{
+		Provider:                  provider.conversionProvider(),
 		IsStreaming:               true,
 		ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 		ShouldSendBackRawResponse: provider.sendBackRawResponse,

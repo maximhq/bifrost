@@ -44,6 +44,9 @@ export const KnownProvidersNames = [
 	"github-copilot",
 	"typesafe",
 	"soniox",
+	"alibaba",
+	"kimi",
+	"zhipu",
 ] as const;
 
 // Local Provider type derived from KNOWN_PROVIDERS constant
@@ -63,6 +66,7 @@ export const VisibleProviderNames: readonly ProviderName[] = KnownProvidersNames
 // Built-in providers whose Bifrost implementation supports embedding requests.
 // Custom providers must instead be checked via custom_provider_config.allowed_requests.embedding.
 export const EmbeddingSupportedProviders: readonly ProviderName[] = [
+	"alibaba",
 	"azure",
 	"bedrock",
 	"cohere",
@@ -214,6 +218,9 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	"github-copilot": "GitHub Copilot",
 	typesafe: "TypeSafe",
 	soniox: "Soniox",
+	alibaba: "Alibaba Cloud",
+	kimi: "Kimi",
+	zhipu: "Zhipu AI",
 } as const;
 
 // Helper function to get provider label, supporting custom providers

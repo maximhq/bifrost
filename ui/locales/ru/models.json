@@ -710,6 +710,7 @@
 			"githubEnterpriseHelp": "Оставьте пустым для github.com",
 			"useAnthropicEndpoints": "Использовать endpoint Anthropic",
 			"useAnthropicEndpointsHelp": "Маршрутизирует chat completions и responses через Anthropic-совместимые endpoint.",
+			"useAnthropicEndpointsCodingPlanRequired": "Требуется базовый URL тарифа GLM Coding Plan (…/api/coding/paas/v4). Anthropic-совместимый endpoint отклоняет ключи общего API.",
 			"useOpenaiEndpoints": "Использовать endpoint OpenAI",
 			"useOpenaiEndpointsHelp": "Маршрутизирует запросы через OpenAI-совместимые endpoint Bedrock вместо Converse.",
 			"iamRoleInherited": "IAM Role (унаследована)",

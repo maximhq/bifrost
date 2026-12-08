@@ -228,6 +228,30 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		openaiReq.filterOpenAISpecificParameters(caps)
 		openaiReq.renameAssistantReasoningToAlias()
 		return openaiReq
+	case schemas.Kimi:
+		// Kimi natively supports prediction and prompt_cache_key — the generic filter
+		// strips both, so preserve them.
+		prediction := openaiReq.ChatParameters.Prediction
+		promptCacheKey := openaiReq.ChatParameters.PromptCacheKey
+		openaiReq.filterOpenAISpecificParameters(caps)
+		openaiReq.ChatParameters.Prediction = prediction
+		openaiReq.ChatParameters.PromptCacheKey = promptCacheKey
+		// Reasoning content must be replayed verbatim on K-series assistant turns
+		// (Preserved Thinking), so do NOT strip reasoning here.
+		openaiReq.applyKimiReasoning(capModel)
+		return openaiReq
+	case schemas.Zhipu:
+		openaiReq.filterOpenAISpecificParameters(caps)
+		// GLM-5.2+ and GLM-4.7 (forced thinking) rely on reasoning_content replay for
+		// interleaved/preserved thinking — do NOT strip reasoning here.
+		openaiReq.applyZhipuReasoning(capModel)
+		return openaiReq
+	case schemas.Alibaba:
+		openaiReq.filterOpenAISpecificParameters(caps)
+		// qwen3.8-max (+ hosted deepseek-v4/glm) replay reasoning_content on multi-turn
+		// thinking flows — do NOT strip reasoning here.
+		openaiReq.applyAlibabaReasoning(capModel)
+		return openaiReq
 	case schemas.XAI:
 		openaiReq.filterOpenAISpecificParameters(caps)
 		openaiReq.applyXAICompatibility(caps)

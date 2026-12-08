@@ -690,6 +690,7 @@
 			"githubEnterpriseHelp": "github.com の場合は空白のままにしてください",
 			"useAnthropicEndpoints": "Anthropic エンドポイントを使用する",
 			"useAnthropicEndpointsHelp": "チャットの完了およびレスポンスのリクエストを、Anthropic対応エンドポイント経由でルーティングします。",
+			"useAnthropicEndpointsCodingPlanRequired": "GLM Coding Plan のベース URL（…/api/coding/paas/v4）が必要です。Anthropic 互換エンドポイントは汎用 API キーを受け付けません。",
 			"useOpenaiEndpoints": "OpenAI エンドポイントを使用する",
 			"useOpenaiEndpointsHelp": "Converseの代わりに、リクエストをBedrockのOpenAI対応エンドポイント経由でルーティングします。",
 			"iamRoleInherited": "IAMロール（継承）",
