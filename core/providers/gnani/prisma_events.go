@@ -19,19 +19,21 @@ type prismaUtterance struct {
 }
 
 type prismaTranslator struct {
-	ctx           *schemas.BifrostContext
-	model         string
-	settings      prismaSettings
-	sessionID     string
-	sequence      int
-	pending       []prismaUtterance
-	recent        [64]string // segment identifiers for providers that omit segment_index
-	recentPos     int
-	highestIndex  int
-	seen          uint64
-	reportedError bool
-	connected     bool
-	ackOnConnect  bool
+	ctx               *schemas.BifrostContext
+	model             string
+	settings          prismaSettings
+	requestedLanguage string // latest update written upstream, including unacknowledged updates
+	pendingUpdates    int
+	sessionID         string
+	sequence          int
+	pending           []prismaUtterance
+	recent            [64]string // segment identifiers for providers that omit segment_index
+	recentPos         int
+	highestIndex      int
+	seen              uint64
+	reportedError     bool
+	connected         bool
+	ackOnConnect      bool
 }
 
 type prismaFrame struct {
@@ -64,6 +66,7 @@ func (t *prismaTranslator) sessionEvent(kind schemas.RealtimeEventType) json.Raw
 
 func (t *prismaTranslator) Open() schemas.RealtimeTranslation {
 	t.settings, _ = t.ctx.Value(prismaHandshakeKey{}).(prismaSettings)
+	t.requestedLanguage = t.settings.language
 	t.sessionID = "sess_" + uuid.NewString()
 	return schemas.RealtimeTranslation{}
 }
@@ -79,6 +82,7 @@ func (t *prismaTranslator) ToProvider(e *schemas.BifrostRealtimeEvent) (out sche
 		out.Provider = []json.RawMessage{prismaCommit}
 	case schemas.RTEventSessionUpdate, "transcription_session.update":
 		next := t.settings
+		next.language = t.requestedLanguage
 		if err := next.apply(e.RawData); err != nil {
 			return out, err
 		}
@@ -90,13 +94,18 @@ func (t *prismaTranslator) ToProvider(e *schemas.BifrostRealtimeEvent) (out sche
 		if next.rate != t.settings.rate {
 			return out, errors.New("open a new Prisma connection to change the sample rate")
 		}
-		if next.language == t.settings.language {
+		if t.pendingUpdates == 0 && next.language == t.settings.language {
 			if t.connected {
 				out.Client = []json.RawMessage{t.sessionEvent(schemas.RTEventSessionUpdated)}
 			} else {
 				t.ackOnConnect = true
 			}
 		} else {
+			if t.pendingUpdates >= 64 {
+				return out, errors.New("too many unacknowledged Prisma settings updates")
+			}
+			t.requestedLanguage = next.language
+			t.pendingUpdates++
 			update, _ := json.Marshal(map[string]string{"type": "update_settings", "language_code": next.language})
 			out.Provider = []json.RawMessage{prismaCommit, update}
 		}
@@ -174,8 +183,14 @@ func (t *prismaTranslator) ToClient(data json.RawMessage) (out schemas.RealtimeT
 			t.ackOnConnect = false
 		}
 	case "settings_updated":
+		if t.pendingUpdates > 0 {
+			t.pendingUpdates--
+		}
 		if f.Config.Language != "" {
 			t.settings.language = f.Config.Language
+			if t.pendingUpdates == 0 {
+				t.requestedLanguage = t.settings.language
+			}
 		}
 		out.Client = []json.RawMessage{t.sessionEvent(schemas.RTEventSessionUpdated)}
 	case "speech_start", "processing", "transcript":
