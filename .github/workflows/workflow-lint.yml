@@ -17,6 +17,8 @@ on:
       - "transports/Dockerfile.local"
       - "transports/Dockerfile.redhat"
       - "deploy/**"
+      - "tests/e2e/api/package.json"
+      - "tests/e2e/api/package-lock.json"
       - ".do/**"
       - "app.json"
       - "heroku.yml"
@@ -109,6 +111,9 @@ jobs:
 
       - name: Check deploy template tag bump
         run: bash ./.github/workflows/scripts/bump-deploy-image-tags.test.sh
+
+      - name: Check the E2E API lockfile integrity
+        run: bash ./.github/workflows/scripts/e2e-api-lock.test.sh
 
       - name: Check Docker entrypoint config bootstrap
         run: bash ./transports/docker-entrypoint.test.sh
