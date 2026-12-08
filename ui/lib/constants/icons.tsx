@@ -1098,6 +1098,20 @@ export const ProviderIcons = {
 			</svg>
 		);
 	},
+	gnani: ({ size = "md", className = "" }: IconProps) => {
+		const resolvedSize = resolveSize(size);
+		return (
+			<img
+				src={withBasePath("/images/gnani.png")}
+				alt="Gnani AI"
+				width={resolvedSize}
+				height={resolvedSize}
+				loading="lazy"
+				decoding="async"
+				className={cn("object-contain", className)}
+			/>
+		);
+	},
 	soniox: ({ size = "md", className = "" }: IconProps) => {
 		const resolvedSize = resolveSize(size);
 		return (

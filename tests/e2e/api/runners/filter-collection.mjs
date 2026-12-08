@@ -390,6 +390,9 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (provider === "machgen") return isMachGen;
   if (isMachGen) return false;
 
+  // The Gnani folder also exercises the OpenAI-compatible routes.
+  if ((ancestorNames || []).includes("Gnani AI") || /"model"\s*:\s*"gnani\//.test(item.request?.body?.raw || "")) return provider === "gnani";
+  if (provider === "gnani") return false;
   // Soniox rows on the OpenAI drop-in routes carry the openai keywords in their URL, so route them exclusively to soniox.
   // A Soniox row is known by its model prefix, name, URL or folder; prose in a request body is not identity.
   const isSoniox =
