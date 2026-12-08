@@ -237,8 +237,9 @@ func newCodexRelayFixtureWith(t *testing.T, config *lib.Config, opts codexFixtur
 		config = &lib.Config{}
 	}
 	if config.LiveStore == nil {
-		// The relay reads OpenAI's proxy and network config from the live store.
-		config = libtest.FileOnly(t, config, nil, nil)
+		// The relay reads OpenAI's proxy and network config from the live store, and a config the
+		// test built without client settings reads them as all off.
+		config = libtest.FileOnly(t, libtest.WithSettings(t, config, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	}
 	plugins := opts.plugins
 	recorder := &codexPipelineRecorder{}
@@ -368,7 +369,7 @@ func TestCodexWebSocketRefusesBeforeUpgrade(t *testing.T) {
 // inference, the ChatGPT token alone is not a Bifrost credential, so the upgrade is refused before
 // chatgpt.com is dialed.
 func TestCodexWebSocketRefusesAnonymousCallerWhenAuthIsEnforced(t *testing.T) {
-	f := newCodexRelayFixture(t, &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: true}})
+	f := newCodexRelayFixture(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: true}}))
 	headers := codexHeaders()
 	headers.Del("x-bf-vk")
 	_, resp, err := websocket.DefaultDialer.Dial(f.url, headers)
@@ -751,7 +752,7 @@ func TestCodexWebSocketCallerLimitIgnoresUnresolvedVirtualKeys(t *testing.T) {
 // virtual key that does not resolve is refused at the upgrade, before chatgpt.com is dialed, as
 // realtime refuses it.
 func TestCodexWebSocketRefusesAnUnresolvedVirtualKeyWhenAuthIsEnforced(t *testing.T) {
-	f := newCodexRelayFixture(t, &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: true}})
+	f := newCodexRelayFixture(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: true}}))
 	_, resp, err := websocket.DefaultDialer.Dial(f.url, codexHeaders())
 	require.ErrorIs(t, err, websocket.ErrBadHandshake)
 	require.NotNil(t, resp)
@@ -806,9 +807,7 @@ func codexGovernedFixture(t *testing.T, enforceAuth, allowDirectKeys bool) *code
 	expired := virtualKey("codex-expired")
 	expiredAt := time.Now().Add(-time.Hour)
 	expired.ExpiresAt = &expiredAt
-	config := libtest.FileOnlyGovernance(t, &lib.Config{
-		ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth},
-	}, map[schemas.ModelProvider]configstore.ProviderConfig{
+	config := libtest.FileOnlyGovernance(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.OpenAI: {},
 	}, map[schemas.ModelProvider][]schemas.Key{
 		schemas.OpenAI: {{ID: "openai-key", Models: schemas.WhiteList{"*"}, Value: *schemas.NewSecretVar("sk-openai"), Weight: 1}},

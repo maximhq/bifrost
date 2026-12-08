@@ -4,11 +4,39 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.50
+**Latest Version:** 2.1.53
 
 ## Changelog
 
 ### Upcoming
+
+- Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
+
+### 2.1.53
+
+- Added `relay_configs` to `bifrost.governance.virtualKeys[]`, `bifrost.governance.projects[]` and `bifrost.accessProfiles[]` (`relay_configs`): each entry names a relay and its allowed `routes`, `["*"]` for all, route IDs for only those, `[]` or omitted for none.
+- Added `bifrost.relays[].routes[].id` (`relays[].routes[].id`): an optional route UUID to pin, so `relay_configs` in the same file can name the route.
+- Deprecated `relay_grants` on virtual keys, projects and access profiles. It still grants the whole relay as before, and is ignored when `relay_configs` is set.
+- Added `raw_request_response_mode` (`all` or `errors_only`) to `bifrost.providers.<name>` and `bifrost.governance.providers[]` (`raw_request_response_mode`). With `errors_only`, `send_back_raw_request`, `send_back_raw_response` and `store_raw_request_response` apply only to requests that reached the provider and failed.
+- Added `storage.logsStore.objectStorage.id` (`logs_store.object_storage.id`), which names the store on the log rows whose payloads it holds, and `storage.logsStore.objectStoragePeers` (`logs_store.object_storage_peers`): other regions' stores sharing the logs database, read and deleted from but never written to. Peers are written in config.json form and the chart refuses them without `objectStorage.enabled` and an `id`.
+- Added `bifrost.warp.virtualKeyId` (`warp.virtual_key_id`): the virtual key Warp's model calls present when the caller has no user identity (the local admin, or no identity provider). An empty string clears the stored key.
+- Added `bifrost.client.objectStorageTags` (`client.object_storage_tags`): tags on log objects in object storage per table (`logs`, `mcp_logs`, `agent_logs`, `relay_logs`), each from a log field or a static/`env.VAR` value, at most 10 per table.
+- Added `bifrost.client.mcpOAuthClientName`, `mcpOAuthClientUri` and `mcpOAuthLogoUri` (`client.mcp_oauth_client_name`, `mcp_oauth_client_uri`, `mcp_oauth_logo_uri`): the name, website and logo Bifrost presents to upstream MCP authorization servers.
+- Reworded the environment variable list in `values-examples/providers-and-virtual-keys.yaml` so secret scanners no longer read it as a key. The variable names are unchanged.
+- `appVersion` is now `2.9.0`.
+
+### 2.1.52
+
+- Added `bifrost.scim.config.minSessionDuration` (default `30m`, every SSO provider), which renders into `scim_config.config.minSessionDuration`. It is the shortest time a sign-in stays trusted before Bifrost re-checks it with the IdP: whole days or h/m/s pairs (`30m`, `8h`, `1d`), between 5m and 7d. It applies with SCIM on or off.
+
+### 2.1.51
+
+- Added `vectorStore.type: pgvector` with `vectorStore.pgvector` (`external` connection, `existingSecret`/`passwordCommand`, pool settings), rendered into `vector_store.config` as a Postgres connection. With `external.enabled: false` it connects to the chart's PostgreSQL; the chart refuses it when there is neither.
+- The bundled PostgreSQL image stays `postgres:16-alpine`, which has no pgvector. To use pgvector with it, set `postgresql.image.repository: pgvector/pgvector` and `postgresql.image.tag: "0.8.0-pg16"`. Switching an existing install needs a reindex first; follow the [pgvector migration steps](#migration-guide-for-existing-bundled-postgresql).
+- Added `bifrost.mcp.clientConfigs[].clientCredentials.audience` (`client_credentials.audience`): the `audience` sent on the token request, for authorization servers such as Auth0 that pick the API from it (the API Identifier). Empty sends none.
+- `bifrost.relays[].body_overrides` and `bifrost.relays[].routes[].body_overrides` no longer cap each dotted path segment at 128 characters, matching the gateway.
+
+### 2.1.50
 
 - Added `bifrost.relays[].body_overrides` and `bifrost.relays[].routes[].body_overrides` (`relays[].body_overrides`, `relays[].routes[].body_overrides`): JSON fields forced into every request body, whatever the caller sent. A route's value replaces the relay's for the same path.
 - Added `bifrost.relays[].routes[].inherit_body_overrides` (`relays[].routes[].inherit_body_overrides`): `false` leaves the relay's `body_overrides` out of that route.
@@ -1048,7 +1076,7 @@ Bifrost supports multiple vector stores for semantic caching:
 | Parameter             | Description                                              | Default |
 | --------------------- | -------------------------------------------------------- | ------- |
 | `vectorStore.enabled` | Enable vector store                                      | `false` |
-| `vectorStore.type`    | Vector store type: `none`, `weaviate`, `redis`, `qdrant`, `pinecone`, or `chromem` | `none`  |
+| `vectorStore.type`    | Vector store type: `none`, `weaviate`, `redis`, `qdrant`, `pinecone`, `chromem`, or `pgvector` | `none`  |
 
 #### Weaviate
 
@@ -1098,6 +1126,92 @@ vectorStore:
     #   enabled: true
     #   host: "qdrant.example.com"
 ```
+
+#### pgvector
+
+pgvector keeps vectors in a PostgreSQL database, so a deployment that already runs Postgres needs no other service. It opens a connection pool of its own, which adds `vectorStore.pgvector.maxOpenConns` (default 50) to each pod's connections. The database needs the [pgvector](https://github.com/pgvector/pgvector) extension, version 0.8.0 or later. Bifrost runs `CREATE EXTENSION vector` at startup when its database user is allowed to. Otherwise it refuses to start and prints the command an administrator has to run.
+
+By default pgvector connects to the chart's PostgreSQL, the database the config store uses: `postgresql.external` when it is enabled, otherwise the bundled one when `storage.mode` is `postgres` and `postgresql.enabled` is true. The chart refuses to render pgvector with neither. On a fresh install with the bundled database, switch it to the pgvector image as well (see **Bundled PostgreSQL** below):
+
+```yaml
+storage:
+  mode: postgres
+postgresql:
+  enabled: true
+  image:
+    repository: pgvector/pgvector
+    tag: "0.8.0-pg16"
+vectorStore:
+  enabled: true
+  type: pgvector
+```
+
+With your own PostgreSQL, set `postgresql.external` (`enabled: true`, `host`, `database`, `user` and a password) in place of the `postgresql` block above; the database needs the extension, as described under **External PostgreSQL** below.
+
+To keep vectors in a separate database, enable `vectorStore.pgvector.external`. The password can come from `password`, `existingSecret` (with `passwordKey`), or `passwordCommand`:
+
+```yaml
+vectorStore:
+  enabled: true
+  type: pgvector
+  pgvector:
+    external:
+      enabled: true
+      host: "vectors.example.com"
+      port: 5432
+      user: "bifrost"
+      database: "vectors"
+      sslMode: require
+      existingSecret: "bifrost-pgvector"
+    maxOpenConns: 20
+```
+
+**External PostgreSQL** (RDS, Cloud SQL, Azure Database for PostgreSQL, Supabase, and others): these make the extension available, but it still has to be created in the database, and older engine minor versions only offer 0.7. Before enabling pgvector, check the version on offer:
+
+```sql
+SELECT default_version, installed_version FROM pg_available_extensions WHERE name = 'vector';
+```
+
+`default_version` must be 0.8.0 or later; if it is not, upgrade the engine's minor version. Then:
+
+- If `installed_version` is empty and Bifrost's database user may not create extensions, have an administrator run `CREATE EXTENSION vector;` in that database before Bifrost starts.
+- If `installed_version` is set but below 0.8.0, Bifrost does not upgrade it and refuses to start. Have an administrator run `ALTER EXTENSION vector UPDATE;` in that database once `default_version` is 0.8.0 or later.
+
+**Bundled PostgreSQL** (`postgresql.enabled: true`): the default `postgres:16-alpine` image does **not** include pgvector, and the chart keeps it as the default so existing installs are untouched. On a **new** install, opt in by switching the image:
+
+```yaml
+postgresql:
+  enabled: true
+  image:
+    repository: pgvector/pgvector
+    tag: "0.8.0-pg16"
+```
+
+> **Warning: switching an existing bundled install.** `pgvector/pgvector` is Debian-based (glibc). `postgres:16-alpine` uses musl, and the two sort text differently. Indexes built under one can return wrong results or let duplicates past unique constraints under the other, often without any error, so every index has to be rebuilt before Bifrost uses the database again. If you would rather not do this by hand, leave the bundled database alone and use an external PostgreSQL that has pgvector.
+
+#### Migration Guide for Existing Bundled PostgreSQL
+
+Switch the image with `kubectl`, not `helm upgrade`: an upgrade restores `replicaCount` and would start Bifrost again before the reindex. Keep the same major version (`pg16`). If any step fails, stop there and leave Bifrost stopped until it is fixed.
+
+1. If a GitOps controller (Argo CD, Flux) manages the release, suspend its sync until step 6 is done and its source values carry the new image.
+2. Stop Bifrost, and any other client of the database, and wait until no Bifrost pod is left. Find the deployment names with `kubectl get deploy -n <namespace> -l app.kubernetes.io/instance=<release>`; the PostgreSQL one ends in `-postgresql`.
+   - `kubectl scale deployment <bifrost-deployment> -n <namespace> --replicas=0`
+   - `kubectl get pods -n <namespace> -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=server` (repeat until it lists no pods; an error is not an empty list)
+3. Back up the database. Go on only if the file ends with `-- PostgreSQL database dump complete`:
+   - `kubectl exec -n <namespace> deploy/<postgresql-deployment> -- pg_dump -U <username> -d <database> > bifrost-backup.sql`
+4. Switch the image and wait for the rollout:
+   - `kubectl set image deployment/<postgresql-deployment> -n <namespace> postgresql=pgvector/pgvector:0.8.0-pg16`
+   - `kubectl rollout status deployment/<postgresql-deployment> -n <namespace>`
+5. Rebuild every index. Without a name, `REINDEX DATABASE` (PostgreSQL 16+) rebuilds the database `-d` connects to. Go on only if it prints `REINDEX`:
+   - `kubectl exec -n <namespace> deploy/<postgresql-deployment> -- psql -U <username> -d <database> -v ON_ERROR_STOP=1 -c 'REINDEX DATABASE;'`
+6. Record the image in the release, pinned to the chart version it already runs (`<chart-version>` is the part after `bifrost-` in the `CHART` column of `helm list -n <namespace>`), so the upgrade changes nothing else. Check that `postgresql.image` in the release now shows `pgvector/pgvector` and `0.8.0-pg16`, then start Bifrost again:
+   - `helm upgrade <release> bifrost/bifrost -n <namespace> --version <chart-version> --reuse-values --set postgresql.image.repository=pgvector/pgvector --set postgresql.image.tag=0.8.0-pg16`
+   - `helm get values <release> -n <namespace> --all -o json | jq '.postgresql.image'`
+   - `kubectl scale deployment <bifrost-deployment> -n <namespace> --replicas=<replicas>` (`replicaCount`, or `autoscaling.minReplicas` when autoscaling is on; an HPA does not scale up from zero)
+
+`<username>` and `<database>` are `postgresql.auth.username` and `postgresql.auth.database` (both `bifrost` by default).
+
+**Note:** The two images run PostgreSQL under different user IDs (70 on alpine, 999 on Debian). The image entrypoint takes ownership of the data directory when it starts as root, which is the chart default. If you set `postgresql.primary.containerSecurityContext.runAsUser`, fix ownership of the volume before switching.
 
 ### Bifrost Application Configuration
 

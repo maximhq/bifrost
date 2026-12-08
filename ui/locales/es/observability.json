@@ -143,6 +143,10 @@
 			"noData": "No hay datos de uso{{dimension}}disponibles para este período de tiempo.",
 			"attributedTooltipShort": "Atribuido - una solicitud cuenta hacia cada{{dimension}}que pertenece, por lo que esto puede exceder el recuento de solicitud real.",
 			"attributedTooltipLong": "Una solicitud cuenta con cada{{dimension}}que pertenece, por lo que esto puede exceder el recuento total de solicitud.",
+			"groupBy": "Agrupar por",
+			"groupByModel": "Modelo",
+			"groupByModelProvider": "Modelo + proveedor",
+			"servedBy": "Servido por {{providers}}",
 			"newBadge": "nuevo",
 			"requestsCount_one": "{{formattedCount}} solicitud",
 			"requestsCount_other": "{{formattedCount}} solicitudes"
@@ -511,7 +515,8 @@
 				"perRequestFee": "Tarifa por solicitud",
 				"reasoning": "Razonamiento",
 				"citations": "Citas",
-				"webSearch": "Búsqueda web"
+				"webSearch": "Búsqueda web",
+				"avatar": "Avatar"
 			},
 			"costPerSecond": "≈ {{value}}＄ por segundo",
 			"costPer1k": "≈ {{value}}＄ por 1k",
@@ -972,7 +977,15 @@
 			"label": "Acceso a relays",
 			"tooltip": "Permite que esta clave llame a relays en <strong>/relay/&lt;name&gt;/...</strong>. El costo de cada llamada se carga a los presupuestos de la clave. Sin ningún relay concedido, la clave no puede llamar a ninguno.",
 			"selectRelay": "Selecciona un relay para agregar",
-			"remove": "Quitar {{name}}"
+			"remove": "Quitar {{name}}",
+			"allRoutes": "Todas las rutas",
+			"allRoutesDescription": "Todas las rutas de este relay, incluidas las llamadas que no coinciden con ninguna ruta",
+			"selectRoutes": "Seleccionar rutas",
+			"allRoutesAllowed": "Todas las rutas permitidas",
+			"noRoutesSelected": "Ninguna ruta seleccionada",
+			"deletedRoute": "Ruta eliminada",
+			"routeCount_one": "{{count}} ruta",
+			"routeCount_other": "{{count}} rutas"
 		}
 	},
 	"mcpLogs": {
@@ -1165,6 +1178,8 @@
 			"enableOverheadBreakdown": "Desglose de los gastos generales",
 			"metricsEndpoint": "Endpoint de Metrics",
 			"metricsHeadersHelp": "Se envía sólo al punto final de métrica, además de los encabezados comunes (por ejemplo, un nombre de tabla Databricks).",
+			"customLabels": "Etiquetas personalizadas",
+			"customLabelsHelp": "Lista separada por comas de nombres de etiquetas que se añaden a cada métrica. Cada etiqueta toma su valor del encabezado de solicitud x-bf-dim-* correspondiente o de un valor que un plugin establece en la solicitud.",
 			"pushInterval": "Interval de empuje (segundos)",
 			"pushIntervalHelp": "Cuán a menudo empujar métricas (1-300 segundos)",
 			"exportRawPayloads": "Exportar payloads sin procesar",

@@ -261,11 +261,12 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 		return nil, fmt.Errorf("client not found for server name: %s", clientName)
 	}
 
-	// Get client using a tool from this client
+	// Get client and discovery using a tool from this client
 	var client *schemas.MCPClientState
+	var discovery *schemas.MCPDiscovery
 	for _, tool := range tools {
 		if tool.Function != nil && tool.Function.Name != "" {
-			client, _ = s.clientManager.GetClientForTool(ctx, tool.Function.Name)
+			client, discovery = s.clientManager.GetClientForTool(ctx, tool.Function.Name)
 			if client != nil {
 				break
 			}
@@ -379,14 +380,16 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 		// empty mutated args become an empty map, and a parse failure is a hard
 		// error rather than a silent fallback.
 		effectiveToolName := originalToolName
+		effectivePrefixedName := toolName
 		effectiveArgs := args
 		if preReq != nil && preReq.ChatAssistantMessageToolCall != nil {
 			toolCallReq = *preReq.ChatAssistantMessageToolCall
 			if toolCallReq.Function.Name != nil && *toolCallReq.Function.Name != "" {
-				effectiveToolName = stripClientPrefix(*toolCallReq.Function.Name, clientName)
+				effectivePrefixedName = *toolCallReq.Function.Name
+				effectiveToolName = stripClientPrefix(effectivePrefixedName, clientName)
 				// The pre-hook may have rewritten the name: authorize the tool that
 				// CallTool will actually invoke, not only the one the code asked for.
-				if err := codemcp.AuthorizeCodeModeToolCall(nestedCtx, *toolCallReq.Function.Name, client.ExecutionConfig); err != nil {
+				if err := codemcp.AuthorizeCodeModeToolCall(nestedCtx, effectivePrefixedName, client.ExecutionConfig); err != nil {
 					return nil, err
 				}
 			}
@@ -418,6 +421,18 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 				Arguments: effectiveArgs,
 			},
 		}
+		var resolvedTool *schemas.ChatTool
+		if discovery != nil {
+			if t, ok := discovery.GetTools()[effectivePrefixedName]; ok {
+				resolvedTool = &t
+			}
+		}
+		if resolvedTool == nil && s.clientManager != nil && client.ExecutionConfig != nil {
+			if t, ok := s.clientManager.GetToolsForClient(nestedCtx, client.ExecutionConfig.ID)[effectivePrefixedName]; ok {
+				resolvedTool = &t
+			}
+		}
+		codemcp.ApplyParamHeaders(conn, &callRequest, resolvedTool)
 
 		// The socket wait is upstream time, as for a direct tool call; overlapping calls count once.
 		toolWait := schemas.BeginUpstreamWait(nestedCtx)

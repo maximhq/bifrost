@@ -143,6 +143,10 @@
 			"noData": "Nessun dato di utilizzo di {{dimension}} disponibile per questo periodo.",
 			"attributedTooltipShort": "Attribuite - una richiesta viene conteggiata per ogni {{dimension}} a cui appartiene, quindi questo valore può superare il conteggio effettivo delle richieste.",
 			"attributedTooltipLong": "Una richiesta viene conteggiata per ogni {{dimension}} a cui appartiene, quindi questo valore può superare il conteggio totale delle richieste.",
+			"groupBy": "Raggruppa per",
+			"groupByModel": "Modello",
+			"groupByModelProvider": "Modello + provider",
+			"servedBy": "Servito da {{providers}}",
 			"newBadge": "nuovo",
 			"requestsCount_one": "{{formattedCount}} richiesta",
 			"requestsCount_other": "{{formattedCount}} richieste"
@@ -511,7 +515,8 @@
 				"perRequestFee": "Costo per richiesta",
 				"reasoning": "Reasoning",
 				"citations": "Citazioni",
-				"webSearch": "Ricerca web"
+				"webSearch": "Ricerca web",
+				"avatar": "Avatar"
 			},
 			"costPerSecond": "≈ {{value}}＄ al secondo",
 			"costPer1k": "≈ {{value}}＄ per 1k",
@@ -972,7 +977,15 @@
 			"label": "Accesso ai relay",
 			"tooltip": "Permette a questa chiave di chiamare i relay su <strong>/relay/&lt;name&gt;/...</strong>. Il costo di ogni chiamata viene addebitato ai budget della chiave. Senza alcun relay concesso, la chiave non può chiamarne nessuno.",
 			"selectRelay": "Seleziona un relay da aggiungere",
-			"remove": "Rimuovi {{name}}"
+			"remove": "Rimuovi {{name}}",
+			"allRoutes": "Tutte le route",
+			"allRoutesDescription": "Ogni route di questo relay, comprese le chiamate che non corrispondono a nessuna route",
+			"selectRoutes": "Seleziona route",
+			"allRoutesAllowed": "Tutte le route consentite",
+			"noRoutesSelected": "Nessuna route selezionata",
+			"deletedRoute": "Route eliminata",
+			"routeCount_one": "{{count}} route",
+			"routeCount_other": "{{count}} route"
 		}
 	},
 	"mcpLogs": {
@@ -1165,6 +1178,8 @@
 			"enableOverheadBreakdown": "Abilita suddivisione dell'overhead",
 			"metricsEndpoint": "Endpoint delle metriche",
 			"metricsHeadersHelp": "Inviato solo all'endpoint delle metriche, oltre agli header comuni (ad es. il nome di una tabella Databricks).",
+			"customLabels": "Etichette personalizzate",
+			"customLabelsHelp": "Elenco separato da virgole di nomi di etichette da aggiungere a ogni metrica. Ogni etichetta prende il valore dall'header di richiesta x-bf-dim-* corrispondente o da un valore impostato da un plugin sulla richiesta.",
 			"pushInterval": "Intervallo di push (secondi)",
 			"pushIntervalHelp": "Frequenza di push delle metriche (1-300 secondi)",
 			"exportRawPayloads": "Esporta payload grezzi",

@@ -75,14 +75,31 @@ const (
 
 // uploadWork represents an async S3 upload job.
 type uploadWork struct {
-	logID     string
-	timestamp time.Time
-	key       string
-	kind      uploadKind
-	status    string
-	payload   []byte // JSON-encoded payload
-	tags      map[string]string
-	staleKey  string // object in the other format this upload replaces; deleted once the Put succeeds
+	logID      string
+	timestamp  time.Time
+	key        string
+	kind       uploadKind
+	status     string
+	payload    []byte // JSON-encoded payload
+	tags       map[string]string
+	staleKey   string        // object this upload replaces; deleted once the Put succeeds when it is local
+	source     *objectTarget // store holding the row's current object, read by merges and holding staleKey; nil means local
+	sourceKey  string        // the current object's key in source, when it differs from key
+	routeRow   *Log          // the log's DB row, for object storage routes (see HybridLogStore.routeRow)
+	routeBytes int64         // payload columns routeRow keeps in memory; charged to pendingBytes with the payload
+	mirrorOnly bool          // only copy the merged object to routes; the primary object is left as is
+	fill       bool          // payload of an insert the DB ignored: it only fills in what the stored object lacks
+	mirrored   bool          // the copy was handed to the routes, which count it from there on
+}
+
+// objectTarget is one configured bucket and how keys in it are built.
+type objectTarget struct {
+	id                 string
+	objects            objectstore.ObjectStore
+	prefix             string
+	objectExt          string // suffix of new object keys; selects json or parquet encoding
+	parquetCompression string // parquet page codec, used when objectExt is parquetObjectExt
+	singleFormat       bool   // the backend can only hold json objects, so the other format is never probed or deleted
 }
 
 // HybridLogStore wraps an existing LogStore and offloads large payload
@@ -94,9 +111,11 @@ type uploadWork struct {
 //   - Intercepted: Create, CreateIfNotExists, BatchCreateIfNotExists, FindByID,
 //     Update, DeleteLog, DeleteLogs, DeleteLogsBatch, Close
 type HybridLogStore struct {
-	inner          LogStore
-	objects        objectstore.ObjectStore
-	prefix         string
+	inner LogStore
+	// objectTarget is the local store: every upload goes here.
+	objectTarget
+	// peers are other nodes' stores, read and deleted from by a row's object_store_id, never written to.
+	peers          map[string]*objectTarget
 	logger         schemas.Logger
 	uploadQueues   []chan *uploadWork // one per worker, sharded by log id so a row's uploads run in enqueue order
 	wg             sync.WaitGroup
@@ -109,12 +128,15 @@ type HybridLogStore struct {
 	excludedRequestTypes map[string]struct{}
 	// offloadErrorRawBodies: error_details is DB-resident only through databaseResidentPayloadFields, so its raw bodies are offloaded.
 	offloadErrorRawBodies bool
-	objectExt             string             // suffix of new object keys; selects json or parquet encoding
-	parquetCompression    string             // parquet page codec, used when objectExt is parquetObjectExt
-	singleFormat          bool               // the backend can only hold json objects, so the other format is never probed or deleted
 	marker                hasObjectMarker    // nil: each upload worker flips has_object itself, one row at a time
 	markQueue             chan hasObjectMark // pending flips, read by markWorker; nil when marker is nil
 	markWG                sync.WaitGroup
+	mirror                *objectMirror // copies logs matching an object storage route; nil without routes
+
+	// unconfirmed holds the ids of route-matching logs from batch inserts
+	// that failed; see noteUnconfirmedInserts.
+	unconfirmedMu sync.Mutex
+	unconfirmed   map[string]struct{}
 }
 
 type scopedDBLogStore interface {
@@ -164,14 +186,12 @@ func newHybridLogStore(inner LogStore, objects objectstore.ObjectStore, prefix s
 	}
 	h := &HybridLogStore{
 		inner:                 inner,
-		objects:               objects,
-		prefix:                prefix,
+		objectTarget:          objectTarget{objects: objects, prefix: prefix, objectExt: jsonObjectExt},
 		logger:                logger,
 		uploadQueues:          make([]chan *uploadWork, defaultUploadWorkers),
 		excludedPayloadFields: excluded,
 		excludedRequestTypes:  excludedTypes,
 		offloadErrorRawBodies: offloadErrorRawBodies,
-		objectExt:             jsonObjectExt,
 	}
 	// Start upload workers, one per queue shard. Uploads for one log id always
 	// land on the same shard (see uploadShard), so an insert's upload and a
@@ -198,6 +218,70 @@ func (h *HybridLogStore) uploadWorker(queue chan *uploadWork) {
 	}
 }
 
+// resolveMergeSource points a queued merge at the store that holds the row's object now, and reports
+// whether the merge can run. The update that queued it read the row earlier, and the row can have moved
+// since: an earlier merge on this shard may have moved it here from a peer, whose copy then lacks that
+// merge's fields, or another region may have moved it to its own bucket, whose newer object is the one
+// to read. The row is re-read at worker time, whatever store the merge was queued with, so the decision
+// does not depend on when the update ran or how long the merge waited. A merge whose row cannot be read
+// is not uploaded: the queued source may be stale, and a stale copy would move the row away from its
+// current object. A row now held by a store this node has no config for is not merged for the same reason.
+func (h *HybridLogStore) resolveMergeSource(ctx context.Context, work *uploadWork) bool {
+	if work.kind != uploadKindLogMerge && work.kind != uploadKindRelayMerge {
+		return true
+	}
+	var store *objectTarget
+	var sourceKey string
+	var storeID *string
+	var err error
+	ctx = withLogTimestamp(ctx, work.timestamp) // bounds the ClickHouse lookup to the row's partition
+	switch work.kind {
+	case uploadKindLogMerge:
+		var row *Log
+		if row, err = h.inner.FindByID(ctx, work.logID); err == nil {
+			storeID = row.ObjectStoreID
+			if store = h.rowStore(row.HasObject, row.ObjectStoreID); store != nil {
+				sourceKey = store.logKey(row.Timestamp, row.ID)
+			}
+		}
+	case uploadKindRelayMerge:
+		var row *RelayLog
+		if row, err = h.inner.FindRelayLog(ctx, work.logID); err == nil {
+			storeID = row.ObjectStoreID
+			if store = h.rowStore(row.HasObject, row.ObjectStoreID); store != nil {
+				sourceKey = relayObjectKey(store, row)
+				// A merge queued while the row was unmarked carries the payload_reference of that time as its
+				// destination, which can be the peer's key or the key of an object an earlier merge has since
+				// replaced. The merged object goes where the row points now: its current key for a local owner,
+				// a local key for a move, as the update path puts it.
+				work.key = sourceKey
+				if h.remoteSource(store) != nil {
+					work.key = h.relayLogKey(row.Timestamp, row.ID)
+				}
+			}
+		}
+	}
+	if err != nil {
+		// A row deleted while its merge waited in the queue uploads nothing.
+		if !errors.Is(err, ErrNotFound) {
+			h.logger.Warn("objectstore: failed to read the current store of log %s before its merge: %v; the queued merge is not uploaded", work.logID, err)
+			h.dropUpload(work)
+		}
+		return false
+	}
+	if store == nil {
+		h.logger.Warn("%v; the queued merge is not uploaded", unknownStoreError(storeID, work.logID))
+		h.dropUpload(work)
+		return false
+	}
+	if h.remoteSource(store) == nil {
+		work.source, work.sourceKey = nil, ""
+		return true
+	}
+	work.source, work.sourceKey = store, sourceKey
+	return true
+}
+
 // uploadShard picks the queue for a log id. The same id always maps to the
 // same shard, which is what orders a row's uploads.
 func (h *HybridLogStore) uploadShard(logID string) chan *uploadWork {
@@ -221,13 +305,13 @@ func (h *HybridLogStore) queuedUploads() int {
 // falls back to whatever data the DB holds. Retries are intentionally omitted
 // to keep S3 latency from cascading into the write path.
 func (h *HybridLogStore) processUpload(work *uploadWork) {
-	payloadSize := int64(len(work.payload))
+	payloadSize := int64(len(work.payload)) + work.routeBytes
 	defer h.pendingBytes.Add(-payloadSize)
 
 	defer func() {
 		if r := recover(); r != nil {
 			h.logger.Error("objectstore: panic in upload worker (recovered): %v", r)
-			h.droppedUploads.Add(1)
+			h.dropUpload(work)
 		}
 	}()
 
@@ -239,7 +323,7 @@ func (h *HybridLogStore) processUpload(work *uploadWork) {
 		current, err := h.inner.FindMCPToolLog(ctx, work.logID)
 		if err != nil {
 			h.logger.Warn("objectstore: failed to check MCP tool log %s before upload: %v", work.logID, err)
-			h.droppedUploads.Add(1)
+			h.dropUpload(work)
 			return
 		}
 		if work.status != "" && current.Status != work.status {
@@ -249,7 +333,7 @@ func (h *HybridLogStore) processUpload(work *uploadWork) {
 		current, err := h.inner.FindAgentLog(ctx, work.logID)
 		if err != nil {
 			h.logger.Warn("objectstore: failed to check A2A log %s before upload: %v", work.logID, err)
-			h.droppedUploads.Add(1)
+			h.dropUpload(work)
 			return
 		}
 		if work.status != "" && current.Status != work.status {
@@ -260,17 +344,20 @@ func (h *HybridLogStore) processUpload(work *uploadWork) {
 		if agentLogSuperseded(current, work.key) {
 			return
 		}
-	case uploadKindRelay, uploadKindRelayMerge:
-		// A row deleted while its upload waited in the queue uploads nothing.
+	case uploadKindRelay:
+		// A row deleted while its upload waited in the queue uploads nothing; a merge reads the row in resolveMergeSource.
 		if _, err := h.inner.FindRelayLog(ctx, work.logID); err != nil {
 			if !errors.Is(err, ErrNotFound) {
 				h.logger.Warn("objectstore: failed to check relay log %s before upload: %v", work.logID, err)
-				h.droppedUploads.Add(1)
+				h.dropUpload(work)
 			}
 			return
 		}
 	}
 
+	if !h.resolveMergeSource(ctx, work) {
+		return
+	}
 	realtimeCorrection := work.kind == uploadKindLogMerge && gjson.GetBytes(work.payload, realtimeInputCorrectionField).Exists()
 	if work.kind == uploadKindLogMerge {
 		merged, ok := h.mergeIntoStoredObject(ctx, work)
@@ -286,34 +373,56 @@ func (h *HybridLogStore) processUpload(work *uploadWork) {
 		}
 		work.payload = merged
 	}
+	if work.mirrorOnly {
+		h.mirrorUpload(work)
+		return
+	}
+	if work.fill && !h.fillStoredObject(ctx, work) {
+		return
+	}
 
 	if err := h.putPayload(ctx, work.key, work.payload, work.tags); err != nil {
 		h.logger.Warn("objectstore: failed to upload log %s: %v", work.logID, err)
-		h.droppedUploads.Add(1)
+		h.dropUpload(work)
 		return
 	}
 	if realtimeCorrection {
 		var corrected Log
 		if err := MergePayloadFromJSON(&corrected, work.payload); err == nil && corrected.InputHistory != "" {
 			_ = corrected.DeserializeFields()
-			if err := h.inner.Update(withLogTimestamp(ctx, work.timestamp), work.logID, map[string]any{"content_summary": corrected.BuildContentSummary()}); err != nil {
+			summary := corrected.BuildContentSummary()
+			if err := h.inner.Update(withLogTimestamp(ctx, work.timestamp), work.logID, map[string]any{"content_summary": summary}); err != nil {
 				h.logger.Warn("objectstore: failed to refresh realtime input summary for log %s: %v", work.logID, err)
+			} else if work.routeRow != nil {
+				// The route copy below carries the summary the row now holds.
+				work.routeRow.ContentSummary = summary
 			}
 		}
 	}
 	// The new object carries everything the other-format copy held, so drop
 	// that copy: a later switch back must not find it first and serve or merge
 	// stale content.
-	if work.staleKey != "" {
-		if err := h.objects.Delete(ctx, work.staleKey); err != nil {
-			h.logger.Warn("objectstore: failed to delete replaced object %s for log %s: %v", work.staleKey, work.logID, err)
+	// A copy in another store is left to that bucket's lifecycle rule: another region can move the row back and
+	// rewrite the same key at any time, and no read here can rule that out before a delete lands. A move still
+	// drops the local other-format copy, which an earlier move away and a format switch can have left behind.
+	replaced := work.staleKey
+	if work.source != nil {
+		replaced = h.alternateKey(work.key)
+	}
+	if replaced != "" {
+		if err := h.objects.Delete(ctx, replaced); err != nil && !errors.Is(err, objectstore.ErrNotFound) {
+			h.logger.Warn("objectstore: failed to delete replaced object %s for log %s: %v", replaced, work.logID, err)
 		}
 	}
+	h.mirrorUpload(work)
 
 	// Mark the DB row as having an object. A batching store takes the flip off
 	// this worker, which goes straight on to its next Put; Close drains the
 	// queue after the upload workers exit, so the send cannot hit a closed channel.
-	if h.markQueue != nil {
+	// A row moving here from another store flips here too: a relay row's payload_reference changes with the flip,
+	// which the batched marker does not write.
+	relayMove := work.kind == uploadKindRelayMerge && work.source != nil
+	if h.markQueue != nil && work.source == nil {
 		h.markQueue <- hasObjectMark{kind: work.kind, logID: work.logID, timestamp: work.timestamp, key: work.key}
 		return
 	}
@@ -325,7 +434,7 @@ func (h *HybridLogStore) processUpload(work *uploadWork) {
 		var err error
 		switch work.kind {
 		case uploadKindMCP:
-			err = h.inner.UpdateMCPToolLog(dbCtx, work.logID, map[string]interface{}{"has_object": true})
+			err = h.inner.UpdateMCPToolLog(dbCtx, work.logID, h.localStoreFlip(map[string]any{"has_object": true}))
 		case uploadKindAgent:
 			// Same check as before the Put: an update that moved the row to a
 			// newer object since then must not have its flag set by this one.
@@ -336,12 +445,16 @@ func (h *HybridLogStore) processUpload(work *uploadWork) {
 					h.deleteObject(work.key, work.logID)
 					return
 				}
-				err = h.inner.UpdateAgentLog(dbCtx, work.logID, map[string]interface{}{"has_object": true})
+				err = h.inner.UpdateAgentLog(dbCtx, work.logID, h.localStoreFlip(map[string]any{"has_object": true}))
 			}
 		case uploadKindRelay, uploadKindRelayMerge:
-			err = h.inner.UpdateRelayLog(dbCtx, work.logID, map[string]any{"has_object": true})
+			flip := h.localStoreFlip(map[string]any{"has_object": true})
+			if relayMove {
+				flip["payload_reference"] = work.key
+			}
+			err = h.inner.UpdateRelayLog(dbCtx, work.logID, flip)
 		default:
-			err = h.inner.Update(dbCtx, work.logID, map[string]interface{}{"has_object": true})
+			err = h.inner.Update(dbCtx, work.logID, h.localStoreFlip(map[string]any{"has_object": true}))
 		}
 		dbCancel()
 		if err == nil {
@@ -361,7 +474,7 @@ func (h *HybridLogStore) processUpload(work *uploadWork) {
 		}
 	}
 	h.logger.Error("objectstore: failed to set has_object for log %s after 3 attempts; payload orphaned in object store", work.logID)
-	h.droppedUploads.Add(1)
+	h.dropUpload(work)
 }
 
 // markTable is the table whose has_object column an upload of kind sets.
@@ -452,7 +565,7 @@ func (h *HybridLogStore) flushMarks(batch []hasObjectMark, final bool) []hasObje
 	for table, marks := range byTable {
 		rows := make([]HasObjectMark, len(marks))
 		for i, m := range marks {
-			rows[i] = HasObjectMark{ID: m.logID, Timestamp: m.timestamp, Key: m.key}
+			rows[i] = HasObjectMark{ID: m.logID, Timestamp: m.timestamp, Key: m.key, StoreID: h.id}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		result, err := h.marker.MarkHasObject(ctx, table, rows)
@@ -496,13 +609,99 @@ func (h *HybridLogStore) flushMarks(batch []hasObjectMark, final bool) []hasObje
 	return retry
 }
 
-// deleteObject removes an object no row references any more, in both
+// deleteObject removes a local object no row references any more, in both
 // formats. logID only labels the warning.
 func (h *HybridLogStore) deleteObject(key, logID string) {
+	h.objectTarget.deleteObject(h.logger, key, logID)
+}
+
+// deleteObject removes an object in this store, in both formats.
+func (t *objectTarget) deleteObject(logger schemas.Logger, key, logID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := h.objects.DeleteBatch(ctx, h.withAlternateKeys(key)); err != nil {
-		h.logger.Warn("objectstore: failed to delete unreferenced object %s (log %q): %v", key, logID, err)
+	if err := t.objects.DeleteBatch(ctx, t.withAlternateKeys(key)); err != nil {
+		logger.Warn("objectstore: failed to delete unreferenced object %s (log %q): %v", key, logID, err)
+	}
+}
+
+// storeFor returns the store a row's object_store_id names: the local one for nil, "" or the local id, a peer
+// for a peer id, and nil for an id this node has no config for.
+func (h *HybridLogStore) storeFor(id *string) *objectTarget {
+	if id == nil || *id == "" || *id == h.id {
+		return &h.objectTarget
+	}
+	return h.peers[*id]
+}
+
+// rowStore is the store a row's object is in. A row without has_object can only have an object pending or
+// orphaned in the local store, so its object_store_id is not consulted.
+func (h *HybridLogStore) rowStore(hasObject bool, id *string) *objectTarget {
+	if !hasObject {
+		return &h.objectTarget
+	}
+	return h.storeFor(id)
+}
+
+// sourceKeyOf is the key of work's current object in its source store.
+func sourceKeyOf(work *uploadWork) string {
+	if work.sourceKey != "" {
+		return work.sourceKey
+	}
+	return work.key
+}
+
+// sourceOf is the store holding work's current object.
+func (h *HybridLogStore) sourceOf(work *uploadWork) *objectTarget {
+	if work.source != nil {
+		return work.source
+	}
+	return &h.objectTarget
+}
+
+// remoteSource returns t when it is a peer store, so an upload that moves a row's object to the local store
+// reads from it and deletes its copy there. It returns nil for the local store.
+func (h *HybridLogStore) remoteSource(t *objectTarget) *objectTarget {
+	if t == nil || t == &h.objectTarget {
+		return nil
+	}
+	return t
+}
+
+// localStoreFlip is the column update recording that a row's object is in the local store.
+func (h *HybridLogStore) localStoreFlip(updates map[string]any) map[string]any {
+	if h.id != "" {
+		updates["object_store_id"] = h.id
+	}
+	return updates
+}
+
+// unknownStoreError reports a row whose object_store_id has no store configured on this node.
+func unknownStoreError(id *string, logID string) error {
+	return fmt.Errorf("objectstore: log %s is stored in object store %q, which is not configured on this node (add it to object_storage_peers)", logID, *id)
+}
+
+// objectKeysByStore collects object keys to delete, grouped by the store holding them.
+type objectKeysByStore map[*objectTarget][]string
+
+// add queues key, and its other-format key, in the store id names. An unknown store is skipped with a warning.
+func (h *HybridLogStore) addKeys(keys objectKeysByStore, id *string, logID string, key func(*objectTarget) string) {
+	t := h.storeFor(id)
+	if t == nil {
+		h.logger.Warn("%v; its object is left in place", unknownStoreError(id, logID))
+		return
+	}
+	keys[t] = append(keys[t], t.withAlternateKeys(key(t))...)
+}
+
+// deleteKeys batch-deletes the collected keys, one call per store.
+func (h *HybridLogStore) deleteKeys(ctx context.Context, keys objectKeysByStore, what string) {
+	for t, batch := range keys {
+		if len(batch) == 0 {
+			continue
+		}
+		if err := t.objects.DeleteBatch(ctx, batch); err != nil {
+			h.logger.Warn("objectstore: failed to batch delete %d %s objects: %v", len(batch), what, err)
+		}
 	}
 }
 
@@ -510,6 +709,268 @@ func (h *HybridLogStore) deleteObject(key, logID string) {
 // key. Rows written before payload_reference existed reference nothing.
 func agentLogSuperseded(row *AgentLog, key string) bool {
 	return row != nil && row.PayloadReference != nil && *row.PayloadReference != "" && key != "" && *row.PayloadReference != key
+}
+
+// routeMatchedFields are the payload fields route matching reads. They are
+// DB-resident, so the row holds their current value; only a content-hidden
+// row lacks them, and then they are read from the uploaded object instead.
+var routeMatchedFields = []string{"guardrail_debug", "error_details"}
+
+// jsonField and mapField read one payload field for routeCandidate, from an
+// encoded payload and from one not yet encoded.
+func jsonField(payload []byte) func(string) string {
+	return func(field string) string { return gjson.GetBytes(payload, field).String() }
+}
+
+func mapField(payload map[string]string) func(string) string {
+	return func(field string) string { return payload[field] }
+}
+
+// routeCandidate returns the log routes are matched against: the row, with
+// the guardrail and error metadata the payload holds where the row lacks them
+// (see routeMatchedFields). payloadField may be nil when there is no payload.
+func (h *HybridLogStore) routeCandidate(row *Log, payloadField func(string) string) Log {
+	candidate := *row
+	if payloadField == nil {
+		return candidate
+	}
+	rowErrorDetails := candidate.ErrorDetails
+	for _, field := range routeMatchedFields {
+		value := payloadField(field)
+		if value == "" {
+			continue
+		}
+		switch field {
+		case "guardrail_debug":
+			if candidate.GuardrailDebug == "" && candidate.GuardrailDebugParsed == nil {
+				candidate.GuardrailDebug = value
+			}
+		case "error_details":
+			if candidate.ErrorDetails == "" && candidate.ErrorDetailsParsed == nil {
+				candidate.ErrorDetails = value
+			} else if h.offloadErrorRawBodies && rowErrorDetails != "" && withoutErrorRawBodies(value) == withoutErrorRawBodies(rowErrorDetails) {
+				candidate.ErrorDetails, candidate.ErrorDetailsParsed = value, nil
+			}
+		}
+	}
+	return candidate
+}
+
+// dropUpload counts an upload that is discarded or fails, and with it the
+// copy it carried for the routes, unless that copy was already handed over.
+func (h *HybridLogStore) dropUpload(work *uploadWork) {
+	if work.mirrored {
+		h.dropLogUpload(nil, nil)
+		return
+	}
+	h.dropLogUpload(work.routeRow, jsonField(work.payload))
+}
+
+// dropLogUpload counts a dropped upload and the route copy lost with it. Every
+// place that gives up on an upload counts it here, so a route's dropped count
+// covers the copies that never reached its queue. row is nil when no copy
+// rode on the upload.
+func (h *HybridLogStore) dropLogUpload(row *Log, payloadField func(string) string) {
+	h.droppedUploads.Add(1)
+	h.dropRouteCopy(row, payloadField)
+}
+
+// dropRouteCopy counts a copy of row that will not be made against each route
+// it matches, matched the way mirrorUpload matches.
+func (h *HybridLogStore) dropRouteCopy(row *Log, payloadField func(string) string) {
+	if h.mirror == nil || row == nil {
+		return
+	}
+	candidate := h.routeCandidate(row, payloadField)
+	for _, route := range h.mirror.matching(&candidate) {
+		route.dropped.Add(1)
+	}
+}
+
+// mirrorUpload hands a successfully uploaded LLM log to the object storage
+// routes it matches. The uploaded object holds the offloaded fields and the
+// DB row the rest, so the copy is the two combined: every field the log has,
+// whatever the exclusion lists keep in the DB. A merge upload carries the
+// whole merged object, so a log that only matches after its completion
+// arrives still gets a complete copy, which replaces any earlier one.
+//
+// The row's guardrail_debug and error_details win over the object's: a merged
+// object can still hold an error an update has since replaced in the DB. The
+// object's error_details is kept only when it is the row's error with the raw
+// bodies the row was stripped of. A store that keeps error_details whole in
+// the row strips nothing, so there the row's error is always the copy's.
+func (h *HybridLogStore) mirrorUpload(work *uploadWork) {
+	if h.mirror == nil || work.routeRow == nil {
+		return
+	}
+	// From here the copy is the routes' to write or to count as dropped.
+	work.mirrored = true
+	candidate := h.routeCandidate(work.routeRow, jsonField(work.payload))
+	routes := h.mirror.matching(&candidate)
+	if len(routes) == 0 {
+		return
+	}
+	var object map[string]string
+	if err := sonic.Unmarshal(work.payload, &object); err != nil {
+		h.logger.Warn("objectstore mirror: failed to decode payload for log %s: %v", work.logID, err)
+		for _, route := range routes {
+			route.dropped.Add(1)
+		}
+		return
+	}
+	full := ExtractPayload(&candidate)
+	matched := make(map[string]string, len(routeMatchedFields))
+	for _, field := range routeMatchedFields {
+		matched[field] = full[field]
+	}
+	// The object restores offloaded content. Fields the row also holds (status,
+	// provider, model, keys) stay the row's: the object only has them as of its
+	// last Put, and an update that offloads nothing new does not rewrite it.
+	for k, v := range object {
+		if v == "" {
+			continue
+		}
+		// A field excluded from offload lives in the row: an object written
+		// before the exclusion can still hold an older value.
+		if _, excluded := h.excludedPayloadFields[k]; excluded && full[k] != "" {
+			continue
+		}
+		if _, content := payloadFieldSet[k]; content || full[k] == "" {
+			full[k] = v
+		}
+	}
+	for field, v := range matched {
+		if v != "" {
+			full[field] = v
+		}
+	}
+	delete(full, realtimeInputCorrectionField)
+	h.mirror.enqueue(routes, &candidate, full)
+}
+
+// mirrorDBRow hands a row whose DB write is the complete log, because its
+// request type is excluded from offload or nothing in it was offloadable, to
+// the routes it matches. The row alone is the copy.
+func (h *HybridLogStore) mirrorDBRow(row *Log) {
+	routes := h.mirror.matching(row)
+	if len(routes) == 0 {
+		return
+	}
+	full := *row
+	if err := full.SerializeFields(); err != nil {
+		h.logger.Warn("objectstore mirror: failed to serialize log %s: %v", row.ID, err)
+		for _, route := range routes {
+			route.dropped.Add(1)
+		}
+		return
+	}
+	h.mirror.enqueue(routes, &full, ExtractPayload(&full))
+}
+
+// existingRouteMatches finds which of the entries that match a route already
+// have a row. An IfNotExists insert ignores those entries, and an ignored
+// insert supplies no content: it is not copied, since the stale incoming log
+// would replace the copy of the saved one, and its payload only fills in a
+// stored object (see enqueueFillUpload). The result holds one key per such
+// entry. It queries the DB only when routes are configured and some entry
+// matches one. A row inserted between this check and the insert is still
+// copied.
+//
+// One kind of existing row is copied all the same: a row saved by an insert
+// that then failed (see noteUnconfirmedInserts). That insert copied nothing,
+// so its retry is the row's first copy. The copy is built from the saved row,
+// which is the value under the entry's key; other keys hold nil.
+//
+// A nil result means nothing is known: no route matched, or the lookup
+// failed. Every entry is then copied, as before the check.
+func (h *HybridLogStore) existingRouteMatches(ctx context.Context, entries []*Log) map[string]*Log {
+	if h.mirror == nil {
+		return nil
+	}
+	var ids []string
+	for _, entry := range entries {
+		if entry != nil && len(h.mirror.matching(entry)) > 0 {
+			ids = append(ids, entry.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	// FindAll returns at most defaultMaxQueryLimit rows, so look up that many
+	// ids at a time.
+	existing := make(map[string]*Log)
+	for start := 0; start < len(ids); start += defaultMaxQueryLimit {
+		rows, err := h.inner.FindAll(ctx, map[string]any{"id": ids[start:min(start+defaultMaxQueryLimit, len(ids))]}, "id")
+		if err != nil {
+			h.logger.Warn("objectstore mirror: failed to check for existing logs before insert: %v", err)
+			return nil
+		}
+		for _, row := range rows {
+			existing[row.ID] = nil
+		}
+	}
+	// Each id is looked up here once per insert attempt, which settles it:
+	// whether this attempt saves the row or finds it saved, it is copied now.
+	var recovered []string
+	h.unconfirmedMu.Lock()
+	for _, id := range ids {
+		if _, unconfirmed := h.unconfirmed[id]; !unconfirmed {
+			continue
+		}
+		if _, saved := existing[id]; saved {
+			recovered = append(recovered, id)
+		} else {
+			delete(h.unconfirmed, id)
+		}
+	}
+	h.unconfirmedMu.Unlock()
+	for _, id := range recovered {
+		row, err := h.inner.FindByID(ctx, id)
+		if err != nil {
+			// The id stays unconfirmed for a later attempt.
+			h.logger.Warn("objectstore mirror: failed to read log %s, saved by an insert that failed, for its copy: %v", id, err)
+			continue
+		}
+		existing[id] = row
+		h.unconfirmedMu.Lock()
+		delete(h.unconfirmed, id)
+		h.unconfirmedMu.Unlock()
+	}
+	return existing
+}
+
+// maxUnconfirmedInserts bounds the ids remembered from failed batch inserts.
+// Past it the set is dropped: retries of those ids are then treated as
+// ordinary ignored inserts, as before the set existed.
+const maxUnconfirmedInserts = 100_000
+
+// noteUnconfirmedInserts records the route-matching entries of an insert
+// that failed, except those that had a row before it. A store that inserts a
+// batch in chunks can have saved some of them before the failure. No copy was
+// queued for them, and their retry will find the row already there;
+// existingRouteMatches lets that retry be copied. A retry that fails records
+// its entry again, so the next retry still is. existing is that insert's
+// lookup: when it is nil, which entries had a row is not known, and none is
+// recorded.
+func (h *HybridLogStore) noteUnconfirmedInserts(entries []*Log, existing map[string]*Log) {
+	if h.mirror == nil || existing == nil {
+		return
+	}
+	h.unconfirmedMu.Lock()
+	defer h.unconfirmedMu.Unlock()
+	for _, entry := range entries {
+		// A row under the key is one an earlier failed insert saved: still unconfirmed.
+		if saved, existed := existing[entry.ID]; (existed && saved == nil) || len(h.mirror.matching(entry)) == 0 {
+			continue
+		}
+		if len(h.unconfirmed) >= maxUnconfirmedInserts {
+			h.unconfirmed = nil
+		}
+		if h.unconfirmed == nil {
+			h.unconfirmed = make(map[string]struct{})
+		}
+		h.unconfirmed[entry.ID] = struct{}{}
+	}
 }
 
 // isPayloadEmpty returns true when the payload carries no offloadable content.
@@ -540,41 +1001,49 @@ func isPayloadEmpty(payload map[string]string) bool {
 // content must never replace an object that may exist (for a hidden row that
 // object is the only copy of the input).
 func (h *HybridLogStore) mergeIntoStoredObject(ctx context.Context, work *uploadWork) ([]byte, bool) {
-	existing, foundKey, err := h.getPayload(ctx, work.key)
+	existing, foundKey, err := h.sourceOf(work).getPayload(ctx, sourceKeyOf(work))
 	if err != nil {
 		if errors.Is(err, objectstore.ErrNotFound) {
+			if work.source != nil {
+				// The row names a peer that does not hold its object (a wrong prefix, a copy expired early). Merging
+				// the late fields alone would move the row here with its input gone for good; the row keeps naming
+				// the peer so a corrected peer config restores the read.
+				h.logger.Warn("objectstore: log %s names store %q but its object %s is not there; the queued merge is not uploaded", work.logID, work.source.id, sourceKeyOf(work))
+				h.dropUpload(work)
+				return nil, false
+			}
 			if gjson.GetBytes(work.payload, realtimeInputCorrectionField).Exists() {
 				h.logger.Warn("objectstore: cannot correct realtime input for missing object %s", work.logID)
-				h.droppedUploads.Add(1)
+				h.dropUpload(work)
 				return nil, false
 			}
 			return work.payload, true
 		}
 		h.logger.Warn("objectstore: failed to fetch payload for log %s before merge upload, leaving the stored object untouched: %v", work.logID, err)
-		h.droppedUploads.Add(1)
+		h.dropUpload(work)
 		return nil, false
 	}
 	var base, overlay map[string]string
 	if err := sonic.Unmarshal(existing, &base); err != nil {
 		h.logger.Warn("objectstore: failed to decode payload for log %s before merge upload, leaving the stored object untouched: %v", work.logID, err)
-		h.droppedUploads.Add(1)
+		h.dropUpload(work)
 		return nil, false
 	}
 	if err := sonic.Unmarshal(work.payload, &overlay); err != nil {
 		h.logger.Warn("objectstore: failed to decode merge payload for log %s: %v", work.logID, err)
-		h.droppedUploads.Add(1)
+		h.dropUpload(work)
 		return nil, false
 	}
 	if base == nil {
 		base = make(map[string]string, len(overlay))
 	}
-	if foundKey != work.key {
-		// The stored copy is in the other format; the merged object replaces it.
+	if foundKey != work.key || work.source != nil {
+		// The stored copy is in the other format or another store; the merged object replaces it.
 		work.staleKey = foundKey
 	}
 	if err := mergeRealtimeInputCorrection(base, overlay); err != nil {
 		h.logger.Warn("objectstore: cannot merge realtime input correction for log %s: %v", work.logID, err)
-		h.droppedUploads.Add(1)
+		h.dropUpload(work)
 		return nil, false
 	}
 	for k, v := range overlay {
@@ -585,7 +1054,7 @@ func (h *HybridLogStore) mergeIntoStoredObject(ctx context.Context, work *upload
 	merged, err := sonic.Marshal(base)
 	if err != nil {
 		h.logger.Warn("objectstore: failed to encode merged payload for log %s: %v", work.logID, err)
-		h.droppedUploads.Add(1)
+		h.dropUpload(work)
 		return nil, false
 	}
 	return merged, true
@@ -600,25 +1069,31 @@ func (h *HybridLogStore) mergeIntoStoredRelayObject(ctx context.Context, work *u
 	var overlay relayMergePayloadV1
 	if err := sonic.Unmarshal(work.payload, &overlay); err != nil {
 		h.logger.Warn("objectstore: failed to decode relay merge payload for log %s: %v", work.logID, err)
-		h.droppedUploads.Add(1)
+		h.dropUpload(work)
 		return nil, false
 	}
 	base := &RelayLog{}
-	existing, foundKey, err := h.getPayload(ctx, work.key)
+	existing, foundKey, err := h.sourceOf(work).getPayload(ctx, sourceKeyOf(work))
 	switch {
 	case err == nil:
 		if err := MergeRelayLogPayloadFromJSON(base, existing); err != nil {
 			h.logger.Warn("objectstore: failed to decode relay log %s before merge upload, leaving the stored object untouched: %v", work.logID, err)
-			h.droppedUploads.Add(1)
+			h.dropUpload(work)
 			return nil, false
 		}
-		if foundKey != work.key {
+		if foundKey != work.key || work.source != nil {
 			work.staleKey = foundKey
 		}
 	case errors.Is(err, objectstore.ErrNotFound):
+		if work.source != nil {
+			// Same as the chat merge: a peer that lacks the object must not be replaced by the late bodies alone.
+			h.logger.Warn("objectstore: relay log %s names store %q but its object %s is not there; the queued merge is not uploaded", work.logID, work.source.id, sourceKeyOf(work))
+			h.dropUpload(work)
+			return nil, false
+		}
 	default:
 		h.logger.Warn("objectstore: failed to fetch relay log %s before merge upload, leaving the stored object untouched: %v", work.logID, err)
-		h.droppedUploads.Add(1)
+		h.dropUpload(work)
 		return nil, false
 	}
 	if overlay.SetRequestBody {
@@ -636,7 +1111,7 @@ func (h *HybridLogStore) mergeIntoStoredRelayObject(ctx context.Context, work *u
 	merged, err := MarshalRelayLogPayload(base)
 	if err != nil {
 		h.logger.Warn("objectstore: failed to encode merged relay payload for log %s: %v", work.logID, err)
-		h.droppedUploads.Add(1)
+		h.dropUpload(work)
 		return nil, false
 	}
 	return merged, true
@@ -646,7 +1121,7 @@ func (h *HybridLogStore) mergeIntoStoredRelayObject(ctx context.Context, work *u
 // writes single-row parquet files under .parquet keys with the given page
 // codec; anything else keeps JSON under .json.gz keys. Objects already in the
 // bucket stay readable either way (see getPayload).
-func (h *HybridLogStore) setObjectFormat(format, compression string) {
+func (h *objectTarget) setObjectFormat(format, compression string) {
 	if format == objectstore.FormatParquet {
 		h.objectExt = parquetObjectExt
 		h.parquetCompression = compression
@@ -656,26 +1131,26 @@ func (h *HybridLogStore) setObjectFormat(format, compression string) {
 	h.parquetCompression = ""
 }
 
-func (h *HybridLogStore) logKey(timestamp time.Time, logID string) string {
+func (h *objectTarget) logKey(timestamp time.Time, logID string) string {
 	return objectKey(h.prefix, "logs", timestamp, logID, h.objectExt)
 }
 
-func (h *HybridLogStore) mcpToolKey(timestamp time.Time, logID string) string {
+func (h *objectTarget) mcpToolKey(timestamp time.Time, logID string) string {
 	return objectKey(h.prefix, "mcp-logs", timestamp, logID, h.objectExt)
 }
 
-func (h *HybridLogStore) agentLogKey(timestamp time.Time, logID string) string {
+func (h *objectTarget) agentLogKey(timestamp time.Time, logID string) string {
 	return objectKey(h.prefix, "agent-logs", timestamp, logID, h.objectExt)
 }
 
 // agentLogRevisionKey is a fresh object key for an updated A2A payload, in the
 // same hour directory as agentLogKey. The row's payload_reference names it, so
 // an object at this key only ever holds the one version written there.
-func (h *HybridLogStore) agentLogRevisionKey(timestamp time.Time, logID string) string {
+func (h *objectTarget) agentLogRevisionKey(timestamp time.Time, logID string) string {
 	return objectKey(h.prefix, "agent-logs", timestamp, logID+".r"+strconv.FormatInt(time.Now().UnixNano(), 36), h.objectExt)
 }
 
-func (h *HybridLogStore) relayLogKey(timestamp time.Time, logID string) string {
+func (h *objectTarget) relayLogKey(timestamp time.Time, logID string) string {
 	return objectKey(h.prefix, "relay-logs", timestamp, logID, h.objectExt)
 }
 
@@ -683,7 +1158,7 @@ func (h *HybridLogStore) relayLogKey(timestamp time.Time, logID string) string {
 // for a .json.gz key and the reverse), or "" when the store only ever holds
 // JSON. A row's object stays under the key it was written with when
 // object_storage.format changes, so reads, merges and deletes also look there.
-func (h *HybridLogStore) alternateKey(key string) string {
+func (h *objectTarget) alternateKey(key string) string {
 	if h.singleFormat {
 		return ""
 	}
@@ -698,7 +1173,7 @@ func (h *HybridLogStore) alternateKey(key string) string {
 
 // withAlternateKeys returns key plus its other-format key, if any, so
 // deletes also remove objects written before a format switch.
-func (h *HybridLogStore) withAlternateKeys(key string) []string {
+func (h *objectTarget) withAlternateKeys(key string) []string {
 	if alt := h.alternateKey(key); alt != "" {
 		return []string{key, alt}
 	}
@@ -709,7 +1184,7 @@ func (h *HybridLogStore) withAlternateKeys(key string) []string {
 // key it was found under. A key with no object falls back to its other-format
 // key, and parquet bodies are decoded, so callers always receive the JSON the
 // payload was built from. The second lookup only happens on a not-found.
-func (h *HybridLogStore) getPayload(ctx context.Context, key string) ([]byte, string, error) {
+func (h *objectTarget) getPayload(ctx context.Context, key string) ([]byte, string, error) {
 	found := key
 	data, err := h.objects.Get(ctx, key)
 	if err != nil && errors.Is(err, objectstore.ErrNotFound) {
@@ -728,27 +1203,44 @@ func (h *HybridLogStore) getPayload(ctx context.Context, key string) ([]byte, st
 	return data, found, nil
 }
 
-// putPayload writes a JSON payload in the encoding its key names: parquet
-// keys get a parquet body (with no outer gzip, since parquet compresses its
-// pages), every other key gets the JSON as is.
-func (h *HybridLogStore) putPayload(ctx context.Context, key string, payload []byte, tags map[string]string) error {
+// putPayload writes a JSON payload to this target's object store in the
+// encoding its key names.
+func (h *objectTarget) putPayload(ctx context.Context, key string, payload []byte, tags map[string]string) error {
+	return putEncodedPayload(ctx, h.objects, key, payload, h.parquetCompression, tags)
+}
+
+// putEncodedPayload writes a JSON payload to store in the encoding its key
+// names: parquet keys get a parquet body compressed with parquetCompression
+// (and no outer gzip, since parquet compresses its pages), every other key
+// gets the JSON as is.
+func putEncodedPayload(ctx context.Context, store objectstore.ObjectStore, key string, payload []byte, parquetCompression string, tags map[string]string) error {
 	if !strings.HasSuffix(key, parquetObjectExt) {
-		return h.objects.Put(ctx, key, payload, tags)
+		return store.Put(ctx, key, payload, tags)
 	}
-	encoded, err := objectstore.EncodeJSONObjectToParquet(payload, h.parquetCompression)
+	encoded, err := objectstore.EncodeJSONObjectToParquet(payload, parquetCompression)
 	if err != nil {
 		return err
 	}
-	return objectstore.PutWith(ctx, h.objects, key, encoded, tags, objectstore.PutOptions{
+	return objectstore.PutWith(ctx, store, key, encoded, tags, objectstore.PutOptions{
 		ContentType:     objectstore.ContentTypeParquet,
 		SkipCompression: true,
 	})
 }
 
 // enqueueUpload pushes an upload job onto the queue. If the queue is full,
-// the job is dropped to prevent S3 slowness from cascading.
-func (h *HybridLogStore) enqueueUpload(logID string, timestamp time.Time, payload map[string]string, tags map[string]string) {
-	if h.closed.Load() || isPayloadEmpty(payload) {
+// the job is dropped to prevent S3 slowness from cascading. dbEntry is the row
+// as written to the DB, which routes match against once the upload succeeds,
+// and entry the complete log; with nothing to offload, entry is copied to
+// the routes it matches directly. A nil dbEntry copies the log to no route.
+func (h *HybridLogStore) enqueueUpload(logID string, timestamp time.Time, payload map[string]string, tags map[string]string, dbEntry, entry *Log) {
+	if h.closed.Load() {
+		h.dropRouteCopy(dbEntry, mapField(payload))
+		return
+	}
+	if isPayloadEmpty(payload) {
+		if h.mirror != nil && dbEntry != nil {
+			h.mirrorDBRow(entry)
+		}
 		return
 	}
 	// Recover from send-on-closed-channel panic: Close() may interleave
@@ -756,16 +1248,106 @@ func (h *HybridLogStore) enqueueUpload(logID string, timestamp time.Time, payloa
 	// Same pattern as plugins/logging/writer.go enqueueLogEntry.
 	defer func() {
 		if r := recover(); r != nil {
-			h.droppedUploads.Add(1)
+			h.dropLogUpload(dbEntry, mapField(payload))
 		}
 	}()
 	data, err := sonic.Marshal(payload)
 	if err != nil {
 		h.logger.Warn("objectstore: failed to marshal payload for log %s: %v", logID, err)
-		h.droppedUploads.Add(1)
+		h.dropLogUpload(dbEntry, mapField(payload))
 		return
 	}
-	h.enqueueRawUpload(logID, timestamp, h.logKey(timestamp, logID), uploadKindLog, "", data, tags)
+	h.submitUpload(&uploadWork{logID: logID, timestamp: timestamp, key: h.logKey(timestamp, logID), kind: uploadKindLog, payload: data, tags: tags, routeRow: h.routeRow(dbEntry)})
+}
+
+// routeRow returns row when routes are configured, so uploads only hold a
+// reference to the row when a route may need it. Its DB-resident columns
+// complete the uploaded payload into the copy a matching route receives.
+func (h *HybridLogStore) routeRow(row *Log) *Log {
+	if h.mirror == nil {
+		return nil
+	}
+	return row
+}
+
+// enqueueFillUpload queues the payload of an insert the DB ignored because
+// the log already has a row. Such an insert supplies no content: the worker
+// writes the payload only where the stored object lacks a field, or when
+// there is no object, and never over what is stored. saved is nil for an
+// ordinary repeat, which is copied to no route. For a row an insert that
+// failed had saved, it is that row, and the copy is the row with the object.
+func (h *HybridLogStore) enqueueFillUpload(logID string, timestamp time.Time, payload map[string]string, tags map[string]string, saved *Log) {
+	if h.closed.Load() {
+		h.dropRouteCopy(saved, mapField(payload))
+		return
+	}
+	if isPayloadEmpty(payload) {
+		if h.mirror != nil && saved != nil {
+			h.mirrorDBRow(saved)
+		}
+		return
+	}
+	data, err := sonic.Marshal(payload)
+	if err != nil {
+		h.logger.Warn("objectstore: failed to marshal payload for log %s: %v", logID, err)
+		h.dropLogUpload(saved, mapField(payload))
+		return
+	}
+	h.submitUpload(&uploadWork{logID: logID, timestamp: timestamp, key: h.logKey(timestamp, logID), kind: uploadKindLog, payload: data, tags: tags, routeRow: h.routeRow(saved), fill: true})
+}
+
+// fillStoredObject prepares a fill upload (see enqueueFillUpload). It reports
+// whether a Put is still due, with work.payload set to the object to write.
+// When the stored object already holds every field, nothing is written and
+// the stored object is what the routes are handed.
+func (h *HybridLogStore) fillStoredObject(ctx context.Context, work *uploadWork) bool {
+	stored, foundKey, err := h.objectTarget.getPayload(ctx, work.key)
+	if err != nil {
+		if errors.Is(err, objectstore.ErrNotFound) {
+			return true
+		}
+		h.logger.Warn("objectstore: failed to fetch payload for log %s before a repeated insert's upload, leaving the stored object untouched: %v", work.logID, err)
+		h.dropUpload(work)
+		return false
+	}
+	var object, incoming map[string]string
+	if err := sonic.Unmarshal(stored, &object); err != nil {
+		h.logger.Warn("objectstore: failed to decode payload for log %s before a repeated insert's upload, leaving the stored object untouched: %v", work.logID, err)
+		h.dropUpload(work)
+		return false
+	}
+	if err := sonic.Unmarshal(work.payload, &incoming); err != nil {
+		h.logger.Warn("objectstore: failed to decode a repeated insert's payload for log %s: %v", work.logID, err)
+		h.dropUpload(work)
+		return false
+	}
+	if object == nil {
+		object = make(map[string]string, len(incoming))
+	}
+	filled := false
+	for k, v := range incoming {
+		if v != "" && object[k] == "" {
+			object[k] = v
+			filled = true
+		}
+	}
+	if !filled {
+		work.payload = stored
+		h.mirrorUpload(work)
+		return false
+	}
+	merged, err := sonic.Marshal(object)
+	if err != nil {
+		h.logger.Warn("objectstore: failed to marshal the filled payload for log %s: %v", work.logID, err)
+		h.dropUpload(work)
+		return false
+	}
+	if foundKey != work.key {
+		// The stored copy is in the other format; the filled object replaces it.
+		work.staleKey = foundKey
+	}
+	work.payload = merged
+	return true
 }
 
 // enqueueRawUpload submits a pre-serialized payload to the upload queue.
@@ -774,28 +1356,15 @@ func (h *HybridLogStore) enqueueUpload(logID string, timestamp time.Time, payloa
 // is full. Used by both regular log uploads (via enqueueUpload) and MCP tool
 // log uploads, which already hold raw JSON bytes.
 func (h *HybridLogStore) enqueueRawUpload(logID string, timestamp time.Time, key string, kind uploadKind, status string, data []byte, tags map[string]string) {
-	h.enqueueReplacingUpload(logID, timestamp, key, "", kind, status, data, tags)
+	h.enqueueReplacingUpload(logID, timestamp, key, "", nil, "", kind, status, data, tags)
 }
 
-// enqueueReplacingUpload is enqueueRawUpload for a full rewrite whose stored
-// copy was read from staleKey (the other-format key); the worker deletes that
-// copy once the new object is written.
-func (h *HybridLogStore) enqueueReplacingUpload(logID string, timestamp time.Time, key, staleKey string, kind uploadKind, status string, data []byte, tags map[string]string) {
-	if h.closed.Load() || len(data) == 0 {
-		return
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			h.droppedUploads.Add(1)
-		}
-	}()
-	if h.pendingBytes.Load()+int64(len(data)) > defaultMaxUploadQueueBytes {
-		h.droppedUploads.Add(1)
-		h.logger.Warn("objectstore: upload queue memory limit reached, dropping upload for log %s", logID)
-		return
-	}
-	select {
-	case h.uploadShard(logID) <- &uploadWork{
+// enqueueReplacingUpload is enqueueRawUpload for a rewrite of an object stored
+// in source (nil for local) under sourceKey ("" for key): a merge reads it from
+// there. staleKey, the copy the rewrite replaces, is deleted once the new object is
+// written when it is local; a copy in another store is left to that bucket's lifecycle rule.
+func (h *HybridLogStore) enqueueReplacingUpload(logID string, timestamp time.Time, key, staleKey string, source *objectTarget, sourceKey string, kind uploadKind, status string, data []byte, tags map[string]string) {
+	h.submitUpload(&uploadWork{
 		logID:     logID,
 		timestamp: timestamp,
 		key:       key,
@@ -804,10 +1373,43 @@ func (h *HybridLogStore) enqueueReplacingUpload(logID string, timestamp time.Tim
 		payload:   data,
 		tags:      tags,
 		staleKey:  staleKey,
-	}:
-		h.pendingBytes.Add(int64(len(data)))
+		source:    h.remoteSource(source),
+		sourceKey: sourceKey,
+	})
+}
+
+// submitUpload queues work on its log's shard, dropping it (and counting the
+// drop) when the store is closed, the payload is empty, the in-flight byte
+// budget would be exceeded or the shard is full.
+func (h *HybridLogStore) submitUpload(work *uploadWork) {
+	logID, data := work.logID, work.payload
+	if len(data) == 0 {
+		return
+	}
+	if h.closed.Load() {
+		// Nothing is uploaded after Close, and that is not counted as a dropped
+		// upload; the copy the routes would have got still is.
+		h.dropRouteCopy(work.routeRow, jsonField(data))
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			h.dropUpload(work)
+		}
+	}()
+	// The row kept for routes stays in memory as long as the payload does.
+	work.routeBytes = payloadTextBytes(work.routeRow)
+	size := int64(len(data)) + work.routeBytes
+	if h.pendingBytes.Load()+size > defaultMaxUploadQueueBytes {
+		h.dropUpload(work)
+		h.logger.Warn("objectstore: upload queue memory limit reached, dropping upload for log %s", logID)
+		return
+	}
+	select {
+	case h.uploadShard(logID) <- work:
+		h.pendingBytes.Add(size)
 	default:
-		h.droppedUploads.Add(1)
+		h.dropUpload(work)
 		h.logger.Warn("objectstore: upload queue full, dropping upload for log %s", logID)
 	}
 }
@@ -912,6 +1514,23 @@ func (h *HybridLogStore) extractUploadPayload(entry *Log) map[string]string {
 // present only when content logging and raw storage are both on.
 var errorRawBodyPaths = []string{"extra_fields.raw_request", "extra_fields.raw_response"}
 
+// withoutErrorRawBodies returns errorDetails without its provider raw bodies,
+// or unchanged when they cannot be removed.
+func withoutErrorRawBodies(errorDetails string) string {
+	stripped := errorDetails
+	for _, path := range errorRawBodyPaths {
+		if !gjson.Get(stripped, path).Exists() {
+			continue
+		}
+		next, err := sjson.Delete(stripped, path)
+		if err != nil {
+			return errorDetails
+		}
+		stripped = next
+	}
+	return stripped
+}
+
 // moveErrorRawBodiesToObject keeps error_details in the DB row without the
 // provider raw bodies it carries, and puts the whole value in the upload
 // payload instead, which FindByID merges back over the row's copy. Without it,
@@ -923,17 +1542,7 @@ func (h *HybridLogStore) moveErrorRawBodiesToObject(dbEntry *Log, payload map[st
 	if !h.offloadErrorRawBodies || dbEntry.ContentHidden || dbEntry.ErrorDetails == "" {
 		return
 	}
-	stripped := dbEntry.ErrorDetails
-	for _, path := range errorRawBodyPaths {
-		if !gjson.Get(stripped, path).Exists() {
-			continue
-		}
-		next, err := sjson.Delete(stripped, path)
-		if err != nil {
-			return
-		}
-		stripped = next
-	}
+	stripped := withoutErrorRawBodies(dbEntry.ErrorDetails)
 	if stripped == dbEntry.ErrorDetails {
 		return
 	}
@@ -961,7 +1570,11 @@ func (h *HybridLogStore) skipsOffload(entry *Log) bool {
 
 func (h *HybridLogStore) Create(ctx context.Context, entry *Log) error {
 	if h.skipsOffload(entry) {
-		return h.inner.Create(ctx, entry)
+		if err := h.inner.Create(ctx, entry); err != nil {
+			return err
+		}
+		h.mirrorDBRow(entry)
+		return nil
 	}
 	if err := entry.SerializeFields(); err != nil {
 		return fmt.Errorf("logstore: serialize before extract: %w", err)
@@ -976,7 +1589,7 @@ func (h *HybridLogStore) Create(ctx context.Context, entry *Log) error {
 		return err
 	}
 	entry.ContentSummary = dbEntry.ContentSummary
-	h.enqueueUpload(entry.ID, entry.Timestamp, payload, tags)
+	h.enqueueUpload(entry.ID, entry.Timestamp, payload, tags, &dbEntry, entry)
 	return nil
 }
 
@@ -985,7 +1598,14 @@ func (h *HybridLogStore) Create(ctx context.Context, entry *Log) error {
 // Same payload-stripping and shallow-copy semantics as Create.
 func (h *HybridLogStore) CreateIfNotExists(ctx context.Context, entry *Log) error {
 	if h.skipsOffload(entry) {
-		return h.inner.CreateIfNotExists(ctx, entry)
+		existing := h.existingRouteMatches(ctx, []*Log{entry})
+		if err := h.inner.CreateIfNotExists(ctx, entry); err != nil {
+			// The lookup above settled this id; a failed insert leaves it unsettled.
+			h.noteUnconfirmedInserts([]*Log{entry}, existing)
+			return err
+		}
+		h.mirrorInsertedDBRow(entry, existing)
+		return nil
 	}
 	if err := entry.SerializeFields(); err != nil {
 		return fmt.Errorf("logstore: serialize before extract: %w", err)
@@ -996,11 +1616,18 @@ func (h *HybridLogStore) CreateIfNotExists(ctx context.Context, entry *Log) erro
 	dbEntry := *entry
 	prepareDBEntry(&dbEntry, h.excludedPayloadFields)
 	h.moveErrorRawBodiesToObject(&dbEntry, payload)
+	existing := h.existingRouteMatches(ctx, []*Log{entry})
 	if err := h.inner.CreateIfNotExists(ctx, &dbEntry); err != nil {
+		// The lookup above settled this id; a failed insert leaves it unsettled.
+		h.noteUnconfirmedInserts([]*Log{entry}, existing)
 		return err
 	}
 	entry.ContentSummary = dbEntry.ContentSummary
-	h.enqueueUpload(entry.ID, entry.Timestamp, payload, tags)
+	if saved, ignored := existing[entry.ID]; ignored {
+		h.enqueueFillUpload(entry.ID, entry.Timestamp, payload, tags, saved)
+		return nil
+	}
+	h.enqueueUpload(entry.ID, entry.Timestamp, payload, tags, &dbEntry, entry)
 	return nil
 }
 
@@ -1016,8 +1643,12 @@ func (h *HybridLogStore) BatchCreateIfNotExists(ctx context.Context, entries []*
 		timestamp time.Time
 		payload   map[string]string
 		tags      map[string]string
+		dbEntry   *Log
+		entry     *Log
+		index     int // the entry's place in origEntries
 	}
 	var uploads []pendingUpload
+	var dbOnly []int // places in origEntries of excluded rows, written whole to the DB; mirrored directly
 
 	dbEntries := make([]*Log, 0, len(entries))
 	origEntries := make([]*Log, 0, len(entries))
@@ -1026,6 +1657,7 @@ func (h *HybridLogStore) BatchCreateIfNotExists(ctx context.Context, entries []*
 			continue
 		}
 		if h.skipsOffload(entry) {
+			dbOnly = append(dbOnly, len(origEntries))
 			dbEntries = append(dbEntries, entry)
 			origEntries = append(origEntries, entry)
 			continue
@@ -1039,20 +1671,25 @@ func (h *HybridLogStore) BatchCreateIfNotExists(ctx context.Context, entries []*
 		dbEntry := *entry
 		prepareDBEntry(&dbEntry, h.excludedPayloadFields)
 		h.moveErrorRawBodiesToObject(&dbEntry, payload)
-		dbEntries = append(dbEntries, &dbEntry)
-		origEntries = append(origEntries, entry)
 		uploads = append(uploads, pendingUpload{
 			logID:     entry.ID,
 			timestamp: entry.Timestamp,
 			payload:   payload,
 			tags:      tags,
+			dbEntry:   &dbEntry,
+			entry:     entry,
+			index:     len(origEntries),
 		})
+		dbEntries = append(dbEntries, &dbEntry)
+		origEntries = append(origEntries, entry)
 	}
 
 	if len(dbEntries) == 0 {
 		return nil
 	}
+	existing := h.existingRouteMatches(ctx, origEntries)
 	if err := h.inner.BatchCreateIfNotExists(ctx, dbEntries); err != nil {
+		h.noteUnconfirmedInserts(origEntries, existing)
 		return err
 	}
 
@@ -1060,10 +1697,57 @@ func (h *HybridLogStore) BatchCreateIfNotExists(ctx context.Context, entries []*
 		entry.ContentSummary = dbEntries[i].ContentSummary
 	}
 
+	// An id repeated in the batch is inserted once: only its first entry, in
+	// batch order, is copied. The two loops below do not follow that order, so
+	// the first entry is picked here, by its place: one entry can be in the
+	// batch twice.
+	first := make(map[string]int, len(origEntries))
+	for i, entry := range origEntries {
+		if _, seen := first[entry.ID]; !seen {
+			first[entry.ID] = i
+		}
+	}
 	for _, u := range uploads {
-		h.enqueueUpload(u.logID, u.timestamp, u.payload, u.tags)
+		kept := first[u.logID]
+		// The store kept an earlier entry that lives whole in the DB row. This
+		// one was ignored: uploaded, it would become that row's object, and a
+		// later update would read it back as the row's content.
+		if kept != u.index && h.skipsOffload(origEntries[kept]) {
+			continue
+		}
+		if saved, ignored := existing[u.logID]; ignored {
+			// The saved row is copied once, by the id's first entry.
+			if kept != u.index {
+				saved = nil
+			}
+			h.enqueueFillUpload(u.logID, u.timestamp, u.payload, u.tags, saved)
+			continue
+		}
+		if kept != u.index {
+			u.dbEntry = nil
+		}
+		h.enqueueUpload(u.logID, u.timestamp, u.payload, u.tags, u.dbEntry, u.entry)
+	}
+	for _, i := range dbOnly {
+		if entry := origEntries[i]; first[entry.ID] == i {
+			h.mirrorInsertedDBRow(entry, existing)
+		}
 	}
 	return nil
+}
+
+// mirrorInsertedDBRow copies an excluded row after its IfNotExists insert.
+// existing is that insert's lookup (see existingRouteMatches): an entry the
+// DB ignored is not copied, except that a row an insert that failed had
+// saved is copied as saved.
+func (h *HybridLogStore) mirrorInsertedDBRow(entry *Log, existing map[string]*Log) {
+	saved, ignored := existing[entry.ID]
+	switch {
+	case !ignored:
+		h.mirrorDBRow(entry)
+	case saved != nil:
+		h.mirrorDBRow(saved)
+	}
 }
 
 // FindByID loads a log row from the DB and hydrates its payload fields from
@@ -1090,8 +1774,12 @@ func (h *HybridLogStore) hydrateLog(ctx context.Context, log *Log, requestedFiel
 	if log == nil || !log.HasObject || log.ContentHidden {
 		return
 	}
-	key := h.logKey(log.Timestamp, log.ID)
-	data, _, err := h.getPayload(ctx, key)
+	store := h.storeFor(log.ObjectStoreID)
+	if store == nil {
+		h.logger.Warn("%v", unknownStoreError(log.ObjectStoreID, log.ID))
+		return
+	}
+	data, _, err := store.getPayload(ctx, store.logKey(log.Timestamp, log.ID))
 	if err != nil {
 		h.logger.Warn("objectstore: failed to fetch payload for log %s: %v", log.ID, err)
 		return // Graceful degradation
@@ -1119,25 +1807,29 @@ func (h *HybridLogStore) hydrateMCPToolLog(ctx context.Context, log *MCPToolLog)
 // the update path where the payload must be loaded even when has_object has
 // not yet been set on the DB row.
 func (h *HybridLogStore) hydrateMCPToolLogFromObject(ctx context.Context, log *MCPToolLog) error {
-	_, err := h.hydrateMCPToolLogFromObjectKey(ctx, log)
+	_, _, err := h.hydrateMCPToolLogFromObjectKey(ctx, log)
 	return err
 }
 
 // hydrateMCPToolLogFromObjectKey is hydrateMCPToolLogFromObject that also
-// returns the key the payload was read from ("" when log is nil).
-func (h *HybridLogStore) hydrateMCPToolLogFromObjectKey(ctx context.Context, log *MCPToolLog) (string, error) {
+// returns the key the payload was read from and the store holding it ("" and
+// nil when log is nil).
+func (h *HybridLogStore) hydrateMCPToolLogFromObjectKey(ctx context.Context, log *MCPToolLog) (string, *objectTarget, error) {
 	if log == nil {
-		return "", nil
+		return "", nil, nil
 	}
-	key := h.mcpToolKey(log.Timestamp, log.ID)
-	data, found, err := h.getPayload(ctx, key)
+	store := h.rowStore(log.HasObject, log.ObjectStoreID)
+	if store == nil {
+		return "", nil, unknownStoreError(log.ObjectStoreID, log.ID)
+	}
+	data, found, err := store.getPayload(ctx, store.mcpToolKey(log.Timestamp, log.ID))
 	if err != nil {
-		return "", fmt.Errorf("objectstore: fetch MCP tool log payload for %s: %w", log.ID, err)
+		return "", nil, fmt.Errorf("objectstore: fetch MCP tool log payload for %s: %w", log.ID, err)
 	}
 	if mergeErr := MergeMCPToolLogPayloadFromJSON(log, data); mergeErr != nil {
-		return "", fmt.Errorf("objectstore: merge MCP tool log payload for %s: %w", log.ID, mergeErr)
+		return "", nil, fmt.Errorf("objectstore: merge MCP tool log payload for %s: %w", log.ID, mergeErr)
 	}
-	return found, nil
+	return found, store, nil
 }
 
 // Update passes the update through to the inner store for index/scalar field
@@ -1164,15 +1856,9 @@ func (h *HybridLogStore) DeleteLog(ctx context.Context, id string) error {
 		return err
 	}
 	if log != nil && log.HasObject {
-		var delErr error
-		if keys := h.withAlternateKeys(h.logKey(log.Timestamp, log.ID)); len(keys) == 1 {
-			delErr = h.objects.Delete(ctx, keys[0])
-		} else {
-			delErr = h.objects.DeleteBatch(ctx, keys)
-		}
-		if delErr != nil {
-			h.logger.Warn("objectstore: failed to delete object for log %s: %v", id, delErr)
-		}
+		keys := objectKeysByStore{}
+		h.addKeys(keys, log.ObjectStoreID, log.ID, func(t *objectTarget) string { return t.logKey(log.Timestamp, log.ID) })
+		h.deleteKeys(ctx, keys, "log")
 	}
 	return err
 }
@@ -1183,14 +1869,14 @@ func (h *HybridLogStore) DeleteLog(ctx context.Context, id string) error {
 // object-store entries to clean up.
 func (h *HybridLogStore) DeleteLogs(ctx context.Context, ids []string) error {
 	// Collect keys for S3 deletion before removing from DB.
-	var keys []string
+	keys := objectKeysByStore{}
 	for _, id := range ids {
 		log, findErr := h.inner.FindByID(ctx, id)
 		if findErr != nil && !errors.Is(findErr, ErrNotFound) {
 			return findErr
 		}
 		if log != nil && log.HasObject {
-			keys = append(keys, h.withAlternateKeys(h.logKey(log.Timestamp, log.ID))...)
+			h.addKeys(keys, log.ObjectStoreID, log.ID, func(t *objectTarget) string { return t.logKey(log.Timestamp, log.ID) })
 		}
 	}
 	// A partial delete still removed the rows, so their payloads go too.
@@ -1198,11 +1884,7 @@ func (h *HybridLogStore) DeleteLogs(ctx context.Context, ids []string) error {
 	if err != nil && !errors.Is(err, ErrPartialLogDelete) {
 		return err
 	}
-	if len(keys) > 0 {
-		if delErr := h.objects.DeleteBatch(ctx, keys); delErr != nil {
-			h.logger.Warn("objectstore: failed to batch delete %d objects: %v", len(keys), delErr)
-		}
-	}
+	h.deleteKeys(ctx, keys, "log")
 	return err
 }
 
@@ -1254,10 +1936,23 @@ func (h *HybridLogStore) Close(ctx context.Context) error {
 		close(h.markQueue)
 		h.markWG.Wait()
 	}
+	// The upload workers hand copies to the mirror, so it drains after them.
+	h.mirror.close(ctx)
 	if err := h.objects.Close(); err != nil {
 		h.logger.Warn("objectstore: error closing object store: %v", err)
 	}
+	for id, peer := range h.peers {
+		if err := peer.objects.Close(); err != nil {
+			h.logger.Warn("objectstore: error closing peer object store %s: %v", id, err)
+		}
+	}
 	return h.inner.Close(ctx)
+}
+
+// ObjectStorageRouteStats returns each object storage route's written and
+// dropped copy counts, or nil when no routes are configured.
+func (h *HybridLogStore) ObjectStorageRouteStats() []ObjectStorageRouteStats {
+	return h.mirror.stats()
 }
 
 // DroppedUploads returns the number of S3 uploads that were dropped.
@@ -1517,7 +2212,11 @@ func (h *HybridLogStore) hydrateLogForBilling(ctx context.Context, log *Log) err
 		fields = append(fields, col)
 	}
 
-	data, _, err := h.getPayload(ctx, h.logKey(log.Timestamp, log.ID))
+	store := h.storeFor(log.ObjectStoreID)
+	if store == nil {
+		return unknownStoreError(log.ObjectStoreID, log.ID)
+	}
+	data, _, err := store.getPayload(ctx, store.logKey(log.Timestamp, log.ID))
 	if err != nil {
 		return fmt.Errorf("fetch payload: %w", err)
 	}
@@ -1698,10 +2397,18 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 		logID     string
 		timestamp time.Time
 		payload   map[string]string
-		tagRow    *Log // the saved row with every entry's non-zero fields applied, in batch order
+		tagRow    *Log          // the saved row with every entry's non-zero fields applied, in batch order
+		source    *objectTarget // store holding the row's object; nil when this node has no config for it
+		hidden    bool          // the visibility the batch leaves in the database: its last entry's
 	}
 	uploadsByID := make(map[string]*pendingUpload)
 	var uploadOrder []string
+	// Excluded rows, as the batch leaves them, for the routes to match; only
+	// built when routes are configured.
+	dbOnlyByID := make(map[string]*Log)
+	var dbOnlyOrder []string
+	// Which history and error columns the batch set for an id, for its route copy.
+	historySet := make(map[string]suppliedHistory)
 	rowsByID := make(map[string]*Log)
 	dbEntries := make([]*Log, 0, len(entries))
 	for _, entry := range entries {
@@ -1729,10 +2436,45 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 		hidden := entry.ContentHidden
 		if _, excluded := h.excludedRequestTypes[row.Object]; excluded && !hidden {
 			dbEntries = append(dbEntries, entry)
+			// A copy job reads the primary store on the upload queue ordinary
+			// offloads share, so none is built for a type no route can match.
+			if h.mirror.mayMatchType(row.Object) {
+				merged := dbOnlyByID[entry.ID]
+				if merged == nil {
+					// Start from the row as the batch has left it so far: a hidden
+					// update earlier in the batch is already applied to its tag row.
+					base := row
+					if pending := uploadsByID[entry.ID]; pending != nil {
+						base = pending.tagRow
+					}
+					// The row was read with its columns parsed; drop them so an
+					// update that sets only a serialized column is not reverted when
+					// the copy is serialized.
+					copied := *base
+					clearParsedForCopy(&copied)
+					merged = &copied
+					dbOnlyByID[entry.ID] = merged
+					dbOnlyOrder = append(dbOnlyOrder, entry.ID)
+				}
+				update := *entry
+				if err := update.SerializeFields(); err != nil {
+					h.logger.Warn("objectstore mirror: failed to serialize update for log %s: %v", entry.ID, err)
+				}
+				historySet[entry.ID] = historySet[entry.ID].with(&update)
+				// Serialized columns are the only source from here on: a parsed
+				// value kept on the merged row would be serialized over a later
+				// update that sets only the column.
+				clearParsedForCopy(&update)
+				overlayUpdateOnCopy(merged, &update)
+				merged.ContentHidden = false
+			}
 			continue
 		}
 		if err := entry.SerializeFields(); err != nil {
 			return fmt.Errorf("logstore: serialize before update: %w", err)
+		}
+		if h.mirror != nil {
+			historySet[entry.ID] = historySet[entry.ID].with(entry)
 		}
 		// Shallow copies so the caller's entry is preserved on DB failure.
 		payloadEntry := *entry
@@ -1747,7 +2489,10 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 		upload := uploadsByID[entry.ID]
 		if upload == nil {
 			tagRow := *row
-			upload = &pendingUpload{logID: row.ID, timestamp: row.Timestamp, payload: make(map[string]string), tagRow: &tagRow}
+			// Serialized columns are the only source on this copy: route matching
+			// prefers a parsed field, and an update can set just the column.
+			clearParsedPayload(&tagRow)
+			upload = &pendingUpload{logID: row.ID, timestamp: row.Timestamp, payload: make(map[string]string), tagRow: &tagRow, source: h.rowStore(row.HasObject, row.ObjectStoreID)}
 			uploadsByID[entry.ID] = upload
 			uploadOrder = append(uploadOrder, entry.ID)
 		}
@@ -1775,7 +2520,25 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 		}
 		// Tags describe the row as the batch leaves it: the selected key, virtual
 		// key, routing rule and stream flag only arrive with the completion.
+		summary := upload.tagRow.ContentSummary
 		overlayNonZeroFields(upload.tagRow, entry)
+		clearParsedPayload(upload.tagRow)
+		// Two columns do not follow "non-zero wins" in the database update.
+		// content_summary is left out of it, so the summary SerializeFields
+		// built from this entry alone is not the row's; only a realtime
+		// correction replaces it. content_hidden is always written, false too.
+		upload.tagRow.ContentSummary = summary
+		if entry.RealtimeInputCorrection != nil {
+			upload.tagRow.ContentSummary = entry.RealtimeInputCorrection.Summary
+		}
+		upload.hidden = hidden
+		// An excluded row with a visible update in this batch has one row for its
+		// route copy: every entry is applied to it in batch order, this one too.
+		if merged := dbOnlyByID[entry.ID]; merged != nil {
+			overlayUpdateOnCopy(merged, entry)
+			clearParsedForCopy(merged)
+			merged.ContentHidden = hidden
+		}
 		dbEntries = append(dbEntries, &dbEntry)
 	}
 	if len(dbEntries) == 0 {
@@ -1786,18 +2549,185 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 	}
 	for _, id := range uploadOrder {
 		u := uploadsByID[id]
+		// An excluded row with a visible update gets its one copy from the merged
+		// row, queued after this upload; the upload itself copies nothing.
+		_, copiedLater := dbOnlyByID[id]
+		// Nothing new to offload, but the update can still make the log match a
+		// route: copy the stored object merged with the row, without a Put.
+		mirrorOnly := false
 		if isPayloadEmpty(u.payload) {
-			continue
+			if copiedLater || h.mirror == nil || (!u.tagRow.ContentHidden && len(h.mirror.matching(u.tagRow)) == 0) {
+				continue
+			}
+			mirrorOnly = true
+		}
+		routeRow := h.routeRow(u.tagRow)
+		if copiedLater {
+			routeRow = nil
 		}
 		data, err := sonic.Marshal(u.payload)
 		if err != nil {
 			h.logger.Warn("objectstore: failed to marshal merge payload for log %s: %v", u.logID, err)
-			h.droppedUploads.Add(1)
+			h.dropLogUpload(routeRow, mapField(u.payload))
 			continue
 		}
-		h.enqueueRawUpload(u.logID, u.timestamp, h.logKey(u.timestamp, u.logID), uploadKindLogMerge, "", data, BuildTags(u.tagRow))
+		if u.source == nil {
+			// Merging without the stored object would replace its input with the late fields alone.
+			h.logger.Warn("%v; late payload fields are not uploaded", unknownStoreError(u.tagRow.ObjectStoreID, u.logID))
+			h.dropLogUpload(routeRow, jsonField(data))
+			continue
+		}
+		// The route copy states the visibility the database now holds. tagRow
+		// keeps the flag the row was saved with: above, it decides whether
+		// matching needs the stored object.
+		if routeRow != nil {
+			visible := *u.tagRow
+			visible.ContentHidden = u.hidden
+			routeRow = &visible
+		}
+		h.submitUpload(&uploadWork{
+			logID:      u.logID,
+			timestamp:  u.timestamp,
+			key:        h.logKey(u.timestamp, u.logID),
+			source:     h.remoteSource(u.source),
+			sourceKey:  u.source.logKey(u.timestamp, u.logID),
+			kind:       uploadKindLogMerge,
+			payload:    data,
+			tags:       BuildTags(u.tagRow),
+			routeRow:   routeRow,
+			mirrorOnly: mirrorOnly,
+		})
+	}
+	// Every excluded row's copy goes through its id's upload shard, after the
+	// uploads above and after any still queued from an earlier call, and reads
+	// the stored object there. Whether the row has content in an object is not
+	// decided from the row read above: an upload can finish, and its has_object
+	// flip can land, at any point after that read. A row with no object is
+	// copied as it is.
+	for _, id := range dbOnlyOrder {
+		h.mirrorDBRowWithObject(dbOnlyByID[id], historySet[id])
 	}
 	return nil
+}
+
+// mirrorDBRowWithObject hands an updated excluded row to the routes. Part of
+// its content may be in a stored object: the row was saved hidden, so
+// offloaded, before an update made it visible. The row's fields are laid over
+// the stored object, if there is one, and the result is copied; the object
+// itself is not rewritten. set names the history columns the batch wrote. A
+// copy that cannot be built is counted in droppedUploads.
+func (h *HybridLogStore) mirrorDBRowWithObject(row *Log, set suppliedHistory) {
+	full := *row
+	if err := full.SerializeFields(); err != nil {
+		h.logger.Warn("objectstore mirror: failed to serialize log %s: %v", row.ID, err)
+		h.dropLogUpload(row, nil)
+		return
+	}
+	// SerializeFields writes these four columns from their source even when
+	// the source is empty, which blanks them. The row here holds its columns
+	// with their sources cleared (see clearParsedForCopy), so a column whose
+	// source is empty keeps the row's value.
+	if len(full.AttemptTrailParsed) == 0 {
+		full.AttemptTrail = row.AttemptTrail
+	}
+	if len(full.OverheadBreakdownParsed) == 0 {
+		full.OverheadBreakdown = row.OverheadBreakdown
+	}
+	if len(full.RoutingEnginesUsed) == 0 {
+		full.RoutingEnginesUsedStr = row.RoutingEnginesUsedStr
+	}
+	if len(full.ToolCallNames) == 0 {
+		full.ToolCallNamesStr = row.ToolCallNamesStr
+	}
+	payload := ExtractPayload(&full)
+	// A row offloaded before its request type was excluded keeps only the last
+	// user message; its object holds the full history. The row's history is
+	// laid over the object only when this batch set it, even to the value the
+	// row already held. The row's has_object flag is not consulted: an object
+	// can exist though every flip failed. With no object at all, the copy takes
+	// the history from routeRow instead.
+	if !set.input {
+		delete(payload, "input_history")
+	}
+	if !set.responsesInput {
+		delete(payload, "responses_input_history")
+	}
+	// Such a row's error lost its raw bodies to the object. An error this
+	// batch did not set reaches the copy through routeRow, where mirrorUpload
+	// restores those bodies when the object still holds the same error; laid
+	// over the object here, the row's stripped error would replace them first.
+	// An error the batch set is laid over the object, bodies and all: the same
+	// error can arrive again with a new body.
+	if !set.errorDetails {
+		delete(payload, "error_details")
+	}
+	for k, v := range payload {
+		if v == "" {
+			delete(payload, k)
+		}
+	}
+	data, err := sonic.Marshal(payload)
+	if err != nil {
+		h.logger.Warn("objectstore mirror: failed to marshal payload for log %s: %v", row.ID, err)
+		h.dropLogUpload(&full, mapField(payload))
+		return
+	}
+	h.submitUpload(&uploadWork{
+		logID:      full.ID,
+		timestamp:  full.Timestamp,
+		key:        h.logKey(full.Timestamp, full.ID),
+		kind:       uploadKindLogMerge,
+		payload:    data,
+		tags:       BuildTags(&full),
+		routeRow:   &full,
+		mirrorOnly: true,
+	})
+}
+
+// suppliedHistory records which of the serialized columns that a stored
+// object can also hold a batch set for a row: the two histories and the error.
+type suppliedHistory struct {
+	input, responsesInput, errorDetails bool
+}
+
+// with adds the columns update sets. update must be serialized.
+func (s suppliedHistory) with(update *Log) suppliedHistory {
+	s.input = s.input || update.InputHistory != ""
+	s.responsesInput = s.responsesInput || update.ResponsesInputHistory != ""
+	s.errorDetails = s.errorDetails || update.ErrorDetails != ""
+	return s
+}
+
+// clearParsedForCopy clears every parsed field SerializeFields would write
+// over its column, so a row copy built for routes takes its serialized
+// columns as the only source. clearParsedPayload covers the payload fields;
+// the rest are columns that stay in the row, which it leaves in place.
+func clearParsedForCopy(l *Log) {
+	clearParsedPayload(l)
+	l.MetadataParsed = nil
+	l.AttemptTrailParsed = nil
+	l.OverheadBreakdownParsed = nil
+	l.BatchDebugParsed = nil
+	l.VideoDebugParsed = nil
+	l.BudgetIDsParsed = nil
+	l.RateLimitIDsParsed = nil
+	l.TeamIDsParsed, l.TeamNamesParsed = nil, nil
+	l.CustomerIDsParsed, l.CustomerNamesParsed = nil, nil
+	l.BusinessUnitIDsParsed, l.BusinessUnitNamesParsed = nil, nil
+}
+
+// overlayUpdateOnCopy applies a serialized update to the row copy built for
+// routes, as the database update applies it to the row: non-zero fields win,
+// except content_summary. The update leaves that column out, so the summary
+// SerializeFields built from the update alone is not the row's; only a
+// realtime correction replaces it.
+func overlayUpdateOnCopy(row, update *Log) {
+	summary := row.ContentSummary
+	overlayNonZeroFields(row, update)
+	row.ContentSummary = summary
+	if update.RealtimeInputCorrection != nil {
+		row.ContentSummary = update.RealtimeInputCorrection.Summary
+	}
 }
 
 // overlayNonZeroFields copies every non-zero field of src onto dst, the same
@@ -2032,9 +2962,60 @@ func applyMCPToolLogUpdateMap(target *MCPToolLog, updates map[string]interface{}
 			if v, ok := value.(string); ok {
 				target.Status = v
 			}
+		case "app", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name",
+			"business_unit_id", "business_unit_name", "project_id", "project_name":
+			if v, ok := stringUpdate(value); ok {
+				*mcpToolLogAttributionColumn(target, key) = v
+			}
 		}
 	}
 	return target.DeserializeFields()
+}
+
+// mcpToolLogAttributionColumn returns the nullable attribution column an update names; the caller has
+// matched the name already.
+func mcpToolLogAttributionColumn(target *MCPToolLog, column string) **string {
+	switch column {
+	case "app":
+		return &target.App
+	case "team_id":
+		return &target.TeamID
+	case "team_name":
+		return &target.TeamName
+	case "customer_id":
+		return &target.CustomerID
+	case "customer_name":
+		return &target.CustomerName
+	case "user_id":
+		return &target.UserID
+	case "user_name":
+		return &target.UserName
+	case "business_unit_id":
+		return &target.BusinessUnitID
+	case "business_unit_name":
+		return &target.BusinessUnitName
+	case "project_id":
+		return &target.ProjectID
+	default:
+		return &target.ProjectName
+	}
+}
+
+// mcpToolLogAttributionUpdates lists the attribution columns a struct update sets, with their values.
+func mcpToolLogAttributionUpdates(update *MCPToolLog) map[string]*string {
+	out := map[string]*string{}
+	for column, v := range map[string]*string{
+		"app": update.App, "team_id": update.TeamID, "team_name": update.TeamName,
+		"customer_id": update.CustomerID, "customer_name": update.CustomerName,
+		"user_id": update.UserID, "user_name": update.UserName,
+		"business_unit_id": update.BusinessUnitID, "business_unit_name": update.BusinessUnitName,
+		"project_id": update.ProjectID, "project_name": update.ProjectName,
+	} {
+		if v != nil {
+			out[column] = v
+		}
+	}
+	return out
 }
 
 // applyMCPToolLogUpdateStruct applies the updates from a MCPToolLog struct to the target MCPToolLog entry.
@@ -2059,6 +3040,9 @@ func applyMCPToolLogUpdateStruct(target *MCPToolLog, update *MCPToolLog) error {
 	}
 	if update.VirtualKeyName != nil {
 		target.VirtualKeyName = update.VirtualKeyName
+	}
+	for column, v := range mcpToolLogAttributionUpdates(update) {
+		*mcpToolLogAttributionColumn(target, column) = v
 	}
 	if update.Arguments != "" {
 		target.Arguments = update.Arguments
@@ -2153,6 +3137,9 @@ func prepareMCPToolLogDBUpdatesFromStruct(update MCPToolLog) (map[string]any, er
 	}
 	if update.VirtualKeyName != nil {
 		out["virtual_key_name"] = *update.VirtualKeyName
+	}
+	for column, v := range mcpToolLogAttributionUpdates(&update) {
+		out[column] = *v
 	}
 	if update.Arguments != "" {
 		out["arguments"] = update.Arguments
@@ -2288,7 +3275,7 @@ func (h *HybridLogStore) UpdateMCPToolLog(ctx context.Context, id string, entry 
 	if err != nil {
 		return err
 	}
-	foundKey, err := h.hydrateMCPToolLogFromObjectKey(ctx, current)
+	foundKey, source, err := h.hydrateMCPToolLogFromObjectKey(ctx, current)
 	if err != nil {
 		return err
 	}
@@ -2312,10 +3299,10 @@ func (h *HybridLogStore) UpdateMCPToolLog(ctx context.Context, id string, entry 
 	}
 	key := h.mcpToolKey(current.Timestamp, current.ID)
 	staleKey := ""
-	if foundKey != key {
+	if foundKey != key || h.remoteSource(source) != nil {
 		staleKey = foundKey
 	}
-	h.enqueueReplacingUpload(current.ID, current.Timestamp, key, staleKey, uploadKindMCP, current.Status, payload, BuildMCPToolTags(current))
+	h.enqueueReplacingUpload(current.ID, current.Timestamp, key, staleKey, source, "", uploadKindMCP, current.Status, payload, BuildMCPToolTags(current))
 	return nil
 }
 
@@ -2428,7 +3415,7 @@ func (h *HybridLogStore) hydrateAgentLogDetail(ctx context.Context, detail *Agen
 	if !detail.hasObject || detail.contentHidden {
 		return
 	}
-	entry := &AgentLog{ID: detail.ID, Timestamp: detail.Timestamp, HasObject: detail.hasObject, ContentHidden: detail.contentHidden, PayloadReference: detail.payloadReference}
+	entry := &AgentLog{ID: detail.ID, Timestamp: detail.Timestamp, HasObject: detail.hasObject, ContentHidden: detail.contentHidden, PayloadReference: detail.payloadReference, ObjectStoreID: detail.objectStoreID}
 	h.hydrateAgentLog(ctx, entry)
 	detail.RawRequest, detail.RawResponse = entry.RawRequest, entry.RawResponse
 	detail.RequestBody = entry.RequestBody
@@ -2440,11 +3427,12 @@ func (h *HybridLogStore) hydrateAgentLog(ctx context.Context, entry *AgentLog) {
 	if entry == nil || !entry.HasObject || entry.ContentHidden {
 		return
 	}
-	key := h.agentLogKey(entry.Timestamp, entry.ID)
-	if entry.PayloadReference != nil && *entry.PayloadReference != "" {
-		key = *entry.PayloadReference
+	store := h.storeFor(entry.ObjectStoreID)
+	if store == nil {
+		h.logger.Warn("%v", unknownStoreError(entry.ObjectStoreID, entry.ID))
+		return
 	}
-	data, _, err := h.getPayload(ctx, key)
+	data, _, err := store.getPayload(ctx, agentObjectKey(store, entry))
 	if err != nil {
 		h.logger.Warn("objectstore: failed to hydrate A2A log %s: %v", entry.ID, err)
 		return
@@ -2472,15 +3460,23 @@ func (h *HybridLogStore) GetAgentHistogram(ctx context.Context, filter AgentLogH
 	return h.inner.GetAgentHistogram(ctx, filter, bucketSizeSeconds)
 }
 
+// agentObjectKey is the key of entry's object in store: the reference the row holds, else the default key.
+func agentObjectKey(store *objectTarget, entry *AgentLog) string {
+	if entry.PayloadReference != nil && *entry.PayloadReference != "" {
+		return *entry.PayloadReference
+	}
+	return store.agentLogKey(entry.Timestamp, entry.ID)
+}
+
 func (h *HybridLogStore) hydrateAgentLogFromObject(ctx context.Context, entry *AgentLog) error {
 	if entry == nil {
 		return nil
 	}
-	key := h.agentLogKey(entry.Timestamp, entry.ID)
-	if entry.PayloadReference != nil && *entry.PayloadReference != "" {
-		key = *entry.PayloadReference
+	store := h.rowStore(entry.HasObject, entry.ObjectStoreID)
+	if store == nil {
+		return unknownStoreError(entry.ObjectStoreID, entry.ID)
 	}
-	data, _, err := h.getPayload(ctx, key)
+	data, _, err := store.getPayload(ctx, agentObjectKey(store, entry))
 	if err != nil {
 		return fmt.Errorf("objectstore: fetch Agent log payload for %s: %w", entry.ID, err)
 	}
@@ -2564,10 +3560,8 @@ func (h *HybridLogStore) UpdateAgentLog(ctx context.Context, id string, entry an
 			dbUpdates[field] = value
 		}
 	}
-	previousKey := h.agentLogKey(current.Timestamp, current.ID)
-	if current.PayloadReference != nil && *current.PayloadReference != "" {
-		previousKey = *current.PayloadReference
-	}
+	applyAgentTagUpdates(current, dbUpdates)
+	previousStore := h.rowStore(current.HasObject, current.ObjectStoreID)
 	key := h.agentLogRevisionKey(current.Timestamp, current.ID)
 	payload, err := MarshalAgentLogPayload(current)
 	if err != nil {
@@ -2582,12 +3576,15 @@ func (h *HybridLogStore) UpdateAgentLog(ctx context.Context, id string, entry an
 	dbUpdates["raw_response"] = dbEntry.RawResponse
 	dbUpdates["payload_reference"] = dbEntry.PayloadReference
 	dbUpdates["has_object"] = false
+	dbUpdates["object_store_id"] = nil // the new revision is uploaded locally; its flip records this store
 	if err := h.inner.UpdateAgentLog(ctx, id, dbUpdates); err != nil {
 		return err
 	}
 	// The row now references key, so the previous object is unreferenced. A
 	// queued upload or flip for it sees the new reference and stands down.
-	h.deleteObject(previousKey, current.ID)
+	if previousStore != nil {
+		previousStore.deleteObject(h.logger, agentObjectKey(previousStore, current), current.ID)
+	}
 	h.enqueueRawUpload(current.ID, current.Timestamp, key, uploadKindAgent, current.Status, payload, BuildAgentLogTags(current))
 	return nil
 }
@@ -2605,25 +3602,17 @@ func (h *HybridLogStore) DeleteAgentLogs(ctx context.Context, ids []string) erro
 	if err != nil {
 		return err
 	}
-	keys := make([]string, 0, len(entries))
+	keys := objectKeysByStore{}
 	for _, entry := range entries {
 		if !entry.HasObject {
 			continue
 		}
-		key := h.agentLogKey(entry.Timestamp, entry.ID)
-		if entry.PayloadReference != nil && *entry.PayloadReference != "" {
-			key = *entry.PayloadReference
-		}
-		keys = append(keys, h.withAlternateKeys(key)...)
+		h.addKeys(keys, entry.ObjectStoreID, entry.ID, func(t *objectTarget) string { return agentObjectKey(t, entry) })
 	}
 	if err := h.inner.DeleteAgentLogs(ctx, ids); err != nil {
 		return err
 	}
-	if len(keys) > 0 {
-		if delErr := h.objects.DeleteBatch(ctx, keys); delErr != nil {
-			h.logger.Warn("objectstore: failed to batch delete %d A2A log objects: %v", len(keys), delErr)
-		}
-	}
+	h.deleteKeys(ctx, keys, "A2A log")
 	return nil
 }
 
@@ -2644,24 +3633,20 @@ func (h *HybridLogStore) HasMCPToolLogs(ctx context.Context) (bool, error) {
 
 // DeleteMCPToolLogs deletes MCP tool logs with the given IDs, including any associated object storage objects.
 func (h *HybridLogStore) DeleteMCPToolLogs(ctx context.Context, ids []string) error {
-	var keys []string
+	keys := objectKeysByStore{}
 	for _, id := range ids {
 		log, findErr := h.inner.FindMCPToolLog(ctx, id)
 		if findErr != nil && !errors.Is(findErr, ErrNotFound) {
 			return findErr
 		}
 		if log != nil && log.HasObject {
-			keys = append(keys, h.withAlternateKeys(h.mcpToolKey(log.Timestamp, log.ID))...)
+			h.addKeys(keys, log.ObjectStoreID, log.ID, func(t *objectTarget) string { return t.mcpToolKey(log.Timestamp, log.ID) })
 		}
 	}
 	if err := h.inner.DeleteMCPToolLogs(ctx, ids); err != nil {
 		return err
 	}
-	if len(keys) > 0 {
-		if delErr := h.objects.DeleteBatch(ctx, keys); delErr != nil {
-			h.logger.Warn("objectstore: failed to batch delete %d MCP tool log objects: %v", len(keys), delErr)
-		}
-	}
+	h.deleteKeys(ctx, keys, "MCP tool log")
 	return nil
 }
 
@@ -2965,6 +3950,135 @@ func (h *HybridLogStore) prepareRelayDBEntry(dbEntry, full *RelayLog, key string
 	}
 }
 
+// applyRelayTagUpdates lays an update's tag-readable columns over row, so the object's tags describe the row
+// as the update leaves it. A string column changes only to a non-empty value; a nullable one takes what the
+// update writes, nil included.
+func applyRelayTagUpdates(row *RelayLog, updates map[string]any) {
+	for column, v := range updates {
+		var nullable **string
+		var required *string
+		switch column {
+		case "status":
+			required = &row.Status
+		case "model":
+			required = &row.Model
+		case "kind":
+			required = &row.Kind
+		case "method":
+			required = &row.Method
+		case "relay_name":
+			required = &row.RelayName
+		case "app":
+			nullable = &row.App
+		case "virtual_key_id":
+			nullable = &row.VirtualKeyID
+		case "virtual_key_name":
+			nullable = &row.VirtualKeyName
+		case "team_id":
+			nullable = &row.TeamID
+		case "team_name":
+			nullable = &row.TeamName
+		case "customer_id":
+			nullable = &row.CustomerID
+		case "customer_name":
+			nullable = &row.CustomerName
+		case "user_id":
+			nullable = &row.UserID
+		case "user_name":
+			nullable = &row.UserName
+		case "business_unit_id":
+			nullable = &row.BusinessUnitID
+		case "business_unit_name":
+			nullable = &row.BusinessUnitName
+		case "project_id":
+			nullable = &row.ProjectID
+		case "project_name":
+			nullable = &row.ProjectName
+		default:
+			continue
+		}
+		str, ok := stringUpdate(v)
+		switch {
+		case !ok:
+		case nullable != nil:
+			*nullable = str
+		case str == nil:
+			*required = "" // ClickHouse stores a nil required column as "", so the tag row must match it
+		default:
+			*required = *str // the database write stores "" too, so the tag row must match it
+		}
+	}
+}
+
+// applyAgentTagUpdates copies the tag-readable columns an update writes onto row, so the tags built from it
+// match the saved row: a nullable column takes the value as given, a required one takes any non-nil string.
+func applyAgentTagUpdates(row *AgentLog, updates map[string]any) {
+	for column, v := range updates {
+		var nullable **string
+		var required *string
+		switch column {
+		case "status":
+			required = &row.Status
+		case "agent_name":
+			required = &row.AgentName
+		case "operation":
+			required = &row.Operation
+		case "record_kind":
+			required = &row.RecordKind
+		case "virtual_key_id":
+			nullable = &row.VirtualKeyID
+		case "virtual_key_name":
+			nullable = &row.VirtualKeyName
+		case "team_id":
+			nullable = &row.TeamID
+		case "team_name":
+			nullable = &row.TeamName
+		case "customer_id":
+			nullable = &row.CustomerID
+		case "customer_name":
+			nullable = &row.CustomerName
+		case "user_id":
+			nullable = &row.UserID
+		case "user_name":
+			nullable = &row.UserName
+		case "business_unit_id":
+			nullable = &row.BusinessUnitID
+		case "business_unit_name":
+			nullable = &row.BusinessUnitName
+		case "project_id":
+			nullable = &row.ProjectID
+		case "project_name":
+			nullable = &row.ProjectName
+		default:
+			continue
+		}
+		str, ok := stringUpdate(v)
+		switch {
+		case !ok:
+		case nullable != nil:
+			*nullable = str
+		case str == nil:
+			*required = "" // ClickHouse stores a nil required column as ""; RDB rejects the write before any upload
+		default:
+			*required = *str
+		}
+	}
+}
+
+// stringUpdate reads a string column's value from an update map, which carries it as string, *string or nil.
+func stringUpdate(v any) (*string, bool) {
+	switch t := v.(type) {
+	case nil:
+		return nil, true
+	case string:
+		return &t, true
+	case *string:
+		return t, true
+	default:
+		return nil, false
+	}
+}
+
 // BatchCreateRelayLogsIfNotExists inserts the rows with their bodies cut to a preview and
 // uploads the full bodies of the rows it inserted, so a duplicate never overwrites an object.
 func (h *HybridLogStore) BatchCreateRelayLogsIfNotExists(ctx context.Context, entries []*RelayLog) ([]string, error) {
@@ -3036,7 +4150,12 @@ func (h *HybridLogStore) hydrateRelayLog(ctx context.Context, entry *RelayLog) {
 	if entry == nil || !entry.HasObject || entry.ContentHidden {
 		return
 	}
-	data, _, err := h.getPayload(ctx, h.relayObjectKey(entry))
+	store := h.storeFor(entry.ObjectStoreID)
+	if store == nil {
+		h.logger.Warn("%v", unknownStoreError(entry.ObjectStoreID, entry.ID))
+		return
+	}
+	data, _, err := store.getPayload(ctx, relayObjectKey(store, entry))
 	if err != nil {
 		h.logger.Warn("objectstore: failed to hydrate relay log %s: %v", entry.ID, err)
 		return
@@ -3046,11 +4165,12 @@ func (h *HybridLogStore) hydrateRelayLog(ctx context.Context, entry *RelayLog) {
 	}
 }
 
-func (h *HybridLogStore) relayObjectKey(entry *RelayLog) string {
+// relayObjectKey is the key of entry's object in store: the reference the row holds, else the default key.
+func relayObjectKey(store *objectTarget, entry *RelayLog) string {
 	if entry.PayloadReference != nil && *entry.PayloadReference != "" {
 		return *entry.PayloadReference
 	}
-	return h.relayLogKey(entry.Timestamp, entry.ID)
+	return store.relayLogKey(entry.Timestamp, entry.ID)
 }
 
 func (h *HybridLogStore) FindRelayLogsForDeletion(ctx context.Context, ids []string) ([]*RelayLog, error) {
@@ -3112,7 +4232,11 @@ func (h *HybridLogStore) UpdateRelayLog(ctx context.Context, id string, updates 
 		// Nothing to hold in an object: the row had no body and the update clears the reply.
 		return h.inner.UpdateRelayLog(ctx, id, updates)
 	}
-	key := h.relayObjectKey(row)
+	source := h.rowStore(row.HasObject, row.ObjectStoreID)
+	key := relayObjectKey(&h.objectTarget, row)
+	if h.remoteSource(source) != nil {
+		key = h.relayLogKey(row.Timestamp, row.ID) // the reference names the peer's key; the merged object goes under a local one
+	}
 	payload, err := sonic.Marshal(merge)
 	if err != nil {
 		return fmt.Errorf("logstore: serialize relay log update before offload: %w", err)
@@ -3131,16 +4255,22 @@ func (h *HybridLogStore) UpdateRelayLog(ctx context.Context, id string, updates 
 	if hasResponse {
 		dbUpdates["response_body"] = preview.ResponseBody
 	}
-	dbUpdates["payload_reference"] = key
+	if h.remoteSource(source) == nil {
+		dbUpdates["payload_reference"] = key // a row moving from another store keeps its reference until the flip
+	}
 	if err := h.inner.UpdateRelayLog(ctx, id, dbUpdates); err != nil {
 		return err
 	}
 	tagRow := *row
 	tagRow.ContentHidden = hidden
-	if status, ok := updates["status"].(string); ok && status != "" {
-		tagRow.Status = status
+	applyRelayTagUpdates(&tagRow, updates)
+	if source == nil {
+		// Merging without the stored object would replace the full request body with the update's bodies alone.
+		h.logger.Warn("%v; the update's bodies are not uploaded", unknownStoreError(row.ObjectStoreID, row.ID))
+		h.droppedUploads.Add(1)
+		return nil
 	}
-	h.enqueueRawUpload(row.ID, row.Timestamp, key, uploadKindRelayMerge, "", payload, BuildRelayLogTags(&tagRow))
+	h.enqueueReplacingUpload(row.ID, row.Timestamp, key, "", source, relayObjectKey(source, row), uploadKindRelayMerge, "", payload, BuildRelayLogTags(&tagRow))
 	return nil
 }
 
@@ -3202,20 +4332,16 @@ func (h *HybridLogStore) DeleteRelayLogs(ctx context.Context, ids []string) erro
 	if err != nil {
 		return err
 	}
-	keys := make([]string, 0, len(entries))
+	keys := objectKeysByStore{}
 	for _, entry := range entries {
 		if entry.HasObject {
-			keys = append(keys, h.withAlternateKeys(h.relayObjectKey(entry))...)
+			h.addKeys(keys, entry.ObjectStoreID, entry.ID, func(t *objectTarget) string { return relayObjectKey(t, entry) })
 		}
 	}
 	if err := h.inner.DeleteRelayLogs(ctx, ids); err != nil {
 		return err
 	}
-	if len(keys) > 0 {
-		if delErr := h.objects.DeleteBatch(ctx, keys); delErr != nil {
-			h.logger.Warn("objectstore: failed to batch delete %d relay log objects: %v", len(keys), delErr)
-		}
-	}
+	h.deleteKeys(ctx, keys, "relay log")
 	return nil
 }
 

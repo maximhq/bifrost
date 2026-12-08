@@ -143,6 +143,10 @@
 			"noData": "Sem dados de utilização de {{dimension}} disponíveis para este período.",
 			"attributedTooltipShort": "Atribuído — um pedido conta para cada {{dimension}} a que pertence, pelo que isto pode exceder a contagem real de pedidos.",
 			"attributedTooltipLong": "Um pedido conta para cada {{dimension}} a que pertence, pelo que isto pode exceder a contagem total de pedidos.",
+			"groupBy": "Agrupar por",
+			"groupByModel": "Modelo",
+			"groupByModelProvider": "Modelo + provedor",
+			"servedBy": "Servido por {{providers}}",
 			"newBadge": "novo",
 			"requestsCount_one": "{{formattedCount}} solicitação",
 			"requestsCount_other": "{{formattedCount}} solicitações"
@@ -511,7 +515,8 @@
 				"perRequestFee": "Taxa por pedido",
 				"reasoning": "Raciocínio",
 				"citations": "Citações",
-				"webSearch": "Pesquisa na web"
+				"webSearch": "Pesquisa na web",
+				"avatar": "Avatar"
 			},
 			"costPerSecond": "≈ {{value}}＄ por segundo",
 			"costPer1k": "≈ {{value}}＄ por 1k",
@@ -972,7 +977,15 @@
 			"label": "Acesso a relays",
 			"tooltip": "Permite que esta chave chame relays em <strong>/relay/&lt;name&gt;/...</strong>. O custo de cada chamada é cobrado aos orçamentos da chave. Sem nenhum relay concedido, a chave não pode chamar nenhum.",
 			"selectRelay": "Selecione um relay para adicionar",
-			"remove": "Remover {{name}}"
+			"remove": "Remover {{name}}",
+			"allRoutes": "Todas as rotas",
+			"allRoutesDescription": "Todas as rotas deste relay, incluindo chamadas que não correspondem a nenhuma rota",
+			"selectRoutes": "Selecionar rotas",
+			"allRoutesAllowed": "Todas as rotas permitidas",
+			"noRoutesSelected": "Nenhuma rota selecionada",
+			"deletedRoute": "Rota excluída",
+			"routeCount_one": "{{count}} rota",
+			"routeCount_other": "{{count}} rotas"
 		}
 	},
 	"mcpLogs": {
@@ -1165,6 +1178,8 @@
 			"enableOverheadBreakdown": "Activar a desagregação das despesas gerais",
 			"metricsEndpoint": "Ponto Final Métrico",
 			"metricsHeadersHelp": "Enviado apenas para o endpoint das métricas, além dos cabeçalhos comuns (p. ex., um nome de tabela de .",
+			"customLabels": "Rótulos personalizados",
+			"customLabelsHelp": "Lista separada por vírgulas de nomes de rótulos a adicionar a cada métrica. Cada rótulo obtém seu valor do cabeçalho de requisição x-bf-dim-* correspondente ou de um valor que um plugin define na requisição.",
 			"pushInterval": "Intervalo de empurrar (segundos)",
 			"pushIntervalHelp": "Com que frequência empurrar métricas (1-300 segundos)",
 			"exportRawPayloads": "Exportar payloads em bruto",

@@ -282,6 +282,7 @@ type BifrostResponsesResponse struct {
 	ToolUsage            *ToolUsage                          `json:"tool_usage,omitempty"` // Top-level like OpenAI; Usage.ToolUsage mirrors it for pricing and logging
 	ExtraFields          BifrostResponseExtraFields          `json:"extra_fields,omitzero"`
 	ProviderExtraFields  map[string]interface{}              `json:"provider_extra_fields,omitempty"`
+	InputTransformations *[]InputTransformation              `json:"input_transformations,omitempty"`
 	ProviderJob          *BifrostPassthroughJob              `json:"-"` // a stored run (Gemini Interaction) this response reports on, settled once by job accounting
 
 	// Perplexity-specific fields
@@ -296,6 +297,17 @@ type BifrostResponsesResponse struct {
 // divergence point. A nil *CacheDiagnostics means no divergence / not requested.
 type CacheDiagnostics struct {
 	CacheMissReason *CacheMissReason `json:"cache_miss_reason"`
+}
+
+// InputTransformation is one entry of Anthropic's input_transformations
+// (thinking-binding-controls-2026-08-01): a thinking block the API dropped, or let
+// through, instead of rejecting the request. Path is the block's place as sent.
+// BifrostResponsesResponse carries it for the Anthropic egress only: WithDefaults
+// does not copy it, so OpenAI-shaped surfaces never see it.
+type InputTransformation struct {
+	Type   string `json:"type"`
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 // CacheMissReason identifies the first cache-prefix divergence point. The
@@ -1408,6 +1420,29 @@ type ResponsesStopDetails struct {
 	FallbackHasPrefillClaim *bool `json:"fallback_has_prefill_claim,omitempty"`
 }
 
+// AvatarUsage is billable time a realtime avatar ran, at one price tier.
+type AvatarUsage struct {
+	Seconds float64    `json:"seconds"`
+	Tier    AvatarTier `json:"tier,omitempty"` // Standard when empty
+}
+
+// DeepCopy returns a separate AvatarUsage with the same values, or nil for a nil receiver.
+func (a *AvatarUsage) DeepCopy() *AvatarUsage {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	return &c
+}
+
+// AvatarTier names the rate an avatar's time bills at.
+type AvatarTier string
+
+const (
+	AvatarTierStandard AvatarTier = "standard"
+	AvatarTierCustom   AvatarTier = "custom"
+)
+
 type ResponsesResponseUsage struct {
 	Estimation          *TokenUsageEstimation          `json:"estimation,omitempty"`
 	Type                *string                        `json:"type,omitempty"`          // type field is sent by anthropic
@@ -1421,6 +1456,8 @@ type ResponsesResponseUsage struct {
 	Cost                *BifrostCost                   `json:"cost,omitempty"`          // Only for the providers which support cost calculation
 	Iterations          []ResponsesResponseUsage       `json:"iterations,omitempty"`    // iterations field is sent by anthropic
 	ToolUsage           *ToolUsage                     `json:"tool_usage,omitempty"`    // Server-side tool call counts; moved to the response's top-level tool_usage on the wire
+
+	Avatar *AvatarUsage `json:"avatar,omitempty"` // Billable realtime avatar time
 
 	// xAI-specific usage fields
 	NumSourcesUsed             *int                                 `json:"num_sources_used,omitempty"`
