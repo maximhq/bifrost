@@ -456,6 +456,7 @@ type ConfigStore interface {
 	// Agent Gateway push relay persistence, mirroring agent.PushStore for the
 	// same wrapper-forwarding reason as the registration CRUD above.
 	SaveAgentPushConfig(ctx context.Context, config *schemas.AgentPushConfig) error
+	PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error)
 	BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error
 	GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
 	GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*schemas.AgentPushConfig, error)

@@ -1,3 +1,6 @@
+- fix: configstore - A2A push callback secrets are stored and read as the caller's exact bytes and never resolved as env or vault references: encrypted with one key snapshot when a key is set, literal without one, refused without a key when vault writes are configured, and never written to a vault. Rows an earlier release wrote with an `env.` or `vault.` value, and rows the current key cannot decrypt, are suspended with distinct diagnostics
+- feat: encrypt - `EncryptStrict` seals several values under one key snapshot and fails, returning nothing, when no key is configured or encryption fails, instead of passing plaintext through
+- feat: configstore - nullable `secret_storage` column on `config_agent_push_configs` (`add_agent_push_config_secret_storage_column`, DDL only, no backfill)
 - feat: logstore - `provider_response_id` column and index on `logs` for the provider's response ID. The migration's rollback is refused once any row records a response ID
 - feat: model routers - `model_routers` and `model_router_targets` tables with config.json support, and the log-store tables and columns for phrase suggestions and routed requests
 - feat: client gateways - `oauth2_server_config.gateways` and device-code columns on `oauth2_authorize_requests` for Claude Code gateway sign-in
