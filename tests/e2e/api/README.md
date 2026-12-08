@@ -247,6 +247,7 @@ node tests/e2e/api/runners/anthropic-auth-scheme-fixture.mjs
 Run the folder against any gateway that can reach the fixture on loopback:
 
 ```bash
+mkdir -p tmp
 printf '%s\n' '{"values":[{"key":"anthropicAuthSchemeFixture","value":"1","enabled":true}]}' > tmp/auth-scheme-fixture.env.json
 make run-provider-harness-test PROVIDER=anthropic FEATURE="custom provider auth scheme" BASE_URL=http://localhost:8080 ENV_FILE=tmp/auth-scheme-fixture.env.json
 ```
