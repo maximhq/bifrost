@@ -3065,6 +3065,19 @@
                 "$ref": "#/$defs/project"
               }
             },
+            "routingRules": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              },
+              "deprecated": true,
+              "description": "Deprecated and ignored: routing rules became model routers (bifrost.modelRouters). Rendered as governance.routing_rules so the gateway logs a warning and drops it; rules an earlier release saved in the config store become model routers when it starts. Run `npx @maximhq/bifrost-migration-cli routers --values <values file> --config-db <database>` to write the values with these rules as bifrost.modelRouters."
+            },
+            "complexityAnalyzerConfig": {
+              "type": ["object", "null"],
+              "deprecated": true,
+              "description": "Deprecated and ignored: the Complexity Router's settings are carried by each classifier model router (bifrost.modelRouters). Rendered as governance.complexity_analyzer_config so the gateway logs a warning and drops it. The migration CLI copies them into the routers made from routing rules that read complexity_tier."
+            },
             "authConfig": {
               "$ref": "#/$defs/authConfig"
             },
