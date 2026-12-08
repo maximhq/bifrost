@@ -86,12 +86,13 @@ export const agentsApi = baseApi.injectEndpoints({
 
 		updateAgent: builder.mutation<AgentRegistrationView, { name: string; data: UpdateAgentRequest }>({
 			query: ({ name, data }) => ({ url: `/agents/${encodeURIComponent(name)}`, method: "PUT", body: data }),
-			invalidatesTags: (_result, _error, { name }) => ["Agents", { type: "Agents", id: name }],
+			// A registration write can end its callers' sign-ins and connections.
+			invalidatesTags: (_result, _error, { name }) => ["Agents", { type: "Agents", id: name }, "AgentConnections"],
 		}),
 
 		deleteAgent: builder.mutation<void, string>({
 			query: (name) => ({ url: `/agents/${encodeURIComponent(name)}`, method: "DELETE" }),
-			invalidatesTags: ["Agents"],
+			invalidatesTags: ["Agents", "AgentConnections"],
 		}),
 	}),
 });

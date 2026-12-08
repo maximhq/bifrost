@@ -229,6 +229,11 @@ describe("per-user OAuth", () => {
 		expect(agentPerUserOAuthFormSchema.safeParse(agentPerUserOAuthFormValues()).success).toBe(true);
 	});
 
+	it("does not check the client fields the client metadata document leaves out", () => {
+		const values = agentPerUserOAuthFormValues({ client_secret: { value: "secret", ref: "" }, use_client_metadata_document: true });
+		expect(agentPerUserOAuthFormSchema.safeParse(values).success).toBe(true);
+	});
+
 	it("shows the redirect URI to register, or asks for the external URL", () => {
 		expect(renderToStaticMarkup(<PerUserOAuthHarness externalBaseUrl="https://gateway.example" />)).toContain(
 			"https://gateway.example/api/oauth/callback",
