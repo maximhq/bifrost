@@ -28,7 +28,7 @@ func providerFor(t testing.TB, url string) *gnani.GnaniProvider {
 }
 
 func chatRequest() *schemas.BifrostChatRequest {
-	return &schemas.BifrostChatRequest{Provider: schemas.Gnani, Model: "evon-v3.5", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("Search for Pune.")}}}, Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: "web_search"}}, ExtraParams: map[string]any{"enable_thinking": true, "reasoning_budget": 64}}}
+	return &schemas.BifrostChatRequest{Provider: schemas.Gnani, Model: "evon-v3.5", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("Search for Pune.")}}}, Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: "web_search"}}, Reasoning: &schemas.ChatReasoning{Enabled: new(true), MaxTokens: new(64)}}}
 }
 
 const completion = `{"id":"c1","object":"chat.completion","model":"evon-v3.5","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"पुणे [1] आहे [1]","reasoning":"Find the source.","web_search":{"sources":[{"id":1,"title":"Pune","url":"https://example.org/pune","snippet":"City in India"}]}}}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`
@@ -243,5 +243,68 @@ func TestGnani(t *testing.T) {
 	require.NoError(t, err)
 	defer cancel()
 	defer client.Shutdown()
-	llmtests.RunAllComprehensiveTests(t, client, ctx, llmtests.ComprehensiveTestConfig{Provider: schemas.Gnani, ChatModel: "evon-v3.5", ReasoningModel: "evon-v3.5", Scenarios: llmtests.TestScenarios{SimpleChat: true, CompletionStream: true, MultiTurnConversation: true, ToolCalls: true, ToolCallsStreaming: true, End2EndToolCalling: true, ListModels: true, Reasoning: true}})
+	// The live account permits one active request. Finish each stream before the next call.
+	t.Setenv("SKIP_PARALLEL_TESTS", "true")
+	llmtests.RunAllComprehensiveTests(t, client, ctx, llmtests.ComprehensiveTestConfig{
+		Provider: schemas.Gnani, ChatModel: "evon-v3.5",
+		Scenarios: llmtests.TestScenarios{SimpleChat: true, MultiTurnConversation: true, ToolCalls: true, ToolCallsStreaming: true, End2EndToolCalling: true, ListModels: true},
+	})
+	// The general stream fixture stops after 101 chunks and its Responses reasoning fixture
+	// asks for 25,000 output tokens. Evon can emit thinking before text and has plan-specific limits.
+	for _, effort := range []string{"none", "low"} {
+		t.Run("Streaming/"+effort, func(t *testing.T) {
+			streamCtx, cancel := schemas.NewBifrostContextWithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			req := &schemas.BifrostChatRequest{
+				Provider: schemas.Gnani, Model: "evon-v3.5",
+				Input:  []schemas.ChatMessage{llmtests.CreateBasicChatMessage("What is 19 plus 23? Answer with the numeral.")},
+				Params: &schemas.ChatParameters{MaxCompletionTokens: new(512), Reasoning: &schemas.ChatReasoning{Effort: new(effort)}},
+			}
+			if effort != "none" {
+				req.Params.Reasoning.MaxTokens = new(128)
+			}
+			stream, bErr := client.ChatCompletionStreamRequest(streamCtx, req)
+			require.Nil(t, bErr)
+			var answer, thinking strings.Builder
+			for chunk := range stream {
+				require.Nil(t, chunk.BifrostError)
+				if chunk.BifrostChatResponse == nil {
+					continue
+				}
+				for _, choice := range chunk.BifrostChatResponse.Choices {
+					if choice.ChatStreamResponseChoice == nil || choice.Delta == nil {
+						continue
+					}
+					if choice.Delta.Content != nil {
+						answer.WriteString(*choice.Delta.Content)
+					}
+					if choice.Delta.Reasoning != nil {
+						thinking.WriteString(*choice.Delta.Reasoning)
+					}
+				}
+			}
+			require.Contains(t, answer.String(), "42")
+			require.Equal(t, effort != "none", thinking.Len() > 0)
+
+			events, bErr := client.ResponsesStreamRequest(streamCtx, req.ToResponsesRequest())
+			require.Nil(t, bErr)
+			answer.Reset()
+			completed := false
+			for chunk := range events {
+				require.Nil(t, chunk.BifrostError)
+				event := chunk.BifrostResponsesStreamResponse
+				if event == nil {
+					continue
+				}
+				if event.Type == schemas.ResponsesStreamResponseTypeOutputTextDelta && event.Delta != nil {
+					answer.WriteString(*event.Delta)
+				}
+				if event.Type == schemas.ResponsesStreamResponseTypeCompleted {
+					completed = true
+				}
+			}
+			require.True(t, completed)
+			require.Contains(t, answer.String(), "42")
+		})
+	}
 }
