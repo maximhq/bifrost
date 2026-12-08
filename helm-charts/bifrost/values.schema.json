@@ -68,6 +68,16 @@
             }
           },
           "additionalProperties": false
+        },
+        "licenseCheck": {
+          "type": "object",
+          "properties": {
+            "create": {
+              "type": "boolean",
+              "description": "Create a ClusterRole and ClusterRoleBinding to read the kube-system namespace and OpenShift clusterversions/version. Set false if the deploying account cannot create cluster-scoped RBAC."
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false
@@ -605,6 +615,10 @@
               "type": "string",
               "description": "ID of one of the provider's configured keys to pin Warp to. Omit to load-balance across the provider's keys."
             },
+            "virtualKeyId": {
+              "type": "string",
+              "description": "ID of a virtual key (governance.virtualKeys[].id) that Warp's model calls present when the caller has no user identity of their own: the local admin, or a deployment without an identity provider. Required for that caller while client.enforceAuthOnInference is true. Its permits, budgets and rate limits apply and Warp's spend is attributed to it. Omitted keeps the stored value; an empty string clears it. Renders into warp.virtual_key_id."
+            },
             "additionalModels": {
               "type": "array",
               "maxItems": 20,
@@ -804,6 +818,85 @@
               "type": "boolean",
               "description": "When content logging is disabled, offload the full content to object storage as hidden instead of dropping it. Hidden content is never served back through the API/UI — the database row stays metadata-only and is only readable with direct access to the storage bucket. Requires object storage to be configured on the logs store.",
               "default": false
+            },
+            "objectStorageTags": {
+              "type": "object",
+              "description": "Tags on log objects in object storage, per log table (logs, mcp_logs, agent_logs, relay_logs). A table left out keeps its default tags; an empty list writes no tags. Each tag is {key, field} or {key, value}; values accept env.VAR_NAME. At most 10 per table. Maps to client.object_storage_tags.",
+              "properties": {
+                "logs": {
+                  "type": "array",
+                  "maxItems": 10,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "key": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "pattern": "\\S" }, { "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }], "not": { "pattern": "^\\s*[aA][wW][sS]:" } },
+                      "field": { "type": "string", "enum": ["provider", "model", "status", "object_type", "virtual_key_id", "virtual_key_name", "selected_key_id", "selected_key_name", "routing_rule_id", "routing_rule_name", "alias", "app", "stream", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
+                      "value": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }
+                    },
+                    "required": ["key"],
+                    "oneOf": [
+                      { "required": ["field"], "not": { "required": ["value"] } },
+                      { "required": ["value"], "not": { "required": ["field"] } }
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "mcp_logs": {
+                  "type": "array",
+                  "maxItems": 10,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "key": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "pattern": "\\S" }, { "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }], "not": { "pattern": "^\\s*[aA][wW][sS]:" } },
+                      "field": { "type": "string", "enum": ["tool_name", "server_label", "status", "virtual_key_id", "virtual_key_name", "app", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
+                      "value": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }
+                    },
+                    "required": ["key"],
+                    "oneOf": [
+                      { "required": ["field"], "not": { "required": ["value"] } },
+                      { "required": ["value"], "not": { "required": ["field"] } }
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "agent_logs": {
+                  "type": "array",
+                  "maxItems": 10,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "key": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "pattern": "\\S" }, { "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }], "not": { "pattern": "^\\s*[aA][wW][sS]:" } },
+                      "field": { "type": "string", "enum": ["agent_name", "operation", "record_kind", "status", "virtual_key_id", "virtual_key_name", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
+                      "value": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }
+                    },
+                    "required": ["key"],
+                    "oneOf": [
+                      { "required": ["field"], "not": { "required": ["value"] } },
+                      { "required": ["value"], "not": { "required": ["field"] } }
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "relay_logs": {
+                  "type": "array",
+                  "maxItems": 10,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "key": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "pattern": "\\S" }, { "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }], "not": { "pattern": "^\\s*[aA][wW][sS]:" } },
+                      "field": { "type": "string", "enum": ["relay_name", "kind", "status", "method", "model", "app", "virtual_key_id", "virtual_key_name", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
+                      "value": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }
+                    },
+                    "required": ["key"],
+                    "oneOf": [
+                      { "required": ["field"], "not": { "required": ["value"] } },
+                      { "required": ["value"], "not": { "required": ["field"] } }
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
             },
             "allowPerRequestContentStorageOverride": {
               "type": "boolean",
@@ -2920,9 +3013,17 @@
                       "$ref": "#/$defs/virtualKeyProviderConfig"
                     }
                   },
+                  "relay_configs": {
+                    "type": "array",
+                    "description": "Relays this key may call, and which of their routes. When the key syncs from config.json this is its whole list: omitted or [] leaves it with none. Renders into relay_configs.",
+                    "items": {
+                      "$ref": "#/$defs/relay_config"
+                    }
+                  },
                   "relay_grants": {
                     "type": "array",
-                    "description": "Relays this key may call, one by one. When the key is synced from config.json this is its whole list: omitted or [] leaves it with none. Renders into relay_grants.",
+                    "deprecated": true,
+                    "description": "Deprecated: use relay_configs. Relays this key may call on every route; ignored when relay_configs is set. Renders into relay_grants.",
                     "items": {
                       "$ref": "#/$defs/virtual_key_relay_grant"
                     }
@@ -3191,6 +3292,12 @@
                   },
                   "store_raw_request_response": {
                     "type": "boolean"
+                  },
+                  "raw_request_response_mode": {
+                    "type": "string",
+                    "enum": ["all", "errors_only"],
+                    "default": "all",
+                    "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to: all (default), or errors_only for requests that reached the provider and failed. A per-request override still gets raw data on success."
                   },
                   "ignore_provider_cost": {
                     "type": "boolean",
@@ -4749,6 +4856,11 @@
                     "minimum": 0,
                     "description": "Number of preceding conversation turns to include when send_all_conversation_turns is false. 0 sends only the current input."
                   },
+                  "exclude_system_prompt": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Keep system messages away from the rule's guardrail providers, both as content to check and as conversation context. When false (default), they are sent like any other turn. Applies to LLM rules; the turn window counts only the turns that are sent."
+                  },
                   "evaluation_mode": {
                     "type": "string",
                     "enum": ["bundled", "per_turn"],
@@ -4773,6 +4885,11 @@
                     "enum": ["pre_call", "parallel"],
                     "default": "pre_call",
                     "description": "When the rule's input check runs. 'pre_call' (default) finishes the check before the request is sent, so it can block, redact, or transform the input. 'parallel' runs the check alongside the LLM call and holds the response until the verdict arrives; only a block is enforced, and redaction findings reach only the logs. Parallel requires target 'llm' and apply_to 'input' or 'both'."
+                  },
+                  "fail_closed": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Block traffic when one of the rule's guardrail providers errors, times out, or returns an invalid or partial result. When false (default), the content goes through and the failure is logged. Applies only to profiles that can block or rewrite content; the block returns the usual guardrail_intervention error with code 'guardrail_unavailable'."
                   },
                   "profile_execution_mode": {
                     "type": "string",
@@ -5156,9 +5273,17 @@
                   "$ref": "#/$defs/access_profile_virtual_mcp"
                 }
               },
+              "relay_configs": {
+                "type": "array",
+                "description": "Relays keys governed by this profile may call, and which of their routes. Renders into access_profiles[].relay_configs.",
+                "items": {
+                  "$ref": "#/$defs/relay_config"
+                }
+              },
               "relay_grants": {
                 "type": "array",
-                "description": "Relays keys governed by this profile may call, one by one. Renders into access_profiles[].relay_grants.",
+                "deprecated": true,
+                "description": "Deprecated: use relay_configs. Relays keys governed by this profile may call on every route; ignored when relay_configs is set. Renders into access_profiles[].relay_grants.",
                 "items": {
                   "$ref": "#/$defs/virtual_key_relay_grant"
                 }
@@ -5674,7 +5799,7 @@
         },
         "relays": {
           "type": "array",
-          "description": "Relays: raw HTTP relays to non-LLM APIs served at /relay/{name}/{path}, with the relay's credential injected and each counted call priced and charged to the caller's budgets. Rendered directly as top-level relays in config.json and reconciled by name with hash-based change detection. With config.json as the source of truth, an explicit list (including []) prunes stored relays it does not name; omit the key to leave them alone. Virtual keys, access profiles and projects reach a relay through relay_grants.",
+          "description": "Relays: raw HTTP relays to non-LLM APIs served at /relay/{name}/{path}, with the relay's credential injected and each counted call priced and charged to the caller's budgets. Rendered directly as top-level relays in config.json and reconciled by name with hash-based change detection. With config.json as the source of truth, an explicit list (including []) prunes stored relays it does not name; omit the key to leave them alone. Virtual keys, access profiles and projects reach a relay through relay_configs.",
           "items": {
             "$ref": "#/$defs/relay"
           }
@@ -6603,6 +6728,12 @@
                 "enabled": {
                   "type": "boolean"
                 },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "description": "Names this store on the log rows whose payloads it holds (object_store_id). Required when objectStoragePeers is set; give each region's store a different id. Renders into logs_store.object_storage.id."
+                },
                 "type": {
                   "type": "string",
                   "enum": ["s3", "gcs", "azure"]
@@ -6747,6 +6878,31 @@
               },
               "then": {
                 "required": ["type", "bucket"]
+              }
+            },
+            "objectStoragePeers": {
+              "type": "array",
+              "description": "Other regions' object stores that share this logs database, written in config.json form (snake_case keys, the same fields as logs_store.object_storage plus a required id). This node never writes to them: it reads and deletes a row's payload in the store its object_store_id names, so give it read and delete access, for example through role_arn. Credentials go inline or as env.VAR references; existingSecret is not supported here. Requires objectStorage.enabled and objectStorage.id. Renders into logs_store.object_storage_peers.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": ["s3", "gcs", "azure"]
+                  },
+                  "bucket": {
+                    "anyOf": [
+                      { "type": "string", "minLength": 1 },
+                      { "$ref": "#/$defs/azureStorageSecret", "type": "object" }
+                    ]
+                  }
+                },
+                "required": ["id", "type", "bucket"]
               }
             }
           }
@@ -7744,7 +7900,7 @@
     },
     "relay": {
       "type": "object",
-      "description": "A Relay: a raw HTTP relay to a non-LLM API served at /relay/{name}/{path}. Bifrost injects the relay's single credential, prices each counted call with the usage mapping (cost_per_request + cost_path + billed units x cost_per_unit, overridable per route) and charges the result to the caller's overall budgets. Virtual keys reach it through relay_grants.",
+      "description": "A Relay: a raw HTTP relay to a non-LLM API served at /relay/{name}/{path}. Bifrost injects the relay's single credential, prices each counted call with the usage mapping (cost_per_request + cost_path + billed units x cost_per_unit, overridable per route) and charges the result to the caller's overall budgets. Virtual keys, access profiles and projects reach it through relay_configs.",
       "properties": {
         "name": {
           "type": "string",
@@ -7922,6 +8078,11 @@
       "type": "object",
       "description": "Overrides for one upstream operation",
       "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stable route ID (a lowercase UUID) that relay_configs name. Optional: Bifrost assigns one and keeps it for a route with the same method, path and headers; pin it only when a grant in this file must reference the route.",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
         "method": {
           "type": "string",
           "enum": [
@@ -8350,7 +8511,29 @@
       "properties": {
         "relay_name": {
           "type": "string",
-          "description": "Name of a relay this key may call"
+          "description": "Name of a relay granted on every route"
+        }
+      },
+      "required": [
+        "relay_name"
+      ],
+      "additionalProperties": false
+    },
+    "relay_config": {
+      "type": "object",
+      "properties": {
+        "relay_name": {
+          "type": "string",
+          "description": "Name of a relay this holder may call"
+        },
+        "routes": {
+          "type": "array",
+          "description": "Routes of the relay allowed, as allowed_models works: [\"*\"] for every route, including calls no route matches, route IDs for only those routes, and an omitted or empty list for none.",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+          }
         }
       },
       "required": [
@@ -8825,6 +9008,12 @@
         "store_raw_request_response": {
           "type": "boolean",
           "description": "Capture raw request/response for plugins only; stripped before returning to client"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to: all (default), or errors_only for requests that reached the provider and failed. A per-request override still gets raw data on success."
         },
         "ignore_provider_cost": {
           "type": "boolean",
@@ -11669,9 +11858,17 @@
             "$ref": "#/$defs/project_provider_config"
           }
         },
+        "relay_configs": {
+          "type": "array",
+          "description": "Relays requests scoped to this project may call, and which of their routes. Renders into governance.projects[].relay_configs.",
+          "items": {
+            "$ref": "#/$defs/relay_config"
+          }
+        },
         "relay_grants": {
           "type": "array",
-          "description": "Relays requests scoped to this project may call, one by one. Renders into governance.projects[].relay_grants.",
+          "deprecated": true,
+          "description": "Deprecated: use relay_configs. Relays requests scoped to this project may call on every route; ignored when relay_configs is set. Renders into governance.projects[].relay_grants.",
           "items": {
             "$ref": "#/$defs/virtual_key_relay_grant"
           }
