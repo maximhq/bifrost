@@ -1,11 +1,10 @@
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { ComboboxSelect } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ModelSelector } from "@/components/ui/modelSelector";
 import { MultiSelect } from "@/components/ui/multiSelect";
 import { ProviderSelector } from "@/components/ui/providerSelector";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
@@ -26,13 +25,16 @@ import { RUN_TARGET_TYPES, type Run, type RunCheck, type RunInput, type RunTarge
 import type { EvaluatorType } from "@/lib/types/evals";
 import { cn } from "@/lib/utils";
 import { Link } from "@tanstack/react-router";
+import { Database, FileText, Globe, Sparkles, type LucideIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SectionCard } from "../../evaluators/views/evaluatorConfigFields";
 import { EvaluatorTypeIcon } from "../../evaluators/views/evaluatorTypeBadge";
 
 const CURRENT = "0";
 const ALL_ROWS = "__all__";
-const METHODS = ["POST", "GET", "PUT"];
+const METHOD_OPTIONS = ["POST", "GET", "PUT"].map((method) => ({ value: method, label: method }));
+const TARGET_ICONS: Record<RunTargetType, LucideIcon> = { prompt: FileText, model: Sparkles, http: Globe, dataset: Database };
 
 // The picker takes an icon as a component, so each evaluator type gets one.
 const typeIcon = (type: EvaluatorType) =>
@@ -103,6 +105,24 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 			})),
 		[evaluatorsData],
 	);
+
+	const promptOptions = (promptsData?.prompts ?? []).map((prompt) => ({ value: prompt.id, label: prompt.name }));
+	const promptVersionOptions = [
+		{ value: CURRENT, label: t("evals.runs.form.latest") },
+		...(versionsData?.versions ?? []).map((version) => ({
+			value: String(version.version_number),
+			label: `v${version.version_number} · ${version.provider} / ${version.model}`,
+		})),
+	];
+	const datasetOptions = (datasetsData?.datasets ?? []).map((dataset) => ({ value: dataset.id, label: dataset.name }));
+	const datasetVersionOptions = [
+		{ value: CURRENT, label: t("evals.runs.form.currentVersion") },
+		...(datasetVersionsData?.versions ?? []).map((version) => ({ value: String(version.number), label: `v${version.number}` })),
+	];
+	const splitOptions = [
+		{ value: ALL_ROWS, label: t("evals.datasets.splits.all") },
+		...(datasetData?.dataset.splits ?? []).map((split) => ({ value: split.id, label: split.name })),
+	];
 
 	// A prompt, dataset or evaluator made in another tab shows up on coming back.
 	useEffect(() => {
@@ -219,77 +239,77 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 					<SheetTitle>{t("evals.runs.form.title")}</SheetTitle>
 					<SheetDescription>{t("evals.runs.form.description")}</SheetDescription>
 				</SheetHeader>
-				<div className="@container flex flex-1 flex-col gap-6 overflow-y-auto px-4 py-4 md:px-8">
+				<div className="@container flex flex-1 flex-col gap-4 overflow-y-auto px-4 py-4 md:px-8">
 					<div className={field}>
 						<Label htmlFor="run-name">{t("evals.datasets.form.name")}</Label>
 						<Input id="run-name" value={name} onChange={(event) => setName(event.target.value)} data-testid="run-form-name-input" />
 					</div>
 
-					<fieldset className="flex flex-col gap-3">
-						<legend className="mb-2 text-sm font-medium">{t("evals.runs.form.target")}</legend>
-						<div className="grid grid-cols-1 gap-2 @md:grid-cols-2">
-							{RUN_TARGET_TYPES.map((type) => (
-								<label
-									key={type}
-									className={cn(
-										"flex cursor-pointer flex-col gap-1 rounded-sm border px-3 py-2.5 transition-colors",
-										targetType === type ? "border-primary ring-primary bg-muted/40 ring-1" : "border-border hover:bg-muted/40",
-									)}
-								>
-									<span className="flex items-center gap-2 text-sm font-medium">
+					<SectionCard title={t("evals.runs.form.sections.target")} hint={t(`evals.runs.targetHints.${targetType}`)}>
+						<fieldset className="bg-muted grid grid-cols-2 gap-1 rounded-sm p-1 @md:grid-cols-4">
+							<legend className="sr-only">{t("evals.runs.form.target")}</legend>
+							{RUN_TARGET_TYPES.map((type) => {
+								const Icon = TARGET_ICONS[type];
+								return (
+									<label
+										key={type}
+										className={cn(
+											"group relative flex h-8 cursor-pointer items-center justify-center gap-2 rounded-sm text-sm",
+											targetType === type ? "bg-card font-medium shadow-sm" : "text-muted-foreground hover:text-foreground",
+										)}
+									>
 										<input
 											type="radio"
 											name="run-target"
-											className="accent-primary"
+											className="absolute inset-0 cursor-pointer appearance-none opacity-0"
 											checked={targetType === type}
 											onChange={() => setTargetType(type)}
 											data-testid={`run-form-target-${type}`}
 										/>
-										{t(`evals.runs.targets.${type}`)}
-									</span>
-									<span className="text-muted-foreground pl-5 text-xs">{t(`evals.runs.targetHints.${type}`)}</span>
-								</label>
-							))}
-						</div>
+										<Icon className="h-4 w-4 shrink-0" />
+										<span className="truncate group-has-[:focus-visible]:underline">{t(`evals.runs.targets.${type}`)}</span>
+									</label>
+								);
+							})}
+						</fieldset>
 
-						<div className="flex flex-col gap-4 rounded-sm border p-4" data-testid="run-form-target-settings">
+						<div className="flex flex-col gap-4" data-testid="run-form-target-settings">
 							{targetType === "prompt" && (
 								<div className="grid grid-cols-1 gap-4 @md:grid-cols-2">
 									<div className={field}>
-										<div className="flex items-center justify-between gap-2">
+										<div className="flex h-4 items-center justify-between gap-2">
 											<Label htmlFor="run-prompt">{t("evals.runs.form.prompt")}</Label>
 											<Link to="/workspace/prompt-repo" target="_blank" className={createLink} data-testid="run-form-create-prompt-link">
 												{t("promptRepo.createPrompt")}
 											</Link>
 										</div>
-										<Select value={promptId} onValueChange={setPromptId}>
-											<SelectTrigger className="w-full" id="run-prompt" data-testid="run-form-prompt-select">
-												<SelectValue placeholder={t("evals.runs.form.pickPrompt")} />
-											</SelectTrigger>
-											<SelectContent>
-												{(promptsData?.prompts ?? []).map((prompt) => (
-													<SelectItem key={prompt.id} value={prompt.id}>
-														{prompt.name}
-													</SelectItem>
-												))}
-											</SelectContent>
-										</Select>
+										<ComboboxSelect
+											id="run-prompt"
+											options={promptOptions}
+											value={promptId}
+											onValueChange={(next) => setPromptId(next ?? "")}
+											placeholder={t("evals.runs.form.pickPrompt")}
+											hideClear
+											noPortal
+											className="h-9"
+											data-testid="run-form-prompt-select"
+										/>
 									</div>
 									<div className={field}>
-										<Label htmlFor="run-prompt-version">{t("evals.runs.form.version")}</Label>
-										<Select value={promptVersion} onValueChange={setPromptVersion} disabled={!promptId}>
-											<SelectTrigger className="w-full" id="run-prompt-version" data-testid="run-form-prompt-version-select">
-												<SelectValue />
-											</SelectTrigger>
-											<SelectContent>
-												<SelectItem value={CURRENT}>{t("evals.runs.form.latest")}</SelectItem>
-												{(versionsData?.versions ?? []).map((version) => (
-													<SelectItem key={version.id} value={String(version.version_number)}>
-														v{version.version_number} · {version.provider} / {version.model}
-													</SelectItem>
-												))}
-											</SelectContent>
-										</Select>
+										<Label htmlFor="run-prompt-version" className="h-4">
+											{t("evals.runs.form.version")}
+										</Label>
+										<ComboboxSelect
+											id="run-prompt-version"
+											options={promptVersionOptions}
+											value={promptVersion}
+											onValueChange={(next) => setPromptVersion(next ?? "")}
+											disabled={!promptId}
+											hideClear
+											noPortal
+											className="h-9"
+											data-testid="run-form-prompt-version-select"
+										/>
 									</div>
 								</div>
 							)}
@@ -345,18 +365,16 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 									<div className="grid grid-cols-[7rem_1fr] gap-4">
 										<div className={field}>
 											<Label htmlFor="run-method">{t("evals.runs.form.method")}</Label>
-											<Select value={method} onValueChange={setMethod}>
-												<SelectTrigger className="w-full" id="run-method" data-testid="run-form-method-select">
-													<SelectValue />
-												</SelectTrigger>
-												<SelectContent>
-													{METHODS.map((item) => (
-														<SelectItem key={item} value={item}>
-															{item}
-														</SelectItem>
-													))}
-												</SelectContent>
-											</Select>
+											<ComboboxSelect
+												id="run-method"
+												options={METHOD_OPTIONS}
+												value={method}
+												onValueChange={(next) => setMethod(next ?? "")}
+												hideClear
+												noPortal
+												className="h-9"
+												data-testid="run-form-method-select"
+											/>
 										</div>
 										<div className={field}>
 											<Label htmlFor="run-url">{t("evals.runs.form.url")}</Label>
@@ -375,7 +393,6 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 											<Textarea
 												id="run-payload"
 												rows={3}
-												className="font-mono text-xs"
 												value={payload}
 												onChange={(event) => setPayload(event.target.value)}
 												data-testid="run-form-payload-input"
@@ -387,7 +404,6 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 											<Label htmlFor="run-output-path">{t("evals.runs.form.outputPath")}</Label>
 											<Input
 												id="run-output-path"
-												className="font-mono text-xs"
 												value={outputPath}
 												placeholder="choices.0.message.content"
 												onChange={(event) => setOutputPath(event.target.value)}
@@ -419,112 +435,118 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 							)}
 							<p className="text-muted-foreground text-xs">{t(`evals.runs.targetNotes.${targetType}`)}</p>
 						</div>
-					</fieldset>
+					</SectionCard>
 
-					<div className="grid grid-cols-1 gap-4 @md:grid-cols-2">
-						<div className={cn(field, "@md:col-span-2")}>
-							<div className="flex items-center justify-between gap-2">
-								<Label htmlFor="run-dataset">{t("evals.runs.list.columns.dataset")}</Label>
-								<Link to="/workspace/evals/datasets" target="_blank" className={createLink} data-testid="run-form-create-dataset-link">
-									{t("evals.datasets.form.create")}
+					<SectionCard title={t("evals.runs.form.sections.data")}>
+						<div className="grid grid-cols-1 gap-4 @md:grid-cols-[2fr_1fr_1fr]">
+							<div className={field}>
+								<div className="flex h-4 items-center justify-between gap-2">
+									<Label htmlFor="run-dataset">{t("evals.runs.list.columns.dataset")}</Label>
+									<Link to="/workspace/evals/datasets" target="_blank" className={createLink} data-testid="run-form-create-dataset-link">
+										{t("evals.datasets.form.create")}
+									</Link>
+								</div>
+								<ComboboxSelect
+									id="run-dataset"
+									options={datasetOptions}
+									value={datasetId}
+									onValueChange={(next) => setDatasetId(next ?? "")}
+									placeholder={t("evals.datasets.addTo.pickDataset")}
+									hideClear
+									noPortal
+									className="h-9"
+									data-testid="run-form-dataset-select"
+								/>
+							</div>
+							<div className={field}>
+								<Label htmlFor="run-dataset-version" className="h-4">
+									{t("evals.runs.form.version")}
+								</Label>
+								<ComboboxSelect
+									id="run-dataset-version"
+									options={datasetVersionOptions}
+									value={datasetVersion}
+									onValueChange={(next) => setDatasetVersion(next ?? "")}
+									disabled={!datasetId}
+									hideClear
+									noPortal
+									className="h-9"
+									data-testid="run-form-dataset-version-select"
+								/>
+							</div>
+							<div className={field}>
+								<Label htmlFor="run-split" className="h-4">
+									{t("evals.datasets.addTo.split")}
+								</Label>
+								<ComboboxSelect
+									id="run-split"
+									options={splitOptions}
+									value={splitId}
+									onValueChange={(next) => setSplitId(next ?? "")}
+									disabled={!datasetId}
+									hideClear
+									noPortal
+									className="h-9"
+									data-testid="run-form-split-select"
+								/>
+							</div>
+						</div>
+					</SectionCard>
+
+					<SectionCard title={t("evals.runs.form.sections.scoring")}>
+						<div className={field}>
+							<div className="flex h-4 items-center justify-between gap-2">
+								<Label htmlFor="run-evaluators">{t("evals.runs.form.evaluators")}</Label>
+								<Link to="/workspace/evals/evaluators" target="_blank" className={createLink} data-testid="run-form-create-evaluator-link">
+									{t("evals.editor.create")}
 								</Link>
 							</div>
-							<Select value={datasetId} onValueChange={setDatasetId}>
-								<SelectTrigger className="w-full" id="run-dataset" data-testid="run-form-dataset-select">
-									<SelectValue placeholder={t("evals.datasets.addTo.pickDataset")} />
-								</SelectTrigger>
-								<SelectContent>
-									{(datasetsData?.datasets ?? []).map((dataset) => (
-										<SelectItem key={dataset.id} value={dataset.id}>
-											{dataset.name}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
+							<MultiSelect
+								id="run-evaluators"
+								data-testid="run-form-evaluators-select"
+								options={evaluatorOptions}
+								defaultValue={evaluatorIds}
+								resetOnDefaultValueChange
+								onValueChange={setEvaluatorIds}
+								placeholder={t("evals.runs.form.pickEvaluators")}
+								emptyIndicator={t("evals.runs.form.noEvaluators")}
+								hideSelectAll
+								modalPopover
+								maxCount={8}
+								className="border-input text-foreground hover:bg-accent hover:text-accent-foreground min-h-9 w-full rounded-sm bg-transparent font-normal"
+							/>
 						</div>
-						<div className={field}>
-							<Label htmlFor="run-dataset-version">{t("evals.runs.form.version")}</Label>
-							<Select value={datasetVersion} onValueChange={setDatasetVersion} disabled={!datasetId}>
-								<SelectTrigger className="w-full" id="run-dataset-version" data-testid="run-form-dataset-version-select">
-									<SelectValue />
-								</SelectTrigger>
-								<SelectContent>
-									<SelectItem value={CURRENT}>{t("evals.runs.form.currentVersion")}</SelectItem>
-									{(datasetVersionsData?.versions ?? []).map((version) => (
-										<SelectItem key={version.number} value={String(version.number)}>
-											v{version.number}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-						</div>
-						<div className={field}>
-							<Label htmlFor="run-split">{t("evals.datasets.addTo.split")}</Label>
-							<Select value={splitId} onValueChange={setSplitId} disabled={!datasetId}>
-								<SelectTrigger className="w-full" id="run-split" data-testid="run-form-split-select">
-									<SelectValue />
-								</SelectTrigger>
-								<SelectContent>
-									<SelectItem value={ALL_ROWS}>{t("evals.datasets.splits.all")}</SelectItem>
-									{(datasetData?.dataset.splits ?? []).map((split) => (
-										<SelectItem key={split.id} value={split.id}>
-											{split.name}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-						</div>
-					</div>
-
-					<div className={field}>
-						<div className="flex items-center justify-between gap-2">
-							<Label htmlFor="run-evaluators">{t("evals.runs.form.evaluators")}</Label>
-							<Link to="/workspace/evals/evaluators" target="_blank" className={createLink} data-testid="run-form-create-evaluator-link">
-								{t("evals.editor.create")}
-							</Link>
-						</div>
-						<MultiSelect
-							id="run-evaluators"
-							data-testid="run-form-evaluators-select"
-							options={evaluatorOptions}
-							defaultValue={evaluatorIds}
-							resetOnDefaultValueChange
-							onValueChange={setEvaluatorIds}
-							placeholder={t("evals.runs.form.pickEvaluators")}
-							emptyIndicator={t("evals.runs.form.noEvaluators")}
-							hideSelectAll
-							modalPopover
-							maxCount={8}
-							className="border-input text-foreground hover:bg-accent hover:text-accent-foreground min-h-9 w-full rounded-sm bg-transparent font-normal"
-						/>
-					</div>
-
-					{check && !check.valid && (
-						<Alert data-testid="run-form-problems">
-							<AlertDescription>
-								<p className="font-medium">{t("evals.runs.form.problems", { count: check.problems.length })}</p>
-								<ul className="mt-1 list-disc pl-4 text-xs">
-									{check.problems.map((problem) => (
-										<li key={problem}>{problem}</li>
-									))}
-								</ul>
-								{check.variables.length > 0 && (
-									<p className="mt-2 text-xs">{t("evals.runs.form.provides", { variables: check.variables.join(", ") })}</p>
-								)}
-							</AlertDescription>
-						</Alert>
-					)}
+					</SectionCard>
 				</div>
-				<SheetFooter className="bg-card sticky bottom-0 flex-row flex-wrap items-center justify-between gap-2 border-t px-4 py-4 md:px-8">
-					<span className="text-muted-foreground text-xs">{t("evals.runs.form.keysNote")}</span>
-					<span className="flex gap-2">
-						<Button variant="outline" onClick={() => onOpenChange(false)} data-testid="run-form-cancel-btn">
-							{tCommon("cancel")}
-						</Button>
-						<Button onClick={() => void submit()} disabled={!check?.valid || creating} data-testid="run-form-submit-btn">
-							{t("evals.runs.form.start")}
-						</Button>
-					</span>
+				<SheetFooter className="bg-card sticky bottom-0 gap-3 border-t px-4 py-4 md:px-8">
+					{check && !check.valid && (
+						<div
+							className="bg-muted/40 max-h-32 overflow-y-auto rounded-sm border px-3 py-2 text-xs"
+							role="alert"
+							data-testid="run-form-problems"
+						>
+							<p className="text-destructive font-medium">{t("evals.runs.form.problems", { count: check.problems.length })}</p>
+							<ul className="mt-1 list-disc pl-4">
+								{check.problems.map((problem) => (
+									<li key={problem}>{problem}</li>
+								))}
+							</ul>
+							{check.variables.length > 0 && (
+								<p className="text-muted-foreground mt-1">{t("evals.runs.form.provides", { variables: check.variables.join(", ") })}</p>
+							)}
+						</div>
+					)}
+					<div className="flex flex-wrap items-center justify-between gap-2">
+						<span className="text-muted-foreground text-xs">{ready ? t("evals.runs.form.keysNote") : t("evals.runs.form.needs")}</span>
+						<span className="flex gap-2">
+							<Button variant="outline" onClick={() => onOpenChange(false)} data-testid="run-form-cancel-btn">
+								{tCommon("cancel")}
+							</Button>
+							<Button onClick={() => void submit()} disabled={!check?.valid || creating} data-testid="run-form-submit-btn">
+								{t("evals.runs.form.start")}
+							</Button>
+						</span>
+					</div>
 				</SheetFooter>
 			</SheetContent>
 		</Sheet>

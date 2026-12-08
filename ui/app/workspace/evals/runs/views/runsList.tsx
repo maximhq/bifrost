@@ -1,3 +1,5 @@
+import FullPageLoader from "@/components/fullPageLoader";
+import { LoadErrorView } from "@/components/loadErrorView";
 import PageTitle from "@/components/pageTitle";
 import {
 	AlertDialog,
@@ -28,6 +30,7 @@ import {
 	useRerunEvalRunMutation,
 } from "@/lib/store";
 import type { Run, RunStatus } from "@/lib/types/evalRuns";
+import { showLoadError } from "@/lib/utils/loadError";
 import { formatDistanceToNow } from "date-fns";
 import { Columns2, Download, FlaskConical, MoreHorizontal, Plus, RotateCw, Search, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -92,7 +95,7 @@ export function RunsList({ canCreate, canUpdate, canDelete, onOpen, onCompare }:
 	const debouncedSearch = useDebouncedValue(search, 300);
 
 	const params = { limit: PAGE_SIZE, offset, search: debouncedSearch || undefined, status: status === ANY_STATUS ? undefined : status };
-	const { data, currentData } = useGetEvalRunsQuery(params);
+	const { data, currentData, error, refetch } = useGetEvalRunsQuery(params);
 	const runs = useMemo(() => data?.runs ?? [], [data]);
 	// The list keeps itself fresh while a run on it is still going.
 	const active = runs.some((run) => isRunActive(run.status));
@@ -117,7 +120,15 @@ export function RunsList({ canCreate, canUpdate, canDelete, onOpen, onCompare }:
 
 	const sheet = <NewRunSheet open={formOpen} onOpenChange={setFormOpen} onCreated={(run) => onOpen(run.id)} />;
 
-	if (data && total === 0 && !filtered) {
+	// Until the first answer there is no telling the table from the empty state, so neither is shown.
+	if (showLoadError(error, data)) {
+		return <LoadErrorView entity={t("evals.runs.list.title")} error={error} onRetry={() => void refetch()} testId="runs-load-error" />;
+	}
+	if (!data) {
+		return <FullPageLoader />;
+	}
+
+	if (total === 0 && !filtered) {
 		return (
 			<div className="flex min-h-[80vh] w-full flex-col items-center justify-center gap-4 py-16 text-center" data-testid="runs-empty-state">
 				<PageTitle title={t("evals.runs.list.title")} />

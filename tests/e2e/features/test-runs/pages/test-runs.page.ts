@@ -27,7 +27,9 @@ export class TestRunsPage extends BasePage {
   async openNewRun(): Promise<void> {
     await this.goto()
     const emptyCreate = this.page.getByTestId('runs-empty-create-btn')
-    if (await emptyCreate.isVisible().catch(() => false)) {
+    // The page shows a loader until it knows which of the two it is.
+    await expect(emptyCreate.or(this.page.getByTestId('runs-create-btn'))).toBeVisible()
+    if (await emptyCreate.isVisible()) {
       await emptyCreate.click()
     } else {
       await this.page.getByTestId('runs-create-btn').click()
