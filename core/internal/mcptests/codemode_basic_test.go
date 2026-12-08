@@ -8,6 +8,7 @@ import (
 	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -70,7 +71,7 @@ func TestCodeMode_MultiServer_BasicCalls(t *testing.T) {
 	require.True(t, foundCodeModeClient, "InProcess client should be a CodeMode client")
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -136,7 +137,7 @@ func TestCodeMode_NestedToolWaitCountsAsUpstream(t *testing.T) {
 		config.ToolsToExecute = []string{"*"}
 	}))
 	client := setupBifrost(t)
-	client.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(client, manager))
 
 	ctx := createTestContext()
 	ctx.ResetUpstreamLatency()
@@ -181,7 +182,7 @@ func TestCodeMode_MultiServer_ParallelExecution(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient, parallelClient, edgeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -255,7 +256,7 @@ func TestCodeMode_MultiServer_SequentialChaining(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient, goTestClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -349,7 +350,7 @@ func TestCodeMode_Filtering_ServerAllowed_ToolBlocked(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -432,7 +433,7 @@ func TestCodeMode_Filtering_MultiServer_MixedFiltering(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -554,7 +555,7 @@ func TestCodeMode_Filtering_ClientFiltering(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient, goTestClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Create context that only allows "TemperatureMCPServer" client (filtering by Name, matching the client's Name field)
 	ctx := CreateTestContextWithMCPFilter([]string{temperatureClient.Name}, nil)

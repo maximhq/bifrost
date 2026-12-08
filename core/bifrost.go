@@ -23,6 +23,7 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/agent"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/keyselectors"
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/mcp/codemode/starlark"
@@ -161,7 +162,7 @@ type Bifrost struct {
 	logger                     schemas.Logger                        // logger instance, default logger is used if not provided
 	tracer                     atomic.Value                          // tracer for distributed tracing (stores schemas.Tracer, NoOpTracer if not configured)
 	modelCatalog               schemas.ModelInfoProvider             // model pricing/capability catalog exposed to plugins via ctx.GetModelInfo (nil if not configured); set once from BifrostConfig at Init
-	MCPManager                 mcp.MCPManagerInterface               // MCP integration manager (nil if MCP not configured)
+	mcpManager                 *mcp.MCPManager                       // MCP runtime, reached only through the client's MCP methods (nil until MCP is configured)
 	relayManager               *relay.Manager                        // relay runtime over the account's relays (nil without BifrostConfig.RelayConfig); reached only through the Relay methods
 	agentManager               *agent.Manager                        // agent runtime over the account's agent registrations (nil without BifrostConfig.AgentConfig); reached only through the Agent methods
 	mcpCredStore               schemas.MCPCredentialStore            // Per-call credential resolver for MCP tool execution (wraps oauth2Provider for OAuth-flavored auth types)
@@ -463,7 +464,7 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 				}
 			}
 			codeMode := starlark.NewStarlarkCodeMode(codeModeConfig, bifrost.logger)
-			bifrost.MCPManager = mcp.NewMCPManager(bifrostCtx, mcpConfig, bifrost.account, bifrost.mcpCredStore, bifrost.logger, codeMode)
+			bifrost.mcpManager = mcp.NewMCPManager(bifrostCtx, mcpConfig, bifrost.account, bifrost.mcpCredStore, bifrost.logger, codeMode)
 			bifrost.logger.Info("MCP integration initialized successfully")
 		})
 	}
@@ -1115,8 +1116,8 @@ func (bifrost *Bifrost) ChatCompletionRequest(ctx *schemas.BifrostContext, req *
 	}
 
 	// Check if we should enter agent mode.
-	if bifrost.MCPManager != nil {
-		return bifrost.MCPManager.CheckAndExecuteAgentForChatRequest(
+	if bifrost.mcpManager != nil {
+		return bifrost.mcpManager.CheckAndExecuteAgentForChatRequest(
 			ctx,
 			req,
 			response,
@@ -1220,8 +1221,8 @@ func (bifrost *Bifrost) ResponsesRequest(ctx *schemas.BifrostContext, req *schem
 	}
 
 	// Check if we should enter agent mode.
-	if bifrost.MCPManager != nil {
-		return bifrost.MCPManager.CheckAndExecuteAgentForResponsesRequest(
+	if bifrost.mcpManager != nil {
+		return bifrost.mcpManager.CheckAndExecuteAgentForResponsesRequest(
 			ctx,
 			req,
 			response,
@@ -3313,14 +3314,14 @@ func (bifrost *Bifrost) ExecuteChatMCPTool(ctx *schemas.BifrostContext, toolCall
 	ensureMCPRawStorageContext(ctx)
 	ensureMCPTracerContext(ctx, bifrost.getTracer())
 	bifrost.setModelCatalogOnContext(ctx)
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
 			Error:          &schemas.ErrorField{Message: "mcp is not configured in this bifrost instance"},
 			ExtraFields:    schemas.BifrostErrorExtraFields{RequestType: schemas.ChatCompletionRequest},
 		}
 	}
-	return bifrost.MCPManager.ExecuteChatTool(ctx, toolCall)
+	return bifrost.mcpManager.ExecuteChatTool(ctx, toolCall)
 }
 
 // ExecuteResponsesMCPTool executes an MCP tool call and returns the result as a responses
@@ -3333,14 +3334,14 @@ func (bifrost *Bifrost) ExecuteResponsesMCPTool(ctx *schemas.BifrostContext, too
 	ensureMCPRawStorageContext(ctx)
 	ensureMCPTracerContext(ctx, bifrost.getTracer())
 	bifrost.setModelCatalogOnContext(ctx)
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
 			Error:          &schemas.ErrorField{Message: "mcp is not configured in this bifrost instance"},
 			ExtraFields:    schemas.BifrostErrorExtraFields{RequestType: schemas.ResponsesRequest},
 		}
 	}
-	return bifrost.MCPManager.ExecuteResponsesTool(ctx, toolCall)
+	return bifrost.mcpManager.ExecuteResponsesTool(ctx, toolCall)
 }
 
 // ContainerCreateRequest creates a new container.
@@ -4593,14 +4594,14 @@ func (bifrost *Bifrost) removeProviderFromSlice(providerKey schemas.ModelProvide
 //	        return args.Message, nil
 //	    }, toolSchema)
 func (bifrost *Bifrost) RegisterMCPTool(name, description string, handler func(args any) (string, error), toolSchema schemas.ChatTool) error {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 
-	return bifrost.MCPManager.RegisterTool(name, description, handler, toolSchema)
+	return bifrost.mcpManager.RegisterTool(name, description, handler, toolSchema)
 }
 
-// IMPORTANT: Running the MCP client management operations (GetMCPClients, AddMCPClient, RemoveMCPClient, EditMCPClientTools)
+// IMPORTANT: Running the MCP client management operations (GetMCPClients, ReloadMCPClient, RemoveMCPClient)
 // may temporarily increase latency for incoming requests while the operations are being processed.
 // These operations involve network I/O and connection management that require mutex locks
 // which can block briefly during execution.
@@ -4610,10 +4611,10 @@ func (bifrost *Bifrost) RegisterMCPTool(name, description string, handler func(a
 // type, connection type, and needs_session_stickiness into account together.
 // Returns false (the persistent-connection default) if MCP is not configured.
 func (bifrost *Bifrost) MCPClientRequiresPerCallConnection(config *schemas.MCPClientConfig) bool {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return false
 	}
-	return bifrost.MCPManager.RequiresPerCallConnection(config)
+	return bifrost.mcpManager.RequiresPerCallConnection(config)
 }
 
 // SetMCPStateChangeCallback registers cb to be invoked on every reactive
@@ -4622,10 +4623,10 @@ func (bifrost *Bifrost) MCPClientRequiresPerCallConnection(config *schemas.MCPCl
 // NeedsReauth. Pass nil to clear a previously registered callback. A no-op
 // if MCP is not configured.
 func (bifrost *Bifrost) SetMCPStateChangeCallback(cb func(clientID, name string, oldState, newState schemas.MCPConnectionState)) {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return
 	}
-	bifrost.MCPManager.SetStateChangeCallback(cb)
+	bifrost.mcpManager.SetStateChangeCallback(cb)
 }
 
 // mcpDiscoveryChangeFunc is the MCP manager's discovery-change callback.
@@ -4639,8 +4640,8 @@ func (bifrost *Bifrost) SetMCPDiscoveryChangeCallback(cb func(clientID, name str
 	bifrost.mcpFactoryMu.Lock()
 	defer bifrost.mcpFactoryMu.Unlock()
 	bifrost.mcpDiscoveryChangeCallback = cb
-	if bifrost.MCPManager != nil {
-		bifrost.MCPManager.SetDiscoveryChangeCallback(cb)
+	if bifrost.mcpManager != nil {
+		bifrost.mcpManager.SetDiscoveryChangeCallback(cb)
 	}
 }
 
@@ -4650,18 +4651,18 @@ func (bifrost *Bifrost) SetMCPDiscoveryChangeCallback(cb func(clientID, name str
 //   - []schemas.MCPClient: List of all MCP clients
 //   - error: Any retrieval error
 func (bifrost *Bifrost) GetMCPClients() ([]schemas.MCPClient, error) {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return nil, fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 
-	clients := bifrost.MCPManager.GetClients()
+	clients := bifrost.mcpManager.GetClients()
 	clientsInConfig := make([]schemas.MCPClient, 0, len(clients))
 
 	for _, client := range clients {
 		// Client snapshots carry connection state only; the discovery comes from
 		// the manager's discovery store. Read with the manager's own context: this
 		// is the admin surface, which always shows the client-wide baseline.
-		discovery := bifrost.MCPManager.GetClientDiscovery(bifrost.ctx, client.ExecutionConfig.ID)
+		discovery := bifrost.mcpManager.GetClientDiscovery(bifrost.ctx, client.ExecutionConfig.ID)
 		if discovery == nil {
 			discovery = &schemas.MCPDiscovery{}
 		}
@@ -4705,20 +4706,20 @@ func (bifrost *Bifrost) GetMCPClients() ([]schemas.MCPClient, error) {
 // Returns:
 //   - []schemas.ChatTool: List of available tools
 func (bifrost *Bifrost) GetAvailableMCPTools(ctx *schemas.BifrostContext) []schemas.ChatTool {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return nil
 	}
-	return bifrost.MCPManager.GetAvailableTools(ctx)
+	return bifrost.mcpManager.GetAvailableTools(ctx)
 }
 
 // GetMCPServerInstructions returns the aggregated initialize `instructions` of every MCP
 // client this request may see, ready to hand to a caller. Empty when nothing is visible,
 // nothing advertises instructions, or no MCP manager is configured.
 func (bifrost *Bifrost) GetMCPServerInstructions(ctx *schemas.BifrostContext) string {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return ""
 	}
-	return bifrost.MCPManager.GetAggregatedServerInstructions(ctx)
+	return bifrost.mcpManager.GetAggregatedServerInstructions(ctx)
 }
 
 // ConnectConfiguredMCPClients dials the MCP clients the Account lists. Construction never
@@ -4738,8 +4739,8 @@ func (bifrost *Bifrost) ConnectConfiguredMCPClients(ctx context.Context, onClien
 	}
 	// Init creates the manager only with an mcp block; clients the Account lists need one too.
 	bifrost.ensureLazyMCPManager()
-	if bifrost.MCPManager != nil {
-		bifrost.MCPManager.ConnectConfiguredClients(ctx, onClientDone)
+	if bifrost.mcpManager != nil {
+		bifrost.mcpManager.ConnectConfiguredClients(ctx, onClientDone)
 	}
 }
 
@@ -4776,45 +4777,46 @@ func (bifrost *Bifrost) SetMCPInProcessServerFactory(factory schemas.InProcessSe
 	bifrost.mcpFactoryMu.Lock()
 	defer bifrost.mcpFactoryMu.Unlock()
 	bifrost.mcpInProcessServerFactory = factory
-	if bifrost.MCPManager != nil {
-		bifrost.MCPManager.SetInProcessServerFactory(factory)
+	if bifrost.mcpManager != nil {
+		bifrost.mcpManager.SetInProcessServerFactory(factory)
 	}
 }
 
 // ensureLazyMCPManager creates the MCP manager on first use when Init did not
-// (no mcp block in the config). Callers run it before reading MCPManager, so
-// the sync.Once publishes the manager to every caller; a manager injected with
-// SetMCPManager is kept.
+// (no mcp block in the config). Callers run it before reading mcpManager, so
+// the sync.Once publishes the manager to every caller; a manager core's tests
+// attached (attachMCPManager) is kept.
 func (bifrost *Bifrost) ensureLazyMCPManager() {
 	bifrost.mcpInitOnce.Do(func() {
 		bifrost.mcpFactoryMu.Lock()
 		defer bifrost.mcpFactoryMu.Unlock()
-		if bifrost.MCPManager != nil {
+		if bifrost.mcpManager != nil {
 			return
 		}
-		bifrost.MCPManager = mcp.NewMCPManager(bifrost.ctx, bifrost.lazyMCPConfig(), bifrost.account, bifrost.mcpCredStore, bifrost.logger, starlark.NewStarlarkCodeMode(nil, bifrost.logger))
+		bifrost.mcpManager = mcp.NewMCPManager(bifrost.ctx, bifrost.lazyMCPConfig(), bifrost.account, bifrost.mcpCredStore, bifrost.logger, starlark.NewStarlarkCodeMode(nil, bifrost.logger))
 		if bifrost.mcpDiscoveryChangeCallback != nil {
-			bifrost.MCPManager.SetDiscoveryChangeCallback(bifrost.mcpDiscoveryChangeCallback)
+			bifrost.mcpManager.SetDiscoveryChangeCallback(bifrost.mcpDiscoveryChangeCallback)
 		}
 	})
 }
 
-// AddMCPClient connects the MCP client with this ID at runtime. Its configuration is read from
-// the Account, so add it there first; the Account must serve it for as long as the client stays.
+// ReloadMCPClient makes the MCP client with this ID follow the configuration the Account serves for
+// it, once that configuration changed there: a client not running yet is connected, a running one is
+// edited (its connection is kept when nothing it dials with changed and redialed when something
+// did), and one the Account no longer serves is removed. The configuration is checked with
+// mcp.ValidateClientConfig first, the check a write runs before storing it, so a configuration it
+// refuses leaves a running client as it was and its error is returned.
 //
 // Example:
 //
-//	err := bifrost.AddMCPClient(ctx, "my-mcp-client-id")
-func (bifrost *Bifrost) AddMCPClient(ctx context.Context, id string) error {
-	// Initialize with empty config - client will be added via AddClient below
+//	err := bifrost.ReloadMCPClient(ctx, "my-mcp-client-id")
+func (bifrost *Bifrost) ReloadMCPClient(ctx context.Context, id string) error {
+	// A client the Account lists needs a manager even when Init had no mcp block.
 	bifrost.ensureLazyMCPManager()
-
-	// Handle case where initialization succeeded elsewhere but manager is still nil
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return fmt.Errorf("MCP manager is not initialized")
 	}
-
-	return bifrost.MCPManager.AddClient(ctx, id)
+	return bifrost.mcpManager.ReloadClient(ctx, id)
 }
 
 // RemoveMCPClient removes an MCP client from the Bifrost instance.
@@ -4833,27 +4835,36 @@ func (bifrost *Bifrost) AddMCPClient(ctx context.Context, id string) error {
 //	    log.Fatalf("Failed to remove MCP client: %v", err)
 //	}
 func (bifrost *Bifrost) RemoveMCPClient(id string) error {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 
-	return bifrost.MCPManager.RemoveClient(id)
+	return bifrost.mcpManager.RemoveClient(id)
 }
 
-// SetMCPManager sets the MCP manager for this Bifrost instance.
-// This allows injecting a custom MCP manager implementation.
-// If the provided manager is a concrete *mcp.MCPManager, Bifrost's plugin pipeline is injected
-// into the manager's CodeMode so that nested tool calls run through the plugin hooks.
-//
-// A factory registered with SetMCPInProcessServerFactory is forwarded to it.
-//
-// Parameters:
-//   - manager: The MCP manager to set (must implement MCPManagerInterface)
-func (bifrost *Bifrost) SetMCPManager(manager mcp.MCPManagerInterface) {
+// init registers attachMCPManager with core/internal/mcpattach, the one way core's own test packages
+// run a client over a manager they built.
+func init() {
+	mcpattach.Register(func(client any, manager *mcp.MCPManager) error {
+		b, ok := client.(*Bifrost)
+		if !ok {
+			return fmt.Errorf("mcpattach: %T is not a *Bifrost", client)
+		}
+		b.attachMCPManager(manager)
+		return nil
+	})
+}
+
+// attachMCPManager runs the client's MCP methods over manager, a manager core's own tests built and
+// configured themselves (see core/internal/mcpattach); the client's public API builds its manager
+// from BifrostConfig and never takes one. The in-process server factory and discovery callback
+// already registered are forwarded to it, and the client's plugin pipeline is handed to its code
+// mode, so nested tool calls run through the plugin hooks.
+func (bifrost *Bifrost) attachMCPManager(manager *mcp.MCPManager) {
 	// Under the factory lock, so a factory registered before or concurrently
 	// with the injection reaches the injected manager.
 	bifrost.mcpFactoryMu.Lock()
-	bifrost.MCPManager = manager
+	bifrost.mcpManager = manager
 	if manager != nil && bifrost.mcpInProcessServerFactory != nil {
 		manager.SetInProcessServerFactory(bifrost.mcpInProcessServerFactory)
 	}
@@ -4863,8 +4874,8 @@ func (bifrost *Bifrost) SetMCPManager(manager mcp.MCPManagerInterface) {
 	bifrost.mcpFactoryMu.Unlock()
 	// Inject Bifrost's plugin pipeline into the manager's CodeMode so that
 	// nested tool calls (e.g. via Starlark executeCode) run through plugin hooks.
-	if m, ok := manager.(*mcp.MCPManager); ok {
-		m.SetPluginPipeline(
+	if manager != nil {
+		manager.SetPluginPipeline(
 			func() mcp.PluginPipeline {
 				pipeline := bifrost.getPluginPipeline()
 				if pp, ok := any(pipeline).(mcp.PluginPipeline); ok {
@@ -4881,27 +4892,13 @@ func (bifrost *Bifrost) SetMCPManager(manager mcp.MCPManagerInterface) {
 	}
 }
 
-// UpdateMCPClient applies an edit to the MCP client with this ID at runtime. The edited
-// configuration is read from the Account, so change it there first.
-//
-// Example:
-//
-//	err := bifrost.UpdateMCPClient("my-mcp-client-id")
-func (bifrost *Bifrost) UpdateMCPClient(id string) error {
-	if bifrost.MCPManager == nil {
-		return fmt.Errorf("mcp is not configured in this bifrost instance")
-	}
-
-	return bifrost.MCPManager.UpdateClient(id)
-}
-
 // UpdateMCPClientCredentials reconnects an existing MCP client with the credentials its
 // configuration in the Account now holds, so change them there first.
 func (bifrost *Bifrost) UpdateMCPClientCredentials(id string) error {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
-	return bifrost.MCPManager.UpdateClientCredentials(id)
+	return bifrost.mcpManager.UpdateClientCredentials(id)
 }
 
 // ReconnectMCPClient attempts to reconnect an MCP client if it is disconnected.
@@ -4912,11 +4909,11 @@ func (bifrost *Bifrost) UpdateMCPClientCredentials(id string) error {
 // Returns:
 //   - error: Any reconnection error
 func (bifrost *Bifrost) ReconnectMCPClient(id string) error {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 
-	return bifrost.MCPManager.ReconnectClient(id)
+	return bifrost.mcpManager.ReconnectClient(id)
 }
 
 // RefreshMCPClientTools re-discovers an MCP client's tools from its upstream
@@ -4932,11 +4929,11 @@ func (bifrost *Bifrost) ReconnectMCPClient(id string) error {
 //   - int: Number of tools the client is serving after the refresh
 //   - error: Any discovery error
 func (bifrost *Bifrost) RefreshMCPClientTools(ctx context.Context, id string) (int, error) {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return 0, fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 
-	return bifrost.MCPManager.RefreshClientTools(ctx, id)
+	return bifrost.mcpManager.RefreshClientTools(ctx, id)
 }
 
 // CloseAndMarkNeedsReauth closes a shared MCP client's live upstream
@@ -4949,23 +4946,23 @@ func (bifrost *Bifrost) RefreshMCPClientTools(ctx context.Context, id string) (i
 // Returns:
 //   - error: if the client does not exist or has no persistent connection
 func (bifrost *Bifrost) CloseAndMarkNeedsReauth(id string) error {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
-	return bifrost.MCPManager.CloseAndMarkNeedsReauth(id)
+	return bifrost.mcpManager.CloseAndMarkNeedsReauth(id)
 }
 
 // VerifyPerUserOAuthConnection delegates to the MCP manager to verify an MCP
 // server using a temporary access token and discover available tools. The
 // connection is closed after verification. If the MCP manager is not yet
-// initialized, it is lazily created (same as AddMCPClient).
+// initialized, it is lazily created (same as ReloadMCPClient).
 func (bifrost *Bifrost) VerifyPerUserOAuthConnection(ctx context.Context, config *schemas.MCPClientConfig, accessToken string) (*schemas.MCPDiscovery, error) {
-	// Ensure MCP manager is initialized (lazy init, same pattern as AddMCPClient)
+	// Ensure MCP manager is initialized (lazy init, same pattern as ReloadMCPClient)
 	bifrost.ensureLazyMCPManager()
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return nil, fmt.Errorf("MCP manager is not initialized")
 	}
-	return bifrost.MCPManager.VerifyPerUserOAuthConnection(ctx, config, accessToken)
+	return bifrost.mcpManager.VerifyPerUserOAuthConnection(ctx, config, accessToken)
 }
 
 // VerifyHeadersConnection delegates to the MCP manager to verify an MCP
@@ -4974,16 +4971,16 @@ func (bifrost *Bifrost) VerifyPerUserOAuthConnection(ctx context.Context, config
 // MCP-manager init.
 func (bifrost *Bifrost) VerifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, userHeaders map[string]string) (*schemas.MCPDiscovery, error) {
 	bifrost.ensureLazyMCPManager()
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return nil, fmt.Errorf("MCP manager is not initialized")
 	}
-	return bifrost.MCPManager.VerifyHeadersConnection(ctx, config, userHeaders)
+	return bifrost.mcpManager.VerifyHeadersConnection(ctx, config, userHeaders)
 }
 
 // SetClientDiscovery installs discovery on an existing MCP client.
 func (bifrost *Bifrost) SetClientDiscovery(clientID string, discovery *schemas.MCPDiscovery) {
-	if bifrost.MCPManager != nil {
-		bifrost.MCPManager.SetClientDiscovery(clientID, discovery)
+	if bifrost.mcpManager != nil {
+		bifrost.mcpManager.SetClientDiscovery(clientID, discovery)
 	}
 }
 
@@ -4992,11 +4989,11 @@ func (bifrost *Bifrost) SetClientDiscovery(clientID string, discovery *schemas.M
 // Pass the current value of disableAutoToolInject whenever only other fields change, so it
 // is not silently reset to its zero value.
 func (bifrost *Bifrost) UpdateToolManagerConfig(maxAgentDepth int, toolExecutionTimeoutInSeconds int, codeModeBindingLevel string, disableAutoToolInject bool, maxInstructionsPerClient int, maxInstructionsTotal int) error {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 
-	bifrost.MCPManager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{
+	bifrost.mcpManager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{
 		MaxAgentDepth:            maxAgentDepth,
 		ToolExecutionTimeout:     schemas.Duration(time.Duration(toolExecutionTimeoutInSeconds) * time.Second),
 		CodeModeBindingLevel:     schemas.CodeModeBindingLevel(codeModeBindingLevel),
@@ -5011,7 +5008,7 @@ func (bifrost *Bifrost) UpdateToolManagerConfig(maxAgentDepth int, toolExecution
 // use their defaults and nil restores all defaults; invalid limits are rejected by
 // the code mode, which keeps its current limits.
 func (bifrost *Bifrost) UpdateCodeModeLimits(limits *schemas.MCPCodeModeLimits) error {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 	if limits == nil {
@@ -5020,14 +5017,7 @@ func (bifrost *Bifrost) UpdateCodeModeLimits(limits *schemas.MCPCodeModeLimits) 
 	if err := limits.Validate(); err != nil {
 		return err
 	}
-	// An optional interface keeps MCPManagerInterface implementations source compatible.
-	updater, ok := bifrost.MCPManager.(interface {
-		UpdateCodeModeLimits(*schemas.MCPCodeModeLimits)
-	})
-	if !ok {
-		return fmt.Errorf("mcp manager does not support code mode limits")
-	}
-	updater.UpdateCodeModeLimits(limits)
+	bifrost.mcpManager.UpdateCodeModeLimits(limits)
 	return nil
 }
 
@@ -5035,39 +5025,33 @@ func (bifrost *Bifrost) UpdateCodeModeLimits(limits *schemas.MCPCodeModeLimits) 
 // re-times the periodic checkers of every client that follows the global
 // setting. Pass a non-positive interval to fall back to the built-in default.
 func (bifrost *Bifrost) UpdateMCPToolSyncInterval(interval time.Duration) error {
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
-	bifrost.MCPManager.UpdateToolSyncInterval(interval)
+	bifrost.mcpManager.UpdateToolSyncInterval(interval)
 	return nil
-}
-
-// mcpResourcesAndPrompts is the MCP manager's resources and prompts server, or nil when there is none.
-func (bifrost *Bifrost) mcpResourcesAndPrompts() mcp.ResourcesAndPromptsServer {
-	served, _ := bifrost.MCPManager.(mcp.ResourcesAndPromptsServer)
-	return served
 }
 
 // GetAvailableMCPPrompts lists the upstream prompts ctx may reach, names prefixed with the client name.
 func (bifrost *Bifrost) GetAvailableMCPPrompts(ctx *schemas.BifrostContext) []mcpgo.Prompt {
-	if served := bifrost.mcpResourcesAndPrompts(); served != nil {
-		return served.GetAvailablePrompts(ctx)
+	if bifrost.mcpManager != nil {
+		return bifrost.mcpManager.GetAvailablePrompts(ctx)
 	}
 	return nil
 }
 
 // GetAvailableMCPResources lists the upstream resources ctx may reach.
 func (bifrost *Bifrost) GetAvailableMCPResources(ctx *schemas.BifrostContext) []mcpgo.Resource {
-	if served := bifrost.mcpResourcesAndPrompts(); served != nil {
-		return served.GetAvailableResources(ctx)
+	if bifrost.mcpManager != nil {
+		return bifrost.mcpManager.GetAvailableResources(ctx)
 	}
 	return nil
 }
 
 // GetAvailableMCPResourceTemplates lists the upstream resource templates ctx may reach.
 func (bifrost *Bifrost) GetAvailableMCPResourceTemplates(ctx *schemas.BifrostContext) []mcpgo.ResourceTemplate {
-	if served := bifrost.mcpResourcesAndPrompts(); served != nil {
-		return served.GetAvailableResourceTemplates(ctx)
+	if bifrost.mcpManager != nil {
+		return bifrost.mcpManager.GetAvailableResourceTemplates(ctx)
 	}
 	return nil
 }
@@ -5100,8 +5084,8 @@ func (bifrost *Bifrost) CompleteMCPArgument(ctx *schemas.BifrostContext, params 
 }
 
 // mcpServing prepares ctx for a call to an upstream's prompts or resources.
-func (bifrost *Bifrost) mcpServing(ctx *schemas.BifrostContext) (mcp.ResourcesAndPromptsServer, *schemas.BifrostError) {
-	served := bifrost.mcpResourcesAndPrompts()
+func (bifrost *Bifrost) mcpServing(ctx *schemas.BifrostContext) (*mcp.MCPManager, *schemas.BifrostError) {
+	served := bifrost.mcpManager
 	if served == nil {
 		return nil, newBifrostErrorFromMsg("mcp is not configured in this bifrost instance")
 	}
@@ -5116,15 +5100,10 @@ func (bifrost *Bifrost) UpdateMCPMaxProtocolVersion(version string) error {
 	if err := schemas.ValidateMCPMaxProtocolVersion("max protocol version", version); err != nil {
 		return err
 	}
-	if bifrost.MCPManager == nil {
+	if bifrost.mcpManager == nil {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
-	// An optional interface keeps MCPManagerInterface implementations source compatible.
-	updater, ok := bifrost.MCPManager.(interface{ UpdateMaxProtocolVersion(string) })
-	if !ok {
-		return fmt.Errorf("mcp manager does not support a max protocol version")
-	}
-	updater.UpdateMaxProtocolVersion(version)
+	bifrost.mcpManager.UpdateMaxProtocolVersion(version)
 	return nil
 }
 
@@ -6602,9 +6581,9 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 
 	// Add MCP tools to request if MCP is configured and requested.
 	// Timed as "miscellaneous": the tool-definition merge sits on no other span.
-	if bifrost.MCPManager != nil {
+	if bifrost.mcpManager != nil {
 		mcpSpan := bifrost.startCoreSpan(ctx, "miscellaneous")
-		req = bifrost.MCPManager.AddToolsToRequest(ctx, req)
+		req = bifrost.mcpManager.AddToolsToRequest(ctx, req)
 		bifrost.endCoreSpan(mcpSpan)
 	}
 
@@ -6872,9 +6851,9 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 
 	// Add MCP tools to request if MCP is configured and requested.
 	// Timed as "miscellaneous": the tool-definition merge sits on no other span.
-	if req.RequestType != schemas.SpeechStreamRequest && req.RequestType != schemas.TranscriptionStreamRequest && bifrost.MCPManager != nil {
+	if req.RequestType != schemas.SpeechStreamRequest && req.RequestType != schemas.TranscriptionStreamRequest && bifrost.mcpManager != nil {
 		mcpSpan := bifrost.startCoreSpan(ctx, "miscellaneous")
-		req = bifrost.MCPManager.AddToolsToRequest(ctx, req)
+		req = bifrost.mcpManager.AddToolsToRequest(ctx, req)
 		bifrost.endCoreSpan(mcpSpan)
 	}
 
@@ -12360,8 +12339,8 @@ func (bifrost *Bifrost) Shutdown() {
 	})
 
 	// Cleanup MCP manager
-	if bifrost.MCPManager != nil {
-		err := bifrost.MCPManager.Cleanup()
+	if bifrost.mcpManager != nil {
+		err := bifrost.mcpManager.Cleanup()
 		if err != nil {
 			bifrost.logger.Warn("Error cleaning up MCP manager: %s", err.Error())
 		}

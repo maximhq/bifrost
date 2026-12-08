@@ -1035,7 +1035,7 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 	if requestCtx == nil {
 		requestCtx = m.ctx
 	}
-	if err := validateMCPClientConfig(config); err != nil {
+	if err := ValidateClientConfig(config); err != nil {
 		return false, fmt.Errorf("invalid MCP client configuration: %w", err)
 	}
 	// Make a copy of the config to use after unlocking
@@ -1740,6 +1740,33 @@ func (m *MCPManager) SetClientDiscovery(clientID string, discovery *schemas.MCPD
 	}
 }
 
+// ReloadClient makes the client with this ID follow the record the Account serves for it, once the
+// caller changed that record: a client the manager does not hold yet is added and connected
+// (AddClient), a held one is edited (UpdateClient: its connection is kept when nothing it dials with
+// changed and redialed when something did), and a held one the Account no longer serves is removed.
+// The removal reads the Account again under the manager's lock, so a client that another reload
+// added for a record created meanwhile is kept. Adding and editing both run ValidateClientConfig on
+// the record first, so a record it refuses leaves a held client as it was and its error is
+// returned. A client neither held nor served is left alone.
+func (m *MCPManager) ReloadClient(ctx context.Context, id string) error {
+	if m.config(id) == nil {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if _, held := m.clientMap[id]; !held || m.config(id) != nil {
+			return nil
+		}
+		m.pendingRenegotiation.Delete(id)
+		return m.removeClientUnsafe(id)
+	}
+	m.mu.RLock()
+	_, held := m.clientMap[id]
+	m.mu.RUnlock()
+	if held {
+		return m.UpdateClient(id)
+	}
+	return m.AddClient(ctx, id)
+}
+
 // RemoveClient removes an MCP client from the manager.
 // It handles cleanup for all transport types (HTTP, STDIO, SSE).
 //
@@ -2181,10 +2208,8 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		}
 		oldConfig := client.dialed
 
-		if err := ValidateMCPClientName(newConfig.Name); err != nil {
-			return fmt.Errorf("invalid MCP client configuration: %w", err)
-		}
-		if err := validateMCPTLSConfig(newConfig); err != nil {
+		// The record is held to the check AddClient runs, before anything changes.
+		if err := ValidateClientConfig(newConfig); err != nil {
 			return fmt.Errorf("invalid MCP client configuration: %w", err)
 		}
 
@@ -2220,10 +2245,6 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		// regardless of the field, e.g. per-user, never show a transition here).
 		wasPerCall := m.credStore.RequiresPerCallConnection(oldConfig)
 
-		// Held to AddClient's rule.
-		if err := ValidatePerUserDiscovery(newConfig); err != nil {
-			return fmt.Errorf("invalid MCP client configuration: %w", err)
-		}
 		// Turning per_user_discovery on or off clears the stored tools and resets the record of
 		// the admin step along with it.
 		wasPerUserDiscovery := perUserDiscoveryOn(oldConfig)
@@ -2237,9 +2258,6 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		// built from the headers, extras allow-list, per-user keys and TLS
 		// settings at connect time, so an edit to any of them is also a rebuild.
 		if oldConfig.ConnectionType == schemas.MCPConnectionTypeOpenAPI {
-			if err := validateOpenAPIClientConfig(newConfig); err != nil {
-				return fmt.Errorf("invalid MCP client configuration: %w", err)
-			}
 			if openAPIConfigChanged(oldConfig.OpenAPIConfig, newConfig.OpenAPIConfig) || newConfig.Name != oldConfig.Name ||
 				openAPIConnectionInputsChanged(oldConfig, newConfig) {
 				rebuildOpenAPI = true

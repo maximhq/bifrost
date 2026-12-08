@@ -3033,6 +3033,9 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			AllowByDefault:         req.AllowByDefault,
 		}
 
+		if !validMCPClientRecord(ctx, schemasConfig) {
+			return
+		}
 		// Verify connection and discover tools using the admin's sample
 		// header values. The discovery is stored with the client in the
 		// create, so the DB row includes it from the start, the same
@@ -3194,6 +3197,9 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			AllowByDefault:         req.AllowByDefault,
 		}
 
+		if !validMCPClientRecord(ctx, schemasConfig) {
+			return
+		}
 		// Resolve an admin credential for synchronous verification + tool
 		// discovery, mirroring the other per-user branches: the signed-in
 		// admin's own identity-provider token (the one the request carries,
@@ -3542,6 +3548,9 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		schemasConfig.OpenAPIConfig = preparedOpenAPI.config
 		schemasConfig.PerUserHeaderKeys = req.PerUserHeaderKeys
 	}
+	if !validMCPClientRecord(ctx, schemasConfig) {
+		return
+	}
 
 	// Creating MCP client config in config store
 	if h.store.ConfigStore != nil {
@@ -3591,6 +3600,18 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		"status":  "success",
 		"message": "MCP client connected successfully",
 	})
+}
+
+// validMCPClientRecord checks the record a create or update is about to store with
+// mcp.ValidateClientConfig, the one MCP client validator, which the runtime runs again before it adds
+// or edits the client, and answers 400 with its error when it refuses the record. It reports whether
+// the record passed.
+func validMCPClientRecord(ctx *fasthttp.RequestCtx, config *schemas.MCPClientConfig) bool {
+	if err := mcp.ValidateClientConfig(config); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid MCP client configuration: %v", err))
+		return false
+	}
+	return true
 }
 
 // storedMCPClientConfig reads MCP client id's stored row and converts it with the live store's
@@ -4223,52 +4244,6 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "oauth credentials cannot be rotated while disabling a client; send these as two separate requests")
 		return
 	}
-	// Pre-flight the new static headers or TLS settings against the upstream
-	// before anything is written. VerifyHeadersConnection dials its own
-	// ephemeral transport and closes it, touching neither the stored row nor
-	// the live connection, so a rejected credential leaves the client exactly
-	// as it was, still
-	// serving on the headers that work. Committing first and reconnecting
-	// afterwards cannot offer that: the failed dial drops the live connection
-	// (leaving the client unusable with "no active connection") while the bad
-	// headers are already persisted, so the connection checker has nothing
-	// good to retry with. Same verify-then-persist order the create path uses
-	// for per-user headers.
-	if preflightConnectionEdit {
-		verifyConfig := *existingConfig
-		verifyConfig.Headers = headers
-		verifyConfig.TLSConfig = tlsConfig
-		verifyConfig.MaxProtocolVersion = resolvedMaxProtocolVersion
-		// Only Authorization goes in this map. VerifyHeadersConnection layers
-		// StaticConfigHeaders(verifyConfig) in itself, which already carries
-		// every other header on the config; Authorization is the one entry
-		// that set deliberately withholds (so plugins never observe the
-		// bearer), and it gets applied after the plugin gate instead. Passing
-		// exactly that one header here reproduces the header set a real
-		// sticky dial builds, since sharedHeadersResolver.ConnectionHeaders
-		// resolves only Authorization too — including its first-match-wins
-		// behavior if the map somehow holds two casings of the name.
-		verifyHeaders := make(map[string]string, 1)
-		for key, value := range headers {
-			if strings.EqualFold(key, "Authorization") {
-				verifyHeaders["Authorization"] = value.GetValue()
-				break
-			}
-		}
-		bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, h.store)
-		_, verifyErr := h.manager.VerifyHeadersConnection(bifrostCtx, &verifyConfig, verifyHeaders)
-		cancel()
-		if verifyErr != nil {
-			edited := "headers"
-			if !staticHeadersChanged {
-				edited = "TLS settings"
-			} else if tlsChanged {
-				edited = "headers and TLS settings"
-			}
-			SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("The new %s were rejected by the MCP server, so nothing was changed: %v", edited, verifyErr))
-			return
-		}
-	}
 
 	// Rotation is deferred until after the DB and in-memory client updates
 	// below both succeed (see the call site further down): RotateMCPOAuthConfig
@@ -4388,6 +4363,62 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		OpenAPIConfig:          resolvedOpenAPIConfig,
 		PerUserDiscovery:       perUserDiscovery,
 		PendingVerification:    existingConfig.PendingVerification,
+	}
+	// Checked as the row will hold it: an update that leaves openapi_config out keeps the stored one.
+	storedRecord := *schemasConfig
+	if storedRecord.OpenAPIConfig == nil {
+		storedRecord.OpenAPIConfig = existingConfig.OpenAPIConfig
+	}
+	if !validMCPClientRecord(ctx, &storedRecord) {
+		return
+	}
+
+	// Pre-flight the new static headers or TLS settings against the upstream
+	// once the record passes the validator and before anything is written.
+	// VerifyHeadersConnection dials its own
+	// ephemeral transport and closes it, touching neither the stored row nor
+	// the live connection, so a rejected credential leaves the client exactly
+	// as it was, still
+	// serving on the headers that work. Committing first and reconnecting
+	// afterwards cannot offer that: the failed dial drops the live connection
+	// (leaving the client unusable with "no active connection") while the bad
+	// headers are already persisted, so the connection checker has nothing
+	// good to retry with. Same verify-then-persist order the create path uses
+	// for per-user headers.
+	if preflightConnectionEdit {
+		verifyConfig := *existingConfig
+		verifyConfig.Headers = headers
+		verifyConfig.TLSConfig = tlsConfig
+		verifyConfig.MaxProtocolVersion = resolvedMaxProtocolVersion
+		// Only Authorization goes in this map. VerifyHeadersConnection layers
+		// StaticConfigHeaders(verifyConfig) in itself, which already carries
+		// every other header on the config; Authorization is the one entry
+		// that set deliberately withholds (so plugins never observe the
+		// bearer), and it gets applied after the plugin gate instead. Passing
+		// exactly that one header here reproduces the header set a real
+		// sticky dial builds, since sharedHeadersResolver.ConnectionHeaders
+		// resolves only Authorization too — including its first-match-wins
+		// behavior if the map somehow holds two casings of the name.
+		verifyHeaders := make(map[string]string, 1)
+		for key, value := range headers {
+			if strings.EqualFold(key, "Authorization") {
+				verifyHeaders["Authorization"] = value.GetValue()
+				break
+			}
+		}
+		bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, h.store)
+		_, verifyErr := h.manager.VerifyHeadersConnection(bifrostCtx, &verifyConfig, verifyHeaders)
+		cancel()
+		if verifyErr != nil {
+			edited := "headers"
+			if !staticHeadersChanged {
+				edited = "TLS settings"
+			} else if tlsChanged {
+				edited = "headers and TLS settings"
+			}
+			SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("The new %s were rejected by the MCP server, so nothing was changed: %v", edited, verifyErr))
+			return
+		}
 	}
 
 	if h.store.ConfigStore != nil {

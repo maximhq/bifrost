@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,7 +46,7 @@ func TestContext_ParentChildRequestIDs(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Create context with request ID
 	ctx := createTestContext()
@@ -98,7 +99,7 @@ func TestContext_CancellationPropagation(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Create context that will be cancelled
 	ctx, cancel := createTestContextWithTimeout(500 * time.Millisecond)
@@ -153,7 +154,7 @@ func TestContext_DeadlineInheritance(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Create context with deadline
 	ctx, cancel := createTestContextWithTimeout(5 * time.Second)
@@ -294,7 +295,7 @@ func TestContext_NestedToolCalls(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "root_request_001")
@@ -523,7 +524,7 @@ func TestContext_CleanupOnCompletion(t *testing.T) {
 	require.NoError(t, err)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 

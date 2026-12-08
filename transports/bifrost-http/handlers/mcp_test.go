@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -1204,6 +1205,7 @@ func TestUpdateMCPClient_MaxProtocolVersion(t *testing.T) {
 			SetLogger(&mockLogger{})
 			existing := &schemas.MCPClientConfig{
 				ID: "client-1", Name: "capped", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone,
+				ConnectionString:   schemas.NewSecretVar("https://example.invalid/mcp"),
 				MaxProtocolVersion: schemas.MCPProtocolVersion20251125,
 			}
 			cfg := libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
@@ -1322,7 +1324,8 @@ func TestUpdateMCPClient_ExposeLists(t *testing.T) {
 			SetLogger(&mockLogger{})
 			existing := &schemas.MCPClientConfig{
 				ID: "client-1", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone,
-				PromptsToExpose: schemas.WhiteList{"review"},
+				ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
+				PromptsToExpose:  schemas.WhiteList{"review"},
 			}
 			cfg := libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
 			libtest.MCPClients(t, cfg, existing)
@@ -2416,7 +2419,7 @@ func TestAddMCPClient_IgnoresToolPricing(t *testing.T) {
 // that sends the listed config back keeps it. The list used to leave it out.
 func TestGetMCPClients_ReturnsMaxInstructionsLength(t *testing.T) {
 	h, _ := newOpenAPITestHandler(t)
-	h.client = &bifrost.Bifrost{MCPManager: coremcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, &mockLogger{}, nil)}
+	h.client = newVerificationRuntime(t)
 	createBody, _ := json.Marshal(map[string]any{
 		"name": "petstore", "connection_type": "openapi", "auth_type": "none",
 		"tools_to_execute":        []string{"listPets"},
@@ -2645,7 +2648,7 @@ func TestAddMCPClient_OAuthURLsCarryBasePath(t *testing.T) {
 // could not be created.
 func TestAddMCPClient_PerUserHeadersKeepsTLSConfig(t *testing.T) {
 	h, mgr := newOpenAPITestHandler(t)
-	const caPEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+	caPEM := testCACertPEM(t)
 
 	body, err := json.Marshal(map[string]any{
 		"name": "acme_tls", "connection_type": "http", "connection_string": "https://127.0.0.1:1/mcp",
@@ -2664,6 +2667,55 @@ func TestAddMCPClient_PerUserHeadersKeepsTLSConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, stored.TLSConfig, "the stored client keeps the tls_config")
 	assert.Equal(t, caPEM, stored.TLSConfig.CACertPEM.GetValue())
+}
+
+// testCACertPEM returns a real certificate in PEM form, a CA bundle every MCP client validator
+// accepts: the one an httptest TLS server serves.
+func testCACertPEM(t *testing.T) string {
+	t.Helper()
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+}
+
+// caCertPEMBody is an MCP client update body that sets only the TLS CA bundle to caPEM.
+func caCertPEMBody(caPEM string) string {
+	body, _ := json.Marshal(map[string]any{"tls_config": map[string]any{"ca_cert_pem": caPEM}})
+	return string(body)
+}
+
+// TestMCPClientWritesRefuseARecordTheValidatorRefuses pins that a create and an update check the
+// record they are about to store with mcp.ValidateClientConfig, the validator the runtime runs again
+// before it adds or edits a client: a record it refuses (here a CA bundle that is no certificate)
+// answers 400, and nothing is stored or handed to the runtime.
+func TestMCPClientWritesRefuseARecordTheValidatorRefuses(t *testing.T) {
+	const notACert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+	t.Run("create", func(t *testing.T) {
+		h, mgr := newOpenAPITestHandler(t)
+		body, err := json.Marshal(map[string]any{
+			"name": "acme_tls", "connection_type": "http", "connection_string": "https://127.0.0.1:1/mcp",
+			"auth_type": "headers", "headers": map[string]string{"X-Key": "v1"}, "tools_to_execute": []string{"*"},
+			"tls_config": map[string]any{"ca_cert_pem": notACert},
+		})
+		require.NoError(t, err)
+		status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(body), "", false)
+		require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
+		assert.Contains(t, respBody, "tls_config.ca_cert_pem is not a valid PEM certificate")
+		assert.Empty(t, mgr.added, "the runtime was handed nothing")
+		_, err = h.store.ConfigStore.GetMCPClientByName(context.Background(), "acme_tls")
+		assert.ErrorIs(t, err, configstore.ErrNotFound, "nothing was stored")
+	})
+	t.Run("update", func(t *testing.T) {
+		h, rec, id := newConnectionEditHandler(t, "http", nil)
+		status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, caCertPEMBody(notACert), id, false)
+		require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
+		assert.Contains(t, respBody, "tls_config.ca_cert_pem is not a valid PEM certificate")
+		assert.Empty(t, rec.verified, "the upstream is not tried with a record the validator refuses")
+		assert.Empty(t, rec.updated, "the runtime was not updated")
+		stored, err := h.store.ConfigStore.GetMCPClientByID(context.Background(), id)
+		require.NoError(t, err)
+		assert.Nil(t, stored.TLSConfig, "the stored client keeps its TLS settings")
+	})
 }
 
 // connectionEditRecorder stands in for the runtime on a client edit: it answers
@@ -2718,20 +2770,22 @@ func newConnectionEditHandler(t *testing.T, connectionType string, verifyErr err
 // live client by redialing, as a header edit is. It used to be stored only, so
 // the open connection kept the old settings until something else redialed.
 func TestUpdateMCPClient_TLSEditIsTriedThenApplied(t *testing.T) {
+	pemB := testCACertPEM(t)
 	h, rec, id := newConnectionEditHandler(t, "http", nil)
-	status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"tls_config":{"ca_cert_pem":"PEM-B"}}`, id, false)
+	status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, caCertPEMBody(pemB), id, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	require.Len(t, rec.verified, 1, "the edit is tried first")
-	assert.Equal(t, "PEM-B", rec.verified[0].TLSConfig.CACertPEM.GetValue())
+	assert.Equal(t, pemB, rec.verified[0].TLSConfig.CACertPEM.GetValue())
 	require.Len(t, rec.applied, 1, "then applied to the live client")
-	assert.Equal(t, "PEM-B", rec.applied[0].TLSConfig.CACertPEM.GetValue())
+	assert.Equal(t, pemB, rec.applied[0].TLSConfig.CACertPEM.GetValue())
 }
 
 // TestUpdateMCPClient_RejectedTLSEditChangesNothing: a TLS edit the upstream
 // cannot be reached with is refused with 422 and nothing is stored or applied.
 func TestUpdateMCPClient_RejectedTLSEditChangesNothing(t *testing.T) {
+	pemB := testCACertPEM(t)
 	h, rec, id := newConnectionEditHandler(t, "http", errors.New("x509: certificate signed by unknown authority"))
-	status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"tls_config":{"ca_cert_pem":"PEM-B"}}`, id, false)
+	status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, caCertPEMBody(pemB), id, false)
 	require.Equal(t, fasthttp.StatusUnprocessableEntity, status, respBody)
 	assert.Contains(t, respBody, "The new TLS settings were rejected by the MCP server, so nothing was changed")
 	assert.Empty(t, rec.updated, "the runtime was not updated")
@@ -2745,9 +2799,10 @@ func TestUpdateMCPClient_RejectedTLSEditChangesNothing(t *testing.T) {
 // passed its pre-flight but could not be applied to the live client is still
 // stored, and the answer is 200 with status partial_success rather than a 422.
 func TestUpdateMCPClient_FailedTLSApplyIsStoredAsPartialSuccess(t *testing.T) {
+	pemB := testCACertPEM(t)
 	h, rec, id := newConnectionEditHandler(t, "http", nil)
 	rec.applyErr = errors.New("dial tcp: connection refused")
-	status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"tls_config":{"ca_cert_pem":"PEM-B"}}`, id, false)
+	status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, caCertPEMBody(pemB), id, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	var resp struct {
 		Status string `json:"status"`
@@ -2758,7 +2813,7 @@ func TestUpdateMCPClient_FailedTLSApplyIsStoredAsPartialSuccess(t *testing.T) {
 	stored, err := h.store.ConfigStore.GetMCPClientByID(context.Background(), id)
 	require.NoError(t, err)
 	require.NotNil(t, stored.TLSConfig, "the edit is stored")
-	assert.Equal(t, "PEM-B", stored.TLSConfig.CACertPEM.GetValue())
+	assert.Equal(t, pemB, stored.TLSConfig.CACertPEM.GetValue())
 }
 
 // TestUpdateMCPClient_UnchangedTLSIsNotReapplied: sending TLS settings that dial
@@ -2779,6 +2834,7 @@ func TestUpdateMCPClient_UnchangedTLSIsNotReapplied(t *testing.T) {
 // client still dials with the earlier ones, is tried and applied to the live
 // client: the redial compares with the running client, not the row.
 func TestUpdateMCPClient_ConnectionEditIsAppliedWhenTheRunningClientDiffers(t *testing.T) {
+	pemB := testCACertPEM(t)
 	for _, tc := range []struct {
 		name  string
 		store func(row *configtables.TableMCPClient)
@@ -2788,13 +2844,13 @@ func TestUpdateMCPClient_ConnectionEditIsAppliedWhenTheRunningClientDiffers(t *t
 			row.Headers = map[string]schemas.SecretVar{"X-Key": *schemas.NewSecretVar("v2")}
 		}, `{"headers":{"X-Key":"v2"}}`},
 		{"tls", func(row *configtables.TableMCPClient) {
-			row.TLSConfig = &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar("PEM-B")}
-		}, `{"tls_config":{"ca_cert_pem":"PEM-B"}}`},
+			row.TLSConfig = &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar(pemB)}
+		}, caCertPEMBody(pemB)},
 		{"headers the edit leaves out", func(row *configtables.TableMCPClient) {
 			row.Headers = map[string]schemas.SecretVar{"X-Key": *schemas.NewSecretVar("v2")}
 		}, `{"allowed_extra_headers":["x-tenant"]}`},
 		{"tls the edit leaves out", func(row *configtables.TableMCPClient) {
-			row.TLSConfig = &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar("PEM-B")}
+			row.TLSConfig = &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar(pemB)}
 		}, `{"allowed_extra_headers":["x-tenant"]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

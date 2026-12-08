@@ -1618,7 +1618,7 @@ type Account interface {
 	// GetConfigForMCPClient returns the configuration of the MCP client with this ID. Bifrost
 	// keeps the returned value without copying it and compares it with the next one when the
 	// client is updated, so the value must never be edited in place. To change a client's
-	// configuration, serve the changed configuration as a new value, then call UpdateMCPClient.
+	// configuration, serve the changed configuration as a new value, then call ReloadMCPClient.
 	// An implementation may return the value it stores, as long as it replaces that value rather
 	// than editing it.
 	GetConfigForMCPClient(clientID string) (*MCPClientConfig, error)

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -75,7 +76,7 @@ func TestProtocol_BasicToolExecution(t *testing.T) {
 
 	// Setup Bifrost instance
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Test echo tool (use prefixed name)
 	toolCall := schemas.ChatAssistantMessageToolCall{
@@ -146,7 +147,7 @@ func TestProtocol_ParallelExecution(t *testing.T) {
 
 	// Setup Bifrost instance
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -215,7 +216,7 @@ func TestProtocol_ErrorHandling(t *testing.T) {
 	assert.Equal(t, schemas.MCPConnectionStateHealthy, clients[0].State)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -308,7 +309,7 @@ func TestProtocol_EdgeCases(t *testing.T) {
 	assert.Equal(t, schemas.MCPConnectionStateHealthy, clients[0].State)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -462,7 +463,7 @@ func TestProtocol_ToolCallIDPreservation(t *testing.T) {
 	assert.Equal(t, schemas.MCPConnectionStateHealthy, clients[0].State)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 

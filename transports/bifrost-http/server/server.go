@@ -308,7 +308,7 @@ func (s *BifrostHTTPServer) ReconnectMCPClient(ctx context.Context, id string) e
 	if _, ok := s.Config.LiveStore.Collections.MCPClients.Get(id); !ok {
 		return fmt.Errorf("MCP client '%s' not found", id)
 	}
-	if err := s.Client.AddMCPClient(ctx, id); err != nil {
+	if err := s.Client.ReloadMCPClient(ctx, id); err != nil {
 		return err
 	}
 	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {

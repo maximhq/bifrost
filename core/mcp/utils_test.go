@@ -731,7 +731,7 @@ func TestValidateMCPClientConfig_OpenAPI(t *testing.T) {
 		}), wantErr: "not supported for openapi"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateMCPClientConfig(tc.cfg)
+			err := ValidateClientConfig(tc.cfg)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -764,13 +764,13 @@ func TestValidateMCPClientConfig_ClientCredentials(t *testing.T) {
 			AuthType:         schemas.MCPAuthTypeClientCredentials, ClientCredentials: cc,
 		}
 	}
-	require.NoError(t, validateMCPClientConfig(config(&schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("id"), ClientSecret: schemas.NewSecretVar("s")})))
-	require.ErrorContains(t, validateMCPClientConfig(config(nil)), "client_credentials is required")
-	require.ErrorContains(t, validateMCPClientConfig(config(&schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("id")})), "set client_secret or private_key")
+	require.NoError(t, ValidateClientConfig(config(&schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("id"), ClientSecret: schemas.NewSecretVar("s")})))
+	require.ErrorContains(t, ValidateClientConfig(config(nil)), "client_credentials is required")
+	require.ErrorContains(t, ValidateClientConfig(config(&schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("id")})), "set client_secret or private_key")
 
 	stdio := config(&schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("id"), ClientSecret: schemas.NewSecretVar("s")})
 	stdio.ConnectionType, stdio.ConnectionString, stdio.StdioConfig = schemas.MCPConnectionTypeSTDIO, nil, &schemas.MCPStdioConfig{Command: "server"}
-	require.ErrorContains(t, validateMCPClientConfig(stdio), "not supported for STDIO")
+	require.ErrorContains(t, ValidateClientConfig(stdio), "not supported for STDIO")
 }
 
 // TestValidateMCPClientConfig_AWSSigV4: the block is required and checked, the
@@ -788,9 +788,9 @@ func TestValidateMCPClientConfig_AWSSigV4(t *testing.T) {
 		}
 		return c
 	}
-	require.NoError(t, validateMCPClientConfig(config(nil)))
-	require.NoError(t, validateMCPClientConfig(config(func(c *schemas.MCPClientConfig) { c.ConnectionType = schemas.MCPConnectionTypeSSE })))
-	require.NoError(t, validateMCPClientConfig(config(func(c *schemas.MCPClientConfig) {
+	require.NoError(t, ValidateClientConfig(config(nil)))
+	require.NoError(t, ValidateClientConfig(config(func(c *schemas.MCPClientConfig) { c.ConnectionType = schemas.MCPConnectionTypeSSE })))
+	require.NoError(t, ValidateClientConfig(config(func(c *schemas.MCPClientConfig) {
 		c.Headers = map[string]schemas.SecretVar{"X-Api-Version": *schemas.NewSecretVar("2")}
 		c.AllowedExtraHeaders = schemas.WhiteList{"x-tenant-id"}
 	})))
@@ -815,7 +815,7 @@ func TestValidateMCPClientConfig_AWSSigV4(t *testing.T) {
 		"forwarded authorization": {func(c *schemas.MCPClientConfig) { c.AllowedExtraHeaders = schemas.WhiteList{"authorization"} }, `allowed_extra_headers cannot include "authorization"`},
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.ErrorContains(t, validateMCPClientConfig(config(tc.mutate)), tc.want)
+			require.ErrorContains(t, ValidateClientConfig(config(tc.mutate)), tc.want)
 		})
 	}
 }
@@ -829,7 +829,7 @@ func TestValidateMCPClientConfig_STDIONeedsACommand(t *testing.T) {
 			ID: "stdio", Name: "stdio_client", ConnectionType: schemas.MCPConnectionTypeSTDIO,
 			StdioConfig: &schemas.MCPStdioConfig{Command: command},
 		}
-		require.ErrorContains(t, validateMCPClientConfig(cfg), "command is required", "command %q", command)
+		require.ErrorContains(t, ValidateClientConfig(cfg), "command is required", "command %q", command)
 	}
 }
 
@@ -858,7 +858,7 @@ func TestValidateMCPClientConfig_PerUserDiscovery(t *testing.T) {
 			schemas.MCPAuthTypeHeaders,
 			schemas.MCPAuthTypeOauth,
 		} {
-			err := validateMCPClientConfig(base(authType))
+			err := ValidateClientConfig(base(authType))
 			if err == nil {
 				t.Errorf("per_user_discovery with auth type %q must be rejected", authType)
 			}
@@ -882,7 +882,7 @@ func TestValidateMCPClientConfig_PerUserDiscovery(t *testing.T) {
 			if authType == schemas.MCPAuthTypeTokenExchange {
 				config.TokenExchange = &schemas.MCPTokenExchangeConfig{Audience: "api://pudtest", ClientID: schemas.NewSecretVar("exchange-app")}
 			}
-			assert.NoError(t, validateMCPClientConfig(config), "auth type %q", authType)
+			assert.NoError(t, ValidateClientConfig(config), "auth type %q", authType)
 		}
 	})
 
@@ -890,7 +890,7 @@ func TestValidateMCPClientConfig_PerUserDiscovery(t *testing.T) {
 		for _, off := range []*bool{nil, schemas.Ptr(false)} {
 			config := base(schemas.MCPAuthTypePerUserHeaders)
 			config.PerUserDiscovery = off
-			if err := validateMCPClientConfig(config); err != nil {
+			if err := ValidateClientConfig(config); err != nil {
 				t.Errorf("per_user_discovery unset or false must not affect validation, got: %v", err)
 			}
 		}
@@ -954,12 +954,12 @@ func TestValidateMCPClientConfig_TokenExchangeIDJAG(t *testing.T) {
 			Audience: "https://linear.app", UseIdPCredentials: true, Profile: schemas.TokenExchangeProfileIDJAG,
 		},
 	}
-	require.ErrorContains(t, validateMCPClientConfig(cfg), "resource_client_id")
+	require.ErrorContains(t, ValidateClientConfig(cfg), "resource_client_id")
 	cfg.TokenExchange.ResourceClientID = schemas.NewSecretVar("bifrost-at-linear")
-	require.NoError(t, validateMCPClientConfig(cfg))
+	require.NoError(t, ValidateClientConfig(cfg))
 
 	cfg.TokenExchange.UseIdPCredentials = false
-	require.NoError(t, validateMCPClientConfig(cfg), "an id_jag client needs no use_idp_credentials or client_id")
+	require.NoError(t, ValidateClientConfig(cfg), "an id_jag client needs no use_idp_credentials or client_id")
 }
 
 // mcp-go's error for an input request it had no handler for.
