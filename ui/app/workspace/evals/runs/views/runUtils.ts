@@ -104,6 +104,36 @@ export function toggleSelected(selected: string[], id: string, limit: number): s
 	return selected.length >= limit ? selected : [...selected, id];
 }
 
+// toggleSelectedRun adds a run reference to a selection or takes it out. A full selection stays as it is.
+export function toggleSelectedRun<T extends Pick<Run, "id">>(selected: T[], run: T, limit: number): T[] {
+	if (selected.some((item) => item.id === run.id)) return selected.filter((item) => item.id !== run.id);
+	return selected.length >= limit ? selected : [...selected, run];
+}
+
+export type CompareSelectionStatus = "ready" | "needMore" | "differentDatasets";
+
+// compareSelectionStatus checks whether selected runs can be compared: at least two runs
+// (up to MAX_COMPARED_RUNS) sharing the same dataset. Runs on different versions of the same
+// dataset can be compared, since the API matches entries by dataset row ID.
+export function compareSelectionStatus(selected: Pick<Run, "id" | "dataset_id">[]): CompareSelectionStatus {
+	if (selected.length < 2) return "needMore";
+	const datasetId = selected[0].dataset_id;
+	if (selected.some((run) => run.dataset_id !== datasetId)) return "differentDatasets";
+	return "ready";
+}
+
+// canCompareRuns reports whether the selected runs can be compared.
+export function canCompareRuns(selected: Pick<Run, "id" | "dataset_id">[]): boolean {
+	return selected.length <= MAX_COMPARED_RUNS && compareSelectionStatus(selected) === "ready";
+}
+
+// canRerunFailed reports whether a run has failed or stopped entries that can be rerun.
+// An active run or one whose rows were never planned cannot be rerun.
+export function canRerunFailed(run: Pick<Run, "status" | "started_at" | "counts">): boolean {
+	if (isRunActive(run.status) || !run.started_at) return false;
+	return (run.counts.failed ?? 0) + (run.counts.stopped ?? 0) > 0;
+}
+
 export function runExportUrl(id: string): string {
 	return `${getApiBaseUrl()}/evals/runs/${id}/export`;
 }
@@ -152,6 +182,21 @@ export function runTrend(runs: Run[], maxSeries: number): { points: RunTrendPoin
 		.slice(0, maxSeries)
 		.map(([id, entry]) => ({ id, name: entry.name, average: entry.rates.reduce((sum, rate) => sum + rate, 0) / entry.rates.length }));
 	return { points, series };
+}
+
+// A place for an evaluator in the list: its columns and its trend line. It has no average
+// when none of the runs shown was scored by it.
+export type RunTrendSlot = Omit<RunTrendSeries, "average"> & { average?: number };
+
+// stableSlots lays the evaluators of the runs shown over the places already taken, so a search
+// or a filter never removes a column. An evaluator keeps its place; a new one takes the place of
+// one that is no longer shown, or is added while there is room.
+export function stableSlots(previous: RunTrendSlot[], series: RunTrendSeries[], max: number): RunTrendSlot[] {
+	const shown = new Map(series.map((item) => [item.id, item]));
+	const taken = new Set(previous.map((item) => item.id));
+	const added = series.filter((item) => !taken.has(item.id));
+	const kept = previous.map((item) => shown.get(item.id) ?? added.shift() ?? { id: item.id, name: item.name });
+	return [...kept, ...added].slice(0, max);
 }
 
 // scoreDelta is how far an entry's score for an evaluator moved from the baseline

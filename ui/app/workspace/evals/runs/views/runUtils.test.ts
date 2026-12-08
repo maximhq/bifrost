@@ -2,6 +2,9 @@ import type { Run, RunEntry, RunResult } from "@/lib/types/evalRuns";
 import { describe, expect, it } from "vitest";
 import {
 	barShare,
+	canCompareRuns,
+	canRerunFailed,
+	compareSelectionStatus,
 	entryScore,
 	formatDuration,
 	formatScore,
@@ -12,10 +15,12 @@ import {
 	runPassRate,
 	runProgress,
 	runTrend,
+	stableSlots,
 	scoreDelta,
 	scoreRange,
 	signed,
 	toggleSelected,
+	toggleSelectedRun,
 } from "./runUtils";
 
 const run = (over: Partial<Run>): Run =>
@@ -129,6 +134,59 @@ describe("toggleSelected", () => {
 	});
 });
 
+describe("toggleSelectedRun", () => {
+	const item = (id: string, dataset_id: string) => ({ id, dataset_id });
+
+	it("adds and removes run references by id up to the limit", () => {
+		expect(toggleSelectedRun([item("r1", "d1")], item("r2", "d1"), 5)).toEqual([item("r1", "d1"), item("r2", "d1")]);
+		expect(toggleSelectedRun([item("r1", "d1"), item("r2", "d2")], item("r1", "d1"), 5)).toEqual([item("r2", "d2")]);
+		expect(toggleSelectedRun([item("r1", "d1"), item("r2", "d1")], item("r3", "d1"), 2)).toEqual([item("r1", "d1"), item("r2", "d1")]);
+	});
+});
+
+describe("compareSelectionStatus and canCompareRuns", () => {
+	const item = (id: string, dataset_id: string) => ({ id, dataset_id });
+
+	it("needs at least two runs", () => {
+		expect(compareSelectionStatus([])).toBe("needMore");
+		expect(compareSelectionStatus([item("r1", "d1")])).toBe("needMore");
+		expect(canCompareRuns([item("r1", "d1")])).toBe(false);
+	});
+
+	it("allows comparing two to five runs on the same dataset", () => {
+		expect(compareSelectionStatus([item("r1", "d1"), item("r2", "d1")])).toBe("ready");
+		expect(canCompareRuns([item("r1", "d1"), item("r2", "d1")])).toBe(true);
+		expect(canCompareRuns([item("r1", "d1"), item("r2", "d1"), item("r3", "d1")])).toBe(true);
+	});
+
+	it("rejects runs from different datasets", () => {
+		expect(compareSelectionStatus([item("r1", "d1"), item("r2", "d2")])).toBe("differentDatasets");
+		expect(compareSelectionStatus([item("r1", "d1"), item("r2", "d1"), item("r3", "d2")])).toBe("differentDatasets");
+		expect(canCompareRuns([item("r1", "d1"), item("r2", "d2")])).toBe(false);
+	});
+});
+
+describe("canRerunFailed", () => {
+	const started = "2026-01-01T00:00:00Z";
+
+	it("allows rerunning a finished or stopped run that has failed or stopped entries", () => {
+		expect(canRerunFailed(run({ status: "completed", started_at: started, counts: { completed: 3, failed: 1 } }))).toBe(true);
+		expect(canRerunFailed(run({ status: "stopped", started_at: started, counts: { completed: 2, stopped: 3 } }))).toBe(true);
+		expect(canRerunFailed(run({ status: "failed", started_at: started, counts: { failed: 2 } }))).toBe(true);
+	});
+
+	it("disallows rerunning when no entries failed or stopped", () => {
+		expect(canRerunFailed(run({ status: "completed", started_at: started, counts: { completed: 5 } }))).toBe(false);
+		expect(canRerunFailed(run({ status: "completed", started_at: started, counts: { completed: 5, failed: 0, stopped: 0 } }))).toBe(false);
+	});
+
+	it("disallows rerunning active or unplanned runs", () => {
+		expect(canRerunFailed(run({ status: "running", started_at: started, counts: { failed: 1 } }))).toBe(false);
+		expect(canRerunFailed(run({ status: "queued", started_at: started, counts: { failed: 1 } }))).toBe(false);
+		expect(canRerunFailed(run({ status: "failed", counts: { failed: 1 } }))).toBe(false);
+	});
+});
+
 describe("runTrend", () => {
 	const scored = (id: string, name: string, pass_rate: number, total = 4) =>
 		({ evaluator_id: id, name, pass_rate, scored: total }) as never;
@@ -189,5 +247,24 @@ describe("signed", () => {
 		expect(signed(1.5)).toBe("+1.5");
 		expect(signed(-0.333)).toBe("-0.33");
 		expect(signed(0)).toBe("0");
+	});
+});
+
+describe("stableSlots", () => {
+	const series = (id: string, average = 50) => ({ id, name: id, average });
+
+	it("keeps every place when nothing is shown", () => {
+		expect(stableSlots([series("a"), series("b")], [], 4)).toEqual([
+			{ id: "a", name: "a" },
+			{ id: "b", name: "b" },
+		]);
+	});
+
+	it("keeps an evaluator in its place and gives a vacated one to a newcomer", () => {
+		expect(stableSlots([series("a"), series("b")], [series("c", 10), series("b", 20)], 4)).toEqual([series("c", 10), series("b", 20)]);
+	});
+
+	it("adds newcomers up to the limit", () => {
+		expect(stableSlots([series("a")], [series("a"), series("b"), series("c")], 2)).toEqual([series("a"), series("b")]);
 	});
 });

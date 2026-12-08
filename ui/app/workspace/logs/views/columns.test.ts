@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createTable, flexRender, getCoreRowModel } from "@tanstack/react-table";
 
@@ -8,7 +9,7 @@ import i18n from "@/lib/i18n";
 
 import { canAddToDataset } from "@/app/workspace/evals/datasets/views/addToDatasetDialog";
 
-import { addToDatasetSessionId, createColumns, getMessage, safeguardStageLabel } from "./columns";
+import { addToDatasetSessionId, createColumns, getMessage, LogTimeCell, safeguardStageLabel } from "./columns";
 
 describe("metadata cells", () => {
 	it.each([
@@ -432,5 +433,30 @@ describe("canAddToDataset", () => {
 		expect(canAddToDataset(true, undefined)).toBe(false);
 		expect(canAddToDataset(false, true)).toBe(false);
 		expect(canAddToDataset(true, true)).toBe(true);
+	});
+});
+
+describe("LogTimeCell", () => {
+	const timestamp = "2026-01-02T03:04:05Z";
+
+	it("renders a button with an accessible name that opens the details by default", () => {
+		const html = renderToStaticMarkup(createElement(LogTimeCell, { timestamp, testId: "time-cell" }));
+		expect(html).toMatch(/^<button[^>]*type="button"/);
+		expect(html).toContain('data-testid="time-cell"');
+		expect(html).toMatch(/aria-label="[^"]*, open log details"/);
+	});
+
+	it("renders plain text without a button when opensDetails is false", () => {
+		const html = renderToStaticMarkup(createElement(LogTimeCell, { timestamp, testId: "time-cell", opensDetails: false }));
+		expect(html).not.toContain("<button");
+		expect(html).not.toContain("aria-label");
+		expect(html).toContain('data-testid="time-cell"');
+	});
+
+	it("renders plain text for a missing or invalid timestamp whatever opensDetails is", () => {
+		for (const value of [undefined, null, "not a date"]) {
+			const html = renderToStaticMarkup(createElement(LogTimeCell, { timestamp: value }));
+			expect(html).not.toContain("<button");
+		}
 	});
 });

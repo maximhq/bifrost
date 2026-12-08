@@ -2382,6 +2382,7 @@
 				"searchPlaceholder": "搜索运行",
 				"anyStatus": "任意状态",
 				"compare": "比较",
+				"compareDifferentDatasets": "请选择同一数据集的运行进行比较。",
 				"selected": "已选择:{{count}}",
 				"selectRun": "选择 {{name}}",
 				"actionsFor": "{{name}} 的操作",

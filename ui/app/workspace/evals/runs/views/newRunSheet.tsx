@@ -239,7 +239,9 @@ export function NewRunSheet({ open, onOpenChange, onCreated, datasetId: initialD
 					<SheetTitle>{t("evals.runs.form.title")}</SheetTitle>
 					<SheetDescription>{t("evals.runs.form.description")}</SheetDescription>
 				</SheetHeader>
-				<div className="@container flex flex-1 flex-col gap-4 overflow-y-auto px-4 py-4 md:px-8">
+				{/* The sheet itself scrolls. A second scroller here would let hidden, absolutely placed
+				    elements spill past it and leave blank space below the footer. */}
+				<div className="@container relative flex flex-1 flex-col gap-4 px-4 py-4 md:px-8">
 					<div className={field}>
 						<Label htmlFor="run-name">{t("evals.datasets.form.name")}</Label>
 						<Input id="run-name" value={name} onChange={(event) => setName(event.target.value)} data-testid="run-form-name-input" />

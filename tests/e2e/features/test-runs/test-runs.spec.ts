@@ -1,3 +1,4 @@
+import type { APIRequestContext } from '@playwright/test'
 import { expect, test } from '../../core/fixtures/base.fixture'
 import { DatasetsPage } from '../datasets/pages/datasets.page'
 import { TestRunsPage } from './pages/test-runs.page'
@@ -8,6 +9,20 @@ const ROWS = [
   { input: '2+2', expected_output: '4', output: '4' },
   { input: 'capital of France', expected_output: 'Paris', output: 'Lyon' },
 ]
+
+// startRunViaApi starts a run on a dataset's stored outputs and waits for it to complete.
+async function startRunViaApi(request: APIRequestContext, name: string, datasetId: string, evaluatorId: string): Promise<string> {
+  const started = await request.post('/api/evals/runs', {
+    data: { name, dataset_id: datasetId, target: { type: 'dataset' }, evaluators: [{ id: evaluatorId }] },
+  })
+  expect(started.ok()).toBeTruthy()
+  return (await started.json()).run.id
+}
+
+// waitForRunCompleted polls a run until it has completed.
+async function waitForRunCompleted(request: APIRequestContext, id: string): Promise<void> {
+  await expect.poll(async () => (await TestRunsPage.getViaApi(request, id)).status, { timeout: 60_000 }).toBe('completed')
+}
 
 // These runs score outputs that are already in the dataset with a programmatic
 // evaluator, so they need no provider key and call no model.
@@ -117,5 +132,60 @@ test.describe('Test runs', () => {
     await expect(page.getByTestId('run-compare-legend')).toContainText(names[1])
     await expect(page.getByTestId(`run-compare-average-${evaluatorName}`)).toContainText('0.5')
     await expect(page.getByTestId('run-compare-row-2')).toBeVisible()
+  })
+
+  test('should tell a keyboard user why runs on different datasets cannot be compared', async ({ testRunsPage, page, request }) => {
+    const evaluatorId = await TestRunsPage.createExactMatchViaApi(request, uniqueName('exact match'))
+    evaluatorIds.push(evaluatorId)
+    const tag = uniqueName('two datasets')
+    const names = [`${tag} a`, `${tag} b`]
+    for (const name of names) {
+      const datasetId = await TestRunsPage.createDatasetViaApi(request, uniqueName('dataset'), ROWS)
+      datasetIds.push(datasetId)
+      const id = await startRunViaApi(request, name, datasetId, evaluatorId)
+      runIds.push(id)
+      await waitForRunCompleted(request, id)
+    }
+
+    await testRunsPage.goto()
+    await page.getByTestId('runs-search-input').fill(tag)
+    for (const name of names) {
+      await page.getByTestId(`run-select-${name}`).click()
+    }
+    await expect(page.getByTestId('runs-compare-btn')).toBeDisabled()
+
+    const reason = page.getByTestId('runs-compare-disabled-reason')
+    await reason.focus()
+    await expect(reason).toBeFocused()
+    await expect(page.getByRole('tooltip')).toContainText('Select runs from the same dataset to compare.')
+  })
+
+  test('should disable picking another run once the compare limit is reached', async ({ testRunsPage, page, request }) => {
+    const datasetId = await TestRunsPage.createDatasetViaApi(request, uniqueName('limit'), ROWS)
+    datasetIds.push(datasetId)
+    const evaluatorId = await TestRunsPage.createExactMatchViaApi(request, uniqueName('exact match'))
+    evaluatorIds.push(evaluatorId)
+    const tag = uniqueName('limit')
+    // One more than the five runs a comparison takes.
+    const names = Array.from({ length: 6 }, (_, index) => `${tag} ${index + 1}`)
+    for (const name of names) {
+      runIds.push(await startRunViaApi(request, name, datasetId, evaluatorId))
+    }
+    for (const id of runIds) {
+      await waitForRunCompleted(request, id)
+    }
+
+    await testRunsPage.goto()
+    await page.getByTestId('runs-search-input').fill(tag)
+    for (const name of names.slice(0, 5)) {
+      await page.getByTestId(`run-select-${name}`).click()
+    }
+    await expect(page.getByTestId('runs-selected-count')).toContainText('5')
+    await expect(page.getByTestId(`run-select-${names[5]}`)).toBeDisabled()
+    await expect(page.getByTestId(`run-select-${names[0]}`)).toBeEnabled()
+
+    // Dropping one frees a place again.
+    await page.getByTestId(`run-select-${names[0]}`).click()
+    await expect(page.getByTestId(`run-select-${names[5]}`)).toBeEnabled()
   })
 })

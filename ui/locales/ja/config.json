@@ -2376,6 +2376,7 @@
 				"searchPlaceholder": "実行を検索",
 				"anyStatus": "すべてのステータス",
 				"compare": "比較",
+				"compareDifferentDatasets": "比較するには、同じデータセットの実行を選んでください。",
 				"selected": "選択中: {{count}}",
 				"selectRun": "{{name}} を選択",
 				"actionsFor": "{{name}} の操作",
