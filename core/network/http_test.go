@@ -1,6 +1,7 @@
 package network
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -813,6 +815,97 @@ func TestHTTPClientFactoryProxyMatrix(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestDialHTTPSProxyReachesTheProxyWithTheGivenDialer pins that the hop to an https://
+// proxy goes through the caller's dialer: the dialer sees the proxy's address (never the
+// target's), its refusal fails the dial before the proxy sees a CONNECT, and once it
+// connects the CONNECT for the target reaches the proxy over TLS.
+func TestDialHTTPSProxyReachesTheProxyWithTheGivenDialer(t *testing.T) {
+	recorder := proxytest.NewHTTPSRecorder(t, "tls-dialer")
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(recorder.CAPEM)) {
+		t.Fatal("recorder CA does not parse")
+	}
+	proxyURL, err := url.Parse("https://127.0.0.1:" + recorder.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const target = "api.bifrost.test:443"
+	var dialed []string
+	recording := func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		return (&net.Dialer{}).DialContext(ctx, netw, addr)
+	}
+	conn, err := DialHTTPSProxy(context.Background(), recording, proxyURL, target, &tls.Config{RootCAs: roots})
+	if err != nil {
+		t.Fatalf("dial through the https proxy failed: %v", err)
+	}
+	conn.Close()
+	if want := []string{"127.0.0.1:" + recorder.Port()}; len(dialed) != 1 || dialed[0] != want[0] {
+		t.Fatalf("the dialer must be asked for the proxy only, got %v", dialed)
+	}
+	if seen := recorder.Seen(); len(seen) != 1 || seen[0].Target != target {
+		t.Fatalf("the proxy must receive one CONNECT for %s, got %+v", target, seen)
+	}
+
+	recorder.Reset()
+	refuse := func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("blocked connection to link-local address")
+	}
+	if conn, err := DialHTTPSProxy(context.Background(), refuse, proxyURL, target, &tls.Config{RootCAs: roots}); err == nil {
+		conn.Close()
+		t.Fatal("a proxy the dialer refuses must not be reached")
+	} else if !strings.Contains(err.Error(), "dial proxy: blocked connection to link-local address") {
+		t.Fatalf("got %v, want the dialer's refusal", err)
+	}
+	if seen := recorder.Seen(); len(seen) != 0 {
+		t.Fatalf("a refused proxy must see nothing, got %+v", seen)
+	}
+}
+
+// TestDialTLSProxyVerifiesTheProxyWithTheGivenDialer pins the TLS connection to an
+// https:// proxy for a client that speaks to the proxy itself: the dialer is asked for
+// the proxy's address, the proxy's certificate is verified with the given roots, and an
+// absolute-form request written over the connection reaches the proxy.
+func TestDialTLSProxyVerifiesTheProxyWithTheGivenDialer(t *testing.T) {
+	recorder := proxytest.NewHTTPSRecorder(t, "tls-forward")
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(recorder.CAPEM)) {
+		t.Fatal("recorder CA does not parse")
+	}
+	proxyURL, err := url.Parse("https://127.0.0.1:" + recorder.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dialed []string
+	recording := func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		return (&net.Dialer{}).DialContext(ctx, netw, addr)
+	}
+	if _, err := DialTLSProxy(context.Background(), recording, proxyURL, nil); err == nil || !strings.Contains(err.Error(), "proxy TLS handshake") {
+		t.Fatalf("a proxy the system roots do not trust must fail the handshake, got %v", err)
+	}
+	conn, err := DialTLSProxy(context.Background(), recording, proxyURL, &tls.Config{RootCAs: roots})
+	if err != nil {
+		t.Fatalf("dial the https proxy: %v", err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET http://api.bifrost.test/v1 HTTP/1.1\r\nHost: api.bifrost.test\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	want := "127.0.0.1:" + recorder.Port()
+	if len(dialed) != 2 || dialed[0] != want || dialed[1] != want {
+		t.Fatalf("the dialer must be asked for the proxy only, got %v", dialed)
+	}
+	if seen := recorder.Seen(); len(seen) != 1 || seen[0].Target != "api.bifrost.test:80" {
+		t.Fatalf("the proxy must receive the absolute-form request, got %+v", seen)
 	}
 }
 
@@ -1653,4 +1746,67 @@ func TestGlobalProxyCAFollowsUpdates(t *testing.T) {
 	if fastErr, httpErr := send(); fastErr != nil || httpErr != nil {
 		t.Fatalf("after adding the CA both requests must pass, got fasthttp=%v net/http=%v", fastErr, httpErr)
 	}
+}
+
+// TestDefaultProxyRouteReadsOneConfig pins the whole proxy decision for one
+// request: the global proxy's URL comes with the config it was read from and that
+// config's CA roots and hop TLS; no_proxy and local targets connect directly; with
+// the global proxy off for the purpose, or no factory, the environment decides and
+// no global settings come with it.
+func TestDefaultProxyRouteReadsOneConfig(t *testing.T) {
+	_, caPEM := tlsTarget(t)
+	config := &GlobalProxyConfig{
+		Enabled: true, Type: GlobalProxyTypeHTTP, URL: "https://proxy.internal:3128", EnableForAPI: true,
+		NoProxy: "internal.example.com", CACertPEM: caPEM, SkipTLSVerify: true,
+	}
+	SetDefaultHTTPClientFactory(NewHTTPClientFactory(config, nil))
+	t.Cleanup(func() { SetDefaultHTTPClientFactory(nil) })
+	request := func(raw string) *http.Request {
+		req, err := http.NewRequest(http.MethodGet, raw, nil)
+		require.NoError(t, err)
+		return req
+	}
+
+	route, err := DefaultProxyRoute(ClientPurposeAPI, request("https://auth.example.com/token"))
+	require.NoError(t, err)
+	require.NotNil(t, route.URL)
+	require.Equal(t, "proxy.internal:3128", route.URL.Host)
+	require.Same(t, config, route.Global, "the route carries the config its URL was read from")
+	require.NotNil(t, route.Roots, "the route carries that config's CA roots")
+	hop := route.HopTLS()
+	require.NotNil(t, hop)
+	require.True(t, hop.InsecureSkipVerify, "skip_tls_verify applies to the hop to the proxy")
+	require.Same(t, route.Roots, hop.RootCAs)
+	for _, raw := range []string{"http://proxy.internal:3128", "socks5://proxy.internal:1080"} {
+		plain, err := url.Parse(raw)
+		require.NoError(t, err)
+		require.Nil(t, ProxyRoute{URL: plain, Global: config, Roots: route.Roots}.HopTLS(), "%s: a proxy not reached over TLS gets no hop TLS", raw)
+	}
+
+	for _, raw := range []string{"https://internal.example.com/token", "http://localhost:8080/token", "http://127.0.0.1/token"} {
+		route, err := DefaultProxyRoute(ClientPurposeAPI, request(raw))
+		require.NoError(t, err, raw)
+		require.Equal(t, ProxyRoute{}, route, raw)
+	}
+
+	// Stand-in for an environment proxy: the selector http.DefaultTransport carries.
+	envProxy, err := url.Parse("http://env-proxy.internal:8080")
+	require.NoError(t, err)
+	defaultTransport := http.DefaultTransport.(*http.Transport)
+	previous := defaultTransport.Proxy
+	defaultTransport.Proxy = http.ProxyURL(envProxy)
+	t.Cleanup(func() { defaultTransport.Proxy = previous })
+
+	SetDefaultHTTPClientFactory(NewHTTPClientFactory(&GlobalProxyConfig{Enabled: true, Type: GlobalProxyTypeHTTP, URL: "http://proxy.internal:3128", EnableForInference: true}, nil))
+	route, err = DefaultProxyRoute(ClientPurposeAPI, request("https://auth.example.com/token"))
+	require.NoError(t, err)
+	require.Equal(t, envProxy, route.URL, "the environment decides when the global proxy is off for the purpose")
+	require.Nil(t, route.Global, "a global proxy off for the purpose contributes nothing")
+	require.Nil(t, route.Roots)
+	require.Nil(t, route.HopTLS(), "an environment proxy is verified against the system roots")
+
+	SetDefaultHTTPClientFactory(nil)
+	route, err = DefaultProxyRoute(ClientPurposeAPI, request("https://auth.example.com/token"))
+	require.NoError(t, err)
+	require.Equal(t, ProxyRoute{URL: envProxy}, route, "with no factory the environment decides")
 }

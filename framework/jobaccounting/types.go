@@ -153,17 +153,22 @@ type UsageReporter interface {
 	ReportUsage(ctx context.Context, usage UsageReport) error
 }
 
+// UsageReport is one settled job's usage and cost, attributed to the budgets and
+// rate limits its request carried.
 type UsageReport struct {
-	RequestID    string
-	Provider     schemas.ModelProvider
-	Model        string
-	Cost         float64
-	TokensUsed   int64
-	BudgetIDs    []string
-	RateLimitIDs []string
-	UserID       string
-	VirtualKeyID string
-	ModelUsage   []ModelUsage
+	RequestID  string
+	Provider   schemas.ModelProvider
+	Model      string
+	Cost       float64
+	TokensUsed int64
+	// CachedReadTokens is the part of TokensUsed served from the provider's prompt
+	// cache. It is already inside TokensUsed; zero when the usage has no read detail.
+	CachedReadTokens int64
+	BudgetIDs        []string
+	RateLimitIDs     []string
+	UserID           string
+	VirtualKeyID     string
+	ModelUsage       []ModelUsage
 	// SkipRequestCount reports tokens and cost without a request: the job's create already
 	// counted as one (an interaction run), so its settlement must not count a second.
 	SkipRequestCount bool
@@ -174,6 +179,9 @@ type ModelUsage struct {
 	Model      string
 	Cost       float64
 	TokensUsed int64
+	// CachedReadTokens is the part of this model's TokensUsed served from the
+	// provider's prompt cache; zero when its usage has no read detail.
+	CachedReadTokens int64
 }
 
 type PricingManager interface {

@@ -31,14 +31,22 @@
 # from routes on that server, so a run calls nothing outside this machine.
 #
 # config.json also declares a few MCP clients, because a client that boots pending
-# verification (an OAuth or per-user headers client nobody has verified yet) can
-# only come from config.json. Each belongs to one test, which its id names, and
+# verification (an OAuth or per-user headers client nobody has verified yet), or one
+# whose aws_sigv4 block is loaded from the file at boot, can only come from config.json.
+# AUTH-75's aws_sigv4 clients expose no tools until that test widens them, so a run that
+# leaves it out never sees them, and their servers are seeded with SigV4 already on, so
+# they connect signed from boot. Each belongs to one test, which its id names, and
 # points at a fleet server of the same name that the test sets up.
 #
 # Bifrost is built with the harness tag and started with BIFROST_HARNESS_CLIENT_METADATA_PRIVATE_ALLOWLIST
 # 127.0.0.1, so its OAuth server fetches Client ID Metadata Documents from the fleet over http: real
 # clients' documents, served from fleet routes, then sign in as those clients. Any other private host
 # stays refused, and a release build has no such switch (a --binary built without the tag fails OAS-45).
+# It is also started with BIFROST_HARNESS_OAUTH_HOSTS, so the check that vets a proxied OAuth destination
+# answers the proxy-only names the same way on every machine, without asking the host's resolver:
+# private.proxy.test resolves to the loopback fleet (NET-15) and the other *.proxy.test names are not found,
+# as on a proxy-only network, while the mock proxy forwards them all to the fleet. A release build has no
+# such switch either.
 #
 # The upstream MCP servers are an mcpchaos fleet (tests/cmd/mcpconsole), built
 # and started here. Tests reach it through two collection variables: chaos_url,
@@ -238,6 +246,8 @@ write_chaos_seed() {
 {"servers": {
   "alpha": {"tools": [{"name": "echo_tool"}, {"name": "add_tool"}]},
   "beta": {"tools": [{"name": "echo_tool"}, {"name": "add_tool"}]},
+  "auth75": {"tools": [{"name": "echo_tool"}], "auth": {"sigv4": {"region": "us-west-1", "service": "bedrock-agentcore"}}},
+  "auth75o": {"tools": [{"name": "echo_tool"}], "auth": {"sigv4": {"region": "us-west-1", "service": "execute-api"}}},
   "library": {"tools": [], "routes": [{"method": "GET", "path": "/catalog.json", "json": {"servers": [
     {"name": "Harness Catalog Server", "description": "Mock catalog entry for the MCP harness", "category": "testing", "connection_type": "http", "connection_url": "https://mcp.example.invalid/harness/mcp", "auth_type": "none", "publisher": "Harness Labs", "tags": ["x"]},
     {"name": "Delta Files", "description": "File access, maintained by Acme", "category": "files", "connection_type": "sse", "connection_url": "https://mcp.example.invalid/delta/sse", "auth_type": "headers", "required_header_keys": ["X-Api-Key"], "publisher": "Delta Org", "tags": ["y"]},
@@ -355,12 +365,15 @@ write_config() {
     { "client_id": "adm86-c", "name": "adm86_c", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/adm86h/mcp", "auth_type": "headers", "headers": { "x-key": "good" }, "tool_sync_interval": "5s", "tools_to_execute": ["*"] },
     { "client_id": "adm85-h", "name": "adm85_h", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/adm85/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-key"], "tools_to_execute": ["*"] },
     { "client_id": "auth47-t", "name": "auth47_t", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth47/mcp", "auth_type": "token_exchange", "token_exchange": { "audience": "auth47" }, "tools_to_execute": ["*"] },
-    { "client_id": "auth66-b", "name": "auth66_b", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth66/mcp", "auth_type": "client_credentials", "client_credentials": { "client_id": "C1", "client_secret": "S1", "token_url": "http://127.0.0.1:$CHAOS_PORT/s/auth66/as/token" }, "tools_to_execute": ["*"] },
+    { "client_id": "auth66-b", "name": "auth66_b", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth66/mcp", "auth_type": "client_credentials", "client_credentials": { "client_id": "B1", "client_secret": "SB1", "token_url": "http://127.0.0.1:$CHAOS_PORT/s/auth66/as/token" }, "tools_to_execute": ["*"] },
     { "client_id": "pud10-h", "name": "pud10_h", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud10/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-api-key"], "per_user_discovery": true, "tools_to_execute": ["*"] },
     { "client_id": "pud10-x", "name": "pud10_x", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud10/mcp", "auth_type": "headers", "headers": { "X-Api-Key": "admin-key" }, "per_user_discovery": true, "tools_to_execute": ["*"] },
     { "client_id": "pud11-p", "name": "pud11_p", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud11p/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-api-key"], "per_user_discovery": true, "tools_to_execute": ["*"] },
     { "client_id": "set35-c", "name": "set35_c", "endpoint_slug": "set35", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/set35/mcp", "auth_type": "none", "tool_sync_interval": "5s", "tools_to_execute": ["*"], "is_code_mode_client": true, "server_type_on_slug": "disabled" },
-    { "client_id": "pud68-o", "name": "pud68_o", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud68/mcp", "auth_type": "per_user_oauth", "per_user_discovery": true, "tools_to_execute": ["*"] }
+    { "client_id": "pud68-o", "name": "pud68_o", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud68/mcp", "auth_type": "per_user_oauth", "per_user_discovery": true, "tools_to_execute": ["*"] },
+    { "client_id": "auth75-h", "name": "auth75h", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/mcp", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
+    { "client_id": "auth75-s", "name": "auth75s", "connection_type": "sse", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/sse", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
+    { "client_id": "auth75-o", "name": "auth75o", "connection_type": "openapi", "openapi_config": { "spec_file": "auth75-pets.json", "base_url": "http://127.0.0.1:$CHAOS_PORT/s/auth75o/rest" }, "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1", "service": "execute-api" }, "tools_to_execute": [] }
   ] },
   "providers": {
     "openai": { "keys": [{ "name": "openai-mock", "value": "sk-mock", "models": ["*"], "weight": 1 }],
@@ -377,6 +390,10 @@ write_config() {
   } }
 }
 EOF
+    # AUTH-75's boot-declared OpenAPI client reads its document from a file beside config.json.
+    cat > "$dir/auth75-pets.json" <<'PETS'
+{"openapi":"3.0.3","info":{"title":"Pets","version":"1.0.0"},"paths":{"/pets":{"get":{"operationId":"listPets","parameters":[{"name":"limit","in":"query","schema":{"type":"integer"}}],"responses":{"200":{"description":"ok"}}},"post":{"operationId":"createPet","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}}}}}},"responses":{"201":{"description":"created"}}}},"/pets/{petId}":{"get":{"operationId":"getPetById","parameters":[{"name":"petId","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"ok"}}}}}}
+PETS
 }
 
 start_bifrost() {
@@ -393,7 +410,7 @@ start_bifrost() {
     AWS_CONTAINER_CREDENTIALS_RELATIVE_URI="" AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE="" \
     AWS_CONTAINER_CREDENTIALS_FULL_URI="http://127.0.0.1:$CHAOS_PORT/aws/credentials" AWS_CONTAINER_AUTHORIZATION_TOKEN="chaos-pod-identity" \
     AWS_ENDPOINT_URL_STS="http://127.0.0.1:$CHAOS_PORT/aws/sts" AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=false \
-    MCP_E2E_HEADER_KEY="mcp-e2e-header-key" BIFROST_SETUP_TOKEN="$SETUP_TOKEN" BIFROST_HARNESS_CLIENT_METADATA_PRIVATE_ALLOWLIST="127.0.0.1" "$BIFROST_BINARY" --app-dir "$SERVER_DIR" --host 127.0.0.1 --port "$PORT" --log-level info > "$log" 2>&1 &
+    MCP_E2E_HEADER_KEY="mcp-e2e-header-key" BIFROST_SETUP_TOKEN="$SETUP_TOKEN" BIFROST_HARNESS_CLIENT_METADATA_PRIVATE_ALLOWLIST="127.0.0.1" BIFROST_HARNESS_OAUTH_HOSTS="private.proxy.test=127.0.0.1,chaos.proxy.test=,blocked.proxy.test=,dark.proxy.test=,doc.proxy.test=" "$BIFROST_BINARY" --app-dir "$SERVER_DIR" --host 127.0.0.1 --port "$PORT" --log-level info > "$log" 2>&1 &
     SERVER_PID=$!
     local elapsed=0
     while [ $elapsed -lt 60 ]; do

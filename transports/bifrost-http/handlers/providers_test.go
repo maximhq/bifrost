@@ -466,7 +466,7 @@ func TestUpdateProvider_RawRequestResponseMode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx := &fasthttp.RequestCtx{}
+			ctx := newBareRequestCtx()
 			ctx.Request.Header.SetMethod(fasthttp.MethodPut)
 			ctx.Request.SetRequestURI("/api/providers/mock-openai")
 			ctx.Request.SetBody(body)

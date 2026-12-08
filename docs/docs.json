@@ -743,6 +743,7 @@
         "pages": [
           "deployment-guides/overview",
           "deployment-guides/runtime-contract",
+          "deployment-guides/verify-a-release",
           {
             "group": "Managed Kubernetes",
             "icon": "cloud",
@@ -786,7 +787,8 @@
                   "deployment-guides/helm/guardrails",
                   "deployment-guides/helm/secret-management",
                   "deployment-guides/helm/cluster",
-                  "deployment-guides/helm/troubleshooting"
+                  "deployment-guides/helm/troubleshooting",
+                  "deployment-guides/helm/verify"
                 ]
               },
               {
