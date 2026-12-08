@@ -4129,14 +4129,8 @@ func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *sch
 		initialData.Params, initialData.Tools = textRequestParamsAndTools(req)
 	case schemas.RealtimeRequest:
 		if req.ResponsesRequest != nil {
+			// The tools stay in Params only; see textRequestParamsAndTools.
 			initialData.Params = req.ResponsesRequest.Params
-			if req.ResponsesRequest.Params != nil {
-				var tools []schemas.ChatTool
-				for _, tool := range req.ResponsesRequest.Params.Tools {
-					tools = append(tools, *tool.ToChatTool())
-				}
-				initialData.Tools = tools
-			}
 		}
 	case schemas.EmbeddingRequest:
 		initialData.Params = req.EmbeddingRequest.Params

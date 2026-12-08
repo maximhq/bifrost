@@ -3,6 +3,7 @@ package logging
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"mime/multipart"
 	"testing"
 
@@ -109,8 +110,10 @@ func TestPassthroughLogParsesOpenAIChat(t *testing.T) {
 
 	require.Len(t, row.InputHistoryParsed, 2)
 	require.Equal(t, "weather in Paris?", *row.InputHistoryParsed[1].Content.ContentStr)
-	require.Len(t, row.ToolsParsed, 1)
-	require.Equal(t, "get_weather", row.ToolsParsed[0].Function.Name)
+	// The tools are recorded once, inside params as the client sent them, and not a
+	// second time in chat shape.
+	require.Empty(t, row.ToolsParsed)
+	require.Empty(t, row.Tools)
 	require.NotNil(t, row.OutputMessageParsed)
 	require.NotNil(t, row.OutputMessageParsed.ChatAssistantMessage)
 	require.Len(t, row.OutputMessageParsed.ChatAssistantMessage.ToolCalls, 1)
@@ -126,6 +129,10 @@ func TestPassthroughLogParsesOpenAIChat(t *testing.T) {
 	modelParams, ok := params["model_params"].(map[string]interface{})
 	require.True(t, ok, "model_params should be recorded, got %T", params["model_params"])
 	require.EqualValues(t, 0.2, modelParams["temperature"])
+	paramTools, ok := modelParams["tools"].([]interface{})
+	require.True(t, ok, "params should carry the request's tools")
+	require.Len(t, paramTools, 1)
+	require.Contains(t, fmt.Sprint(paramTools[0]), "get_weather")
 
 	// The raw bodies are kept alongside the parsed fields.
 	require.Equal(t, ptChatRequest, row.PassthroughRequestBody)

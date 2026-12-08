@@ -1,0 +1,1 @@
+- fix: store a request's tool definitions once per log (in params) instead of also storing a converted copy in tools
