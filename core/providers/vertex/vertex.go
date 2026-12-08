@@ -808,17 +808,21 @@ func forwardGCSAudioResponses(ctx *schemas.BifrostContext, request *schemas.Bifr
 	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
 		return request, nil
 	}
-	if !vertexUsesGenerateContent(ctx, request.Model) && !useVertexInteractions(ctx, request) {
+	interactions := useVertexInteractions(ctx, request)
+	if !vertexUsesGenerateContent(ctx, request.Model) && !interactions {
 		return request, nil
 	}
 	isAnthropicFamily := schemas.IsAnthropicModelFamily(ctx, request.Model)
-	if !responsesInputForwardsGCSAudio(request.Input, isAnthropicFamily) {
+	if !responsesInputForwardsGCSAudio(request.Input, isAnthropicFamily, interactions) {
 		return request, nil
 	}
 	copied := *request
 	copied.Input = slices.Clone(request.Input)
 	for mi := range copied.Input {
 		msg := &copied.Input[mi]
+		if interactions && vertexInteractionsDropsMessageMedia(msg) {
+			continue
+		}
 		if msg.Content != nil && responsesBlocksForwardGCSAudio(msg.Content.ContentBlocks, isAnthropicFamily) {
 			content := *msg.Content
 			blocks, err := forwardGCSAudioResponsesBlocks(content.ContentBlocks, isAnthropicFamily, mi)
@@ -854,13 +858,22 @@ func forwardGCSAudioResponsesBlocks(blocks []schemas.ResponsesMessageContentBloc
 	return copied, nil
 }
 
-func responsesInputForwardsGCSAudio(input []schemas.ResponsesMessage, isAnthropicFamily bool) bool {
+func responsesInputForwardsGCSAudio(input []schemas.ResponsesMessage, isAnthropicFamily, interactions bool) bool {
 	for i := range input {
+		if interactions && vertexInteractionsDropsMessageMedia(&input[i]) {
+			continue
+		}
 		if input[i].Content != nil && responsesBlocksForwardGCSAudio(input[i].Content.ContentBlocks, isAnthropicFamily) {
 			return true
 		}
 	}
 	return false
+}
+
+// Interactions keeps only the text of system and developer messages.
+func vertexInteractionsDropsMessageMedia(msg *schemas.ResponsesMessage) bool {
+	return msg.Role != nil && (*msg.Role == schemas.ResponsesInputMessageRoleSystem || *msg.Role == schemas.ResponsesInputMessageRoleDeveloper) &&
+		(msg.Type == nil || *msg.Type == schemas.ResponsesMessageTypeMessage)
 }
 
 func responsesBlocksForwardGCSAudio(blocks []schemas.ResponsesMessageContentBlock, isAnthropicFamily bool) bool {

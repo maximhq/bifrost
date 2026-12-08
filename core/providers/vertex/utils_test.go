@@ -2309,6 +2309,51 @@ func TestVertexGeminiGCSAudioURLForwardedAsFileURI(t *testing.T) {
 		}
 	})
 
+	// Unary and streaming Responses both call forwardGCSAudioResponses.
+	t.Run("responses audio follows the Interactions message rules", func(t *testing.T) {
+		routed := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		routed.SetValue(schemas.BifrostContextKeyInteractionsAPI, true)
+		const uri = "gs://bucket/audio/clip"
+		audio := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeAudio, Audio: &schemas.ResponsesInputMessageContentBlockAudio{URL: uri}}
+		req := &schemas.BifrostResponsesRequest{Model: "gemini-2.5-flash", Input: []schemas.ResponsesMessage{
+			{Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("You narrate clips.")}, audio}}},
+			{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Describe the clip.")}},
+		}}
+		for _, role := range []schemas.ResponsesMessageRoleType{schemas.ResponsesInputMessageRoleSystem, schemas.ResponsesInputMessageRoleDeveloper} {
+			req.Input[0].Role = schemas.Ptr(role)
+			if role == schemas.ResponsesInputMessageRoleDeveloper {
+				req.Input[0].Type = schemas.Ptr(schemas.ResponsesMessageTypeMessage)
+			}
+			got, err := forwardGCSAudioResponses(routed, req)
+			if err != nil || got != req {
+				t.Fatalf("%s: want unchanged request, got %p, err %v", role, got, err)
+			}
+			block := got.Input[0].Content.ContentBlocks[1]
+			if block.Audio != audio.Audio || block.Type != audio.Type || block.Audio.URL != uri || block.ResponsesInputMessageContentBlockFile != nil {
+				t.Fatalf("%s: audio rewritten: %#v", role, block)
+			}
+		}
+		req.Input[1].Content = &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{audio}}
+		_, err := forwardGCSAudioResponses(routed, req)
+		if err == nil || !strings.Contains(err.Error(), "input[1].content[0]") {
+			t.Fatalf("want error naming user audio, got %v", err)
+		}
+		if code := gcsAudioForwardError(err).StatusCode; code == nil || *code != 400 {
+			t.Fatalf("want status 400, got %v", err)
+		}
+		req.Input = req.Input[:1]
+		req.Input[0].Role = schemas.Ptr(schemas.ResponsesInputMessageRoleSystem)
+		audio.Audio.URL = gcsURI
+		got, err := forwardGCSAudioResponses(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block := got.Input[0].Content.ContentBlocks[1]
+		if block.Type != schemas.ResponsesInputMessageContentBlockTypeFile || block.ResponsesInputMessageContentBlockFile == nil || block.FileURL == nil || *block.FileURL != gcsURI {
+			t.Fatalf("want GenerateContent file block, got %#v", block)
+		}
+	})
+
 	// System and developer messages keep only their text in the Gemini converter, so their audio
 	// is dropped like a tool result's. It must not be forwarded or typed either: an extensionless
 	// gs:// object in one of these messages cannot fail the request the way the same block in a
