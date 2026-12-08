@@ -1894,15 +1894,17 @@ func (p *OAuth2Provider) initiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		// only while the row is still pending with the state read above. A
 		// callback that claimed it meanwhile keeps it, and this attempt gets a
 		// row of its own below.
+		// The new row below takes the fresh values: the pending ones stay with the claimed row.
+		attemptState, attemptVerifier, attemptExpiresAt := state, codeVerifier, expiresAt
 		if keepPendingAttempt && existing.OauthConfigID == oauthConfigID && existing.RedirectURI == redirectURI && existing.ExpiresAt.After(time.Now()) {
-			state, codeVerifier, expiresAt = existing.State, existing.CodeVerifier, existing.ExpiresAt
+			attemptState, attemptVerifier, attemptExpiresAt = existing.State, existing.CodeVerifier, existing.ExpiresAt
 		}
 		renewed, err := p.configStore.RenewOAuthFlowAttempt(ctx, existing.ID, existing.State, &tables.TableMCPOauthFlow{
 			OauthConfigID:         oauthConfigID,
-			State:                 state,
+			State:                 attemptState,
 			RedirectURI:           redirectURI,
-			CodeVerifier:          codeVerifier,
-			ExpiresAt:             expiresAt,
+			CodeVerifier:          attemptVerifier,
+			ExpiresAt:             attemptExpiresAt,
 			Issuer:                templateConfig.Issuer,
 			IssParameterSupported: templateConfig.IssParameterSupported,
 			// This attempt starts where its caller is, not where an earlier one did.
@@ -1913,6 +1915,7 @@ func (p *OAuth2Provider) initiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		}
 		if renewed {
 			rowID = existing.ID
+			state, codeVerifier, expiresAt = attemptState, attemptVerifier, attemptExpiresAt
 		}
 	}
 	if rowID == "" {

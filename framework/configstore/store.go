@@ -851,7 +851,9 @@ type ConfigStore interface {
 	// AuthModeSession, for the given upstream.
 	GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthToken, error)
 	UpdateOauthUserToken(ctx context.Context, token *tables.TableMCPOauthToken) error
-	DeleteOauthUserToken(ctx context.Context, id string) error
+	// DeleteOauthUserToken deletes a per-user token as the caller read it, with
+	// its owner's sign-ins at its upstream even when the row is already gone.
+	DeleteOauthUserToken(ctx context.Context, token *tables.TableMCPOauthToken) error
 	// DeleteOauthUserSession hard-deletes a single flow row by primary key.
 	// Used by CompleteUserOAuthFlow on terminal transitions so completed,
 	// failed, and expired-at-completion flows don't accumulate. The UI

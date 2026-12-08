@@ -207,7 +207,10 @@ func TestDeleteOauthUserTokenDeletesItsOwnersSignIns(t *testing.T) {
 	seedMCPSessionsFixture(t, store)
 	ctx := context.Background()
 
-	require.NoError(t, store.DeleteOauthUserToken(ctx, "agent-tok-user"))
+	loaded, err := store.GetOauthUserTokenByID(ctx, "agent-tok-user")
+	require.NoError(t, err)
+	require.NotNil(t, loaded)
+	require.NoError(t, store.DeleteOauthUserToken(ctx, loaded))
 	tok, err := store.GetOauthUserTokenByID(ctx, "agent-tok-user")
 	require.NoError(t, err)
 	require.Nil(t, tok)
@@ -217,6 +220,20 @@ func TestDeleteOauthUserTokenDeletesItsOwnersSignIns(t *testing.T) {
 	kept, err := store.GetOauthUserSessionByID(ctx, "sess-pending")
 	require.NoError(t, err)
 	require.NotNil(t, kept, "the same user's sign-in at the MCP client stays")
+
+	// A sign-in started after the credential was already deleted still goes with a revoke of it.
+	uid := *loaded.UserID
+	require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "agent-flow-after", State: "state-after", UpstreamKind: schemas.UpstreamKindAgent, AgentName: loaded.AgentName,
+		OauthConfigID: "cfg", FlowMode: "user", UserID: &uid, Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
+	}))
+	require.NoError(t, store.DeleteOauthUserToken(ctx, loaded))
+	after, err := store.GetOauthUserSessionByID(ctx, "agent-flow-after")
+	require.NoError(t, err)
+	require.Nil(t, after, "the owner's sign-in goes even when the credential is already gone")
+	kept, err = store.GetOauthUserSessionByID(ctx, "sess-pending")
+	require.NoError(t, err)
+	require.NotNil(t, kept, "the same user's sign-in at the MCP client still stays")
 }
 
 // TestOauthRowsNormalizeUpstreamKind pins the BeforeSave rule: a row written

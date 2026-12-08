@@ -8754,31 +8754,30 @@ func (s *RDBConfigStore) UpdateOauthUserToken(ctx context.Context, token *tables
 	return nil
 }
 
-// DeleteOauthUserToken deletes a per-user OAuth token by its ID, with the
-// sign-ins of its owner at its upstream and the per-user discovery made with
-// it, in one transaction. The sign-ins go with it, or one completing after the
-// delete would store a new credential and undo it. Scoped to auth_mode IN
-// ('user','vk','session') so a caller-supplied ID can never delete a shared
-// credential through this per-user-only path.
-func (s *RDBConfigStore) DeleteOauthUserToken(ctx context.Context, id string) error {
+// DeleteOauthUserToken deletes a per-user OAuth token, with the sign-ins of its
+// owner at its upstream and the per-user discovery made with it, in one
+// transaction. token is the row as the caller read it: its owner's sign-ins are
+// deleted even when the row is already gone, or one completing after the
+// revoke would store a new credential and undo it, while the discovery goes
+// only with the row this call deletes. Scoped to auth_mode IN
+// ('user','vk','session') so it can never delete a shared credential through
+// this per-user-only path.
+func (s *RDBConfigStore) DeleteOauthUserToken(ctx context.Context, token *tables.TableMCPOauthToken) error {
+	if !slices.Contains(perUserOauthAuthModes, token.AuthMode) {
+		return nil
+	}
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var token tables.TableMCPOauthToken
-		err := tx.Select("id", "auth_mode", "user_id", "virtual_key_id", "session_id", "upstream_kind", "mcp_client_id", "agent_name").
-			Where("id = ? AND auth_mode IN ?", id, perUserOauthAuthModes).
-			First(&token).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("failed to load oauth user token: %w", err)
-		}
 		if mode, identity := token.Owner(); identity != "" {
 			if err := deleteOauthFlowsOf(tx, mode, identity, token.Upstream()); err != nil {
 				return err
 			}
 		}
-		if err := tx.Where("id = ?", token.ID).Delete(&tables.TableMCPOauthToken{}).Error; err != nil {
-			return fmt.Errorf("failed to delete oauth user token: %w", err)
+		result := tx.Where("id = ? AND auth_mode IN ?", token.ID, perUserOauthAuthModes).Delete(&tables.TableMCPOauthToken{})
+		if result.Error != nil {
+			return fmt.Errorf("failed to delete oauth user token: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return nil
 		}
 		return deleteCredentialDiscovery(tx, token.AuthMode, token.UserID, token.VirtualKeyID, token.MCPClientID)
 	})

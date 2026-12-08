@@ -418,6 +418,49 @@ func TestAgentSignIn_LaterCallsKeepThePendingAttempt(t *testing.T) {
 	assert.Equal(t, claimed.CodeVerifier, unchanged.CodeVerifier, "the claimed attempt keeps its verifier")
 }
 
+// claimBeforeRenewStore claims a pending attempt just before renewing it, as a
+// callback arriving between the lookup and the renewal does.
+type claimBeforeRenewStore struct{ configstore.ConfigStore }
+
+func (s claimBeforeRenewStore) RenewOAuthFlowAttempt(ctx context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error) {
+	if _, err := s.ClaimOauthUserSessionByState(ctx, state); err != nil {
+		return false, err
+	}
+	return s.ConfigStore.RenewOAuthFlowAttempt(ctx, id, state, attempt)
+}
+
+// TestAgentSignIn_AttemptClaimedBeforeRenewalGetsAFreshRow pins that a sign-in
+// whose pending attempt a callback claims before it is renewed starts a row of
+// its own, with its own state and verifier, and leaves the claimed row as it was.
+func TestAgentSignIn_AttemptClaimedBeforeRenewalGetsAFreshRow(t *testing.T) {
+	as := newAgentAuthServer(t)
+	store := newAgentOAuthStore(t)
+	p := newCachingProvider(t, claimBeforeRenewStore{store}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
+	spec := AgentOAuthClientSpec{MetadataURL: as.URL + "/custom/metadata", RedirectURI: agentTestRedirect}
+
+	_, flowID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
+	require.NoError(t, err)
+	claimedBefore, err := store.GetOauthUserSessionByID(ctx, flowID)
+	require.NoError(t, err)
+
+	again, againID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
+	require.NoError(t, err)
+	require.NotEqual(t, flowID, againID, "the claimed attempt is not reused")
+	assert.NotEqual(t, claimedBefore.State, again.State)
+	fresh, err := store.GetOauthUserSessionByID(ctx, againID)
+	require.NoError(t, err)
+	assert.Equal(t, "pending", fresh.Status)
+	assert.Equal(t, again.State, fresh.State)
+	assert.NotEqual(t, claimedBefore.CodeVerifier, fresh.CodeVerifier, "the new attempt has its own verifier")
+	assert.True(t, fresh.ExpiresAt.After(claimedBefore.ExpiresAt), "the new attempt has its own expiry")
+	claimed, err := store.GetOauthUserSessionByID(ctx, flowID)
+	require.NoError(t, err)
+	assert.Equal(t, claimedBefore.State, claimed.State, "the claimed attempt keeps its state")
+	assert.Equal(t, claimedBefore.CodeVerifier, claimed.CodeVerifier, "the claimed attempt keeps its verifier")
+}
+
 // TestRequirePublicTargetFor_Agent pins that an agent's OAuth requests follow
 // its registration's network policy, and that an unknown agent's stay public.
 func TestRequirePublicTargetFor_Agent(t *testing.T) {

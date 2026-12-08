@@ -51,9 +51,10 @@ func ownedByCaller(authMode string, rowUserID *string, callerUserID string) bool
 
 // revokeOAuthToken deletes a per-user OAuth credential with the pending
 // sign-ins for its binding, in one transaction, then evicts it on every node.
-// A failed delete leaves both, so the caller can retry.
+// The sign-ins go even when the credential is already gone. A failed delete
+// leaves both, so the caller can retry.
 func revokeOAuthToken(ctx context.Context, store configstore.ConfigStore, cache MCPManager, tok *tables.TableMCPOauthToken) error {
-	if err := store.DeleteOauthUserToken(ctx, tok.ID); err != nil {
+	if err := store.DeleteOauthUserToken(ctx, tok); err != nil {
 		return fmt.Errorf("failed to delete credential: %w", err)
 	}
 	if cache != nil {
