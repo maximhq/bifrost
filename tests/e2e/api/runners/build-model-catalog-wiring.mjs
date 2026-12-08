@@ -511,14 +511,19 @@ function vllmServedNamesScenario() {
   const assertNames = (tag, path, field, expected, unfiltered = false) => {
     const query = [{ key: "provider", value: "vllm" }, { key: "limit", value: "1000" }];
     if (unfiltered) query.push({ key: "unfiltered", value: "true" });
-    add(tag, "GET", path, null, (name) => pollTest(name, [
-      "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
-      `var rows = pm.response.json().${field};`,
-      "if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
-      "var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
-      `var expected = ${JSON.stringify([...expected].sort())};`,
-      "if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
-    ], cleanupName), query);
+    add(tag, "GET", path, null, (name) => [
+      "if (pm.response.code !== 200) {",
+      ...mutationTest(name, [200], cleanupName),
+      "} else {",
+      ...pollTest(name, [
+        `var rows = pm.response.json().${field};`,
+        "if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+        "var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+        `var expected = ${JSON.stringify([...expected].sort())};`,
+        "if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+      ], cleanupName),
+      "}",
+    ], query);
   };
   add("create-provider", "POST", ["api", "providers"], {
     provider: "vllm", network_config: { allow_private_network: true },
@@ -534,7 +539,7 @@ function vllmServedNamesScenario() {
     (name) => mutationTest(name, [200], cleanupName));
   assertNames("updated-name-in-catalog", ["api", "models"], "models", ["alias-b"]);
   assertNames("updated-name-in-details", ["api", "models", "details"], "models", ["alias-b"]);
-  add("allow-only-key-aliases", "PUT", keyPath, key("alias-b", {
+  const aliasKey = key("alias-b", {
     models: ["exact-b", "case-b", "regex-b", "blocked-b", "wrong-target"],
     blacklisted_models: ["blocked-b"],
     aliases: {
@@ -544,11 +549,30 @@ function vllmServedNamesScenario() {
       "blocked-b": "alias-b",
       "wrong-target": "alias-a",
     },
-  }), (name) => mutationTest(name, [200], cleanupName));
+  });
+  add("allow-only-key-aliases", "PUT", keyPath, aliasKey,
+    (name) => mutationTest(name, [200], cleanupName));
   // The catalog preserves both the alias spelling and the explicit allowlist spelling.
   const allowedAliases = ["exact-b", "Case-B", "case-b", "regex-b"];
   assertNames("key-aliases-in-catalog", ["api", "models"], "models", allowedAliases);
   assertNames("key-aliases-in-details", ["api", "models", "details"], "models", allowedAliases);
+  add("disable-key", "PUT", keyPath, { ...aliasKey, enabled: false },
+    (name) => mutationTest(name, [200], cleanupName));
+  assertNames("disabled-key-in-catalog", ["api", "models"], "models", []);
+  assertNames("disabled-key-in-details", ["api", "models", "details"], "models", []);
+  add("reenable-key", "PUT", keyPath, { ...aliasKey, enabled: true },
+    (name) => mutationTest(name, [200], cleanupName));
+  assertNames("reenabled-key-in-catalog", ["api", "models"], "models", allowedAliases);
+  assertNames("reenabled-key-in-details", ["api", "models", "details"], "models", allowedAliases);
+  add("route-bare-alias", "POST", ["v1", "chat", "completions"], {
+    model: "regex-b",
+    messages: [{ role: "user", content: "hello" }],
+    max_tokens: 5,
+  }, (name) => singleTest(name, inferenceAssertLines("alias-b"), cleanupName));
+  add("delete-key", "DELETE", keyPath, null,
+    (name) => mutationTest(name, [200, 204], cleanupName));
+  assertNames("deleted-key-in-catalog", ["api", "models"], "models", []);
+  assertNames("deleted-key-in-details", ["api", "models", "details"], "models", []);
   return {
     name: "vLLM configured served model names (#10831)",
     description: "The local upstream lists alias-a and alias-b. Filtered discovery follows the configured model_name and alias allow/block lists after key updates. Unfiltered discovery exposes both upstream names.",

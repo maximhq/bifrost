@@ -40,6 +40,12 @@ type KeyEntry struct {
 	vllmModelName string
 }
 
+// AllowsVLLMModel reports whether this key can serve the public model name.
+func (e KeyEntry) AllowsVLLMModel(model string) bool {
+	return e.Enabled && e.Allowed.IsAllowed(model) && !e.Blacklisted.IsBlocked(model) &&
+		e.Aliases.MatchesVLLMServedName(model, e.vllmModelName)
+}
+
 // AliasOwner identifies which key owns an alias and carries its AliasConfig.
 // Routing uses KeyID to pick credentials; Config carries the deployment /
 // region overrides that must be applied alongside.
@@ -236,23 +242,6 @@ func (s *Store) BlacklistedFor(provider schemas.ModelProvider) schemas.BlackList
 		return nil
 	}
 	return slices.Clone(st.blacklisted)
-}
-
-// FilterVLLMModels narrows the composed catalog in place when an enabled vLLM
-// key pins a served name. One key must satisfy the lists and served-name rule.
-func (s *Store) FilterVLLMModels(models []string) []string {
-	st := s.load(schemas.VLLM)
-	if st == nil || !slices.ContainsFunc(st.entries, func(entry KeyEntry) bool {
-		return entry.Enabled && entry.vllmModelName != "" && !entry.Blacklisted.IsBlockAll()
-	}) {
-		return models
-	}
-	return slices.DeleteFunc(models, func(model string) bool {
-		return !slices.ContainsFunc(st.entries, func(entry KeyEntry) bool {
-			return entry.Enabled && entry.Allowed.IsAllowed(model) && !entry.Blacklisted.IsBlocked(model) &&
-				entry.Aliases.MatchesVLLMServedName(model, entry.vllmModelName)
-		})
-	})
 }
 
 // IsAllowed reports whether at least one enabled key can actually serve the

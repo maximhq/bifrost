@@ -48,6 +48,28 @@ func TestGetModelsForProvider_VLLMServedName(t *testing.T) {
 	if got, want := mc.GetUnfilteredModelsForProvider(schemas.VLLM), []string{"alias-a", "alias-b"}; !slices.Equal(got, want) {
 		t.Errorf("unfiltered catalog = %v, want %v", got, want)
 	}
+
+	other.Models = schemas.WhiteList{"*"}
+	other.VLLMKeyConfig = nil
+	mc.SetKeyConfigForProvider(schemas.VLLM, []schemas.Key{key, other})
+	mc.InvalidateLive(schemas.VLLM, key.ID)
+	// Simulate a cached response that predates the first key's served-name pin.
+	mc.UpsertLive(schemas.VLLM, key.ID, false, []string{"alias-a", "alias-b"})
+	mc.UpsertLive(schemas.VLLM, other.ID, false, []string{"alias-c"})
+	if got, want := mc.GetModelsForProvider(schemas.VLLM), []string{"alias-a", "alias-c"}; !slices.Equal(got, want) {
+		t.Errorf("filtered catalog with unpinned sibling = %v, want %v", got, want)
+	}
+	if slices.Contains(mc.GetProvidersForModel("alias-b"), schemas.VLLM) {
+		t.Error("catalog resolved alias-b through the unpinned sibling before it discovered alias-b")
+	}
+
+	mc.UpsertLive(schemas.VLLM, other.ID, false, []string{"alias-b", "alias-c"})
+	if got, want := mc.GetModelsForProvider(schemas.VLLM), []string{"alias-a", "alias-b", "alias-c"}; !slices.Equal(got, want) {
+		t.Errorf("filtered catalog after sibling discovery = %v, want %v", got, want)
+	}
+	if !slices.Contains(mc.GetProvidersForModel("alias-b"), schemas.VLLM) {
+		t.Error("catalog did not resolve alias-b after the sibling discovered it")
+	}
 }
 
 func elevenlabsScribeCatalog(tb testing.TB) *ModelCatalog {

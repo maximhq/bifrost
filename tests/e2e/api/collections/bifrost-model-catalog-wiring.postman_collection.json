@@ -11648,12 +11648,19 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"configured-name-in-catalog [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
                   "function assertNow() {",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
                   "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
@@ -11674,6 +11681,7 @@
                   "  pm.collectionVariables.set(pollKey, '0');",
                   "  pm.test(\"configured-name-in-catalog [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
                   "}"
                 ]
               }
@@ -11713,12 +11721,19 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"configured-name-in-details [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
                   "function assertNow() {",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
                   "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
@@ -11739,6 +11754,7 @@
                   "  pm.collectionVariables.set(pollKey, '0');",
                   "  pm.test(\"configured-name-in-details [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
                   "}"
                 ]
               }
@@ -11779,12 +11795,19 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"configured-name-in-inventory [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
                   "function assertNow() {",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var rows = pm.response.json().data;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
                   "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
@@ -11805,6 +11828,7 @@
                   "  pm.collectionVariables.set(pollKey, '0');",
                   "  pm.test(\"configured-name-in-inventory [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
                   "}"
                 ]
               }
@@ -11844,12 +11868,19 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"unfiltered-names [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
                   "function assertNow() {",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
                   "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
@@ -11870,6 +11901,7 @@
                   "  pm.collectionVariables.set(pollKey, '0');",
                   "  pm.test(\"unfiltered-names [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
                   "}"
                 ]
               }
@@ -11959,12 +11991,19 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"updated-name-in-catalog [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
                   "function assertNow() {",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
                   "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
@@ -11985,6 +12024,7 @@
                   "  pm.collectionVariables.set(pollKey, '0');",
                   "  pm.test(\"updated-name-in-catalog [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
                   "}"
                 ]
               }
@@ -12024,12 +12064,19 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"updated-name-in-details [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
                   "function assertNow() {",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
                   "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
@@ -12050,6 +12097,7 @@
                   "  pm.collectionVariables.set(pollKey, '0');",
                   "  pm.test(\"updated-name-in-details [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
                   "}"
                 ]
               }
@@ -12136,12 +12184,19 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"key-aliases-in-catalog [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
                   "function assertNow() {",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
                   "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
@@ -12162,6 +12217,7 @@
                   "  pm.collectionVariables.set(pollKey, '0');",
                   "  pm.test(\"key-aliases-in-catalog [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
                   "}"
                 ]
               }
@@ -12201,12 +12257,19 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"key-aliases-in-details [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
                   "function assertNow() {",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var rows = pm.response.json().models;",
                   "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
                   "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
@@ -12227,6 +12290,627 @@
                   "  pm.collectionVariables.set(pollKey, '0');",
                   "  pm.test(\"key-aliases-in-details [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=vllm&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vllm"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-disable-key",
+          "name": "disable-key [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"disable-key [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/vllm/keys/vllm-served-names-k1-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "vllm",
+                "keys",
+                "vllm-served-names-k1-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"vllm-served-names-k1-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k1-{{run_id}}\",\"models\":[\"exact-b\",\"case-b\",\"regex-b\",\"blocked-b\",\"wrong-target\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}\",\"model_name\":\"alias-b\"},\"blacklisted_models\":[\"blocked-b\"],\"aliases\":{\"exact-b\":\"alias-b\",\"Case-B\":\"alias-b\",\"regex:^regex-(b)$\":\"alias-$1\",\"blocked-b\":\"alias-b\",\"wrong-target\":\"alias-a\"},\"enabled\":false}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-disabled-key-in-catalog",
+          "name": "disabled-key-in-catalog [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"disabled-key-in-catalog [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  var rows = pm.response.json().models;",
+                  "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var expected = [];",
+                  "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"disabled-key-in-catalog [vllm-served-names]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"disabled-key-in-catalog [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=vllm&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vllm"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-disabled-key-in-details",
+          "name": "disabled-key-in-details [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"disabled-key-in-details [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  var rows = pm.response.json().models;",
+                  "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var expected = [];",
+                  "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"disabled-key-in-details [vllm-served-names]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"disabled-key-in-details [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=vllm&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vllm"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-reenable-key",
+          "name": "reenable-key [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"reenable-key [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/vllm/keys/vllm-served-names-k1-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "vllm",
+                "keys",
+                "vllm-served-names-k1-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"vllm-served-names-k1-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k1-{{run_id}}\",\"models\":[\"exact-b\",\"case-b\",\"regex-b\",\"blocked-b\",\"wrong-target\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}\",\"model_name\":\"alias-b\"},\"blacklisted_models\":[\"blocked-b\"],\"aliases\":{\"exact-b\":\"alias-b\",\"Case-B\":\"alias-b\",\"regex:^regex-(b)$\":\"alias-$1\",\"blocked-b\":\"alias-b\",\"wrong-target\":\"alias-a\"},\"enabled\":true}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-reenabled-key-in-catalog",
+          "name": "reenabled-key-in-catalog [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"reenabled-key-in-catalog [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  var rows = pm.response.json().models;",
+                  "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var expected = [\"Case-B\",\"case-b\",\"exact-b\",\"regex-b\"];",
+                  "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"reenabled-key-in-catalog [vllm-served-names]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"reenabled-key-in-catalog [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=vllm&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vllm"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-reenabled-key-in-details",
+          "name": "reenabled-key-in-details [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"reenabled-key-in-details [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  var rows = pm.response.json().models;",
+                  "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var expected = [\"Case-B\",\"case-b\",\"exact-b\",\"regex-b\"];",
+                  "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"reenabled-key-in-details [vllm-served-names]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"reenabled-key-in-details [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=vllm&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vllm"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-route-bare-alias",
+          "name": "route-bare-alias [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+                  "  var used = body.model || '';",
+                  "  if (used.indexOf(\"alias-b\") < 0) { throw new Error('expected resolved model alias-b in response.model=' + used); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"route-bare-alias [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"regex-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-delete-key",
+          "name": "delete-key [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,204];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"delete-key [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers/vllm/keys/vllm-served-names-k1-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "vllm",
+                "keys",
+                "vllm-served-names-k1-{{run_id}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-deleted-key-in-catalog",
+          "name": "deleted-key-in-catalog [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"deleted-key-in-catalog [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  var rows = pm.response.json().models;",
+                  "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var expected = [];",
+                  "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"deleted-key-in-catalog [vllm-served-names]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"deleted-key-in-catalog [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=vllm&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vllm"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-deleted-key-in-details",
+          "name": "deleted-key-in-details [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"deleted-key-in-details [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  var rows = pm.response.json().models;",
+                  "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var expected = [];",
+                  "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"deleted-key-in-details [vllm-served-names]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"deleted-key-in-details [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
                   "}"
                 ]
               }
