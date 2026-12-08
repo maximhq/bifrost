@@ -83,6 +83,7 @@ var enterprisePlugins = []string{
 // own implementation to wrap any method, for example to reach other nodes.
 type Managers interface {
 	handlers.AgentManager
+	handlers.AgentConnectionAccess
 	handlers.ConfigManager
 	handlers.GovernanceManager
 	handlers.MCPManager
@@ -244,6 +245,8 @@ type BifrostHTTPServer struct {
 	// agentGatewayManager backs the gRPC binding, which needs the manager
 	// directly rather than through the HTTP handler.
 	agentGatewayManager *agent.Manager
+	// agentConnectionsHandler serves per-user OAuth agent connections; built with the Agent Gateway handler.
+	agentConnectionsHandler *handlers.AgentConnectionsHandler
 	// relays serves /relay/{name}/{path}; built by InitializeRelays together with RelaysHandler,
 	// the management handler a clustered server replays relay changes through.
 	relays                 *relay.Manager
@@ -595,6 +598,23 @@ func (s *BifrostHTTPServer) IsMCPAllowedForUser(ctx context.Context, mcpClientNa
 // ownedByCaller is never true, so returning false would block every action.
 // Enterprise overrides this to enforce per-user ownership.
 func (s *BifrostHTTPServer) IsMCPCredentialActionAllowedOnOthers(_ *fasthttp.RequestCtx, _ handlers.MCPCredentialAction) bool {
+	return true
+}
+
+// IsAgentAllowedForUser reports whether userID may call the named agent,
+// delegating to the governance plugin.
+func (s *BifrostHTTPServer) IsAgentAllowedForUser(ctx context.Context, agentName, userID string) bool {
+	plugin, err := s.getGovernancePlugin()
+	if err != nil || plugin == nil {
+		return false
+	}
+	return plugin.IsAgentAllowedForUser(ctx, agentName, userID)
+}
+
+// IsAgentConnectionActionAllowedOnOthers reports whether the caller may act on
+// another user's agent connection. OSS returns true for the same reason as
+// IsMCPCredentialActionAllowedOnOthers; Enterprise enforces ownership.
+func (s *BifrostHTTPServer) IsAgentConnectionActionAllowedOnOthers(_ *fasthttp.RequestCtx) bool {
 	return true
 }
 
@@ -2771,6 +2791,14 @@ func (s *BifrostHTTPServer) DeleteAgentRegistration(ctx context.Context, name st
 	return s.removeRecord(ctx, livestore.KindAgent, name)
 }
 
+// ResetAgentOAuthClient re-registers a per_user_oauth agent's OAuth client on this node.
+func (s *BifrostHTTPServer) ResetAgentOAuthClient(ctx context.Context, name string) error {
+	if s.agentGatewayManager == nil {
+		return errAgentGatewayNotInitialized
+	}
+	return s.agentGatewayManager.ResetUserOAuthClient(ctx, name)
+}
+
 // InitializeAgentGateway builds the Agent Gateway manager, which agent writes and the gRPC binding
 // use, and its handler, once and before any route is registered. The handler is built here, with
 // the manager, because a change applied from another node reaches the agents through it
@@ -2832,6 +2860,9 @@ func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, managers
 	if h, ok := CreateHandler(handlers.NewAgentGatewayHandler(manager, managers, s.Config, managers)); ok {
 		s.AgentGatewayHandler = h
 	}
+	if h, ok := CreateHandler(handlers.NewAgentConnectionsHandler(manager, managers, managers, managers, s.Config)); ok {
+		s.agentConnectionsHandler = h
+	}
 	agentCount := 0
 	if registrations, err := manager.List(ctx); err == nil {
 		agentCount = len(registrations)
@@ -2851,6 +2882,9 @@ func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, managers
 func (s *BifrostHTTPServer) RegisterAgentGatewayRoutes(apiMiddlewares, inferenceMiddlewares []schemas.BifrostHTTPMiddleware) error {
 	if h := s.AgentGatewayHandler; h != nil {
 		h.RegisterManagementRoutes(s.Router, apiMiddlewares...)
+		if c := s.agentConnectionsHandler; c != nil {
+			c.RegisterRoutes(s.Router, apiMiddlewares...)
+		}
 		protocolMiddlewares := handlers.WithAuthenticationRefusalObserver(inferenceMiddlewares, s.InferenceAuthStart, h.AuthenticationRefusalMiddleware())
 		validator := s.virtualKeyValidator()
 		protocolMiddlewares = append(protocolMiddlewares, handlers.AgentGatewayAuthenticationMiddleware(s.Config, validator, s.AgentGatewayIdentityResolver))

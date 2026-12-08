@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -424,4 +425,95 @@ func TestValidateCallerBoundAuthPerUserOAuth(t *testing.T) {
 	}
 
 	require.EqualError(t, validateUpstreamAuth(&schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"X-Key": *schemas.NewSecretVar("v")}, PerUserOAuth: &schemas.AgentPerUserOAuth{}}), "per_user_oauth can only be set when the auth type is per_user_oauth")
+}
+
+// resettingStore is a memoryStore that keeps per_user_oauth clients and
+// records which agents had theirs reset; like the config store, it answers
+// ErrNotFound for an agent that is missing or does not use per_user_oauth.
+type resettingStore struct {
+	*memoryStore
+	resets []string
+}
+
+func (s *resettingStore) ResetAgentOauthClient(_ context.Context, name string) error {
+	s.mu.Lock()
+	reg, ok := s.regs[name]
+	s.mu.Unlock()
+	if !ok || reg.RuntimeAuth == nil || reg.RuntimeAuth.Type != schemas.MCPAuthTypePerUserOauth {
+		return ErrNotFound
+	}
+	s.resets = append(s.resets, name)
+	return nil
+}
+
+// A dashboard sign-in starts the caller's own flow (the user's, else the
+// virtual key's) with the same client spec a call would, and only for an
+// agent that uses per_user_oauth.
+func TestStartUserSignIn(t *testing.T) {
+	upstream := &exchangeUpstream{}
+	provider := &fakeUserOAuth{}
+	m, origin := userOAuthGateway(t, a2a.TransportProtocolJSONRPC, upstream, provider, "http://gateway")
+	cardURL, plainOrigin := serveUpstreamAgent(t, a2a.TransportProtocolJSONRPC, upstream, nil)
+	_, err := m.Create(context.Background(), CreateRequest{Name: "plain", AgentCardURL: cardURL, CredentialOrigins: []string{plainOrigin}})
+	require.NoError(t, err)
+	callerCtx := func(caller func(context.Context) context.Context) *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(caller(context.Background()), time.Now().Add(time.Minute))
+		t.Cleanup(ctx.Cancel)
+		return ctx
+	}
+
+	flowID, err := m.StartUserSignIn(callerCtx(asUser("user-1", "vk-a")), "tasks", "home")
+	require.NoError(t, err)
+	require.Equal(t, "flow-1", flowID)
+	signIns := provider.takeSignIns()
+	require.Len(t, signIns, 1)
+	require.Equal(t, schemas.MCPAuthModeUser, signIns[0].mode)
+	require.Equal(t, "user-1", signIns[0].identity)
+	require.Equal(t, origin+"/rpc", signIns[0].spec.ResourceURL)
+	require.Equal(t, "http://gateway/api/oauth/callback", signIns[0].spec.RedirectURI)
+
+	_, err = m.StartUserSignIn(callerCtx(asVirtualKey("vk-a")), "tasks", "")
+	require.NoError(t, err)
+	require.Equal(t, schemas.MCPAuthModeVK, provider.takeSignIns()[0].mode)
+
+	for _, name := range []string{"plain", "missing"} {
+		_, err = m.StartUserSignIn(callerCtx(asUser("user-1", "")), name, "")
+		require.ErrorIs(t, err, ErrNotFound, name)
+	}
+	_, err = m.StartUserSignIn(callerCtx(anonymous), "tasks", "")
+	require.ErrorIs(t, err, a2a.ErrUnauthenticated)
+	require.Empty(t, provider.takeSignIns())
+}
+
+// Re-registering resets a per_user_oauth agent's client in the store and drops
+// its callers' cached tokens; other agents and stores without OAuth clients
+// are refused.
+func TestResetUserOAuthClient(t *testing.T) {
+	upstream := &exchangeUpstream{}
+	cardURL, origin := serveUpstreamAgent(t, a2a.TransportProtocolJSONRPC, upstream, nil)
+	store := &resettingStore{memoryStore: &memoryStore{regs: map[string]schemas.AgentRegistration{}}}
+	provider := &fakeUserOAuth{}
+	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil, ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }, UserOAuth: provider})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	_, err = m.Create(context.Background(), CreateRequest{Name: "tasks", AgentCardURL: cardURL, CredentialOrigins: []string{origin}, RuntimeAuth: perUserOAuthAuth()})
+	require.NoError(t, err)
+	_, err = m.Create(context.Background(), CreateRequest{Name: "plain", AgentCardURL: cardURL, CredentialOrigins: []string{origin}})
+	require.NoError(t, err)
+	disabled := false
+	_, err = m.Create(context.Background(), CreateRequest{Name: "paused", AgentCardURL: cardURL, CredentialOrigins: []string{origin}, RuntimeAuth: perUserOAuthAuth(), Enabled: &disabled})
+	require.NoError(t, err)
+	provider.evicted = nil
+
+	require.NoError(t, m.ResetUserOAuthClient(context.Background(), "tasks"))
+	require.Equal(t, []string{"tasks"}, store.resets)
+	require.Equal(t, []string{"tasks"}, provider.evicted)
+	require.NoError(t, m.ResetUserOAuthClient(context.Background(), "paused"), "a disabled agent's client is reset too")
+	require.Equal(t, []string{"tasks", "paused"}, store.resets)
+	require.Equal(t, []string{"tasks", "paused"}, provider.evicted)
+	require.ErrorIs(t, m.ResetUserOAuthClient(context.Background(), "plain"), ErrNotFound)
+	require.Equal(t, []string{"tasks", "paused"}, store.resets)
+
+	plain, _ := userOAuthGateway(t, a2a.TransportProtocolJSONRPC, upstream, provider, "http://gateway")
+	require.ErrorContains(t, plain.ResetUserOAuthClient(context.Background(), "tasks"), "does not keep per-user OAuth clients")
 }

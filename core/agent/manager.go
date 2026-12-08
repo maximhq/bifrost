@@ -444,16 +444,20 @@ type InspectRequest struct {
 }
 
 type InspectedSecurityScheme struct {
-	Name             string   `json:"name"`
-	Type             string   `json:"type"`
-	Description      string   `json:"description,omitempty"`
-	Location         string   `json:"in,omitempty"`
-	Header           string   `json:"header,omitempty"`
-	Scheme           string   `json:"scheme,omitempty"`
-	BearerFormat     string   `json:"bearer_format,omitempty"`
-	AuthorizationURL string   `json:"authorization_url,omitempty"`
-	TokenURL         string   `json:"token_url,omitempty"`
-	Scopes           []string `json:"scopes,omitempty"`
+	Name              string   `json:"name"`
+	Type              string   `json:"type"`
+	Description       string   `json:"description,omitempty"`
+	Location          string   `json:"in,omitempty"`
+	Header            string   `json:"header,omitempty"`
+	Scheme            string   `json:"scheme,omitempty"`
+	BearerFormat      string   `json:"bearer_format,omitempty"`
+	AuthorizationURL  string   `json:"authorization_url,omitempty"`
+	TokenURL          string   `json:"token_url,omitempty"`
+	Scopes            []string `json:"scopes,omitempty"`
+	Flow              string   `json:"flow,omitempty"`                // authorization_code, client_credentials, implicit or device_code
+	OAuth2MetadataURL string   `json:"oauth2_metadata_url,omitempty"` // authorization server metadata (RFC 8414)
+	OpenIDConnectURL  string   `json:"openid_connect_url,omitempty"`
+	PKCERequired      bool     `json:"pkce_required,omitempty"`
 }
 
 type InspectedAgentInterface struct {
@@ -1034,11 +1038,13 @@ func inspectCard(card *a2a.AgentCard, capabilities map[string]bool) InspectRespo
 		case a2a.OAuth2SecurityScheme:
 			normalized.Type = "oauth2"
 			normalized.Description = scheme.Description
+			normalized.OAuth2MetadataURL = scheme.Oauth2MetadataURL
 			populateOAuthInspection(&normalized, scheme.Flows)
 		case a2a.OpenIDConnectSecurityScheme:
 			normalized.Type = "openIdConnect"
 			normalized.Description = scheme.Description
 			normalized.AuthorizationURL = scheme.OpenIDConnectURL
+			normalized.OpenIDConnectURL = scheme.OpenIDConnectURL
 		case a2a.MutualTLSSecurityScheme:
 			normalized.Type = "mutualTLS"
 			normalized.Description = scheme.Description
@@ -1072,13 +1078,14 @@ func populateOAuthInspection(target *InspectedSecurityScheme, flows a2a.OAuthFlo
 	var scopes map[string]string
 	switch flow := flows.(type) {
 	case a2a.AuthorizationCodeOAuthFlow:
-		target.AuthorizationURL, target.TokenURL, scopes = flow.AuthorizationURL, flow.TokenURL, flow.Scopes
+		target.Flow, target.AuthorizationURL, target.TokenURL, scopes = "authorization_code", flow.AuthorizationURL, flow.TokenURL, flow.Scopes
+		target.PKCERequired = flow.PKCERequired
 	case a2a.ClientCredentialsOAuthFlow:
-		target.TokenURL, scopes = flow.TokenURL, flow.Scopes
+		target.Flow, target.TokenURL, scopes = "client_credentials", flow.TokenURL, flow.Scopes
 	case a2a.ImplicitOAuthFlow:
-		target.AuthorizationURL, scopes = flow.AuthorizationURL, flow.Scopes
+		target.Flow, target.AuthorizationURL, scopes = "implicit", flow.AuthorizationURL, flow.Scopes
 	case a2a.DeviceCodeOAuthFlow:
-		target.AuthorizationURL, target.TokenURL, scopes = flow.DeviceAuthorizationURL, flow.TokenURL, flow.Scopes
+		target.Flow, target.AuthorizationURL, target.TokenURL, scopes = "device_code", flow.DeviceAuthorizationURL, flow.TokenURL, flow.Scopes
 	}
 	for scope := range scopes {
 		target.Scopes = append(target.Scopes, scope)

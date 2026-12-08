@@ -85,6 +85,11 @@ type AgentManager interface {
 	// follow, it returns a *lib.SavedNotAppliedError, which the handler answers as a saved delete
 	// whose memory is stale.
 	DeleteAgentRegistration(ctx context.Context, name string) error
+	// ResetAgentOAuthClient deletes a per_user_oauth agent's prepared OAuth
+	// client and asks every caller to sign in again (a not-found error when the
+	// agent does not use per_user_oauth). When the reset is saved but a
+	// follow-up fails, it returns a *lib.SavedNotAppliedError.
+	ResetAgentOAuthClient(ctx context.Context, name string) error
 }
 
 // AgentGatewayHandler exposes the Agent Gateway over HTTP in two deliberately

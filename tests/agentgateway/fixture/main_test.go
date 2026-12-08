@@ -2,8 +2,10 @@ package fixture
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -263,5 +265,34 @@ func TestRejectNextAnswersUnauthorizedAndRecordsTheCall(t *testing.T) {
 	}
 	if got := server.Calls(); len(got) != 1 || got[0].Authorization != "Bearer after reset" {
 		t.Fatalf("Calls() after ResetCalls = %+v, want only the call made after it", got)
+	}
+}
+
+// A server started WithOAuthScheme advertises one authorization-code scheme
+// at the given metadata URL, with PKCE and the scopes, and requires it.
+func TestOAuthSchemeIsAdvertisedOnTheCard(t *testing.T) {
+	server, err := Start("127.0.0.1:0", "127.0.0.1", WithOAuthScheme("https://as.example/.well-known/oauth-authorization-server", "tasks.read"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	response, err := http.Get(server.CardURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var card a2a.AgentCard
+	if err := json.NewDecoder(response.Body).Decode(&card); err != nil {
+		t.Fatal(err)
+	}
+	want := a2a.OAuth2SecurityScheme{
+		Oauth2MetadataURL: "https://as.example/.well-known/oauth-authorization-server",
+		Flows:             a2a.AuthorizationCodeOAuthFlow{Scopes: map[string]string{"tasks.read": ""}, PKCERequired: true},
+	}
+	if got := card.SecuritySchemes["user"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("user scheme = %+v, want %+v", got, want)
+	}
+	if want := (a2a.SecurityRequirementsOptions{{"user": {"tasks.read"}}}); !reflect.DeepEqual(card.SecurityRequirements, want) {
+		t.Fatalf("security requirements = %+v, want %+v", card.SecurityRequirements, want)
 	}
 }
