@@ -275,7 +275,12 @@ export function ApiStructureFormFragment({ provider }: Props) {
 					<TooltipProvider>
 						<Tooltip>
 							<TooltipTrigger asChild>
-								<Button type="submit" disabled={!form.formState.isDirty || !hasUpdateProviderAccess} isLoading={isUpdatingProvider}>
+								<Button
+									type="submit"
+									data-testid="provider-api-structure-save-btn"
+									disabled={!form.formState.isDirty || !hasUpdateProviderAccess}
+									isLoading={isUpdatingProvider}
+								>
 									{t("providers.saveApiStructureConfig")}
 								</Button>
 							</TooltipTrigger>

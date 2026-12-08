@@ -387591,7 +387591,7 @@
     },
     {
       "name": "455. Anthropic-type custom provider accepts auth_scheme bearer and refuses other values (custom provider auth scheme)",
-      "description": "An Anthropic-type custom provider always sent its key as `x-api-key`. Some Anthropic-compatible hosts accept only `Authorization: Bearer`, so the provider could not authenticate against them without copying the key into `network_config.extra_headers`. `custom_provider_config.auth_scheme: \"bearer\"` now sends the key as a bearer token.\n\nThis case pins the management surface: a create with `auth_scheme: \"bearer\"` answers 200 and reads back the scheme, an update or create naming an unknown scheme answers 400 and leaves the stored value alone, and the option is refused on a non-Anthropic base type. The header actually sent upstream is pinned by the Go unit test, since no configured upstream refuses `x-api-key`. The provider is run-scoped, keyless and points at a closed port; no inference request is sent. The case name carries anthropic only so the anthropic provider filter selects it.",
+      "description": "An Anthropic-type custom provider always sent its key as `x-api-key`. Some Anthropic-compatible hosts accept only `Authorization: Bearer`, so the provider could not authenticate against them without copying the key into `network_config.extra_headers`. `custom_provider_config.auth_scheme: \"bearer\"` now sends the key as a bearer token.\n\nThe first case pins the management surface: a create with `auth_scheme: \"bearer\"` answers 200 and reads back the scheme, an update or create naming an unknown scheme answers 400 and leaves the stored value alone, and the option is refused on a non-Anthropic base type. Its provider is run-scoped, keyless and points at a closed port; it sends no inference request.\n\nThe two cases after it pin the header sent upstream. No configured upstream refuses `x-api-key`, so they use a loopback fixture (tests/e2e/api/runners/anthropic-auth-scheme-fixture.mjs) that answers with the header its key arrived in: each creates a run-scoped provider on the fixture, one with `auth_scheme: \"bearer\"` and one without, sends one chat request through it and reads the answer. They are skipped unless `anthropicAuthSchemeFixture=1`; see tests/e2e/api/README.md, \"Custom provider auth scheme\". The case names carry anthropic only so the anthropic provider filter selects them.",
       "item": [
         {
           "name": "anthropic custom provider create with auth_scheme bearer echoes it, unknown schemes and other base types answer 400 - custom provider auth scheme",
@@ -387604,12 +387604,16 @@
                   "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
                   "var mgmtHeaders = {'Content-Type': 'application/json'};",
                   "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "// While dashboard auth is not set up, an OSS gateway locks /api behind its setup token.",
+                  "var setupToken = pm.variables.get('setup_token') || pm.environment.get('setup_token');",
+                  "if (setupToken) { mgmtHeaders['X-Bifrost-Setup-Token'] = setupToken; }",
                   "function mgmt(method, path, body, cb) {",
                   "  var req = {url: pm.variables.replaceIn('{{baseUrl}}') + path, method: method, header: mgmtHeaders};",
                   "  if (body !== null) { req.body = {mode: 'raw', raw: body}; }",
                   "  pm.sendRequest(req, cb);",
                   "}",
                   "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                  "if (setupToken) { pm.request.headers.upsert({key: 'X-Bifrost-Setup-Token', value: setupToken}); }",
                   "pm.variables.set('authSchemeProvider', 'harness-auth-scheme-run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));"
                 ]
               }
@@ -387622,6 +387626,9 @@
                   "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
                   "var mgmtHeaders = {'Content-Type': 'application/json'};",
                   "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "// While dashboard auth is not set up, an OSS gateway locks /api behind its setup token.",
+                  "var setupToken = pm.variables.get('setup_token') || pm.environment.get('setup_token');",
+                  "if (setupToken) { mgmtHeaders['X-Bifrost-Setup-Token'] = setupToken; }",
                   "function mgmt(method, path, body, cb) {",
                   "  var req = {url: pm.variables.replaceIn('{{baseUrl}}') + path, method: method, header: mgmtHeaders};",
                   "  if (body !== null) { req.body = {mode: 'raw', raw: body}; }",
@@ -387706,6 +387713,180 @@
                 "api",
                 "providers"
               ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] anthropic custom provider with auth_scheme bearer sends its key upstream as Authorization: Bearer - custom provider auth scheme",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('anthropicAuthSchemeFixture') !== '1') { pm.execution.skipRequest(); return; }",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "// While dashboard auth is not set up, an OSS gateway locks /api behind its setup token.",
+                  "var setupToken = pm.variables.get('setup_token') || pm.environment.get('setup_token');",
+                  "if (setupToken) { mgmtHeaders['X-Bifrost-Setup-Token'] = setupToken; }",
+                  "function mgmt(method, path, body, cb) {",
+                  "  var req = {url: pm.variables.replaceIn('{{baseUrl}}') + path, method: method, header: mgmtHeaders};",
+                  "  if (body !== null) { req.body = {mode: 'raw', raw: body}; }",
+                  "  pm.sendRequest(req, cb);",
+                  "}",
+                  "// A run-scoped provider whose base URL is the auth-scheme fixture, holding the fixture's key.",
+                  "var fixtureUrl = pm.variables.get('anthropicAuthSchemeFixtureUrl') || 'http://127.0.0.1:8793';",
+                  "var provider = 'harness-auth-scheme-wire-run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9);",
+                  "pm.variables.set('authSchemeWireProvider', provider);",
+                  "mgmt('POST', '/api/providers', JSON.stringify({provider: provider, custom_provider_config: {base_provider_type: 'anthropic', is_key_less: false, auth_scheme: 'bearer'}, network_config: {base_url: fixtureUrl, max_retries: 0, default_request_timeout_in_seconds: 10}}), function (err, res) {",
+                  "  pm.test('setup: created the run-scoped provider', function () {",
+                  "    pm.expect(err).to.equal(null);",
+                  "    pm.expect(res.code, res.text()).to.equal(200);",
+                  "  });",
+                  "  mgmt('POST', '/api/providers/' + encodeURIComponent(provider) + '/keys', JSON.stringify({name: provider + '-key', value: 'harness-auth-scheme-fixture-key', models: ['*'], weight: 1}), function (err2, res2) {",
+                  "    pm.test('setup: stored the fixture key on it', function () {",
+                  "      pm.expect(err2).to.equal(null);",
+                  "      pm.expect(res2.code, res2.text()).to.equal(200);",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "// While dashboard auth is not set up, an OSS gateway locks /api behind its setup token.",
+                  "var setupToken = pm.variables.get('setup_token') || pm.environment.get('setup_token');",
+                  "if (setupToken) { mgmtHeaders['X-Bifrost-Setup-Token'] = setupToken; }",
+                  "function mgmt(method, path, body, cb) {",
+                  "  var req = {url: pm.variables.replaceIn('{{baseUrl}}') + path, method: method, header: mgmtHeaders};",
+                  "  if (body !== null) { req.body = {mode: 'raw', raw: body}; }",
+                  "  pm.sendRequest(req, cb);",
+                  "}",
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.test('auth_scheme bearer: the key reached the upstream as Authorization: Bearer, with no x-api-key', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(200);",
+                  "  var message = ((json.choices || [])[0] || {}).message || {};",
+                  "  pm.expect(message.content, text).to.equal('key arrived as: authorization-bearer');",
+                  "});",
+                  "mgmt('DELETE', '/api/providers/' + encodeURIComponent(pm.variables.get('authSchemeWireProvider')), null, function (err, res) {",
+                  "  pm.test('cleanup: deleted the run-scoped provider', function () {",
+                  "    pm.expect(err).to.equal(null);",
+                  "    pm.expect(res.code, res.text()).to.equal(200);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{authSchemeWireProvider}}/claude-auth-scheme-fixture\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] anthropic custom provider with no auth_scheme sends its key upstream as x-api-key - custom provider auth scheme",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('anthropicAuthSchemeFixture') !== '1') { pm.execution.skipRequest(); return; }",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "// While dashboard auth is not set up, an OSS gateway locks /api behind its setup token.",
+                  "var setupToken = pm.variables.get('setup_token') || pm.environment.get('setup_token');",
+                  "if (setupToken) { mgmtHeaders['X-Bifrost-Setup-Token'] = setupToken; }",
+                  "function mgmt(method, path, body, cb) {",
+                  "  var req = {url: pm.variables.replaceIn('{{baseUrl}}') + path, method: method, header: mgmtHeaders};",
+                  "  if (body !== null) { req.body = {mode: 'raw', raw: body}; }",
+                  "  pm.sendRequest(req, cb);",
+                  "}",
+                  "// A run-scoped provider whose base URL is the auth-scheme fixture, holding the fixture's key.",
+                  "var fixtureUrl = pm.variables.get('anthropicAuthSchemeFixtureUrl') || 'http://127.0.0.1:8793';",
+                  "var provider = 'harness-auth-scheme-wire-run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9);",
+                  "pm.variables.set('authSchemeWireProvider', provider);",
+                  "mgmt('POST', '/api/providers', JSON.stringify({provider: provider, custom_provider_config: {base_provider_type: 'anthropic', is_key_less: false}, network_config: {base_url: fixtureUrl, max_retries: 0, default_request_timeout_in_seconds: 10}}), function (err, res) {",
+                  "  pm.test('setup: created the run-scoped provider', function () {",
+                  "    pm.expect(err).to.equal(null);",
+                  "    pm.expect(res.code, res.text()).to.equal(200);",
+                  "  });",
+                  "  mgmt('POST', '/api/providers/' + encodeURIComponent(provider) + '/keys', JSON.stringify({name: provider + '-key', value: 'harness-auth-scheme-fixture-key', models: ['*'], weight: 1}), function (err2, res2) {",
+                  "    pm.test('setup: stored the fixture key on it', function () {",
+                  "      pm.expect(err2).to.equal(null);",
+                  "      pm.expect(res2.code, res2.text()).to.equal(200);",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "// While dashboard auth is not set up, an OSS gateway locks /api behind its setup token.",
+                  "var setupToken = pm.variables.get('setup_token') || pm.environment.get('setup_token');",
+                  "if (setupToken) { mgmtHeaders['X-Bifrost-Setup-Token'] = setupToken; }",
+                  "function mgmt(method, path, body, cb) {",
+                  "  var req = {url: pm.variables.replaceIn('{{baseUrl}}') + path, method: method, header: mgmtHeaders};",
+                  "  if (body !== null) { req.body = {mode: 'raw', raw: body}; }",
+                  "  pm.sendRequest(req, cb);",
+                  "}",
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.test('no auth_scheme: the key reached the upstream as x-api-key, with no Authorization', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(200);",
+                  "  var message = ((json.choices || [])[0] || {}).message || {};",
+                  "  pm.expect(message.content, text).to.equal('key arrived as: x-api-key');",
+                  "});",
+                  "mgmt('DELETE', '/api/providers/' + encodeURIComponent(pm.variables.get('authSchemeWireProvider')), null, function (err, res) {",
+                  "  pm.test('cleanup: deleted the run-scoped provider', function () {",
+                  "    pm.expect(err).to.equal(null);",
+                  "    pm.expect(res.code, res.text()).to.equal(200);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{authSchemeWireProvider}}/claude-auth-scheme-fixture\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
             }
           }
         }

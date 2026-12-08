@@ -230,6 +230,39 @@ HTTP handler directly, with no port bound, so an unknown or malformed request
 target is answered 404 rather than thrown on — a throw there rejects the async
 listener's promise, answers nothing, and takes the fixture down mid-folder.
 
+## Custom provider auth scheme
+
+Two deterministic cases pin the header an Anthropic-type custom provider sends its key in:
+`Authorization: Bearer` with `custom_provider_config.auth_scheme: "bearer"`, and `x-api-key`
+without it. They use a local synthetic Anthropic endpoint that answers with the header its key
+arrived in, make no live provider calls and need no real key. Run the following commands from the
+repository root.
+
+Start the fixture in one terminal:
+
+```bash
+node tests/e2e/api/runners/anthropic-auth-scheme-fixture.mjs
+```
+
+Run the folder against any gateway that can reach the fixture on loopback:
+
+```bash
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "455. Anthropic-type custom provider accepts auth_scheme bearer and refuses other values (custom provider auth scheme)" \
+  --env-var baseUrl=http://127.0.0.1:8080 \
+  --env-var anthropicAuthSchemeFixture=1
+```
+
+Each case creates a run-scoped provider whose base URL is the fixture and stores the fixture's key
+on it, sends one chat request through it, checks the reply and deletes the provider. The fixture
+answers 200 with `key arrived as: authorization-bearer` or `key arrived as: x-api-key` only when
+its key is in exactly one of the two headers; with both, neither, or another value it answers 401
+naming the headers that were present. Set `anthropicAuthSchemeFixtureUrl` when the fixture
+listens elsewhere than `http://127.0.0.1:8793` (`ANTHROPIC_AUTH_SCHEME_FIXTURE_PORT` moves it).
+
+The two cases are skipped unless `anthropicAuthSchemeFixture=1`. The folder's first case, which
+pins the management API, needs no fixture and always runs.
+
 ## Rate limits that leave cached read tokens out
 
 Folder `447. Rate limits that leave cached read tokens out (cached read rate limit) [SERIAL]` runs
