@@ -1,0 +1,102 @@
+aws-ecs-postgres registry.terraform.io/hashicorp/aws (none)
+aws-ecs-postgres registry.terraform.io/hashicorp/aws >= 5.0.0
+aws-ecs-postgres registry.terraform.io/hashicorp/aws ~> 5.0
+aws-ecs-postgres registry.terraform.io/hashicorp/kubernetes >= 2.0.0
+aws-ecs-postgres registry.terraform.io/hashicorp/kubernetes >= 2.20.0
+aws-ecs-postgres registry.terraform.io/hashicorp/random (none)
+aws-ecs-postgres registry.terraform.io/hashicorp/random >= 3.0.0
+aws-ecs-postgres registry.terraform.io/hashicorp/tls >= 4.0.0
+aws-ecs-postgres terraform.io/builtin/terraform (none)
+aws-ecs registry.terraform.io/hashicorp/aws (none)
+aws-ecs registry.terraform.io/hashicorp/aws >= 5.0.0
+aws-ecs registry.terraform.io/hashicorp/aws ~> 5.0
+aws-ecs registry.terraform.io/hashicorp/azurerm (none)
+aws-ecs registry.terraform.io/hashicorp/azurerm >= 3.116.0, < 5.0.0
+aws-ecs registry.terraform.io/hashicorp/google (none)
+aws-ecs registry.terraform.io/hashicorp/google >= 5.0.0
+aws-ecs registry.terraform.io/hashicorp/kubernetes (none)
+aws-ecs registry.terraform.io/hashicorp/kubernetes >= 2.0.0
+aws-ecs registry.terraform.io/hashicorp/kubernetes >= 2.20.0
+aws-ecs registry.terraform.io/hashicorp/random (none)
+aws-ecs registry.terraform.io/hashicorp/tls >= 4.0.0
+aws-ecs terraform.io/builtin/terraform (none)
+aws-eks-postgres registry.terraform.io/hashicorp/aws (none)
+aws-eks-postgres registry.terraform.io/hashicorp/aws >= 5.0.0
+aws-eks-postgres registry.terraform.io/hashicorp/aws ~> 5.0
+aws-eks-postgres registry.terraform.io/hashicorp/kubernetes >= 2.20.0
+aws-eks-postgres registry.terraform.io/hashicorp/random (none)
+aws-eks-postgres registry.terraform.io/hashicorp/random >= 3.0.0
+aws-eks-postgres registry.terraform.io/hashicorp/tls >= 4.0.0
+aws-eks-postgres terraform.io/builtin/terraform (none)
+azure-aci-postgres registry.terraform.io/hashicorp/azurerm (none)
+azure-aci-postgres registry.terraform.io/hashicorp/azurerm >= 3.0.0, < 5.0.0
+azure-aci-postgres registry.terraform.io/hashicorp/azurerm >= 3.116.0, < 5.0.0
+azure-aci-postgres registry.terraform.io/hashicorp/kubernetes (none)
+azure-aci-postgres registry.terraform.io/hashicorp/kubernetes >= 2.0.0
+azure-aci-postgres registry.terraform.io/hashicorp/random (none)
+azure-aci-postgres registry.terraform.io/hashicorp/random >= 3.0.0
+azure-aci-postgres terraform.io/builtin/terraform (none)
+azure-aks-postgres registry.terraform.io/hashicorp/azurerm (none)
+azure-aks-postgres registry.terraform.io/hashicorp/azurerm >= 3.0.0, < 5.0.0
+azure-aks-postgres registry.terraform.io/hashicorp/azurerm >= 3.116.0, < 5.0.0
+azure-aks-postgres registry.terraform.io/hashicorp/kubernetes (none)
+azure-aks-postgres registry.terraform.io/hashicorp/kubernetes >= 2.20.0
+azure-aks-postgres registry.terraform.io/hashicorp/random (none)
+azure-aks-postgres registry.terraform.io/hashicorp/random >= 3.0.0
+azure-aks-postgres terraform.io/builtin/terraform (none)
+azure-aks registry.terraform.io/hashicorp/aws (none)
+azure-aks registry.terraform.io/hashicorp/aws >= 5.0.0
+azure-aks registry.terraform.io/hashicorp/azurerm (none)
+azure-aks registry.terraform.io/hashicorp/azurerm >= 3.116.0, < 5.0.0
+azure-aks registry.terraform.io/hashicorp/azurerm ~> 3.0
+azure-aks registry.terraform.io/hashicorp/google (none)
+azure-aks registry.terraform.io/hashicorp/google >= 5.0.0
+azure-aks registry.terraform.io/hashicorp/kubernetes (none)
+azure-aks registry.terraform.io/hashicorp/kubernetes >= 2.0.0
+azure-aks registry.terraform.io/hashicorp/kubernetes >= 2.20.0
+azure-aks registry.terraform.io/hashicorp/kubernetes ~> 2.0
+azure-aks registry.terraform.io/hashicorp/random (none)
+azure-aks registry.terraform.io/hashicorp/tls >= 4.0.0
+azure-aks terraform.io/builtin/terraform (none)
+gcp-cloud-run-postgres registry.terraform.io/hashicorp/google (none)
+gcp-cloud-run-postgres registry.terraform.io/hashicorp/google >= 5.0.0
+gcp-cloud-run-postgres registry.terraform.io/hashicorp/kubernetes (none)
+gcp-cloud-run-postgres registry.terraform.io/hashicorp/kubernetes >= 2.0.0
+gcp-cloud-run-postgres registry.terraform.io/hashicorp/random (none)
+gcp-cloud-run-postgres registry.terraform.io/hashicorp/random >= 3.0.0
+gcp-cloud-run-postgres terraform.io/builtin/terraform (none)
+gcp-gke-postgres registry.terraform.io/hashicorp/google (none)
+gcp-gke-postgres registry.terraform.io/hashicorp/google >= 5.0.0
+gcp-gke-postgres registry.terraform.io/hashicorp/kubernetes (none)
+gcp-gke-postgres registry.terraform.io/hashicorp/kubernetes >= 2.0.0
+gcp-gke-postgres registry.terraform.io/hashicorp/kubernetes >= 2.20.0
+gcp-gke-postgres registry.terraform.io/hashicorp/random (none)
+gcp-gke-postgres registry.terraform.io/hashicorp/random >= 3.0.0
+gcp-gke-postgres terraform.io/builtin/terraform (none)
+gcp-gke registry.terraform.io/hashicorp/aws (none)
+gcp-gke registry.terraform.io/hashicorp/aws >= 5.0.0
+gcp-gke registry.terraform.io/hashicorp/azurerm (none)
+gcp-gke registry.terraform.io/hashicorp/azurerm >= 3.116.0, < 5.0.0
+gcp-gke registry.terraform.io/hashicorp/google (none)
+gcp-gke registry.terraform.io/hashicorp/google >= 5.0.0
+gcp-gke registry.terraform.io/hashicorp/google ~> 5.0
+gcp-gke registry.terraform.io/hashicorp/kubernetes (none)
+gcp-gke registry.terraform.io/hashicorp/kubernetes >= 2.0.0
+gcp-gke registry.terraform.io/hashicorp/kubernetes >= 2.20.0
+gcp-gke registry.terraform.io/hashicorp/kubernetes ~> 2.0
+gcp-gke registry.terraform.io/hashicorp/random (none)
+gcp-gke registry.terraform.io/hashicorp/tls >= 4.0.0
+gcp-gke terraform.io/builtin/terraform (none)
+kubernetes registry.terraform.io/hashicorp/aws (none)
+kubernetes registry.terraform.io/hashicorp/aws >= 5.0.0
+kubernetes registry.terraform.io/hashicorp/azurerm (none)
+kubernetes registry.terraform.io/hashicorp/azurerm >= 3.116.0, < 5.0.0
+kubernetes registry.terraform.io/hashicorp/google (none)
+kubernetes registry.terraform.io/hashicorp/google >= 5.0.0
+kubernetes registry.terraform.io/hashicorp/kubernetes (none)
+kubernetes registry.terraform.io/hashicorp/kubernetes >= 2.0.0
+kubernetes registry.terraform.io/hashicorp/kubernetes >= 2.20.0
+kubernetes registry.terraform.io/hashicorp/kubernetes ~> 2.0
+kubernetes registry.terraform.io/hashicorp/random (none)
+kubernetes registry.terraform.io/hashicorp/tls >= 4.0.0
+kubernetes terraform.io/builtin/terraform (none)

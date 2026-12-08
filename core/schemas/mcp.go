@@ -1914,7 +1914,7 @@ type MCPClientState struct {
 	CancelFunc        context.CancelFunc       `json:"-"`               // Cancel function for SSE connections (not serialized)
 	State             MCPConnectionState       // Connection state (healthy, unstable, needs_reauth, ...)
 	LastFailure       *MCPConnectionFailure    `json:"last_failure,omitempty"` // Why State is not Healthy; nil while Healthy (see MCPConnectionFailure)
-	ConnGeneration    uint64                   `json:"-"`                      // Counts connection swaps; late writers bound to an older Conn compare against it to detect staleness (not serialized)
+	ConnGeneration    uint64                   `json:"-"`                      // Counts connection and per-call credential swaps; late writers compare against it to detect staleness (not serialized)
 	LastDiscoveryHash string                   `json:"-"`                      // Content hash of the last discovery (tools, instructions, resources, prompts) the change callback fired for; gates it to genuine changes (not serialized)
 }
 

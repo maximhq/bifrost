@@ -1623,6 +1623,11 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 		return err
 	}
 	config := s.Config.ClientSettings()
+	// The auth middleware's copy of allowed_origins gates browser requests (cookie-session
+	// writes, the open management API), so it follows the record before the slower steps below.
+	if s.AuthMiddleware != nil {
+		s.AuthMiddleware.UpdateAllowedOrigins(config.AllowedOrigins)
+	}
 	if s.LogsCleaner != nil {
 		s.LogsCleaner.UpdateRetentionDays(config.LogRetentionDays)
 	}
@@ -1646,7 +1651,6 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 	// Reloading whitelisted routes from the client config
 	if s.AuthMiddleware != nil {
 		s.AuthMiddleware.UpdateWhitelistedRoutes(config.WhitelistedRoutes)
-		s.AuthMiddleware.UpdateAllowedOrigins(config.AllowedOrigins)
 		s.AuthMiddleware.UpdateTempTokenAuthEnabled(config.MCPEnableTempTokenAuth)
 	}
 	// Refresh the CORS middleware's immutable snapshot so its requests pick up the
