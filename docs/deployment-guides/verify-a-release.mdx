@@ -1,10 +1,10 @@
 ---
 title: "Verify a Release"
-description: "Check that a Bifrost container image was built and signed by the Bifrost release pipeline before you deploy it"
+description: "Check that a Bifrost container image or binary was built and signed by the Bifrost release pipeline before you deploy it"
 icon: "shield-check"
 ---
 
-Bifrost container images are signed with [Sigstore cosign](https://docs.sigstore.dev/) by the release pipeline, using the pipeline's GitHub identity (keyless signing). Every release index also carries an SBOM and a build provenance attestation for each platform.
+Bifrost container images and gateway binaries are signed with [Sigstore cosign](https://docs.sigstore.dev/) by the release pipeline, using the pipeline's GitHub identity (keyless signing). Every release index also carries an SBOM and a build provenance attestation for each platform.
 
 The first signed release is the first one published after image signing was introduced; older releases are not signed, so the version in the examples below may need to be replaced with a newer one. cosign stores each signature in the same repository, under a tag named `sha256-<index digest>.sig`, on both registries.
 
@@ -65,6 +65,34 @@ docker buildx imagetools inspect "docker.io/maximhq/bifrost:v${VERSION}" --forma
 ```
 
 The provenance names the `maximhq/bifrost` commit each platform image was built from.
+
+## Verify a gateway binary
+
+Each gateway release on `https://downloads.getmaxim.ai/bifrost/v<version>/` carries, next to the binaries and their `.sha256` files:
+
+| File | Content |
+|---|---|
+| `release-manifest.json` | product, version, and the OS, architecture, path and sha256 of every binary of the release |
+| `release-manifest.json.sigstore.json` | the cosign signature bundle of that manifest |
+
+One signature covers every binary: verify the manifest, then check your binary's sha256 against it.
+
+```bash
+VERSION=2.9.0
+BASE="https://downloads.getmaxim.ai/bifrost/v${VERSION}"
+curl -fsSLO "${BASE}/release-manifest.json"
+curl -fsSLO "${BASE}/release-manifest.json.sigstore.json"
+cosign verify-blob \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/maximhq/bifrost/.github/workflows/release-pipeline.yml@refs/heads/main \
+  --bundle release-manifest.json.sigstore.json \
+  release-manifest.json
+
+curl -fsSLO "${BASE}/linux/amd64/bifrost-http"
+grep -q "$(sha256sum bifrost-http | cut -d' ' -f1)" release-manifest.json && echo "bifrost-http matches the signed manifest"
+```
+
+For a stricter check, read the entry for your platform with `jq '.files[] | select(.path == "linux/amd64/bifrost-http") | .sha256' release-manifest.json` and compare it with the sha256 of the file. `latest/` holds the same files as the newest stable version. Releases published before binary signing was introduced have no manifest.
 
 ## When a signature is missing
 

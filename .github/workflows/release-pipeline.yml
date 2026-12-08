@@ -3594,6 +3594,20 @@ jobs:
       - name: Build executables
         run: bash ./.github/workflows/scripts/build-executables.sh "${{ needs.detect-changes.outputs.transport-version }}" "darwin/amd64 darwin/arm64 linux/amd64 windows/amd64"
 
+      # Best effort: a failure shows up as a missing signature, not a failed build.
+      - name: Collect checksums for the release manifest
+        continue-on-error: true
+        run: mkdir -p release-checksums && (cd dist && find . -name '*.sha256' -exec cp --parents {} ../release-checksums/ \;)
+
+      - name: Hand checksums to the signing job
+        continue-on-error: true
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: gateway-checksums-x86
+          path: release-checksums/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Configure R2
         env:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -3667,6 +3681,20 @@ jobs:
       - name: Build linux/arm64 binary
         run: bash ./.github/workflows/scripts/build-executables.sh "${{ needs.detect-changes.outputs.transport-version }}" "linux/arm64"
 
+      # Best effort: a failure shows up as a missing signature, not a failed build.
+      - name: Collect checksums for the release manifest
+        continue-on-error: true
+        run: mkdir -p release-checksums && (cd dist && find . -name '*.sha256' -exec cp --parents {} ../release-checksums/ \;)
+
+      - name: Hand checksums to the signing job
+        continue-on-error: true
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: gateway-checksums-arm64
+          path: release-checksums/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Configure R2
         env:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -3681,10 +3709,101 @@ jobs:
           SKIP_LATEST_UPLOAD: "true"
         run: bash ./.github/workflows/scripts/upload-to-r2.sh "transports/v${{ needs.detect-changes.outputs.transport-version }}"
 
-  # Finalize: changelog, tagging, GitHub release, R2 latest copy
-  bifrost-http-release:
-    needs: [build-binaries-x86, build-binaries-arm64, detect-changes, bifrost-http-prep]
+  # Signs the gateway binaries: a manifest of every binary's SHA-256, checked
+  # against the bytes on R2, signed with cosign and uploaded next to the
+  # binaries before the finalize job copies the version to latest/. A failure
+  # is a failed job with a missing-signature annotation and never holds the
+  # release, unless vars.REQUIRE_SIGNATURES is "true". vars.SKIP_SIGNING (a
+  # reason) skips signing.
+  sign-gateway-binaries:
+    needs: [detect-changes, build-binaries-x86, build-binaries-arm64]
     if: "always() && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success'"
+    runs-on: builder-8-32
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      signature: ${{ steps.upload.outputs.signature }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            7defe2860d5ee49a1e667e1eeea34b25.r2.cloudflarestorage.com:443
+            files.pythonhosted.org:443
+            fulcio.sigstore.dev:443
+            github.com:443
+            pypi.org:443
+            rekor.sigstore.dev:443
+            release-assets.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Download the build checksums
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: gateway-checksums-*
+          path: release-dist
+          merge-multiple: true
+
+      - name: Install cosign
+        run: ./.github/workflows/scripts/install-cosign.sh
+
+      - name: Configure R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: bash ./.github/workflows/scripts/configure-r2.sh
+
+      - name: Build the release manifest from the binaries on R2
+        id: build
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          VERSION: ${{ needs.detect-changes.outputs.transport-version }}
+        run: |
+          aws s3 cp "s3://$R2_BUCKET/bifrost/v$VERSION/" release-dist/ --recursive \
+            --exclude '*.sha256' --exclude 'release-manifest.json*' \
+            --endpoint-url "$(echo "$R2_ENDPOINT" | tr -d '[:space:]')" --profile R2 --no-progress
+          ./.github/workflows/scripts/release-manifest.sh build --product bifrost-http --version "$VERSION" \
+            --out release-manifest.json --verify-binaries release-dist
+
+      - name: Sign the release manifest
+        id: sign
+        env:
+          REQUIRE_SIGNATURES: ${{ vars.REQUIRE_SIGNATURES }}
+          SKIP_SIGNING: ${{ vars.SKIP_SIGNING }}
+        run: ./.github/workflows/scripts/release-manifest.sh sign release-manifest.json
+
+      - name: Upload the manifest next to the binaries
+        id: upload
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          REQUIRE_SIGNATURES: ${{ vars.REQUIRE_SIGNATURES }}
+          SKIP_SIGNING: ${{ vars.SKIP_SIGNING }}
+        run: |
+          ./.github/workflows/scripts/release-manifest.sh upload --manifest release-manifest.json \
+            --dest "s3://$R2_BUCKET/bifrost/v${{ needs.detect-changes.outputs.transport-version }}/"
+
+      - name: Report a missing signature
+        if: always() && steps.upload.outputs.signature != 'signed' && steps.upload.outputs.signature != 'skipped'
+        run: |
+          echo "::error title=Binaries unsigned::bifrost-http v${{ needs.detect-changes.outputs.transport-version }} is published without a signed manifest; re-run this job to sign the same binaries"
+          exit 1
+
+  # Finalize: changelog, tagging, GitHub release, R2 latest copy. It waits for
+  # the signing job so latest/ gets the manifest too, but only holds on a
+  # missing signature when vars.REQUIRE_SIGNATURES is "true".
+  bifrost-http-release:
+    needs: [build-binaries-x86, build-binaries-arm64, detect-changes, bifrost-http-prep, sign-gateway-binaries]
+    if: "always() && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success' && (vars.REQUIRE_SIGNATURES != 'true' || needs.sign-gateway-binaries.outputs.signature == 'signed')"
     runs-on: builder-8-32
     permissions:
       contents: write
