@@ -77,4 +77,4 @@ curl http://localhost:8080/v1/audio/transcriptions \
   -F model=gnani/prisma-v3.0 -F file=@question.wav -F language=hi,en
 ```
 
-Prisma v3.0 accepts `keyterms`, `topic`, `previous_text`, `speaker_names` and the styles `codemix` and `transliterate`. Use `bias_list` and `bias_score` for v2.5 word boosting. Both models support `format=transcribe`, `enable_substitution` and `substitution_map`. [Prisma file transcription](https://docs.gnani.ai/api/STT/speech-to-text)
+Prisma v3.0 accepts `keyterms`, `topic`, `previous_text`, `speaker_names` and the styles `codemix` and `transliterate`. Use `bias_list` and `bias_score` for v2.5 word boosting. Both models support `format=transcribe`, `enable_substitution` and `substitution_map`. If Prisma reaches its output limit, JSON includes the partial transcript and `"truncated": true`. Plain-text requests return an error so consumers can retry with shorter audio. [Prisma file transcription](https://docs.gnani.ai/api/STT/speech-to-text)

@@ -223,6 +223,7 @@ func (provider *GnaniProvider) Transcription(ctx *schemas.BifrostContext, key sc
 	var result struct {
 		Success    bool    `json:"success"`
 		Transcript *string `json:"transcript"`
+		Truncated  bool    `json:"truncated"`
 		Language   *string `json:"detected_language_code"`
 	}
 	if err = sonic.Unmarshal(data, &result); err != nil {
@@ -231,7 +232,10 @@ func (provider *GnaniProvider) Transcription(ctx *schemas.BifrostContext, key sc
 	if !result.Success || result.Transcript == nil {
 		return nil, providerUtils.NewBifrostOperationError("Prisma did not return a successful transcript", nil)
 	}
-	response := &schemas.BifrostTranscriptionResponse{Text: *result.Transcript, Language: result.Language, ExtraFields: schemas.BifrostResponseExtraFields{Latency: latency.Milliseconds(), ProviderResponseHeaders: headers}}
+	if result.Truncated && request.Params != nil && schemas.IsPlainTextTranscriptionFormat(request.Params.ResponseFormat) {
+		return nil, providerUtils.NewBifrostOperationError("Prisma reached its output limit; request JSON for the partial transcript or split the audio", nil)
+	}
+	response := &schemas.BifrostTranscriptionResponse{Text: *result.Transcript, Truncated: result.Truncated, Language: result.Language, ExtraFields: schemas.BifrostResponseExtraFields{Latency: latency.Milliseconds(), ProviderResponseHeaders: headers}}
 	if request.Params != nil {
 		response.ResponseFormat = request.Params.ResponseFormat
 	}
