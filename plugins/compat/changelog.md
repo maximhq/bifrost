@@ -1,2 +1,0 @@
-- feat: Fireworks Rune is treated as a native decision model
-- chore: upgraded core to v1.19.0 and framework to v1.16.0

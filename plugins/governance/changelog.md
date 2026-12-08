@@ -1,2 +1,0 @@
-- feat: relay access checks are route-aware for virtual key grants scoped to relay routes
-- chore: upgraded core to v1.19.0 and framework to v1.16.0

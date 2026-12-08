@@ -2125,6 +2125,7 @@
             "item": "Open Source",
             "icon": "rocket",
             "pages": [
+              "changelogs/v2.9.0",
               "changelogs/v2.8.0",
               {
                 "group": "November 2026",
