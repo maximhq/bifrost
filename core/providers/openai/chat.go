@@ -51,7 +51,8 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 	}
 
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
-	caps := schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, bifrostReq.Provider), capModel)
+	baseProvider := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
+	caps := schemas.ResolveModelCaps(baseProvider, capModel)
 
 	openaiReq := &OpenAIChatRequest{
 		Model:    bifrostReq.Model,
@@ -69,7 +70,7 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 	// injects extra user messages when a tool result contains images but has no following user
 	// turn. Use a separate inputAssistIdx that tracks only the assistant messages in Input so
 	// the two slices stay aligned regardless of injected messages.
-	if schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) == schemas.OpenRouter {
+	if baseProvider == schemas.OpenRouter {
 		inputAssistIdx := 0
 		for i := range openaiReq.Messages {
 			assistantMessage := openaiReq.Messages[i].OpenAIChatAssistantMessage
@@ -107,7 +108,7 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 	if bifrostReq.Params != nil {
 		openaiReq.ChatParameters = *bifrostReq.Params
 		openaiReq.ServiceTier = serviceTierForModel(caps, openaiReq.ServiceTier)
-		if openaiReq.ChatParameters.MaxCompletionTokens != nil && *openaiReq.ChatParameters.MaxCompletionTokens < MinMaxCompletionTokens {
+		if baseProvider != schemas.Gnani && openaiReq.ChatParameters.MaxCompletionTokens != nil && *openaiReq.ChatParameters.MaxCompletionTokens < MinMaxCompletionTokens {
 			openaiReq.ChatParameters.MaxCompletionTokens = schemas.Ptr(MinMaxCompletionTokens)
 		}
 		// Drop user field if it exceeds OpenAI's 64 character limit
@@ -136,7 +137,6 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		if len(openaiReq.ChatParameters.Tools) > 0 {
 			// OpenAI and Azure Chat Completions reject a root composition on every model; only
 			// their Responses API takes one, so the model's capability does not apply here.
-			baseProvider := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
 			flattenRoot := baseProvider == schemas.OpenAI || baseProvider == schemas.Azure ||
 				!caps.SupportsRootSchemaComposition(schemas.ModelSupportsRootSchemaComposition(capModel))
 			normalizedTools := make([]schemas.ChatTool, len(openaiReq.ChatParameters.Tools))

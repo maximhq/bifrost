@@ -73,6 +73,9 @@ func chatAuthHeader(key schemas.Key) map[string]string {
 
 // ChatCompletion performs a chat completion request to the Gnani API.
 func (provider *GnaniProvider) ChatCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	if request == nil || request.Model != "evon-v3.5" {
+		return nil, providerUtils.NewBifrostBadRequestError("Gnani chat requires model evon-v3.5")
+	}
 	return openai.HandleOpenAIChatCompletionRequest(
 		ctx,
 		provider.client,
@@ -92,6 +95,9 @@ func (provider *GnaniProvider) ChatCompletion(ctx *schemas.BifrostContext, key s
 
 // ChatCompletionStream performs a streaming chat completion request to the Gnani API.
 func (provider *GnaniProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if request == nil || request.Model != "evon-v3.5" {
+		return nil, providerUtils.NewBifrostBadRequestError("Gnani chat requires model evon-v3.5")
+	}
 	return openai.HandleOpenAIChatCompletionStreaming(
 		ctx,
 		provider.streamingClient,
@@ -116,10 +122,11 @@ func (provider *GnaniProvider) ChatCompletionStream(ctx *schemas.BifrostContext,
 }
 
 func (provider *GnaniProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	if err := validateStatelessResponses(request); err != nil {
+	chat, err := evonResponsesToChat(request)
+	if err != nil {
 		return nil, err
 	}
-	chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
+	chatResponse, err := provider.ChatCompletion(ctx, key, chat)
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +138,8 @@ func (provider *GnaniProvider) Responses(ctx *schemas.BifrostContext, key schema
 
 // ResponsesStream performs a streaming responses request to the Gnani API.
 func (provider *GnaniProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	if err := validateStatelessResponses(request); err != nil {
+	chat, err := evonResponsesToChat(request)
+	if err != nil {
 		return nil, err
 	}
 	ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
@@ -140,17 +148,43 @@ func (provider *GnaniProvider) ResponsesStream(ctx *schemas.BifrostContext, post
 		postHookRunner,
 		postHookSpanFinalizer,
 		key,
-		request.ToChatRequest(),
+		chat,
 	)
 }
 
-func validateStatelessResponses(request *schemas.BifrostResponsesRequest) *schemas.BifrostError {
+func evonResponsesToChat(request *schemas.BifrostResponsesRequest) (*schemas.BifrostChatRequest, *schemas.BifrostError) {
 	if request == nil {
-		return providerUtils.NewBifrostBadRequestError("responses request is required")
+		return nil, providerUtils.NewBifrostBadRequestError("responses request is required")
 	}
 	p := request.Params
 	if p != nil && (p.PreviousResponseID != nil || p.Conversation != nil || (p.Store != nil && *p.Store) || (p.Background != nil && *p.Background) || p.BackgroundOptions != nil) {
-		return providerUtils.NewBifrostBadRequestError("Evon supports stateless Responses requests only")
+		return nil, providerUtils.NewBifrostBadRequestError("Evon supports stateless Responses requests only")
 	}
-	return nil
+	chat := request.ToChatRequest()
+	if p == nil {
+		return chat, nil
+	}
+	for _, tool := range p.Tools {
+		switch tool.Type {
+		case schemas.ResponsesToolTypeFunction:
+			// ToChatRequest already converted these.
+		case schemas.ResponsesToolTypeWebSearch:
+			if opts := tool.ResponsesToolWebSearch; opts != nil && (opts.ExternalWebAccess != nil || opts.Filters != nil ||
+				len(opts.SearchContentTypes) > 0 || opts.SearchContextSize != nil || opts.UserLocation != nil ||
+				opts.MaxUses != nil || opts.Version != nil) {
+				return nil, providerUtils.NewBifrostBadRequestError("Evon web_search accepts only the tool type")
+			}
+			chat.Params.Tools = append(chat.Params.Tools, schemas.ChatTool{Type: "web_search"})
+			if p.ToolChoice != nil {
+				choice := p.ToolChoice.ToChatToolChoice()
+				if choice == nil || choice.ChatToolChoiceStr == nil || (*choice.ChatToolChoiceStr != "none" && *choice.ChatToolChoiceStr != "auto") {
+					return nil, providerUtils.NewBifrostBadRequestError("Evon web_search accepts only auto or none for tool_choice")
+				}
+				chat.Params.ToolChoice = choice
+			}
+		default:
+			return nil, providerUtils.NewBifrostBadRequestError("Evon supports function and web_search tools")
+		}
+	}
+	return chat, nil
 }

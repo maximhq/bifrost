@@ -31,7 +31,7 @@ func chatRequest() *schemas.BifrostChatRequest {
 	return &schemas.BifrostChatRequest{Provider: schemas.Gnani, Model: "evon-v3.5", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("Search for Pune.")}}}, Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: "web_search"}}, ExtraParams: map[string]any{"enable_thinking": true, "reasoning_budget": 64}}}
 }
 
-const completion = `{"id":"c1","object":"chat.completion","model":"evon-v3.5","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"पुणे [1]","reasoning":"Find the source.","web_search":{"sources":[{"id":1,"title":"Pune","url":"https://example.org/pune","snippet":"City in India"}]}}}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`
+const completion = `{"id":"c1","object":"chat.completion","model":"evon-v3.5","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"पुणे [1] आहे [1]","reasoning":"Find the source.","web_search":{"sources":[{"id":1,"title":"Pune","url":"https://example.org/pune","snippet":"City in India"}]}}}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`
 
 func TestEvonChat(t *testing.T) {
 	for _, bearer := range []bool{false, true} {
@@ -66,7 +66,9 @@ func TestEvonChat(t *testing.T) {
 			require.Equal(t, "City in India", *result.SearchResults[0].Snippet)
 			m := result.Choices[0].Message
 			require.Equal(t, "Find the source.", *m.Reasoning)
-			require.Len(t, m.Annotations, 1)
+			require.Len(t, m.Annotations, 2)
+			require.Equal(t, 13, m.Annotations[1].URLCitation.StartIndex)
+			require.Equal(t, 16, m.Annotations[1].URLCitation.EndIndex)
 			require.Equal(t, 5, m.Annotations[0].URLCitation.StartIndex)
 			require.Equal(t, 8, m.Annotations[0].URLCitation.EndIndex)
 		})
@@ -141,7 +143,7 @@ func TestEvonStreamingToolRoundTrip(t *testing.T) {
 	req.Input = append(req.Input, messages...)
 	resp, err := provider.ChatCompletion(ctx, key, req)
 	require.Nil(t, err)
-	require.Equal(t, "पुणे [1]", *resp.Choices[0].Message.Content.ContentStr)
+	require.Equal(t, "पुणे [1] आहे [1]", *resp.Choices[0].Message.Content.ContentStr)
 }
 
 func TestGnaniModelRestrictions(t *testing.T) {
@@ -166,6 +168,53 @@ func TestGnaniModelRestrictions(t *testing.T) {
 	_, err = provider.Responses(ctx, key, &schemas.BifrostResponsesRequest{Params: &schemas.ResponsesParameters{PreviousResponseID: new("previous")}})
 	require.NotNil(t, err)
 	require.Equal(t, 400, *err.StatusCode)
+}
+
+func TestEvonResponsesWebSearchAndTokenBudget(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if gjson.GetBytes(body, "tools.0.type").Str != "web_search" || gjson.GetBytes(body, "tool_choice").Str != "none" || gjson.GetBytes(body, "max_completion_tokens").Int() != 1 {
+			t.Errorf("unexpected Evon request: %s", body)
+		}
+		if gjson.GetBytes(body, "stream").Bool() {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, completion)
+	}))
+	defer server.Close()
+	p := providerFor(t, server.URL)
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req := chatRequest().ToResponsesRequest()
+	req.Params.Tools = []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}}
+	req.Params.ToolChoice = &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: new("none")}
+	req.Params.MaxOutputTokens = new(1)
+	_, bErr := p.Responses(ctx, schemas.Key{}, req)
+	require.Nil(t, bErr)
+	hooks := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return r, e
+	}
+	stream, bErr := p.ResponsesStream(ctx, hooks, nil, schemas.Key{}, req)
+	require.Nil(t, bErr)
+	for chunk := range stream {
+		require.Nil(t, chunk.BifrostError)
+	}
+	req.Params.Tools[0].ResponsesToolWebSearch = &schemas.ResponsesToolWebSearch{ExternalWebAccess: new(false)}
+	_, bErr = p.Responses(ctx, schemas.Key{}, req)
+	require.NotNil(t, bErr)
+	require.Equal(t, 400, *bErr.StatusCode)
+	wrongModel := chatRequest()
+	wrongModel.Model = "prisma-v3.0"
+	_, bErr = p.ChatCompletion(ctx, schemas.Key{}, wrongModel)
+	require.NotNil(t, bErr)
+	require.Equal(t, 400, *bErr.StatusCode)
 }
 
 func TestEvonUpstreamErrors(t *testing.T) {

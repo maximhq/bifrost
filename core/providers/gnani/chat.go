@@ -45,12 +45,18 @@ func decodeChatResponse(body []byte, response *schemas.BifrostChatResponse, requ
 			}
 			marker := "[" + strconv.FormatInt(source.Get("id").Int(), 10) + "]"
 			content := *msg.Content.ContentStr
-			if index := strings.Index(content, marker); index >= 0 {
+			offset := 0
+			for {
+				before, after, found := strings.Cut(content, marker)
+				if !found {
+					break
+				}
 				if msg.ChatAssistantMessage == nil {
 					msg.ChatAssistantMessage = &schemas.ChatAssistantMessage{}
 				}
-				start := utf8.RuneCountInString(content[:index])
+				start := offset + utf8.RuneCountInString(before)
 				msg.Annotations = append(msg.Annotations, schemas.ChatAssistantMessageAnnotation{Type: "url_citation", URLCitation: schemas.ChatAssistantMessageAnnotationCitation{URL: new(url), Title: title, StartIndex: start, EndIndex: start + len(marker)}})
+				offset, content = start+len(marker), after
 			}
 		}
 	}
