@@ -243,6 +243,20 @@ export function canForwardedCredentialOverrideAuth(auth: AgentUpstreamAuth): boo
 	return auth.type !== "token_exchange" && auth.type !== "per_user_oauth";
 }
 
+/**
+ * agentExternalBaseUrl is the base the per-user OAuth fields show ahead of the redirect
+ * URI: a2a_external_client_url when it is a URL, its reference (env.X, vault.Y) when it
+ * comes from an env or vault reference that resolved, which arrives masked, and "" when
+ * it is not set.
+ */
+export function agentExternalBaseUrl(externalURL?: SecretVar): string {
+	const value = externalURL?.value?.trim() ?? "";
+	if (!value) return "";
+	const ref = externalURL?.ref?.trim();
+	if ((externalURL?.type === "env" || externalURL?.type === "vault") && ref) return ref;
+	return /^https?:\/\//i.test(value) ? value.replace(/\/+$/, "") : "";
+}
+
 /** agentPerUserOAuthFormValues seeds the per-user OAuth form from a stored config, whose secrets arrive masked. */
 export function agentPerUserOAuthFormValues(config?: AgentPerUserOAuthConfig): AgentPerUserOAuthForm {
 	return {
@@ -350,7 +364,7 @@ export function AgentPerUserOAuthFields({
 	form: UseFormReturn<AgentPerUserOAuthForm>;
 	scopesText: string;
 	onScopesTextChange: (value: string) => void;
-	/** a2a_external_client_url, or empty when it is not set. */
+	/** agentExternalBaseUrl of a2a_external_client_url, or empty when it is not set. */
 	externalBaseUrl: string;
 	/** Warns that saving the edited block asks every caller to sign in again. */
 	showReauthWarning?: boolean;

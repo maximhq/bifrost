@@ -14,6 +14,7 @@ import {
 	AgentPerUserOAuthFields,
 	AgentTokenExchangeFields,
 	AuthFields,
+	agentExternalBaseUrl,
 	agentPerUserOAuthFormValues,
 	agentPerUserOAuthPayload,
 	agentTokenExchangeFormValues,
@@ -138,7 +139,10 @@ describe("agentTokenExchangeFormSchema", () => {
 			const whitespace = agentTokenExchangeFormSchema.safeParse(
 				agentTokenExchangeFormValues({ audience: "api://planner", client_id: blank }),
 			);
-			expect(whitespace.error?.issues.map((issue) => issue.path.join(".")), JSON.stringify(blank)).toEqual(["token_exchange.client_id"]);
+			expect(
+				whitespace.error?.issues.map((issue) => issue.path.join(".")),
+				JSON.stringify(blank),
+			).toEqual(["token_exchange.client_id"]);
 		}
 		const ssoApp = agentTokenExchangeFormValues({ audience: "api://planner", use_idp_credentials: true });
 		expect(agentTokenExchangeFormSchema.safeParse(ssoApp).success).toBe(true);
@@ -333,5 +337,22 @@ describe("AuthFields", () => {
 		const direct = helpIcons(agentTokenExchangeFormValues({ audience: "api://planner" }));
 		const idjag = helpIcons(agentTokenExchangeFormValues({ audience: "https://as.example.com", profile: "id_jag" }));
 		expect(direct - idjag).toBe(1);
+	});
+});
+
+describe("agentExternalBaseUrl", () => {
+	it("is the configured URL without a trailing slash", () => {
+		expect(agentExternalBaseUrl({ value: "https://gateway.example/", ref: "", type: "plain_text" })).toBe("https://gateway.example");
+	});
+
+	it("is the reference of an env or vault value that resolved", () => {
+		expect(agentExternalBaseUrl({ value: "http****", ref: "env.A2A_URL", type: "env" })).toBe("env.A2A_URL");
+		expect(agentExternalBaseUrl({ value: "http****", ref: "vault.gateway/url", type: "vault" })).toBe("vault.gateway/url");
+	});
+
+	it("is empty when the value is unset or does not resolve", () => {
+		expect(agentExternalBaseUrl(undefined)).toBe("");
+		expect(agentExternalBaseUrl({ value: "", ref: "", type: "plain_text" })).toBe("");
+		expect(agentExternalBaseUrl({ value: "", ref: "env.A2A_URL", type: "env" })).toBe("");
 	});
 });

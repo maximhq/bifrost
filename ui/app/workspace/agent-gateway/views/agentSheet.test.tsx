@@ -8,7 +8,7 @@ function inspected(scheme: AgentSecurityScheme): InspectAgentCardResponse {
 }
 
 describe("authForRequirement", () => {
-	it("asks each caller to sign in for an authorization-code scheme, prefilled from the card", () => {
+	it("asks each caller to sign in for an authorization-code scheme, with only the card's metadata URL so the endpoints are discovered", () => {
 		const auth = authForRequirement(
 			inspected({
 				name: "user",
@@ -24,11 +24,45 @@ describe("authForRequirement", () => {
 		expect(auth?.type).toBe("per_user_oauth");
 		expect(auth?.per_user_oauth).toEqual({
 			authorization_server_metadata_url: "https://as.example/.well-known/oauth-authorization-server",
-			authorize_url: "https://as.example/authorize",
-			token_url: "https://as.example/token",
+			authorize_url: undefined,
+			token_url: undefined,
 			scopes: ["tasks.read"],
 		});
 		expect(auth?.security_schemes).toEqual(["user"]);
+	});
+
+	it("prefills the card's endpoints for an authorization-code scheme without a metadata URL", () => {
+		const auth = authForRequirement(
+			inspected({
+				name: "user",
+				type: "oauth2",
+				flow: "authorization_code",
+				authorization_url: "https://as.example/authorize",
+				token_url: "https://as.example/token",
+			}),
+			0,
+		);
+		expect(auth?.per_user_oauth).toEqual({
+			authorization_server_metadata_url: undefined,
+			authorize_url: "https://as.example/authorize",
+			token_url: "https://as.example/token",
+			scopes: [],
+		});
+	});
+
+	it.each(["implicit", "device_code"])("cannot serve an OAuth scheme with the %s flow", (flow) => {
+		expect(
+			authForRequirement(
+				inspected({
+					name: "user",
+					type: "oauth2",
+					flow,
+					authorization_url: "https://as.example/authorize",
+					token_url: "https://as.example/token",
+				}),
+				0,
+			),
+		).toBeNull();
 	});
 
 	it("asks each caller to sign in for an OpenID Connect scheme, at its discovery document", () => {

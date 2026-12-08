@@ -49,6 +49,7 @@ import {
 	AgentTokenExchangeFields,
 	AuthFields,
 	TLSFields,
+	agentExternalBaseUrl,
 	agentPerUserOAuthFormValues,
 	agentPerUserOAuthPayload,
 	agentTokenExchangeFormValues,
@@ -84,6 +85,11 @@ function headerName(scheme: AgentSecurityScheme): string | null {
 	return null;
 }
 
+/** unsupportedOAuthFlow reports an OAuth scheme whose flow the gateway cannot run: implicit and device code. */
+function unsupportedOAuthFlow(scheme: AgentSecurityScheme): boolean {
+	return scheme.type === "oauth2" && (scheme.flow === "implicit" || scheme.flow === "device_code");
+}
+
 /** authForRequirement maps the card's security requirement at index to runtime auth, or null when Bifrost cannot serve it. */
 export function authForRequirement(result: InspectAgentCardResponse, index: number): AgentUpstreamAuth | null {
 	const names = result.security_requirements[index] ?? [];
@@ -107,16 +113,20 @@ export function authForRequirement(result: InspectAgentCardResponse, index: numb
 	if (oauthSchemes.length && headers.length) return null;
 
 	const oauthScheme = oauthSchemes[0];
+	if (oauthScheme && unsupportedOAuthFlow(oauthScheme)) return null;
 	// Callers sign in themselves for an authorization-code or OpenID Connect scheme;
 	// any other OAuth scheme is served with Bifrost's own client credentials.
 	if (oauthScheme && (oauthScheme.type === "openIdConnect" || oauthScheme.flow === "authorization_code")) {
+		// A metadata URL is seeded alone, so the gateway discovers the endpoints, the
+		// registration endpoint included, from it.
+		const metadataURL = oauthScheme.oauth2_metadata_url || oauthScheme.openid_connect_url;
 		return {
 			...emptyAuth(),
 			type: "per_user_oauth",
 			per_user_oauth: {
-				authorization_server_metadata_url: oauthScheme.oauth2_metadata_url || oauthScheme.openid_connect_url,
-				authorize_url: oauthScheme.type === "oauth2" ? oauthScheme.authorization_url : undefined,
-				token_url: oauthScheme.token_url,
+				authorization_server_metadata_url: metadataURL,
+				authorize_url: !metadataURL && oauthScheme.type === "oauth2" ? oauthScheme.authorization_url : undefined,
+				token_url: metadataURL ? undefined : oauthScheme.token_url,
 				scopes: oauthScheme.scopes ?? [],
 			},
 			security_schemes: names,
@@ -191,6 +201,7 @@ function requirementGap(result: InspectAgentCardResponse, index: number, t: TFun
 		return header ? [header] : [];
 	});
 	if (new Set(headers).size !== headers.length) return t("agentGateway.sheet.gapDuplicateHeader");
+	if (schemes.some((scheme) => scheme && unsupportedOAuthFlow(scheme))) return t("agentGateway.sheet.gapOAuthFlow");
 	return t("agentGateway.sheet.gapUnsupported");
 }
 
@@ -370,8 +381,7 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 	const { data: coreConfig } = useGetCoreConfigQuery({ fromDB: true });
 	const baseUrl = getExternalBaseUrl(coreConfig?.client_config, "a2a_external_client_url");
 	// Callers can sign in to a per_user_oauth agent only once the gateway's external URL is set.
-	const externalURL = coreConfig?.client_config?.a2a_external_client_url;
-	const externalURLConfigured = /^https?:\/\//i.test(externalURL?.value?.trim() ?? "");
+	const externalBaseUrl = agentExternalBaseUrl(coreConfig?.client_config?.a2a_external_client_url);
 	const grpc = coreConfig?.agent_gateway
 		? {
 				baseDomain: coreConfig.agent_gateway.grpc_base_domain,
@@ -711,7 +721,7 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 										form={perUserOAuthForm}
 										scopesText={perUserOAuthScopesText}
 										onScopesTextChange={setPerUserOAuthScopesText}
-										externalBaseUrl={externalURLConfigured ? baseUrl : ""}
+										externalBaseUrl={externalBaseUrl}
 										showReauthWarning={perUserOAuthEdited}
 										disabled={authLocked}
 									/>
@@ -922,7 +932,9 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 									</Select>
 									{!overridesAuthAllowed && (
 										<p className="text-muted-foreground text-xs" data-testid="agent-forward-credential-override-unavailable">
-											{t("agentGateway.sheet.overrideUnavailableTokenExchange")}
+											{runtimeAuth.type === "per_user_oauth"
+												? t("agentGateway.sheet.overrideUnavailablePerUserOAuth")
+												: t("agentGateway.sheet.overrideUnavailableTokenExchange")}
 										</p>
 									)}
 								</>
