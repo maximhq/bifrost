@@ -8869,25 +8869,10 @@ func (c *Config) liveProvider(provider schemas.ModelProvider) (*registry.Provide
 	return c.LiveStore.Collections.Providers.Get(string(provider))
 }
 
-// refreshProvider re-reads a provider and its keys from the config store into the live store.
-func (c *Config) refreshProvider(ctx context.Context, provider schemas.ModelProvider) error {
-	return c.refreshRef(ctx, "provider", livestore.Ref{Kind: livestore.KindProvider, ID: string(provider)})
-}
-
 // removeProvider drops a deleted provider and its keys from the live store without reading the
 // database.
 func (c *Config) removeProvider(ctx context.Context, provider schemas.ModelProvider) error {
 	return c.refreshRef(ctx, "provider", livestore.Ref{Kind: livestore.KindProvider, ID: string(provider), Remove: true})
-}
-
-// liveProviderKey returns a provider's key record from the live store, absent when the key belongs
-// to another provider.
-func (c *Config) liveProviderKey(provider schemas.ModelProvider, keyID string) (*registry.ProviderKey, bool) {
-	rec, ok := c.LiveStore.Collections.ProviderKeys.Get(keyID)
-	if !ok || rec.Provider != provider {
-		return nil, false
-	}
-	return rec, true
 }
 
 // refreshRef brings one record a write just changed into the live store through RefreshLiveStore;
@@ -9903,81 +9888,6 @@ func (c *Config) FindPluginByName(name string) (schemas.BasePlugin, error) {
 	return FindPluginAs[schemas.BasePlugin](c, name)
 }
 
-// AddProvider writes a new provider's configuration to the config store, then refreshes the live
-// store from the row written. It writes no keys: a provider starts with none, and AddProviderKey
-// adds them. Building the provider's instance is left to the caller's reload.
-func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
-	if c.IsProviderConfigured(provider) {
-		return fmt.Errorf("provider %s: %w", provider, ErrAlreadyExists)
-	}
-	// Validate CustomProviderConfig if present
-	if err := ValidateCustomProvider(config, provider); err != nil {
-		return err
-	}
-	if c.ConfigStore == nil {
-		return ErrNoConfigStore
-	}
-	if err := c.ConfigStore.AddProvider(ctx, provider, config); err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			return ErrNotFound
-		}
-		// A provider in the database but not in memory (e.g., from a previous failed attempt) is
-		// refreshed into memory, and ErrAlreadyExists lets the caller proceed with an update.
-		if errors.Is(err, configstore.ErrAlreadyExists) {
-			if refreshErr := c.refreshProvider(ctx, provider); refreshErr != nil {
-				// This call wrote nothing, so a failed read of the stored row is a plain failed
-				// add, not a saved-not-applied one.
-				return errors.New(refreshErr.Error())
-			}
-			logger.Info("provider %s already exists in DB, synced to memory", provider)
-			return fmt.Errorf("provider/provider key name %s: %w", provider, ErrAlreadyExists)
-		}
-		return fmt.Errorf("failed to update provider config in store: %w", err)
-	}
-	if err := c.refreshProvider(ctx, provider); err != nil {
-		return &SavedNotAppliedError{Err: err}
-	}
-	logger.Info("added provider: %s", provider)
-	return nil
-}
-
-// UpdateProviderConfig writes a provider's settings to the config store, refreshes the live store
-// from the rows written, and rebuilds the provider's instance. If the rebuild fails, the error is
-// returned and the record still matches the database: the old instance serves until the next
-// successful rebuild.
-//
-// Only settings are written: the key rows, the config hash (the config.json hash a restart
-// compares, which keeps an operator's edits from being overwritten by the file) and the status
-// stay as stored. Keys are managed by their own writes, so a settings save
-// never brings back a deleted key or drops an added one, wherever that key write ran.
-func (c *Config) UpdateProviderConfig(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
-	existing, exists := c.liveProvider(provider)
-	if !exists {
-		return ErrNotFound
-	}
-	// Validate CustomProviderConfig if present, ensuring immutable fields are not changed
-	if err := ValidateCustomProviderUpdate(config, existing.Config, provider); err != nil {
-		return err
-	}
-	if c.ConfigStore == nil {
-		return ErrNoConfigStore
-	}
-	if err := c.ConfigStore.UpdateProvider(ctx, provider, config); err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			return ErrNotFound
-		}
-		return fmt.Errorf("failed to update provider config in store: %w", err)
-	}
-	if err := c.refreshProvider(ctx, provider); err != nil {
-		return &SavedNotAppliedError{Err: err}
-	}
-	if err := c.client.ReloadProvider(provider); err != nil {
-		return &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)}
-	}
-	logger.Info("Updated configuration for provider: %s", provider)
-	return nil
-}
-
 // GetProviderKeys returns a copy of provider's keys in creation order, nil when it has none. A caller
 // may change the copy; the request path reads LiveStore.Views.ProviderKeyLists directly for the
 // shared slice instead.
@@ -9987,105 +9897,6 @@ func (c *Config) GetProviderKeys(provider schemas.ModelProvider) []schemas.Key {
 		return nil
 	}
 	return append([]schemas.Key(nil), (*list)...)
-}
-
-// AddProviderKey writes a new key for an existing provider to the config store, re-reads that key
-// into the live store, and rebuilds the provider's instance. The re-read takes the key as stored,
-// so a vault deployment holds the vault reference rather than the plaintext it was given.
-func (c *Config) AddProviderKey(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error {
-	if !c.IsProviderConfigured(provider) {
-		return ErrNotFound
-	}
-	if key.ID == "" {
-		key.ID = uuid.NewString()
-	}
-	if c.ConfigStore == nil {
-		return ErrNoConfigStore
-	}
-	if err := c.ConfigStore.CreateProviderKey(ctx, provider, key); err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			return ErrNotFound
-		}
-		if errors.Is(err, configstore.ErrAlreadyExists) {
-			// Wrap rather than discard: parseGormError's message names the
-			// constraint that actually fired (key name vs. key ID), which a bare
-			// ErrAlreadyExists would otherwise erase from the warn log below.
-			return fmt.Errorf("%w: %w", ErrAlreadyExists, err)
-		}
-		return fmt.Errorf("failed to create provider key in store: %w", err)
-	}
-	if err := c.refreshRef(ctx, "provider key", livestore.Ref{Kind: livestore.KindProviderKey, ID: key.ID}); err != nil {
-		return &SavedNotAppliedError{Err: err}
-	}
-	if err := c.client.ReloadProvider(provider); err != nil {
-		return &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)}
-	}
-	logger.Info("Added key %s to provider: %s", key.ID, provider)
-	return nil
-}
-
-// UpdateProviderKey writes one key of an existing provider to the config store, re-reads that key
-// into the live store, and rebuilds the provider's instance. The re-read takes the key as stored,
-// so a vault deployment holds the vault reference rather than the plaintext it was given.
-func (c *Config) UpdateProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, key schemas.Key) error {
-	if _, ok := c.liveProviderKey(provider, keyID); !ok {
-		return ErrNotFound
-	}
-	key.ID = keyID
-	if c.ConfigStore == nil {
-		return ErrNoConfigStore
-	}
-	if err := c.ConfigStore.UpdateProviderKey(ctx, provider, keyID, key); err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			return ErrNotFound
-		}
-		if errors.Is(err, configstore.ErrAlreadyExists) {
-			// Wrap rather than discard: parseGormError's message names the
-			// constraint that actually fired (key name vs. key ID), which a bare
-			// ErrAlreadyExists would otherwise erase from the warn log below.
-			return fmt.Errorf("%w: %w", ErrAlreadyExists, err)
-		}
-		return fmt.Errorf("failed to update provider key in store: %w", err)
-	}
-	if err := c.refreshRef(ctx, "provider key", livestore.Ref{Kind: livestore.KindProviderKey, ID: keyID}); err != nil {
-		return &SavedNotAppliedError{Err: err}
-	}
-	if err := c.client.ReloadProvider(provider); err != nil {
-		return &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)}
-	}
-	logger.Info("Updated key %s for provider: %s", keyID, provider)
-	return nil
-}
-
-// RemoveProviderKey deletes one key of an existing provider from the config store and makes memory
-// and the runtime follow: the key's record is dropped without reading the database, and the virtual
-// keys whose grants named the key are re-read in the same refresh (the live store follows the key's
-// links), then the provider's instance is rebuilt. A key memory does not hold, or whose row is
-// already gone, answers ErrNotFound and leaves memory as it is. Once the delete has committed, a
-// failed re-read or rebuild is a *SavedNotAppliedError; the key's removal stands either way, so the
-// instance is rebuilt without the key even when the re-read failed.
-func (c *Config) RemoveProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
-	if _, ok := c.liveProviderKey(provider, keyID); !ok {
-		return ErrNotFound
-	}
-	if c.ConfigStore == nil {
-		return ErrNoConfigStore
-	}
-	if err := c.ConfigStore.DeleteProviderKey(ctx, provider, keyID); err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			return ErrNotFound
-		}
-		return fmt.Errorf("failed to delete provider key from store: %w", err)
-	}
-	followErr := c.refreshRef(ctx, "provider key", livestore.Ref{Kind: livestore.KindProviderKey, ID: keyID, Remove: true})
-	if err := c.client.ReloadProvider(provider); err != nil {
-		followErr = errors.Join(followErr, &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)})
-	}
-	if followErr != nil {
-		return followErr
-	}
-	logger.Info("Removed key %s from provider: %s", keyID, provider)
-	return nil
 }
 
 // RemoveProvider deletes a provider and its keys from the config store and drops it from the live
@@ -10243,69 +10054,6 @@ func (c *Config) RemoveMCPClient(ctx context.Context, id string) error {
 		}
 	}
 	return errors.Join(stopErr, c.removeMCPClient(ctx, id))
-}
-
-// DisableMCPClient persists disabled=true to the DB, re-reads the row into the
-// live store, and shuts down the client's connection, health monitor, and tool
-// syncer at runtime.
-func (c *Config) DisableMCPClient(ctx context.Context, id string) error {
-	if c.client == nil {
-		return fmt.Errorf("bifrost client not set")
-	}
-
-	if c.ConfigStore == nil {
-		return fmt.Errorf("config store not set")
-	}
-
-	dbClient, err := c.ConfigStore.GetMCPClientByID(ctx, id)
-	if err != nil {
-		return fmt.Errorf("MCP client '%s' not found: %w", id, err)
-	}
-	wasDisabled := dbClient.Disabled
-	dbClient.Disabled = true
-	if err := c.ConfigStore.UpdateMCPClientConfig(ctx, id, dbClient); err != nil {
-		return fmt.Errorf("failed to persist disabled state: %w", err)
-	}
-	if err := c.refreshMCPClient(ctx, id); err != nil {
-		return err
-	}
-	if err := c.client.ReloadMCPClient(ctx, id); err != nil {
-		// The runtime keeps the client as it was, so the row and the live store go back to the flag
-		// the row held before: a client that was already disabled stays disabled.
-		dbClient.Disabled = wasDisabled
-		if rollbackErr := c.ConfigStore.UpdateMCPClientConfig(ctx, id, dbClient); rollbackErr != nil {
-			logger.Error("failed to restore MCP client %s to disabled=%t after disabling it failed: %v", id, wasDisabled, rollbackErr)
-		} else if refreshErr := c.refreshMCPClient(ctx, id); refreshErr != nil {
-			logger.Error("failed to load MCP client %s after restoring it to disabled=%t: %v", id, wasDisabled, refreshErr)
-		}
-		return fmt.Errorf("failed to disable MCP client: %w", err)
-	}
-	return nil
-}
-
-// EnableMCPClient persists disabled=false to the DB, re-reads the row into the
-// live store, and reconnects the client at runtime, restarting its health
-// monitor and tool syncer.
-func (c *Config) EnableMCPClient(ctx context.Context, id string) error {
-	if c.client == nil {
-		return fmt.Errorf("bifrost client not set")
-	}
-	if c.ConfigStore == nil {
-		return fmt.Errorf("config store not set")
-	}
-
-	dbClient, err := c.ConfigStore.GetMCPClientByID(ctx, id)
-	if err != nil {
-		return fmt.Errorf("MCP client '%s' not found: %w", id, err)
-	}
-	dbClient.Disabled = false
-	if err := c.ConfigStore.UpdateMCPClientConfig(ctx, id, dbClient); err != nil {
-		return fmt.Errorf("failed to persist enabled state: %w", err)
-	}
-	if err := c.refreshMCPClient(ctx, id); err != nil {
-		return err
-	}
-	return c.client.ReloadMCPClient(ctx, id)
 }
 
 // RedactMCPClientConfig creates a redacted copy of a MCPClientConfig configuration.

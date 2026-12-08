@@ -72,6 +72,14 @@ func (m *openAPIRecordingManager) loadRow(ctx context.Context, id string) error 
 	return m.live.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}})
 }
 
+// ReloadMCPClient re-reads the client's row into the live store when one is set, as the server does.
+func (m *openAPIRecordingManager) ReloadMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	if m.live == nil {
+		return nil
+	}
+	return lib.RefreshLiveStore(ctx, m.live, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}}, opts...)
+}
+
 // RefreshMCPClientTools records the client whose tools were refreshed.
 func (m *openAPIRecordingManager) RefreshMCPClientTools(_ context.Context, id string) (int, error) {
 	m.refreshed = append(m.refreshed, id)

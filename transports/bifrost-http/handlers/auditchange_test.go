@@ -16,9 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
-	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -85,7 +83,7 @@ func newAuditVKHandler(t *testing.T) (*GovernanceHandler, configstore.ConfigStor
 	if err := store.CreateCustomer(context.Background(), &configstoreTables.TableCustomer{ID: "cust-audit", Name: "Audit Customer"}); err != nil {
 		t.Fatalf("create customer: %v", err)
 	}
-	return &GovernanceHandler{configStore: store, manager: auditTestGovernanceManager{&budgetOverrideTestGovernanceManager{store: store}}}, store
+	return &GovernanceHandler{configStore: store, manager: auditTestGovernanceManager{&budgetOverrideTestGovernanceManager{}}}, store
 }
 
 // createAuditVK creates a customer-owned VK through the handler and returns its id and plaintext value.
@@ -168,9 +166,9 @@ type reloadFailingAuditGovernanceManager struct {
 }
 
 // ReloadVirtualKey fails after the test sets failReload, as a lost in-memory reload would.
-func (m reloadFailingAuditGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
+func (m reloadFailingAuditGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if *m.failReload {
-		return nil, errors.New("reload failed")
+		return errors.New("reload failed")
 	}
 	return m.auditTestGovernanceManager.ReloadVirtualKey(ctx, id, opts...)
 }
@@ -243,7 +241,7 @@ func TestAuditChange_ProviderKeyUpdate(t *testing.T) {
 	const storedValue = "sk-stored-audit-raw-0123456789abcdef"
 	const newValue = "sk-updated-audit-raw-fedcba9876543210"
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI: {},
 		}, map[schemas.ModelProvider][]schemas.Key{
@@ -255,7 +253,7 @@ func TestAuditChange_ProviderKeyUpdate(t *testing.T) {
 			}},
 		}),
 		manager: &mockProviderManager{},
-	}
+	})
 	attachBifrostClient(t, h.config)
 
 	ctx := newTestRequestCtx(`{"name":"openai-key","value":"` + newValue + `","weight":2}`)
@@ -595,27 +593,20 @@ func TestAuditChange_ProxyURLPasswordMaskedWhenURLDoesNotParse(t *testing.T) {
 	}
 }
 
-// commitPointTestManager reads reloads from the real store and fails the method named in fail.
+// commitPointTestManager fails the method named in fail and reloads nothing otherwise.
 type commitPointTestManager struct {
 	pricingOverrideTestGovernanceManager
-	store configstore.ConfigStore
-	fail  string
+	fail string
 }
 
 var errCommitPointInjected = errors.New("injected failure after commit")
 
-// commitPointReloadedAt marks a row returned by a commitPointTestManager reload, so a test can tell it from the commit-time row.
-var commitPointReloadedAt = time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
-
-func (m *commitPointTestManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
+// ReloadVirtualKey fails when told to.
+func (m *commitPointTestManager) ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) error {
 	if m.fail == "ReloadVirtualKey" {
-		return nil, errCommitPointInjected
+		return errCommitPointInjected
 	}
-	vk, err := m.store.GetVirtualKey(ctx, id)
-	if err == nil && vk != nil {
-		vk.UpdatedAt = commitPointReloadedAt
-	}
-	return vk, err
+	return nil
 }
 
 // RemoveVirtualKey does nothing.
@@ -631,37 +622,28 @@ func (m *commitPointTestManager) RemoveModelConfig(context.Context, string) erro
 	return nil
 }
 
-func (m *commitPointTestManager) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
+// ReloadTeam fails when told to.
+func (m *commitPointTestManager) ReloadTeam(context.Context, string, ...livestore.RefreshOption) error {
 	if m.fail == "ReloadTeam" {
-		return nil, errCommitPointInjected
+		return errCommitPointInjected
 	}
-	team, err := m.store.GetTeam(ctx, id)
-	if err == nil && team != nil {
-		team.UpdatedAt = commitPointReloadedAt
-	}
-	return team, err
+	return nil
 }
 
-func (m *commitPointTestManager) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
+// ReloadCustomer fails when told to.
+func (m *commitPointTestManager) ReloadCustomer(context.Context, string, ...livestore.RefreshOption) error {
 	if m.fail == "ReloadCustomer" {
-		return nil, errCommitPointInjected
+		return errCommitPointInjected
 	}
-	customer, err := m.store.GetCustomer(ctx, id)
-	if err == nil && customer != nil {
-		customer.UpdatedAt = commitPointReloadedAt
-	}
-	return customer, err
+	return nil
 }
 
-func (m *commitPointTestManager) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
+// ReloadModelConfig fails when told to.
+func (m *commitPointTestManager) ReloadModelConfig(context.Context, string, ...livestore.RefreshOption) error {
 	if m.fail == "ReloadModelConfig" {
-		return nil, errCommitPointInjected
+		return errCommitPointInjected
 	}
-	mc, err := m.store.GetModelConfigByID(ctx, id)
-	if err == nil && mc != nil {
-		mc.UpdatedAt = commitPointReloadedAt
-	}
-	return mc, err
+	return nil
 }
 
 func (m *commitPointTestManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
@@ -748,7 +730,7 @@ func newCommitPointGovernanceHandler(t *testing.T) (*GovernanceHandler, *commitP
 	if err := store.CreateCustomer(context.Background(), &configstoreTables.TableCustomer{ID: "cust-audit", Name: "Audit Customer"}); err != nil {
 		t.Fatalf("create customer: %v", err)
 	}
-	manager := &commitPointTestManager{store: store}
+	manager := &commitPointTestManager{}
 	return &GovernanceHandler{configStore: store, manager: manager}, manager, store
 }
 
@@ -810,7 +792,7 @@ func TestCommitPoint_TeamUpdate(t *testing.T) {
 		fail   string
 		status int
 	}{
-		{"success records the reloaded row", "", fasthttp.StatusOK},
+		{"success records the row as stored", "", fasthttp.StatusOK},
 		{"reload failure still records the write", "ReloadTeam", fasthttp.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -837,7 +819,7 @@ func TestCommitPoint_CustomerUpdate(t *testing.T) {
 		fail   string
 		status int
 	}{
-		{"success records the reloaded row", "", fasthttp.StatusOK},
+		{"success records the row as stored", "", fasthttp.StatusOK},
 		{"reload failure still records the write", "ReloadCustomer", fasthttp.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -856,9 +838,9 @@ func TestCommitPoint_CustomerUpdate(t *testing.T) {
 }
 
 // TestCommitPoint_GovernanceCreates pins both halves of a create's audit event: a successful
-// create records the reloaded row (stamped with reloadedAt by the test manager), and a create
-// whose reload fails still records the committed row together with the child rows saved in
-// the same transaction, such as its rate limit.
+// create records the row as stored, which it reads after the reload, and a create whose reload
+// fails still records the committed row; both carry the child rows saved in the same
+// transaction, such as its rate limit.
 func TestCommitPoint_GovernanceCreates(t *testing.T) {
 	const rateLimit = `"rate_limit":{"request_max_limit":7,"request_reset_duration":"1m"}`
 	for _, tc := range []struct {
@@ -903,10 +885,6 @@ func TestCommitPoint_GovernanceCreates(t *testing.T) {
 				if err := json.Unmarshal(change.After, &after); err != nil {
 					t.Fatalf("decode after %s: %v", change.After, err)
 				}
-				reloaded := after["updated_at"] == commitPointReloadedAt.Format(time.RFC3339Nano)
-				if reloaded == fail {
-					t.Fatalf("after snapshot reloaded=%v, want %v (after=%s)", reloaded, !fail, change.After)
-				}
 				if !tc.childRows {
 					return
 				}
@@ -930,7 +908,7 @@ func TestCommitPoint_ModelConfigUpdate(t *testing.T) {
 		fail   string
 		status int
 	}{
-		{"success records the reloaded row", "", fasthttp.StatusOK},
+		{"success records the row as stored", "", fasthttp.StatusOK},
 		{"reload failure still records the write", "ReloadModelConfig", fasthttp.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1128,11 +1106,11 @@ func newKeyReadBackFailingHandler(t *testing.T, keys ...schemas.Key) (*ProviderH
 	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: keys})
 	attachBifrostClient(t, cfg)
 	store := cfg.ConfigStore
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		configStore: &keyReadBackFailingStore{ConfigStore: store},
 		config:      cfg,
 		manager:     &mockProviderManager{},
-	}
+	})
 	return h, store
 }
 
@@ -1230,13 +1208,13 @@ func TestCommitPoint_DeleteProvider(t *testing.T) {
 			}
 			cfg.ConfigStore = &providerDeleteFailStore{ConfigStore: cfg.ConfigStore, failDelete: tc.failDelete}
 			removed := 0
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config: cfg,
 				manager: &mockProviderManager{remove: func(context.Context, schemas.ModelProvider) error {
 					removed++
 					return tc.removeErr
 				}},
-			}
+			})
 			ctx := newTestRequestCtx("")
 			ctx.Request.Header.SetMethod(fasthttp.MethodDelete)
 			ctx.SetUserValue("provider", string(schemas.OpenAI))
@@ -1529,11 +1507,11 @@ func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
 			cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 			store := &providerDeleteFailStore{ConfigStore: cfg.ConfigStore, failDelete: tc.failDelete, deleteErr: tc.deleteErr}
 			cfg.ConfigStore = store
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config:  cfg,
 				client:  newProviderTestClient(t, cfg),
 				manager: &mockProviderManager{reloadErr: errCommitPointInjected},
-			}
+			})
 			ctx := newTestRequestCtx(string(commitPointProviderBody(t)))
 			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
 			h.addProvider(ctx)
@@ -1562,10 +1540,10 @@ func TestCommitPoint_ProviderCreateKeepsTheRowWhenOnlyTheReloadFails(t *testing.
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config:  cfg,
 		manager: &mockProviderManager{reloadErr: &lib.SavedNotAppliedError{Err: errCommitPointInjected}},
-	}
+	})
 	ctx := newTestRequestCtx(string(commitPointProviderBody(t)))
 	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
 	h.addProvider(ctx)
@@ -1602,7 +1580,7 @@ func requireCreatedProviderRecorded(t *testing.T, ctx *fasthttp.RequestCtx, cfg 
 
 func TestCommitPoint_ProviderCreateRefreshFailure(t *testing.T) {
 	cfg := newProviderRefreshFailingConfig(t)
-	h := &ProviderHandler{config: cfg, manager: &mockProviderManager{}}
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
 	ctx := newTestRequestCtx(string(commitPointProviderBody(t)))
 	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
 	h.addProvider(ctx)
@@ -1612,7 +1590,7 @@ func TestCommitPoint_ProviderCreateRefreshFailure(t *testing.T) {
 
 func TestCommitPoint_ProviderUpsertRefreshFailure(t *testing.T) {
 	cfg := newProviderRefreshFailingConfig(t)
-	h := &ProviderHandler{config: cfg, manager: &mockProviderManager{}}
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
 	body := strings.Replace(string(commitPointProviderBody(t)), "{", `{"concurrency_and_buffer_size":{"concurrency":1,"buffer_size":10},`, 1)
 	ctx := newTestRequestCtx(body)
 	ctx.Request.Header.SetMethod(fasthttp.MethodPut)
@@ -1627,13 +1605,16 @@ func TestCommitPoint_ProviderUpsertUpdateRejectedAfterAdd(t *testing.T) {
 	lib.SetLogger(&mockLogger{})
 	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	cfg.ConfigStore = providerUpdateRejectingStore{ConfigStore: cfg.ConfigStore}
-	h := &ProviderHandler{config: cfg, manager: &mockProviderManager{}}
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
 	body := strings.Replace(string(commitPointProviderBody(t)), "{", `{"concurrency_and_buffer_size":{"concurrency":1,"buffer_size":10},`, 1)
 	ctx := newTestRequestCtx(body)
 	ctx.Request.Header.SetMethod(fasthttp.MethodPut)
 	ctx.SetUserValue("provider", "audit-openai")
 	h.updateProvider(ctx)
 	requireCreatedProviderRecorded(t, ctx, cfg)
+	if !cfg.IsProviderConfigured("audit-openai") {
+		t.Fatal("memory must follow the committed add although the update was rejected")
+	}
 }
 
 // providerUpdateRejectingStore refuses the provider update write.
@@ -1650,10 +1631,10 @@ func TestCommitPoint_ProviderUpdateRejectedWriteRecordsNothing(t *testing.T) {
 	lib.SetLogger(&mockLogger{})
 	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	store := cfg.ConfigStore
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config:  cfg,
 		manager: &mockProviderManager{},
-	}
+	})
 	addCtx := newTestRequestCtx(string(commitPointProviderBody(t)))
 	addCtx.Request.Header.SetMethod(fasthttp.MethodPost)
 	h.addProvider(addCtx)
@@ -1685,25 +1666,18 @@ func TestCommitPoint_ProviderUpdateRecordedWhenRuntimeRebuildFails(t *testing.T)
 	lib.SetLogger(&mockLogger{})
 	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	store := cfg.ConfigStore
-	h := &ProviderHandler{
+	manager := &mockProviderManager{}
+	h := withLiveProviders(&ProviderHandler{
 		config:  cfg,
-		manager: &mockProviderManager{},
-	}
+		manager: manager,
+	})
 	addCtx := newTestRequestCtx(string(commitPointProviderBody(t)))
 	addCtx.Request.Header.SetMethod(fasthttp.MethodPost)
 	h.addProvider(addCtx)
 	requireStatus(t, addCtx, fasthttp.StatusOK)
 
-	// A client that is shutting down refuses ReloadProvider, which runs after the store write.
-	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: lib.NewBaseAccount(cfg),
-		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
-	})
-	if err != nil {
-		t.Fatalf("init client: %v", err)
-	}
-	client.Shutdown()
-	cfg.SetBifrostClient(client)
+	// The manager's rebuild of the provider's instance fails once the update is stored.
+	manager.reloadErr = &lib.SavedNotAppliedError{Err: errCommitPointInjected}
 
 	ctx := newTestRequestCtx(`{"concurrency_and_buffer_size":{"concurrency":3,"buffer_size":6},"custom_provider_config":{"base_provider_type":"openai","is_key_less":true},"proxy_config":{"type":"http","url":"http://proxy.internal:3128","username":"proxy-user","password":"` + commitPointProxySecret + `"}}`)
 	ctx.Request.Header.SetMethod(fasthttp.MethodPut)

@@ -173,7 +173,13 @@ func (c *recordingCredentialCache) EvictMCPPerUserDiscoveryCacheByMCPClient(_ co
 // recordingMCPManager embeds the interface for the same reason.
 type recordingMCPManager struct {
 	MCPManager
+	config        *lib.Config // the handler's config, whose live store a client row reload refreshes
 	closedClients []string
+}
+
+// ReloadMCPClient re-reads the client's row into the handler's live store, as the server does.
+func (m *recordingMCPManager) ReloadMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	return lib.RefreshLiveStore(ctx, m.config.LiveStore, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}}, opts...)
 }
 
 func (m *recordingMCPManager) CloseAndMarkNeedsReauth(_ context.Context, id string) error {
@@ -246,8 +252,8 @@ func newReregisterFixture(t *testing.T) *reregisterFixture {
 	}, nil))
 
 	cache := &recordingCredentialCache{}
-	manager := &recordingMCPManager{}
 	cfg := libtest.WithSettings(t, &lib.Config{ConfigStore: store, OAuthProvider: provider}, libtest.Settings{Client: &configstore.ClientConfig{}})
+	manager := &recordingMCPManager{config: cfg}
 	return &reregisterFixture{
 		handler:            &MCPHandler{store: cfg, manager: withEvictions(manager, cache), governanceManager: pricingOverrideTestGovernanceManager{}},
 		store:              store,
@@ -3210,6 +3216,7 @@ func TestGetMCPClients_APerUserDiscoveryClientListsTheToolNamesItsCallersSee(t *
 // handed over as tools or as a config recording the verification.
 type verificationRecorder struct {
 	MCPManager
+	live      *livestore.Store // the handler's live store, which a client row reload refreshes
 	mu        sync.Mutex
 	toolsSet  []string
 	verified  []string
@@ -3249,6 +3256,11 @@ func (r *verificationRecorder) AddMCPClient(_ context.Context, config *schemas.M
 }
 
 func (r *verificationRecorder) RequiresPerCallConnection(*schemas.MCPClientConfig) bool { return true }
+
+// ReloadMCPClient re-reads the client's row into the handler's live store, as the server does.
+func (r *verificationRecorder) ReloadMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	return lib.RefreshLiveStore(ctx, r.live, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}}, opts...)
+}
 
 func (r *verificationRecorder) SetClientDiscovery(clientID string, _ *schemas.MCPDiscovery) {
 	r.mu.Lock()
@@ -3291,8 +3303,8 @@ func (recordFailingStore) ClearMCPClientPendingVerification(context.Context, str
 
 // newVerificationHandler returns an MCP handler over a real store, with the
 // providers the verification routes use and runtime as its engine. Its live
-// store is loaded from that store's database, as at boot, so the handler's
-// refreshes after a write read the row back.
+// store is loaded from that store's database, as at boot, so the reloads after
+// a write read the row back.
 func newVerificationHandler(t *testing.T, runtime *bifrost.Bifrost) (*MCPHandler, *verificationRecorder) {
 	t.Helper()
 	SetLogger(&mockLogger{})
@@ -3306,7 +3318,7 @@ func newVerificationHandler(t *testing.T, runtime *bifrost.Bifrost) (*MCPHandler
 	t.Cleanup(tokens.Close)
 	provider.SetTokenExchangeIdPResolver(exchangeIdP{tokenEndpoint: tokens.URL})
 	cfg := libtest.FromStore(t, libtest.WithSettings(t, &lib.Config{ConfigStore: store, MCPConfig: &schemas.MCPConfig{}, OAuthProvider: provider, MCPHeadersProvider: newTestHeadersProvider(t, store, logger), MCPPerUserDiscoveryStore: newTestPerUserDiscovery(t, store, logger)}, libtest.Settings{Client: &configstore.ClientConfig{}}))
-	recorder := &verificationRecorder{}
+	recorder := &verificationRecorder{live: cfg.LiveStore}
 	h := &MCPHandler{store: cfg, manager: withEvictions(recorder, &evictionLog{}), client: runtime, governanceManager: pricingOverrideTestGovernanceManager{}}
 	oauthHandler, err := NewOAuthHandler(provider, cfg, recorder)
 	require.NoError(t, err)
@@ -4240,7 +4252,7 @@ func TestCompleteMCPClientOAuth_AnAdminRepairNotReloadedStillHandsTheRuntimeItsD
 			require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
 				ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
 			}))
-			require.NoError(t, h.refreshMCPClientRow(ctx, "client-wiki"))
+			require.NoError(t, h.manager.ReloadMCPClient(ctx, "client-wiki"))
 			previous := findMCPClientConfig(h.store, "client-wiki")
 			require.NotNil(t, previous)
 			readsFail := &atomic.Bool{}

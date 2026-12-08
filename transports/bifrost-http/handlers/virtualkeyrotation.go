@@ -51,11 +51,12 @@ func (r *VirtualKeyRotator) VKRotationCooldown(ctx context.Context) time.Duratio
 // RotateVirtualKey generates a fresh value for the virtual key, applies the
 // cooldown rules (the retired value stays valid until now+cooldown, or is
 // dropped immediately when no cooldown is configured), persists the change,
-// reloads in-memory governance and hydrates VK-scoped model-config governance
-// onto the returned row. When the reload fails after the commit it returns the
-// written key with a *lib.SavedNotAppliedError, so the caller can still hand out
-// the new value. Callers passing a background context run unscoped by
-// DAC, which is intended for system-initiated rotation.
+// reloads in-memory governance, then reads the key back (the written key when
+// that read fails) and hydrates VK-scoped model-config governance onto it. When
+// the reload fails after the commit it returns the written key with a
+// *lib.SavedNotAppliedError, so the caller can still hand out the new value.
+// Callers passing a background context run unscoped by DAC, which is intended
+// for system-initiated rotation.
 func (r *VirtualKeyRotator) RotateVirtualKey(ctx context.Context, vkID string) (*configstoreTables.TableVirtualKey, error) {
 	vk, err := r.configStore.GetVirtualKey(ctx, vkID)
 	if err != nil {
@@ -103,11 +104,16 @@ func (r *VirtualKeyRotator) RotateVirtualKey(ctx context.Context, vkID string) (
 		logger.Debug(oauth2TokenLogPrefix+" event=family.revoked at=%s reason=virtual_key_rotated virtual_key_id=%s revoked_rows=%d",
 			time.Now().UTC().Format(time.RFC3339Nano), vk.ID, revokedGrants)
 	}
-	preloadedVk, err := r.governanceManager.ReloadVirtualKey(ctx, vk.ID)
-	if err != nil {
+	if err := r.governanceManager.ReloadVirtualKey(ctx, vk.ID); err != nil {
 		vk.Value = newValue // saving encrypted the value in place
 		hydrateVKGovernanceFromStore(ctx, r.configStore, vk)
 		return vk, &lib.SavedNotAppliedError{Err: fmt.Errorf("virtual key rotated in database but failed to reload in-memory state: %w", err)}
+	}
+	preloadedVk, err := r.configStore.GetVirtualKey(ctx, vk.ID)
+	if err != nil {
+		logger.Error("failed to load relationships for rotated VK: %v", err)
+		vk.Value = newValue // saving encrypted the value in place
+		preloadedVk = vk
 	}
 	hydrateVKGovernanceFromStore(ctx, r.configStore, preloadedVk)
 	return preloadedVk, nil

@@ -29,36 +29,6 @@ type ListProviderKeysResponse struct {
 	Total int           `json:"total"`
 }
 
-// complexitySemanticRearmer is implemented by the governance plugin. Kept as a
-// local interface so these handlers do not take a dependency on the plugin
-// package for one notification.
-type complexitySemanticRearmer interface {
-	RearmComplexitySemanticClassifier(provider schemas.ModelProvider)
-}
-
-// rearmComplexitySemanticClassifier tells the complexity router that this
-// provider's configuration changed. Its semantic classifier only ever starts
-// warmup on a write to the complexity configuration, so without this a
-// classifier that failed because the provider could not serve — every key
-// disabled, say — stays failed after the provider is fixed, and the operator
-// has no way to restart it that does not involve editing a configuration that
-// was already correct.
-//
-// Deliberately unconditional and cheap on this side: the classifier ignores
-// providers it does not embed through, and ignores changes while it is healthy.
-func (h *ProviderHandler) rearmComplexitySemanticClassifier(provider schemas.ModelProvider) {
-	basePlugins := h.config.BasePlugins.Load()
-	if basePlugins == nil {
-		return
-	}
-	for _, plugin := range *basePlugins {
-		if rearmer, ok := plugin.(complexitySemanticRearmer); ok {
-			rearmer.RearmComplexitySemanticClassifier(provider)
-			return
-		}
-	}
-}
-
 func (h *ProviderHandler) listProviderKeys(ctx *fasthttp.RequestCtx) {
 	provider, err := getProviderFromCtx(ctx)
 	if err != nil {
@@ -198,12 +168,8 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 		key.Enabled = bifrost.Ptr(true)
 	}
 
-	if err := h.config.AddProviderKey(ctx, provider, key); err != nil {
+	if err := h.writeProviderKey(ctx, provider, key, true); err != nil {
 		logger.Warn("Failed to create key for provider %s: %v", provider, err)
-		if lib.IsSavedNotApplied(err) {
-			written := configstore.RedactedKey(key)
-			lib.RecordAuditChange(ctx, "provider_key.created", "provider_key", written.ID, written.Name, nil, written)
-		}
 		if errors.Is(err, lib.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider not found: %v", err))
 			return
@@ -212,23 +178,21 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusConflict, "API key names must be unique across providers. Choose a different name")
 			return
 		}
-		if lib.IsSavedNotApplied(err) {
-			SendReloadFailure(ctx, "Provider key created")
-			return
-		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to create provider key: %v", err))
 		return
 	}
-
-	if providerConfig.CustomProviderConfig == nil || !providerConfig.CustomProviderConfig.IsKeyLess {
-		if err := h.manager.OnKeyAdded(ctx, provider, key); err != nil {
-			logger.Warn("Catalog refresh failed for provider %s after key create: %v", provider, err)
-		}
-	}
-	h.rearmComplexitySemanticClassifier(provider)
-
 	written := configstore.RedactedKey(key)
 	rec := lib.RecordAuditChange(ctx, "provider_key.created", "provider_key", written.ID, written.Name, nil, written)
+
+	if err := h.manager.OnKeyAdded(ctx, provider, key); err != nil {
+		if lib.IsSavedNotApplied(err) {
+			logger.Warn("Failed to create key for provider %s: %v", provider, err)
+			SendReloadFailure(ctx, "Provider key created")
+			return
+		}
+		logger.Warn("Catalog refresh failed for provider %s after key create: %v", provider, err)
+	}
+
 	redactedKey, err := h.readBackKey(ctx, provider, key.ID)
 	if err != nil {
 		logger.Error("failed to read back created provider key %s: %v", key.ID, err)
@@ -357,12 +321,9 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.config.UpdateProviderKey(ctx, provider, keyID, mergedKey); err != nil {
+	mergedKey.ID = keyID
+	if err := h.writeProviderKey(ctx, provider, mergedKey, false); err != nil {
 		logger.Warn("Failed to update key %s for provider %s: %v", keyID, provider, err)
-		if lib.IsSavedNotApplied(err) {
-			written := configstore.RedactedKey(mergedKey)
-			lib.RecordAuditChange(ctx, "provider_key.updated", "provider_key", keyID, written.Name, before, written)
-		}
 		if errors.Is(err, lib.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider key not found: %v", err))
 			return
@@ -371,23 +332,21 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusConflict, "API key names must be unique across providers. Choose a different name")
 			return
 		}
-		if lib.IsSavedNotApplied(err) {
-			SendReloadFailure(ctx, "Provider key updated")
-			return
-		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to update provider key: %v", err))
 		return
 	}
-
-	if providerConfig.CustomProviderConfig == nil || !providerConfig.CustomProviderConfig.IsKeyLess {
-		if err := h.manager.OnKeyUpdated(ctx, provider, mergedKey); err != nil {
-			logger.Warn("Catalog refresh failed for provider %s after key update: %v", provider, err)
-		}
-	}
-	h.rearmComplexitySemanticClassifier(provider)
-
 	written := configstore.RedactedKey(mergedKey)
 	rec := lib.RecordAuditChange(ctx, "provider_key.updated", "provider_key", keyID, written.Name, before, written)
+
+	if err := h.manager.OnKeyUpdated(ctx, provider, mergedKey); err != nil {
+		if lib.IsSavedNotApplied(err) {
+			logger.Warn("Failed to update key %s for provider %s: %v", keyID, provider, err)
+			SendReloadFailure(ctx, "Provider key updated")
+			return
+		}
+		logger.Warn("Catalog refresh failed for provider %s after key update: %v", provider, err)
+	}
+
 	redactedKey, err := h.readBackKey(ctx, provider, keyID)
 	if err != nil {
 		logger.Error("failed to read back updated provider key %s: %v", keyID, err)
@@ -432,8 +391,8 @@ func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	err = h.config.RemoveProviderKey(ctx, provider, keyID)
-	if err != nil && !lib.IsSavedNotApplied(err) {
+	err = h.deleteProviderKeyRow(ctx, provider, keyID)
+	if err != nil {
 		logger.Warn("Failed to delete key %s for provider %s: %v", keyID, provider, err)
 		if errors.Is(err, lib.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider key not found: %v", err))
@@ -443,18 +402,80 @@ func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "provider_key.deleted", "provider_key", redactedKey.ID, redactedKey.Name, redactedKey, nil)
-	// The key's removal stands whatever the re-read of the keys that granted it returned, so the catalog
+	// The key's removal runs whatever the re-read of the keys that granted it returns, so the catalog
 	// follows it either way.
-	if keyErr := h.manager.OnKeyDeleted(ctx, provider, keyID); keyErr != nil {
-		logger.Warn("Catalog refresh failed for provider %s after key delete: %v", provider, keyErr)
-	}
-	h.rearmComplexitySemanticClassifier(provider)
-	if err != nil {
-		logger.Error("Key %s of provider %s deleted but memory did not follow: %v", keyID, provider, err)
-		SendReloadFailure(ctx, "Provider key deleted")
-		return
+	if err := h.manager.OnKeyDeleted(ctx, provider, keyID); err != nil {
+		if lib.IsSavedNotApplied(err) {
+			logger.Error("Key %s of provider %s deleted but memory did not follow: %v", keyID, provider, err)
+			SendReloadFailure(ctx, "Provider key deleted")
+			return
+		}
+		logger.Warn("Catalog refresh failed for provider %s after key delete: %v", provider, err)
 	}
 	SendJSON(ctx, redactedKey)
+}
+
+// writeProviderKey writes one key of a provider memory holds to the config store: a new row when
+// create is set, otherwise the row of the key memory holds under that provider. A provider or key
+// memory does not hold, or whose row is gone, is lib.ErrNotFound; a name or ID another key already
+// uses is lib.ErrAlreadyExists. Memory is left to the manager.
+func (h *ProviderHandler) writeProviderKey(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, create bool) error {
+	if create && !h.config.IsProviderConfigured(provider) {
+		return lib.ErrNotFound
+	}
+	if !create && !h.holdsProviderKey(provider, key.ID) {
+		return lib.ErrNotFound
+	}
+	if h.config.ConfigStore == nil {
+		return lib.ErrNoConfigStore
+	}
+	var err error
+	if create {
+		err = h.config.ConfigStore.CreateProviderKey(ctx, provider, key)
+	} else {
+		err = h.config.ConfigStore.UpdateProviderKey(ctx, provider, key.ID, key)
+	}
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, configstore.ErrNotFound) {
+		return lib.ErrNotFound
+	}
+	if errors.Is(err, configstore.ErrAlreadyExists) {
+		// Wrap rather than discard: the store's message names the constraint that fired (key name
+		// vs. key ID), which a bare lib.ErrAlreadyExists would erase from the warn log.
+		return fmt.Errorf("%w: %w", lib.ErrAlreadyExists, err)
+	}
+	if create {
+		return fmt.Errorf("failed to create provider key in store: %w", err)
+	}
+	return fmt.Errorf("failed to update provider key in store: %w", err)
+}
+
+// deleteProviderKeyRow deletes one key of a provider from the config store. A key memory does not
+// hold under that provider, or whose row is already gone, is lib.ErrNotFound and deletes nothing.
+// Memory is left to the manager.
+func (h *ProviderHandler) deleteProviderKeyRow(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
+	if !h.holdsProviderKey(provider, keyID) {
+		return lib.ErrNotFound
+	}
+	if h.config.ConfigStore == nil {
+		return lib.ErrNoConfigStore
+	}
+	if err := h.config.ConfigStore.DeleteProviderKey(ctx, provider, keyID); err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			return lib.ErrNotFound
+		}
+		return fmt.Errorf("failed to delete provider key from store: %w", err)
+	}
+	return nil
+}
+
+// holdsProviderKey reports whether memory holds the key under provider: a key held under another
+// provider is not this provider's key.
+func (h *ProviderHandler) holdsProviderKey(provider schemas.ModelProvider, keyID string) bool {
+	rec, ok := h.config.LiveStore.Collections.ProviderKeys.Get(keyID)
+	return ok && rec.Provider == provider
 }
 
 // refreshProviderModels handles POST /api/providers/{provider}/refresh-models.

@@ -22701,10 +22701,19 @@ func addProviderWithKeys(ctx context.Context, store configstore.ConfigStore, pro
 	return nil
 }
 
+// addProviderRow writes an empty provider row and refreshes it into cfg's live store, as a provider
+// create and its reload do; a failed write refreshes nothing.
+func addProviderRow(ctx context.Context, cfg *Config, provider schemas.ModelProvider) error {
+	if err := cfg.ConfigStore.AddProvider(ctx, provider, configstore.ProviderConfig{}); err != nil {
+		return err
+	}
+	return refreshProviderRow(ctx, cfg, provider)
+}
+
 // TestProviderPrefixRegistration_ConfigLifecycle checks that a provider's "name/model" prefix is
-// recognized once AddProvider returns and stops being recognized once RemoveProvider drops it,
-// and that a failed write leaves it as it was. A provider written to the database elsewhere and
-// then refreshed into this config registers its prefix the same way.
+// recognized once a written provider is refreshed into memory and stops being recognized once
+// RemoveProvider drops it, and that a failed write leaves it as it was. A provider written to the
+// database elsewhere and then refreshed into this config registers its prefix the same way.
 func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	initTestLogger()
 	const provider schemas.ModelProvider = "Config Prefix Registration"
@@ -22713,7 +22722,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	store := cfg.ConfigStore
 	ctx := context.Background()
 	model := string(provider) + "/namespace/model"
-	if err := cfg.AddProvider(ctx, provider, configstore.ProviderConfig{}); err != nil {
+	if err := addProviderRow(ctx, cfg, provider); err != nil {
 		t.Fatal(err)
 	}
 	parsedProvider, parsedModel := schemas.ParseModelString(model, "")
@@ -22737,7 +22746,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	}
 
 	cfg.ConfigStore = &mockConfigStoreAddProvider{ConfigStore: store, addProviderErr: errors.New("add failed")}
-	if err := cfg.AddProvider(ctx, provider, configstore.ProviderConfig{}); err == nil {
+	if err := addProviderRow(ctx, cfg, provider); err == nil {
 		t.Fatal("expected persistence failure")
 	}
 	if schemas.IsKnownProvider(string(provider)) {
@@ -22761,134 +22770,6 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	}
 	if schemas.IsKnownProvider(string(provider)) {
 		t.Fatal("configuration removed after its rows were deleted left a registered prefix")
-	}
-}
-
-func TestAddProvider_Success(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, nil, nil)
-
-	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{})
-	if err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-	if !cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should be in the live store after a successful add")
-	}
-}
-
-func TestAddProvider_AlreadyExistsInMemory(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{"test-provider": {}}, nil)
-
-	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if !errors.Is(err, ErrAlreadyExists) {
-		t.Fatalf("expected ErrAlreadyExists, got: %v", err)
-	}
-}
-
-func TestAddProvider_AlreadyExistsInDB_SyncsToMemory(t *testing.T) {
-	initTestLogger()
-	schemas.UnregisterKnownProvider("test-provider")
-	t.Cleanup(func() { schemas.UnregisterKnownProvider("test-provider") })
-	// Simulate: provider exists in DB but not in memory. This can happen when a previous
-	// AddProvider wrote to DB but the process failed before the live store heard of it.
-	cfg := providerStore(t, nil, nil)
-	config := configstore.ProviderConfig{}
-	if err := addProviderWithKeys(context.Background(), cfg.ConfigStore, "test-provider", config, []schemas.Key{testProviderKey()}); err != nil {
-		t.Fatalf("seeding the database: %v", err)
-	}
-
-	err := cfg.AddProvider(context.Background(), "test-provider", config)
-
-	// Should return ErrAlreadyExists
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if !errors.Is(err, ErrAlreadyExists) {
-		t.Fatalf("expected ErrAlreadyExists, got: %v", err)
-	}
-
-	// The provider should be refreshed into the live store
-	// so that subsequent UpdateProviderConfig calls can succeed
-	if !cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should be refreshed into the live store when DB returns already exists")
-	}
-	if !schemas.IsKnownProvider("test-provider") {
-		t.Fatal("synced configuration should register its provider prefix")
-	}
-}
-
-// TestAddProvider_AlreadyExistsInDB_UnreadableRowFailsAsANotSavedAdd checks that adding a provider
-// whose row is already stored, when that row cannot be read into memory, fails as an add that wrote
-// nothing: the error is neither saved-not-applied nor ErrAlreadyExists, so the caller answers a
-// failed add rather than a created provider.
-func TestAddProvider_AlreadyExistsInDB_UnreadableRowFailsAsANotSavedAdd(t *testing.T) {
-	initTestLogger()
-	const provider schemas.ModelProvider = "test-provider"
-	schemas.UnregisterKnownProvider(provider)
-	t.Cleanup(func() { schemas.UnregisterKnownProvider(provider) })
-	cfg := providerStore(t, nil, nil)
-	if err := cfg.ConfigStore.AddProvider(context.Background(), provider, configstore.ProviderConfig{}); err != nil {
-		t.Fatalf("seeding the database: %v", err)
-	}
-	reads := &failingReads{}
-	reads.install(t, cfg.ConfigStore.DB(), "config_providers")
-	reads.on.Store(true)
-	cfg.ConfigStore = &mockConfigStoreAddProvider{ConfigStore: cfg.ConfigStore, addProviderErr: fmt.Errorf("duplicate provider: %w", configstore.ErrAlreadyExists)}
-	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
-	err := cfg.AddProvider(short, provider, configstore.ProviderConfig{})
-
-	if err == nil {
-		t.Fatal("expected an error when the stored row cannot be read")
-	}
-	if reads.failed.Load() == 0 {
-		t.Fatal("expected the stored row to be read")
-	}
-	if IsSavedNotApplied(err) {
-		t.Fatalf("an add that wrote nothing reported saved-not-applied: %v", err)
-	}
-	if errors.Is(err, ErrAlreadyExists) {
-		t.Fatalf("an unreadable stored row reported ErrAlreadyExists: %v", err)
-	}
-	if cfg.IsProviderConfigured(provider) {
-		t.Fatal("an unreadable stored row should not be in memory")
-	}
-}
-
-func TestAddProvider_DBError_DoesNotSyncToMemory(t *testing.T) {
-	initTestLogger()
-	// Non-duplicate DB errors should NOT add the provider to memory
-	cfg := providerStore(t, nil, nil)
-	cfg.ConfigStore = &mockConfigStoreAddProvider{ConfigStore: cfg.ConfigStore, addProviderErr: errors.New("connection refused")}
-
-	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-
-	if cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should NOT be in memory when DB returns a non-duplicate error")
-	}
-}
-
-// With the config store disabled, configuration does not change until a restart, so a provider
-// write is refused and memory keeps what boot loaded.
-func TestAddProvider_NilConfigStore_Refuses(t *testing.T) {
-	initTestLogger()
-	cfg := withProviders(t, &Config{}, nil, nil)
-
-	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{})
-	if !errors.Is(err, ErrNoConfigStore) {
-		t.Fatalf("expected ErrNoConfigStore, got: %v", err)
-	}
-	if cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should not be added when ConfigStore is nil")
 	}
 }
 

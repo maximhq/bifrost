@@ -102,7 +102,7 @@ func TestUpdateProviderKey_MergesOntoTheStoredKey(t *testing.T) {
 	if err := cfg.ConfigStore.UpdateProviderKey(ctx, schemas.OpenAI, "k1", key); err != nil {
 		t.Fatalf("writing the key elsewhere: %v", err)
 	}
-	h := &ProviderHandler{config: cfg, manager: &mockProviderManager{}}
+	h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
 	attachBifrostClient(t, cfg)
 
 	reqCtx := newTestRequestCtx(`{"name":"first","weight":3}`)
@@ -208,9 +208,9 @@ func TestProviderKeyReads_AnswerServerErrorWhenTheDatabaseFails(t *testing.T) {
 	}, map[schemas.ModelProvider][]schemas.Key{
 		schemas.OpenAI: {{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1}},
 	})
-	h := &ProviderHandler{config: cfg, configStore: cfg.ConfigStore, manager: &mockProviderManager{
+	h := withLiveProviders(&ProviderHandler{config: cfg, configStore: cfg.ConfigStore, manager: &mockProviderManager{
 		filtered: map[schemas.ModelProvider][]string{schemas.OpenAI: {"gpt-4o"}},
-	}}
+	}})
 	sqlDB, err := cfg.ConfigStore.DB().DB()
 	if err != nil {
 		t.Fatalf("database handle: %v", err)
@@ -917,13 +917,34 @@ func TestValidateProviderKeyOAuthKeyConfig(t *testing.T) {
 		{"jwt_bearer missing audience", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.Audience = "" })}, "audience is required"},
 		{"jwt_bearer literal key is not a PEM", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar("not a key") })}, "RSA or EC private key"},
 		{"jwt_bearer env-backed key is not shape checked", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar("env.IDP_KEY") })}, ""},
-		{"an EC key under the default RS256 is refused at save", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P256(), false)); c.SigningAlgorithm = "" })}, "signing_algorithm"},
-		{"an RSA key with ES256 is refused at save", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(pkcs1TestPEM(t)); c.SigningAlgorithm = "ES256" })}, "signing_algorithm"},
-		{"a P-384 key with ES256 is refused at save", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P384(), false)); c.SigningAlgorithm = "ES256" })}, "signing_algorithm"},
-		{"a P-256 key with ES256 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P256(), false)); c.SigningAlgorithm = "ES256" })}, ""},
-		{"a P-384 PKCS#8 key with ES384 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P384(), true)); c.SigningAlgorithm = "ES384" })}, ""},
-		{"a P-521 key with ES512 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P521(), false)); c.SigningAlgorithm = "ES512" })}, ""},
-		{"an RSA key with PS256 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) { c.PrivateKey = schemas.NewSecretVar(pkcs8TestPEM(t)); c.SigningAlgorithm = "PS256" })}, ""},
+		{"an EC key under the default RS256 is refused at save", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P256(), false))
+			c.SigningAlgorithm = ""
+		})}, "signing_algorithm"},
+		{"an RSA key with ES256 is refused at save", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(pkcs1TestPEM(t))
+			c.SigningAlgorithm = "ES256"
+		})}, "signing_algorithm"},
+		{"a P-384 key with ES256 is refused at save", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P384(), false))
+			c.SigningAlgorithm = "ES256"
+		})}, "signing_algorithm"},
+		{"a P-256 key with ES256 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P256(), false))
+			c.SigningAlgorithm = "ES256"
+		})}, ""},
+		{"a P-384 PKCS#8 key with ES384 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P384(), true))
+			c.SigningAlgorithm = "ES384"
+		})}, ""},
+		{"a P-521 key with ES512 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(ecCurveTestPEM(t, elliptic.P521(), false))
+			c.SigningAlgorithm = "ES512"
+		})}, ""},
+		{"an RSA key with PS256 is accepted", schemas.OpenAI, schemas.Key{OAuthKeyConfig: jb(func(c *schemas.OAuthKeyConfig) {
+			c.PrivateKey = schemas.NewSecretVar(pkcs8TestPEM(t))
+			c.SigningAlgorithm = "PS256"
+		})}, ""},
 		{"a half block behind a value is still refused", schemas.OpenAI, schemas.Key{Value: *schemas.NewSecretVar("sk"), OAuthKeyConfig: cc(func(c *schemas.OAuthKeyConfig) { c.GrantType = "" })}, "grant_type is required"},
 		{"refused on a provider that does not resolve it", schemas.Anthropic, schemas.Key{Value: *schemas.NewSecretVar("sk"), OAuthKeyConfig: cc(nil)}, "only supported on openai"},
 	}
@@ -1151,10 +1172,10 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 	}
 	for _, tc := range createCases {
 		t.Run("create "+tc.name, func(t *testing.T) {
-			h := &ProviderHandler{
-				config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: tc.config}, nil),
+			h := withLiveProviders(&ProviderHandler{
+				config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: tc.config}, nil),
 				manager: &mockProviderManager{},
-			}
+			})
 			attachBifrostClient(t, h.config)
 			ctx := newTestRequestCtx(tc.body)
 			ctx.SetUserValue("provider", string(tc.provider))
@@ -1186,10 +1207,10 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 		stored := schemas.Key{ID: "key-1", Name: "wif", Weight: 1, AnthropicKeyConfig: anthropicWIFTestConfig(func(c *schemas.AnthropicWorkloadIdentityConfig) {
 			c.IdentitySource = inlineIdentitySource(schemas.NewSecretVar(jwt))
 		})}
-		h := &ProviderHandler{
-			config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Anthropic: {stored}}),
+		h := withLiveProviders(&ProviderHandler{
+			config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Anthropic: {stored}}),
 			manager: &mockProviderManager{},
-		}
+		})
 		attachBifrostClient(t, h.config)
 		masked := jwt[:4] + strings.Repeat("*", 24) + jwt[len(jwt)-4:]
 		ctx := newTestRequestCtx(`{"name":"wif","weight":2,"anthropic_key_config":{"workload_identity":{"federation_rule_id":"fdrl_01abc","organization_id":"8c1d0f5e-0000-4000-8000-000000000001","service_account_id":"svac_01def","identity_source":{"type":"inline","token":"` + masked + `"}}}}`)
@@ -1216,10 +1237,10 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 			c.ServiceAccountID = *schemas.NewSecretVar("env.WIF_HANDLER_TEST_SVAC")
 			c.IdentitySource = inlineIdentitySource(schemas.NewSecretVar(jwt))
 		})}
-		h := &ProviderHandler{
-			config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Anthropic: {stored}}),
+		h := withLiveProviders(&ProviderHandler{
+			config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Anthropic: {stored}}),
 			manager: &mockProviderManager{},
-		}
+		})
 		attachBifrostClient(t, h.config)
 		redacted, err := h.redactedKeyOf(context.Background(), schemas.Anthropic, "key-1")
 		if err != nil {
@@ -1262,10 +1283,10 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 	t.Run("update patch semantics for the section", func(t *testing.T) {
 		newHandler := func(t *testing.T) *ProviderHandler {
 			stored := schemas.Key{ID: "key-1", Name: "wif", Weight: 1, AnthropicKeyConfig: anthropicWIFTestConfig(nil)}
-			h := &ProviderHandler{
-				config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Anthropic: {stored}}),
+			h := withLiveProviders(&ProviderHandler{
+				config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Anthropic: {stored}}),
 				manager: &mockProviderManager{},
-			}
+			})
 			attachBifrostClient(t, h.config)
 			return h
 		}
@@ -1298,14 +1319,14 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 func refreshHandlerForTest(t testing.TB, mgr *mockProviderManager) *ProviderHandler {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
-	return &ProviderHandler{
+	return withLiveProviders(&ProviderHandler{
 		config: libtest.FileOnly(t, &lib.Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{
 			"openai": {},
 		}, map[schemas.ModelProvider][]schemas.Key{
 			"openai": {{ID: "key-1"}},
 		}),
 		manager: mgr,
-	}
+	})
 }
 
 func TestRefreshProviderModels_DelegatesToModelsManager(t *testing.T) {
@@ -1400,7 +1421,7 @@ func TestDeleteProviderKey_KeylessProviderRemovesResidualKey(t *testing.T) {
 	lib.SetLogger(&mockLogger{})
 
 	const provider schemas.ModelProvider = "keyless-custom"
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
 			provider: {
 				CustomProviderConfig: &schemas.CustomProviderConfig{
@@ -1412,7 +1433,7 @@ func TestDeleteProviderKey_KeylessProviderRemovesResidualKey(t *testing.T) {
 			provider: {{ID: "residual-key", Name: "residual", Value: *schemas.NewSecretVar("sk-residual"), Weight: 1, Enabled: schemas.Ptr(false)}},
 		}),
 		manager: &mockProviderManager{},
-	}
+	})
 	attachBifrostClient(t, h.config)
 
 	ctx := newTestRequestCtx("")
@@ -1435,7 +1456,7 @@ func TestCreateProviderKey_CustomBedrockRequiresRegion(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 
-	h := &ProviderHandler{
+	h := withLiveProviders(&ProviderHandler{
 		config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
 			"aws-custom": {
 				CustomProviderConfig: &schemas.CustomProviderConfig{
@@ -1444,7 +1465,7 @@ func TestCreateProviderKey_CustomBedrockRequiresRegion(t *testing.T) {
 			},
 		}, nil),
 		manager: &mockProviderManager{},
-	}
+	})
 
 	ctx := newTestRequestCtx(`{"value":"AKIAEXAMPLEKEY","weight":1.0,"bedrock_key_config":{}}`)
 	ctx.SetUserValue("provider", "aws-custom")
@@ -1492,7 +1513,7 @@ func TestUpdateProviderKey_EndpointGuardWhenAuthBypassed(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
 					schemas.Ollama: {},
 				}, map[schemas.ModelProvider][]schemas.Key{
@@ -1504,7 +1525,7 @@ func TestUpdateProviderKey_EndpointGuardWhenAuthBypassed(t *testing.T) {
 					}},
 				}),
 				manager: &mockProviderManager{},
-			}
+			})
 			attachBifrostClient(t, h.config)
 
 			ctx := newTestRequestCtx(tc.body)
@@ -1550,7 +1571,7 @@ func TestProviderKeyWeight_RejectsNegative(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := &ProviderHandler{
+			h := withLiveProviders(&ProviderHandler{
 				config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
 					schemas.OpenAI: {},
 				}, map[schemas.ModelProvider][]schemas.Key{
@@ -1562,7 +1583,7 @@ func TestProviderKeyWeight_RejectsNegative(t *testing.T) {
 					}},
 				}),
 				manager: &mockProviderManager{},
-			}
+			})
 			attachBifrostClient(t, h.config)
 
 			ctx := newTestRequestCtx(tc.body)
@@ -1633,7 +1654,7 @@ func TestProviderKeyServiceTier_RejectsUnsupported(t *testing.T) {
 				}},
 			})
 			attachBifrostClient(t, cfg)
-			h := &ProviderHandler{config: cfg, manager: &mockProviderManager{}}
+			h := withLiveProviders(&ProviderHandler{config: cfg, manager: &mockProviderManager{}})
 
 			ctx := newTestRequestCtx(tc.body)
 			ctx.SetUserValue("provider", string(tc.provider))
@@ -1816,10 +1837,10 @@ func TestProviderKeyEndpointGuard_CoversEveryDialTarget(t *testing.T) {
 			if tc.stored != nil {
 				storedKeys = []schemas.Key{*tc.stored}
 			}
-			h := &ProviderHandler{
-				config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: {}}, map[schemas.ModelProvider][]schemas.Key{tc.provider: storedKeys}),
+			h := withLiveProviders(&ProviderHandler{
+				config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: {}}, map[schemas.ModelProvider][]schemas.Key{tc.provider: storedKeys}),
 				manager: &mockProviderManager{},
-			}
+			})
 			attachBifrostClient(t, h.config)
 			// Snapshot by value: the live record's Keys slice is shared, so an in-place edit
 			// during a rejected update would change a slice kept by reference as well.
@@ -1900,10 +1921,10 @@ func TestProviderKeyURL_RejectsLinkLocalDestination(t *testing.T) {
 					OllamaKeyConfig: &schemas.OllamaKeyConfig{URL: *schemas.NewSecretVar(storedURL)},
 				}}
 			}
-			h := &ProviderHandler{
-				config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Ollama: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Ollama: storedKeys}),
+			h := withLiveProviders(&ProviderHandler{
+				config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Ollama: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Ollama: storedKeys}),
 				manager: &mockProviderManager{},
-			}
+			})
 			attachBifrostClient(t, h.config)
 
 			ctx := newTestRequestCtx(tc.body)
@@ -1964,10 +1985,10 @@ func TestProviderKeyRegion_RejectsHostShapedValues(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := &ProviderHandler{
-				config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: {}}, nil),
+			h := withLiveProviders(&ProviderHandler{
+				config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: {}}, nil),
 				manager: &mockProviderManager{},
-			}
+			})
 			attachBifrostClient(t, h.config)
 			ctx := newTestRequestCtx(tc.body)
 			ctx.SetUserValue("provider", string(tc.provider))
@@ -2249,10 +2270,10 @@ func TestProviderKeyWrites_RejectUnknownOAuthKeyConfigFields(t *testing.T) {
 	block := `{"grant_type":"client_credentials","token_url":"https://idp.example/oauth2/token","client_id":"id","client_secret":"s","scope":["inference"]}`
 
 	t.Run("create", func(t *testing.T) {
-		h := &ProviderHandler{
-			config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
+		h := withLiveProviders(&ProviderHandler{
+			config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
 			manager: &mockProviderManager{},
-		}
+		})
 		attachBifrostClient(t, h.config)
 		ctx := newTestRequestCtx(`{"name":"oauth","weight":1,"oauth_key_config":` + block + `}`)
 		ctx.SetUserValue("provider", string(schemas.OpenAI))
@@ -2267,7 +2288,7 @@ func TestProviderKeyWrites_RejectUnknownOAuthKeyConfigFields(t *testing.T) {
 	})
 
 	t.Run("update", func(t *testing.T) {
-		h := &ProviderHandler{
+		h := withLiveProviders(&ProviderHandler{
 			config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
 				schemas.OpenAI: {},
 			}, map[schemas.ModelProvider][]schemas.Key{
@@ -2279,7 +2300,7 @@ func TestProviderKeyWrites_RejectUnknownOAuthKeyConfigFields(t *testing.T) {
 				}}},
 			}),
 			manager: &mockProviderManager{},
-		}
+		})
 		attachBifrostClient(t, h.config)
 		ctx := newTestRequestCtx(`{"oauth_key_config":` + block + `}`)
 		ctx.SetUserValue("provider", string(schemas.OpenAI))

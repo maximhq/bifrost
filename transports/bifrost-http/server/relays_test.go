@@ -335,7 +335,7 @@ func TestRelayRemoveDropsTheRecordWithoutReadingIt(t *testing.T) {
 					ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true),
 					RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-1", RelayName: "search"}},
 				}))
-				_, err := server.ReloadVirtualKey(ctx, "vk-1")
+				err := server.ReloadVirtualKey(ctx, "vk-1")
 				require.NoError(t, err)
 			}
 			_, ok := liveRelay(server, "search")
@@ -454,8 +454,7 @@ func TestRelayEditThatDropsARouteRereadsTheKeysGrantedIt(t *testing.T) {
 			ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true),
 			RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: id, RelayName: "search", Routes: granted}},
 		}))
-		_, err = server.ReloadVirtualKey(ctx, id)
-		require.NoError(t, err)
+		require.NoError(t, server.ReloadVirtualKey(ctx, id))
 	}
 	grants := func(id string) []schemas.RelayPermit {
 		key, ok := server.Config.LiveStore.Collections.VirtualKeys.Get(id)
@@ -493,8 +492,7 @@ func TestRelayChangesReachMemoryBeforeTheRelayRuntimeIsBuilt(t *testing.T) {
 		ID: "vk-1", Name: "app", Value: *schemas.NewSecretVar("sk-bf-app"), IsActive: schemas.Ptr(true),
 		RelayConfigs: []configstoreTables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-1", RelayName: "search"}},
 	}))
-	_, err := server.ReloadVirtualKey(ctx, "vk-1")
-	require.NoError(t, err)
+	require.NoError(t, server.ReloadVirtualKey(ctx, "vk-1"))
 	require.NoError(t, server.Config.ConfigStore.DeleteRelay(ctx, "search"))
 
 	require.ErrorIs(t, server.RemoveRelay(ctx, "search"), errRelaysNotInitialized, "the call says the runtime did not follow")

@@ -41,7 +41,7 @@ func newCallerFixture(t *testing.T) *callerFixture {
 	cfg.MCPPerUserDiscoveryStore, err = mcpdiscovery.NewPerUserStore(cfg.ConfigStore, cfg.LiveStore, noopTestLogger{})
 	require.NoError(t, err)
 	storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
-	_, err = server.ReloadVirtualKey(ctx, "vk-1")
+	err = server.ReloadVirtualKey(ctx, "vk-1")
 	require.NoError(t, err)
 	client := &schemas.MCPClientConfig{
 		ID: "mcp-1", Name: "notes", ConnectionType: schemas.MCPConnectionTypeHTTP,
@@ -202,7 +202,7 @@ func TestCallerKeyedCachesFollowEveryRemoval(t *testing.T) {
 		{
 			name: "virtual key update", mode: schemas.MCPAuthModeVK, identity: "vk-1", stores: vkStores,
 			run: func(t *testing.T, f *callerFixture) error {
-				_, err := f.server.ReloadVirtualKey(context.Background(), "vk-1")
+				err := f.server.ReloadVirtualKey(context.Background(), "vk-1")
 				return err
 			},
 		},
@@ -214,7 +214,7 @@ func TestCallerKeyedCachesFollowEveryRemoval(t *testing.T) {
 				reads := &readFailures{}
 				reads.install(t, f.server.Config.ConfigStore.DB())
 				reads.left.Store(1)
-				_, err := f.server.ReloadVirtualKey(shortDeadline(t), "vk-1")
+				err := f.server.ReloadVirtualKey(shortDeadline(t), "vk-1")
 				reads.left.Store(0)
 				return err
 			},
@@ -223,7 +223,7 @@ func TestCallerKeyedCachesFollowEveryRemoval(t *testing.T) {
 			name: "virtual key update without the governance plugin", mode: schemas.MCPAuthModeVK, identity: "vk-1", stores: vkStores, wantErr: true,
 			run: func(t *testing.T, f *callerFixture) error {
 				withoutGovernance(f.server)
-				_, err := f.server.ReloadVirtualKey(context.Background(), "vk-1")
+				err := f.server.ReloadVirtualKey(context.Background(), "vk-1")
 				return err
 			},
 		},
@@ -237,7 +237,7 @@ func TestCallerKeyedCachesFollowEveryRemoval(t *testing.T) {
 				vk.PreviousValue, vk.PreviousValueExpiresAt = vk.Value, &expires
 				vk.Value = *schemas.NewSecretVar("sk-bf-rotated")
 				require.NoError(t, f.server.Config.ConfigStore.UpdateVirtualKey(ctx, vk))
-				_, err = f.server.ReloadVirtualKey(ctx, "vk-1")
+				err = f.server.ReloadVirtualKey(ctx, "vk-1")
 				return err
 			},
 		},
@@ -329,7 +329,7 @@ func TestCallerKeyedCachesFollowEveryRemoval(t *testing.T) {
 func TestAFailedKeyReloadKeepsItsDiscoveries(t *testing.T) {
 	for name, reload := range map[string]func(f *callerFixture, ctx context.Context) error{
 		"one key": func(f *callerFixture, ctx context.Context) error {
-			_, err := f.server.ReloadVirtualKey(ctx, "vk-1")
+			err := f.server.ReloadVirtualKey(ctx, "vk-1")
 			return err
 		},
 		"a batch": func(f *callerFixture, ctx context.Context) error {
