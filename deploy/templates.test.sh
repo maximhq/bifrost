@@ -116,7 +116,9 @@ for rel in ["README.md", "docs/quickstart/gateway/setting-up.mdx",
         continue
     text = path.read_text()
     for marker, expected in BUTTONS.items():
-        hits = re.findall(r'https://[^\s"\'><]+' + re.escape(marker) + r'[^\s"\'><]*', text)
+        # Brackets and parentheses end a URL, so a Markdown badge image in front
+        # of the link is not read as part of it.
+        hits = re.findall(r'https://[^\s"\'><()\[\]]*' + re.escape(marker) + r'[^\s"\'><()\[\]]*', text)
         for hit in hits:
             if hit != expected:
                 fail(f"{rel} carries a {marker} button at {hit!r}, expected {expected!r}")
@@ -127,7 +129,12 @@ for rel in ["README.md", "docs/quickstart/gateway/setting-up.mdx",
 wf = yaml.safe_load((root / ".github/workflows/workflow-lint.yml").read_text())
 wf_paths = (wf.get(True) or wf.get("on"))["pull_request"]["paths"]
 def triggered(rel):
-    return any(pat == rel or (pat.endswith("/**") and rel.startswith(pat[:-2])) for pat in wf_paths)
+    # A single "*" stands for one path segment, as in GitHub's path filters.
+    def one(pat):
+        if pat.endswith("/**"):
+            return rel.startswith(pat[:-2])
+        return re.fullmatch(re.escape(pat).replace(r"\*", "[^/]*"), rel) is not None
+    return any(one(pat) for pat in wf_paths)
 checked_files = ["app.json", "heroku.yml", "render.yaml", ".do/deploy.template.yaml", "deploy/config.postgres.json",
                  "deploy/koyeb/README.md", "deploy/templates.test.sh", "README.md", "docs/quickstart/gateway/setting-up.mdx",
                  "docs/deployment-guides/platforms/koyeb.mdx", "docs/deployment-guides/platforms/digitalocean.mdx",
@@ -242,6 +249,150 @@ if gke_guide.exists():
     gke_text = gke_guide.read_text()
     if "terraform destroy" in gke_text and "deletion_protection" not in gke_text:
         fail("gke.mdx documents terraform destroy but does not mention deletion_protection; the google_container_cluster defaults to deletion_protection=true and destroy fails without disabling it first")
+
+# --- Shipped image pin ----------------------------------------------------
+# deploy/image-tag is the tag the deploy scripts use for a first deploy of the
+# default public image. It holds one stable tag on one line, and it moves with
+# the other pinned files: the one-click templates, the Fly.io config, the two
+# Kubernetes example values files and the nginx compose example. All of them
+# are in bump-deploy-image-tags.sh's list, so every release moves them together.
+# The Fly.io config, the Kubernetes values and the compose example hold exactly
+# the tag in deploy/image-tag. The one-click templates may lag behind it (they
+# are bumped on the release branch), but deploy/image-tag is never older.
+SEMVER_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+render_m = re.search(r"maximhq/bifrost:(v[0-9][0-9A-Za-z.+-]*)", (root / "render.yaml").read_text())
+render_pin = render_m.group(1) if render_m else None
+pin_path = root / "deploy/image-tag"
+pin = None
+if not pin_path.exists():
+    fail("PIN-FILE: deploy/image-tag is missing; the deploy scripts read it for a first deploy of maximhq/bifrost")
+else:
+    raw = pin_path.read_text()
+    lines = raw.splitlines()
+    if len(lines) != 1 or not raw.endswith("\n") or not SEMVER_TAG.fullmatch(lines[0]):
+        fail(f"PIN-FILE: deploy/image-tag must hold exactly one line 'vX.Y.Z' and a trailing newline, got {raw!r}")
+    else:
+        pin = lines[0]
+        if render_pin and SEMVER_TAG.fullmatch(render_pin):
+            as_tuple = lambda t: tuple(int(x) for x in t[1:].split("."))
+            if as_tuple(pin) < as_tuple(render_pin):
+                fail(f"PIN-NOT-OLDER: deploy/image-tag pins {pin}, older than render.yaml's {render_pin}")
+
+expected = pin or "<deploy/image-tag>"
+# fly_build_tag(text): the tag of maximhq/bifrost in the image key of the
+# [build] table of a fly.toml, or None. An image key in any other table is not
+# the image Fly deploys.
+def fly_build_tag(text):
+    table = ""
+    for raw_line in text.splitlines():
+        entry = raw_line.split("#", 1)[0].strip()
+        header = re.fullmatch(r"\[+\s*([^\]]+?)\s*\]+", entry)
+        if header:
+            table = header.group(1)
+            continue
+        m = re.fullmatch(r'image\s*=\s*"maximhq/bifrost:([^"]+)"', entry)
+        if m and table == "build":
+            return m.group(1)
+    return None
+
+fly_text = (root / "deploy/fly/fly.toml").read_text()
+fly_tag = fly_build_tag(fly_text)
+if fly_tag != expected:
+    fail(f"PIN-FLY: deploy/fly/fly.toml build.image must be maximhq/bifrost:{expected}, got {fly_tag!r}")
+# PIN-FLY-TABLE: the same file with the key moved out of [build] has no build image.
+misplaced = fly_text.replace("[build]", "[moved]", 1).replace("[env]", "[env]\n  image = \"maximhq/bifrost:" + expected + "\"", 1)
+misplaced = re.sub(r'(?m)^(\[moved\]\n)\s*image\s*=.*\n', r"\1", misplaced)
+if "[build]" not in fly_text or fly_build_tag(misplaced) is not None:
+    fail(f"PIN-FLY-TABLE: an image key outside [build] was read as build.image: {fly_build_tag(misplaced)!r}")
+# PIN-FLY-NOTE: the comment right above [build] says the release bump moves
+# the image and that --image keeps an existing app on its version.
+build_at = fly_text.find("\n[build]")
+note = fly_text[:build_at].splitlines()[-1] if build_at != -1 else ""
+if not (note.startswith("#") and "release" in note and "--image" in note and "existing app" in note):
+    fail(f"PIN-FLY-NOTE: the line above [build] in deploy/fly/fly.toml must be a comment naming the release bump and --image for an existing app, got {note!r}")
+
+# PIN-FLY-DOCS: the manual first-deploy examples of the Fly.io guide use the
+# shipped config or the shipped pin, never the latest tag.
+fly_guide = (root / "docs/deployment-guides/fly.mdx").read_text()
+manual = fly_guide[fly_guide.find("## Using flyctl"):]
+if "deploy/fly/fly.toml" not in manual or "deploy/image-tag" not in manual:
+    fail("PIN-FLY-DOCS: the manual flyctl section of fly.mdx must use deploy/fly/fly.toml or read deploy/image-tag")
+if re.search(r"bifrost:latest", manual):
+    fail("PIN-FLY-DOCS: the manual flyctl examples in fly.mdx deploy the latest tag")
+if "blob/main/deploy/fly/fly.toml" in fly_guide:
+    fail("PIN-FLY-DOCS: fly.mdx links deploy/fly/fly.toml on the main branch; name the path in the reader's clone instead")
+if not triggered("docs/deployment-guides/fly.mdx"):
+    fail("PIN-FLY-DOCS: docs/deployment-guides/fly.mdx does not trigger .github/workflows/workflow-lint.yml; add it to pull_request.paths")
+
+# PIN-WORDING: comments, test messages and the Fly.io guide state the rule a
+# deploy follows, not what an earlier version did.
+history = ("as " + "before", "before the " + "pin existed", "today" + "'s image", "no new " + "failure")
+worded = [root / "docs/deployment-guides/fly.mdx", root / "deploy/templates.test.sh", root / "deploy/fly/fly.toml",
+          *sorted(root.glob("deploy/*/deploy.sh")), *sorted(root.glob("deploy/*/deploy.test.sh")),
+          *sorted(root.glob("terraform/examples/*.test.sh"))]
+# Every file scanned here runs this test when it changes, the Terraform
+# example tests included, whichever of them a branch carries.
+for rel in [p.relative_to(root).as_posix() for p in worded] + ["terraform/examples/examples.test.sh", "terraform/examples/providers.test.sh"]:
+    if not triggered(rel):
+        fail(f"PIN-WORDING-PATHS: {rel} is scanned by PIN-WORDING but does not trigger .github/workflows/workflow-lint.yml; add it to pull_request.paths")
+for path in worded:
+    for n, text_line in enumerate(path.read_text().splitlines(), 1):
+        for phrase in history:
+            if phrase in text_line:
+                fail(f"PIN-WORDING: {path.relative_to(root)}:{n} says {phrase!r}; state the rule instead")
+
+for rel in ("examples/k8s/examples/values-ingress-named.yaml", "examples/k8s/examples/values-ingress-legacy.yaml"):
+    vals = yaml.safe_load((root / rel).read_text()) or {}
+    img = vals.get("image") or {}
+    if img.get("repository") != "maximhq/bifrost":
+        fail(f"PIN-K8S: {rel} image.repository is {img.get('repository')!r}, expected maximhq/bifrost")
+    if str(img.get("tag")) != expected:
+        fail(f"PIN-K8S: {rel} image.tag is {img.get('tag')!r}, expected {expected}")
+
+compose_rel = "examples/configs/withnginxreverseproxy/docker-compose.yml"
+compose = yaml.safe_load((root / compose_rel).read_text()) or {}
+bifrost_images = {name: svc.get("image") for name, svc in (compose.get("services") or {}).items()
+                  if str(svc.get("image", "")).startswith("maximhq/bifrost")}
+if len(bifrost_images) != 3:
+    fail(f"PIN-COMPOSE: {compose_rel} should run three Bifrost services, found {sorted(bifrost_images)}")
+for name, image in bifrost_images.items():
+    if image != f"maximhq/bifrost:{expected}":
+        fail(f"PIN-COMPOSE: {compose_rel} service {name} runs {image!r}, expected maximhq/bifrost:{expected}")
+nginx = ((compose.get("services") or {}).get("nginx") or {}).get("image")
+if nginx != "nginx:alpine":
+    fail(f"PIN-COMPOSE: {compose_rel} nginx image changed to {nginx!r}; only Bifrost images are pinned here")
+
+# The Terraform examples' tfvars samples: the bump moves their commented
+# "# image_tag = ..." line, and an edit to one runs this test.
+tfvars_samples = sorted(p.relative_to(root).as_posix() for p in root.glob("terraform/examples/*/terraform.tfvars.example"))
+if len(tfvars_samples) != 10:
+    fail(f"PIN-TFVARS: expected 10 terraform/examples/*/terraform.tfvars.example files, found {len(tfvars_samples)}")
+
+# PIN-SAME: every pin these files own holds the one value in deploy/image-tag.
+owned = {"deploy/fly/fly.toml": fly_tag}
+for rel in ("examples/k8s/examples/values-ingress-named.yaml", "examples/k8s/examples/values-ingress-legacy.yaml"):
+    owned[rel] = str(((yaml.safe_load((root / rel).read_text()) or {}).get("image") or {}).get("tag"))
+for name, image in bifrost_images.items():
+    owned[f"{compose_rel} ({name})"] = str(image).split(":", 1)[-1]
+differing = {k: v for k, v in owned.items() if v != pin}
+if pin is None or differing:
+    fail(f"PIN-SAME: deploy/image-tag holds {pin!r}; pins that differ: {differing}")
+
+# Every pinned file is in the release bump's list.
+bump = (root / ".github/workflows/scripts/bump-deploy-image-tags.sh").read_text()
+files_m = re.search(r"^FILES=\(([^)]*)\)", bump, re.M)
+listed = files_m.group(1).split() if files_m else []
+for rel in ("render.yaml", ".do/deploy.template.yaml", "deploy/heroku/Dockerfile", "deploy/image-tag",
+            "deploy/fly/fly.toml", "examples/k8s/examples/values-ingress-named.yaml",
+            "examples/k8s/examples/values-ingress-legacy.yaml", compose_rel, *tfvars_samples):
+    if rel not in listed:
+        fail(f"PIN-BUMP-LIST: {rel} is not in the FILES list of bump-deploy-image-tags.sh, so a release would leave it behind")
+
+# An edit to any pinned file runs this test and the bump test.
+for rel in ("deploy/image-tag", "deploy/fly/fly.toml", "examples/k8s/examples/values-ingress-named.yaml",
+            "examples/k8s/examples/values-ingress-legacy.yaml", compose_rel, *tfvars_samples):
+    if not triggered(rel):
+        fail(f"PIN-PATHS: {rel} is pinned but does not trigger .github/workflows/workflow-lint.yml; add it to pull_request.paths")
 
 sys.exit(1 if failed else 0)
 PY

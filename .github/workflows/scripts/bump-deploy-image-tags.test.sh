@@ -4,7 +4,9 @@ set -euo pipefail
 # Exercise bump-deploy-image-tags.sh against a throwaway git repository with a
 # bare origin holding all three pinned templates: prerelease skip, already pinned, a pinned prerelease that must be
 # replaced, a file without a pin, a real bump that lands on origin, and a push
-# race where origin moved underneath the job.
+# race where origin moved underneath the job. Then the full pinned set (pin
+# file, Fly.io config, Kubernetes values, nginx compose): bump, prerelease,
+# repeated and stale runs, and listed files absent from the branch.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -91,9 +93,174 @@ git --git-dir="$WORK/origin.git" cat-file -e main:other.txt || fail "race: the c
 #    with 2.6.0 (a stale re-run of an older release), the pin must stay at v2.7.0.
 fresh_repo v2.7.0
 run_bump 2.6.0 || fail "older-than-pinned: script exited non-zero"
-[[ "$(pinned)" == v2.7.0 ]] || fail "older-than-pinned: pin rolled back to $(pinned)"
+all_pinned v2.7.0 || fail "older-than-pinned: pin rolled back to $(pinned)"
 [[ "$(origin_subject)" == seed ]] || fail "older-than-pinned: a commit was pushed"
 grep -q "is not newer" "$WORK/log" || fail "older-than-pinned: no skip message explaining the existing pin is newer"
+
+# The full pinned set: the three templates above plus the shipped pin file the
+# deploy scripts read for a first deploy (deploy/image-tag), the Fly.io config,
+# the two Kubernetes example values files and the nginx compose example (three
+# Bifrost services, one nginx image that must stay as it is).
+EXTRA_FILES=(deploy/image-tag deploy/fly/fly.toml examples/k8s/examples/values-ingress-named.yaml
+  examples/k8s/examples/values-ingress-legacy.yaml examples/configs/withnginxreverseproxy/docker-compose.yml)
+
+# fresh_repo_full <pinned-tag>: fresh_repo plus every file of EXTRA_FILES.
+fresh_repo_full() {
+  fresh_repo "$1"
+  (
+    cd "$WORK/repo"
+    mkdir -p deploy/fly examples/k8s/examples examples/configs/withnginxreverseproxy
+    printf '%s\n' "$1" > deploy/image-tag
+    printf 'kill_timeout = "60s"\n\n[build]\n  image = "maximhq/bifrost:%s"\n\n[env]\n  APP_PORT = "8080"\n' "$1" > deploy/fly/fly.toml
+    for f in named legacy; do
+      printf '# %s ingress example\nimage:\n  repository: maximhq/bifrost\n  tag: %s\n\ningress:\n  enabled: true\n' "$f" "$1" > "examples/k8s/examples/values-ingress-$f.yaml"
+    done
+    {
+      printf 'services:\n  nginx:\n    image: nginx:alpine\n'
+      for n in 1 2 3; do printf '  bifrost-%s:\n    image: maximhq/bifrost:%s\n    container_name: bifrost-%s\n' "$n" "$1" "$n"; done
+    } > examples/configs/withnginxreverseproxy/docker-compose.yml
+    git add -A; git commit -q -m "seed extra"; git push -q origin main
+  )
+}
+
+# extra_pins: the tag each EXTRA_FILES entry carries, space separated; the
+# compose file contributes one entry per Bifrost service.
+extra_pins() {
+  local r="$WORK/repo"
+  printf '%s %s %s %s %s' \
+    "$(tr -d '[:space:]' < "$r/deploy/image-tag")" \
+    "$(sed -n 's/^ *image = "maximhq\/bifrost:\(v[^"]*\)".*/\1/p' "$r/deploy/fly/fly.toml")" \
+    "$(sed -n 's/^ *tag: \(v[^ ]*\).*/\1/p' "$r/examples/k8s/examples/values-ingress-named.yaml")" \
+    "$(sed -n 's/^ *tag: \(v[^ ]*\).*/\1/p' "$r/examples/k8s/examples/values-ingress-legacy.yaml")" \
+    "$(sed -n 's/^ *image: maximhq\/bifrost:\(v[^ ]*\).*/\1/p' "$r/examples/configs/withnginxreverseproxy/docker-compose.yml" | tr '\n' ' ' | sed 's/ $//')"
+}
+all_extra_pinned() { [[ "$(extra_pins)" == "$1 $1 $1 $1 $1 $1 $1" ]]; }
+origin_commits() { git --git-dir="$WORK/origin.git" rev-list --count main; }
+
+# 8. BUMP-ALL: a stable bump moves every file of the full set, every Bifrost
+# service in the compose file, and leaves the nginx image alone.
+fresh_repo_full v2.5.0
+run_bump 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-ALL: script exited non-zero"; }
+all_pinned v2.6.0 || fail "BUMP-ALL: templates expected v2.6.0, got $(pinned)"
+all_extra_pinned v2.6.0 || fail "BUMP-ALL: extra files expected v2.6.0 everywhere, got '$(extra_pins)'"
+grep -q '^    image: nginx:alpine$' "$WORK/repo/examples/configs/withnginxreverseproxy/docker-compose.yml" \
+  || fail "BUMP-ALL: the nginx image in the compose example was changed"
+[[ "$(cat "$WORK/repo/deploy/image-tag")" == v2.6.0 ]] \
+  || fail "BUMP-ALL: deploy/image-tag must hold exactly one line 'v2.6.0', got '$(cat "$WORK/repo/deploy/image-tag")'"
+for f in "${EXTRA_FILES[@]}"; do
+  git --git-dir="$WORK/origin.git" show "main:$f" | grep -q 'v2\.6\.0' || fail "BUMP-ALL: $f was not pushed with v2.6.0"
+done
+
+# 9. BUMP-ALL-PRERELEASE: a prerelease moves none of the full set.
+fresh_repo_full v2.5.0
+run_bump 2.6.0-rc1 || fail "BUMP-ALL-PRERELEASE: script exited non-zero"
+all_extra_pinned v2.5.0 || fail "BUMP-ALL-PRERELEASE: pins changed to '$(extra_pins)'"
+[[ "$(origin_subject)" == "seed extra" ]] || fail "BUMP-ALL-PRERELEASE: a commit was pushed"
+
+# 10. BUMP-ALL-REPEAT: the same release twice makes one commit; the second run
+# finds every file already pinned, the pin file included.
+fresh_repo_full v2.5.0
+run_bump 2.6.0 || fail "BUMP-ALL-REPEAT: first run exited non-zero"
+BEFORE="$(origin_commits)"
+run_bump 2.6.0 || fail "BUMP-ALL-REPEAT: second run exited non-zero"
+[[ "$(origin_commits)" == "$BEFORE" ]] || fail "BUMP-ALL-REPEAT: the second run pushed another commit"
+for f in "${EXTRA_FILES[@]}"; do
+  grep -q "$f already pins v2.6.0" "$WORK/log" || fail "BUMP-ALL-REPEAT: no 'already pins' message for $f"
+done
+all_extra_pinned v2.6.0 || fail "BUMP-ALL-REPEAT: expected v2.6.0 everywhere, got '$(extra_pins)'"
+
+# 11. BUMP-ALL-STALE: a stale re-run of an older release rolls back none of
+# the full set.
+fresh_repo_full v2.7.0
+run_bump 2.6.0 || fail "BUMP-ALL-STALE: script exited non-zero"
+all_extra_pinned v2.7.0 || fail "BUMP-ALL-STALE: a pin was rolled back, got '$(extra_pins)'"
+[[ "$(origin_subject)" == "seed extra" ]] || fail "BUMP-ALL-STALE: a commit was pushed"
+
+# 12. BUMP-ALL-RC-PIN: a pinned prerelease in the pin file is replaced by the
+# stable release.
+fresh_repo_full v2.6.0-rc1
+run_bump 2.6.0 || fail "BUMP-ALL-RC-PIN: script exited non-zero"
+all_extra_pinned v2.6.0 || fail "BUMP-ALL-RC-PIN: expected v2.6.0 everywhere, got '$(extra_pins)'"
+
+# 13. BUMP-ABSENT: a listed file that does not exist on the branch the bump
+# runs on (the release branch may not carry deploy/ or examples/) is skipped
+# with a notice naming it, the run still succeeds and the files that exist are
+# bumped. The script never creates a missing file.
+fresh_repo v2.5.0
+run_bump 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-ABSENT: script exited non-zero"; }
+all_pinned v2.6.0 || fail "BUMP-ABSENT: present templates expected v2.6.0, got $(pinned)"
+for f in "${EXTRA_FILES[@]}"; do
+  grep -qE "^::notice::$f does not exist on this branch; skipping\$" "$WORK/log" \
+    || fail "BUMP-ABSENT: no '::notice::$f does not exist on this branch; skipping' line"
+  grep -q "::warning::$f" "$WORK/log" && fail "BUMP-ABSENT: a missing $f must be a notice, not a 'no pinned tag' warning"
+  [[ -e "$WORK/repo/$f" ]] && fail "BUMP-ABSENT: $f was created"
+done
+
+# 14. BUMP-ABSENT-ALL: no listed file exists at all: nothing to commit, exit 0.
+fresh_repo v2.5.0
+(cd "$WORK/repo" && git rm -q -r render.yaml .do deploy && git commit -q -m "bare" && git push -q origin main)
+run_bump 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-ABSENT-ALL: script exited non-zero"; }
+grep -q "Nothing to commit" "$WORK/log" || fail "BUMP-ABSENT-ALL: expected 'Nothing to commit'"
+[[ "$(origin_subject)" == bare ]] || fail "BUMP-ABSENT-ALL: a commit was pushed"
+for f in render.yaml .do/deploy.template.yaml deploy/heroku/Dockerfile; do
+  grep -qE "^::notice::$f does not exist on this branch; skipping\$" "$WORK/log" \
+    || fail "BUMP-ABSENT-ALL: no '::notice::$f does not exist on this branch; skipping' line"
+done
+
+# The Terraform examples' tfvars samples carry the tag only as a commented
+# "# image_tag = ..." line, aligned with the lines around it and followed by a
+# trailing comment.
+TFVARS_FILES=(terraform/examples/aws-ecs/terraform.tfvars.example terraform/examples/aws-ecs-postgres/terraform.tfvars.example
+  terraform/examples/aws-eks-postgres/terraform.tfvars.example terraform/examples/azure-aci-postgres/terraform.tfvars.example
+  terraform/examples/azure-aks/terraform.tfvars.example terraform/examples/azure-aks-postgres/terraform.tfvars.example
+  terraform/examples/gcp-cloud-run-postgres/terraform.tfvars.example terraform/examples/gcp-gke/terraform.tfvars.example
+  terraform/examples/gcp-gke-postgres/terraform.tfvars.example terraform/examples/kubernetes/terraform.tfvars.example)
+# fresh_repo_tfvars <pinned-tag>: fresh_repo plus every TFVARS_FILES entry.
+fresh_repo_tfvars() {
+  fresh_repo "$1"
+  (
+    cd "$WORK/repo"
+    for f in "${TFVARS_FILES[@]}"; do
+      mkdir -p "$(dirname "$f")"
+      printf 'region      = "us-east-1"\n# image_tag   = "%s"  # a release tag; unset runs latest\nname_prefix = "bifrost"\n' "$1" > "$f"
+    done
+    git add -A; git commit -q -m "seed tfvars"; git push -q origin main
+  )
+}
+tfvars_line() { sed -n '2p' "$WORK/repo/$1"; }
+
+# 15. BUMP-TFVARS: a stable bump moves the commented tag of every sample and
+# keeps its alignment, its trailing comment and the other lines.
+fresh_repo_tfvars v2.5.0
+run_bump 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-TFVARS: script exited non-zero"; }
+for f in "${TFVARS_FILES[@]}"; do
+  [[ "$(tfvars_line "$f")" == '# image_tag   = "v2.6.0"  # a release tag; unset runs latest' ]] \
+    || fail "BUMP-TFVARS: $f line is '$(tfvars_line "$f")'"
+  [[ "$(sed -n '1p;3p' "$WORK/repo/$f" | tr '\n' '|')" == 'region      = "us-east-1"|name_prefix = "bifrost"|' ]] \
+    || fail "BUMP-TFVARS: $f other lines changed"
+  git --git-dir="$WORK/origin.git" show "main:$f" | grep -q 'v2\.6\.0' || fail "BUMP-TFVARS: $f was not pushed with v2.6.0"
+done
+
+# 16. BUMP-TFVARS-REPEAT-STALE: a repeated run finds them pinned, and a stale
+# older release does not roll them back.
+run_bump 2.6.0 || fail "BUMP-TFVARS-REPEAT-STALE: repeat exited non-zero"
+for f in "${TFVARS_FILES[@]}"; do
+  grep -q "$f already pins v2.6.0" "$WORK/log" || fail "BUMP-TFVARS-REPEAT-STALE: no 'already pins' message for $f"
+done
+run_bump 2.5.1 || fail "BUMP-TFVARS-REPEAT-STALE: stale run exited non-zero"
+for f in "${TFVARS_FILES[@]}"; do
+  [[ "$(tfvars_line "$f")" == *'"v2.6.0"'* ]] || fail "BUMP-TFVARS-REPEAT-STALE: $f rolled back to '$(tfvars_line "$f")'"
+done
+
+# 17. BUMP-TFVARS-ABSENT: on a branch without the samples each is skipped
+# with a notice and never created.
+fresh_repo v2.5.0
+run_bump 2.6.0 || fail "BUMP-TFVARS-ABSENT: script exited non-zero"
+for f in "${TFVARS_FILES[@]}"; do
+  grep -qE "^::notice::$f does not exist on this branch; skipping\$" "$WORK/log" \
+    || fail "BUMP-TFVARS-ABSENT: no notice for $f"
+  [[ -e "$WORK/repo/$f" ]] && fail "BUMP-TFVARS-ABSENT: $f was created"
+done
 
 # Ordering guard: pin-deploy-templates pushes to the release branch; if it
 # runs concurrently with push-mintlify-changelog (which also pushes to that
