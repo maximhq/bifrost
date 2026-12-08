@@ -434,6 +434,15 @@ type RealtimeTranslationSelector interface {
 	TranslatesRealtime(model, intent string) bool
 }
 
+// RealtimeDialer opens a WebSocket through the gateway's provider connection pool and proxy.
+type RealtimeDialer func(ctx *BifrostContext, url string, headers map[string]string) (RealtimeUpstream, *BifrostError)
+
+// RealtimeBootstrapConnector opens an upstream that needs the client's initial transcription
+// settings at handshake time and controls how audio is written to the connection.
+type RealtimeBootstrapConnector interface {
+	ConnectRealtimeWithBootstrap(ctx *BifrostContext, key Key, model, intent string, frames [][]byte, dial RealtimeDialer) (RealtimeUpstream, *BifrostError)
+}
+
 // RealtimeBootstrapDialer is optional for providers whose upstream URL depends on the settings the client
 // sends first, which a transcription session does when the provider fixes them at connect. frames are the
 // text frames the client sent before the session was admitted, in order.

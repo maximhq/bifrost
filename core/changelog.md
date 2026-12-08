@@ -1,3 +1,4 @@
+- [feat]: support Gnani Prisma realtime transcription with paced PCM frames and language updates [@ANAMASGARD](https://github.com/ANAMASGARD)
 - [feat]: transcribe short audio files with Gnani Prisma v2.5 and v3.0
 - [feat]: add Gnani Evon chat completions and a stateless Responses bridge [@ANAMASGARD](https://github.com/ANAMASGARD)
 - fix: resolve host environment references before starting STDIO MCP clients on Windows [@mat973252](https://github.com/mat973252)

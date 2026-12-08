@@ -181,7 +181,7 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 		sessionReq.Model = aliasConfig.ModelID
 	}
 
-	speech, bifrostErr := provider.OpenSpeechSession(ctx, key, &sessionReq, h.dialer(req.Provider, key))
+	speech, bifrostErr := provider.OpenSpeechSession(ctx, key, &sessionReq, sessionDialer(h.config, h.pool, req.Provider, key))
 	if bifrostErr != nil {
 		failure = bifrostErr
 		clientConn.writeRealtimeError(failure)
@@ -249,20 +249,20 @@ func (h *WSSpeechSessionHandler) noIncrementalSpeechMessage(providerKey schemas.
 	return message + "; it is available for " + strings.Join(capable, ", ")
 }
 
-// dialer opens a provider connection through the pool, which counts it and applies the provider's proxy.
-func (h *WSSpeechSessionHandler) dialer(providerKey schemas.ModelProvider, key schemas.Key) schemas.SpeechSessionDialer {
+// sessionDialer opens a provider connection through the pool, which counts it and applies the provider's proxy.
+func sessionDialer(config *lib.Config, pool *bfws.Pool, providerKey schemas.ModelProvider, key schemas.Key) schemas.RealtimeDialer {
 	var proxyConfig *schemas.ProxyConfig
-	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
+	if stored, ok := config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
 		proxyConfig = stored.Config.ProxyConfig
 	}
 	return func(_ *schemas.BifrostContext, url string, headers map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
-		upstream, err := h.pool.Get(bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: url}, mapToHTTPHeader(headers), proxyConfig)
+		upstream, err := pool.Get(bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: url}, mapToHTTPHeader(headers), proxyConfig)
 		if err != nil {
 			// Only the status reaches the client; the URL and body stay in the server log.
-			logger.Warn("speech session dial failed: %v", err)
-			return nil, newRealtimeWireBifrostError(502, "server_error", "failed to open the speech session at the provider")
+			logger.Warn("websocket session dial failed: %v", err)
+			return nil, newRealtimeWireBifrostError(502, "server_error", "failed to open the session at the provider")
 		}
-		return &speechSessionUpstream{UpstreamConn: upstream, pool: h.pool}, nil
+		return &speechSessionUpstream{UpstreamConn: upstream, pool: pool}, nil
 	}
 }
 
