@@ -180,6 +180,7 @@
                   "providers/supported-providers/runway",
                   "providers/supported-providers/sagemaker",
                   "providers/supported-providers/sarvam",
+                  "providers/supported-providers/scx-ai",
                   "providers/supported-providers/sgl",
                   "providers/supported-providers/soniox",
                   "providers/supported-providers/typesafe",
