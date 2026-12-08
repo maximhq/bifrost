@@ -503,6 +503,8 @@ helm install bifrost bifrost/bifrost -f bedrock-assumerole-values.yaml
 
 **Batch API - S3 configuration**
 
+`batch_s3_config` also limits the S3 locations a key serves for file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's `prefix` when one is set. A `prefix` names a folder: `batch` and `batch/` both mean objects under `batch/`. This covers file upload, list, retrieve, delete and content, and a batch job's input file and output location. A request for any other location is refused with a `403` before Bifrost signs a request to S3. The input Bifrost writes for an inline batch goes to a `bifrost-batch-input/` folder inside the prefix that covers the output location. A key that lists no buckets accepts whichever bucket the request names.
+
 ```yaml
 bedrock_key_config:
   region: "us-east-1"
