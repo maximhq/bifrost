@@ -313,13 +313,13 @@ func (progress *converseStreamProgress) observe(message eventstream.Message, eve
 	}
 }
 
-func (progress *converseStreamProgress) incompleteError(usage *schemas.BifrostLLMUsage) *schemas.BifrostError {
-	streamError := providerUtils.NewBifrostUpstreamConnectionError(
+// incompleteError reports a stream Bedrock ended before messageStop. It is the
+// provider failing the turn, so it carries no billed usage.
+func (progress *converseStreamProgress) incompleteError() *schemas.BifrostError {
+	return providerUtils.NewBifrostUpstreamConnectionError(
 		fmt.Sprintf("Bedrock Converse stream ended before messageStop (events: %d, last event: %q)", progress.eventCount, progress.lastEventType),
 		io.ErrUnexpectedEOF,
 	)
-	streamError.ExtraFields.BilledUsage = usage
-	return streamError
 }
 
 // newBedrockStreamException builds a BifrostError from an AWS EventStream
@@ -748,14 +748,13 @@ func awsAuthConfig(keyCfg *schemas.BedrockKeyConfig) awsauth.Config {
 
 // listModelsByKey performs a list models request to Bedrock's API for a single key.
 // It retrieves all foundation models available in Amazon Bedrock for a specific key.
-// listMantleModels lists models from the Bedrock Mantle (OpenAI-compatible) /v1/models
-// endpoint, converted to a Bifrost response with the same allow/blacklist/alias gating as
-// the foundation-model path. The bare /v1/models path returns the full mantle catalog
+// listMantleModels fetches the Bedrock Mantle (OpenAI-compatible) /v1/models catalog; listModelsByKey
+// filters it through the key's pipeline. The bare /v1/models path returns the full mantle catalog
 // (including the mantle-only gpt-5.x / gemma-4 models that ListFoundationModels omits).
 // The request is signed as it is sent (mantleSigV4Headers signs POST and can't be reused
 // for this GET). Best-effort: returns nil on any failure so the foundation-model list is
 // still returned.
-func (provider *BedrockProvider) listMantleModels(ctx *schemas.BifrostContext, key schemas.Key, region string, unfiltered bool) *schemas.BifrostListModelsResponse {
+func (provider *BedrockProvider) listMantleModels(ctx *schemas.BifrostContext, key schemas.Key, region string) *openai.OpenAIListModelsResponse {
 	mURL := mantleOpenAIURL(bedrockEndpoints(key.BedrockKeyConfig), region, "", "models")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mURL, nil)
 	if err != nil {
@@ -791,7 +790,69 @@ func (provider *BedrockProvider) listMantleModels(ctx *schemas.BifrostContext, k
 		provider.logger.Warn("failed to parse mantle list-models response: %v", err)
 		return nil
 	}
-	return mantleResponse.ToBifrostListModelsResponse(provider.GetProviderKey(), key.Models, key.BlacklistedModels, key.Aliases, unfiltered)
+	return mantleResponse
+}
+
+// bedrockInferenceProfilesMaxPages bounds ListInferenceProfiles pagination (1000 per page).
+const bedrockInferenceProfilesMaxPages = 10
+
+// listInferenceProfiles fetches the SYSTEM_DEFINED (cross-region) inference profiles callable
+// from the key's region via ListInferenceProfiles. Profiles are per source region, so a us-east-1
+// key yields us./global. IDs and an eu-west-1 key yields eu./global. IDs; the multi-key fan-out
+// unions them. Best-effort: returns nil on any failure (e.g. IAM lacking
+// bedrock:ListInferenceProfiles) so the foundation-model list is still returned.
+func (provider *BedrockProvider) listInferenceProfiles(ctx *schemas.BifrostContext, key schemas.Key, region string) *BedrockListInferenceProfilesResponse {
+	host := resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceControlPlane, region)
+	merged := &BedrockListInferenceProfilesResponse{}
+	nextToken := ""
+	for range bedrockInferenceProfilesMaxPages {
+		params := url.Values{}
+		params.Set("type", "SYSTEM_DEFINED")
+		params.Set("maxResults", "1000")
+		if nextToken != "" {
+			params.Set("nextToken", nextToken)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://%s/inference-profiles?%s", host, params.Encode()), nil)
+		if err != nil {
+			provider.logger.Warn("failed to build list-inference-profiles request: %v", err)
+			return nil
+		}
+		providerUtils.SetExtraHeadersHTTP(ctx, req, provider.networkConfig.ExtraHeaders, nil)
+		if key.Value.GetValue() != "" {
+			req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", key.Value.GetValue()))
+		} else if bifrostErr := signAWSRequest(ctx, req, key.BedrockKeyConfig, region, bedrockSigningService); bifrostErr != nil {
+			provider.logger.Warn("failed to sign list-inference-profiles request: %v", bifrostErr.Error.Message)
+			return nil
+		}
+
+		resp, err := providerUtils.DoHTTPRequest(provider.client, req)
+		if err != nil {
+			provider.logger.Warn("list-inference-profiles request failed: %v", err)
+			return nil
+		}
+		responseBody, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			provider.logger.Warn("failed to read list-inference-profiles response: %v", err)
+			return nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			provider.logger.Warn("list-inference-profiles returned status %d", resp.StatusCode)
+			return nil
+		}
+
+		page := &BedrockListInferenceProfilesResponse{}
+		if err := sonic.Unmarshal(responseBody, page); err != nil {
+			provider.logger.Warn("failed to parse list-inference-profiles response: %v", err)
+			return nil
+		}
+		merged.InferenceProfileSummaries = append(merged.InferenceProfileSummaries, page.InferenceProfileSummaries...)
+		if page.NextToken == nil || *page.NextToken == "" {
+			return merged
+		}
+		nextToken = *page.NextToken
+	}
+	return merged
 }
 
 func (provider *BedrockProvider) listModelsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
@@ -881,26 +942,45 @@ func (provider *BedrockProvider) listModelsByKey(ctx *schemas.BifrostContext, ke
 		return nil, bifrostErr
 	}
 
-	// Convert to Bifrost response
-	response := bedrockResponse.ToBifrostListModelsResponse(providerName, key.Models, key.BlacklistedModels, key.Aliases, request.Unfiltered)
-	if response == nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to convert Bedrock model list response", nil)
+	// One pipeline for every list source. Each source only filters; the allowlist backfill runs once
+	// after all of them, so a placeholder never shadows a model that a later source lists.
+	pipeline := &providerUtils.ListModelsPipeline{
+		AllowedModels:     key.Models,
+		BlacklistedModels: key.BlacklistedModels,
+		Aliases:           key.Aliases,
+		Unfiltered:        request.Unfiltered,
+		ProviderKey:       providerName,
+		MatchFns:          providerUtils.DefaultMatchFns(),
 	}
+	response := &schemas.BifrostListModelsResponse{Data: make([]schemas.Model, 0, len(bedrockResponse.ModelSummaries))}
+	if !pipeline.ShouldEarlyExit() {
+		included := make(map[string]bool)
+		response.Data = append(response.Data, bedrockResponse.ToBifrostModels(providerName, pipeline, included)...)
 
-	// Merge in the mantle catalog: ListFoundationModels omits the mantle-only models
-	// (gpt-5.x, gemma-4, ...) served on the OpenAI-compatible endpoint. Same gating, dedup by id.
-	if mantleResponse := provider.listMantleModels(ctx, key, region, request.Unfiltered); mantleResponse != nil {
-		seen := make(map[string]struct{}, len(response.Data))
-		for _, m := range response.Data {
-			seen[m.ID] = struct{}{}
-		}
-		for _, m := range mantleResponse.Data {
-			if _, ok := seen[m.ID]; ok {
-				continue
+		// Cross-region inference profiles (us./eu./apac./global. ...): ListFoundationModels returns only
+		// bare IDs, and most Claude/Llama/Stability models are invokable only through a profile. With
+		// by* filters set, only profiles whose foundation model survived the filter are kept.
+		if profilesResponse := provider.listInferenceProfiles(ctx, key, region); profilesResponse != nil {
+			foundationModels := make(map[string]*BedrockModel, len(bedrockResponse.ModelSummaries))
+			for i := range bedrockResponse.ModelSummaries {
+				foundationModels[bedrockResponse.ModelSummaries[i].ModelID] = &bedrockResponse.ModelSummaries[i]
 			}
-			seen[m.ID] = struct{}{}
-			response.Data = append(response.Data, m)
+			response.Data = append(response.Data, profilesResponse.ToBifrostModels(providerName, pipeline, included, foundationModels, len(params) > 0)...)
 		}
+
+		// Mantle catalog: ListFoundationModels omits the mantle-only models (gpt-5.x, gemma-4, ...)
+		// served on the OpenAI-compatible endpoint.
+		if mantleResponse := provider.listMantleModels(ctx, key, region); mantleResponse != nil {
+			response.Data = append(response.Data, toBifrostMantleModels(mantleResponse, providerName, pipeline, included)...)
+		}
+
+		// Sources dedupe on the exact ID, so aliases differing only by case are both listed; backfill
+		// compares case-insensitively and takes lowercased keys.
+		backfillIncluded := make(map[string]bool, len(included))
+		for id := range included {
+			backfillIncluded[strings.ToLower(id)] = true
+		}
+		response.Data = append(response.Data, pipeline.BackfillModels(backfillIncluded)...)
 	}
 
 	response.ExtraFields.Latency = time.Since(startTime).Milliseconds()
@@ -1538,7 +1618,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 					if !progress.messageStopped {
 						normalizeUsage()
 						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-						streamErr := providerUtils.EnrichError(ctx, progress.incompleteError(usage), jsonData, progress.lastPayload, provider.sendBackRawRequest, provider.sendBackRawResponse, time.Since(startTime))
+						streamErr := providerUtils.EnrichError(ctx, progress.incompleteError(), jsonData, progress.lastPayload, provider.sendBackRawRequest, provider.sendBackRawResponse, time.Since(startTime))
 						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, streamErr, responseChan, provider.logger, postHookSpanFinalizer)
 						return
 					}
@@ -2037,7 +2117,7 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 					if !progress.messageStopped {
 						normalizeUsage()
 						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-						streamErr := providerUtils.EnrichError(ctx, progress.incompleteError(billedUsage), jsonData, progress.lastPayload, provider.sendBackRawRequest, provider.sendBackRawResponse, time.Since(startTime))
+						streamErr := providerUtils.EnrichError(ctx, progress.incompleteError(), jsonData, progress.lastPayload, provider.sendBackRawRequest, provider.sendBackRawResponse, time.Since(startTime))
 						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, streamErr, responseChan, provider.logger, postHookSpanFinalizer)
 						return
 					}

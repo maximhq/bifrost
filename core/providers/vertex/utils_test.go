@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1436,6 +1437,13 @@ func TestClassifyURLSource(t *testing.T) {
 		{name: "http to gemini is fetched", url: "http://example.com/a.pdf", want: urlSourceFetchHTTP},
 		{name: "gcs to gemini is forwarded", url: "gs://bucket/clip.mp4", want: urlSourceForward},
 		{name: "data uri to gemini is forwarded", url: "data:image/png;base64,iVBORw0KGgo=", want: urlSourceForward},
+		{name: "youtube watch url to gemini is forwarded", url: "https://www.youtube.com/watch?v=abc123", want: urlSourceForward},
+		{name: "bare youtube host to gemini is forwarded", url: "https://youtube.com/watch?v=abc123", want: urlSourceForward},
+		{name: "mobile youtube url to gemini is forwarded", url: "https://m.youtube.com/watch?v=abc123", want: urlSourceForward},
+		{name: "youtu.be short link to gemini is forwarded", url: "https://youtu.be/abc123", want: urlSourceForward},
+		{name: "youtube host match ignores case", url: "https://WWW.YouTube.com/watch?v=abc123", want: urlSourceForward},
+		{name: "lookalike youtube host to gemini is fetched", url: "https://youtube.com.example.com/watch?v=abc123", want: urlSourceFetchHTTP},
+		{name: "youtube url to claude is still fetched", url: "https://www.youtube.com/watch?v=abc123", anthropic: true, want: urlSourceFetchHTTP},
 
 		{name: "https to claude is fetched", url: "https://example.com/a.pdf", anthropic: true, want: urlSourceFetchHTTP},
 		{name: "http to claude is fetched", url: "http://example.com/a.pdf", anthropic: true, want: urlSourceFetchHTTP},
@@ -1466,13 +1474,15 @@ func TestClassifyURLSource(t *testing.T) {
 // intact. gs:// is the load-bearing case: downloading it fails outright today (the
 // reported bug) and forwarding keeps large media out of the 25 MiB inline path.
 // https is deliberately absent -- Vertex rejects a forwarded https fileUri, measured
-// against harness 47.10, so it stays on the fetch path. See classifyURLSource.
+// against harness 47.10, so it stays on the fetch path. YouTube is the https exception:
+// Vertex reads it itself, and downloading it only yields the watch page. See classifyURLSource.
 var forwardedGeminiURLs = []struct {
 	name string
 	url  string
 }{
 	{name: "gcs", url: "gs://my-bucket/video-eval/clip.mp4"},
 	{name: "data uri", url: "data:image/png;base64,iVBORw0KGgo="},
+	{name: "youtube", url: "https://www.youtube.com/watch?v=abc123"},
 }
 
 func TestInlineRemoteURLSourcesForwardsGeminiURLs(t *testing.T) {
@@ -2079,6 +2089,307 @@ func TestPassthroughWireFormat(t *testing.T) {
 	}
 }
 
+// Vertex streams Gemini 3 function call arguments only on streaming requests whose tools are all
+// function declarations, and the streamed pieces reach the client as argument deltas.
+func TestVertexGeminiStreamFunctionCallArguments(t *testing.T) {
+	const streamedCall = "data: " + `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c1","willContinue":true}}]}}],"modelVersion":"gemini-3.8-flash"}` + "\n\n" +
+		"data: " + `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":"light","willContinue":true}],"willContinue":true}}]}}],"modelVersion":"gemini-3.8-flash"}` + "\n\n" +
+		"data: " + `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.q","stringValue":"house"}],"willContinue":true}}]}}],"modelVersion":"gemini-3.8-flash"}` + "\n\n" +
+		"data: " + `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{}}]}}],"modelVersion":"gemini-3.8-flash"}` + "\n\n" +
+		"data: " + `{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":3,"totalTokenCount":6},"modelVersion":"gemini-3.8-flash"}` + "\n\n"
+	const unaryCall = `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search","id":"c1","args":{"q":"lighthouse"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":3,"totalTokenCount":6}}`
+	const wholeCall = "data: " + unaryCall + "\n\n"
+	const textOnly = "data: " + `{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4}}` + "\n\n"
+	var mu sync.Mutex
+	var bodies []string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
+			// Like Vertex: pieces only when the flag is set, otherwise the call whole, and no call
+			// at all without tools or under mode NONE.
+			w.Header().Set("Content-Type", "text/event-stream")
+			switch {
+			case gjson.GetBytes(body, "toolConfig.functionCallingConfig.streamFunctionCallArguments").Bool():
+				_, _ = w.Write([]byte(streamedCall))
+			case gjson.GetBytes(body, "tools").Exists() && gjson.GetBytes(body, "toolConfig.functionCallingConfig.mode").String() != "NONE":
+				_, _ = w.Write([]byte(wholeCall))
+			default:
+				_, _ = w.Write([]byte(textOnly))
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(unaryCall))
+	}))
+	defer upstream.Close()
+
+	config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 10}}
+	config.CheckAndSetDefaults()
+	provider, err := NewVertexProvider(config, nil)
+	if err != nil {
+		t.Fatalf("NewVertexProvider: %v", err)
+	}
+	for _, client := range []*fasthttp.Client{provider.client, provider.streamingClient} {
+		client.Dial = func(string) (net.Conn, error) { return net.Dial("tcp", upstream.Listener.Addr().String()) }
+		client.TLSConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	key := schemas.Key{VertexKeyConfig: &schemas.VertexKeyConfig{
+		ProjectID:       *schemas.NewSecretVar("proj"),
+		Region:          *schemas.NewSecretVar("global"),
+		AuthCredentials: *schemas.NewSecretVar("test-credentials"),
+	}}
+	provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(key)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}))
+	noHooks := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	newCtx := func() *schemas.BifrostContext {
+		return schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	}
+	// collect drains a stream and assembles the call's arguments from its deltas, counting them,
+	// and the reply's text.
+	var deltas int
+	var text strings.Builder
+	collect := func(stream chan *schemas.BifrostStreamChunk, bifrostErr *schemas.BifrostError) (string, error) {
+		if bifrostErr != nil {
+			return "", errors.New(bifrostErr.GetErrorString())
+		}
+		var args strings.Builder
+		for {
+			select {
+			case chunk, ok := <-stream:
+				if !ok {
+					return args.String(), nil
+				}
+				if chunk.BifrostError != nil {
+					return "", errors.New(chunk.BifrostError.GetErrorString())
+				}
+				if chunk.BifrostChatResponse != nil {
+					for _, choice := range chunk.BifrostChatResponse.Choices {
+						if choice.ChatStreamResponseChoice != nil {
+							if content := choice.ChatStreamResponseChoice.Delta.Content; content != nil {
+								text.WriteString(*content)
+							}
+							for _, tc := range choice.ChatStreamResponseChoice.Delta.ToolCalls {
+								if tc.Function.Arguments != "" {
+									deltas++
+								}
+								args.WriteString(tc.Function.Arguments)
+							}
+						}
+					}
+				}
+				if ev := chunk.BifrostResponsesStreamResponse; ev != nil && ev.Type == schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta {
+					if *ev.Delta != "" {
+						deltas++
+					}
+					args.WriteString(*ev.Delta)
+				}
+				if ev := chunk.BifrostResponsesStreamResponse; ev != nil && ev.Type == schemas.ResponsesStreamResponseTypeOutputTextDelta && ev.Delta != nil {
+					text.WriteString(*ev.Delta)
+				}
+			case <-time.After(5 * time.Second):
+				return "", errors.New("stream did not finish")
+			}
+		}
+	}
+	// bothTools checks that the one upstream request kept the function next to googleSearch.
+	bothTools := func(args string, err error) (string, error) {
+		if err != nil {
+			return "", err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(bodies) != 1 {
+			return "", fmt.Errorf("upstream requests = %d, want 1", len(bodies))
+		}
+		if fd, gs := gjson.Get(bodies[0], "tools.#.functionDeclarations.#.name").Raw, gjson.Get(bodies[0], "tools.#.googleSearch").Raw; fd != `[["search"]]` || gs != `[{}]` {
+			return "", fmt.Errorf("upstream tools = %s, want the function and googleSearch", gjson.Get(bodies[0], "tools").Raw)
+		}
+		return args, nil
+	}
+	chatTool := []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "search"}}}
+	chat := func(model string, params *schemas.ChatParameters) *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{
+			Provider: schemas.Vertex,
+			Model:    model,
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+			Params:   params,
+		}
+	}
+	functionTool := schemas.ResponsesTool{Type: schemas.ResponsesToolTypeFunction, Name: new("search"), ResponsesToolFunction: &schemas.ResponsesToolFunction{}}
+	responses := func(tools ...schemas.ResponsesTool) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{
+			Provider: schemas.Vertex,
+			Model:    "gemini-3.8-flash",
+			Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+			Params:   &schemas.ResponsesParameters{Tools: tools},
+		}
+	}
+	// genai converts a /genai body the way the route does, recording the client's choice.
+	genai := func(body string) (*schemas.BifrostContext, *schemas.BifrostResponsesRequest, error) {
+		var in gemini.GeminiGenerationRequest
+		if err := in.UnmarshalJSON([]byte(body)); err != nil {
+			return nil, nil, fmt.Errorf("genai body: %w", err)
+		}
+		ctx := newCtx()
+		gemini.RecordStreamFunctionCallArguments(ctx, &in)
+		return ctx, in.ToBifrostResponsesRequest(ctx), nil
+	}
+	// anthropicStream converts a /anthropic body with the given tools array the way the route does.
+	anthropicStream := func(tools string) func() (string, error) {
+		return func() (string, error) {
+			var in anthropic.AnthropicMessageRequest
+			body := `{"model":"vertex/gemini-3.8-flash","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"tools":` + tools + `}`
+			if err := json.Unmarshal([]byte(body), &in); err != nil {
+				return "", fmt.Errorf("anthropic body: %w", err)
+			}
+			ctx := newCtx()
+			return collect(provider.ResponsesStream(ctx, noHooks, nil, key, in.ToBifrostResponsesRequest(ctx)))
+		}
+	}
+	eagerChatTool := func(name string, eager *bool) schemas.ChatTool {
+		return schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: name}, EagerInputStreaming: eager}
+	}
+	const genaiBody = `{"model":"vertex/gemini-3.8-flash","contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"search"}]}]`
+	genaiStream := func(rest string) func() (string, error) {
+		return func() (string, error) {
+			ctx, req, err := genai(genaiBody + rest + "}")
+			if err != nil {
+				return "", err
+			}
+			return collect(provider.ResponsesStream(ctx, noHooks, nil, key, req))
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		call     func() (string, error)
+		wantFlag bool
+		wantArgs string
+	}{
+		{"/v1/chat/completions stream", func() (string, error) {
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", &schemas.ChatParameters{Tools: chatTool})))
+		}, true, `{"q":"lighthouse"}`},
+		{"/v1/responses stream", func() (string, error) {
+			return collect(provider.ResponsesStream(newCtx(), noHooks, nil, key, responses(functionTool)))
+		}, true, `{"q":"lighthouse"}`},
+		{"/v1/chat/completions stream, every tool eager_input_streaming false", func() (string, error) {
+			params := &schemas.ChatParameters{Tools: []schemas.ChatTool{eagerChatTool("search", new(false)), eagerChatTool("lookup", new(false))}}
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", params)))
+		}, false, `{"q":"lighthouse"}`},
+		{"/v1/chat/completions stream, one tool eager_input_streaming false and one unset", func() (string, error) {
+			params := &schemas.ChatParameters{Tools: []schemas.ChatTool{eagerChatTool("search", new(false)), eagerChatTool("lookup", nil)}}
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", params)))
+		}, true, `{"q":"lighthouse"}`},
+		{"/v1/chat/completions stream, one tool eager_input_streaming false and one true", func() (string, error) {
+			params := &schemas.ChatParameters{Tools: []schemas.ChatTool{eagerChatTool("search", new(false)), eagerChatTool("lookup", new(true))}}
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", params)))
+		}, true, `{"q":"lighthouse"}`},
+		{"/v1/responses stream, eager_input_streaming false", func() (string, error) {
+			tool := functionTool
+			tool.EagerInputStreaming = new(false)
+			return collect(provider.ResponsesStream(newCtx(), noHooks, nil, key, responses(tool)))
+		}, false, `{"q":"lighthouse"}`},
+		{"/anthropic stream, eager_input_streaming false", anthropicStream(`[{"name":"search","input_schema":{"type":"object"},"eager_input_streaming":false}]`), false, `{"q":"lighthouse"}`},
+		{"/anthropic stream, eager_input_streaming unset", anthropicStream(`[{"name":"search","input_schema":{"type":"object"}}]`), true, `{"q":"lighthouse"}`},
+		{"/anthropic stream, schema-free tool with eager_input_streaming false", anthropicStream(`[{"name":"search","eager_input_streaming":false}]`), false, `{"q":"lighthouse"}`},
+		{"/anthropic stream, eager_input_streaming false and a schema-free tool unset", anthropicStream(`[{"name":"search","input_schema":{"type":"object"},"eager_input_streaming":false},{"name":"lookup"}]`), true, `{"q":"lighthouse"}`},
+		{"/genai stream, client did not ask", genaiStream(""), false, `{"q":"lighthouse"}`},
+		{"/genai stream, client asked", genaiStream(`,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":true}}`), true, `{"q":"lighthouse"}`},
+		{"/genai stream, client asked in snake_case", genaiStream(`,"tool_config":{"function_calling_config":{"stream_function_call_arguments":true}}`), true, `{"q":"lighthouse"}`},
+		{"/genai stream, client said false", genaiStream(`,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":false}}`), false, `{"q":"lighthouse"}`},
+		{"/genai stream, client asked next to googleSearch", func() (string, error) {
+			ctx, req, err := genai(`{"model":"vertex/gemini-3.8-flash","contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"search"}]},{"googleSearch":{}}],"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":true}}}`)
+			if err != nil {
+				return "", err
+			}
+			return bothTools(collect(provider.ResponsesStream(ctx, noHooks, nil, key, req)))
+		}, false, `{"q":"lighthouse"}`},
+		{"/genai unary, client asked", func() (string, error) {
+			ctx, req, err := genai(genaiBody + `,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":true}}}`)
+			if err != nil {
+				return "", err
+			}
+			resp, bifrostErr := provider.Responses(ctx, key, req)
+			if bifrostErr != nil {
+				return "", errors.New(bifrostErr.GetErrorString())
+			}
+			for _, item := range resp.Output {
+				if item.ResponsesToolMessage != nil && item.Arguments != nil {
+					return *item.Arguments, nil
+				}
+			}
+			return "", nil
+		}, false, `{"q":"lighthouse"}`},
+		{"/v1/responses stream next to web_search", func() (string, error) {
+			return bothTools(collect(provider.ResponsesStream(newCtx(), noHooks, nil, key, responses(functionTool, schemas.ResponsesTool{Type: schemas.ResponsesToolTypeWebSearch}))))
+		}, false, `{"q":"lighthouse"}`},
+		{"/v1/chat/completions stream with tool_choice none", func() (string, error) {
+			params := &schemas.ChatParameters{Tools: chatTool, ToolChoice: &schemas.ChatToolChoice{ChatToolChoiceStr: new(string(schemas.ChatToolChoiceTypeNone))}}
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", params)))
+		}, false, ""},
+		{"/v1/chat/completions stream on Gemini 2.5", func() (string, error) {
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-2.5-flash", &schemas.ChatParameters{Tools: chatTool})))
+		}, false, `{"q":"lighthouse"}`},
+		{"/v1/chat/completions stream without tools", func() (string, error) {
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", nil)))
+		}, false, ""},
+		{"/v1/chat/completions unary", func() (string, error) {
+			resp, bifrostErr := provider.ChatCompletion(newCtx(), key, chat("gemini-3.8-flash", &schemas.ChatParameters{Tools: chatTool}))
+			if bifrostErr != nil {
+				return "", errors.New(bifrostErr.GetErrorString())
+			}
+			return resp.Choices[0].Message.ToolCalls[0].Function.Arguments, nil
+		}, false, `{"q":"lighthouse"}`},
+		{"/v1/responses unary", func() (string, error) {
+			resp, bifrostErr := provider.Responses(newCtx(), key, responses(functionTool))
+			if bifrostErr != nil {
+				return "", errors.New(bifrostErr.GetErrorString())
+			}
+			for _, item := range resp.Output {
+				if item.ResponsesToolMessage != nil && item.Arguments != nil {
+					return *item.Arguments, nil
+				}
+			}
+			return "", nil
+		}, false, `{"q":"lighthouse"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			bodies = nil
+			mu.Unlock()
+			deltas = 0
+			text.Reset()
+			args, err := tc.call()
+			if err != nil {
+				t.Fatalf("call failed: %v", err)
+			}
+			mu.Lock()
+			got := bodies
+			mu.Unlock()
+			if len(got) != 1 {
+				t.Fatalf("upstream requests = %d, want 1", len(got))
+			}
+			flag := gjson.Get(got[0], "toolConfig.functionCallingConfig.streamFunctionCallArguments")
+			if tc.wantFlag != flag.Exists() || (flag.Exists() && flag.Raw != "true") {
+				t.Fatalf("streamFunctionCallArguments = %q, want present=%v; body %s", flag.Raw, tc.wantFlag, got[0])
+			}
+			if args != tc.wantArgs {
+				t.Fatalf("arguments = %q, want %q", args, tc.wantArgs)
+			}
+			if tc.wantFlag && deltas < 2 {
+				t.Fatalf("argument deltas = %d, want the pieces as separate deltas", deltas)
+			}
+			if tc.wantArgs == "" && text.String() != "hi" {
+				t.Fatalf("text = %q, want the reply's text %q", text.String(), "hi")
+			}
+		})
+	}
+}
+
 // Session routing sends prompt_cache_key as session_id only from a Vertex key that opts in, only on
 // Gemini generateContent calls, and never over a session ID the caller passes through itself.
 func TestVertexSessionRoutingSendsPromptCacheKey(t *testing.T) {
@@ -2562,5 +2873,21 @@ func TestVertexListModelsAPIKeyOnlyKeyListsConfiguration(t *testing.T) {
 	}
 	if n := hits.Load(); n != 0 {
 		t.Errorf("an API-key-only key called Model Garden %d times", n)
+	}
+}
+
+// BenchmarkClassifyURLSource covers the common https document (now one host lookup first) and a
+// YouTube URL on a Gemini-family model.
+func BenchmarkClassifyURLSource(b *testing.B) {
+	for _, c := range []struct{ name, url string }{
+		{"https_document", "https://example.com/letters/2024ltr.pdf"},
+		{"youtube", "https://www.youtube.com/watch?v=jNQXAC9IVRw"},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = classifyURLSource(c.url, false)
+			}
+		})
 	}
 }

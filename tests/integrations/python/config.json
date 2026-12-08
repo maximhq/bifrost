@@ -745,6 +745,19 @@
           },
           "weight": 1,
           "models": ["stability.stable-image-core-v1:1"]
+        },
+        {
+          "name": "Bedrock List Models Profile Alias",
+          "bedrock_key_config": {
+            "access_key": "env.AWS_ACCESS_KEY_ID",
+            "secret_key": "env.AWS_SECRET_ACCESS_KEY",
+            "region": "env.AWS_REGION"
+          },
+          "weight": 1,
+          "models": ["bf-listmodels-profile-alias"],
+          "aliases": {
+            "bf-listmodels-profile-alias": { "model_id": "global.anthropic.claude-sonnet-4-6" }
+          }
         }
       ],
       "network_config": {
@@ -1369,6 +1382,27 @@
         ]
       }
     },
+    "openai_raw_errors": {
+      "send_back_raw_request": true,
+      "send_back_raw_response": true,
+      "store_raw_request_response": true,
+      "raw_request_response_mode": "errors_only",
+      "keys": [
+        {
+          "name": "OpenAI API Key",
+          "value": "env.OPENAI_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ],
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "is_key_less": false
+      },
+      "network_config": {
+        "default_request_timeout_in_seconds": 300
+      }
+    },
     "anthropic_pc_edge": {
       "send_back_raw_request": true,
       "send_back_raw_response": true,
@@ -1898,6 +1932,9 @@
           },
           {
             "relay_name": "harness-relay-jobs"
+          },
+          {
+            "relay_name": "harness-relay-routes"
           }
         ]
       },
@@ -1909,6 +1946,20 @@
         "relay_grants": [
           {
             "relay_name": "harness-relay-alpha"
+          }
+        ]
+      },
+      {
+        "name": "Harness relay key granted one route of harness-relay-routes",
+        "id": "vk-harness-relay-route",
+        "value": "sk-bf-harness-relay-route",
+        "is_active": true,
+        "relay_configs": [
+          {
+            "relay_name": "harness-relay-routes",
+            "routes": [
+              "5e1a7c00-0000-4000-8000-00000000a11d"
+            ]
           }
         ]
       },
@@ -2112,6 +2163,30 @@
         "cost_per_request": 0.003
       },
       "skip_route_check": true
+    },
+    {
+      "name": "harness-relay-routes",
+      "description": "Harness relay (relays-e2e): pinned route IDs and skip_route_check, granted per route to vk-harness-relay-route",
+      "base_url": "http://127.0.0.1:8783",
+      "auth": {
+        "type": "none"
+      },
+      "usage": {
+        "cost_per_request": 0.001
+      },
+      "skip_route_check": true,
+      "routes": [
+        {
+          "id": "5e1a7c00-0000-4000-8000-00000000a11d",
+          "method": "POST",
+          "path": "/v1/allowed"
+        },
+        {
+          "id": "5e1a7c00-0000-4000-8000-00000000de1d",
+          "method": "POST",
+          "path": "/v1/denied"
+        }
+      ]
     },
     {
       "name": "harness-relay-forced",

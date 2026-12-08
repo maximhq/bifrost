@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "自動模式分類器",
 		"title": "供應商",
 		"configuredProviders": "已配置的供應商",
 		"selectProvider": "選擇供應商",
@@ -143,7 +144,11 @@
 			"sendBackRawResponseHint": "可用請求頭按請求覆蓋：<code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "儲存原始請求/響應",
 			"storeRawHelp": "將原始請求和響應載荷持久化到日誌記錄中。",
-			"storeRawHint": "可用請求頭按請求覆蓋：<code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "可用請求頭按請求覆蓋：<code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "套用範圍",
+			"rawModeHelp": "選擇上述原始請求/回應設定是套用於所有請求，還是僅套用於已到達供應商並失敗的請求。",
+			"rawModeAll": "所有請求",
+			"rawModeErrorsOnly": "僅失敗的請求"
 		},
 		"openaiConfig": "OpenAI 配置",
 		"network": {
@@ -1645,6 +1650,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "輸出 / 標準語音音訊權杖（Voice Live）",
 			"input_cost_per_custom_speech_audio_token_voice_live": "輸入 / 自訂語音音訊權杖（Voice Live）",
 			"output_cost_per_custom_speech_audio_token_voice_live": "輸出 / 自訂語音音訊權杖（Voice Live）",
+			"output_cost_per_avatar_second": "輸出 / 虛擬形象秒",
+			"output_cost_per_custom_avatar_second": "輸出 / 自訂虛擬形象秒",
 			"output_cost_per_video_token": "輸出 / 影片權杖",
 			"input_cost_per_image_token": "輸入 / 圖片 token",
 			"input_cost_per_image": "輸入 / 圖片",

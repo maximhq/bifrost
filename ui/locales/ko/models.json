@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "자동 모드 분류기",
 		"title": "공급자",
 		"configuredProviders": "구성된 공급자",
 		"selectProvider": "제공업체 선택",
@@ -143,7 +144,11 @@
 			"sendBackRawResponseHint": "헤더로 요청별 재정의: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "원시 요청/응답 저장",
 			"storeRawHelp": "로그 레코드에 원시 요청 및 응답 페이로드를 유지해요.",
-			"storeRawHint": "헤더로 요청별 재정의: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "헤더로 요청별 재정의: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "적용 대상",
+			"rawModeHelp": "위의 원시 요청/응답 설정을 모든 요청에 적용할지, 프로바이더에 도달한 뒤 실패한 요청에만 적용할지 선택합니다.",
+			"rawModeAll": "모든 요청",
+			"rawModeErrorsOnly": "실패한 요청만"
 		},
 		"openaiConfig": "OpenAI 구성",
 		"network": {
@@ -1645,6 +1650,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "출력 / 표준 음성 오디오 토큰 (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "입력 / 맞춤 음성 오디오 토큰 (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "출력 / 맞춤 음성 오디오 토큰 (Voice Live)",
+			"output_cost_per_avatar_second": "출력 / 아바타 초",
+			"output_cost_per_custom_avatar_second": "출력 / 맞춤 아바타 초",
 			"output_cost_per_video_token": "출력 / 비디오 토큰",
 			"input_cost_per_image_token": "입력 / 이미지 토큰",
 			"input_cost_per_image": "입력 / 이미지",

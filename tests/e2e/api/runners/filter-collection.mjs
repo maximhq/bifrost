@@ -459,6 +459,8 @@ const itemMatchesSmoke = (item, ancestorNames) => {
     const manifest = JSON.parse(readFileSync(SMOKE, "utf8"));
     smokeKeys = new Set();
     for (const pillar of manifest.pillars || []) {
+      // A pillar with its own harness (the relay pillar) names rows of that harness's collection.
+      if (pillar.harness) continue;
       for (const req of pillar.requests || []) smokeKeys.add(smokeKey(req.folder, req.name));
     }
     console.error(`[filter-collection] smoke: ${smokeKeys.size} folder+name key(s) from ${SMOKE}`);

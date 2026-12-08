@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -281,59 +282,27 @@ func TestAnthropicChatStreamCompleteUnaffected(t *testing.T) {
 	}
 }
 
-// Anthropic reports cache_read_input_tokens and cache_creation_input_tokens
-// exclusive of input_tokens - total input is the sum of all three
-// (https://platform.claude.com/docs/en/build-with-claude/prompt-caching). The
-// stream accumulator therefore folds the cache counters into PromptTokens/
-// TotalTokens exactly once at stream end. SendStreamTruncatedError snapshots the
-// usage handle when it bills, so the fold must happen before the send: otherwise a
-// cache-heavy request that dies mid-stream bills only the post-breakpoint tokens.
-
-const (
-	truncationCacheInputTokens  = 5
-	truncationCacheReadTokens   = 100
-	truncationCacheWriteTokens  = 20
-	truncationCacheFoldedTokens = truncationCacheInputTokens + truncationCacheReadTokens + truncationCacheWriteTokens
-)
-
+// A stream Anthropic cuts off before message_stop is a failed turn the provider
+// does not charge for, so the truncation error bills nothing even though
+// message_start already reported input and cache tokens.
 const anthropicCachedMessageStart = "event: message_start\n" +
 	`data: {"type":"message_start","message":{"id":"msg_repro","type":"message","role":"assistant","model":"claude-repro","content":[],` +
 	`"usage":{"input_tokens":5,"output_tokens":0,"cache_read_input_tokens":100,"cache_creation_input_tokens":20}}}` + "\n\n" +
 	"event: content_block_start\n" +
 	`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n"
 
-// assertCacheFoldedBilledUsage pins the billed snapshot carried by a truncation
-// error: the cache counters must survive intact *and* already be folded into the
-// top-level prompt/total, which is what the cost calculation downstream charges on.
-func assertCacheFoldedBilledUsage(t *testing.T, err *schemas.BifrostError) {
+// assertTruncationBillsNothing pins that a truncation error carries no billed usage.
+func assertTruncationBillsNothing(t *testing.T, err *schemas.BifrostError) {
 	t.Helper()
 	if err == nil {
-		t.Fatal("expected a truncation error carrying billed usage, got nil")
+		t.Fatal("expected a truncation error, got nil")
 	}
-	billed := err.ExtraFields.BilledUsage
-	if billed == nil {
-		t.Fatal("truncated stream must bill for tokens the provider already reported")
-	}
-	if billed.PromptTokens != truncationCacheFoldedTokens {
-		t.Errorf("PromptTokens = %d, want %d (input %d + cache read %d + cache write %d)",
-			billed.PromptTokens, truncationCacheFoldedTokens,
-			truncationCacheInputTokens, truncationCacheReadTokens, truncationCacheWriteTokens)
-	}
-	if billed.TotalTokens != truncationCacheFoldedTokens {
-		t.Errorf("TotalTokens = %d, want %d", billed.TotalTokens, truncationCacheFoldedTokens)
-	}
-	if billed.PromptTokensDetails == nil {
-		t.Fatal("expected the cache breakdown to survive onto the billed snapshot")
-	}
-	if billed.PromptTokensDetails.CachedReadTokens != truncationCacheReadTokens {
-		t.Errorf("CachedReadTokens = %d, want %d", billed.PromptTokensDetails.CachedReadTokens, truncationCacheReadTokens)
-	}
-	if billed.PromptTokensDetails.CachedWriteTokens != truncationCacheWriteTokens {
-		t.Errorf("CachedWriteTokens = %d, want %d", billed.PromptTokensDetails.CachedWriteTokens, truncationCacheWriteTokens)
+	if billed := err.ExtraFields.BilledUsage; billed != nil {
+		t.Fatalf("a stream the provider truncated billed %+v", billed)
 	}
 }
 
-func TestAnthropicChatStreamTruncatedBillsCachedTokens(t *testing.T) {
+func TestAnthropicChatStreamTruncatedBillsNothing(t *testing.T) {
 	server := anthropicSSEServer(t, anthropicCachedMessageStart+anthropicTextDelta, true)
 	defer server.Close()
 
@@ -351,10 +320,10 @@ func TestAnthropicChatStreamTruncatedBillsCachedTokens(t *testing.T) {
 	}
 	final := chunks[len(chunks)-1]
 	assertAnthropicTruncationError(t, final.BifrostError)
-	assertCacheFoldedBilledUsage(t, final.BifrostError)
+	assertTruncationBillsNothing(t, final.BifrostError)
 }
 
-func TestAnthropicResponsesStreamTruncatedBillsCachedTokens(t *testing.T) {
+func TestAnthropicResponsesStreamTruncatedBillsNothing(t *testing.T) {
 	server := anthropicSSEServer(t, anthropicCachedMessageStart+anthropicTextDelta, true)
 	defer server.Close()
 
@@ -381,7 +350,7 @@ func TestAnthropicResponsesStreamTruncatedBillsCachedTokens(t *testing.T) {
 	}
 	final := chunks[len(chunks)-1]
 	assertAnthropicTruncationError(t, final.BifrostError)
-	assertCacheFoldedBilledUsage(t, final.BifrostError)
+	assertTruncationBillsNothing(t, final.BifrostError)
 }
 
 // A turn the provider cut short at its output-token cap arrives on the Responses
@@ -471,6 +440,91 @@ func TestAnthropicEgressFailedEmitsErrorEvent(t *testing.T) {
 	if events[0].Error == nil || events[0].Error.Message != "upstream generation failed" {
 		t.Error("error event must carry the upstream failure message")
 	}
+}
+
+// TestAnthropicStreamErrorEventCarriesRawPayloadsInErrorsOnlyMode pins that an error event after
+// content keeps the request body and the event itself under raw_request_response_mode errors_only,
+// where the earlier chunks captured nothing, and attaches neither when capture is off.
+func TestAnthropicStreamErrorEventCarriesRawPayloadsInErrorsOnlyMode(t *testing.T) {
+	prelude := "event: message_start\n" +
+		`data: {"type":"message_start","message":{"id":"msg_err","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}` + "\n\n" +
+		"event: content_block_start\n" +
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: content_block_delta\n" +
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}` + "\n\n" +
+		"event: error\n" +
+		`data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}` + "\n\n"
+	body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	headers := map[string]string{"Accept": "text/event-stream", "Cache-Control": "no-cache"}
+
+	type streamFn func(ctx *schemas.BifrostContext, url string) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError)
+	handlers := map[string]streamFn{
+		"chat": func(ctx *schemas.BifrostContext, url string) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			client, _ := newAnthropicTestStreamingClient(8, 30*time.Second)
+			return HandleAnthropicChatCompletionStreaming(ctx, client, url, body, headers, nil, 30, nil,
+				false, false, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		},
+		"responses": func(ctx *schemas.BifrostContext, url string) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			client, _ := newAnthropicTestStreamingClient(8, 30*time.Second)
+			return HandleAnthropicResponsesStream(ctx, client, url, body, headers, nil, 30, nil,
+				false, false, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		},
+	}
+	for name, run := range handlers {
+		for _, errorsOnly := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s errors_only=%v", name, errorsOnly), func(t *testing.T) {
+				srv := anthropicSSEServer(t, prelude, false)
+				defer srv.Close()
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, errorsOnly)
+				ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, errorsOnly)
+				ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, errorsOnly)
+
+				stream, setupErr := run(ctx, srv.URL)
+				if setupErr != nil {
+					t.Fatalf("setup failed: %+v", setupErr)
+				}
+				var streamErr *schemas.BifrostError
+				for _, chunk := range collectTruncationChunks(t, stream) {
+					if chunk.BifrostError != nil {
+						streamErr = chunk.BifrostError
+						continue
+					}
+					if extra := chunkExtraFields(chunk); extra != nil && (extra.RawRequest != nil || extra.RawResponse != nil) {
+						t.Fatalf("a successful chunk carried raw payloads: %+v", extra)
+					}
+				}
+				if streamErr == nil {
+					t.Fatal("expected the stream to end with the error event")
+				}
+				rawRequest, _ := streamErr.ExtraFields.RawRequest.(json.RawMessage)
+				rawResponse, _ := streamErr.ExtraFields.RawResponse.(json.RawMessage)
+				if !errorsOnly {
+					if streamErr.ExtraFields.RawRequest != nil || streamErr.ExtraFields.RawResponse != nil {
+						t.Fatalf("capture is off, got raw request %v and raw response %v", streamErr.ExtraFields.RawRequest, streamErr.ExtraFields.RawResponse)
+					}
+					return
+				}
+				if !strings.Contains(string(rawRequest), `"claude-sonnet-4-5"`) {
+					t.Fatalf("raw request = %q, want the request body", rawRequest)
+				}
+				if !strings.Contains(string(rawResponse), "overloaded_error") {
+					t.Fatalf("raw response = %q, want the error event", rawResponse)
+				}
+			})
+		}
+	}
+}
+
+// chunkExtraFields returns the extra fields of whichever response a stream chunk carries.
+func chunkExtraFields(chunk *schemas.BifrostStreamChunk) *schemas.BifrostResponseExtraFields {
+	switch {
+	case chunk.BifrostChatResponse != nil:
+		return &chunk.BifrostChatResponse.ExtraFields
+	case chunk.BifrostResponsesStreamResponse != nil:
+		return &chunk.BifrostResponsesStreamResponse.ExtraFields
+	}
+	return nil
 }
 
 // An SSE error event rides a committed HTTP 200, so the error carries no status of its

@@ -1284,6 +1284,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	if err := ApplyMCPOAuthPrivateAllowlist(config.ClientConfig.MCPOAuthPrivateAllowlist); err != nil {
 		return nil, fmt.Errorf("mcp_oauth_private_allowlist: %w", err)
 	}
+	if err := logstore.ApplyObjectStorageTags(config.ClientConfig.ObjectStorageTags, logger); err != nil {
+		return nil, fmt.Errorf("object_storage_tags: %w", err)
+	}
 	if oc := config.ClientConfig.OAuth2ServerConfig; oc != nil && slices.Contains(oc.AllowedRedirectURIs, configstoreTables.AllowAnyRedirectURI) {
 		logger.Warn(`oauth2_server_config.allowed_redirect_uris contains "*": any MCP OAuth client may register any https callback, so only the consent page stands between a user and a phishing client`)
 	}
@@ -1641,6 +1644,12 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 		return fmt.Errorf("vk_rotation_cooldown %s must not be negative", cd)
 	} else if cd > configstore.MaxVKRotationCooldown {
 		return fmt.Errorf("vk_rotation_cooldown %s exceeds the maximum of %s (30 days)", cd, configstore.MaxVKRotationCooldown)
+	}
+	// Object storage tags are applied after the client config is stored, so a config the
+	// upload path would refuse is rejected here first and never reaches the store, where it
+	// would fail every later startup too. The check tolerates an env.VAR this node lacks.
+	if err := logstore.CheckObjectStorageTags(cc.ObjectStorageTags); err != nil {
+		return fmt.Errorf("object_storage_tags: %w", err)
 	}
 	// When OAuth discovery is enabled, every issuer reference (the discovery
 	// documents' issuer/token_endpoint/jwks_uri, the authorize redirect, JWT
@@ -2162,6 +2171,9 @@ func processProvider(
 	if err := providerCfgInFile.Passthrough.Validate(); err != nil {
 		return fmt.Errorf("invalid passthrough for provider %s: %w", provider, err)
 	}
+	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
+		return fmt.Errorf("invalid raw_request_response_mode %q for provider %s: must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
+	}
 
 	baseProvider := provider
 	if providerCfgInFile.CustomProviderConfig != nil && providerCfgInFile.CustomProviderConfig.BaseProviderType != "" {
@@ -2205,6 +2217,9 @@ func processAuthoritativeProvider(
 	}
 	if err := providerCfgInFile.Passthrough.Validate(); err != nil {
 		logger.Warn("invalid passthrough for provider %s (writing through): %v", provider, err)
+	}
+	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
+		logger.Warn("invalid raw_request_response_mode %q for provider %s (writing through): must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
 	}
 	baseProvider := provider
 	if providerCfgInFile.CustomProviderConfig != nil && providerCfgInFile.CustomProviderConfig.BaseProviderType != "" {
@@ -2604,6 +2619,8 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 				continue
 			}
 			c.AuthType = authType
+			// Lowercased here so the runtime and the store hold the keys the API would save.
+			c.PerUserHeaderKeys = mcputils.CanonicalizeHeaderKeys(c.PerUserHeaderKeys)
 			// The token endpoint is discovered and stored the same way the API does
 			// on save; a client whose endpoint cannot be resolved is skipped. A stored
 			// client keeps its auth type, connection string, public-only rule, and its
@@ -4435,6 +4452,8 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			continue
 		}
 		configData.Governance.VirtualKeys[i].ConfigHash = fileVKHash
+		// Hashed as written; from here on the key's relay access is one list.
+		configData.Governance.VirtualKeys[i].PromoteDeprecatedRelayGrants()
 		// Preparing hash
 		found := false
 		for j, existingVirtualKey := range governanceConfig.VirtualKeys {
@@ -6184,10 +6203,10 @@ func updateGovernanceConfigInStore(
 		}
 
 		// The relays the file could grant, loaded once on first use: declared grants are checked
-		// against them, so a typo in one key's relay_grants is skipped with a warning rather than
+		// against them, so a typo in one key's relay_configs is skipped with a warning rather than
 		// failing the sync.
-		var storedRelayNames map[string]bool
-		relayNamesForGrants := func() (map[string]bool, error) {
+		var storedRelayNames map[string][]string
+		relayNamesForGrants := func() (map[string][]string, error) {
 			if storedRelayNames != nil {
 				return storedRelayNames, nil
 			}
@@ -6195,9 +6214,13 @@ func updateGovernanceConfigInStore(
 			if err != nil {
 				return nil, err
 			}
-			storedRelayNames = make(map[string]bool, len(relays))
+			storedRelayNames = make(map[string][]string, len(relays))
 			for _, r := range relays {
-				storedRelayNames[r.Name] = true
+				routeIDs := make([]string, 0, len(r.Routes))
+				for _, route := range r.Routes {
+					routeIDs = append(routeIDs, route.ID)
+				}
+				storedRelayNames[r.Name] = routeIDs
 			}
 			return storedRelayNames, nil
 		}
@@ -6223,27 +6246,27 @@ func updateGovernanceConfigInStore(
 			rateLimitID := virtualKey.RateLimitID
 			// Grants are written after the key, through the same checks an update uses: left here the
 			// save would cascade them, and one name with no stored relay or agent fails the whole sync.
-			relayGrants := virtualKey.RelayGrants
+			relayGrants := virtualKey.RelayConfigs
 			agentGrants := virtualKey.AgentGrants
 			virtualKey.ProviderConfigs = nil
 			virtualKey.MCPConfigs = nil
 			virtualKey.Budgets = nil
 			virtualKey.RateLimitID = nil
-			virtualKey.RelayGrants = nil
+			virtualKey.RelayConfigs = nil
 			virtualKey.AgentGrants = nil
 			// Here we wll filter provider / keys that are not available
 			if err := config.ConfigStore.CreateVirtualKey(ctx, virtualKey, tx); err != nil {
 				return fmt.Errorf("failed to create virtual key %s: %w", virtualKey.ID, err)
 			}
-			virtualKey.RelayGrants = relayGrants
+			virtualKey.RelayConfigs = relayGrants
 			virtualKey.AgentGrants = agentGrants
 			if len(relayGrants) > 0 && !governed.skipKeyLimits(virtualKey.ID) {
 				stored, err := relayNamesForGrants()
 				if err != nil {
 					return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
 				}
-				if names := grantableRelayNames(relayGrantNames(relayGrants), stored, virtualKey.ID, virtualKey.Name); len(names) > 0 {
-					if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, names, tx); err != nil {
+				if grants := grantableRelayGrants(relayGrants, stored, virtualKey.ID, virtualKey.Name); len(grants) > 0 {
+					if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, grants, tx); err != nil {
 						return fmt.Errorf("failed to create relay grants for virtual key %s: %w", virtualKey.ID, err)
 					}
 				}
@@ -6320,15 +6343,15 @@ func updateGovernanceConfigInStore(
 			// declaration as a whole, as its provider and MCP configs do: the grants it lists replace the
 			// stored ones, and a key that lists none is left with none.
 			if !governed.skipKeyLimits(virtualKey.ID) {
-				names := []string{}
-				if len(virtualKey.RelayGrants) > 0 {
+				grants := []configstoreTables.TableVirtualKeyRelayGrant{}
+				if len(virtualKey.RelayConfigs) > 0 {
 					stored, err := relayNamesForGrants()
 					if err != nil {
 						return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
 					}
-					names = grantableRelayNames(relayGrantNames(virtualKey.RelayGrants), stored, virtualKey.ID, virtualKey.Name)
+					grants = grantableRelayGrants(virtualKey.RelayConfigs, stored, virtualKey.ID, virtualKey.Name)
 				}
-				if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, names, tx); err != nil {
+				if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, grants, tx); err != nil {
 					return fmt.Errorf("failed to update relay grants for virtual key %s: %w", virtualKey.ID, err)
 				}
 			}
@@ -8677,6 +8700,32 @@ func (c *Config) ShouldIntersectEntityAccessProfiles() bool {
 	c.Mu.RLock()
 	defer c.Mu.RUnlock()
 	return c.ClientConfig != nil && c.ClientConfig.EntityAccessProfileMode == configstoreTables.EntityAccessProfileModeIntersect
+}
+
+func (c *Config) SafeguardModels(provider schemas.ModelProvider) (local, global *schemas.SafeguardsClassifier, emulate bool) {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	local = c.Providers[provider].SafeguardsClassifier
+	if c.ClientConfig != nil {
+		global = c.ClientConfig.SafeguardsClassifier
+		emulate = c.ClientConfig.Compat.ConvertDecisionToResponses
+	}
+	return
+}
+
+// HasSafeguardModels reports whether any provider or the client config names a classifier pair.
+func (c *Config) HasSafeguardModels() bool {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	if c.ClientConfig != nil && c.ClientConfig.SafeguardsClassifier != nil {
+		return true
+	}
+	for _, p := range c.Providers {
+		if p.SafeguardsClassifier != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // ShouldSendExtraFieldsInHeaders reports client.extra_fields_placement == "headers". It reads under
@@ -12103,35 +12152,52 @@ func (c *Config) GetA2APrivateAllowlist() []string {
 	return slices.Clone(c.ClientConfig.A2APrivateAllowlist)
 }
 
-// grantableRelayNames returns the relay names a key's relay_grants in config.json can grant: each
-// name once, and only names with a stored relay. A repeated name is dropped silently; a name no
-// relay carries (a typo, or a declaration loadRelaysConfig skipped as invalid) is dropped with a
-// warning, as other unresolvable references on a key are, so one bad grant never fails the whole
-// governance sync. The store rejects both, and the sync treats a store error as fatal.
-func grantableRelayNames(names []string, stored map[string]bool, vkID, vkName string) []string {
-	out := make([]string, 0, len(names))
-	seen := make(map[string]bool, len(names))
-	for _, name := range names {
-		if seen[name] {
+// grantableRelayGrants returns the grants a key's relay_configs in config.json can make: each relay
+// once, only relays that are stored, and only route IDs that are routes of their relay. A repeated
+// relay is dropped silently; a relay no stored relay carries (a typo, or a declaration
+// loadRelaysConfig skipped as invalid), or a route ID it does not have, is dropped with a warning, as
+// other unresolvable references on a key are, so one bad grant never fails the whole governance
+// sync. A grant whose every route was dropped is skipped. The store rejects all of these, and the
+// sync treats a store error as fatal.
+func grantableRelayGrants(grants []configstoreTables.TableVirtualKeyRelayGrant, stored map[string][]string, vkID, vkName string) []configstoreTables.TableVirtualKeyRelayGrant {
+	out := make([]configstoreTables.TableVirtualKeyRelayGrant, 0, len(grants))
+	seen := make(map[string]bool, len(grants))
+	for _, g := range grants {
+		if seen[g.RelayName] {
 			continue
 		}
-		seen[name] = true
-		if !stored[name] {
-			logger.Warn("virtual key %s (%s): relay_grants names relay %q, which is not configured; skipping that grant", vkID, vkName, name)
+		seen[g.RelayName] = true
+		routeIDs, ok := stored[g.RelayName]
+		if !ok {
+			logger.Warn("virtual key %s (%s): relay_configs names relay %q, which is not configured; skipping that grant", vkID, vkName, g.RelayName)
 			continue
 		}
-		out = append(out, name)
+		// A missing or empty list allows no route, as allowed_models does, so the grant is skipped.
+		routes := g.Routes
+		if len(routes) == 0 {
+			continue
+		}
+		if err := configstoreTables.ValidateRelayGrantRoutes(routes); err != nil {
+			logger.Warn("virtual key %s (%s): relay_configs for relay %q: %v; skipping that grant", vkID, vkName, g.RelayName, err)
+			continue
+		}
+		if !routes.IsUnrestricted() {
+			kept := make(schemas.WhiteList, 0, len(routes))
+			for _, id := range routes {
+				if slices.Contains(routeIDs, id) {
+					kept = append(kept, id)
+					continue
+				}
+				logger.Warn("virtual key %s (%s): relay_configs names route %q, which relay %q does not have; skipping that route", vkID, vkName, id, g.RelayName)
+			}
+			if len(kept) == 0 {
+				continue
+			}
+			routes = kept
+		}
+		out = append(out, configstoreTables.TableVirtualKeyRelayGrant{RelayName: g.RelayName, Routes: routes})
 	}
 	return out
-}
-
-// relayGrantNames returns the relay names a key's relay_grants declare, in file order.
-func relayGrantNames(grants []configstoreTables.TableVirtualKeyRelayGrant) []string {
-	names := make([]string, 0, len(grants))
-	for _, g := range grants {
-		names = append(names, g.RelayName)
-	}
-	return names
 }
 
 // grantableAgentNames returns the agent names a new key's agent_grants in config.json can grant:
@@ -12162,4 +12228,147 @@ func grantableAgentNames(ctx context.Context, store configstore.ConfigStore, gra
 		out = append(out, g.AgentName)
 	}
 	return out, nil
+}
+
+// SupportsDecisions reports whether the listed model serves decisions natively,
+// by the rule the provider's Decision call gates on, so the listing neither
+// offers a model the request would reject nor hides one it would serve. A
+// custom provider is gated by its allowed requests alone: every model when it
+// allows decisions on a base that serves them (Typesafe, serving Laya, Nimble,
+// or Clef, OpenAI, exposing /v1/decisions, or vLLM and SGLang, serving
+// /v1/systemone for every loaded model), since its server rejects a
+// model it does not serve. A custom provider on the Gemini base lists only
+// Gemini Decision models, as its Decision gates them, since the same server
+// serves chat models too. Typesafe lists every model, and any other provider
+// a model the datasheet marks supports_decisions, or without a row the
+// provider's name-based fallback (the gpt-6-luna family on OpenAI, a TypeSafe
+// System One model on OpenRouter, a Clef model on Cloudflare, a decider model on
+// Perplexity, a System One model on Ollama, a decision-models/ slug on Baseten,
+// a Gemini Decision model on Gemini, Rune on Fireworks, a Microsoft decision model or the
+// gpt-6-luna family on Azure, which serves it on /openai/v1/decisions). vLLM
+// and SGLang serve decisions for every model they load, so every listed model qualifies.
+// Any other provider hosting gpt-6-luna serves it as a chat model (OpenRouter
+// serves its decisions under its own id, openai/gpt-6-luna-decisions, marked by
+// its datasheet row). A key alias is checked as the model it points at, as the
+// request path checks it; on Azure the alias is the model name and its target a
+// deployment name of the user's choosing, so the alias name is checked too.
+func (c *Config) SupportsDecisions(provider schemas.ModelProvider, model string) bool {
+	if custom := c.customDecisionProviderConfig(provider); custom != nil {
+		return custom.IsOperationAllowed(schemas.DecisionRequest) &&
+			(custom.BaseProviderType == schemas.Typesafe || custom.BaseProviderType == schemas.OpenAI ||
+				custom.BaseProviderType == schemas.VLLM || custom.BaseProviderType == schemas.SGL ||
+				(custom.BaseProviderType == schemas.Gemini && schemas.IsGeminiDecisionModel(c.decisionAliasTarget(provider, model))))
+	}
+	if provider == schemas.Typesafe || provider == schemas.VLLM || provider == schemas.SGL {
+		return true
+	}
+	return nativeDecisionModel(provider, model, c.decisionAliasTarget(provider, model))
+}
+
+// UsesDecisionClassifier checks the model capability. A custom provider or a
+// vLLM server can expose a Decisions route while also hosting ordinary chat models.
+func (c *Config) UsesDecisionClassifier(provider schemas.ModelProvider, listed string) bool {
+	model := c.decisionAliasTarget(provider, listed)
+	base := provider
+	if custom := c.customDecisionProviderConfig(provider); custom != nil {
+		base = custom.BaseProviderType
+		if !custom.IsOperationAllowed(schemas.DecisionRequest) {
+			return false
+		}
+	}
+	if row := schemas.ResolveModelCaps(provider, model).Record(); row != nil && row.SupportsDecisions != nil {
+		return *row.SupportsDecisions
+	}
+	return base == schemas.Typesafe || nativeDecisionModel(base, listed, model)
+}
+
+// SupportsClassifierScore accepts a native Decisions model or a text model for stage 1.
+func (c *Config) SupportsClassifierScore(provider schemas.ModelProvider, listed string) bool {
+	return c.UsesDecisionClassifier(provider, listed) || c.SupportsClassifierText(provider, listed)
+}
+
+func nativeDecisionModel(provider schemas.ModelProvider, listed, model string) bool {
+	var fallback bool
+	switch {
+	case provider == schemas.OpenAI:
+		fallback = schemas.DefaultSupportsDecisions(model)
+	case provider == schemas.Azure:
+		fallback = schemas.IsMicrosoftDecisionModel(listed) || schemas.IsMicrosoftDecisionModel(model) ||
+			schemas.DefaultSupportsDecisions(listed) || schemas.DefaultSupportsDecisions(model)
+	case provider == schemas.OpenRouter:
+		fallback = schemas.IsTypesafeModel(model)
+	case provider == schemas.Cloudflare:
+		fallback = schemas.IsClefModel(model)
+	case provider == schemas.Perplexity:
+		fallback = schemas.IsPerplexityDeciderModel(model)
+	case provider == schemas.Ollama:
+		fallback = schemas.IsOllamaDecisionModel(model)
+	case provider == schemas.Databricks:
+		fallback = schemas.IsDatabricksDecisionModel(model)
+	case provider == schemas.Baseten:
+		fallback = schemas.IsBasetenDecisionModel(model)
+	case provider == schemas.Gemini:
+		fallback = schemas.IsGeminiDecisionModel(model)
+	case provider == schemas.Fireworks:
+		fallback = schemas.IsFireworksDecisionModel(model)
+	}
+	return schemas.ResolveModelCaps(provider, model).SupportsDecisions(fallback)
+}
+
+// customDecisionProviderConfig returns the provider's custom configuration, or nil for
+// a built-in provider or one that is not configured.
+func (c *Config) customDecisionProviderConfig(provider schemas.ModelProvider) *schemas.CustomProviderConfig {
+	config, err := c.GetProviderConfigRaw(provider)
+	if err != nil {
+		return nil
+	}
+	return config.CustomProviderConfig
+}
+
+// decisionAliasTarget returns the model a key alias points at, in the order the
+// request path resolves it (schemas.ResolveCanonicalModel): the alias's
+// ModelName, then its ModelID. A name that is not an alias is returned as is.
+// The listing names key aliases as models, and a capability lookup on the
+// alias itself finds nothing, so it is resolved through the catalog's alias
+// index first, as GetModelCapabilityEntryForModel does for the details listing.
+func (c *Config) decisionAliasTarget(provider schemas.ModelProvider, model string) string {
+	catalog := c.ModelCatalog
+	if catalog == nil {
+		return model
+	}
+	owner, ok := catalog.ResolveAlias(provider, model)
+	if !ok {
+		return model
+	}
+	if name := owner.Config.ModelName; name != nil && *name != "" {
+		return *name
+	}
+	if owner.Config.ModelID != "" {
+		return owner.Config.ModelID
+	}
+	return model
+}
+
+// SupportsClassifierText permits uncatalogued deployments and known conversational models.
+func (c *Config) SupportsClassifierText(provider schemas.ModelProvider, model string) bool {
+	// Classifier prompts are chat requests.
+	if custom := c.customDecisionProviderConfig(provider); custom != nil && !custom.IsOperationAllowed(schemas.ChatCompletionRequest) {
+		return false
+	}
+	if c.UsesDecisionClassifier(provider, model) {
+		return false
+	}
+	if c.ModelCatalog == nil {
+		return true
+	}
+	entry := c.ModelCatalog.GetModelCapabilityEntryForModel(model, provider)
+	if entry == nil {
+		return true
+	}
+	switch entry.Mode {
+	case "", "chat", "responses":
+		return true
+	default:
+		return false
+	}
 }

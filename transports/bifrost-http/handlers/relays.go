@@ -253,10 +253,22 @@ func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
 	if requireGenuineAuthForRelayChange(ctx, previous, &cfg) {
 		return
 	}
+	// Removing a route prunes its ID from stored grants, so the keys granted the relay are read
+	// first and reloaded after, as a delete does. A route sent back with its ID is kept.
+	var granted []string
+	if removesRoutes(previous, &cfg) {
+		if granted, err = h.manager.GrantedVirtualKeyIDs(workCtx, name); err != nil {
+			h.storeError(ctx, err)
+			return
+		}
+	}
 	updated, err := h.relayManager.UpdateRelay(workCtx, name, &cfg)
 	if err != nil {
 		h.storeError(ctx, err)
 		return
+	}
+	if removesRoutes(previous, updated) {
+		h.reloadGrantedVirtualKeys(workCtx, granted)
 	}
 	lib.RecordAuditChange(ctx, "relay.updated", "relay", name, name, endpointView(previous), endpointView(updated))
 	SendJSON(ctx, h.view(updated))
@@ -282,9 +294,19 @@ func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }
 
-// reloadGrantedVirtualKeys refreshes the in-memory copy of each key whose grant a delete took
-// away, as the Agent Gateway handler does after an agent grant change. A failed reload is
-// logged; the key is refreshed on its next reload.
+// removesRoutes reports whether next leaves out a route ID previous has.
+func removesRoutes(previous, next *schemas.RelayConfig) bool {
+	for _, route := range previous.Routes {
+		if !slices.ContainsFunc(next.Routes, func(r schemas.RelayRouteConfig) bool { return r.ID == route.ID }) {
+			return true
+		}
+	}
+	return false
+}
+
+// reloadGrantedVirtualKeys refreshes the in-memory copy of each key whose grant a relay delete or
+// route removal changed, as the Agent Gateway handler does after an agent grant change. A failed
+// reload is logged; the key is refreshed on its next reload.
 func (h *RelaysHandler) reloadGrantedVirtualKeys(ctx context.Context, ids []string) {
 	if h.vkReloader == nil {
 		return
@@ -294,7 +316,7 @@ func (h *RelaysHandler) reloadGrantedVirtualKeys(ctx context.Context, ids []stri
 			continue
 		}
 		if _, err := h.vkReloader.ReloadVirtualKey(ctx, id); err != nil {
-			logger.Error("failed to reload virtual key %s after relay delete: %v", id, err)
+			logger.Error("failed to reload virtual key %s after relay change: %v", id, err)
 		}
 	}
 }

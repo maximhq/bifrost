@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -1085,7 +1086,7 @@ func (bifrost *Bifrost) ChatCompletionRequest(ctx *schemas.BifrostContext, req *
 	}
 
 	// Check if we should enter agent mode.
-	if bifrost.MCPManager != nil {
+	if bifrost.MCPManager != nil && req.SafeguardStage == 0 {
 		return bifrost.MCPManager.CheckAndExecuteAgentForChatRequest(
 			ctx,
 			req,
@@ -5504,6 +5505,13 @@ func (bifrost *Bifrost) ComputeRawStorageForProvider(ctx *schemas.BifrostContext
 	return effectiveStore
 }
 
+// RawErrorsOnlyForProvider reports whether the provider's raw_request_response_mode is
+// errors_only, for callers that bypass the normal inference path (realtime sessions).
+func (bifrost *Bifrost) RawErrorsOnlyForProvider(providerKey schemas.ModelProvider) bool {
+	config, err := bifrost.account.GetConfigForProvider(providerKey)
+	return err == nil && config != nil && config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly
+}
+
 // WSStreamHooks holds the post-hook runner and cleanup function returned by RunStreamPreHooks.
 // Call PostHookRunner for each streaming chunk, setting StreamEndIndicator on the final chunk.
 // Call Cleanup when done to release the pipeline back to the pool.
@@ -6547,7 +6555,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 
 	// Add MCP tools to request if MCP is configured and requested.
 	// Timed as "miscellaneous": the tool-definition merge sits on no other span.
-	if bifrost.MCPManager != nil {
+	if bifrost.MCPManager != nil && req.SafeguardStage() == 0 {
 		mcpSpan := bifrost.startCoreSpan(ctx, "miscellaneous")
 		req = bifrost.MCPManager.AddToolsToRequest(ctx, req)
 		bifrost.endCoreSpan(mcpSpan)
@@ -8289,6 +8297,8 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	//   send_back_raw_request  — include raw request bytes in the client response.
 	//   send_back_raw_response — include raw response bytes in the client response.
 	//   store_raw_request_response — persist raw bytes in log records (logging plugin only).
+	//   raw_request_response_mode — "errors_only" limits all three to failed provider attempts,
+	//     except a side a per-request override asks for.
 	//
 	// Capture is enabled per-side whenever send-back OR store is requested for that side.
 	// Strip flags tell the response path to remove that side's bytes before the payload
@@ -8335,6 +8345,8 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	// Step 3: write all internal signals explicitly (never touch the user override keys).
 	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, captureReq)
 	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, captureResp)
+	// errors_only: the success helpers skip a captured side unless the request asked for it.
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawRequestFromClient, dropReq)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawResponseFromClient, dropResp)
 	// Tells the logging plugin whether to persist raw bytes in log records.
@@ -9304,6 +9316,16 @@ func chatParamsWithoutResponsesEquivalent(p *schemas.ChatParameters) []string {
 }
 
 func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.Provider, key schemas.Key, r *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
+	if r != nil && r.GatewaySafeguardReview && !anthropic.SupportsNativeSafeguards(ctx, provider.GetProviderKey(), r.Model) {
+		// The gateway reviews this attempt instead of the provider.
+		if r.Params != nil {
+			copyReq, params := *r, *r.Params
+			params.ExtraParams = maps.Clone(params.ExtraParams)
+			delete(params.ExtraParams, "safeguards")
+			copyReq.Params = &params
+			r = &copyReq
+		}
+	}
 	r = restoreResponsesBillingHeader(ctx, provider.GetProviderKey(), r)
 	r = promptCacheResponsesRequest(ctx, config, provider.GetProviderKey(), r)
 	if r == nil {

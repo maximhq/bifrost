@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "Klassifikator für den automatischen Modus",
 		"title": "Anbieter",
 		"configuredProviders": "Konfigurierte Anbieter",
 		"selectProvider": "Wähle einen Anbieter aus",
@@ -143,7 +144,11 @@
 			"sendBackRawResponseHint": "Pro Anfrage überschreiben mit Header: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Unverarbeitete Anfrage/Antwort speichern",
 			"storeRawHelp": "Unverarbeitete Anfrage- und Antwort-Nutzdaten in Protokolleinträgen speichern.",
-			"storeRawHint": "Pro Anfrage überschreiben mit Header: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Pro Anfrage überschreiben mit Header: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Anwenden auf",
+			"rawModeHelp": "Legt fest, ob die obigen Einstellungen für unverarbeitete Anfragen/Antworten für jede Anfrage gelten oder nur für Anfragen, die den Anbieter erreicht haben und fehlgeschlagen sind.",
+			"rawModeAll": "Alle Anfragen",
+			"rawModeErrorsOnly": "Nur fehlgeschlagene Anfragen"
 		},
 		"openaiConfig": "OpenAI-Konfiguration",
 		"network": {
@@ -1645,6 +1650,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "Ausgabe / Standard-Sprach-Audio-Token (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "Eingabe / benutzerdefiniertes Sprach-Audio-Token (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "Ausgabe / benutzerdefiniertes Sprach-Audio-Token (Voice Live)",
+			"output_cost_per_avatar_second": "Ausgabe / Avatar-Sekunde",
+			"output_cost_per_custom_avatar_second": "Ausgabe / Sekunde benutzerdefinierter Avatar",
 			"output_cost_per_video_token": "Ausgabe / Video-Token",
 			"input_cost_per_image_token": "Eingabe pro Bild-Token",
 			"input_cost_per_image": "Eingabe pro Bild",

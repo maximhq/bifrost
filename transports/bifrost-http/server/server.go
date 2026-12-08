@@ -1751,6 +1751,10 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 	if err := lib.ApplyMCPOAuthPrivateAllowlist(config.MCPOAuthPrivateAllowlist); err != nil {
 		logger.Warn("ignoring invalid mcp_oauth_private_allowlist during client config reload: %v", err)
 	}
+	// Cluster peers reload here too, so a tag edit on one node reaches every node's uploads.
+	if err := logstore.ApplyObjectStorageTags(config.ObjectStorageTags, logger); err != nil {
+		logger.Warn("ignoring invalid object_storage_tags during client config reload: %v", err)
+	}
 	// Reloading whitelisted routes from the client config
 	if s.AuthMiddleware != nil {
 		s.AuthMiddleware.UpdateWhitelistedRoutes(config.WhitelistedRoutes)

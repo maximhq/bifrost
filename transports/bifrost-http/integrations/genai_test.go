@@ -95,6 +95,52 @@ func TestRewriteGenAIRawRequestBodyMatchesEscapedArgumentLiterals(t *testing.T) 
 	assert.Equal(t, int64(420), args.Get("mode").Int())
 }
 
+// TestRewriteGenAIRawRequestBodyRedactsStreamedArgumentPieces verifies a streamed call's partialArgs string values are
+// redacted like whole args, and a value split over two pieces fails closed instead of going out unredacted.
+func TestRewriteGenAIRawRequestBodyRedactsStreamedArgumentPieces(t *testing.T) {
+	got, err := rewriteGenAIRawRequestBody([]byte(`{"contents":[
+		{"role":"user","parts":[{"text":"email alice@example.com"}]},
+		{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"c1","willContinue":true}}]},
+		{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.email","stringValue":"to alice@example.com","willContinue":true},{"jsonPath":"$.email","stringValue":""},{"jsonPath":"$.limit","numberValue":3}],"willContinue":true}}]},
+		{"role":"model","parts":[{"functionCall":{}}]}
+	]}`), map[string]string{"alice@example.com": "[EMAIL]"})
+	require.NoError(t, err)
+	assert.NotContains(t, string(got), "alice@example.com")
+	assert.Equal(t, "email [EMAIL]", gjson.GetBytes(got, "contents.0.parts.0.text").String())
+	pieces := gjson.GetBytes(got, "contents.2.parts.0.functionCall.partialArgs")
+	assert.Equal(t, "to [EMAIL]", pieces.Get("0.stringValue").String())
+	assert.Equal(t, "$.email", pieces.Get("0.jsonPath").String())
+	assert.Equal(t, int64(3), pieces.Get("2.numberValue").Int())
+
+	_, err = rewriteGenAIRawRequestBody(
+		[]byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","partialArgs":[{"jsonPath":"$.email","stringValue":"alice@exa","willContinue":true},{"jsonPath":"$.email","stringValue":"mple.com"}],"willContinue":true}}]}]}`),
+		map[string]string{"alice@example.com": "[EMAIL]"},
+	)
+	var notFound *schemas.RawRequestLiteralsNotFoundError
+	require.ErrorAs(t, err, &notFound)
+}
+
+// BenchmarkRewriteGenAIRawRequestBodyStreamedHistory measures the rewrite over a long streamed call replayed one chunk
+// per content, where only the user text holds the literal.
+func BenchmarkRewriteGenAIRawRequestBodyStreamedHistory(b *testing.B) {
+	chunk := `,{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.content","stringValue":"Lighthouses guide ships past the rocks. ","willContinue":true}],"willContinue":true}}]}`
+	for _, tc := range []struct {
+		name   string
+		pieces int
+	}{{"100 pieces", 100}, {"1000 pieces", 1000}} {
+		body := `{"contents":[{"role":"user","parts":[{"text":"write to alice@example.com"}]},{"role":"model","parts":[{"functionCall":{"name":"write_file","id":"c1","willContinue":true}}]}` +
+			strings.Repeat(chunk, tc.pieces) + `,{"role":"model","parts":[{"functionCall":{}}]}]}`
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := rewriteGenAIRawRequestBody([]byte(body), map[string]string{"alice@example.com": "[EMAIL]"}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // TestRewriteGenAIRawRequestBodyRejectsSensitiveObjectKeys verifies unsupported key mutation fails closed inside a function-result subtree.
 func TestRewriteGenAIRawRequestBodyRejectsSensitiveObjectKeys(t *testing.T) {
 	_, err := rewriteGenAIRawRequestBody(
@@ -908,6 +954,123 @@ func TestGenAIGenerateContentNullEntriesDoNotPanic(t *testing.T) {
 				converted, err := sonic.Marshal(bifrostReq)
 				require.NoError(t, err)
 				assert.Contains(t, string(converted), tc.wantContent, "valid entry beside the null was dropped by conversion")
+			}
+		})
+	}
+}
+
+// TestGenAIStreamFunctionCallArgumentsFollowsTheClient pins that /genai streams function call
+// arguments as partialArgs only for a client that set streamFunctionCallArguments.
+// TestGenAIStreamStateInManager pins that a generateContent stream keeps its state outside the
+// request context, which holds an id only, and that the stream's cleanup drops it. Two streams with
+// the same request id never share state.
+func TestGenAIStreamStateInManager(t *testing.T) {
+	route := findGenAIRouteForTest(t, CreateGenAIRouteConfigs("/genai"), "/genai/v1beta/models/{model:*}", "POST")
+	require.NotNil(t, route.StreamConfig)
+	entries := func() (n int) {
+		genAIStreams.Range(func(_, _ any) bool { n++; return true })
+		return n
+	}
+	start := entries()
+	open := func() *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "same-id")
+		_, _, err := route.StreamConfig.ResponsesStreamResponseConverter(ctx, &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, Delta: new("hi")})
+		require.NoError(t, err)
+		return ctx
+	}
+	a, b := open(), open()
+	assert.Nil(t, a.Value("gemini_stream_state"), "the state itself is not in the context")
+	assert.Equal(t, start+2, entries())
+	_, isString := a.Value(genAIStreamStateKey).(string)
+	assert.True(t, isString, "the context holds a handle")
+	assert.NotSame(t, genAIStreamState(a), genAIStreamState(b))
+	require.NotNil(t, route.StreamConfig.Cleanup)
+	route.StreamConfig.Cleanup(a)
+	route.StreamConfig.Cleanup(a)
+	route.StreamConfig.Cleanup(b)
+	route.StreamConfig.Cleanup(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+	assert.Equal(t, start, entries())
+}
+
+// BenchmarkGenAIStreamConverter converts one /genai stream of 20 text deltas, opening and
+// releasing the stream's state, so the per-stream and per-chunk cost of that state shows.
+func BenchmarkGenAIStreamConverter(b *testing.B) {
+	var stream *StreamConfig
+	for _, route := range CreateGenAIRouteConfigs("/genai") {
+		if route.Path == "/genai/v1beta/models/{model:*}" && route.Method == "POST" {
+			stream = route.StreamConfig
+		}
+	}
+	if stream == nil {
+		b.Fatal("no /genai stream route")
+	}
+	deltas := make([]*schemas.BifrostResponsesStreamResponse, 20)
+	for i := range deltas {
+		deltas[i] = &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, Delta: new("hello ")}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		for _, delta := range deltas {
+			if _, _, err := stream.ResponsesStreamResponseConverter(ctx, delta); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if stream.Cleanup != nil {
+			stream.Cleanup(ctx)
+		}
+	}
+}
+
+func TestGenAIStreamFunctionCallArgumentsFollowsTheClient(t *testing.T) {
+	route := findGenAIRouteForTest(t, CreateGenAIRouteConfigs("/genai"), "/genai/v1beta/models/{model:*}", "POST")
+	require.NotNil(t, route.StreamConfig)
+	outputIndex := 0
+	events := []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: &outputIndex, Item: &schemas.ResponsesMessage{
+			Type:                 new(schemas.ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{Name: new("search"), CallID: new("call_1"), Arguments: new("")},
+		}},
+		{Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta, OutputIndex: &outputIndex, Delta: new(`{"q":"light`)},
+		{Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta, OutputIndex: &outputIndex, Delta: new(`house"}`)},
+		{Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone, OutputIndex: &outputIndex, Arguments: new(`{"q":"lighthouse"}`)},
+	}
+	for _, tc := range []struct {
+		name       string
+		toolConfig string
+		wantPieces bool
+	}{
+		{"client did not ask", ``, false},
+		{"client said false", `,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":false}}`, false},
+		{"client asked", `,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":true}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &gemini.GeminiGenerationRequest{}
+			require.NoError(t, sonic.Unmarshal([]byte(`{"model":"vertex/gemini-3.8-flash","contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"search"}]}]`+tc.toolConfig+`}`), req))
+			bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			t.Cleanup(func() { route.StreamConfig.Cleanup(bifrostCtx) })
+			converted, err := route.RequestConverter(bifrostCtx, req)
+			require.NoError(t, err)
+			require.NotNil(t, converted.ResponsesRequest)
+			var wire strings.Builder
+			for _, ev := range events {
+				_, chunk, err := route.StreamConfig.ResponsesStreamResponseConverter(bifrostCtx, ev)
+				require.NoError(t, err)
+				if chunk != nil {
+					body, err := sonic.Marshal(chunk)
+					require.NoError(t, err)
+					wire.Write(body)
+				}
+			}
+			if tc.wantPieces {
+				assert.Contains(t, wire.String(), `"partialArgs"`)
+				assert.Contains(t, wire.String(), `"functionCall":{}`)
+				assert.NotContains(t, wire.String(), `"args"`)
+			} else {
+				assert.NotContains(t, wire.String(), "partialArgs")
+				assert.NotContains(t, wire.String(), "willContinue")
+				assert.Contains(t, wire.String(), `"args":{"q":"lighthouse"}`)
 			}
 		})
 	}

@@ -229,6 +229,8 @@ func (s *Sweeper) reschedule(ctx context.Context, job *cstables.TableProviderJob
 	}
 }
 
+// markTerminalAsUnpriceable stops polling a job that can never settle, so a later results call
+// can still re-drive it.
 func (s *Sweeper) markTerminalAsUnpriceable(ctx context.Context, job *cstables.TableProviderJob, reason string) {
 	runnerID := s.config.ClaimedBy
 	// allowUnpriceable=false: this path is giving up on a job, not settling one, so
@@ -242,6 +244,7 @@ func (s *Sweeper) markTerminalAsUnpriceable(ctx context.Context, job *cstables.T
 	}
 	if err := s.store.MarkProviderJobUnpriceable(ctx, job.ID, runnerID, reason, nil); err != nil {
 		s.warn("%s accounting sweeper failed to mark unpriceable provider=%s job=%s job_id=%s reason=%s: %v", s.settler.Kind(), job.Provider, job.JobID, job.ID, reason, err)
+		releaseClaim(ctx, s.store, job.ID, runnerID, err)
 	}
 }
 

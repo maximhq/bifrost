@@ -569,6 +569,25 @@ Tests to extend, never duplicate: Go sets the prefix with `lib.SetBasePath("/bif
 
 ---
 
+## Warp Tools Cover Every Logs Filter
+
+Warp must be able to query by every filter the logs data supports. Any change that adds, renames or removes a field in `logstore.SearchFilters` (`framework/logstore/tables.go`) handles Warp in the same PR and runs the guard tests:
+
+```bash
+go test ./framework/warp -run 'TestWarp(ToolsAcceptEveryLogsFilter|SemanticFiltersClassifyEveryField|LogsViewLinkCarriesEveryFilter)'
+```
+
+They fail when a field is missing from `FilterSchema`, unclassified for semantic search, or absent from the Logs link, but they cannot see everything: a field in `FilterSchema` that `parseFilters` drops, or a field listed as applied that semantic search never matches, still passes. The steps below close those gaps.
+
+- **A filter** (it narrows which requests match):
+  - Add it to `FilterSchema` and `parseFilters` (`framework/warp/tools.go`), and add a `parseFilters` assertion for it in `TestWarpToolsAcceptEveryLogsFilter`.
+  - Semantic search either refuses it in `unsupportedSemanticFilters` (`search.go`), or applies it: match it in `matchesSemanticFilters` (`search.go`), list it in the `applied` map of `TestWarpSemanticFiltersClassifyEveryField`, and test that semantic search drops a result that does not match.
+  - If the Logs page has that filter, carry it in `logsViewLink` and add its parameter to `logsPageParams` (both `links.go`), or link repair treats the link as invented. If not, make `linkableInLogsView` (`links.go`) return false when it is set, as `error_types` and `error_codes` do, so Warp gives no link rather than one that opens a wider set, and add it to `notInURL` in `TestWarpLogsViewLinkCarriesEveryFilter` with a one-line reason.
+- **Not a filter** (a display mode like `group_sessions`, a query option like `ranking_limit` or `model_group_by`): add it to `notAnArgument` in `TestWarpToolsAcceptEveryLogsFilter` and `notInURL` in `TestWarpLogsViewLinkCarriesEveryFilter`, each with a one-line reason. For semantic search, refuse it in `unsupportedSemanticFilters` or list it in the `applied` map with a comment saying it is not a filter (as `RankingLimit` is); that map only classifies fields for the test.
+- **A removed or renamed field**: delete its property from `FilterSchema`, its handling in `parseFilters` and `logsViewLink`, and its entries in the three tests' maps. The guard tests only check that every field is offered, so a stale `FilterSchema` property passes them and leaves Warp offering an argument that does nothing. A rename is a removal plus an add.
+
+---
+
 ## Adding a New Provider — Full Checklist
 
 1. Create `core/providers/<name>/` with files per the pattern (see "Provider Implementation" above)
@@ -610,6 +629,8 @@ Do not create a new `_test.go` file for a package that already has one. Put the 
 ### Every wire-visible change ships with a provider-harness case
 
 Any change under `core/`, `framework/`, `transports/bifrost-http/`, or `plugins/` that a client can observe on the wire must land together with a case in `tests/e2e/api/collections/provider-harness.json` (see `.claude/skills/harness-test-writer/SKILL.md`). This covers new features and refactors, not only bug fixes - the rule in the previous section is the narrower instance of this one.
+
+Relay cases (`/relay/{name}/{path}`, `/api/relays`, `/api/relay-logs`) are the exception: they live in the generated relay harness, not in `provider-harness.json`. Add them to the case modules in `tests/e2e/api/runners/relay-harness/` (shared builders and tables in `runners/lib/relay-harness.mjs`), check them with `node tests/e2e/api/runners/build-relay-harness.mjs --out tmp/relay-harness.json` and `node tests/e2e/api/runners/lib/relay-harness.test.mjs`, and run them with `make run-relay-harness-test`, which is hermetic and free.
 
 These layers all sit on the request path, so any of them can change the bytes a client sees - and that end-to-end behaviour is what the harness exists to pin. A Go unit test proves the function does what you meant; only the harness proves the bytes a real client sends still come back correct through the whole stack. The gap between those two is where regressions live: a fail-soft that fires on one request shape and silently skips a sibling shape passes every unit test it has.
 
@@ -761,7 +782,7 @@ Variants:
 - `/e2e-test audit` — Scan specs for incorrect/weak assertions (P0-P6 severity scale)
 
 ### `/harness-test-writer <PR# | issue# | URL>`
-Add regression test cases to the provider harness (`tests/e2e/api/collections/provider-harness.json`) from a merged PR or GitHub issue. Traces the affected wire path, checks existing coverage, designs cases per harness conventions, inserts them surgically without reformatting the file, and validates via the augment and filter scripts. This is the skill the Testing section's harness-case rule points at.
+Add regression test cases to the provider harness (`tests/e2e/api/collections/provider-harness.json`), or to the relay harness generator for relay changes, from a merged PR or GitHub issue. Traces the affected wire path, checks existing coverage, designs cases per harness conventions, inserts them surgically without reformatting the file, and validates via the augment and filter scripts. This is the skill the Testing section's harness-case rule points at.
 
 ### `/investigate-issue <issue-id>`
 Investigate a GitHub issue from `maximhq/bifrost`. Fetches issue details, classifies by type/area, searches codebase, traces dependencies, analyzes side effects, plans the required regression tests (unit/harness/LLM/MCP/E2E), and presents an implementation plan with per-change approval gates.

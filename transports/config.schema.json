@@ -159,6 +159,33 @@
           "description": "When content logging is disabled, offload the full content to object storage as hidden instead of dropping it. Hidden content is never served back through the API/UI \u2014 the database row stays metadata-only and is only readable with direct access to the storage bucket. Requires object storage to be configured on the logs store.",
           "default": false
         },
+        "object_storage_tags": {
+          "type": "object",
+          "description": "Tags written on log objects in object storage, per log table. A table left out keeps its default tags; an empty list writes no tags. At most 10 tags per table. Each tag sets exactly one of field or value.",
+          "properties": {
+            "logs": {
+              "type": "array",
+              "maxItems": 10,
+              "items": { "$ref": "#/$defs/object_storage_tag_logs" }
+            },
+            "mcp_logs": {
+              "type": "array",
+              "maxItems": 10,
+              "items": { "$ref": "#/$defs/object_storage_tag_mcp_logs" }
+            },
+            "agent_logs": {
+              "type": "array",
+              "maxItems": 10,
+              "items": { "$ref": "#/$defs/object_storage_tag_agent_logs" }
+            },
+            "relay_logs": {
+              "type": "array",
+              "maxItems": 10,
+              "items": { "$ref": "#/$defs/object_storage_tag_relay_logs" }
+            }
+          },
+          "additionalProperties": false
+        },
         "allow_per_request_content_storage_override": {
           "type": "boolean",
           "description": "Allow individual requests to override content storage via the x-bf-disable-content-logging header or context key, and to opt in to raw-byte persistence in logs via x-bf-store-raw-request-response. When false (default), the global disable_content_logging setting is authoritative and per-request storage overrides are ignored. Does not control sending raw bytes back to callers \u2014 see allow_per_request_raw_override.",
@@ -216,6 +243,7 @@
           ],
           "description": "Controls behavior when an inference request carries both an IDP access token (Authorization: Bearer <jwt>) and a virtual key (x-bf-vk header). 'error' rejects with 400. 'prefer_vk' drops the IDP token and authenticates via the VK. 'prefer_idp' (default) uses the IDP token for identity."
         },
+        "safeguards_classifier": {"$ref": "#/$defs/safeguards_classifier"},
         "extra_fields_placement": {
           "type": "string",
           "enum": [
@@ -1766,9 +1794,17 @@
                   "$ref": "#/$defs/virtual_key_agent_grant"
                 }
               },
+              "relay_configs": {
+                "type": "array",
+                "description": "Relays this virtual key may call, and which of their routes (empty means no relays allowed, deny-by-default)",
+                "items": {
+                  "$ref": "#/$defs/relay_config"
+                }
+              },
               "relay_grants": {
                 "type": "array",
-                "description": "Relays this virtual key may call, one by one (empty means no relays allowed, deny-by-default)",
+                "deprecated": true,
+                "description": "Deprecated: use relay_configs. Relays this virtual key may call on every route; ignored when relay_configs is set",
                 "items": {
                   "$ref": "#/$defs/virtual_key_relay_grant"
                 }
@@ -1985,6 +2021,12 @@
               "ignore_provider_cost": {
                 "type": "boolean",
                 "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
+              },
+              "raw_request_response_mode": {
+                "type": "string",
+                "enum": ["all", "errors_only"],
+                "default": "all",
+                "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
               },
               "network_config": {
                 "$ref": "#/$defs/network_config"
@@ -3911,6 +3953,12 @@
           "type": "object",
           "description": "Optional object storage for offloading LLM and MCP log payloads. When configured, full payloads are stored in S3/GCS/Azure Blob while the DB keeps lightweight index data. MCP log rows keep dashboard/table fields plus a 200-character input preview.",
           "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "Names this store on the log rows whose payloads it holds (object_store_id). Required when object_storage_peers is set. Give each region's store a different id."
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -4034,7 +4082,15 @@
           "then": {
             "properties": {
               "type": true,
-              "bucket": { "required": ["value"] },
+              "id": true,
+              "bucket": {
+                "required": ["value"],
+                "anyOf": [
+                  { "properties": { "value": { "minLength": 1 } } },
+                  { "properties": { "ref": { "minLength": 1 } }, "required": ["ref"] },
+                  { "properties": { "env_var": { "minLength": 1 }, "from_env": { "const": true } }, "required": ["env_var", "from_env"] }
+                ]
+              },
               "prefix": true,
               "region": {
                 "anyOf": [
@@ -4287,7 +4343,15 @@
             "else": {
             "properties": {
               "type": true,
-              "bucket": { "required": ["value"] },
+              "id": true,
+              "bucket": {
+                "required": ["value"],
+                "anyOf": [
+                  { "properties": { "value": { "minLength": 1 } } },
+                  { "properties": { "ref": { "minLength": 1 } }, "required": ["ref"] },
+                  { "properties": { "env_var": { "minLength": 1 }, "from_env": { "const": true } }, "required": ["env_var", "from_env"] }
+                ]
+              },
               "prefix": true,
               "credentials_json": {
                 "anyOf": [
@@ -4411,6 +4475,92 @@
             },
             "additionalProperties": false
             }
+          }
+        },
+        "object_storage_peers": {
+          "type": "array",
+          "description": "Other regions' object stores that share this logs database. Each takes the same fields as object_storage plus a required id. This node never writes to them: it reads and deletes a row's payload in the store its object_store_id names. Give the node read and delete access, for example through role_arn.",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/properties/logs_store/properties/object_storage"
+              },
+              {
+                "required": [
+                  "id"
+                ]
+              }
+            ]
+          }
+        },
+        "object_storage_routes": {
+          "type": "array",
+          "description": "Extra buckets that each receive a full copy of every log their match selects, such as requests a guardrail blocked or redacted. Normal storage is unchanged and Bifrost never reads or deletes the copies, so each bucket's lifecycle policy owns their retention. A log matching several routes is copied to each.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]*$",
+                "description": "Unique route name, used in logs and status."
+              },
+              "match": {
+                "type": "object",
+                "description": "Which logs the route receives. Fields are AND-ed and the values within a field are OR-ed. Guardrail fields must all hold for the same recorded guardrail entry. At least one field is required.",
+                "properties": {
+                  "guardrail_outcomes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "blocked: a guardrail intervention (or a guardrail_intervention error). detected: any guardrail detection, enforced or monitor-only. redacted / transformed: an enforced detection whose action redacted or transformed content; a monitor-only one counts only as detected.",
+                    "items": { "type": "string", "enum": ["blocked", "detected", "redacted", "transformed"] }
+                  },
+                  "guardrail_phases": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Phase the guardrail entry was recorded in, e.g. input, output, mcp-input.",
+                    "items": { "type": "string" }
+                  },
+                  "guardrail_rules": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Guardrail rule names.",
+                    "items": { "type": "string" }
+                  },
+                  "guardrail_providers": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Guardrail provider types.",
+                    "items": { "type": "string" }
+                  },
+                  "error_types": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Error type of the log, top-level or error.type, e.g. guardrail_intervention.",
+                    "items": { "type": "string" }
+                  },
+                  "status_codes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "HTTP status code of the log's error.",
+                    "items": { "type": "integer", "minimum": 100, "maximum": 599 }
+                  },
+                  "request_types": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Log object types, the same values object_storage_exclude_request_types takes.",
+                    "items": { "type": "string" }
+                  }
+                },
+                "minProperties": 1,
+                "additionalProperties": false
+              },
+              "object_storage": {
+                "$ref": "#/properties/logs_store/properties/object_storage",
+                "description": "Bucket the copies are written to. Keys follow {prefix}/logs/YYYY/MM/DD/HH/{id} as for the main object storage."
+              }
+            },
+            "required": ["name", "match", "object_storage"],
+            "additionalProperties": false
           }
         },
         "object_storage_exclude_request_types": {
@@ -5799,6 +5949,54 @@
   },
   "additionalProperties": false,
   "$defs": {
+    "object_storage_tag_logs": {
+      "allOf": [{ "$ref": "#/$defs/object_storage_tag" }],
+      "properties": { "field": { "enum": ["provider", "model", "status", "object_type", "virtual_key_id", "virtual_key_name", "selected_key_id", "selected_key_name", "routing_rule_id", "routing_rule_name", "alias", "app", "stream", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] } }
+    },
+    "object_storage_tag_mcp_logs": {
+      "allOf": [{ "$ref": "#/$defs/object_storage_tag" }],
+      "properties": { "field": { "enum": ["tool_name", "server_label", "status", "virtual_key_id", "virtual_key_name", "app", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] } }
+    },
+    "object_storage_tag_agent_logs": {
+      "allOf": [{ "$ref": "#/$defs/object_storage_tag" }],
+      "properties": { "field": { "enum": ["agent_name", "operation", "record_kind", "status", "virtual_key_id", "virtual_key_name", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] } }
+    },
+    "object_storage_tag_relay_logs": {
+      "allOf": [{ "$ref": "#/$defs/object_storage_tag" }],
+      "properties": { "field": { "enum": ["relay_name", "kind", "status", "method", "model", "app", "virtual_key_id", "virtual_key_name", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] } }
+    },
+    "object_storage_tag": {
+      "type": "object",
+      "description": "One tag on a stored log object. Set exactly one of field or value.",
+      "properties": {
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "allOf": [{ "pattern": "\\S" }, { "pattern": "^[^\\x00-\\x1f!\"#$%&'()*,;<>?\\[\\\\\\]^`{|}~\\x7f]*$" }],
+          "not": { "pattern": "^\\s*[aA][wW][sS]:" },
+          "description": "Tag key. Letters, digits, spaces and + - = . _ : / @; must not start with aws:. Keys that differ only in case or in characters Azure metadata names cannot hold collide. S3 counts characters outside the Basic Multilingual Plane twice."
+        },
+        "field": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Log field the tag value is read from, for example provider, model, virtual_key_name or team_name."
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\x00-\\x1f!\"#$%&'()*,;<>?\\[\\\\\\]^`{|}~\\x7f]*$",
+          "description": "Static tag value, or \"env.MY_VAR\" to read it from each node's environment. Letters, digits, spaces and + - = . _ : / @."
+        }
+      },
+      "required": ["key"],
+      "oneOf": [
+        { "required": ["field"], "not": { "required": ["value"] } },
+        { "required": ["value"], "not": { "required": ["field"] } }
+      ],
+      "additionalProperties": false
+    },
     "identity_source": {
       "type": "object",
       "description": "Where a federated key gets the OIDC identity token it exchanges. Shared by every provider that supports workload identity federation.",
@@ -6216,6 +6414,11 @@
       "type": "object",
       "description": "Overrides for one upstream operation",
       "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stable route ID (a lowercase UUID) that relay grants name. Optional: Bifrost assigns one on save and keeps it for a route with the same method, path and headers, so pin it only when a config-file grant must reference the route.",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
         "method": {
           "type": "string",
           "enum": [
@@ -6406,7 +6609,29 @@
       "properties": {
         "relay_name": {
           "type": "string",
-          "description": "Name of a relay this key may call"
+          "description": "Name of a relay granted on every route"
+        }
+      },
+      "required": [
+        "relay_name"
+      ],
+      "additionalProperties": false
+    },
+    "relay_config": {
+      "type": "object",
+      "properties": {
+        "relay_name": {
+          "type": "string",
+          "description": "Name of a relay this holder may call"
+        },
+        "routes": {
+          "type": "array",
+          "description": "Routes of the relay allowed, as allowed_models works: [\"*\"] for every route, including calls no route matches, route IDs for only those routes, and an omitted or empty list for none.",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+          }
         }
       },
       "required": [
@@ -6451,6 +6676,7 @@
       "description": "Azure Blob Storage. Supply a connection string, or a Blob service endpoint to use DefaultAzureCredential (including workload identity). Authentication is independent of inference-provider credentials.",
       "properties": {
         "type": { "const": "azure" },
+        "id": true,
         "bucket": { "$ref": "#/$defs/azure_storage_secret" },
         "prefix": true,
         "compress": true,
@@ -6828,6 +7054,13 @@
           "type": "boolean",
           "description": "Export the per-component overhead histogram bifrost_overhead_component_microseconds (overhead latency split by the overhead_component attribute). Off by default. Requires metrics_enabled and an active trace, since the breakdown is computed from completed spans.",
           "default": false
+        },
+        "custom_labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra label names to add to the metrics this profile exports, except the http_* metrics. Each label takes its value from the matching x-bf-dim-<name> request header, or from a request context value of the same name set by a plugin; it is empty when neither is present. Names that Bifrost already emits are ignored. Requires metrics_enabled."
         },
         "request_headers": {
           "type": "array",
@@ -8616,6 +8849,24 @@
       },
       "additionalProperties": false
     },
+    "safeguard_model": {
+      "type": "object",
+      "required": ["provider", "model"],
+      "properties": {
+        "provider": {"type": "string", "pattern": "^[^/\\s]+$"},
+        "model": {"type": "string", "pattern": "^\\S+$", "description": "Full model ID on the selected provider, including any namespace."}
+      },
+      "additionalProperties": false
+    },
+    "safeguards_classifier": {
+      "type": ["object", "null"],
+      "required": ["classifier", "reviewer"],
+      "properties": {
+        "classifier": {"$ref": "#/$defs/safeguard_model"},
+        "reviewer": {"$ref": "#/$defs/safeguard_model"}
+      },
+      "additionalProperties": false
+    },
     "prompt_cache": {
       "type": "object",
       "description": "Synthesize prompt-cache breakpoints for requests that carry none. Off by default. Agentic clients such as Codex send no cache markers, so providers that cache implicitly slide the cached prefix onto the latest message and bill a cache write every turn. Requests that already carry their own cache_control or prompt_cache_breakpoint are never modified.",
@@ -9819,6 +10070,7 @@
         "openai_config": {
           "$ref": "#/$defs/openai_config"
         },
+        "safeguards_classifier": {"$ref": "#/$defs/safeguards_classifier"},
         "prompt_cache": {
           "$ref": "#/$defs/prompt_cache"
         },
@@ -9847,6 +10099,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -9865,6 +10123,7 @@
     "provider_with_bedrock_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -9898,6 +10157,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -9916,6 +10181,7 @@
     "provider_with_bedrock_mantle_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -9949,6 +10215,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -9967,6 +10239,7 @@
     "provider_with_sagemaker_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10000,6 +10273,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10018,6 +10297,7 @@
     "provider_with_vllm_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10051,6 +10331,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10069,6 +10355,7 @@
     "provider_with_replicate_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10102,6 +10389,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10120,6 +10413,7 @@
     "provider_with_databricks_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10153,6 +10447,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10171,6 +10471,7 @@
     "provider_with_azure_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10204,6 +10505,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10222,6 +10529,7 @@
     "provider_with_github_copilot_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10255,6 +10563,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10273,6 +10587,7 @@
     "provider_with_vertex_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10306,6 +10621,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10324,6 +10645,7 @@
     "provider_with_ollama_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10357,6 +10679,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10372,6 +10700,7 @@
     "provider_with_sgl_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10405,6 +10734,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10420,6 +10755,7 @@
     "provider_with_cloudflare_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10453,6 +10789,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10468,6 +10810,7 @@
     "provider_with_deepseek_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10501,6 +10844,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10519,6 +10868,7 @@
     "provider_with_fireworks_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10551,6 +10901,12 @@
         "ignore_provider_cost": {
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
         },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
@@ -13923,6 +14279,11 @@
                 "minimum": 0,
                 "description": "Number of preceding conversation turns to include when send_all_conversation_turns is false. 0 sends only the current input."
               },
+              "exclude_system_prompt": {
+                "type": "boolean",
+                "default": false,
+                "description": "Keep system messages away from the rule's guardrail providers, both as content to check and as conversation context. When false (default), they are sent like any other turn. Applies to LLM rules; the turn window counts only the turns that are sent."
+              },
               "evaluation_mode": {
                 "type": "string",
                 "enum": [
@@ -13956,6 +14317,11 @@
                 ],
                 "default": "pre_call",
                 "description": "When the rule's input check runs. 'pre_call' (default) finishes the check before the request is sent, so it can block, redact, or transform the input. 'parallel' runs the check alongside the LLM call and holds the response until the verdict arrives; only a block is enforced, and redaction findings reach only the logs. Parallel requires target 'llm' and apply_to 'input' or 'both'."
+              },
+              "fail_closed": {
+                "type": "boolean",
+                "default": false,
+                "description": "Block traffic when one of the rule's guardrail providers errors, times out, or returns an invalid or partial result. When false (default), the content goes through and the failure is logged. Applies only to profiles that can block or rewrite content; the block returns the usual guardrail_intervention error with code 'guardrail_unavailable'."
               },
               "profile_execution_mode": {
                 "type": "string",
@@ -14337,9 +14703,17 @@
           "description": "Grant access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs.",
           "default": false
         },
+        "relay_configs": {
+          "type": "array",
+          "description": "Relays keys governed by this access profile may call, and which of their routes",
+          "items": {
+            "$ref": "#/$defs/relay_config"
+          }
+        },
         "relay_grants": {
           "type": "array",
-          "description": "Relays keys governed by this access profile may call, one by one",
+          "deprecated": true,
+          "description": "Deprecated: use relay_configs. Relays keys governed by this access profile may call on every route; ignored when relay_configs is set",
           "items": {
             "$ref": "#/$defs/virtual_key_relay_grant"
           }
@@ -14612,9 +14986,17 @@
           "description": "Grant access to every provider, including ones without a provider_configs entry and providers added later. Listed providers keep their own model, key, budget, and rate-limit rules.",
           "default": false
         },
+        "relay_configs": {
+          "type": "array",
+          "description": "Relays requests scoped to this project may call, and which of their routes",
+          "items": {
+            "$ref": "#/$defs/relay_config"
+          }
+        },
         "relay_grants": {
           "type": "array",
-          "description": "Relays requests scoped to this project may call, one by one",
+          "deprecated": true,
+          "description": "Deprecated: use relay_configs. Relays requests scoped to this project may call on every route; ignored when relay_configs is set",
           "items": {
             "$ref": "#/$defs/virtual_key_relay_grant"
           }
@@ -15539,6 +15921,13 @@
             "additionalProperties": false
             }
           }
+        },
+        "connectors": {
+          "type": "array",
+          "description": "Audit log connectors that stream every committed audit event to an external platform: Splunk HTTP Event Collector, a Sumo Logic HTTP Logs & Metrics Source, or an Amazon Security Lake custom source. One entry per type. An entry is applied when it is new or changed in this file, so a change made in the dashboard is kept until the file entry itself changes. When config.json is the source of truth, the file entries always win and connectors the file does not list are removed. Secrets accept a literal value, an env.VAR_NAME reference or a secret reference. An enabled entry that fails validation is skipped and logged; startup continues.",
+          "items": {
+            "$ref": "#/$defs/audit_log_connector"
+          }
         }
       },
       "additionalProperties": false,
@@ -15549,6 +15938,501 @@
         ]
       },
       "then": { "required": ["active_key_id"] }
+    },
+    "audit_log_connector": {
+      "type": "object",
+      "description": "One audit log connector. Field types are checked for every entry; the destination rules (required fields, URL schemes, patterns, ranges) only when enabled is true, as at startup.",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "splunk",
+            "sumologic",
+            "securitylake"
+          ],
+          "description": "Destination type."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether the connector runs. Default: false",
+          "default": false
+        },
+        "config": {
+          "type": "object",
+          "description": "Settings for the destination named by type."
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "splunk"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_splunk_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "splunk"
+              },
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "type",
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_splunk_delivery"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "sumologic"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_sumologic_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "sumologic"
+              },
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "type",
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_sumologic_delivery"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "securitylake"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_securitylake_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "securitylake"
+              },
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "type",
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_securitylake_delivery"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "audit_log_connector_splunk_config": {
+      "type": "object",
+      "description": "Splunk HTTP Event Collector settings.",
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "description": "HEC base URL (for example https://splunk.example.com:8088) or the full /services/collector/event URL. Must use https unless allow_http is true."
+        },
+        "token": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "HEC token. Sent as 'Authorization: Splunk <token>'."
+        },
+        "index": {
+          "type": "string",
+          "description": "Target index. Empty uses the token's default index."
+        },
+        "source": {
+          "type": "string",
+          "description": "HEC source field. Default: bifrost"
+        },
+        "sourcetype": {
+          "type": "string",
+          "description": "HEC sourcetype field. Default: bifrost:audit"
+        },
+        "host": {
+          "type": "string",
+          "description": "HEC host field. Empty lets Splunk set it."
+        },
+        "ca_cert": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "PEM CA certificate to trust for a self-signed or private-CA HEC endpoint."
+        },
+        "insecure_skip_verify": {
+          "type": "boolean",
+          "description": "Disable TLS certificate verification. Default: false",
+          "default": false
+        },
+        "allow_http": {
+          "type": "boolean",
+          "description": "Allow a plain http:// endpoint. The HEC token and every audit event then travel unencrypted. Default: false",
+          "default": false
+        },
+        "indexer_ack": {
+          "type": "boolean",
+          "description": "Use HEC indexer acknowledgement: resend batches Splunk does not confirm as indexed, up to a limit. The HEC token must have indexer acknowledgement enabled. Default: false",
+          "default": false
+        },
+        "high_severity_only": {
+          "type": "boolean",
+          "description": "Forward only high-severity audit events. Default: false",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "audit_log_connector_sumologic_config": {
+      "type": "object",
+      "description": "Sumo Logic HTTP Logs & Metrics Source settings.",
+      "properties": {
+        "url": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "HTTP Source URL. It embeds the collector token, so treat it as a secret. Must use https."
+        },
+        "source_category": {
+          "type": "string",
+          "description": "X-Sumo-Category header."
+        },
+        "source_name": {
+          "type": "string",
+          "description": "X-Sumo-Name header. Default: bifrost-audit"
+        },
+        "source_host": {
+          "type": "string",
+          "description": "X-Sumo-Host header."
+        },
+        "high_severity_only": {
+          "type": "boolean",
+          "description": "Forward only high-severity audit events. Default: false",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "audit_log_connector_securitylake_config": {
+      "type": "object",
+      "description": "Amazon Security Lake custom source settings. Events are written as OCSF API Activity records in Parquet.",
+      "properties": {
+        "location": {
+          "type": "string",
+          "description": "Custom source location, for example s3://aws-security-data-lake-us-east-1-abc/ext/bifrost/."
+        },
+        "region": {
+          "type": "string",
+          "description": "AWS region of the Security Lake bucket, for example us-east-1."
+        },
+        "account_id": {
+          "type": "string",
+          "description": "12-digit AWS account ID used in the object partition path."
+        },
+        "role_arn": {
+          "type": "string",
+          "description": "Provider role ARN that Security Lake created for the custom source."
+        },
+        "external_id": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "External ID required to assume the provider role."
+        },
+        "access_key_id": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "Static AWS access key ID used to assume the role. Omit to use the default AWS credential chain. Set together with secret_access_key."
+        },
+        "secret_access_key": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "Static AWS secret access key. Set together with access_key_id."
+        },
+        "flush_interval_seconds": {
+          "type": "integer",
+          "description": "How often buffered events are written as an object: 60 to 86400, or 0 for the default. Default: 300"
+        },
+        "high_severity_only": {
+          "type": "boolean",
+          "description": "Forward only high-severity audit events. Default: false",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "audit_log_connector_splunk_delivery": {
+      "description": "Rules a Splunk entry must meet when enabled.",
+      "required": [
+        "endpoint",
+        "token"
+      ],
+      "properties": {
+        "endpoint": {
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#\\s]+"
+        },
+        "token": {
+          "$ref": "#/$defs/audit_log_connector_required_secret"
+        }
+      },
+      "if": {
+        "properties": {
+          "endpoint": {
+            "pattern": "^[Hh][Tt][Tt][Pp]://"
+          }
+        },
+        "required": [
+          "endpoint"
+        ]
+      },
+      "then": {
+        "properties": {
+          "allow_http": {
+            "const": true
+          }
+        },
+        "required": [
+          "allow_http"
+        ]
+      }
+    },
+    "audit_log_connector_sumologic_delivery": {
+      "description": "Rules a Sumo Logic entry must meet when enabled.",
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "url": {
+          "$ref": "#/$defs/audit_log_connector_https_secret"
+        }
+      }
+    },
+    "audit_log_connector_securitylake_delivery": {
+      "description": "Rules a Security Lake entry must meet when enabled.",
+      "required": [
+        "location",
+        "region",
+        "account_id",
+        "role_arn",
+        "external_id"
+      ],
+      "properties": {
+        "location": {
+          "pattern": "^s3://[^/]+"
+        },
+        "region": {
+          "pattern": "^[a-z]{2}(-[a-z]+)+-[0-9]+$"
+        },
+        "account_id": {
+          "pattern": "^[0-9]{12}$"
+        },
+        "role_arn": {
+          "pattern": "^arn:aws.*:role/"
+        },
+        "external_id": {
+          "$ref": "#/$defs/audit_log_connector_required_secret"
+        },
+        "flush_interval_seconds": {
+          "anyOf": [
+            {
+              "const": 0
+            },
+            {
+              "minimum": 60,
+              "maximum": 86400
+            }
+          ]
+        }
+      },
+      "dependentRequired": {
+        "access_key_id": [
+          "secret_access_key"
+        ],
+        "secret_access_key": [
+          "access_key_id"
+        ]
+      }
+    },
+    "audit_log_connector_required_secret": {
+      "description": "A secret that must resolve to a value when the connector is enabled: a non-empty literal or env./vault. reference, or a structured secret with a non-empty value, an env or vault reference, or from_env.",
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "required": [
+            "value"
+          ],
+          "properties": {
+            "value": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "ref",
+            "type"
+          ],
+          "properties": {
+            "ref": {
+              "type": "string",
+              "minLength": 1
+            },
+            "type": {
+              "enum": [
+                "env",
+                "vault"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "env_var",
+            "from_env"
+          ]
+        }
+      ]
+    },
+    "audit_log_connector_https_secret": {
+      "description": "A required secret holding a URL. A literal (a string, or an object whose value is not an env or vault reference) must be an absolute https URL with a host. A reference is checked when it is resolved, at startup.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/audit_log_connector_required_secret"
+        },
+        {
+          "if": {
+            "type": "string"
+          },
+          "then": {
+            "anyOf": [
+              {
+                "pattern": "^(env|vault)\\."
+              },
+              {
+                "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#\\s]+"
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "required": [
+              "value"
+            ],
+            "properties": {
+              "value": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "not": {
+              "required": [
+                "type"
+              ],
+              "properties": {
+                "type": {
+                  "enum": [
+                    "env",
+                    "vault"
+                  ]
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "value": {
+                "anyOf": [
+                  {
+                    "pattern": "^(env|vault)\\."
+                  },
+                  {
+                    "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#\\s]+"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
     },
     "large_payload_optimization": {
       "type": "object",

@@ -32,3 +32,20 @@ export function normalizeValueOption(value: ProviderSelectorValue): ProviderSele
 	if (typeof value !== "string") return value;
 	return { value, label: getProviderLabel(value), iconKey: resolveProviderIconKey(value) };
 }
+
+/**
+ * A typed classifier deployment is offered only once the server has confirmed the exact
+ * name being shown, compared without surrounding whitespace on both sides.
+ */
+export function classifierScoreConfirmed(trimmedSearch: string, querySearch: string, supported: boolean | undefined): boolean {
+	return trimmedSearch === querySearch.trim() && supported === true;
+}
+
+/**
+ * While a classifier list loads its next page, RTK Query clears currentData. The rows already
+ * shown stay put when only the page size changed, and are dropped when any filter changed.
+ */
+export function retainedPage<T>(filterKey: string, current: T | undefined, previous: { key: string; data: T } | null): T | undefined {
+	if (current !== undefined) return current;
+	return previous?.key === filterKey ? previous.data : undefined;
+}

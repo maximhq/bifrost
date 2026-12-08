@@ -32,8 +32,10 @@ func isValidMetadataKey(key string) bool {
 	return key != "" && len(key) <= 256 && validMetadataKeyRegex.MatchString(key)
 }
 
-const bulkUpdateCostChunkSize = 500
-const sessionLogPageLimit = 50
+const (
+	bulkUpdateCostChunkSize = 500
+	sessionLogPageLimit     = 50
+)
 
 const (
 	// defaultMaxQueryLimit is a safety cap for unbounded queries (FindAll, FindAllDistinct).
@@ -595,6 +597,11 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 			"(cost IS NULL OR cost <= 0) AND status NOT IN ('error') AND COALESCE(batch_debug, '') NOT LIKE ?",
 			"%\"echo\":true%")
 	}
+	if filters.SafeguardClassifierOnly {
+		if expr, ok := jsonTopLevelNumberExpr(s.db.Dialector.Name(), "safeguards", "stage"); ok {
+			baseQuery = baseQuery.Where(expr+" IN ?", []string{"1", "2"})
+		}
+	}
 	if len(filters.CacheHitTypes) > 0 {
 		// Only keep allowed values to avoid passing arbitrary input into the JSON path expression.
 		valid := make([]string, 0, len(filters.CacheHitTypes))
@@ -650,6 +657,9 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 	}
 	if len(filters.GuardrailOutcomes) > 0 {
 		baseQuery = s.applyGuardrailOutcomeFilter(baseQuery, filters.GuardrailOutcomes)
+	}
+	if len(filters.GuardrailActions) > 0 || len(filters.GuardrailRuleIDs) > 0 || len(filters.GuardrailProfileIDs) > 0 || len(filters.GuardrailPhases) > 0 {
+		baseQuery = s.applyGuardrailMatchFilter(baseQuery, filters)
 	}
 	if filters.ContentSearch != "" {
 		dialect := s.db.Dialector.Name()
@@ -732,17 +742,6 @@ func metadataValueCondition(dialect, key, value string) (string, []interface{}) 
 	}
 }
 
-// Guardrail outcome values accepted by SearchFilters.GuardrailOutcomes.
-const (
-	GuardrailOutcomeBlocked  = "blocked"
-	GuardrailOutcomeDetected = "detected"
-)
-
-// guardrailInterventionErrorType is the error type the guardrails plugin
-// returns when it blocks a request. Matching it keeps blocks logged before
-// interventions were recorded in guardrail_debug visible to the filter.
-const guardrailInterventionErrorType = "guardrail_intervention"
-
 // applyGuardrailOutcomeFilter keeps rows a guardrail blocked or flagged. Only
 // known outcomes reach the SQL; an unsupported dialect or an all-unknown list
 // matches nothing rather than silently returning every log.
@@ -763,6 +762,96 @@ func (s *RDBLogStore) applyGuardrailOutcomeFilter(baseQuery *gorm.DB, outcomes [
 		if expr, ok := jsonArrayNotEmptyExpr(dialect, "guardrail_debug", "detections"); ok {
 			clauses = append(clauses, expr)
 		}
+	}
+	if len(clauses) == 0 {
+		return baseQuery.Where("1 = 0")
+	}
+	return baseQuery.Where("("+strings.Join(clauses, " OR ")+")", args...)
+}
+
+// Guardrail match actions accepted by SearchFilters.GuardrailActions: what a
+// guardrail did for one recorded match, as the logs UI labels it.
+const (
+	GuardrailMatchActionBlocked   = "blocked"
+	GuardrailMatchActionRedacted  = "redacted"
+	GuardrailMatchActionDetected  = "detected"
+	GuardrailMatchActionMonitored = "monitored"
+)
+
+// applyGuardrailMatchFilter keeps rows with one recorded guardrail match that
+// meets every set guardrail match filter. An intervention is a block; a
+// detection is labelled by its action unless it was not enforced, which makes
+// it monitored, matching how the logs UI labels each match. A block logged
+// before interventions were recorded names no rule, profile or phase, so it is
+// matched by its error type only when none of those is asked for. Unknown
+// actions are dropped, and a list of only unknown ones matches nothing rather
+// than every log.
+func (s *RDBLogStore) applyGuardrailMatchFilter(baseQuery *gorm.DB, filters SearchFilters) *gorm.DB {
+	dialect := s.db.Dialector.Name()
+	elem, ok := newJSONArrayElementSQL(dialect)
+	if !ok {
+		return baseQuery.Where("1 = 0")
+	}
+	actions := filters.GuardrailActions
+	if len(actions) == 0 {
+		actions = []string{GuardrailMatchActionBlocked, GuardrailMatchActionRedacted, GuardrailMatchActionDetected, GuardrailMatchActionMonitored}
+	}
+
+	// The rule, profile and phase conditions apply to the same match as the action.
+	var shared []string
+	var sharedArgs []any
+	if len(filters.GuardrailRuleIDs) > 0 {
+		shared = append(shared, elem.num("rule_id")+" IN ?")
+		sharedArgs = append(sharedArgs, filters.GuardrailRuleIDs)
+	}
+	if len(filters.GuardrailProfileIDs) > 0 {
+		shared = append(shared, elem.num("profile_id")+" IN ?")
+		sharedArgs = append(sharedArgs, filters.GuardrailProfileIDs)
+	}
+	if len(filters.GuardrailPhases) > 0 {
+		shared = append(shared, elem.str("phase")+" IN ?")
+		sharedArgs = append(sharedArgs, filters.GuardrailPhases)
+	}
+
+	enforced := elem.boolean("enforced") + " <> 'false'"
+	detectionAction := "COALESCE(" + elem.str("action") + ", '')"
+	var detectionConds []string
+	for _, action := range actions {
+		switch action {
+		case GuardrailMatchActionBlocked:
+			detectionConds = append(detectionConds, "("+detectionAction+" = 'block' AND "+enforced+")")
+		case GuardrailMatchActionRedacted:
+			detectionConds = append(detectionConds, "("+detectionAction+" IN ('redact', 'transform') AND "+enforced+")")
+		case GuardrailMatchActionDetected:
+			detectionConds = append(detectionConds, "("+detectionAction+" NOT IN ('block', 'redact', 'transform') AND "+enforced+")")
+		case GuardrailMatchActionMonitored:
+			detectionConds = append(detectionConds, "("+elem.boolean("enforced")+" = 'false')")
+		}
+	}
+
+	var clauses []string
+	var args []any
+	if slices.Contains(actions, GuardrailMatchActionBlocked) {
+		if len(shared) == 0 {
+			if expr, ok := jsonArrayNotEmptyExpr(dialect, "guardrail_debug", "interventions"); ok {
+				clauses = append(clauses, expr)
+			}
+			if expr, ok := jsonObjectFieldExpr(dialect, "error_details", "error", "type"); ok {
+				clauses = append(clauses, expr+" = ?")
+				args = append(args, guardrailInterventionErrorType)
+			}
+		} else {
+			clauses = append(clauses, elem.exists("guardrail_debug", "interventions", strings.Join(shared, " AND ")))
+			args = append(args, sharedArgs...)
+		}
+	}
+	if len(detectionConds) > 0 {
+		cond := "(" + strings.Join(detectionConds, " OR ") + ")"
+		if len(shared) > 0 {
+			cond += " AND " + strings.Join(shared, " AND ")
+		}
+		clauses = append(clauses, elem.exists("guardrail_debug", "detections", cond))
+		args = append(args, sharedArgs...)
 	}
 	if len(clauses) == 0 {
 		return baseQuery.Where("1 = 0")
@@ -1506,6 +1595,8 @@ func (s *RDBLogStore) attachChildAggregatesWhere(ctx context.Context, logs []Log
 	childFilters.RootsOnly = false
 	childFilters.GroupSessions = false
 	childFilters.ParentRequestID = ""
+	// A session scopes the listed turns, not their children: internal calls carry no session id.
+	childFilters.SessionID = ""
 
 	query := s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), childFilters)
 	if narrow != nil {
@@ -1591,8 +1682,42 @@ func (s *RDBLogStore) attachSessionAggregates(ctx context.Context, logs []Log, f
 	}
 
 	bySession := make(map[string]int, len(aggs))
+	var rolled []string // Only sessions with more than one row show totals.
 	for i, agg := range aggs {
 		bySession[agg.SessionID] = i
+		if agg.RowCount > 1 {
+			rolled = append(rolled, agg.SessionID)
+		}
+	}
+	if len(rolled) == 0 {
+		return nil
+	}
+	var extras []struct {
+		SessionID   string  `gorm:"column:session_id"`
+		TotalCost   float64 `gorm:"column:total_cost"`
+		TotalTokens int64   `gorm:"column:total_tokens"`
+	}
+	// Filtered like the turns counted above, which also bounds the scan by the page's time range.
+	turns := func(columns string) *gorm.DB {
+		return s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), sessionFilters).Select(columns).Where("session_id IN ?", rolled)
+	}
+	byTurn := s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), sessionFilters).
+		Select("parent_request_id, COALESCE(SUM(cost), 0) AS total_cost, COALESCE(SUM(total_tokens), 0) AS total_tokens").
+		Where("(session_id IS NULL OR session_id = '') AND parent_request_id IN (?)", turns("id")).
+		Group("parent_request_id")
+	err = s.db.WithContext(ctx).Table("(?) AS c", byTurn).
+		Select("t.session_id, SUM(c.total_cost) AS total_cost, SUM(c.total_tokens) AS total_tokens").
+		Joins("JOIN (?) AS t ON t.id = c.parent_request_id", turns("id, session_id")).
+		Group("t.session_id").
+		Scan(&extras).Error
+	if err != nil {
+		return fmt.Errorf("failed to aggregate session child logs: %w", err)
+	}
+	for _, extra := range extras {
+		if i, ok := bySession[extra.SessionID]; ok {
+			aggs[i].TotalCost += extra.TotalCost
+			aggs[i].TotalTokens += extra.TotalTokens
+		}
 	}
 	for i := range logs {
 		if logs[i].SessionID == nil {
@@ -1793,7 +1918,7 @@ func (s *RDBLogStore) listSelectColumns() string {
 		// Only guardrail blocks, whose errors are bounded, are listed (see below).
 		"latency", "upstream_latency", "overhead_latency", "token_usage", "cost", "status", "stream", "stop_reason",
 		fmt.Sprintf("substr(content_summary, 1, %d) AS content_summary", MaxContentSummaryBytes),
-		"metadata", "cache_debug",
+		"metadata", "safeguards", "cache_debug",
 		"batch_debug",
 		// video_debug tells a settled video's aggregate cost row apart from the
 		// submission it settles; without it the list shows the same video twice.
@@ -1803,7 +1928,7 @@ func (s *RDBLogStore) listSelectColumns() string {
 		"is_large_payload_request", "is_large_payload_response",
 		"prompt_tokens", "completion_tokens", "total_tokens",
 		"cached_read_tokens",
-		"has_object", "content_hidden",
+		"has_object", "content_hidden", "object_store_id",
 		"service_tier", "speed", "inference_geo",
 		"created_at",
 		// guardrail_debug holds only sanitized rule metadata (never matched
@@ -1922,7 +2047,7 @@ var billingScalarColumns = []string{
 	// calculateBatchAggregateCost has nothing to reprice a mixed-model batch from.
 	"batch_debug",
 	// Whether the payload was offloaded, and whether it can ever be fetched back.
-	"has_object", "content_hidden",
+	"has_object", "content_hidden", "object_store_id",
 	// Served tier: scales every token rate.
 	"service_tier", "speed", "inference_geo",
 }

@@ -5,6 +5,7 @@ package logging
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -95,6 +96,14 @@ func applyLargePayloadPreviewsToEntry(ctx *schemas.BifrostContext, entry *logsto
 	updateData := &UpdateLogData{}
 	applyLargePayloadPreviews(ctx, updateData)
 	shouldStoreRaw, _ := ctx.Value(schemas.BifrostContextKeyShouldStoreRawInLogs).(bool)
+	// raw_request_response_mode errors_only: a successful request stores no raw payload,
+	// including one captured because the request asked for it back.
+	if shouldStoreRaw && entry.Status == logStatusSuccess {
+		if errorsOnly, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawErrorsOnly).(bool); errorsOnly {
+			entry.RawRequest, entry.RawResponse = "", ""
+			shouldStoreRaw = false
+		}
+	}
 
 	if updateData.IsLargePayloadRequest {
 		entry.IsLargePayloadRequest = true
@@ -1265,6 +1274,7 @@ type InitialLogData struct {
 	UserAgent              string // Raw HTTP User-Agent of the calling client; mapped to a client app in the UI
 	App                    string // Backend-detected client app derived from UserAgent
 	ClientIP               string // Caller IP: leftmost X-Forwarded-For, else X-Real-IP, else the TCP peer
+	Safeguards             *logstore.LogSafeguards
 }
 
 // LogCallback is a function that gets called when a new log entry is created
@@ -1381,7 +1391,7 @@ type LoggerPlugin struct {
 	closed                       atomic.Bool                    // Set during cleanup to prevent sends on closed writeQueue
 	deferredUsageSem             chan struct{}                  // Limits concurrent deferred usage DB updates
 	deferredUsageWatchSem        chan struct{}                  // Caps goroutines parked on a deferred-usage channel (see scheduleDeferredUsageUpdate)
-	heldGuardrailRows            sync.Map                       // Maps log ID -> *writeQueueEntry held until its output-monitor guardrail result lands (see holdForDeferredGuardrail)
+	heldGuardrailRows            sync.Map                       // Maps log ID -> *writeQueueEntry held until its output-monitor guardrail result or safeguard verdicts land
 	droppedDeferredUsage         atomic.Int64                   // Deferred usage updates dropped because a semaphore was full
 	clusterNodeID                atomic.Value                   // Cluster node ID (string) for log attribution in clustered deployments
 	batchCtx                     context.Context                // Cancelled by Cleanup to stop the batchWriter goroutine before any further DB work
@@ -2097,6 +2107,12 @@ func (p *LoggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	// Capture configured logging headers and x-bf-lh-* headers into metadata first
 	initialData.Metadata = mergeVirtualKeyMetadata(mergeRealtimeMetadata(p.captureLoggingHeaders(ctx), ctx), ctx)
 
+	if req.ResponsesRequest != nil && req.ResponsesRequest.GatewaySafeguardReview {
+		initialData.Safeguards = &logstore.LogSafeguards{Requested: true, Await: req.ResponsesRequest.GatewaySafeguardLog}
+	}
+	if stage := req.SafeguardStage(); stage != 0 {
+		initialData.Safeguards = &logstore.LogSafeguards{Stage: stage}
+	}
 	// System entries are set after so they take precedence over dynamic header values
 	if isAsync, ok := ctx.Value(schemas.BifrostIsAsyncRequest).(bool); ok && isAsync {
 		if initialData.Metadata == nil {
@@ -2531,6 +2547,19 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	}
 	applyGrantAttribution(ctx, entry)
 	entry.MetadataParsed = pending.InitialData.Metadata
+	if pending.InitialData.Safeguards != nil {
+		safeguards := *pending.InitialData.Safeguards
+		if bifrostErr != nil {
+			safeguards.Await = nil // A failed response has no tool calls to wait on.
+		}
+		entry.SafeguardsParsed = &safeguards
+	}
+	if outcomes, available := nativeSafeguardOutcomes(result); outcomes != nil {
+		entry.SafeguardsParsed = addSafeguardOutcomes(entry.SafeguardsParsed, outcomes)
+		if !available {
+			entry.SafeguardsParsed.Outcome = "unavailable"
+		}
+	}
 	entry.MetadataParsed = mergeRealtimeMetadata(entry.MetadataParsed, ctx)
 	entry.MetadataParsed = mergeLoadBalancerMetadata(entry.MetadataParsed, ctx)
 	// Merged again here, not only in PreLLMHook: on the passthrough path governance stamps the key
@@ -4164,4 +4193,74 @@ func largePayloadRequestThreshold(ctx *schemas.BifrostContext) int64 {
 	}
 	reqThreshold, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadRequestThreshold).(int64)
 	return reqThreshold
+}
+
+// nativeSafeguardOutcome records only the verdict category, including when content logging is disabled.
+func nativeSafeguardOutcomes(result *schemas.BifrostResponse) (map[string]string, bool) {
+	if result == nil {
+		return nil, false
+	}
+	var raw json.RawMessage
+	if r := result.ResponsesResponse; r != nil {
+		raw = r.SafeguardResults
+	}
+	if r := result.ResponsesStreamResponse; r != nil {
+		raw = r.SafeguardResults
+		if len(raw) == 0 && r.Response != nil {
+			raw = r.Response.SafeguardResults
+		}
+	}
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var checks []struct {
+		Type   string
+		Status struct {
+			Type     string
+			ToolUses map[string]struct{ Type, Outcome string } `json:"tool_uses"`
+		}
+	}
+	if json.Unmarshal(raw, &checks) != nil {
+		return nil, false
+	}
+	for _, check := range checks {
+		if check.Type == "dangerous_tool_use" {
+			out := make(map[string]string, len(check.Status.ToolUses))
+			for id, v := range check.Status.ToolUses {
+				category := v.Outcome
+				if category == "" {
+					category = v.Type
+				}
+				switch category {
+				case "flagged", "not_flagged":
+					out[id] = category
+				default:
+					out[id] = "unavailable"
+				}
+			}
+			return out, check.Status.Type == "available"
+		}
+	}
+	return nil, false
+}
+func addSafeguardOutcomes(safeguards *logstore.LogSafeguards, outcomes map[string]string) *logstore.LogSafeguards {
+	if safeguards == nil {
+		safeguards = &logstore.LogSafeguards{}
+	}
+	safeguards.ToolUses = outcomes
+	if len(outcomes) == 0 {
+		return safeguards
+	}
+	overall := "not_flagged"
+	for _, v := range outcomes {
+		if v == "flagged" {
+			overall = v
+			break
+		}
+		if v != "not_flagged" {
+			overall = "unavailable"
+		}
+	}
+	safeguards.Outcome = overall
+	return safeguards
 }

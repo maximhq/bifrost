@@ -18,8 +18,9 @@ import { isSentinelValue } from "@/lib/utils/strings";
 import { ChevronDownIcon, Loader2Icon, PlusIcon, SearchIcon, XIcon } from "lucide-react";
 import type { ParseKeys } from "i18next";
 import type React from "react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { classifierScoreConfirmed, retainedPage } from "./providerSelector.utils";
 
 /** One row in the dropdown, after the consumer has had a say in it. */
 export interface ModelSelectorOption {
@@ -46,6 +47,8 @@ interface ModelSelectorBaseProps {
 	unfiltered?: boolean;
 	/** Lists only models that serve decisions natively, matching the /api/models `decisions` flag. */
 	decisions?: boolean;
+	classifierText?: boolean;
+	classifierScore?: boolean;
 	/**
 	 * Search on the server (default). Set false to pull one page up front and filter it in
 	 * the browser — worth it only for small, fixed pools.
@@ -143,6 +146,8 @@ export function ModelSelector(props: ModelSelectorProps) {
 		vks,
 		unfiltered = false,
 		decisions = false,
+		classifierText = false,
+		classifierScore = false,
 		serverSearch = true,
 		pageSize = DEFAULT_PAGE_SIZE,
 		placeholder: placeholderProp,
@@ -193,10 +198,10 @@ export function ModelSelector(props: ModelSelectorProps) {
 
 	// Server-side search resets paging; client-side search does not, because the whole
 	// page is already in the browser.
-	const effectiveSearch = serverSearch ? (search === seededSearch ? search : (debouncedSearch as string)) : "";
+	const effectiveSearch = serverSearch ? (search === seededSearch ? search : (debouncedSearch as string)).trim() : "";
 	useEffect(() => {
 		setPages(1);
-	}, [effectiveSearch, provider, unfiltered, decisions]);
+	}, [effectiveSearch, provider, unfiltered, decisions, classifierText, classifierScore]);
 
 	// Base models are the same catalog with the provider dimension collapsed, so only one of
 	// the two ever runs; the rest of the component works off whichever answered.
@@ -211,6 +216,8 @@ export function ModelSelector(props: ModelSelectorProps) {
 			vks: vks && vks.length > 0 ? vks : undefined,
 			limit: pageSize * pages,
 			unfiltered,
+			classifierText,
+			classifierScore,
 			decisions,
 		},
 		{ skip: idle || useBaseModels },
@@ -221,11 +228,16 @@ export function ModelSelector(props: ModelSelectorProps) {
 	);
 
 	const { isFetching, isError } = useBaseModels ? baseCatalog : catalog;
+	// Every query argument except the page size; a change here invalidates the rows on screen.
+	const filterKey = JSON.stringify([effectiveSearch, provider, keys, vks, unfiltered, classifierText, classifierScore, decisions]);
+	const lastPage = useRef<{ key: string; data: NonNullable<typeof catalog.currentData> } | null>(null);
+	if (catalog.currentData) lastPage.current = { key: filterKey, data: catalog.currentData };
+	const listedModels = classifierScore || classifierText ? retainedPage(filterKey, catalog.currentData, lastPage.current) : catalog.data;
 	const rows = useMemo<ListedModel[]>(
-		() => (useBaseModels ? (baseCatalog.data?.models ?? []).map((name) => ({ name })) : (catalog.data?.models ?? [])),
-		[useBaseModels, baseCatalog.data, catalog.data],
+		() => (useBaseModels ? (baseCatalog.data?.models ?? []).map((name) => ({ name })) : (listedModels?.models ?? [])),
+		[useBaseModels, baseCatalog.data, listedModels],
 	);
-	const total = (useBaseModels ? baseCatalog.data?.total : catalog.data?.total) ?? 0;
+	const total = (useBaseModels ? baseCatalog.data?.total : listedModels?.total) ?? 0;
 
 	const isSearching = isFetching || (serverSearch && search !== debouncedSearch && search !== seededSearch);
 
@@ -291,7 +303,9 @@ export function ModelSelector(props: ModelSelectorProps) {
 
 	const trimmedSearch = search.trim();
 	const exactMatch = options.some((o) => o.value === trimmedSearch) || extraValues.has(trimmedSearch) || selected.includes(trimmedSearch);
-	const showCustomEntry = allowCustomModel && trimmedSearch.length > 0 && !exactMatch;
+	const customScoreAllowed =
+		!classifierScore || classifierScoreConfirmed(trimmedSearch, effectiveSearch, listedModels?.classifier_score_supported);
+	const showCustomEntry = allowCustomModel && trimmedSearch.length > 0 && !exactMatch && customScoreAllowed;
 
 	// Every row the arrow keys can land on, in the order they are rendered.
 	const navigableValues = useMemo(() => {

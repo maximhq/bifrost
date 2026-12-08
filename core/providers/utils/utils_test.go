@@ -279,6 +279,46 @@ func TestEnrichError_DoesNotSetLatencyWithoutExplicitValue(t *testing.T) {
 
 // TestEnrichError_RespectsFlags verifies that EnrichError respects
 // sendBackRawRequest and sendBackRawResponse flags
+// TestEnrichError_ErrorsOnlyMode pins that errors_only attaches raw bodies to a failure
+// while the success-path capture checks stay off, except for a side the request asked for.
+func TestEnrichError_ErrorsOnlyMode(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, true)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, true)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, true)
+
+	if ShouldSendBackRawRequest(ctx, true) || ShouldSendBackRawResponse(ctx, true) {
+		t.Fatal("success-path capture is on, want off in errors_only mode")
+	}
+
+	// A header-requested side is captured on success only when overrides are allowed.
+	ctx.SetValue(schemas.BifrostContextKeySendBackRawResponse, true)
+	if ShouldSendBackRawResponse(ctx, false) {
+		t.Fatal("success-path capture follows a header that is not allowed")
+	}
+	ctx.SetValue(schemas.BifrostContextKeyAllowPerRequestRawOverride, true)
+	if !ShouldSendBackRawResponse(ctx, false) || ShouldSendBackRawRequest(ctx, false) {
+		t.Fatal("want only the header-requested response side captured on success")
+	}
+
+	bifrostErr := EnrichError(ctx, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "Error"}},
+		[]byte(`{"model": "m"}`), []byte(`{"error": "boom"}`), false, false)
+	if got, _ := bifrostErr.ExtraFields.RawRequest.(json.RawMessage); string(got) != `{"model":"m"}` {
+		t.Errorf("RawRequest = %s, want the compacted request body", got)
+	}
+	if got, _ := bifrostErr.ExtraFields.RawResponse.(json.RawMessage); string(got) != `{"error":"boom"}` {
+		t.Errorf("RawResponse = %s, want the compacted error body", got)
+	}
+
+	// With both sides off, the same call strips them.
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, false)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, false)
+	bifrostErr = EnrichError(ctx, bifrostErr, []byte(`{"model": "m"}`), []byte(`{"error": "boom"}`), false, false)
+	if bifrostErr.ExtraFields.RawRequest != nil || bifrostErr.ExtraFields.RawResponse != nil {
+		t.Errorf("raw fields kept with every signal off: %v / %v", bifrostErr.ExtraFields.RawRequest, bifrostErr.ExtraFields.RawResponse)
+	}
+}
+
 func TestEnrichError_RespectsFlags(t *testing.T) {
 	tests := []struct {
 		name                string
@@ -2943,7 +2983,7 @@ func TestRestoreResponsesNamespaceToolCalls_BareNameFallback(t *testing.T) {
 		Output: []schemas.ResponsesMessage{call("unique_fn"), call("js"), call("shadowed")},
 	}}
 
-	restoreResponsesNamespaceToolCalls(prepared.NamespaceToolAliases, resp)
+	restoreResponsesNamespaceToolCalls(prepared.NamespaceToolAliases, prepared.PlaintextToolArgs, resp)
 
 	out := resp.ResponsesResponse.Output
 	if *out[0].Name != "unique_fn" || out[0].Namespace == nil || *out[0].Namespace != "namespace_a" {
@@ -2981,7 +3021,7 @@ func TestRestoreResponsesNamespaceToolCalls(t *testing.T) {
 		resp := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
 			Output: []schemas.ResponsesMessage{functionCall("namespace_a__js"), functionCall("plain")},
 		}}
-		restoreResponsesNamespaceToolCalls(aliasesFor(true), resp)
+		restoreResponsesNamespaceToolCalls(aliasesFor(true), false, resp)
 		assertRestored(t, &resp.ResponsesResponse.Output[0])
 		if plain := resp.ResponsesResponse.Output[1]; *plain.Name != "plain" || plain.Namespace != nil {
 			t.Fatal("a tool that was never aliased must not be touched")
@@ -2994,7 +3034,7 @@ func TestRestoreResponsesNamespaceToolCalls(t *testing.T) {
 			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded,
 			Item: &item,
 		}}
-		restoreResponsesNamespaceToolCalls(aliasesFor(true), resp)
+		restoreResponsesNamespaceToolCalls(aliasesFor(true), false, resp)
 		assertRestored(t, resp.ResponsesStreamResponse.Item)
 	})
 
@@ -3003,7 +3043,7 @@ func TestRestoreResponsesNamespaceToolCalls(t *testing.T) {
 			Type:     schemas.ResponsesStreamResponseTypeCompleted,
 			Response: &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{functionCall("namespace_a__js")}},
 		}}
-		restoreResponsesNamespaceToolCalls(aliasesFor(true), resp)
+		restoreResponsesNamespaceToolCalls(aliasesFor(true), false, resp)
 		assertRestored(t, &resp.ResponsesStreamResponse.Response.Output[0])
 	})
 
@@ -3011,11 +3051,141 @@ func TestRestoreResponsesNamespaceToolCalls(t *testing.T) {
 		resp := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
 			Output: []schemas.ResponsesMessage{functionCall("namespace_a__js")},
 		}}
-		restoreResponsesNamespaceToolCalls(aliasesFor(false), resp)
+		restoreResponsesNamespaceToolCalls(aliasesFor(false), false, resp)
 		if got := resp.ResponsesResponse.Output[0]; *got.Name != "namespace_a__js" || got.Namespace != nil {
 			t.Fatal("without an alias map nothing may be rewritten")
 		}
 	})
+}
+
+// Codex hands a collaboration message to the subagent as plain text only when the call
+// carries encrypted_function_args: []. Wires Bifrost translates cannot encrypt arguments,
+// so their restored calls say so; OpenAI models, wherever hosted, and third-party wires don't.
+func TestRestoreResponsesToolCalls_MarksArgsUnencryptedOnTranslatedWires(t *testing.T) {
+	cases := []struct {
+		provider schemas.ModelProvider
+		model    string
+		want     bool
+	}{
+		{schemas.Gemini, "gemini-4-neon", true},
+		{schemas.Vertex, "gemini-4-neon", true},
+		{schemas.Vertex, "claude-sonnet-5-5", true},
+		{schemas.Anthropic, "claude-sonnet-5-5", true},
+		{schemas.Bedrock, "anthropic.claude-sonnet-5-5", true},
+		{schemas.Azure, "claude-sonnet-5-5", true},
+		{schemas.BedrockMantle, "claude-sonnet-5-5", true},
+		{schemas.Vertex, "gpt-6.2-sol", false},
+		{schemas.Bedrock, "openai.gpt-5.6-sol", false},
+		{schemas.Azure, "gpt-5.6-sol", false},
+		{schemas.DeepSeek, "deepseek-v4.1-flash", false},
+		{schemas.OpenRouter, "openai/gpt-5.6-sol", false},
+	}
+	passthrough := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return r, e
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.provider)+"/"+tc.model, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := issue7048Request()
+			req.Provider, req.Model = tc.provider, tc.model
+			req.Params.Tools = []schemas.ResponsesTool{namespaceTool("collaboration", namespaceFunctionTool("spawn_agent"))}
+			prepared, bifrostErr := FlattenResponsesNamespaceTools(ctx, req)
+			if bifrostErr != nil {
+				t.Fatalf("unexpected error: %v", bifrostErr.Error.Message)
+			}
+			call := func() *schemas.ResponsesMessage {
+				return &schemas.ResponsesMessage{
+					Type: new(schemas.ResponsesMessageTypeFunctionCall),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						CallID: new("call_1"), Name: prepared.Params.Tools[0].Name, Arguments: new(`{"message":"Fix the login test"}`),
+					},
+				}
+			}
+
+			unary := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{*call()}}
+			RestoreResponsesToolCalls(prepared, unary)
+			stream := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeOutputItemDone,
+				Item: call(),
+			}}
+			WrapResponsesToolRestorePostHookRunner(passthrough, prepared)(ctx, stream, nil)
+
+			for route, item := range map[string]*schemas.ResponsesMessage{"unary": &unary.Output[0], "stream": stream.ResponsesStreamResponse.Item} {
+				if item.Namespace == nil || *item.Namespace != "collaboration" || *item.Name != "spawn_agent" {
+					t.Fatalf("%s: call not restored: name=%q namespace=%v", route, *item.Name, item.Namespace)
+				}
+				encoded, err := json.Marshal(item)
+				if err != nil {
+					t.Fatalf("%s: marshal: %v", route, err)
+				}
+				if got := strings.Contains(string(encoded), `"encrypted_function_args":[]`); got != tc.want {
+					t.Errorf("%s: encrypted_function_args:[] present = %v, want %v in %s", route, got, tc.want, encoded)
+				}
+			}
+		})
+	}
+}
+
+// namespaceBenchCases are the Codex collaboration namespace on a marked wire (Gemini, Vertex Gemini),
+// on an unmarked one (DeepSeek), and a request without namespaces as the control.
+var namespaceBenchCases = []struct {
+	name     string
+	provider schemas.ModelProvider
+	model    string
+	tool     schemas.ResponsesTool
+}{
+	{"gemini_marked", schemas.Gemini, "gemini-4-neon", namespaceTool("collaboration", namespaceFunctionTool("spawn_agent"))},
+	{"vertex_gemini_marked", schemas.Vertex, "gemini-4-neon", namespaceTool("collaboration", namespaceFunctionTool("spawn_agent"))},
+	{"deepseek_unmarked", schemas.DeepSeek, "deepseek-v4.1-flash", namespaceTool("collaboration", namespaceFunctionTool("spawn_agent"))},
+	{"no_namespace", schemas.Gemini, "gemini-4-neon", namespaceFunctionTool("spawn_agent")},
+}
+
+// BenchmarkFlattenResponsesNamespaceTools measures preparing a request's namespaced tools.
+func BenchmarkFlattenResponsesNamespaceTools(b *testing.B) {
+	for _, c := range namespaceBenchCases {
+		b.Run(c.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := issue7048Request()
+			req.Provider, req.Model = c.provider, c.model
+			req.Params.Tools = []schemas.ResponsesTool{c.tool}
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = FlattenResponsesNamespaceTools(ctx, req)
+			}
+		})
+	}
+}
+
+// BenchmarkNamespaceStreamRestore measures restoring one streamed output_item.done call.
+func BenchmarkNamespaceStreamRestore(b *testing.B) {
+	passthrough := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return r, e
+	}
+	for _, c := range namespaceBenchCases {
+		b.Run(c.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := issue7048Request()
+			req.Provider, req.Model = c.provider, c.model
+			req.Params.Tools = []schemas.ResponsesTool{c.tool}
+			prepared, bifrostErr := FlattenResponsesNamespaceTools(ctx, req)
+			if bifrostErr != nil {
+				b.Fatalf("unexpected error: %v", bifrostErr.Error.Message)
+			}
+			runner := WrapResponsesToolRestorePostHookRunner(passthrough, prepared)
+			name := *prepared.Params.Tools[0].Name
+			b.ReportAllocs()
+			for b.Loop() {
+				item := &schemas.ResponsesMessage{
+					Type:                 new(schemas.ResponsesMessageTypeFunctionCall),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: new("call_1"), Name: new(name)},
+				}
+				_, _ = runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+					Type: schemas.ResponsesStreamResponseTypeOutputItemDone,
+					Item: item,
+				}}, nil)
+			}
+		})
+	}
 }
 
 func TestResponsesNamespaceToolsSupported(t *testing.T) {
@@ -3134,7 +3304,7 @@ func TestFlattenResponsesNamespaceTools_CapsAliasLength(t *testing.T) {
 		Type:                 new(schemas.ResponsesMessageTypeFunctionCall),
 		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: new("c"), Name: new(names[0]), Arguments: new("{}")},
 	}}}}
-	restoreResponsesNamespaceToolCalls(out.NamespaceToolAliases, resp)
+	restoreResponsesNamespaceToolCalls(out.NamespaceToolAliases, out.PlaintextToolArgs, resp)
 	restored := resp.ResponsesResponse.Output[0]
 	if *restored.Name != longFunction || restored.Namespace == nil || *restored.Namespace != longNamespace {
 		t.Fatalf("restore gave name=%q namespace=%v", *restored.Name, restored.Namespace)

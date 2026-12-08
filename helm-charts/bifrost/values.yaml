@@ -42,6 +42,10 @@ rbac:
     # - bifrost.cluster.discovery.enabled=true
     # - bifrost.cluster.discovery.type=kubernetes
     enabled: true
+  licenseCheck:
+    # Lets the pod read the kube-system namespace, needed for cluster-bound Enterprise licenses.
+    # Set false if the account running helm cannot create cluster-scoped RBAC.
+    create: true
 
 # Annotations to add to the deployment metadata
 # Useful for tools like Keel (keel.sh) for automatic image updates
@@ -392,6 +396,7 @@ bifrost:
   #   provider: "openai"                  # Required when enabled
   #   model: "gpt-4o-mini"                # Required when enabled
   #   apiKeyId: ""                        # Pin to one of the provider's key IDs; omit to load-balance
+  #   virtualKeyId: ""                    # Virtual key for callers with no user identity (local admin, no IdP); "" clears it
   #   additionalModels:                   # Other models the chat panel can switch to (max 20)
   #     - provider: "anthropic"
   #       model: "claude-3-5-haiku"
@@ -426,6 +431,14 @@ bifrost:
     # object storage as hidden (DB row stays metadata-only, payload readable only via the bucket)
     # instead of dropping it. Requires storage.logsStore.objectStorage.enabled: true.
     # retainContentInObjectStorage: false
+    # objectStorageTags -- Tags on log objects in object storage, per table (logs, mcp_logs,
+    # agent_logs, relay_logs). A table left out keeps its default tags. Each tag sets a log
+    # field or a value; values accept env.VAR_NAME. At most 10 per table.
+    # objectStorageTags:
+    #   logs:
+    #     - { key: provider, field: provider }
+    #     - { key: team, value: platform }
+    #     - { key: env, value: env.DEPLOY_ENV }
     disableDbPingsInHealth: false
     dumpErrorsInConsoleLogs: false
     # Global webhook delivery settings; per-endpoint tuning lives on each bifrost.webhooks[] entry.
@@ -602,6 +615,7 @@ bifrost:
   #     ca_cert_pem: ""               # PEM-encoded CA cert for SSL-intercepting proxies
   #   send_back_raw_response: false      # Include raw response in BifrostResponse
   #   store_raw_request_response: false  # Capture raw payloads for plugins only; not returned to client
+  #   raw_request_response_mode: "all"   # all | errors_only (only requests that reached the provider and failed)
   #   ignore_provider_cost: false        # Ignore provider-reported usage.cost; price from Bifrost's model pricing and overrides
   #
   # anthropic:
@@ -1344,10 +1358,17 @@ bifrost:
       #   mcp_configs:
       #     - mcp_client_id: 1
       #       tools_to_execute: ["tool1", "tool2"]
-      #   # Relays this key may call (names from bifrost.relays). When the key syncs from this file the
-      #   # list replaces the stored one, so grants made in the dashboard need to be listed here too.
-      #   relay_grants:
+      #   # Relays this key may call (names from bifrost.relays) and which routes: ["*"] all, route IDs
+      #   # only those, [] or omitted none. When the key syncs from this file the list replaces the
+      #   # stored one, so grants made in the dashboard need to be listed here too.
+      #   relay_configs:
       #     - relay_name: "tavily"
+      #       routes: ["*"]
+      #     - relay_name: "textract"
+      #       routes: ["6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"]  # a route id pinned under bifrost.relays
+      #   # DEPRECATED: relay_grants grants whole relays and is ignored when relay_configs is set.
+      #   # relay_grants:
+      #   #   - relay_name: "tavily"
     modelConfigs: []
       # - id: "model-config-1"
       #   model_name: "gpt-4o"       # model name, or "*" for all models
@@ -1362,6 +1383,7 @@ bifrost:
       #   rate_limit_id: "rate-limit-1"
       #   send_back_raw_request: false
       #   send_back_raw_response: false
+      #   raw_request_response_mode: "all"  # all | errors_only (only failed provider requests)
     # Projects: what a project allows, what it may spend, and how that is divided between its
     # members. Members themselves are added from the dashboard or the API, not here.
     # Requests select one with the x-bf-project-name header.
@@ -1402,8 +1424,9 @@ bifrost:
       #       tools_to_execute: ["*"]
       #   virtual_mcps:
       #     - virtual_mcp_name: "Platform Tools"
-      #   relay_grants:  # Relays requests scoped to this project may call; the file's list replaces the stored one
+      #   relay_configs:  # Relays requests scoped to this project may call; the file's list replaces the stored one
       #     - relay_name: "textract"
+      #       routes: ["*"]  # ["*"] all routes, route IDs only those, [] or omitted none
     routingRules: []
       # - id: "route-1"
       #   name: "Route to Azure"
@@ -1837,9 +1860,11 @@ bifrost:
       #   timeout: 15        # Timeout in seconds for rule execution (default: 60)
       #   send_all_conversation_turns: false  # true = all input history; false enables the previous-turn window below
       #   max_turns_to_send: 8   # With the switch false: current input + 8 previous turns; 0 = current input only
+      #   exclude_system_prompt: true   # Keep system messages away from this rule's providers, as content and as conversation context; false (default) sends them (LLM rules only)
       #   evaluation_mode: "bundled"   # "bundled" (default) | "per_turn" (each turn scanned in isolation; avoids cross-turn false positives, more provider calls)
       #   stream_replay_event_interval_ms: 25  # Delay between buffered events after an allowed response; 0 sends them immediately
       #   output_mode: "enforce"   # "enforce" (default) | "monitor" (deliver the response untouched, evaluate it in the background, log matches without enforcing; needs apply_to output|both)
+      #   fail_closed: true   # Block traffic when a provider errors, times out, or returns an invalid or partial result; false (default) lets it through
       #   provider_config_ids: [1]   # Links this rule to guardrails.providers[].id above
 
   # Declarative Skills Repository. Rendered verbatim as top-level `skills_registry`
@@ -1906,8 +1931,9 @@ bifrost:
     #   mcp_configs:  # Per-client tool allowlists: ["*"] all tools, [] none, named list only those
     #     - mcp_client_id: "github"
     #       tools_to_execute: ["create_pull_request", "list_issues"]
-    #   relay_grants:  # Relays keys governed by this profile may call
+    #   relay_configs:  # Relays keys governed by this profile may call: ["*"] all routes, route IDs only those, [] none
     #     - relay_name: "tavily"
+    #       routes: ["*"]
     #   # DEPRECATED — folded into virtual_mcps / mcp_configs at load time:
     #   # mcp_tool_groups:
     #   #   - tool_group_id: 1
@@ -2010,7 +2036,7 @@ bifrost:
   # relay's credential, prices each counted call and charges it to the caller's budgets. Rendered
   # directly as top-level `relays` in config.json and reconciled by name. With sourceOfTruth
   # "config.json", an explicit list (including []) prunes stored relays it does not name, and their
-  # grants with them; omit the key to leave stored relays alone. Callers need a relay_grants entry
+  # grants with them; omit the key to leave stored relays alone. Callers need a relay_configs entry
   # on their virtual key, project or access profile.
   # relays:
   #   - name: "tavily"                       # served at /relay/tavily; letters, digits, . _ - (max 64); immutable
@@ -2040,7 +2066,8 @@ bifrost:
   #     credential:
   #       aws: { region: "us-east-1" }       # omit access_key/secret_key to use the pod's AWS credentials (IRSA)
   #     routes:
-  #       - method: "POST"
+  #       - id: "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"  # optional; pin it so relay_configs in this file can name the route
+  #         method: "POST"
   #         path: "/"
   #         headers: { X-Amz-Target: "Textract.AnalyzeDocument" }
   #       - method: "POST"                   # starts an async job, charged once when it finishes
@@ -2361,6 +2388,7 @@ storage:
     # while the DB keeps only lightweight index data for fast analytics.
     objectStorage:
       enabled: false
+      # id: "us-east-1"  # Names this store on log rows (object_store_id); required with objectStoragePeers
       # type: s3        # Options: s3, gcs, azure
       # bucket: ""      # Bucket name, or Azure Blob container name
       # prefix: bifrost # Key prefix for stored objects
@@ -2386,6 +2414,16 @@ storage:
       # connectionString: "env.AZURE_STORAGE_CONNECTION_STRING" # Alternative; omit endpoint
       # existingSecret: "bifrost-azure-storage" # Alternative to inline connectionString; omit endpoint
       # connectionStringKey: "connection-string" # Secret key (defaults to connection-string)
+
+    # Other regions' object stores sharing this logs database, in config.json form (snake_case, same
+    # fields as object_storage plus a required id). Read and delete only; this node never writes to
+    # them. Needs objectStorage.enabled with an id. existingSecret is not supported; use env.VAR.
+    # objectStoragePeers:
+    #   - id: "eu-west-1"
+    #     type: s3
+    #     bucket: "bifrost-logs-eu"
+    #     region: eu-west-1
+    #     role_arn: "arn:aws:iam::123456789012:role/bifrost-logs-eu-read-delete"
 
 # PostgreSQL configuration (when any store uses postgres)
 postgresql:
