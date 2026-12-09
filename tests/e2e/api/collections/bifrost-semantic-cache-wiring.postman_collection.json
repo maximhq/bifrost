@@ -7312,6 +7312,322 @@
           }
         },
         {
+          "id": "scw-167",
+          "name": "D26 video attachment write",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"D26 video attachment write\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"save\": \"d26\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "d26-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"D26: what happens in this clip? One word.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LXJlZC12aWRlbw==\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-168",
+          "name": "D26 same video hits",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"D26 same video hits\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"direct\",",
+                  "  \"poll\": true,",
+                  "  \"same\": \"d26\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "d26-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"D26: what happens in this clip? One word.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LXJlZC12aWRlbw==\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-169",
+          "name": "D26 another video misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"D26 another video misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"d26\"",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "d26-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"D26: what happens in this clip? One word.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LWJsdWUtdmlkZW8=\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-170",
+          "name": "D26 write with a video at an image's URL",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"D26 write with a video at an image's URL\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"save\": \"d26b\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "d26b-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"D26: what color is this? One word.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nGO4IydHU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAJI2YD1ZaHIvAAAAAElFTkSuQmCC\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-171",
+          "name": "D26 that video hits",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"D26 that video hits\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"direct\",",
+                  "  \"poll\": true,",
+                  "  \"same\": \"d26b\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "d26b-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"D26: what color is this? One word.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nGO4IydHU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAJI2YD1ZaHIvAAAAAElFTkSuQmCC\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-172",
+          "name": "D26 the same URL as an image misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"D26 the same URL as an image misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"d26b\"",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "d26b-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"D26: what color is this? One word.\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nGO4IydHU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAJI2YD1ZaHIvAAAAAElFTkSuQmCC\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
           "id": "scw-099",
           "name": "D17 base write",
           "event": [
@@ -8086,7 +8402,7 @@
           }
         },
         {
-          "id": "scw-167",
+          "id": "scw-173",
           "name": "D18 write with seed 7",
           "event": [
             {
@@ -8135,7 +8451,7 @@
           }
         },
         {
-          "id": "scw-168",
+          "id": "scw-174",
           "name": "D18 seed 7 hits",
           "event": [
             {
@@ -8189,7 +8505,7 @@
           }
         },
         {
-          "id": "scw-169",
+          "id": "scw-175",
           "name": "D18 seed 8 misses",
           "event": [
             {
@@ -8244,7 +8560,7 @@
           }
         },
         {
-          "id": "scw-170",
+          "id": "scw-176",
           "name": "D19 write with two tools",
           "event": [
             {
@@ -8293,7 +8609,7 @@
           }
         },
         {
-          "id": "scw-171",
+          "id": "scw-177",
           "name": "D19 tools reordered hit",
           "event": [
             {
@@ -8347,7 +8663,7 @@
           }
         },
         {
-          "id": "scw-172",
+          "id": "scw-178",
           "name": "D19 a renamed tool misses",
           "event": [
             {
@@ -8402,7 +8718,7 @@
           }
         },
         {
-          "id": "scw-173",
+          "id": "scw-179",
           "name": "D19 another tool_choice misses",
           "event": [
             {
@@ -8457,7 +8773,7 @@
           }
         },
         {
-          "id": "scw-174",
+          "id": "scw-180",
           "name": "D20 forced tool call: A misses",
           "event": [
             {
@@ -8506,7 +8822,7 @@
           }
         },
         {
-          "id": "scw-175",
+          "id": "scw-181",
           "name": "D20 forced tool call: B still misses, nothing was written",
           "event": [
             {
@@ -8565,7 +8881,7 @@
           }
         },
         {
-          "id": "scw-176",
+          "id": "scw-182",
           "name": "D20 cache_tool_call_responses true",
           "event": [
             {
@@ -8614,7 +8930,7 @@
           }
         },
         {
-          "id": "scw-177",
+          "id": "scw-183",
           "name": "D20 forced tool call is written",
           "event": [
             {
@@ -8669,7 +8985,7 @@
           }
         },
         {
-          "id": "scw-178",
+          "id": "scw-184",
           "name": "D20 forced tool call replays its tool_calls",
           "event": [
             {
@@ -8729,7 +9045,7 @@
           }
         },
         {
-          "id": "scw-179",
+          "id": "scw-185",
           "name": "D20 restore baseline",
           "event": [
             {
@@ -8778,7 +9094,7 @@
           }
         },
         {
-          "id": "scw-180",
+          "id": "scw-186",
           "name": "D21 stream write",
           "event": [
             {
@@ -8827,7 +9143,7 @@
           }
         },
         {
-          "id": "scw-181",
+          "id": "scw-187",
           "name": "D21 stream hits",
           "event": [
             {
@@ -8881,7 +9197,7 @@
           }
         },
         {
-          "id": "scw-182",
+          "id": "scw-188",
           "name": "D21 the non-stream request misses",
           "event": [
             {
@@ -8936,7 +9252,7 @@
           }
         },
         {
-          "id": "scw-183",
+          "id": "scw-189",
           "name": "D22 chat completions write",
           "event": [
             {
@@ -8985,7 +9301,7 @@
           }
         },
         {
-          "id": "scw-184",
+          "id": "scw-190",
           "name": "D22 chat completions hits",
           "event": [
             {
@@ -9039,7 +9355,7 @@
           }
         },
         {
-          "id": "scw-185",
+          "id": "scw-191",
           "name": "D22 the same text on /v1/responses misses",
           "event": [
             {
@@ -9093,7 +9409,7 @@
           }
         },
         {
-          "id": "scw-186",
+          "id": "scw-192",
           "name": "D23 unknown model: A is an error",
           "event": [
             {
@@ -9141,7 +9457,7 @@
           }
         },
         {
-          "id": "scw-187",
+          "id": "scw-193",
           "name": "D23 unknown model: B is still an error",
           "event": [
             {
@@ -9199,7 +9515,7 @@
           }
         },
         {
-          "id": "scw-188",
+          "id": "scw-194",
           "name": "D24 input_tokens is not cached",
           "event": [
             {
@@ -9247,7 +9563,7 @@
           }
         },
         {
-          "id": "scw-189",
+          "id": "scw-195",
           "name": "D cleanup: direct baseline",
           "event": [
             {
@@ -9301,7 +9617,7 @@
       "name": "X: every other request type",
       "item": [
         {
-          "id": "scw-190",
+          "id": "scw-196",
           "name": "X baseline",
           "event": [
             {
@@ -9350,7 +9666,7 @@
           }
         },
         {
-          "id": "scw-191",
+          "id": "scw-197",
           "name": "X1 text completion write",
           "event": [
             {
@@ -9404,7 +9720,7 @@
           }
         },
         {
-          "id": "scw-192",
+          "id": "scw-198",
           "name": "X1 text completion hits with the same text",
           "event": [
             {
@@ -9463,7 +9779,7 @@
           }
         },
         {
-          "id": "scw-193",
+          "id": "scw-199",
           "name": "X2 and T5 text completion stream write",
           "event": [
             {
@@ -9517,7 +9833,7 @@
           }
         },
         {
-          "id": "scw-194",
+          "id": "scw-200",
           "name": "X2 and T5 text completion stream replays",
           "event": [
             {
@@ -9575,7 +9891,7 @@
           }
         },
         {
-          "id": "scw-195",
+          "id": "scw-201",
           "name": "X3 responses write",
           "event": [
             {
@@ -9629,7 +9945,7 @@
           }
         },
         {
-          "id": "scw-196",
+          "id": "scw-202",
           "name": "X3 responses hits with the same output",
           "event": [
             {
@@ -9688,7 +10004,7 @@
           }
         },
         {
-          "id": "scw-197",
+          "id": "scw-203",
           "name": "X4 and T4 responses stream write",
           "event": [
             {
@@ -9741,7 +10057,7 @@
           }
         },
         {
-          "id": "scw-198",
+          "id": "scw-204",
           "name": "X4 and T4 responses stream replays the same events",
           "event": [
             {
@@ -9798,7 +10114,7 @@
           }
         },
         {
-          "id": "scw-199",
+          "id": "scw-205",
           "name": "X5 seed a response to chain from",
           "event": [
             {
@@ -9847,7 +10163,7 @@
           }
         },
         {
-          "id": "scw-200",
+          "id": "scw-206",
           "name": "X5 write without previous_response_id",
           "event": [
             {
@@ -9895,7 +10211,7 @@
           }
         },
         {
-          "id": "scw-201",
+          "id": "scw-207",
           "name": "X5 the same request hits",
           "event": [
             {
@@ -9948,7 +10264,7 @@
           }
         },
         {
-          "id": "scw-202",
+          "id": "scw-208",
           "name": "X5 a previous_response_id misses",
           "event": [
             {
@@ -10002,7 +10318,7 @@
           }
         },
         {
-          "id": "scw-203",
+          "id": "scw-209",
           "name": "X6 embeddings write",
           "event": [
             {
@@ -10056,7 +10372,7 @@
           }
         },
         {
-          "id": "scw-204",
+          "id": "scw-210",
           "name": "X6 embeddings hit with the same vector",
           "event": [
             {
@@ -10115,7 +10431,7 @@
           }
         },
         {
-          "id": "scw-205",
+          "id": "scw-211",
           "name": "X7 embeddings write",
           "event": [
             {
@@ -10163,7 +10479,7 @@
           }
         },
         {
-          "id": "scw-206",
+          "id": "scw-212",
           "name": "X7 embeddings hit",
           "event": [
             {
@@ -10216,7 +10532,7 @@
           }
         },
         {
-          "id": "scw-207",
+          "id": "scw-213",
           "name": "X7 dimensions changed misses",
           "event": [
             {
@@ -10270,7 +10586,7 @@
           }
         },
         {
-          "id": "scw-208",
+          "id": "scw-214",
           "name": "X7 encoding_format changed misses",
           "event": [
             {
@@ -10324,7 +10640,7 @@
           }
         },
         {
-          "id": "scw-209",
+          "id": "scw-215",
           "name": "X8 speech write",
           "event": [
             {
@@ -10381,7 +10697,7 @@
           }
         },
         {
-          "id": "scw-210",
+          "id": "scw-216",
           "name": "X8 speech hits with the same audio",
           "event": [
             {
@@ -10443,7 +10759,7 @@
           }
         },
         {
-          "id": "scw-211",
+          "id": "scw-217",
           "name": "X8 the write's log row is a miss",
           "event": [
             {
@@ -10481,7 +10797,7 @@
           }
         },
         {
-          "id": "scw-212",
+          "id": "scw-218",
           "name": "X8 the read's log row is a direct hit",
           "event": [
             {
@@ -10519,7 +10835,7 @@
           }
         },
         {
-          "id": "scw-213",
+          "id": "scw-219",
           "name": "X9 transcription write",
           "event": [
             {
@@ -10586,7 +10902,7 @@
           }
         },
         {
-          "id": "scw-214",
+          "id": "scw-220",
           "name": "X9 transcription hits with the same text",
           "event": [
             {
@@ -10658,7 +10974,7 @@
           }
         },
         {
-          "id": "scw-215",
+          "id": "scw-221",
           "name": "X9 another language misses",
           "event": [
             {
@@ -10725,7 +11041,7 @@
           }
         },
         {
-          "id": "scw-216",
+          "id": "scw-222",
           "name": "X10 image generation write",
           "event": [
             {
@@ -10780,7 +11096,7 @@
           }
         },
         {
-          "id": "scw-217",
+          "id": "scw-223",
           "name": "X10 image generation hits with the same image",
           "event": [
             {
@@ -10840,7 +11156,7 @@
           }
         },
         {
-          "id": "scw-218",
+          "id": "scw-224",
           "name": "X11 OpenAI SDK route write",
           "event": [
             {
@@ -10890,7 +11206,7 @@
           }
         },
         {
-          "id": "scw-219",
+          "id": "scw-225",
           "name": "X11 OpenAI SDK route hits",
           "event": [
             {
@@ -10945,7 +11261,168 @@
           }
         },
         {
-          "id": "scw-220",
+          "id": "scw-226",
+          "name": "X13 OpenAI SDK route video write",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"X13 OpenAI SDK route video write\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"save\": \"x13\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "x13-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"X13: what happens in this clip? One word.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LXJlZC12aWRlbw==\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-227",
+          "name": "X13 OpenAI SDK route same video hits",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"X13 OpenAI SDK route same video hits\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"direct\",",
+                  "  \"poll\": true,",
+                  "  \"same\": \"x13\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "x13-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"X13: what happens in this clip? One word.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LXJlZC12aWRlbw==\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-228",
+          "name": "X13 OpenAI SDK route another video misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"X13 OpenAI SDK route another video misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"x13\"",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "x13-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"X13: what happens in this clip? One word.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LWJsdWUtdmlkZW8=\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-229",
           "name": "X12 Anthropic SDK route write",
           "event": [
             {
@@ -11001,7 +11478,7 @@
           }
         },
         {
-          "id": "scw-221",
+          "id": "scw-230",
           "name": "X12 Anthropic SDK route hits",
           "event": [
             {
@@ -11062,7 +11539,7 @@
           }
         },
         {
-          "id": "scw-222",
+          "id": "scw-231",
           "name": "X12 the write's log row is a miss",
           "event": [
             {
@@ -11100,7 +11577,7 @@
           }
         },
         {
-          "id": "scw-223",
+          "id": "scw-232",
           "name": "X12 the read's log row is a direct hit",
           "event": [
             {
@@ -11138,7 +11615,7 @@
           }
         },
         {
-          "id": "scw-224",
+          "id": "scw-233",
           "name": "X cleanup: direct baseline",
           "event": [
             {
@@ -11192,7 +11669,7 @@
       "name": "T: streams",
       "item": [
         {
-          "id": "scw-225",
+          "id": "scw-234",
           "name": "T baseline",
           "event": [
             {
@@ -11241,7 +11718,7 @@
           }
         },
         {
-          "id": "scw-226",
+          "id": "scw-235",
           "name": "T1 chat stream write",
           "event": [
             {
@@ -11296,7 +11773,7 @@
           }
         },
         {
-          "id": "scw-227",
+          "id": "scw-236",
           "name": "T2 chat stream replays chunk by chunk",
           "event": [
             {
@@ -11356,7 +11833,7 @@
           }
         },
         {
-          "id": "scw-228",
+          "id": "scw-237",
           "name": "T3 no-store stream misses",
           "event": [
             {
@@ -11409,7 +11886,7 @@
           }
         },
         {
-          "id": "scw-229",
+          "id": "scw-238",
           "name": "T3 the repeat still misses",
           "event": [
             {
@@ -11472,7 +11949,7 @@
           }
         },
         {
-          "id": "scw-230",
+          "id": "scw-239",
           "name": "T6 streamed forced tool call: A misses",
           "event": [
             {
@@ -11521,7 +11998,7 @@
           }
         },
         {
-          "id": "scw-231",
+          "id": "scw-240",
           "name": "T6 streamed forced tool call: B still misses",
           "event": [
             {
@@ -11580,7 +12057,7 @@
           }
         },
         {
-          "id": "scw-232",
+          "id": "scw-241",
           "name": "T6 cache_tool_call_responses true",
           "event": [
             {
@@ -11629,7 +12106,7 @@
           }
         },
         {
-          "id": "scw-233",
+          "id": "scw-242",
           "name": "T6 streamed forced tool call is written",
           "event": [
             {
@@ -11682,7 +12159,7 @@
           }
         },
         {
-          "id": "scw-234",
+          "id": "scw-243",
           "name": "T6 streamed forced tool call replays its tool_calls deltas",
           "event": [
             {
@@ -11740,7 +12217,7 @@
           }
         },
         {
-          "id": "scw-235",
+          "id": "scw-244",
           "name": "T6 restore baseline",
           "event": [
             {
@@ -11789,7 +12266,175 @@
           }
         },
         {
-          "id": "scw-236",
+          "id": "scw-245",
+          "name": "T8 chat stream with a video write",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"T8 chat stream with a video write\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"save\": \"t8\",",
+                  "  \"stream\": {",
+                  "    \"done\": true,",
+                  "    \"finalOnly\": true,",
+                  "    \"save\": \"t8\"",
+                  "  }",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "t8-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"T8: count to three.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LXJlZC12aWRlbw==\"}}]}],\"max_tokens\":12,\"temperature\":0,\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "scw-246",
+          "name": "T8 the same video replays the stream",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"T8 the same video replays the stream\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"direct\",",
+                  "  \"poll\": true,",
+                  "  \"same\": \"t8\",",
+                  "  \"stream\": {",
+                  "    \"done\": true,",
+                  "    \"finalOnly\": true,",
+                  "    \"compare\": \"t8\"",
+                  "  }",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "t8-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"T8: count to three.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LXJlZC12aWRlbw==\"}}]}],\"max_tokens\":12,\"temperature\":0,\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "scw-247",
+          "name": "T8 another video misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"T8 another video misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"t8\"",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "t8-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"T8: count to three.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LWJsdWUtdmlkZW8=\"}}]}],\"max_tokens\":12,\"temperature\":0,\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "scw-248",
           "name": "T7 the stream hit's log row",
           "event": [
             {
@@ -11838,7 +12483,7 @@
       "name": "H: per-request headers",
       "item": [
         {
-          "id": "scw-237",
+          "id": "scw-249",
           "name": "H baseline",
           "event": [
             {
@@ -11887,7 +12532,7 @@
           }
         },
         {
-          "id": "scw-238",
+          "id": "scw-250",
           "name": "H1 write with x-bf-cache-ttl 3s",
           "event": [
             {
@@ -11940,7 +12585,7 @@
           }
         },
         {
-          "id": "scw-239",
+          "id": "scw-251",
           "name": "H1 hits at once",
           "event": [
             {
@@ -11994,7 +12639,7 @@
           }
         },
         {
-          "id": "scw-240",
+          "id": "scw-252",
           "name": "H2 write with x-bf-cache-ttl 3",
           "event": [
             {
@@ -12047,7 +12692,7 @@
           }
         },
         {
-          "id": "scw-241",
+          "id": "scw-253",
           "name": "H2 hits at once",
           "event": [
             {
@@ -12101,7 +12746,7 @@
           }
         },
         {
-          "id": "scw-242",
+          "id": "scw-254",
           "name": "H3 write with x-bf-cache-ttl abc",
           "event": [
             {
@@ -12154,7 +12799,7 @@
           }
         },
         {
-          "id": "scw-243",
+          "id": "scw-255",
           "name": "H3 hits at once",
           "event": [
             {
@@ -12208,7 +12853,7 @@
           }
         },
         {
-          "id": "scw-244",
+          "id": "scw-256",
           "name": "H4 write with x-bf-cache-ttl 0",
           "event": [
             {
@@ -12261,7 +12906,7 @@
           }
         },
         {
-          "id": "scw-245",
+          "id": "scw-257",
           "name": "H4 hits at once",
           "event": [
             {
@@ -12315,7 +12960,7 @@
           }
         },
         {
-          "id": "scw-246",
+          "id": "scw-258",
           "name": "H1 ttl 3s has expired",
           "event": [
             {
@@ -12378,7 +13023,7 @@
           }
         },
         {
-          "id": "scw-247",
+          "id": "scw-259",
           "name": "H2 ttl 3 has expired",
           "event": [
             {
@@ -12431,7 +13076,7 @@
           }
         },
         {
-          "id": "scw-248",
+          "id": "scw-260",
           "name": "H3 ttl abc falls back to the plugin ttl",
           "event": [
             {
@@ -12485,7 +13130,7 @@
           }
         },
         {
-          "id": "scw-249",
+          "id": "scw-261",
           "name": "H4 ttl 0 falls back to the plugin ttl",
           "event": [
             {
@@ -12539,7 +13184,7 @@
           }
         },
         {
-          "id": "scw-250",
+          "id": "scw-262",
           "name": "H5 plugin ttl 5s",
           "event": [
             {
@@ -12588,7 +13233,7 @@
           }
         },
         {
-          "id": "scw-251",
+          "id": "scw-263",
           "name": "H5 write",
           "event": [
             {
@@ -12637,7 +13282,7 @@
           }
         },
         {
-          "id": "scw-252",
+          "id": "scw-264",
           "name": "H5 hits at once",
           "event": [
             {
@@ -12691,7 +13336,7 @@
           }
         },
         {
-          "id": "scw-253",
+          "id": "scw-265",
           "name": "H5 the plugin ttl has expired",
           "event": [
             {
@@ -12754,7 +13399,7 @@
           }
         },
         {
-          "id": "scw-254",
+          "id": "scw-266",
           "name": "H5 restore baseline",
           "event": [
             {
@@ -12803,7 +13448,7 @@
           }
         },
         {
-          "id": "scw-255",
+          "id": "scw-267",
           "name": "H6 no-store A misses",
           "event": [
             {
@@ -12856,7 +13501,7 @@
           }
         },
         {
-          "id": "scw-256",
+          "id": "scw-268",
           "name": "H6 no-store B still misses",
           "event": [
             {
@@ -12919,7 +13564,7 @@
           }
         },
         {
-          "id": "scw-257",
+          "id": "scw-269",
           "name": "H6 a plain request writes",
           "event": [
             {
@@ -12968,7 +13613,7 @@
           }
         },
         {
-          "id": "scw-258",
+          "id": "scw-270",
           "name": "H6 a no-store read hits",
           "event": [
             {
@@ -13022,7 +13667,7 @@
           }
         },
         {
-          "id": "scw-259",
+          "id": "scw-271",
           "name": "H7 no-store TRUE",
           "event": [
             {
@@ -13075,7 +13720,7 @@
           }
         },
         {
-          "id": "scw-260",
+          "id": "scw-272",
           "name": "H7 no-store True",
           "event": [
             {
@@ -13138,7 +13783,7 @@
           }
         },
         {
-          "id": "scw-261",
+          "id": "scw-273",
           "name": "H7 no-store true",
           "event": [
             {
@@ -13201,7 +13846,7 @@
           }
         },
         {
-          "id": "scw-262",
+          "id": "scw-274",
           "name": "H7 no-store false writes",
           "event": [
             {
@@ -13254,7 +13899,7 @@
           }
         },
         {
-          "id": "scw-263",
+          "id": "scw-275",
           "name": "H7 the no-store false write hits",
           "event": [
             {
@@ -13308,7 +13953,7 @@
           }
         },
         {
-          "id": "scw-264",
+          "id": "scw-276",
           "name": "H8 cache type direct writes",
           "event": [
             {
@@ -13361,7 +14006,7 @@
           }
         },
         {
-          "id": "scw-265",
+          "id": "scw-277",
           "name": "H8 cache type direct hits",
           "event": [
             {
@@ -13419,7 +14064,7 @@
           }
         },
         {
-          "id": "scw-266",
+          "id": "scw-278",
           "name": "H9 cache type semantic in direct-only mode: A skipped",
           "event": [
             {
@@ -13471,7 +14116,7 @@
           }
         },
         {
-          "id": "scw-267",
+          "id": "scw-279",
           "name": "H9 cache type semantic in direct-only mode: B skipped",
           "event": [
             {
@@ -13523,7 +14168,7 @@
           }
         },
         {
-          "id": "scw-268",
+          "id": "scw-280",
           "name": "H9 nothing was written",
           "event": [
             {
@@ -13585,7 +14230,7 @@
           }
         },
         {
-          "id": "scw-269",
+          "id": "scw-281",
           "name": "H10 cache type bogus: A skipped",
           "event": [
             {
@@ -13637,7 +14282,7 @@
           }
         },
         {
-          "id": "scw-270",
+          "id": "scw-282",
           "name": "H10 cache type bogus: B skipped",
           "event": [
             {
@@ -13689,7 +14334,7 @@
           }
         },
         {
-          "id": "scw-271",
+          "id": "scw-283",
           "name": "H10 nothing was written",
           "event": [
             {
@@ -13751,7 +14396,7 @@
           }
         },
         {
-          "id": "scw-272",
+          "id": "scw-284",
           "name": "H11 write",
           "event": [
             {
@@ -13800,7 +14445,7 @@
           }
         },
         {
-          "id": "scw-273",
+          "id": "scw-285",
           "name": "H11 threshold 0 still hits",
           "event": [
             {
@@ -13858,7 +14503,7 @@
           }
         },
         {
-          "id": "scw-274",
+          "id": "scw-286",
           "name": "H11 threshold 0.99 still hits",
           "event": [
             {
@@ -13916,7 +14561,7 @@
           }
         },
         {
-          "id": "scw-275",
+          "id": "scw-287",
           "name": "H12 set default_cache_key",
           "event": [
             {
@@ -13965,7 +14610,7 @@
           }
         },
         {
-          "id": "scw-276",
+          "id": "scw-288",
           "name": "H12 the header key writes",
           "event": [
             {
@@ -14014,7 +14659,7 @@
           }
         },
         {
-          "id": "scw-277",
+          "id": "scw-289",
           "name": "H12 the header key hits",
           "event": [
             {
@@ -14068,7 +14713,7 @@
           }
         },
         {
-          "id": "scw-278",
+          "id": "scw-290",
           "name": "H12 the default bucket is untouched",
           "event": [
             {
@@ -14119,7 +14764,7 @@
           }
         },
         {
-          "id": "scw-279",
+          "id": "scw-291",
           "name": "H13 write without prewarm",
           "event": [
             {
@@ -14168,7 +14813,7 @@
           }
         },
         {
-          "id": "scw-280",
+          "id": "scw-292",
           "name": "H13 normal read hits",
           "event": [
             {
@@ -14222,7 +14867,7 @@
           }
         },
         {
-          "id": "scw-281",
+          "id": "scw-293",
           "name": "H13 prewarm request bypasses the cache (outcome none)",
           "event": [
             {
@@ -14270,7 +14915,7 @@
           }
         },
         {
-          "id": "scw-282",
+          "id": "scw-294",
           "name": "H13 prewarm on a stream bypasses the cache (outcome none)",
           "event": [
             {
@@ -14318,7 +14963,7 @@
           }
         },
         {
-          "id": "scw-283",
+          "id": "scw-295",
           "name": "H13 responses write without prewarm",
           "event": [
             {
@@ -14366,7 +15011,7 @@
           }
         },
         {
-          "id": "scw-284",
+          "id": "scw-296",
           "name": "H13 responses normal read hits",
           "event": [
             {
@@ -14419,7 +15064,7 @@
           }
         },
         {
-          "id": "scw-285",
+          "id": "scw-297",
           "name": "H13 prewarm on responses bypasses the cache (outcome none)",
           "event": [
             {
@@ -14466,7 +15111,7 @@
           }
         },
         {
-          "id": "scw-286",
+          "id": "scw-298",
           "name": "H14 write without comparison_response_id",
           "event": [
             {
@@ -14515,7 +15160,7 @@
           }
         },
         {
-          "id": "scw-287",
+          "id": "scw-299",
           "name": "H14 same request hits",
           "event": [
             {
@@ -14569,7 +15214,7 @@
           }
         },
         {
-          "id": "scw-288",
+          "id": "scw-300",
           "name": "H14 comparison_response_id changes the hash: different entry",
           "event": [
             {
@@ -14621,7 +15266,7 @@
           }
         },
         {
-          "id": "scw-289",
+          "id": "scw-301",
           "name": "H14 comparison_response_id entry hits with the same id",
           "event": [
             {
@@ -14675,7 +15320,7 @@
           }
         },
         {
-          "id": "scw-290",
+          "id": "scw-302",
           "name": "H14 different comparison_response_id misses",
           "event": [
             {
@@ -14731,7 +15376,7 @@
           }
         },
         {
-          "id": "scw-291",
+          "id": "scw-303",
           "name": "H14 responses write without comparison_response_id",
           "event": [
             {
@@ -14779,7 +15424,7 @@
           }
         },
         {
-          "id": "scw-292",
+          "id": "scw-304",
           "name": "H14 responses comparison_response_id changes the hash: different entry",
           "event": [
             {
@@ -14830,7 +15475,7 @@
           }
         },
         {
-          "id": "scw-293",
+          "id": "scw-305",
           "name": "H14 responses comparison_response_id entry hits with the same id",
           "event": [
             {
@@ -14883,7 +15528,7 @@
           }
         },
         {
-          "id": "scw-294",
+          "id": "scw-306",
           "name": "H14 responses different comparison_response_id misses",
           "event": [
             {
@@ -14938,7 +15583,7 @@
           }
         },
         {
-          "id": "scw-295",
+          "id": "scw-307",
           "name": "H cleanup: direct baseline",
           "event": [
             {
@@ -14992,7 +15637,7 @@
       "name": "C: cache clear endpoints",
       "item": [
         {
-          "id": "scw-296",
+          "id": "scw-308",
           "name": "C baseline",
           "event": [
             {
@@ -15041,7 +15686,7 @@
           }
         },
         {
-          "id": "scw-297",
+          "id": "scw-309",
           "name": "C1 write",
           "event": [
             {
@@ -15090,7 +15735,7 @@
           }
         },
         {
-          "id": "scw-298",
+          "id": "scw-310",
           "name": "C1 hits",
           "event": [
             {
@@ -15144,7 +15789,7 @@
           }
         },
         {
-          "id": "scw-299",
+          "id": "scw-311",
           "name": "C1 clear by cache_id",
           "event": [
             {
@@ -15185,7 +15830,7 @@
           }
         },
         {
-          "id": "scw-300",
+          "id": "scw-312",
           "name": "C1 the next read misses",
           "event": [
             {
@@ -15239,7 +15884,7 @@
           }
         },
         {
-          "id": "scw-301",
+          "id": "scw-313",
           "name": "C1 rewrite",
           "event": [
             {
@@ -15288,7 +15933,7 @@
           }
         },
         {
-          "id": "scw-302",
+          "id": "scw-314",
           "name": "C1 hits again with the same cache_id",
           "event": [
             {
@@ -15342,7 +15987,7 @@
           }
         },
         {
-          "id": "scw-303",
+          "id": "scw-315",
           "name": "C2 first entry under the key",
           "event": [
             {
@@ -15391,7 +16036,7 @@
           }
         },
         {
-          "id": "scw-304",
+          "id": "scw-316",
           "name": "C2 second entry under the key",
           "event": [
             {
@@ -15440,7 +16085,7 @@
           }
         },
         {
-          "id": "scw-305",
+          "id": "scw-317",
           "name": "C2 entry under another key",
           "event": [
             {
@@ -15489,7 +16134,7 @@
           }
         },
         {
-          "id": "scw-306",
+          "id": "scw-318",
           "name": "C2 first entry hits",
           "event": [
             {
@@ -15543,7 +16188,7 @@
           }
         },
         {
-          "id": "scw-307",
+          "id": "scw-319",
           "name": "C2 second entry hits",
           "event": [
             {
@@ -15597,7 +16242,7 @@
           }
         },
         {
-          "id": "scw-308",
+          "id": "scw-320",
           "name": "C2 other key hits",
           "event": [
             {
@@ -15651,7 +16296,7 @@
           }
         },
         {
-          "id": "scw-309",
+          "id": "scw-321",
           "name": "C2 clear by key",
           "event": [
             {
@@ -15692,7 +16337,7 @@
           }
         },
         {
-          "id": "scw-310",
+          "id": "scw-322",
           "name": "C2 first entry is gone",
           "event": [
             {
@@ -15746,7 +16391,7 @@
           }
         },
         {
-          "id": "scw-311",
+          "id": "scw-323",
           "name": "C2 second entry is gone",
           "event": [
             {
@@ -15800,7 +16445,7 @@
           }
         },
         {
-          "id": "scw-312",
+          "id": "scw-324",
           "name": "C2 the other key still hits",
           "event": [
             {
@@ -15854,7 +16499,7 @@
           }
         },
         {
-          "id": "scw-313",
+          "id": "scw-325",
           "name": "C3 clearing an unknown cache_id succeeds",
           "event": [
             {
@@ -15895,7 +16540,7 @@
           }
         },
         {
-          "id": "scw-314",
+          "id": "scw-326",
           "name": "C4 clearing a key with no entries succeeds",
           "event": [
             {
@@ -15936,7 +16581,7 @@
           }
         },
         {
-          "id": "scw-315",
+          "id": "scw-327",
           "name": "C5 write under a key with spaces and colons",
           "event": [
             {
@@ -15985,7 +16630,7 @@
           }
         },
         {
-          "id": "scw-316",
+          "id": "scw-328",
           "name": "C5 hits",
           "event": [
             {
@@ -16039,7 +16684,7 @@
           }
         },
         {
-          "id": "scw-317",
+          "id": "scw-329",
           "name": "C5 clear by the URL-encoded key",
           "event": [
             {
@@ -16080,7 +16725,7 @@
           }
         },
         {
-          "id": "scw-318",
+          "id": "scw-330",
           "name": "C5 the entry is gone",
           "event": [
             {
@@ -16139,7 +16784,7 @@
       "name": "K: cache response headers",
       "item": [
         {
-          "id": "scw-319",
+          "id": "scw-331",
           "name": "K baseline",
           "event": [
             {
@@ -16188,7 +16833,7 @@
           }
         },
         {
-          "id": "scw-320",
+          "id": "scw-332",
           "name": "K1 chat write: headers equal cache_debug",
           "event": [
             {
@@ -16238,7 +16883,7 @@
           }
         },
         {
-          "id": "scw-321",
+          "id": "scw-333",
           "name": "K1 chat hit: headers equal cache_debug",
           "event": [
             {
@@ -16293,7 +16938,7 @@
           }
         },
         {
-          "id": "scw-322",
+          "id": "scw-334",
           "name": "K2 chat stream write: headers equal the final chunk",
           "event": [
             {
@@ -16343,7 +16988,7 @@
           }
         },
         {
-          "id": "scw-323",
+          "id": "scw-335",
           "name": "K2 chat stream hit: headers equal the final chunk",
           "event": [
             {
@@ -16398,7 +17043,7 @@
           }
         },
         {
-          "id": "scw-324",
+          "id": "scw-336",
           "name": "K3 Anthropic messages write",
           "event": [
             {
@@ -16453,7 +17098,7 @@
           }
         },
         {
-          "id": "scw-325",
+          "id": "scw-337",
           "name": "K3 Anthropic messages hits",
           "event": [
             {
@@ -16513,7 +17158,7 @@
           }
         },
         {
-          "id": "scw-326",
+          "id": "scw-338",
           "name": "K3 Anthropic messages stream write",
           "event": [
             {
@@ -16568,7 +17213,7 @@
           }
         },
         {
-          "id": "scw-327",
+          "id": "scw-339",
           "name": "K3 Anthropic messages stream hits",
           "event": [
             {
@@ -16628,7 +17273,7 @@
           }
         },
         {
-          "id": "scw-328",
+          "id": "scw-340",
           "name": "K4 GenAI generateContent write",
           "event": [
             {
@@ -16680,7 +17325,7 @@
           }
         },
         {
-          "id": "scw-329",
+          "id": "scw-341",
           "name": "K4 GenAI generateContent hits",
           "event": [
             {
@@ -16737,7 +17382,7 @@
           }
         },
         {
-          "id": "scw-330",
+          "id": "scw-342",
           "name": "K5 Cohere v2 chat write",
           "event": [
             {
@@ -16788,7 +17433,7 @@
           }
         },
         {
-          "id": "scw-331",
+          "id": "scw-343",
           "name": "K5 Cohere v2 chat hits",
           "event": [
             {
@@ -16844,7 +17489,7 @@
           }
         },
         {
-          "id": "scw-332",
+          "id": "scw-344",
           "name": "K6 Bedrock Converse write",
           "event": [
             {
@@ -16896,7 +17541,7 @@
           }
         },
         {
-          "id": "scw-333",
+          "id": "scw-345",
           "name": "K6 Bedrock Converse hits",
           "event": [
             {
@@ -16953,7 +17598,7 @@
           }
         },
         {
-          "id": "scw-334",
+          "id": "scw-346",
           "name": "K8 chat without a cache key sends no cache headers",
           "event": [
             {
@@ -16997,7 +17642,7 @@
           }
         },
         {
-          "id": "scw-335",
+          "id": "scw-347",
           "name": "K8 Anthropic without a cache key sends no cache headers",
           "event": [
             {
@@ -17046,7 +17691,7 @@
           }
         },
         {
-          "id": "scw-336",
+          "id": "scw-348",
           "name": "K8 a skipped lookup sends no cache headers",
           "event": [
             {
@@ -17103,7 +17748,7 @@
       "name": "G: identity scoping",
       "item": [
         {
-          "id": "scw-337",
+          "id": "scw-349",
           "name": "G baseline",
           "event": [
             {
@@ -17152,7 +17797,7 @@
           }
         },
         {
-          "id": "scw-338",
+          "id": "scw-350",
           "name": "G create virtual key A",
           "event": [
             {
@@ -17210,7 +17855,7 @@
           }
         },
         {
-          "id": "scw-339",
+          "id": "scw-351",
           "name": "G create virtual key B",
           "event": [
             {
@@ -17268,7 +17913,7 @@
           }
         },
         {
-          "id": "scw-340",
+          "id": "scw-352",
           "name": "G1 VK-A writes",
           "event": [
             {
@@ -17321,7 +17966,7 @@
           }
         },
         {
-          "id": "scw-341",
+          "id": "scw-353",
           "name": "G1 VK-A hits",
           "event": [
             {
@@ -17379,7 +18024,7 @@
           }
         },
         {
-          "id": "scw-342",
+          "id": "scw-354",
           "name": "G1 VK-B misses",
           "event": [
             {
@@ -17439,7 +18084,7 @@
           }
         },
         {
-          "id": "scw-343",
+          "id": "scw-355",
           "name": "G1 anonymous misses",
           "event": [
             {
@@ -17496,7 +18141,7 @@
           }
         },
         {
-          "id": "scw-344",
+          "id": "scw-356",
           "name": "G1 VK-A still hits",
           "event": [
             {
@@ -17554,7 +18199,7 @@
           }
         },
         {
-          "id": "scw-345",
+          "id": "scw-357",
           "name": "G3 VK-B writes",
           "event": [
             {
@@ -17607,7 +18252,7 @@
           }
         },
         {
-          "id": "scw-346",
+          "id": "scw-358",
           "name": "G3 VK-B hits",
           "event": [
             {
@@ -17665,7 +18310,7 @@
           }
         },
         {
-          "id": "scw-347",
+          "id": "scw-359",
           "name": "G3 anonymous writes",
           "event": [
             {
@@ -17714,7 +18359,7 @@
           }
         },
         {
-          "id": "scw-348",
+          "id": "scw-360",
           "name": "G3 anonymous hits",
           "event": [
             {
@@ -17768,7 +18413,7 @@
           }
         },
         {
-          "id": "scw-349",
+          "id": "scw-361",
           "name": "G3 clear by the raw key",
           "event": [
             {
@@ -17809,7 +18454,7 @@
           }
         },
         {
-          "id": "scw-350",
+          "id": "scw-362",
           "name": "G3 VK-A's entry is gone",
           "event": [
             {
@@ -17867,7 +18512,7 @@
           }
         },
         {
-          "id": "scw-351",
+          "id": "scw-363",
           "name": "G3 VK-B's entry is gone",
           "event": [
             {
@@ -17925,7 +18570,7 @@
           }
         },
         {
-          "id": "scw-352",
+          "id": "scw-364",
           "name": "G3 anonymous entry is gone",
           "event": [
             {
@@ -17979,7 +18624,7 @@
           }
         },
         {
-          "id": "scw-353",
+          "id": "scw-365",
           "name": "G4 VK-A writes",
           "event": [
             {
@@ -18032,7 +18677,7 @@
           }
         },
         {
-          "id": "scw-354",
+          "id": "scw-366",
           "name": "G4 VK-B writes",
           "event": [
             {
@@ -18085,7 +18730,7 @@
           }
         },
         {
-          "id": "scw-355",
+          "id": "scw-367",
           "name": "G4 VK-A hits",
           "event": [
             {
@@ -18143,7 +18788,7 @@
           }
         },
         {
-          "id": "scw-356",
+          "id": "scw-368",
           "name": "G4 VK-B hits",
           "event": [
             {
@@ -18201,7 +18846,7 @@
           }
         },
         {
-          "id": "scw-357",
+          "id": "scw-369",
           "name": "G4 clear VK-A's entry by cache_id",
           "event": [
             {
@@ -18242,7 +18887,7 @@
           }
         },
         {
-          "id": "scw-358",
+          "id": "scw-370",
           "name": "G4 VK-A's entry is gone",
           "event": [
             {
@@ -18300,7 +18945,7 @@
           }
         },
         {
-          "id": "scw-359",
+          "id": "scw-371",
           "name": "G4 VK-B's entry still hits",
           "event": [
             {
@@ -18358,7 +19003,7 @@
           }
         },
         {
-          "id": "scw-360",
+          "id": "scw-372",
           "name": "G5 set default_cache_key",
           "event": [
             {
@@ -18407,7 +19052,7 @@
           }
         },
         {
-          "id": "scw-361",
+          "id": "scw-373",
           "name": "G5 VK-A writes under the default key",
           "event": [
             {
@@ -18456,7 +19101,7 @@
           }
         },
         {
-          "id": "scw-362",
+          "id": "scw-374",
           "name": "G5 VK-A hits under the default key",
           "event": [
             {
@@ -18510,7 +19155,7 @@
           }
         },
         {
-          "id": "scw-363",
+          "id": "scw-375",
           "name": "G5 VK-B misses under the default key",
           "event": [
             {
@@ -18565,7 +19210,7 @@
           }
         },
         {
-          "id": "scw-364",
+          "id": "scw-376",
           "name": "G6 semantic mode",
           "event": [
             {
@@ -18614,7 +19259,7 @@
           }
         },
         {
-          "id": "scw-365",
+          "id": "scw-377",
           "name": "G6 VK-A writes",
           "event": [
             {
@@ -18668,7 +19313,7 @@
           }
         },
         {
-          "id": "scw-366",
+          "id": "scw-378",
           "name": "G6 VK-A hits",
           "event": [
             {
@@ -18726,7 +19371,7 @@
           }
         },
         {
-          "id": "scw-367",
+          "id": "scw-379",
           "name": "G6 VK-B's paraphrase misses",
           "event": [
             {
@@ -18786,7 +19431,7 @@
           }
         },
         {
-          "id": "scw-368",
+          "id": "scw-380",
           "name": "G6 VK-A's paraphrase is a semantic hit",
           "event": [
             {
@@ -18844,7 +19489,7 @@
           }
         },
         {
-          "id": "scw-369",
+          "id": "scw-381",
           "name": "G7 disable identity scoping",
           "event": [
             {
@@ -18893,7 +19538,7 @@
           }
         },
         {
-          "id": "scw-370",
+          "id": "scw-382",
           "name": "G7 GET echoes true",
           "event": [
             {
@@ -18933,7 +19578,7 @@
           }
         },
         {
-          "id": "scw-371",
+          "id": "scw-383",
           "name": "G7 VK-A writes",
           "event": [
             {
@@ -18986,7 +19631,7 @@
           }
         },
         {
-          "id": "scw-372",
+          "id": "scw-384",
           "name": "G7 VK-A hits",
           "event": [
             {
@@ -19044,7 +19689,7 @@
           }
         },
         {
-          "id": "scw-373",
+          "id": "scw-385",
           "name": "G7 VK-B hits the shared entry",
           "event": [
             {
@@ -19102,7 +19747,7 @@
           }
         },
         {
-          "id": "scw-374",
+          "id": "scw-386",
           "name": "G7 anonymous hits the shared entry",
           "event": [
             {
@@ -19156,7 +19801,7 @@
           }
         },
         {
-          "id": "scw-375",
+          "id": "scw-387",
           "name": "G8 enable identity scoping",
           "event": [
             {
@@ -19205,7 +19850,7 @@
           }
         },
         {
-          "id": "scw-376",
+          "id": "scw-388",
           "name": "G8 VK-B no longer sees the shared entry",
           "event": [
             {
@@ -19264,7 +19909,7 @@
           }
         },
         {
-          "id": "scw-377",
+          "id": "scw-389",
           "name": "G8 VK-A writes its own entry",
           "event": [
             {
@@ -19320,7 +19965,7 @@
           }
         },
         {
-          "id": "scw-378",
+          "id": "scw-390",
           "name": "G8 VK-A hits its own entry",
           "event": [
             {
@@ -19378,7 +20023,7 @@
           }
         },
         {
-          "id": "scw-379",
+          "id": "scw-391",
           "name": "G9 a key shaped like vk:something:key writes",
           "event": [
             {
@@ -19427,7 +20072,7 @@
           }
         },
         {
-          "id": "scw-380",
+          "id": "scw-392",
           "name": "G9 that key hits like any other",
           "event": [
             {
@@ -19481,7 +20126,7 @@
           }
         },
         {
-          "id": "scw-381",
+          "id": "scw-393",
           "name": "G10 VK-A stream writes",
           "event": [
             {
@@ -19538,7 +20183,7 @@
           }
         },
         {
-          "id": "scw-382",
+          "id": "scw-394",
           "name": "G10 VK-A stream replays",
           "event": [
             {
@@ -19600,7 +20245,7 @@
           }
         },
         {
-          "id": "scw-383",
+          "id": "scw-395",
           "name": "G10 VK-B stream misses",
           "event": [
             {
@@ -19659,7 +20304,7 @@
           }
         },
         {
-          "id": "scw-384",
+          "id": "scw-396",
           "name": "G cleanup: direct baseline",
           "event": [
             {
@@ -19713,7 +20358,7 @@
       "name": "S: semantic mode",
       "item": [
         {
-          "id": "scw-385",
+          "id": "scw-397",
           "name": "S0 semantic baseline",
           "event": [
             {
@@ -19762,7 +20407,7 @@
           }
         },
         {
-          "id": "scw-386",
+          "id": "scw-398",
           "name": "S0 config is echoed",
           "event": [
             {
@@ -19810,7 +20455,7 @@
           }
         },
         {
-          "id": "scw-387",
+          "id": "scw-399",
           "name": "S1 canonical write embeds",
           "event": [
             {
@@ -19864,7 +20509,7 @@
           }
         },
         {
-          "id": "scw-388",
+          "id": "scw-400",
           "name": "S1 exact repeat is a direct hit",
           "event": [
             {
@@ -19918,7 +20563,7 @@
           }
         },
         {
-          "id": "scw-389",
+          "id": "scw-401",
           "name": "S2 paraphrase is a semantic hit",
           "event": [
             {
@@ -19978,7 +20623,7 @@
           }
         },
         {
-          "id": "scw-390",
+          "id": "scw-402",
           "name": "S3 unrelated prompt misses",
           "event": [
             {
@@ -20033,7 +20678,7 @@
           }
         },
         {
-          "id": "scw-391",
+          "id": "scw-403",
           "name": "S4 threshold 0 cannot loosen the gate",
           "event": [
             {
@@ -20092,7 +20737,7 @@
           }
         },
         {
-          "id": "scw-392",
+          "id": "scw-404",
           "name": "S5 threshold 0.99 misses the paraphrase",
           "event": [
             {
@@ -20151,7 +20796,7 @@
           }
         },
         {
-          "id": "scw-393",
+          "id": "scw-405",
           "name": "S5 without the header the paraphrase hits",
           "event": [
             {
@@ -20208,7 +20853,7 @@
           }
         },
         {
-          "id": "scw-394",
+          "id": "scw-406",
           "name": "S6 threshold 1.5 is capped at 1",
           "event": [
             {
@@ -20267,7 +20912,7 @@
           }
         },
         {
-          "id": "scw-395",
+          "id": "scw-407",
           "name": "S6 threshold -1 falls back to the configured threshold",
           "event": [
             {
@@ -20328,7 +20973,7 @@
           }
         },
         {
-          "id": "scw-396",
+          "id": "scw-408",
           "name": "S7 cache type semantic on the exact body",
           "event": [
             {
@@ -20389,7 +21034,7 @@
           }
         },
         {
-          "id": "scw-397",
+          "id": "scw-409",
           "name": "S7 cache type direct on a paraphrase",
           "event": [
             {
@@ -20446,7 +21091,7 @@
           }
         },
         {
-          "id": "scw-398",
+          "id": "scw-410",
           "name": "S8 paraphrase under another key misses",
           "event": [
             {
@@ -20504,7 +21149,7 @@
           }
         },
         {
-          "id": "scw-399",
+          "id": "scw-411",
           "name": "S9 write on gpt-4o-mini",
           "event": [
             {
@@ -20556,7 +21201,7 @@
           }
         },
         {
-          "id": "scw-400",
+          "id": "scw-412",
           "name": "S9 gpt-4o-mini hits",
           "event": [
             {
@@ -20610,7 +21255,7 @@
           }
         },
         {
-          "id": "scw-401",
+          "id": "scw-413",
           "name": "S9 paraphrase on gpt-4o misses",
           "event": [
             {
@@ -20668,7 +21313,7 @@
           }
         },
         {
-          "id": "scw-402",
+          "id": "scw-414",
           "name": "S9 cache_by_model false",
           "event": [
             {
@@ -20717,7 +21362,7 @@
           }
         },
         {
-          "id": "scw-403",
+          "id": "scw-415",
           "name": "S9 write on gpt-4o-mini with cache_by_model false",
           "event": [
             {
@@ -20769,7 +21414,7 @@
           }
         },
         {
-          "id": "scw-404",
+          "id": "scw-416",
           "name": "S9 gpt-4o-mini hits with cache_by_model false",
           "event": [
             {
@@ -20823,7 +21468,7 @@
           }
         },
         {
-          "id": "scw-405",
+          "id": "scw-417",
           "name": "S9 paraphrase on gpt-4o is a semantic hit",
           "event": [
             {
@@ -20880,7 +21525,7 @@
           }
         },
         {
-          "id": "scw-406",
+          "id": "scw-418",
           "name": "S10 cache_by_provider and cache_by_model false",
           "event": [
             {
@@ -20929,7 +21574,7 @@
           }
         },
         {
-          "id": "scw-407",
+          "id": "scw-419",
           "name": "S10 write on openai",
           "event": [
             {
@@ -20991,7 +21636,7 @@
           }
         },
         {
-          "id": "scw-408",
+          "id": "scw-420",
           "name": "S10 openai hits",
           "event": [
             {
@@ -21045,7 +21690,7 @@
           }
         },
         {
-          "id": "scw-409",
+          "id": "scw-421",
           "name": "S10 anthropic paraphrase replays the OpenAI response",
           "event": [
             {
@@ -21116,7 +21761,7 @@
           }
         },
         {
-          "id": "scw-410",
+          "id": "scw-422",
           "name": "S10 restore baseline",
           "event": [
             {
@@ -21165,7 +21810,7 @@
           }
         },
         {
-          "id": "scw-411",
+          "id": "scw-423",
           "name": "S11 stream write",
           "event": [
             {
@@ -21221,7 +21866,7 @@
           }
         },
         {
-          "id": "scw-412",
+          "id": "scw-424",
           "name": "S11 exact stream hits",
           "event": [
             {
@@ -21279,7 +21924,7 @@
           }
         },
         {
-          "id": "scw-413",
+          "id": "scw-425",
           "name": "S11 paraphrase stream is a semantic hit",
           "event": [
             {
@@ -21342,7 +21987,7 @@
           }
         },
         {
-          "id": "scw-414",
+          "id": "scw-426",
           "name": "S12 a paraphrase written first",
           "event": [
             {
@@ -21394,7 +22039,7 @@
           }
         },
         {
-          "id": "scw-415",
+          "id": "scw-427",
           "name": "S12 the same paraphrase is a direct hit",
           "event": [
             {
@@ -21448,7 +22093,7 @@
           }
         },
         {
-          "id": "scw-416",
+          "id": "scw-428",
           "name": "S13 write",
           "event": [
             {
@@ -21500,7 +22145,7 @@
           }
         },
         {
-          "id": "scw-417",
+          "id": "scw-429",
           "name": "S13 hits",
           "event": [
             {
@@ -21554,7 +22199,7 @@
           }
         },
         {
-          "id": "scw-418",
+          "id": "scw-430",
           "name": "S13 clear by cache_id",
           "event": [
             {
@@ -21595,7 +22240,7 @@
           }
         },
         {
-          "id": "scw-419",
+          "id": "scw-431",
           "name": "S13 the paraphrase misses after the clear",
           "event": [
             {
@@ -21651,7 +22296,7 @@
           }
         },
         {
-          "id": "scw-420",
+          "id": "scw-432",
           "name": "S14 write",
           "event": [
             {
@@ -21703,7 +22348,7 @@
           }
         },
         {
-          "id": "scw-421",
+          "id": "scw-433",
           "name": "S14 hits",
           "event": [
             {
@@ -21757,7 +22402,7 @@
           }
         },
         {
-          "id": "scw-422",
+          "id": "scw-434",
           "name": "S14 clear by key",
           "event": [
             {
@@ -21798,7 +22443,7 @@
           }
         },
         {
-          "id": "scw-423",
+          "id": "scw-435",
           "name": "S14 the paraphrase misses after the clear",
           "event": [
             {
@@ -21854,7 +22499,7 @@
           }
         },
         {
-          "id": "scw-424",
+          "id": "scw-436",
           "name": "S15 write with ttl 3s",
           "event": [
             {
@@ -21910,7 +22555,7 @@
           }
         },
         {
-          "id": "scw-425",
+          "id": "scw-437",
           "name": "S15 hits at once",
           "event": [
             {
@@ -21964,7 +22609,7 @@
           }
         },
         {
-          "id": "scw-426",
+          "id": "scw-438",
           "name": "S15 the paraphrase misses after the ttl",
           "event": [
             {
@@ -22029,7 +22674,7 @@
           }
         },
         {
-          "id": "scw-427",
+          "id": "scw-439",
           "name": "S16 no-store paraphrase misses",
           "event": [
             {
@@ -22085,7 +22730,7 @@
           }
         },
         {
-          "id": "scw-428",
+          "id": "scw-440",
           "name": "S16 nothing was written",
           "event": [
             {
@@ -22151,7 +22796,7 @@
           }
         },
         {
-          "id": "scw-429",
+          "id": "scw-441",
           "name": "S17 exclude_system_prompt true",
           "event": [
             {
@@ -22200,7 +22845,7 @@
           }
         },
         {
-          "id": "scw-430",
+          "id": "scw-442",
           "name": "S17 write with one system prompt",
           "event": [
             {
@@ -22252,7 +22897,7 @@
           }
         },
         {
-          "id": "scw-431",
+          "id": "scw-443",
           "name": "S17 hits",
           "event": [
             {
@@ -22306,7 +22951,7 @@
           }
         },
         {
-          "id": "scw-432",
+          "id": "scw-444",
           "name": "S17 an unrelated system prompt and a paraphrase hit",
           "event": [
             {
@@ -22363,7 +23008,7 @@
           }
         },
         {
-          "id": "scw-433",
+          "id": "scw-445",
           "name": "S17 exclude_system_prompt false",
           "event": [
             {
@@ -22412,7 +23057,7 @@
           }
         },
         {
-          "id": "scw-434",
+          "id": "scw-446",
           "name": "S17 write with the system prompt included",
           "event": [
             {
@@ -22464,7 +23109,7 @@
           }
         },
         {
-          "id": "scw-435",
+          "id": "scw-447",
           "name": "S17 hits with the system prompt included",
           "event": [
             {
@@ -22518,7 +23163,7 @@
           }
         },
         {
-          "id": "scw-436",
+          "id": "scw-448",
           "name": "S17 an unrelated system prompt and a paraphrase miss",
           "event": [
             {
@@ -22573,7 +23218,7 @@
           }
         },
         {
-          "id": "scw-437",
+          "id": "scw-449",
           "name": "S18 over the conversation threshold is not cached",
           "event": [
             {
@@ -22621,7 +23266,7 @@
           }
         },
         {
-          "id": "scw-438",
+          "id": "scw-450",
           "name": "S19 write with an image",
           "event": [
             {
@@ -22673,7 +23318,7 @@
           }
         },
         {
-          "id": "scw-439",
+          "id": "scw-451",
           "name": "S19 the same image hits",
           "event": [
             {
@@ -22727,7 +23372,7 @@
           }
         },
         {
-          "id": "scw-440",
+          "id": "scw-452",
           "name": "S19 a paraphrase with another image misses",
           "event": [
             {
@@ -22782,7 +23427,392 @@
           }
         },
         {
-          "id": "scw-441",
+          "id": "scw-453",
+          "name": "S32 write with a video",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S32 write with a video\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"save\": \"s32\",",
+                  "  \"embedding\": true,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s32-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is the capital city of France in modern times?\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LXJlZC12aWRlbw==\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-454",
+          "name": "S32 the same video hits",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S32 the same video hits\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"direct\",",
+                  "  \"poll\": true,",
+                  "  \"same\": \"s32\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s32-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is the capital city of France in modern times?\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LXJlZC12aWRlbw==\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-455",
+          "name": "S32 a paraphrase with the same video is a semantic hit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S32 a paraphrase with the same video is a semantic hit\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"semantic\",",
+                  "  \"poll\": true,",
+                  "  \"same\": \"s32\",",
+                  "  \"threshold\": 0.85,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s32-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Tell me the capital city of France in modern times.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LXJlZC12aWRlbw==\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-456",
+          "name": "S32 a paraphrase with another video misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S32 a paraphrase with another video misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"s32\"",
+                  "  ],",
+                  "  \"embedding\": true,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s32-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Tell me the capital city of France in modern times.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,c2N3LWJsdWUtdmlkZW8=\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-457",
+          "name": "S32 write with a video at an image's URL",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S32 write with a video at an image's URL\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"save\": \"s32b\",",
+                  "  \"embedding\": true,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s32b-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"At what temperature does pure water boil at sea level?\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nGO4IydHU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAJI2YD1ZaHIvAAAAAElFTkSuQmCC\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-458",
+          "name": "S32 that video hits",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S32 that video hits\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"direct\",",
+                  "  \"poll\": true,",
+                  "  \"same\": \"s32b\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s32b-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"At what temperature does pure water boil at sea level?\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nGO4IydHU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAJI2YD1ZaHIvAAAAAElFTkSuQmCC\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-459",
+          "name": "S32 the same text with that URL as an image misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S32 the same text with that URL as an image misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"s32b\"",
+                  "  ],",
+                  "  \"embedding\": true,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s32b-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"At what temperature does pure water boil at sea level?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nGO4IydHU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAJI2YD1ZaHIvAAAAAElFTkSuQmCC\"}}]}],\"max_tokens\":8,\"temperature\":0}"
+            }
+          }
+        },
+        {
+          "id": "scw-460",
           "name": "S20 embeddings write takes the direct path",
           "event": [
             {
@@ -22831,7 +23861,7 @@
           }
         },
         {
-          "id": "scw-442",
+          "id": "scw-461",
           "name": "S20 embeddings hit direct",
           "event": [
             {
@@ -22884,7 +23914,7 @@
           }
         },
         {
-          "id": "scw-443",
+          "id": "scw-462",
           "name": "S21 responses write",
           "event": [
             {
@@ -22935,7 +23965,7 @@
           }
         },
         {
-          "id": "scw-444",
+          "id": "scw-463",
           "name": "S21 responses hits",
           "event": [
             {
@@ -22988,7 +24018,7 @@
           }
         },
         {
-          "id": "scw-445",
+          "id": "scw-464",
           "name": "S21 responses paraphrase is a semantic hit",
           "event": [
             {
@@ -23044,7 +24074,7 @@
           }
         },
         {
-          "id": "scw-446",
+          "id": "scw-465",
           "name": "S21 text completion write",
           "event": [
             {
@@ -23095,7 +24125,7 @@
           }
         },
         {
-          "id": "scw-447",
+          "id": "scw-466",
           "name": "S21 text completion hits",
           "event": [
             {
@@ -23148,7 +24178,7 @@
           }
         },
         {
-          "id": "scw-448",
+          "id": "scw-467",
           "name": "S21 text completion paraphrase is a semantic hit",
           "event": [
             {
@@ -23204,7 +24234,7 @@
           }
         },
         {
-          "id": "scw-449",
+          "id": "scw-468",
           "name": "S22 write with two tools",
           "event": [
             {
@@ -23254,7 +24284,7 @@
           }
         },
         {
-          "id": "scw-450",
+          "id": "scw-469",
           "name": "S22 hits",
           "event": [
             {
@@ -23308,7 +24338,7 @@
           }
         },
         {
-          "id": "scw-451",
+          "id": "scw-470",
           "name": "S22 tools reordered hit",
           "event": [
             {
@@ -23362,7 +24392,7 @@
           }
         },
         {
-          "id": "scw-452",
+          "id": "scw-471",
           "name": "S22 paraphrase with the same tools misses",
           "event": [
             {
@@ -23418,7 +24448,7 @@
           }
         },
         {
-          "id": "scw-453",
+          "id": "scw-472",
           "name": "S22 a renamed tool misses",
           "event": [
             {
@@ -23474,7 +24504,7 @@
           }
         },
         {
-          "id": "scw-454",
+          "id": "scw-473",
           "name": "S31 chat tool turn write runs no embedding",
           "event": [
             {
@@ -23526,7 +24556,7 @@
           }
         },
         {
-          "id": "scw-455",
+          "id": "scw-474",
           "name": "S31 chat the same tool turn is a direct hit",
           "event": [
             {
@@ -23581,7 +24611,7 @@
           }
         },
         {
-          "id": "scw-456",
+          "id": "scw-475",
           "name": "S31 chat a paraphrased tool turn misses",
           "event": [
             {
@@ -23637,7 +24667,7 @@
           }
         },
         {
-          "id": "scw-457",
+          "id": "scw-476",
           "name": "S31 chat semantic-only tool turn is not cached",
           "event": [
             {
@@ -23689,7 +24719,7 @@
           }
         },
         {
-          "id": "scw-458",
+          "id": "scw-477",
           "name": "S31 chat the tool turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -23752,7 +24782,7 @@
           }
         },
         {
-          "id": "scw-459",
+          "id": "scw-478",
           "name": "S31 chat tool result turn write runs no embedding",
           "event": [
             {
@@ -23802,7 +24832,7 @@
           }
         },
         {
-          "id": "scw-460",
+          "id": "scw-479",
           "name": "S31 chat the same tool result turn is a direct hit",
           "event": [
             {
@@ -23856,7 +24886,7 @@
           }
         },
         {
-          "id": "scw-461",
+          "id": "scw-480",
           "name": "S31 chat a paraphrased tool result turn misses",
           "event": [
             {
@@ -23912,7 +24942,7 @@
           }
         },
         {
-          "id": "scw-462",
+          "id": "scw-481",
           "name": "S31 chat another tool result misses",
           "event": [
             {
@@ -23968,7 +24998,7 @@
           }
         },
         {
-          "id": "scw-463",
+          "id": "scw-482",
           "name": "S31 chat semantic-only tool result turn is not cached",
           "event": [
             {
@@ -24020,7 +25050,7 @@
           }
         },
         {
-          "id": "scw-464",
+          "id": "scw-483",
           "name": "S31 chat the tool result turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -24083,7 +25113,7 @@
           }
         },
         {
-          "id": "scw-465",
+          "id": "scw-484",
           "name": "S31 chat web search turn write runs no embedding",
           "event": [
             {
@@ -24133,7 +25163,7 @@
           }
         },
         {
-          "id": "scw-466",
+          "id": "scw-485",
           "name": "S31 chat the same web search turn is a direct hit",
           "event": [
             {
@@ -24187,7 +25217,7 @@
           }
         },
         {
-          "id": "scw-467",
+          "id": "scw-486",
           "name": "S31 chat a paraphrased web search turn misses",
           "event": [
             {
@@ -24243,7 +25273,7 @@
           }
         },
         {
-          "id": "scw-468",
+          "id": "scw-487",
           "name": "S31 chat semantic-only web search turn is not cached",
           "event": [
             {
@@ -24295,7 +25325,7 @@
           }
         },
         {
-          "id": "scw-469",
+          "id": "scw-488",
           "name": "S31 chat the web search turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -24358,7 +25388,7 @@
           }
         },
         {
-          "id": "scw-470",
+          "id": "scw-489",
           "name": "S31 chat stream tool turn write runs no embedding",
           "event": [
             {
@@ -24414,7 +25444,7 @@
           }
         },
         {
-          "id": "scw-471",
+          "id": "scw-490",
           "name": "S31 chat stream the same tool turn is a direct hit",
           "event": [
             {
@@ -24474,7 +25504,7 @@
           }
         },
         {
-          "id": "scw-472",
+          "id": "scw-491",
           "name": "S31 chat stream a paraphrased tool turn misses",
           "event": [
             {
@@ -24530,7 +25560,7 @@
           }
         },
         {
-          "id": "scw-473",
+          "id": "scw-492",
           "name": "S31 chat stream semantic-only tool turn is not cached",
           "event": [
             {
@@ -24582,7 +25612,7 @@
           }
         },
         {
-          "id": "scw-474",
+          "id": "scw-493",
           "name": "S31 chat stream the tool turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -24645,7 +25675,7 @@
           }
         },
         {
-          "id": "scw-475",
+          "id": "scw-494",
           "name": "S31 chat stream tool result turn write runs no embedding",
           "event": [
             {
@@ -24701,7 +25731,7 @@
           }
         },
         {
-          "id": "scw-476",
+          "id": "scw-495",
           "name": "S31 chat stream the same tool result turn is a direct hit",
           "event": [
             {
@@ -24761,7 +25791,7 @@
           }
         },
         {
-          "id": "scw-477",
+          "id": "scw-496",
           "name": "S31 chat stream a paraphrased tool result turn misses",
           "event": [
             {
@@ -24817,7 +25847,7 @@
           }
         },
         {
-          "id": "scw-478",
+          "id": "scw-497",
           "name": "S31 chat stream another tool result misses",
           "event": [
             {
@@ -24873,7 +25903,7 @@
           }
         },
         {
-          "id": "scw-479",
+          "id": "scw-498",
           "name": "S31 chat stream semantic-only tool result turn is not cached",
           "event": [
             {
@@ -24925,7 +25955,7 @@
           }
         },
         {
-          "id": "scw-480",
+          "id": "scw-499",
           "name": "S31 chat stream the tool result turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -24988,7 +26018,7 @@
           }
         },
         {
-          "id": "scw-481",
+          "id": "scw-500",
           "name": "S31 chat stream web search turn write runs no embedding",
           "event": [
             {
@@ -25044,7 +26074,7 @@
           }
         },
         {
-          "id": "scw-482",
+          "id": "scw-501",
           "name": "S31 chat stream the same web search turn is a direct hit",
           "event": [
             {
@@ -25104,7 +26134,7 @@
           }
         },
         {
-          "id": "scw-483",
+          "id": "scw-502",
           "name": "S31 chat stream a paraphrased web search turn misses",
           "event": [
             {
@@ -25160,7 +26190,7 @@
           }
         },
         {
-          "id": "scw-484",
+          "id": "scw-503",
           "name": "S31 chat stream semantic-only web search turn is not cached",
           "event": [
             {
@@ -25212,7 +26242,7 @@
           }
         },
         {
-          "id": "scw-485",
+          "id": "scw-504",
           "name": "S31 chat stream the web search turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -25275,7 +26305,7 @@
           }
         },
         {
-          "id": "scw-486",
+          "id": "scw-505",
           "name": "S31 responses tool turn write runs no embedding",
           "event": [
             {
@@ -25324,7 +26354,7 @@
           }
         },
         {
-          "id": "scw-487",
+          "id": "scw-506",
           "name": "S31 responses the same tool turn is a direct hit",
           "event": [
             {
@@ -25377,7 +26407,7 @@
           }
         },
         {
-          "id": "scw-488",
+          "id": "scw-507",
           "name": "S31 responses a paraphrased tool turn misses",
           "event": [
             {
@@ -25432,7 +26462,7 @@
           }
         },
         {
-          "id": "scw-489",
+          "id": "scw-508",
           "name": "S31 responses semantic-only tool turn is not cached",
           "event": [
             {
@@ -25483,7 +26513,7 @@
           }
         },
         {
-          "id": "scw-490",
+          "id": "scw-509",
           "name": "S31 responses the tool turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -25545,7 +26575,7 @@
           }
         },
         {
-          "id": "scw-491",
+          "id": "scw-510",
           "name": "S31 responses tool result turn write runs no embedding",
           "event": [
             {
@@ -25594,7 +26624,7 @@
           }
         },
         {
-          "id": "scw-492",
+          "id": "scw-511",
           "name": "S31 responses the same tool result turn is a direct hit",
           "event": [
             {
@@ -25647,7 +26677,7 @@
           }
         },
         {
-          "id": "scw-493",
+          "id": "scw-512",
           "name": "S31 responses a paraphrased tool result turn misses",
           "event": [
             {
@@ -25702,7 +26732,7 @@
           }
         },
         {
-          "id": "scw-494",
+          "id": "scw-513",
           "name": "S31 responses another tool result misses",
           "event": [
             {
@@ -25757,7 +26787,7 @@
           }
         },
         {
-          "id": "scw-495",
+          "id": "scw-514",
           "name": "S31 responses semantic-only tool result turn is not cached",
           "event": [
             {
@@ -25808,7 +26838,7 @@
           }
         },
         {
-          "id": "scw-496",
+          "id": "scw-515",
           "name": "S31 responses the tool result turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -25870,7 +26900,7 @@
           }
         },
         {
-          "id": "scw-497",
+          "id": "scw-516",
           "name": "S31 responses stream tool turn write runs no embedding",
           "event": [
             {
@@ -25923,7 +26953,7 @@
           }
         },
         {
-          "id": "scw-498",
+          "id": "scw-517",
           "name": "S31 responses stream the same tool turn is a direct hit",
           "event": [
             {
@@ -25980,7 +27010,7 @@
           }
         },
         {
-          "id": "scw-499",
+          "id": "scw-518",
           "name": "S31 responses stream a paraphrased tool turn misses",
           "event": [
             {
@@ -26035,7 +27065,7 @@
           }
         },
         {
-          "id": "scw-500",
+          "id": "scw-519",
           "name": "S31 responses stream semantic-only tool turn is not cached",
           "event": [
             {
@@ -26086,7 +27116,7 @@
           }
         },
         {
-          "id": "scw-501",
+          "id": "scw-520",
           "name": "S31 responses stream the tool turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -26148,7 +27178,7 @@
           }
         },
         {
-          "id": "scw-502",
+          "id": "scw-521",
           "name": "S31 responses stream tool result turn write runs no embedding",
           "event": [
             {
@@ -26201,7 +27231,7 @@
           }
         },
         {
-          "id": "scw-503",
+          "id": "scw-522",
           "name": "S31 responses stream the same tool result turn is a direct hit",
           "event": [
             {
@@ -26258,7 +27288,7 @@
           }
         },
         {
-          "id": "scw-504",
+          "id": "scw-523",
           "name": "S31 responses stream a paraphrased tool result turn misses",
           "event": [
             {
@@ -26313,7 +27343,7 @@
           }
         },
         {
-          "id": "scw-505",
+          "id": "scw-524",
           "name": "S31 responses stream another tool result misses",
           "event": [
             {
@@ -26368,7 +27398,7 @@
           }
         },
         {
-          "id": "scw-506",
+          "id": "scw-525",
           "name": "S31 responses stream semantic-only tool result turn is not cached",
           "event": [
             {
@@ -26419,7 +27449,7 @@
           }
         },
         {
-          "id": "scw-507",
+          "id": "scw-526",
           "name": "S31 responses stream the tool result turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -26481,7 +27511,7 @@
           }
         },
         {
-          "id": "scw-508",
+          "id": "scw-527",
           "name": "S23 write at temperature 0",
           "event": [
             {
@@ -26533,7 +27563,7 @@
           }
         },
         {
-          "id": "scw-509",
+          "id": "scw-528",
           "name": "S23 hits",
           "event": [
             {
@@ -26587,7 +27617,7 @@
           }
         },
         {
-          "id": "scw-510",
+          "id": "scw-529",
           "name": "S23 paraphrase at temperature 0.5 misses",
           "event": [
             {
@@ -26642,7 +27672,7 @@
           }
         },
         {
-          "id": "scw-511",
+          "id": "scw-530",
           "name": "S30 chat turn 1 write",
           "event": [
             {
@@ -26694,7 +27724,7 @@
           }
         },
         {
-          "id": "scw-512",
+          "id": "scw-531",
           "name": "S30 chat turn 1 hits",
           "event": [
             {
@@ -26748,7 +27778,7 @@
           }
         },
         {
-          "id": "scw-513",
+          "id": "scw-532",
           "name": "S30 chat follow-up does not replay turn 1",
           "event": [
             {
@@ -26803,7 +27833,7 @@
           }
         },
         {
-          "id": "scw-514",
+          "id": "scw-533",
           "name": "S30 chat follow-up write",
           "event": [
             {
@@ -26858,7 +27888,7 @@
           }
         },
         {
-          "id": "scw-515",
+          "id": "scw-534",
           "name": "S30 chat the same follow-up hits",
           "event": [
             {
@@ -26912,7 +27942,7 @@
           }
         },
         {
-          "id": "scw-516",
+          "id": "scw-535",
           "name": "S30 chat reworded follow-up after the same history is a semantic hit",
           "event": [
             {
@@ -26969,7 +27999,7 @@
           }
         },
         {
-          "id": "scw-517",
+          "id": "scw-536",
           "name": "S30 chat the same follow-up after a different reply misses",
           "event": [
             {
@@ -27025,7 +28055,7 @@
           }
         },
         {
-          "id": "scw-518",
+          "id": "scw-537",
           "name": "S30 responses turn 1 write",
           "event": [
             {
@@ -27076,7 +28106,7 @@
           }
         },
         {
-          "id": "scw-519",
+          "id": "scw-538",
           "name": "S30 responses turn 1 hits",
           "event": [
             {
@@ -27129,7 +28159,7 @@
           }
         },
         {
-          "id": "scw-520",
+          "id": "scw-539",
           "name": "S30 responses follow-up does not replay turn 1",
           "event": [
             {
@@ -27183,7 +28213,7 @@
           }
         },
         {
-          "id": "scw-521",
+          "id": "scw-540",
           "name": "S30 responses follow-up write",
           "event": [
             {
@@ -27237,7 +28267,7 @@
           }
         },
         {
-          "id": "scw-522",
+          "id": "scw-541",
           "name": "S30 responses the same follow-up hits",
           "event": [
             {
@@ -27290,7 +28320,7 @@
           }
         },
         {
-          "id": "scw-523",
+          "id": "scw-542",
           "name": "S30 responses reworded follow-up after the same history is a semantic hit",
           "event": [
             {
@@ -27346,7 +28376,7 @@
           }
         },
         {
-          "id": "scw-524",
+          "id": "scw-543",
           "name": "S30 responses the same follow-up after a different reply misses",
           "event": [
             {
@@ -27401,7 +28431,7 @@
           }
         },
         {
-          "id": "scw-525",
+          "id": "scw-544",
           "name": "S29 plugin default threshold",
           "event": [
             {
@@ -27450,7 +28480,7 @@
           }
         },
         {
-          "id": "scw-526",
+          "id": "scw-545",
           "name": "S29 write",
           "event": [
             {
@@ -27502,7 +28532,7 @@
           }
         },
         {
-          "id": "scw-527",
+          "id": "scw-546",
           "name": "S29 hits",
           "event": [
             {
@@ -27556,7 +28586,7 @@
           }
         },
         {
-          "id": "scw-528",
+          "id": "scw-547",
           "name": "S29 the same question about another country misses",
           "event": [
             {
@@ -27614,7 +28644,7 @@
           }
         },
         {
-          "id": "scw-529",
+          "id": "scw-548",
           "name": "S29 restore baseline",
           "event": [
             {
@@ -27663,7 +28693,7 @@
           }
         },
         {
-          "id": "scw-530",
+          "id": "scw-549",
           "name": "S24 switch to a new namespace",
           "event": [
             {
@@ -27712,7 +28742,7 @@
           }
         },
         {
-          "id": "scw-531",
+          "id": "scw-550",
           "name": "S24 the paraphrase misses in the new namespace",
           "event": [
             {
@@ -27767,7 +28797,7 @@
           }
         },
         {
-          "id": "scw-532",
+          "id": "scw-551",
           "name": "S24 switch back",
           "event": [
             {
@@ -27816,7 +28846,7 @@
           }
         },
         {
-          "id": "scw-533",
+          "id": "scw-552",
           "name": "S24 the paraphrase hits in the old namespace",
           "event": [
             {
@@ -27873,7 +28903,7 @@
           }
         },
         {
-          "id": "scw-534",
+          "id": "scw-553",
           "name": "S25 image generation write",
           "event": [
             {
@@ -27931,7 +28961,7 @@
           }
         },
         {
-          "id": "scw-535",
+          "id": "scw-554",
           "name": "S25 image generation hits",
           "event": [
             {
@@ -27985,7 +29015,7 @@
           }
         },
         {
-          "id": "scw-536",
+          "id": "scw-555",
           "name": "S25 image paraphrase is a semantic hit with the same image",
           "event": [
             {
@@ -28048,7 +29078,7 @@
           }
         },
         {
-          "id": "scw-537",
+          "id": "scw-556",
           "name": "S26 embedding provider with an invalid key",
           "event": [
             {
@@ -28097,7 +29127,7 @@
           }
         },
         {
-          "id": "scw-538",
+          "id": "scw-557",
           "name": "S26 the request still succeeds and writes",
           "event": [
             {
@@ -28148,7 +29178,7 @@
           }
         },
         {
-          "id": "scw-539",
+          "id": "scw-558",
           "name": "S26 the exact repeat hits direct",
           "event": [
             {
@@ -28203,7 +29233,7 @@
           }
         },
         {
-          "id": "scw-540",
+          "id": "scw-559",
           "name": "S26 the write's log row has the bounded plugin warning",
           "event": [
             {
@@ -28250,7 +29280,7 @@
           }
         },
         {
-          "id": "scw-541",
+          "id": "scw-560",
           "name": "S26 the hit's log row has no warning",
           "event": [
             {
@@ -28293,7 +29323,7 @@
           }
         },
         {
-          "id": "scw-542",
+          "id": "scw-561",
           "name": "S27 semantic baseline",
           "event": [
             {
@@ -28342,7 +29372,7 @@
           }
         },
         {
-          "id": "scw-543",
+          "id": "scw-562",
           "name": "S27 delete the embedding provider",
           "event": [
             {
@@ -28379,7 +29409,7 @@
           }
         },
         {
-          "id": "scw-544",
+          "id": "scw-563",
           "name": "S27 the request still succeeds and writes",
           "event": [
             {
@@ -28430,7 +29460,7 @@
           }
         },
         {
-          "id": "scw-545",
+          "id": "scw-564",
           "name": "S27 the exact repeat hits direct",
           "event": [
             {
@@ -28484,7 +29514,7 @@
           }
         },
         {
-          "id": "scw-546",
+          "id": "scw-565",
           "name": "S27 the write's log row has the bounded plugin warning",
           "event": [
             {
@@ -28530,7 +29560,7 @@
           }
         },
         {
-          "id": "scw-547",
+          "id": "scw-566",
           "name": "S27 recreate the embedding provider",
           "event": [
             {
@@ -28575,7 +29605,7 @@
           }
         },
         {
-          "id": "scw-548",
+          "id": "scw-567",
           "name": "S27 recreate the embedding key",
           "event": [
             {
@@ -28622,7 +29652,7 @@
           }
         },
         {
-          "id": "scw-549",
+          "id": "scw-568",
           "name": "S27 write after the provider is back",
           "event": [
             {
@@ -28674,7 +29704,7 @@
           }
         },
         {
-          "id": "scw-550",
+          "id": "scw-569",
           "name": "S27 hits after the provider is back",
           "event": [
             {
@@ -28728,7 +29758,7 @@
           }
         },
         {
-          "id": "scw-551",
+          "id": "scw-570",
           "name": "S27 paraphrase is a semantic hit again",
           "event": [
             {
@@ -28786,7 +29816,7 @@
           }
         },
         {
-          "id": "scw-552",
+          "id": "scw-571",
           "name": "S27 the semantic hit's log row has no warning",
           "event": [
             {
@@ -28829,7 +29859,7 @@
           }
         },
         {
-          "id": "scw-553",
+          "id": "scw-572",
           "name": "S28 the semantic miss's log row",
           "event": [
             {
@@ -28870,7 +29900,7 @@
           }
         },
         {
-          "id": "scw-554",
+          "id": "scw-573",
           "name": "S28 the semantic hit's log row",
           "event": [
             {
@@ -28911,7 +29941,7 @@
           }
         },
         {
-          "id": "scw-555",
+          "id": "scw-574",
           "name": "S31 the tool turn's log row",
           "event": [
             {
@@ -28950,7 +29980,7 @@
           }
         },
         {
-          "id": "scw-556",
+          "id": "scw-575",
           "name": "K7 Anthropic messages write in semantic mode",
           "event": [
             {
@@ -29008,7 +30038,7 @@
           }
         },
         {
-          "id": "scw-557",
+          "id": "scw-576",
           "name": "K7 Anthropic messages exact repeat",
           "event": [
             {
@@ -29067,7 +30097,7 @@
           }
         },
         {
-          "id": "scw-558",
+          "id": "scw-577",
           "name": "K7 Anthropic messages paraphrase carries every semantic header",
           "event": [
             {
@@ -29130,7 +30160,7 @@
           }
         },
         {
-          "id": "scw-559",
+          "id": "scw-578",
           "name": "S cleanup: semantic baseline",
           "event": [
             {
@@ -29184,7 +30214,7 @@
       "name": "O: logs",
       "item": [
         {
-          "id": "scw-560",
+          "id": "scw-579",
           "name": "O1 a direct miss's log row equals the response",
           "event": [
             {
@@ -29222,7 +30252,7 @@
           }
         },
         {
-          "id": "scw-561",
+          "id": "scw-580",
           "name": "O1 a direct hit's log row equals the response",
           "event": [
             {
@@ -29260,7 +30290,7 @@
           }
         },
         {
-          "id": "scw-562",
+          "id": "scw-581",
           "name": "O1 a semantic miss's log row equals the response",
           "event": [
             {
@@ -29298,7 +30328,7 @@
           }
         },
         {
-          "id": "scw-563",
+          "id": "scw-582",
           "name": "O1 a semantic hit's log row equals the response",
           "event": [
             {
@@ -29336,7 +30366,7 @@
           }
         },
         {
-          "id": "scw-564",
+          "id": "scw-583",
           "name": "O2 the direct filter lists the hit and not the miss",
           "event": [
             {
@@ -29388,7 +30418,7 @@
           }
         },
         {
-          "id": "scw-565",
+          "id": "scw-584",
           "name": "O2 the semantic filter lists the hit and not the miss",
           "event": [
             {
@@ -29440,7 +30470,7 @@
           }
         },
         {
-          "id": "scw-566",
+          "id": "scw-585",
           "name": "O3 stats before",
           "event": [
             {
@@ -29484,7 +30514,7 @@
           }
         },
         {
-          "id": "scw-567",
+          "id": "scw-586",
           "name": "O3 semantic baseline",
           "event": [
             {
@@ -29533,7 +30563,7 @@
           }
         },
         {
-          "id": "scw-568",
+          "id": "scw-587",
           "name": "O3 write",
           "event": [
             {
@@ -29583,7 +30613,7 @@
           }
         },
         {
-          "id": "scw-569",
+          "id": "scw-588",
           "name": "O3 a direct hit",
           "event": [
             {
@@ -29637,7 +30667,7 @@
           }
         },
         {
-          "id": "scw-570",
+          "id": "scw-589",
           "name": "O3 a semantic hit",
           "event": [
             {
@@ -29691,7 +30721,7 @@
           }
         },
         {
-          "id": "scw-571",
+          "id": "scw-590",
           "name": "O3 stats count both hits",
           "event": [
             {
@@ -29742,7 +30772,7 @@
           }
         },
         {
-          "id": "scw-572",
+          "id": "scw-591",
           "name": "O4 the speech hit's log row",
           "event": [
             {
@@ -29785,7 +30815,7 @@
       "name": "Teardown",
       "item": [
         {
-          "id": "scw-573",
+          "id": "scw-592",
           "name": "Teardown: delete the plugin",
           "event": [
             {
@@ -29823,7 +30853,7 @@
           }
         },
         {
-          "id": "scw-574",
+          "id": "scw-593",
           "name": "Teardown: delete virtual key A",
           "event": [
             {
@@ -29862,7 +30892,7 @@
           }
         },
         {
-          "id": "scw-575",
+          "id": "scw-594",
           "name": "Teardown: delete virtual key B",
           "event": [
             {
@@ -29901,7 +30931,7 @@
           }
         },
         {
-          "id": "scw-576",
+          "id": "scw-595",
           "name": "Teardown: delete provider openai",
           "event": [
             {
@@ -29939,7 +30969,7 @@
           }
         },
         {
-          "id": "scw-577",
+          "id": "scw-596",
           "name": "Teardown: delete provider anthropic",
           "event": [
             {
@@ -29977,7 +31007,7 @@
           }
         },
         {
-          "id": "scw-578",
+          "id": "scw-597",
           "name": "Teardown: delete provider gemini",
           "event": [
             {
@@ -30015,7 +31045,7 @@
           }
         },
         {
-          "id": "scw-579",
+          "id": "scw-598",
           "name": "Teardown: delete provider cohere",
           "event": [
             {
@@ -30053,7 +31083,7 @@
           }
         },
         {
-          "id": "scw-580",
+          "id": "scw-599",
           "name": "Teardown: delete provider openrouter",
           "event": [
             {
@@ -30091,7 +31121,7 @@
           }
         },
         {
-          "id": "scw-581",
+          "id": "scw-600",
           "name": "Teardown: delete provider bedrock",
           "event": [
             {
@@ -30129,7 +31159,7 @@
           }
         },
         {
-          "id": "scw-582",
+          "id": "scw-601",
           "name": "Teardown: delete provider scw-embed-{{run_id}}",
           "event": [
             {
@@ -30167,7 +31197,7 @@
           }
         },
         {
-          "id": "scw-583",
+          "id": "scw-602",
           "name": "Teardown: delete provider scw-alt-{{run_id}}",
           "event": [
             {
@@ -30205,7 +31235,7 @@
           }
         },
         {
-          "id": "scw-584",
+          "id": "scw-603",
           "name": "Teardown: delete provider scw-badembed-{{run_id}}",
           "event": [
             {
