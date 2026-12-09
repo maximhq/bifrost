@@ -717,3 +717,34 @@ func BenchmarkBuildRequestMetadataForCaching(b *testing.B) {
 		})
 	}
 }
+
+// TestVideoURLIsPartOfCacheKey keeps two chat requests that differ only in their
+// video_url part from sharing a cache entry, as two different images already do not.
+func TestVideoURLIsPartOfCacheKey(t *testing.T) {
+	plugin := &Plugin{config: &Config{ExcludeSystemPrompt: bifrost.Ptr(true)}}
+	withVideo := func(url string) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenRouter, Model: "google/gemini-2.5-flash", Input: []schemas.ChatMessage{{
+				Role: schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+					{Type: schemas.ChatContentBlockTypeText, Text: bifrost.Ptr("What happens in this clip?")},
+					{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: url}},
+				}},
+			}}},
+		}
+	}
+
+	first := withVideo("https://example.com/a.mp4")
+	metadata, err := plugin.buildRequestMetadataForCaching(plugin.createCacheState("req"), first)
+	if err != nil {
+		t.Fatalf("buildRequestMetadataForCaching failed: %v", err)
+	}
+	attachments, _ := metadata["attachments"].([]string)
+	if len(attachments) != 1 || attachments[0] != "https://example.com/a.mp4" {
+		t.Fatalf("video URL missing from cache-key attachments: %v", metadata["attachments"])
+	}
+	if paramsHashFor(t, plugin, first) == paramsHashFor(t, plugin, withVideo("https://example.com/b.mp4")) {
+		t.Fatal("requests with different videos share a cache key")
+	}
+}

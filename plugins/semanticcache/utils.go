@@ -533,9 +533,9 @@ func isResponsesToolCallItem(t schemas.ResponsesMessageType) bool {
 	return false
 }
 
-// extractAttachmentsForCaching collects image/file URLs referenced by the
+// extractAttachmentsForCaching collects image/video/file URLs referenced by the
 // request input in document order. Attachments are part of the cache key —
-// two messages with identical text but different images must not collide.
+// two messages with identical text but different images or videos must not collide.
 // Honors ExcludeSystemPrompt via getInputForCaching. Returns nil for
 // request types without attachment-bearing content blocks.
 func (plugin *Plugin) extractAttachmentsForCaching(state *cacheState, req *schemas.BifrostRequest) []string {
@@ -553,6 +553,9 @@ func (plugin *Plugin) extractAttachmentsForCaching(state *cacheState, req *schem
 			for _, block := range msg.Content.ContentBlocks {
 				if block.ImageURLStruct != nil && block.ImageURLStruct.URL != "" {
 					attachments = append(attachments, block.ImageURLStruct.URL)
+				}
+				if block.VideoURLStruct != nil && block.VideoURLStruct.URL != "" {
+					attachments = append(attachments, block.VideoURLStruct.URL)
 				}
 			}
 		}
