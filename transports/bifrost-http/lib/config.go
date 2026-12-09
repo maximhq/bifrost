@@ -3448,7 +3448,7 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 			if newClientConfig.Name != "" && existingClientConfig.Name == newClientConfig.Name {
 				found = true
 				if existingClientConfig.ConfigHash != fileHash {
-					if legacy, err := configstore.MCPClientHashMatchesLegacy(fileClientRow, existingClientConfig.ConfigHash, existingClientConfig.IsCodeModeClient); err == nil && legacy {
+					if legacy, err := configstore.MCPClientHashMatchesLegacy(fileClientRow, existingClientConfig.ConfigHash, existingClientConfig.IsCodeModeClient, existingClientConfig.TLSConfig != nil); err == nil && legacy {
 						// Same file client, hashed by an older build: keep the stored edits and move the stored
 						// hash to the current form so this runs once. That build never stored the file's prices,
 						// so when the file prices a tool the stored row does not, the stored row with those

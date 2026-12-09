@@ -2754,16 +2754,32 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 }
 
 // MCPClientHashMatchesLegacy reports whether storedHash is this client's hash under the formula of an older
-// build. Builds before tool_pricing was hashed left out the prices, and builds before is_code_mode_client was
-// hashed left out code mode as well; no build hashed prices without code mode, so that form is never tried.
+// build. Builds before mcpClientConfigToTable forwarded tls_config left out TLSConfig when hashing file
+// clients, builds before tool_pricing was hashed left out the prices as well, and builds before
+// is_code_mode_client was hashed left out code mode as well; no older build hashed a newer field without the
+// earlier ones, so out-of-order combinations are never tried.
 // The first restart after each change sees a mismatch for every affected client even when config.json is
 // untouched, so reconciliation calls this before treating a mismatch as a file edit: UI and API edits
 // survive, and the caller adds the file's prices for tools the stored row does not price, since those builds
-// never stored a file client's prices at create. The code-mode form also needs storedCodeMode: without code
-// mode both formulas agree, so a stored client without it that now declares it is a file edit, not an old hash.
-func MCPClientHashMatchesLegacy(m tables.TableMCPClient, storedHash string, storedCodeMode bool) (bool, error) {
+// never stored a file client's prices at create. The TLS and code-mode forms also need storedHasTLS and
+// storedCodeMode: without them both formulas agree, so a stored client without one that now declares it is a
+// file edit, not an old hash.
+func MCPClientHashMatchesLegacy(m tables.TableMCPClient, storedHash string, storedCodeMode bool, storedHasTLS bool) (bool, error) {
 	if storedHash == "" {
 		return false, nil
+	}
+	if m.TLSConfig != nil {
+		if !storedHasTLS {
+			return false, nil
+		}
+		m.TLSConfig = nil
+		legacy, err := GenerateMCPClientHash(m)
+		if err != nil {
+			return false, err
+		}
+		if legacy == storedHash {
+			return true, nil
+		}
 	}
 	priced := len(m.ToolPricing) > 0
 	m.ToolPricing = nil

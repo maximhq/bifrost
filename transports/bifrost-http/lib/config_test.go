@@ -25515,6 +25515,85 @@ func TestMergeMCPConfig_PreCodeModeHashKeepsDBEdits(t *testing.T) {
 	assert.True(t, cfg.boot.mcpClients[0].IsCodeModeClient, "the file version applies")
 }
 
+// TestMergeMCPConfig_PreTLSHashKeepsDBEdits: on the first boot after mcpClientConfigToTable starts
+// forwarding TLSConfig into file hashes, an unchanged config.json client with tls_config keeps its
+// API/dashboard edits and only upgrades its stored hash; subsequent TLS edits or newly added tls_config
+// in config.json still reconcile.
+func TestMergeMCPConfig_PreTLSHashKeepsDBEdits(t *testing.T) {
+	ctx := context.Background()
+	initTestLogger()
+	mock := NewMockConfigStore()
+
+	tlsA := &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar("-----BEGIN CERTIFICATE-----\nca-a\n-----END CERTIFICATE-----")}
+	tlsB := &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar("-----BEGIN CERTIFICATE-----\nca-b\n-----END CERTIFICATE-----")}
+	declared := func(tls *schemas.MCPTLSConfig) *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{
+			Name:           "tls_http",
+			EndpointSlug:   "tls-http",
+			ConnectionType: schemas.MCPConnectionTypeHTTP,
+			ToolsToExecute: schemas.WhiteList{"*"},
+			TLSConfig:      tls,
+		}
+	}
+
+	// Stored by an older build: file client hashed without TLSConfig, then edited via API.
+	legacyRow, err := mcpClientConfigToTable(declared(nil))
+	require.NoError(t, err)
+	legacyHash, err := configstore.GenerateMCPClientHash(legacyRow)
+	require.NoError(t, err)
+
+	existing := declared(tlsA)
+	existing.ID = "mcp-tls-existing"
+	existing.ToolsToExecute = schemas.WhiteList{"safe"}
+	existing.ConfigHash = legacyHash
+	mock.mcpConfig = &schemas.MCPConfig{}
+	mock.mcpClients = []*schemas.MCPClientConfig{existing}
+
+	cfg := &Config{ConfigStore: mock, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+	mergeMCPConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{declared(tlsA)}}}, mock.mcpClients)
+
+	currentRow, err := mcpClientConfigToTable(declared(tlsA))
+	require.NoError(t, err)
+	currentHash, err := configstore.GenerateMCPClientHash(currentRow)
+	require.NoError(t, err)
+	require.NotEqual(t, legacyHash, currentHash)
+
+	require.Len(t, cfg.boot.mcpClients, 1)
+	assert.Equal(t, schemas.WhiteList{"safe"}, cfg.boot.mcpClients[0].ToolsToExecute, "API edit survives upgrade")
+	assert.Empty(t, mock.mcpClientConfigUpdates, "no unrelated stored fields are overwritten")
+	assert.Equal(t, [][3]string{{"mcp-tls-existing", legacyHash, currentHash}}, mock.mcpClientConfigHashUpdates,
+		"stored hash upgrades from the pre-TLS value to the current value")
+
+	// Next boot: editing tls_config in config.json is detected against the upgraded hash.
+	upgraded := declared(tlsA)
+	upgraded.ID = "mcp-tls-existing"
+	upgraded.ToolsToExecute = schemas.WhiteList{"safe"}
+	upgraded.ConfigHash = currentHash
+	mock.mcpClients = []*schemas.MCPClientConfig{upgraded}
+	mock.mcpClientConfigUpdates = nil
+	mock.mcpClientConfigHashUpdates = nil
+	cfg = &Config{ConfigStore: mock, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+	mergeMCPConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{declared(tlsB)}}}, mock.mcpClients)
+
+	require.Len(t, mock.mcpClientConfigUpdates, 1, "subsequent tls_config change in config.json reconciles")
+	assert.Equal(t, tlsB, mock.mcpClientConfigUpdates[0].Config.TLSConfig)
+	assert.Equal(t, schemas.WhiteList{"*"}, cfg.boot.mcpClients[0].ToolsToExecute)
+
+	// A client stored without tls_config that now declares tls_config in config.json must reconcile.
+	withoutTLS := declared(nil)
+	withoutTLS.ID = "mcp-tls-existing"
+	withoutTLS.ToolsToExecute = schemas.WhiteList{"safe"}
+	withoutTLS.ConfigHash = legacyHash
+	mock.mcpClients = []*schemas.MCPClientConfig{withoutTLS}
+	mock.mcpClientConfigUpdates = nil
+	mock.mcpClientConfigHashUpdates = nil
+	cfg = &Config{ConfigStore: mock, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+	mergeMCPConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{declared(tlsA)}}}, mock.mcpClients)
+
+	require.Len(t, mock.mcpClientConfigUpdates, 1, "newly adding tls_config in config.json reconciles")
+	assert.Equal(t, tlsA, mock.mcpClientConfigUpdates[0].Config.TLSConfig)
+}
+
 // TestLoadMCPConfig_FileReloadKeepsDerivedEndpointSlug: a config.json client with no endpoint_slug gets
 // one derived at create; a later boot that re-syncs the file must keep serving /mcp/<slug>.
 func TestLoadMCPConfig_FileReloadKeepsDerivedEndpointSlug(t *testing.T) {
