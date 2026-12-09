@@ -564,7 +564,8 @@ function vllmServedNamesScenario() {
   const resolved = [
     ...inferenceAssertLines("alias-b"),
     "var routing = (body.extra_fields || {}).routing_info || {};",
-    "if (routing.provider !== 'vllm' || (routing.resolved_key_alias || {}).model_id !== 'alias-b') { throw new Error('unexpected route: ' + JSON.stringify(routing)); }",
+    `var expectedKey = pm.variables.replaceIn(${JSON.stringify(keyName(sid, "k1"))});`,
+    "if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== 'alias-b') { throw new Error('expected vllm key ' + expectedKey + ' and resolved model alias-b, got ' + JSON.stringify(routing)); }",
   ];
   const unresolved = [
     "if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
@@ -574,6 +575,7 @@ function vllmServedNamesScenario() {
   // The exact catalog assertions above exclude unlisted-b. Only the regex
   // allowlist and regex alias can admit this concrete name during routing.
   route("route-unlisted-regex-alias", "unlisted-b", resolved);
+  route("reject-bare-served-name-while-enabled", "alias-b", unresolved);
   add("disable-key", "PUT", keyPath, { ...aliasKey, enabled: false },
     (name) => mutationTest(name, [200], cleanupName));
   assertNames("disabled-key-in-catalog", ["api", "models"], "models", []);

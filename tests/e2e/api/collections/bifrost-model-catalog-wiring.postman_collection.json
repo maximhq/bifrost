@@ -12339,7 +12339,8 @@
                   "  var used = body.model || '';",
                   "  if (used.indexOf(\"alias-b\") < 0) { throw new Error('expected resolved model alias-b in response.model=' + used); }",
                   "  var routing = (body.extra_fields || {}).routing_info || {};",
-                  "  if (routing.provider !== 'vllm' || (routing.resolved_key_alias || {}).model_id !== 'alias-b') { throw new Error('unexpected route: ' + JSON.stringify(routing)); }",
+                  "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
+                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== 'alias-b') { throw new Error('expected vllm key ' + expectedKey + ' and resolved model alias-b, got ' + JSON.stringify(routing)); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -12371,6 +12372,54 @@
             "body": {
               "mode": "raw",
               "raw": "{\"model\":\"unlisted-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-reject-bare-served-name-while-enabled",
+          "name": "reject-bare-served-name-while-enabled [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
+                  "  var error = pm.response.json().error || {};",
+                  "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"reject-bare-served-name-while-enabled [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"alias-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
             }
           }
         },
@@ -12825,7 +12874,8 @@
                   "  var used = body.model || '';",
                   "  if (used.indexOf(\"alias-b\") < 0) { throw new Error('expected resolved model alias-b in response.model=' + used); }",
                   "  var routing = (body.extra_fields || {}).routing_info || {};",
-                  "  if (routing.provider !== 'vllm' || (routing.resolved_key_alias || {}).model_id !== 'alias-b') { throw new Error('unexpected route: ' + JSON.stringify(routing)); }",
+                  "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
+                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== 'alias-b') { throw new Error('expected vllm key ' + expectedKey + ' and resolved model alias-b, got ' + JSON.stringify(routing)); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
