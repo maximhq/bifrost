@@ -250,3 +250,25 @@ run "eks_plan_with_generate_secrets_does_not_fail" {
     create_load_balancer = false
   }
 }
+
+run "ecs_https_and_egress_inputs_through_root_module" {
+  command = plan
+  module { source = "./tests/setup" }
+  variables {
+    cloud_provider                = "aws"
+    service                       = "ecs"
+    region                        = "us-east-1"
+    config_json                   = jsonencode({})
+    create_load_balancer          = true
+    certificate_arn               = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+    ecs_enable_https              = true
+    ecs_https_hostname            = "bifrost.example.com"
+    restrict_load_balancer_egress = true
+  }
+
+  assert {
+    condition     = output.service_url == "https://bifrost.example.com"
+    error_message = "the root module must pass the ECS HTTPS inputs down to the ECS service"
+  }
+}
+

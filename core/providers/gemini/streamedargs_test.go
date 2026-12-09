@@ -473,6 +473,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{}}]},"
 		assert.Equal(t, "write_note", parts[0].FunctionCall.Name)
 		assert.JSONEq(t, wantThoughtsThenCallArgs, string(parts[0].FunctionCall.Args))
 		assert.Equal(t, []byte("signature"), parts[0].ThoughtSignature)
+		assert.Equal(t, "0fcrVDvs", parts[0].FunctionCall.ID, "the signature rides only in thoughtSignature")
 		assert.Empty(t, parts[0].FunctionCall.PartialArgs)
 	})
 }
@@ -863,6 +864,33 @@ func geminiGenAICalls(t *testing.T, chunks []*GenerateContentResponse) []*gemini
 }
 
 func TestGeminiStreamedArgsGenAIEgress(t *testing.T) {
+	t.Run("id-less parallel calls of one function keep distinct ids", func(t *testing.T) {
+		sse := strings.NewReplacer(`,"id":"YERkipbh"`, "", `,"id":"8iqlKFVR"`, "").Replace(geminiStreamedArgsParallelCalls)
+		require.NotContains(t, sse, `"id":`)
+		events := replayGeminiResponsesStream(t, sse, "")
+		calls := geminiGenAICalls(t, geminiGenAIChunks(events, true))
+		require.Len(t, calls, 2)
+		first, second := calls[0].start.FunctionCall.ID, calls[1].start.FunctionCall.ID
+		assert.NotEmpty(t, first)
+		assert.NotEqual(t, first, second, "partialArgs egress: same-name calls need distinct ids to pair their results")
+		assert.NotContains(t, first+second, thoughtSignatureSeparator)
+
+		var whole []string
+		for _, chunk := range geminiGenAIChunks(events, false) {
+			for _, cand := range chunk.Candidates {
+				if cand.Content == nil {
+					continue
+				}
+				for _, part := range cand.Content.Parts {
+					if part.FunctionCall != nil && part.FunctionCall.Name != "" {
+						whole = append(whole, part.FunctionCall.ID)
+					}
+				}
+			}
+		}
+		require.Len(t, whole, 2)
+		assert.NotEqual(t, whole[0], whole[1], "whole-call egress: same-name calls need distinct ids")
+	})
 	t.Run("a client that asked gets the call as partialArgs", func(t *testing.T) {
 		chunks := geminiGenAIChunks(replayGeminiResponsesStream(t, geminiStreamedArgsThoughtsThenCall, ""), true)
 		calls := geminiGenAICalls(t, chunks)
@@ -870,7 +898,7 @@ func TestGeminiStreamedArgsGenAIEgress(t *testing.T) {
 		call := calls[0]
 		assert.Equal(t, "write_note", call.start.FunctionCall.Name)
 		assert.Equal(t, []byte("signature"), call.start.ThoughtSignature)
-		assert.True(t, strings.HasPrefix(call.start.FunctionCall.ID, "0fcrVDvs"), call.start.FunctionCall.ID)
+		assert.Equal(t, "0fcrVDvs", call.start.FunctionCall.ID, "the signature rides only in thoughtSignature")
 		assert.GreaterOrEqual(t, call.parts, 2, "the arguments stream over several parts")
 		assert.True(t, call.ended)
 		assert.JSONEq(t, wantThoughtsThenCallArgs, rebuildGeminiArgs(call.pieces))
@@ -883,6 +911,10 @@ func TestGeminiStreamedArgsGenAIEgress(t *testing.T) {
 	t.Run("parallel calls go out one after another", func(t *testing.T) {
 		calls := geminiGenAICalls(t, geminiGenAIChunks(replayGeminiResponsesStream(t, geminiStreamedArgsParallelCalls, ""), true))
 		require.Len(t, calls, 2)
+		assert.Equal(t, "YERkipbh", calls[0].start.FunctionCall.ID)
+		assert.Equal(t, []byte("signature"), calls[0].start.ThoughtSignature)
+		assert.Equal(t, "8iqlKFVR", calls[1].start.FunctionCall.ID)
+		assert.Empty(t, calls[1].start.ThoughtSignature)
 		assert.JSONEq(t, wantParallelFirstArgs, rebuildGeminiArgs(calls[0].pieces))
 		assert.JSONEq(t, wantParallelSecondArgs, rebuildGeminiArgs(calls[1].pieces))
 		assert.True(t, calls[0].ended && calls[1].ended)
@@ -915,6 +947,7 @@ func TestGeminiStreamedArgsGenAIEgress(t *testing.T) {
 				require.NoError(t, err)
 				assert.NotContains(t, string(body), "partialArgs")
 				assert.NotContains(t, string(body), "willContinue")
+				assert.NotContains(t, string(body), thoughtSignatureSeparator)
 				calls += strings.Count(string(body), `"functionCall"`)
 			}
 			assert.Positive(t, calls)
@@ -1147,7 +1180,7 @@ func TestMergeGeminiStreamedCalls(t *testing.T) {
 		calls, outputs := geminiHistoryCalls(geminiSDKHistory(t, geminiSSEChunks(t, geminiStreamedArgsThoughtsThenCall), "0fcrVDvs"))
 		require.Len(t, calls, 1)
 		assert.Equal(t, "write_note", *calls[0].Name)
-		assert.Equal(t, "0fcrVDvs", *calls[0].CallID)
+		assert.Equal(t, "0fcrVDvs"+geminiTestSignedSuffix, *calls[0].CallID, "the signature is joined onto the call id")
 		assert.JSONEq(t, wantThoughtsThenCallArgs, *calls[0].Arguments)
 		require.Len(t, outputs, 1)
 		assert.Equal(t, *calls[0].CallID, *outputs[0].CallID)
@@ -1227,9 +1260,10 @@ func TestMergeGeminiStreamedCalls(t *testing.T) {
 			response,
 		})
 		require.Len(t, calls, 1)
-		assert.Equal(t, "c1", *calls[0].CallID)
+		assert.Equal(t, "c1", providerUtils.StripThoughtSignature(*calls[0].CallID))
 		assert.JSONEq(t, `{"q":"light"}`, *calls[0].Arguments)
 		require.Len(t, outputs, 1)
+		assert.Equal(t, *calls[0].CallID, *outputs[0].CallID)
 	})
 	t.Run("model text after a call's pieces with no end part leaves the call out, the text stays", func(t *testing.T) {
 		merged := mergeGeminiStreamedCalls([]Content{

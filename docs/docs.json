@@ -743,6 +743,7 @@
         "pages": [
           "deployment-guides/overview",
           "deployment-guides/runtime-contract",
+          "deployment-guides/verify-a-release",
           {
             "group": "Managed Kubernetes",
             "icon": "cloud",
@@ -786,7 +787,8 @@
                   "deployment-guides/helm/guardrails",
                   "deployment-guides/helm/secret-management",
                   "deployment-guides/helm/cluster",
-                  "deployment-guides/helm/troubleshooting"
+                  "deployment-guides/helm/troubleshooting",
+                  "deployment-guides/helm/verify"
                 ]
               },
               {
@@ -2692,6 +2694,94 @@
     ]
   },
   "redirects": [
+    {
+      "source": "/features/mcp",
+      "destination": "/mcp/overview"
+    },
+    {
+      "source": "/enterprise/vault-support",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/integrations/vaults/aws-secrets-manager",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/integrations/vaults/azure-key-vault",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/integrations/vaults/hashicorp-vault",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/integrations/vaults/google-secret-manager",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/benchmarks",
+      "destination": "/benchmarking/getting-started"
+    },
+    {
+      "source": "/features/custom-providers",
+      "destination": "/providers/custom-providers"
+    },
+    {
+      "source": "/governance/virtual-keys",
+      "destination": "/features/governance/virtual-keys"
+    },
+    {
+      "source": "/features/virtual-keys",
+      "destination": "/features/governance/virtual-keys"
+    },
+    {
+      "source": "/features/routing-rules",
+      "destination": "/providers/routing-rules"
+    },
+    {
+      "source": "/features/governance/routing-rules",
+      "destination": "/providers/routing-rules"
+    },
+    {
+      "source": "/migrations/litellm",
+      "destination": "/migration-guides/litellm"
+    },
+    {
+      "source": "/integrations/claude-code",
+      "destination": "/cli-agents/claude-code"
+    },
+    {
+      "source": "/guides/claude-code",
+      "destination": "/cli-agents/claude-code"
+    },
+    {
+      "source": "/providers/supported-providers/custom-providers",
+      "destination": "/providers/custom-providers"
+    },
+    {
+      "source": "/features/guardrails",
+      "destination": "/enterprise/guardrails"
+    },
+    {
+      "source": "/features/governance/guardrails",
+      "destination": "/enterprise/guardrails"
+    },
+    {
+      "source": "/enterprise/kafka-connector",
+      "destination": "/features/observability/kafka"
+    },
+    {
+      "source": "/providers/ollama",
+      "destination": "/providers/supported-providers/ollama"
+    },
+    {
+      "source": "/cli-agents/codex",
+      "destination": "/cli-agents/codex-cli"
+    },
+    {
+      "source": "/providers/overview",
+      "destination": "/providers/supported-providers/overview"
+    },
     {
       "source": "/relays/access",
       "destination": "/features/governance/virtual-keys#relay-access"
