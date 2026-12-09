@@ -138,6 +138,7 @@ For `core/mcp/**`:
 - Review agent loops for bounded depth, deterministic tool execution behavior, and safe error propagation.
 - Preserve deterministic tool registration, discovery, and filtering behavior across in-process, SSE, streamable HTTP, and code-mode clients.
 - Ask for MCP harness cases for observable behaviour changes (see MCP Harness above).
+- `VerifyMCPClient` checks a record the way a build connects it (an HTTP or SSE client dialed with its own credential, initialized and listed; a stdio command looked up on `PATH`, not started) and keeps no connection (a `client_credentials` token it mints stays cached, and a held per-call client's negotiated protocol version is noted, as a connect does). A client added from the account whose first connect fails is kept unstable with its connection checker retrying. Its error keeps an aws_sigv4 signer refusal (another origin, a redirect) behind it, as a connect's does. Flag a check that connects differently from the build or loses that refusal, state a check leaves behind, and a failed first connect that drops the client.
 
 For `framework/streaming/**`:
 

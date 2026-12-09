@@ -430,7 +430,7 @@ func TestCheckerReconnect_DoesNotTakeTheSlot(t *testing.T) {
 	finish, ok := m.beginExclusiveClientOp("client-busy")
 	require.True(t, ok)
 	defer finish(nil)
-	assert.ErrorIs(t, m.reconnectFromChecker("client-busy"), errReconnectInProgress)
+	assert.ErrorIs(t, m.reconnectFromChecker("client-busy"), ErrMCPClientBusy)
 }
 
 // blockingCredStore resolves connection headers only when its context ends,

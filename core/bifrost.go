@@ -4842,11 +4842,15 @@ func (bifrost *Bifrost) ensureLazyMCPManager() {
 }
 
 // ReloadMCPClient makes the MCP client with this ID follow the configuration the Account serves for
-// it, once that configuration changed there: a client not running yet is connected, a running one is
-// edited (its connection is kept when nothing it dials with changed and redialed when something
-// did), and one the Account no longer serves is removed. The configuration is checked with
-// mcp.ValidateClientConfig first, the check a write runs before storing it, so a configuration it
-// refuses leaves a running client as it was and its error is returned.
+// it, once that configuration changed there: a client not running yet is connected (kept, unstable,
+// with a connection checker retrying, when that connect fails), a running one is edited, and one
+// the Account no longer serves is removed. An edit keeps the client's connection unless it enables
+// the client, flips its session stickiness, changes the protocol version it negotiates, or changes
+// what an OpenAPI client is built from; a change to the headers, TLS settings or credentials a
+// running client dials with is applied by UpdateMCPClientCredentials, which redials it. The
+// configuration is checked with mcp.ValidateClientConfig first, the check a write runs before
+// storing it, so a configuration it refuses leaves a running client as it was and its error is
+// returned.
 //
 // Example:
 //
@@ -4991,6 +4995,21 @@ func (bifrost *Bifrost) CloseAndMarkNeedsReauth(id string) error {
 		return fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 	return bifrost.mcpManager.CloseAndMarkNeedsReauth(id)
+}
+
+// VerifyMCPClient checks that an MCP client configuration connects, as a build of it would, without
+// adding the client or keeping a connection, and returns what the server offered. A write runs it
+// before it stores a client or a change to how one connects, so a configuration the upstream refuses
+// is never stored. A stdio client is not started: its command is looked up on PATH, a command
+// not found being an error wrapping schemas.ErrMCPStdioCommandUnavailable, and nil discovery is
+// returned for one found. It answers nil, nil for a client a build would not dial (see
+// mcp.MCPManager.VerifyClient).
+func (bifrost *Bifrost) VerifyMCPClient(ctx context.Context, config *schemas.MCPClientConfig) (*schemas.MCPDiscovery, error) {
+	bifrost.ensureLazyMCPManager()
+	if bifrost.mcpManager == nil {
+		return nil, fmt.Errorf("MCP manager is not initialized")
+	}
+	return bifrost.mcpManager.VerifyClient(ctx, config)
 }
 
 // VerifyPerUserOAuthConnection delegates to the MCP manager to verify an MCP
