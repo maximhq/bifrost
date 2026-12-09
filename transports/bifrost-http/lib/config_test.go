@@ -5620,6 +5620,22 @@ func TestProviderHashComparison_FieldValueChanges(t *testing.T) {
 		t.Error("Expected different hash when ExtraHeaders are added")
 	}
 
+	// Change only StreamReadBufferSizeKB
+	configWithStreamBuffer := configstore.ProviderConfig{
+		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
+		NetworkConfig: &schemas.NetworkConfig{
+			BaseURL:                "https://api.example.com",
+			StreamReadBufferSizeKB: 256,
+		},
+		SendBackRawResponse: false,
+	}
+
+	hashWithStreamBuffer, _ := configWithStreamBuffer.GenerateConfigHash("openai")
+
+	if baseHash == hashWithStreamBuffer {
+		t.Error("Expected different hash when StreamReadBufferSizeKB changes")
+	}
+
 	// Change concurrency values
 	configWithConc1 := configstore.ProviderConfig{
 		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
