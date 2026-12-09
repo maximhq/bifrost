@@ -308,6 +308,17 @@ func recordBedrockReasoningSignature(state *BedrockResponsesStreamState, outputI
 	}
 }
 
+// sortedReasoningContentIndices appends the stream's reasoning content indices to dst in the order
+// the blocks arrived, so blocks still open close in that order; ranging over the map closed two
+// of them in random order. Callers pass a small stack buffer, so a turn allocates nothing here.
+func sortedReasoningContentIndices(dst []int, indices map[int]bool) []int {
+	for idx := range indices {
+		dst = append(dst, idx)
+	}
+	slices.Sort(dst)
+	return dst
+}
+
 // takeBedrockReasoningSummary builds the completed reasoning item's summary and replay
 // token from what the block accumulated, clearing both.
 //
@@ -447,7 +458,7 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 			var responses []*schemas.BifrostResponsesStreamResponse
 
 			// Close any open reasoning blocks first (Anthropic sends content_block_stop before starting new blocks)
-			for prevContentIndex := range state.ReasoningContentIndices {
+			for _, prevContentIndex := range sortedReasoningContentIndices(make([]int, 0, 8), state.ReasoningContentIndices) {
 				prevOutputIndex, prevExists := state.ContentIndexToOutputIndex[prevContentIndex]
 				if !prevExists {
 					continue
@@ -834,7 +845,7 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 
 			// If this is a text delta with a new content block index, close any open reasoning blocks
 			if chunk.Delta.Text != nil && contentBlockIndex > 0 {
-				for prevContentIndex := range state.ReasoningContentIndices {
+				for _, prevContentIndex := range sortedReasoningContentIndices(make([]int, 0, 8), state.ReasoningContentIndices) {
 					if prevContentIndex < contentBlockIndex {
 						prevOutputIndex, prevExists := state.ContentIndexToOutputIndex[prevContentIndex]
 						if !prevExists {
@@ -1539,7 +1550,7 @@ func FinalizeBedrockStream(state *BedrockResponsesStreamState, sequenceNumber in
 	}
 
 	// Close any open reasoning items
-	for contentIndex := range state.ReasoningContentIndices {
+	for _, contentIndex := range sortedReasoningContentIndices(make([]int, 0, 8), state.ReasoningContentIndices) {
 		outputIndex, exists := state.ContentIndexToOutputIndex[contentIndex]
 		if !exists {
 			continue

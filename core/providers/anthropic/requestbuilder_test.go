@@ -4474,6 +4474,114 @@ func TestThinkingBlockBindingDropBlockOnRetry(t *testing.T) {
 	})
 }
 
+// TestThinkingDropBlockNoopRecordedOnFirstAttempt pins the verdict the typed builders leave for
+// core's drop_block retry: set exactly when the thinking config they built takes no binding
+// (disabled, between_tools), so core returns the binding 400 instead of resending the same body,
+// absent when the retry could add one, and cleared when an earlier attempt left it set.
+func TestThinkingDropBlockNoopRecordedOnFirstAttempt(t *testing.T) {
+	const sonnet55, sonnet45 = "claude-sonnet-5-5", "claude-sonnet-4-5"
+	build := func(t *testing.T, provider schemas.ModelProvider, model string, request func(*schemas.BifrostContext, string) *schemas.BifrostResponsesRequest, stale bool) (bool, string) {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		if stale {
+			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockNoop, true)
+		}
+		req := request(ctx, model)
+		req.Provider, req.Model = provider, model
+		out, err := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{Provider: provider, Model: model})
+		if err != nil {
+			t.Fatalf("build: %v", err.Error.Message)
+		}
+		noop, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockNoop).(bool)
+		return noop, providerUtils.GetJSONField(out, "thinking.type").String()
+	}
+	native := func(thinking string) func(*schemas.BifrostContext, string) *schemas.BifrostResponsesRequest {
+		return func(ctx *schemas.BifrostContext, model string) *schemas.BifrostResponsesRequest {
+			var req AnthropicMessageRequest
+			if err := schemas.Unmarshal([]byte(`{"model":"`+model+`","max_tokens":4096,"thinking":`+thinking+`,"messages":[{"role":"user","content":"hi"}]}`), &req); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			return req.ToBifrostResponsesRequest(ctx)
+		}
+	}
+	neutral := func(effort string) func(*schemas.BifrostContext, string) *schemas.BifrostResponsesRequest {
+		return func(*schemas.BifrostContext, string) *schemas.BifrostResponsesRequest {
+			return &schemas.BifrostResponsesRequest{Input: makeSimpleInput("hi"), Params: &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: new(effort)}}}
+		}
+	}
+	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Azure, schemas.Vertex, schemas.BedrockMantle, schemas.Bedrock} {
+		for _, c := range []struct {
+			name     string
+			model    string
+			request  func(*schemas.BifrostContext, string) *schemas.BifrostResponsesRequest
+			wantNoop bool
+		}{
+			{"native between_tools", sonnet55, native(`{"type":"between_tools"}`), true},
+			{"native disabled", sonnet45, native(`{"type":"disabled"}`), true},
+			{"responses effort none", sonnet45, neutral("none"), true},
+			{"native adaptive", sonnet55, native(`{"type":"adaptive"}`), false},
+			{"responses effort high", sonnet55, neutral("high"), false},
+			// Sonnet 5.5 refuses "disabled", so no thinking is sent and the retry can add adaptive.
+			{"native disabled on a model that refuses it", sonnet55, native(`{"type":"disabled"}`), false},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", provider, c.name), func(t *testing.T) {
+				noop, sent := build(t, provider, c.model, c.request, false)
+				// The verdict must match the body actually sent, not the request's intent.
+				if takes := sent == "" || sent == "adaptive" || sent == "enabled"; noop == takes {
+					t.Fatalf("noop = %v for a body sending thinking.type %q", noop, sent)
+				}
+				if noop != c.wantNoop {
+					t.Fatalf("noop = %v, want %v (thinking.type sent %q)", noop, c.wantNoop, sent)
+				}
+			})
+		}
+		t.Run(fmt.Sprintf("%s/a verdict left by an earlier attempt is cleared", provider), func(t *testing.T) {
+			if noop, sent := build(t, provider, sonnet55, native(`{"type":"adaptive"}`), true); noop {
+				t.Fatalf("stale noop kept for a body sending thinking.type %q", sent)
+			}
+		})
+	}
+}
+
+// TestThinkingDropBlockNoopFollowsRawBodySent pins the raw passthrough verdict to the thinking
+// config the raw builder sends, not the one the client wrote: the raw strip rewrites
+// between_tools to disabled where it is unsupported, and disabled to adaptive where the model
+// rejects it (Sonnet 5.5). Reading the client's body skipped a drop_block retry that the sent
+// adaptive config could take.
+func TestThinkingDropBlockNoopFollowsRawBodySent(t *testing.T) {
+	for _, c := range []struct {
+		name, model, thinking string
+		wantNoop              bool
+	}{
+		{"disabled on a model that rejects it is sent adaptive", "claude-sonnet-5-5", `{"type":"disabled"}`, false},
+		{"disabled on a model that takes it", "claude-sonnet-4-5", `{"type":"disabled"}`, true},
+		{"between_tools on a model that takes it", "claude-sonnet-5-5", `{"type":"between_tools"}`, true},
+		{"between_tools where unsupported is sent disabled", "claude-sonnet-4-5", `{"type":"between_tools"}`, true},
+		{"adaptive", "claude-sonnet-5-5", `{"type":"adaptive"}`, false},
+	} {
+		for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Azure, schemas.Vertex, schemas.Bedrock} {
+			t.Run(fmt.Sprintf("%s/%s", provider, c.name), func(t *testing.T) {
+				raw := []byte(`{"model":"` + c.model + `","max_tokens":4096,"thinking":` + c.thinking + `,"messages":[{"role":"user","content":"hi"}]}`)
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+				out, err := BuildAnthropicResponsesRequestBody(ctx, &schemas.BifrostResponsesRequest{Provider: provider, Model: c.model, RawRequestBody: raw, Input: makeSimpleInput("hi")}, AnthropicRequestBuildConfig{Provider: provider, Model: c.model})
+				if err != nil {
+					t.Fatalf("build: %v", err.Error.Message)
+				}
+				sent := providerUtils.GetJSONField(out, "thinking.type").String()
+				// What core asks once the binding 400 lands, with the client's raw body in hand.
+				noop := ThinkingDropBlockRetryNoop(ctx, raw, provider, c.model)
+				if takes := sent == "" || sent == "adaptive" || sent == "enabled"; noop == takes {
+					t.Fatalf("noop = %v for a body sending thinking.type %q", noop, sent)
+				}
+				if noop != c.wantNoop {
+					t.Fatalf("noop = %v, want %v (thinking.type sent %q)", noop, c.wantNoop, sent)
+				}
+			})
+		}
+	}
+}
+
 // TestRawBodyServiceTier pins that a key or alias service tier reaches a raw-body request (Claude
 // Code on /anthropic sends the client's bytes as-is): the attempt's tier is written in Anthropic's
 // form, overriding the client's, a request with no tier keeps its bytes, and a host that takes no

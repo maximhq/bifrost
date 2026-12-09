@@ -1668,9 +1668,24 @@ func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *anthr
 // different conversation" 400, the "drop_block" binding so the host drops only the bad block.
 // A model that thinks with no thinking config (Fable, Mythos) gets the adaptive default it
 // already ran, since Converse refuses the binding without thinking.type. A caller's own
-// binding is never replaced.
+// binding is never replaced. The first attempt records whether that retry could change it:
+// applyBedrockThinkingBlockBinding binds only an adaptive or enabled thinking config.
 func applyBedrockDropBlockRetry(ctx *schemas.BifrostContext, req *BedrockConverseRequest, model string) {
-	if req == nil || !anthropic.ThinkingDropBlockRetry(ctx) || !schemas.IsAnthropicModelFamily(ctx, model) {
+	if req == nil {
+		return
+	}
+	if !anthropic.ThinkingDropBlockRetry(ctx) {
+		noBindingSlot := false
+		if req.AdditionalModelRequestFields != nil {
+			if raw, ok := req.AdditionalModelRequestFields.Get("thinking"); ok {
+				thinking, _ := raw.(map[string]any)
+				noBindingSlot = thinking["type"] != "adaptive" && thinking["type"] != "enabled"
+			}
+		}
+		anthropic.MarkThinkingDropBlockNoop(ctx, noBindingSlot)
+		return
+	}
+	if !schemas.IsAnthropicModelFamily(ctx, model) {
 		return
 	}
 	if req.AdditionalModelRequestFields == nil {
