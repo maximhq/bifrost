@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/complexity/suggest"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
@@ -39,9 +40,12 @@ var ErrRoutingPluginUnavailable = errors.New("routing plugin unavailable")
 // Writes land in the config store first; these calls refresh the in-memory state that
 // request evaluation reads, so an edit takes effect without a restart.
 type RoutingManager interface {
-	ReloadRoutingRule(ctx context.Context, id string) error
+	ReloadRoutingRule(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveRoutingRule(ctx context.Context, id string) error
-	ReloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error
+	// ReloadComplexityAnalyzerConfig re-reads the complexity settings record through
+	// lib.RefreshLiveStore (RefreshRetry unless opts are given) and hands it to the routing plugin;
+	// a read that still fails keeps the previous record and returns a *lib.SavedNotAppliedError.
+	ReloadComplexityAnalyzerConfig(ctx context.Context, opts ...livestore.RefreshOption) error
 	// ValidateComplexityAnalyzerConfig checks runtime dependencies that static
 	// JSON validation cannot prove, such as an external VectorStore being
 	// configured for semantic.vector_store "vector_store" mode.
@@ -62,13 +66,13 @@ type RoutingManager interface {
 	// DeleteComplexityGeneration removes one retired generation.
 	DeleteComplexityGeneration(ctx context.Context, namespace string) error
 	// ReloadModelRouter serves a saved model router.
-	ReloadModelRouter(ctx context.Context, id string) error
+	ReloadModelRouter(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	// ReloadModelRouterTargets serves a saved router's targets, leaving its
 	// classifiers as they are.
-	ReloadModelRouterTargets(ctx context.Context, id string) error
+	ReloadModelRouterTargets(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	// ReloadModelRouterRouting serves a saved router's routing, leaving its
 	// classifiers and targets as they are.
-	ReloadModelRouterRouting(ctx context.Context, id string) error
+	ReloadModelRouterRouting(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	// RemoveModelRouter stops serving a deleted router.
 	RemoveModelRouter(ctx context.Context, id string) error
 	// GetModelRouterStatus reports one router's classifier readiness;
@@ -104,8 +108,8 @@ type complexityStatusResponse struct {
 
 // RoutingHandler manages HTTP requests for routing rules and complexity analyzer config.
 type RoutingHandler struct {
-	configStore    configstore.ConfigStore
-	routingManager RoutingManager
+	configStore configstore.ConfigStore
+	manager     RoutingManager
 }
 
 // NewRoutingHandler creates a routing handler. The manager is required: rules are persisted in
@@ -113,11 +117,11 @@ type RoutingHandler struct {
 // disabled; the routes then answer 503 from RequireConfigStoreMiddleware.
 func NewRoutingHandler(manager RoutingManager, configStore configstore.ConfigStore) (*RoutingHandler, error) {
 	if manager == nil {
-		return nil, fmt.Errorf("routing manager is required")
+		return nil, MissingDependency("routing", "manager")
 	}
 	return &RoutingHandler{
-		routingManager: manager,
-		configStore:    configStore,
+		manager:     manager,
+		configStore: configStore,
 	}, nil
 }
 
@@ -408,7 +412,7 @@ func (h *RoutingHandler) updateComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx
 		return
 	}
 
-	if err := h.routingManager.ValidateComplexityAnalyzerConfig(ctx, normalized); err != nil {
+	if err := h.manager.ValidateComplexityAnalyzerConfig(ctx, normalized); err != nil {
 		// An unreachable routing plugin says nothing about the submitted config, so it
 		// must not be reported as a rejected payload the operator could fix by editing.
 		if errors.Is(err, ErrRoutingPluginUnavailable) {
@@ -425,8 +429,9 @@ func (h *RoutingHandler) updateComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx
 		return
 	}
 	rec := lib.RecordAuditChange(ctx, "complexity_analyzer_config.updated", "complexity_analyzer_config", "complexity_analyzer_config", "Complexity analyzer config", auditComplexityConfig(before), normalized)
-	if err := h.reloadComplexityAnalyzerConfig(ctx, normalized); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload complexity analyzer config in memory: %v, please restart bifrost to sync with the database", err))
+	if err := h.manager.ReloadComplexityAnalyzerConfig(ctx); err != nil {
+		logger.Warn("failed to reload complexity analyzer config: %v", err)
+		SendReloadFailure(ctx, "Complexity analyzer config updated")
 		return
 	}
 	rec.SetAfter(normalized)
@@ -458,8 +463,9 @@ func (h *RoutingHandler) resetComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx)
 		return
 	}
 	rec := lib.RecordAuditChange(ctx, "complexity_analyzer_config.reset", "complexity_analyzer_config", "complexity_analyzer_config", "Complexity analyzer config", auditComplexityConfig(before), restored)
-	if err := h.reloadComplexityAnalyzerConfig(ctx, restored); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload complexity analyzer config in memory: %v, please restart bifrost to sync with the database", err))
+	if err := h.manager.ReloadComplexityAnalyzerConfig(ctx); err != nil {
+		logger.Warn("failed to reload complexity analyzer config: %v", err)
+		SendReloadFailure(ctx, "Complexity analyzer config reset")
 		return
 	}
 	rec.SetAfter(restored)
@@ -474,14 +480,10 @@ func auditComplexityConfig(cfg *complexity.AnalyzerConfig) any {
 	return cfg
 }
 
-func (h *RoutingHandler) reloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error {
-	return h.routingManager.ReloadComplexityAnalyzerConfig(ctx, config)
-}
-
 // getComplexitySemanticStatus returns the non-persisted readiness of semantic
 // complexity routing so configuration clients can distinguish saved from ready.
 func (h *RoutingHandler) getComplexitySemanticStatus(ctx *fasthttp.RequestCtx) {
-	status, err := h.routingManager.GetComplexitySemanticStatus(ctx)
+	status, err := h.manager.GetComplexitySemanticStatus(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, fmt.Sprintf("failed to get semantic complexity status: %v", err))
 		return
@@ -494,7 +496,7 @@ func (h *RoutingHandler) getComplexitySemanticStatus(ctx *fasthttp.RequestCtx) {
 	}
 	// The llm classifier state rides the same endpoint and must not be able to
 	// fail the whole response.
-	if llmStatus, llmErr := h.routingManager.GetComplexityLLMStatus(ctx); llmErr != nil {
+	if llmStatus, llmErr := h.manager.GetComplexityLLMStatus(ctx); llmErr != nil {
 		logger.Warn("failed to get llm complexity status: %v", llmErr)
 	} else {
 		response.LLM = &llmStatus
@@ -506,7 +508,7 @@ func (h *RoutingHandler) getComplexitySemanticStatus(ctx *fasthttp.RequestCtx) {
 // retryComplexitySemanticWarmup restarts a failed semantic warmup without
 // changing the saved analyzer configuration.
 func (h *RoutingHandler) retryComplexitySemanticWarmup(ctx *fasthttp.RequestCtx) {
-	status, retried, err := h.routingManager.RetryComplexitySemanticWarmup(ctx)
+	status, retried, err := h.manager.RetryComplexitySemanticWarmup(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, fmt.Sprintf("failed to retry semantic complexity warmup: %v", err))
 		return
@@ -751,8 +753,9 @@ func (h *RoutingHandler) createRoutingRule(ctx *fasthttp.RequestCtx) {
 
 	lib.RecordAuditChange(ctx, "routing_rule.created", "routing_rule", rule.ID, rule.Name, nil, rule)
 	// Update in-memory store via manager callback
-	if err := h.routingManager.ReloadRoutingRule(ctx, rule.ID); err != nil {
-		SendError(ctx, 500, fmt.Sprintf("Failed to reload routing rule in memory: %v, please restart bifrost to sync with the database", err))
+	if err := h.manager.ReloadRoutingRule(ctx, rule.ID); err != nil {
+		logger.Error("failed to reload routing rule %s after create: %v", rule.ID, err)
+		SendReloadFailure(ctx, "Routing rule created")
 		return
 	}
 	SendJSON(ctx, map[string]interface{}{
@@ -889,8 +892,9 @@ func (h *RoutingHandler) updateRoutingRule(ctx *fasthttp.RequestCtx) {
 
 	lib.RecordAuditChange(ctx, "routing_rule.updated", "routing_rule", rule.ID, rule.Name, before, rule)
 	// Update in-memory store via manager callback
-	if err := h.routingManager.ReloadRoutingRule(ctx, rule.ID); err != nil {
-		SendError(ctx, 500, fmt.Sprintf("Failed to reload routing rule in memory: %v, please restart bifrost to sync with the database", err))
+	if err := h.manager.ReloadRoutingRule(ctx, rule.ID); err != nil {
+		logger.Error("failed to reload routing rule %s after update: %v", rule.ID, err)
+		SendReloadFailure(ctx, "Routing rule updated")
 		return
 	}
 	SendJSON(ctx, map[string]interface{}{
@@ -910,13 +914,9 @@ func (h *RoutingHandler) deleteRoutingRule(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, 404, "Routing rule not found")
 			return
 		}
-		SendError(ctx, 500, fmt.Sprintf("Failed to delete routing rule from database: %v", err))
+		logger.Error("failed to delete routing rule %s: %v", ruleID, err)
+		SendError(ctx, 500, "Failed to delete routing rule from database")
 		return
-	}
-
-	// Remove from in-memory store via manager callback (non-fatal: DB already updated)
-	if err := h.routingManager.RemoveRoutingRule(ctx, ruleID); err != nil {
-		logger.Error("failed to remove routing rule from memory: %v", err)
 	}
 
 	targetName := ruleID
@@ -926,6 +926,11 @@ func (h *RoutingHandler) deleteRoutingRule(ctx *fasthttp.RequestCtx) {
 		before = existing
 	}
 	lib.RecordAuditChange(ctx, "routing_rule.deleted", "routing_rule", ruleID, targetName, before, nil)
+	if err := h.manager.RemoveRoutingRule(ctx, ruleID); err != nil {
+		logger.Error("failed to remove routing rule %s from memory after its delete: %v", ruleID, err)
+		SendReloadFailure(ctx, "Routing rule deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Routing rule deleted successfully",
 	})
@@ -946,7 +951,7 @@ type complexityGenerationsResponse struct {
 // backend holds no phrase text, so without this listing a retired generation is
 // an opaque hash an operator has no safe way to identify.
 func (h *RoutingHandler) listComplexityGenerations(ctx *fasthttp.RequestCtx) {
-	generations, err := h.routingManager.ListComplexityGenerations(ctx)
+	generations, err := h.manager.ListComplexityGenerations(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, fmt.Sprintf("failed to list complexity generations: %v", err))
 		return
@@ -968,7 +973,7 @@ func (h *RoutingHandler) deleteComplexityGeneration(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.routingManager.DeleteComplexityGeneration(ctx, namespace); err != nil {
+	if err := h.manager.DeleteComplexityGeneration(ctx, namespace); err != nil {
 		switch {
 		case errors.Is(err, complexity.ErrGenerationActive):
 			SendError(ctx, fasthttp.StatusConflict, err.Error())

@@ -2803,6 +2803,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				}
 			}
 		}
+		applyBedrockThinkingBlockBinding(bedrockReq.AdditionalModelRequestFields, anthropic.NativeThinkingBlockBinding(ctx))
 		if bifrostReq.Params.Text != nil {
 			if outputConfig := responsesNativeOutputConfig(ctx, caps, bifrostReq.Model, bifrostReq.Params, bedrockReq.Messages); outputConfig != nil {
 				bedrockReq.OutputConfig = outputConfig
@@ -3064,6 +3065,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 		// converter branch has contributed its markers.
 		clampBedrockCachePoints(bedrockReq)
 	}
+	applyBedrockDropBlockRetry(ctx, bedrockReq, bifrostReq.Model)
 
 	return bedrockReq, nil
 }
@@ -4807,7 +4809,16 @@ func createTextMessage(
 // bedrockDocumentContentJSON renders custom document content as the neutral file_content array,
 // [{"text":...,"type":"text"}] with sorted keys, without a fallible marshal step that could drop it.
 func bedrockDocumentContentJSON(parts []BedrockDocumentContentBlock) json.RawMessage {
-	out := append(make([]byte, 0, 32*len(parts)+2), '[')
+	// Each part takes {"text":,"type":"text"} (23 bytes) besides its quoted text; sizing the buffer from
+	// the texts keeps the common case to one allocation.
+	size := 2
+	for _, part := range parts {
+		size += 26
+		if part.Text != nil {
+			size += len(*part.Text)
+		}
+	}
+	out := append(make([]byte, 0, size), '[')
 	for i, part := range parts {
 		if i > 0 {
 			out = append(out, ',')
@@ -6142,7 +6153,21 @@ func bedrockDocumentToFileBlock(doc *BedrockDocumentSource) schemas.ResponsesMes
 				fileDataURL = fmt.Sprintf("data:%s;base64,%s", fileType, fileDataURL)
 			}
 			fileBlock.ResponsesInputMessageContentBlockFile.FileData = &fileDataURL
+		} else if doc.Source.S3Location != nil {
+			fileBlock.ResponsesInputMessageContentBlockFile.FileURL = &doc.Source.S3Location.URI
+		} else if doc.Source.Content != nil {
+			// Custom content: the document given as text blocks.
+			fileBlock.ResponsesInputMessageContentBlockFile.FileContent = bedrockDocumentContentJSON(doc.Source.Content)
 		}
+	}
+	if doc.Citations != nil {
+		// One allocation for the struct and the flag it points to.
+		citations := &struct {
+			schemas.Citations
+			enabled bool
+		}{enabled: doc.Citations.Enabled}
+		citations.Enabled = &citations.enabled
+		fileBlock.Citations = &citations.Citations
 	}
 	return fileBlock
 }

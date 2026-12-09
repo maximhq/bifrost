@@ -38,6 +38,20 @@ retries, `routing_info` and the routing log) is tested in
 here; add no new routing folders. Only a change to how a provider converts the request it
 was routed to, or the response it returns, belongs here.
 
+Relay changes (`/relay/{name}/{path}`, `/api/relays`, `/api/relay-logs`) do not go in
+`provider-harness.json`. Their cases live in the generated relay harness: add an `item({...})`
+to the topic module in `tests/e2e/api/runners/relay-harness/` (or a row to a table in
+`runners/lib/relay-harness.mjs`), follow the folder's existing cases for the request id,
+fixture checks and status tags, and validate with:
+
+```bash
+node tests/e2e/api/runners/build-relay-harness.mjs --out /tmp/relay-harness.json
+node tests/e2e/api/runners/lib/relay-harness.test.mjs
+```
+
+The live command is `make run-relay-harness-test [FOLDER="<folder>"]`. It boots its own
+gateway and the local relay fixture and calls no third party, so it costs nothing.
+
 ## Step 1 - Resolve the reference
 
 The argument may be a PR number, an issue number, or a GitHub URL.
@@ -132,6 +146,10 @@ Conventions (match the existing collection exactly):
   "the field reached the provider and it rejected it" pins) or an exact `[EXPECT-<code>]`
   such as `[EXPECT-422]`. Put the tag in the name of every case that expects a non-200
   reply, or the run fails on the injected "Status code is 200" assertion.
+- **Run-mode tags** (read by the collection-level prerequest script, matched in the request
+  NAME): `[PREVIEW]` runs only with `--env-var include_preview=1`; `[SKIP]` runs only with
+  `--env-var include_skip=1`; `[COMPAT-SKIP]` is skipped when `compat` is set, for rows that
+  assert a value compat may legitimately drop.
 - **Test scripts** (Postman `event[].script.exec`, plain ES5 JavaScript):
   - Never skip any error status code. Do NOT open the script with an early-return
     guard like `if ([401, 403, 429, 500, 502, 503, 504].indexOf(pm.response.code) !== -1) { return; }`

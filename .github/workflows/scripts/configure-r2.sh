@@ -6,7 +6,9 @@ set -euo pipefail
 
 echo "⚙️ Configuring AWS CLI for R2..."
 
-pip install awscli
+# A job that installed a pinned CLI with install-awscli.sh keeps it.
+[[ "${SKIP_AWSCLI_INSTALL:-}" == "true" ]] || pip install --disable-pip-version-check --require-hashes \
+  -r "$(dirname "${BASH_SOURCE[0]}")/../requirements/awscli.txt"
 
 # Clean and trim environment variables (removing any whitespace)
 R2_ENDPOINT="$(echo "$R2_ENDPOINT" | tr -d '[:space:]')"
