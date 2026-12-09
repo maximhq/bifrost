@@ -3798,14 +3798,6 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 
 		// Inline mode: convert to JSONL and upload next to the output location (Bedrock pattern).
 		if inputFileID == "" {
-			resolvedRequests, resolveErr := resolveVertexBatchAudio(ctx, request.Requests, *request.Model)
-			if resolveErr != nil {
-				return nil, resolveErr
-			}
-			jsonlData, err := vertexConvertRequestsToJSONL(ctx, resolvedRequests, *request.Model)
-			if err != nil {
-				return nil, providerUtils.NewBifrostOperationError("failed to convert requests to Vertex JSONL", err)
-			}
 			outBucket, outKey, parseErr := parseGCSURI(outputURI)
 			if parseErr != nil {
 				return nil, providerUtils.NewBifrostOperationError(parseErr.Error(), nil)
@@ -3815,8 +3807,10 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 			plannedInputURI := "gs://" + outBucket + "/" + gcsObjectKey(inputPrefix, inputFilename)
 			// Nothing is written to Cloud Storage for a job that would be refused: the job body,
 			// built the way it is sent (extra_params included) with the input's planned location,
-			// and every generated input line are checked before the upload.
-			if keyListsGCSBuckets(key) {
+			// and every generated input line are checked before the upload. The inline items are
+			// only resolved and converted when the job reads the generated input.
+			bucketsListed := keyListsGCSBuckets(key)
+			if bucketsListed {
 				plannedBody, bodyErr := providerUtils.CheckContextAndGetRequestBody(
 					ctx,
 					request,
@@ -3838,14 +3832,25 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 						return nil, refusal
 					}
 					replacedInput = true
-				} else if refusal := vertexBatchInputLinesRefusal(key, jsonlData); refusal != nil {
-					return nil, refusal
 				}
 			}
 			if replacedInput {
 				// The body is built with the planned URI, which extra_params replace.
 				inputFileID = plannedInputURI
 			} else {
+				resolvedRequests, resolveErr := resolveVertexBatchAudio(ctx, request.Requests, *request.Model)
+				if resolveErr != nil {
+					return nil, resolveErr
+				}
+				jsonlData, err := vertexConvertRequestsToJSONL(ctx, resolvedRequests, *request.Model)
+				if err != nil {
+					return nil, providerUtils.NewBifrostOperationError("failed to convert requests to Vertex JSONL", err)
+				}
+				if bucketsListed {
+					if refusal := vertexBatchInputLinesRefusal(key, jsonlData); refusal != nil {
+						return nil, refusal
+					}
+				}
 				uploadResp, uploadErr := provider.FileUpload(ctx, key, &schemas.BifrostFileUploadRequest{
 					Provider:    schemas.Vertex,
 					File:        jsonlData,

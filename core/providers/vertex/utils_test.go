@@ -4233,12 +4233,20 @@ func TestVertexBatchLocationsFollowTheKeyBucketList(t *testing.T) {
 		// extra_params can point an inline batch at another manifest. The job then reads that
 		// manifest, so it is checked before anything is written, and the generated input,
 		// which the job would never read, is not uploaded.
+		// An inline item the job never reads is not resolved either: its extensionless gs://
+		// audio URL, which has no format to type it, does not fail the batch.
+		untypedAudioItem := schemas.BatchRequestItem{CustomID: "audio", Body: map[string]any{"messages": []any{map[string]any{
+			"role":    "user",
+			"content": []any{map[string]any{"type": "input_audio", "input_audio": map[string]any{"url": "gs://team-files/uploads/clip"}}},
+		}}}}
 		for name, tc := range map[string]struct {
 			manifestFile string
+			item         *schemas.BatchRequestItem
 			wantStatus   int // 0: created
 		}{
 			"a replacement manifest inside the list is checked and nothing is uploaded":              {manifestFile: "gs://team-files/uploads/doc.pdf"},
 			"a replacement manifest that names a file outside the list is refused before any upload": {manifestFile: "gs://other-bucket/doc.pdf", wantStatus: http.StatusForbidden},
+			"a replacement manifest skips resolving inline audio the job never reads":                {manifestFile: "gs://team-files/uploads/doc.pdf", item: &untypedAudioItem},
 		} {
 			t.Run(name, func(t *testing.T) {
 				var uploads, jobCreates, reads atomic.Int32
@@ -4264,8 +4272,12 @@ func TestVertexBatchLocationsFollowTheKeyBucketList(t *testing.T) {
 				ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 
+				item := inlineItem("gs://team-files/uploads/doc.pdf")
+				if tc.item != nil {
+					item = *tc.item
+				}
 				_, bifrostErr := provider.BatchCreate(ctx, key, &schemas.BifrostBatchCreateRequest{
-					Provider: schemas.Vertex, Model: &model, Requests: []schemas.BatchRequestItem{inlineItem("gs://team-files/uploads/doc.pdf")},
+					Provider: schemas.Vertex, Model: &model, Requests: []schemas.BatchRequestItem{item},
 					OutputFolder: &schemas.BatchOutputFolder{URL: "gs://team-files/uploads/out/"},
 					ExtraParams:  map[string]any{"inputConfig": map[string]any{"gcsSource": map[string]any{"uris": []any{"gs://team-files/uploads/replacement.jsonl"}}}},
 				})
