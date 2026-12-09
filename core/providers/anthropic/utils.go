@@ -1826,9 +1826,10 @@ func ThinkingDropBlockRetryNoop(ctx *schemas.BifrostContext, rawBody []byte, pro
 }
 
 // CallerSetThinkingBlockBinding reports whether the caller set thinking.block_binding itself:
-// on a native Anthropic Messages body, in a raw passthrough body, or in a "thinking" extra param.
-func CallerSetThinkingBlockBinding(ctx *schemas.BifrostContext, rawBody []byte, extraThinking interface{}) bool {
-	if NativeThinkingBlockBinding(ctx) != nil {
+// as the neutral reasoning.block_binding, on a native Anthropic Messages body, in a raw
+// passthrough body, or in a "thinking" extra param.
+func CallerSetThinkingBlockBinding(ctx *schemas.BifrostContext, rawBody []byte, neutral *schemas.ReasoningBlockBinding, extraThinking interface{}) bool {
+	if neutral != nil || NativeThinkingBlockBinding(ctx) != nil {
 		return true
 	}
 	if len(rawBody) > 0 && providerUtils.JSONFieldExists(rawBody, "thinking.block_binding") {
