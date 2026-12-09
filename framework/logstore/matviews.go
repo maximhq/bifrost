@@ -1280,6 +1280,7 @@ func canUseMatViewFilters(f SearchFilters) bool {
 		f.MinTokens == nil && f.MaxTokens == nil &&
 		f.MinCost == nil && f.MaxCost == nil &&
 		!f.MissingCostOnly &&
+		!f.SafeguardClassifierOnly &&
 		len(f.CacheHitTypes) == 0 &&
 		len(f.ErrorTypes) == 0 && len(f.ErrorCodes) == 0 && len(f.StatusCodes) == 0 &&
 		len(f.GuardrailOutcomes) == 0 &&

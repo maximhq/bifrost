@@ -2379,6 +2379,30 @@ func seedStoredAdmin(t *testing.T, store configstore.ConfigStore, password strin
 	return hash
 }
 
+// TestAuthChangeClosesEveryDashboardSocket checks a save that changes the dashboard credentials
+// closes every open dashboard socket along with the session flush, and that a save which leaves
+// them alone closes none.
+func TestAuthChangeClosesEveryDashboardSocket(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	seedStoredAdmin(t, store, "Current-Pass-1234!")
+	cfg := newTestOAuth2Config(t, store, configstoreTables.MCPServerAuthModeHeaders, false)
+	sockets := &recordingDashboardSockets{}
+	h := &ConfigHandler{store: cfg, manager: authConfigTestManager{store: store}}
+	h.SetDashboardSockets(sockets)
+
+	unchanged := putConfigCtx(`{"client_config":{"log_retention_days":7}}`)
+	h.updateConfig(unchanged)
+	requireStatus(t, unchanged, fasthttp.StatusOK)
+	require.Zero(t, sockets.closedAll, "a save that leaves the credentials alone keeps sockets open")
+
+	changed := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"Replacement-Pass-5678!"}}`)
+	h.updateConfig(changed)
+	requireStatus(t, changed, fasthttp.StatusOK)
+	require.Equal(t, 1, sockets.closedAll, "a credential change closes every dashboard socket")
+	require.Empty(t, sockets.closedSessions)
+}
+
 func TestCommitPoint_AuthConfigRecordedWhenSessionFlushFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	const newPass = "Replacement-Pass-5678!"

@@ -42,18 +42,22 @@ import (
 // =============================================================================
 
 type BifrostResponsesRequest struct {
-	Provider       ModelProvider        `json:"provider"`
-	Model          string               `json:"model"`
-	Input          []ResponsesMessage   `json:"input,omitempty"`
-	Params         *ResponsesParameters `json:"params,omitempty"`
-	Fallbacks      []Fallback           `json:"fallbacks,omitempty"`
-	RawRequestBody []byte               `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
+	GatewaySafeguardLog    func(func(map[string]string)) `json:"-"` // Transport completion callback for the generation log.
+	GatewaySafeguardReview bool                          `json:"-"` // Strip native fields only on unsupported attempts when gateway review is configured.
+	Provider               ModelProvider                 `json:"provider"`
+	Model                  string                        `json:"model"`
+	Input                  []ResponsesMessage            `json:"input,omitempty"`
+	Params                 *ResponsesParameters          `json:"params,omitempty"`
+	Fallbacks              []Fallback                    `json:"fallbacks,omitempty"`
+	RawRequestBody         []byte                        `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
 
 	// NamespaceToolAliases maps each flattened tool name back to the namespace and
 	// function the caller sent. Core dispatch sets it on the prepared copy when the
 	// target wire does not support namespace tools, and the response path reads it to
 	// restore function_call items. Never serialized; the shared request never has it.
 	NamespaceToolAliases map[string]NamespaceToolAlias `json:"-"`
+	// PlaintextToolArgs is set with NamespaceToolAliases when the wire cannot encrypt tool arguments.
+	PlaintextToolArgs bool `json:"-"`
 
 	// CustomToolNames holds custom tools sent as function tools, for restoring their calls.
 	CustomToolNames map[string]struct{} `json:"-"`
@@ -1668,6 +1672,7 @@ const (
 	ResponsesMessageTypeAdditionalTools      ResponsesMessageType = "additional_tools"
 	ResponsesMessageTypeAdvisorCall          ResponsesMessageType = "advisor_call"         // Anthropic advisor server tool (server_tool_use + advisor_tool_result)
 	ResponsesMessageTypeConfigurationUpdate  ResponsesMessageType = "configuration_update" // OpenAI mid-conversation reasoning effort change
+	ResponsesMessageTypeAgentMessage         ResponsesMessageType = "agent_message"        // Codex multi-agent message between agents: author and recipient, no role
 )
 
 // ResponsesMessage is a union type that can contain different types of input items
@@ -2211,6 +2216,9 @@ type ResponsesMessageContentBlock struct {
 	// simply never read it, so it drops itself on a cross-provider fallback.
 	MediaResolution *MediaResolution `json:"media_resolution,omitempty"`
 
+	// VideoMetadata carries Gemini's per-part Part.videoMetadata (clip range, frame rate) for a video block.
+	VideoMetadata *VideoMetadata `json:"video_metadata,omitempty"`
+
 	// PromptCacheBreakpoint marks an explicit prompt-cache breakpoint on this block (OpenAI gpt-5.6+).
 	PromptCacheBreakpoint *PromptCacheBreakpoint `json:"prompt_cache_breakpoint,omitempty"`
 
@@ -2259,6 +2267,14 @@ type Citations struct {
 type MediaResolution struct {
 	Level     string `json:"level,omitempty"`
 	NumTokens *int32 `json:"num_tokens,omitempty"`
+}
+
+// VideoMetadata clips or resamples an input video block (Gemini). Offsets are protobuf Duration
+// strings such as "60s" or "2.5s", forwarded verbatim; fps is in (0, 24].
+type VideoMetadata struct {
+	FPS         *float64 `json:"fps,omitempty"`
+	StartOffset *string  `json:"start_offset,omitempty"`
+	EndOffset   *string  `json:"end_offset,omitempty"`
 }
 type ResponsesInputMessageContentBlockImage struct {
 	ImageURL *string `json:"image_url,omitempty"`
@@ -2332,6 +2348,8 @@ type ResponsesToolMessage struct {
 	Output    *ResponsesToolMessageOutputStruct `json:"output,omitempty"`
 	Action    *ResponsesToolMessageActionStruct `json:"action,omitempty"`
 	Error     *ResponsesToolMessageError        `json:"error,omitempty"`
+	// EncryptedFunctionArgs is OpenAI's encrypted-arguments list; Codex reads [] as "none encrypted".
+	EncryptedFunctionArgs *[]string `json:"encrypted_function_args,omitempty"`
 	// Caller is the neutral form of Anthropic's "caller" union on server-tool blocks
 	Caller *ResponsesToolCaller `json:"tool_caller,omitempty"`
 	// ToolsetName is the client toolset a member call belongs to ("computer" for

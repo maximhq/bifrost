@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "Классификатор автоматического режима",
 		"title": "Провайдеры",
 		"configuredProviders": "Настроенные провайдеры",
 		"selectProvider": "Выберите провайдера",

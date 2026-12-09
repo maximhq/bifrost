@@ -6435,6 +6435,11 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 		if msg.Type != nil {
 			msgType = *msg.Type
 		}
+		// Codex's roleless agent_message has no Claude equivalent: send it as a user turn, as Gemini does (#10258).
+		agentMessage := msgType == schemas.ResponsesMessageTypeAgentMessage && msg.Role == nil
+		if agentMessage {
+			msgType, msg.Type, msg.Role = schemas.ResponsesMessageTypeMessage, nil, new(schemas.ResponsesInputMessageRoleUser)
+		}
 
 		// Skip trailing assistant messages.
 		if isRequestMessage && i >= trimIndex {

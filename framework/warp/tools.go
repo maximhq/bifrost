@@ -219,6 +219,7 @@ const FilterSchema = `{
     "request_id": {"type": "string", "minLength": 1, "description": "Exact request id."},
     "parent_request_id": {"type": "string", "minLength": 1, "description": "Requests spawned by this request, e.g. the fallback attempts of one call."},
     "missing_cost_only": {"type": "boolean", "description": "Only successful requests whose cost could not be computed."},
+    "safeguard_classifier_only": {"type": "boolean", "description": "Only the classifier calls Bifrost made to review agent tool calls (safeguard stage 1 and stage 2), not the requests they reviewed."},
     "error_types": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "The provider's error classification on failed requests, e.g. invalid_request_error, overloaded_error - the ids a query_usage_by error_type ranking returns. This is how to fetch the rows behind one row of that ranking."},
     "error_codes": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "The provider's finer-grained error code, e.g. context_length_exceeded. Many providers leave it empty - prefer error_types or status_codes unless an error_code ranking shows values. overloaded_error and rate_limit_error are error types - put them in error_types, never here."},
     "status_codes": {"type": "array", "items": {"type": "integer", "minimum": 100, "maximum": 599}, "minItems": 1, "maxItems": 50, "description": "HTTP status the failure came back with, e.g. 400, 429, 529. Populated on every failed request."},
@@ -276,7 +277,7 @@ func parseFiltersWithLookback(raw map[string]any, now time.Time, lookback time.D
 		"routing_rule_ids": true, "routing_engine_used": true, "selected_key_ids": true, "aliases": true,
 		"model_router_ids": true, "complexity_tiers": true, "complexity_mechanisms": true, "tool_call_names": true, "user_agents": true,
 		"metadata_filters": true, "session_id": true, "request_id": true, "parent_request_id": true,
-		"missing_cost_only": true, "agent_names": true, "agent_correlation_id": true,
+		"missing_cost_only": true, "safeguard_classifier_only": true, "agent_names": true, "agent_correlation_id": true,
 	}
 	unknown := []string{}
 	for key := range raw {
@@ -387,6 +388,13 @@ func parseFiltersWithLookback(raw map[string]any, now time.Time, lookback time.D
 			return nil, fmt.Errorf("missing_cost_only must be true or false")
 		}
 		filters.MissingCostOnly = flag
+	}
+	if value, present := raw["safeguard_classifier_only"]; present {
+		flag, ok := value.(bool)
+		if !ok {
+			return nil, fmt.Errorf("safeguard_classifier_only must be true or false")
+		}
+		filters.SafeguardClassifierOnly = flag
 	}
 	metadata, err := metadataFiltersField(raw)
 	if err != nil {

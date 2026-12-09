@@ -933,6 +933,17 @@ type BifrostRequest struct {
 	PassthroughRequest           *BifrostPassthroughRequest
 }
 
+// SafeguardStage identifies a classifier child request regardless of its inference API.
+func (br *BifrostRequest) SafeguardStage() int {
+	if br.ChatRequest != nil {
+		return br.ChatRequest.SafeguardStage
+	}
+	if br.DecisionRequest != nil {
+		return br.DecisionRequest.SafeguardStage
+	}
+	return 0
+}
+
 // GetRequestFields returns the provider, model, and fallbacks from the request.
 func (br *BifrostRequest) GetRequestFields() (provider ModelProvider, model string, fallbacks []Fallback) {
 	switch {
