@@ -15,7 +15,8 @@
 
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { readReport } from "./lib/read-report.mjs";
-import { buildHaystack, declaredProviderOf } from "./lib/haystack.mjs";
+import { buildHaystack, declaredProviderOf, taggedProviderOf } from "./lib/haystack.mjs";
+import { isExpectedStatus } from "./lib/expected-status.mjs";
 import { walkRequests, buildProducerIndex, chainedDependencies, scriptDependencies } from "./lib/chained-vars.mjs";
 import { retryableNames } from "./lib/rate-limit-retry.mjs";
 import {
@@ -329,6 +330,9 @@ const sdkRouteProviderOf = (item, ancestorNames) => {
 // rather than the global is what keeps the planner's cells identical to the shards' own selection.
 const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (!provider) return true;
+  // A [PROVIDER:x] tag on the row or a folder decides outright, before any keyword can claim it.
+  const tagged = taggedProviderOf(item, ancestorNames);
+  if (tagged) return tagged === provider;
   // A request that names a known provider in a "provider" form field belongs to that provider
   // only. Its URL can match another provider's route keyword (an Azure upload posts to
   // /openai/v1/files), and that keyword must not pull it into the other partition.
@@ -504,8 +508,14 @@ const itemMatchesRerunFailed = (item) => {
     failedNames = new Set();
     for (const e of r.run?.executions || []) {
       const code = e.response?.code ?? 0;
-      const failed = (e.assertions || []).some((a) => !!a.error) || code === 0 || code >= 400 || !e.response;
+      // A row tagged [EXPECT-<status>] that got that status passed; only its assertions can fail it.
+      const failed = (e.assertions || []).some((a) => !!a.error) || code === 0 || (code >= 400 && !isExpectedStatus(e.item?.name, code)) || !e.response;
       if (failed && e.item?.name) failedNames.add(e.item.name);
+    }
+    // Newman records script errors (a JSONError outside pm.test) only in run.failures, so an expected
+    // status with a passing status assertion can still have failed there.
+    for (const f of r.run?.failures || []) {
+      if (f.source?.name) failedNames.add(f.source.name);
     }
     console.error(`[filter-collection] rerun-failed: ${failedNames.size} failed item(s) from prior run`);
   }
