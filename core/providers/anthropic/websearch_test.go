@@ -3,6 +3,7 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -715,6 +716,95 @@ func TestWebSearch_TrailingThinkingKeptOnResponse(t *testing.T) {
 				t.Fatalf("/anthropic/v1/messages response content\n got: %s\nwant: %s", got, tc.want)
 			}
 		})
+	}
+}
+
+// ptcThinkingTurn is a real claude-opus-5-5 turn (web_search_20260209 + web_fetch_20260209
+// with adaptive thinking), with signatures, encrypted content and code trimmed: thinking
+// runs sit between programmatic (code-execution-spawned) searches and fetches, as Anthropic
+// returns them. Bifrost used to hoist every thinking block to the front of this turn, on
+// the non-streaming response and on replay, which Anthropic rejects with "thinking blocks
+// in the latest assistant message cannot be modified" (#9156).
+const ptcThinkingTurn = `[{"type":"thinking","thinking":"","signature":"CAQS2wUKEAgUGAI4AUIIdGhp"},
+{"type":"server_tool_use","id":"srvtoolu_016wh5ET1VAfvzFrjRzRqczW","name":"code_execution","input":{"code":"r = await web_search({\"query\": \"Monzo Bank Limited Companies"},"caller":{"type":"direct"}},
+{"type":"server_tool_use","id":"srvtoolu_011DgX34zbDQQK37J7tNTKkA","name":"web_search","input":{"query":"Monzo Bank Limited Companies House officers 09446231"},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_016wh5ET1VAfvzFrjRzRqczW"}},
+{"type":"web_search_tool_result","tool_use_id":"srvtoolu_011DgX34zbDQQK37J7tNTKkA","content":[{"type":"web_search_result","title":"MONZO BANK LIMITED people - Find and update company information - GOV.UK","url":"https://company-information.service.gov.uk/company/09446231/officers","encrypted_content":"ErsMCioIFhgCIiQx"}],"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_016wh5ET1VAfvzFrjRzRqczW"}},
+{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_016wh5ET1VAfvzFrjRzRqczW","content":{"type":"encrypted_code_execution_result","encrypted_stdout":"Eo4BCioIFhgCIiQx","stderr":"Traceback (most recent call last):\nTypeError: string indices must be integers, not 'str'\n","return_code":1,"content":[]}},
+{"type":"server_tool_use","id":"srvtoolu_0165qHm8usLVLCqLdXNrzDKd","name":"code_execution","input":{"code":"import json\nr = await web_search({\"query\": \"Monzo Bank Limit"},"caller":{"type":"direct"}},
+{"type":"server_tool_use","id":"srvtoolu_011U1zRMs3XzVpfMqE5rQq1Y","name":"web_search","input":{"query":"Monzo Bank Limited Companies House officers 09446231"},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_0165qHm8usLVLCqLdXNrzDKd"}},
+{"type":"web_search_tool_result","tool_use_id":"srvtoolu_011U1zRMs3XzVpfMqE5rQq1Y","content":[{"type":"web_search_result","title":"MONZO BANK LIMITED people - Find and update company information - GOV.UK","url":"https://company-information.service.gov.uk/company/09446231/officers","encrypted_content":"ErsMCioIFhgCIiQx"}],"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_0165qHm8usLVLCqLdXNrzDKd"}},
+{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_0165qHm8usLVLCqLdXNrzDKd","content":{"type":"encrypted_code_execution_result","encrypted_stdout":"EtcYCioIFhgCIiQx","stderr":"","return_code":0,"content":[]}},
+{"type":"thinking","thinking":"","signature":"CAQSqwYKEAgUGAI4AUIIdGhp"},
+{"type":"server_tool_use","id":"srvtoolu_01Wq9oJWk8ci5Ke6E5F7owCa","name":"code_execution","input":{"code":"f = await web_fetch({\"url\":\"https://company-information.serv"},"caller":{"type":"direct"}},
+{"type":"server_tool_use","id":"srvtoolu_01FbGANR2PEvnPV3GLY5xUkr","name":"web_fetch","input":{"url":"https://company-information.service.gov.uk/company/09446231/officers"},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_01Wq9oJWk8ci5Ke6E5F7owCa"}},
+{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_01FbGANR2PEvnPV3GLY5xUkr","content":{"type":"web_fetch_tool_result_error","error_code":"url_not_allowed"},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_01Wq9oJWk8ci5Ke6E5F7owCa"}},
+{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01Wq9oJWk8ci5Ke6E5F7owCa","content":{"type":"code_execution_result","stdout":"{'type': 'web_fetch_tool_result_error', 'error_code': 'url_not_allowed'}\n","stderr":"","return_code":0,"content":[],"abort_reason":null}},
+{"type":"text","text":"Let me get the full list of current officers from the registry page."},
+{"type":"thinking","thinking":"","signature":"CAQSwAkKEAgUGAI4AUIIdGhp"},
+{"type":"text","text":"Monzo was founded in London in 2015 by five people."}]`
+
+// thinkingSegments collapses a turn to its thinking blocks (by signature) and, between
+// them, the blocks produced there, sorted. A thinking block's signature binds to the
+// content before it, so each one must keep the same blocks before it; the order of the
+// blocks of one programmatic call between two thinking runs is not compared, since the
+// converter rebuilds a nested call next to its code_execution pair and Anthropic accepts that.
+func thinkingSegments(blocks []AnthropicContentBlock) []string {
+	var out, segment []string
+	flush := func() {
+		if len(segment) > 0 {
+			sort.Strings(segment)
+			out = append(out, strings.Join(segment, " "))
+			segment = nil
+		}
+	}
+	for _, b := range blocks {
+		switch {
+		case b.Type == AnthropicContentBlockTypeThinking && b.Signature != nil:
+			flush()
+			out = append(out, "thinking:"+*b.Signature)
+		case b.ID != nil:
+			segment = append(segment, string(b.Type)+":"+*b.ID)
+		case b.ToolUseID != nil:
+			segment = append(segment, string(b.Type)+":"+*b.ToolUseID)
+		default:
+			segment = append(segment, string(b.Type))
+		}
+	}
+	flush()
+	return out
+}
+
+// A non-streaming response with thinking between programmatic searches and fetches keeps
+// each thinking block after the content it followed on /anthropic/v1/messages.
+func TestWebSearch_ProgrammaticThinkingKeepsOrderOnResponse(t *testing.T) {
+	var want []AnthropicContentBlock
+	if err := json.Unmarshal([]byte(ptcThinkingTurn), &want); err != nil {
+		t.Fatalf("unmarshal turn: %v", err)
+	}
+	var resp AnthropicMessageResponse
+	if err := json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-opus-5-5",
+"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":10},"content":`+ptcThinkingTurn+`}`), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	back := ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx))
+	if got, want := strings.Join(thinkingSegments(back.Content), "\n"), strings.Join(thinkingSegments(want), "\n"); got != want {
+		t.Fatalf("/anthropic/v1/messages response moved a thinking block\n got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// The same turn replayed as the assistant message of the next request (what a client that
+// streamed it sends back) leaves with each thinking block after the content it followed.
+func TestWebSearch_ProgrammaticThinkingKeepsOrderOnRequestRoundTrip(t *testing.T) {
+	var want []AnthropicContentBlock
+	if err := json.Unmarshal([]byte(ptcThinkingTurn), &want); err != nil {
+		t.Fatalf("unmarshal turn: %v", err)
+	}
+	_, blocks := webSearchRequestRoundTrip(t, webSearchTurnBody("claude-opus-5-5", ptcThinkingTurn,
+		`{"role":"user","content":"And when did they start?"}`))
+	if got, want := strings.Join(thinkingSegments(blocks), "\n"), strings.Join(thinkingSegments(want), "\n"); got != want {
+		t.Fatalf("replayed turn moved a thinking block\n got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
