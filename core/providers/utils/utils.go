@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -189,6 +190,44 @@ func ExtractReasoningItemID(payload string) (id *string, rest string, ok bool) {
 		return nil, payload, false
 	}
 	return &extracted, remaining, true
+}
+
+// ConverseRedactedThinkingTag marks a Claude redacted-thinking blob that Bedrock
+// Converse returned as reasoningContent.redactedContent, wherever Bifrost carries it
+// in a field that has no block type: a Responses reasoning item's encrypted_content,
+// a Chat reasoning detail's data, an Anthropic redacted_thinking block's data. The
+// same fields carry Claude's ordinary reasoning signature, and Claude accepts each
+// token only in its own block type, so without the tag a replay sends the blob back
+// as a signature and the upstream rejects it. What follows the tag is AWS's blob
+// byte for byte: Anthropic's redacted_thinking data, base64-encoded once.
+const ConverseRedactedThinkingTag = "bifrost:converse_redacted:v1:"
+
+// TagConverseRedactedThinking marks blob, a Converse redactedContent value, as
+// redacted thinking.
+func TagConverseRedactedThinking(blob string) string {
+	return ConverseRedactedThinkingTag + blob
+}
+
+// ConverseRedactedThinkingBlob returns the Converse redactedContent blob a tagged
+// value carries, and false for an untagged value.
+func ConverseRedactedThinkingBlob(value string) (string, bool) {
+	return strings.CutPrefix(value, ConverseRedactedThinkingTag)
+}
+
+// AnthropicRedactedThinkingData returns the redacted_thinking data a tagged value
+// carries: the Converse blob decoded once, which is how InvokeModel and Anthropic's
+// API spell the same block. It returns false for an untagged value, and for a blob
+// that is not base64, which the caller sends as it is.
+func AnthropicRedactedThinkingData(value string) (string, bool) {
+	blob, ok := ConverseRedactedThinkingBlob(value)
+	if !ok {
+		return value, false
+	}
+	data, err := base64.StdEncoding.DecodeString(blob)
+	if err != nil {
+		return value, false
+	}
+	return string(data), true
 }
 
 // sortedAPI is a sonic encoder/decoder that sorts map keys during marshaling.

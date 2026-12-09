@@ -2282,9 +2282,9 @@ func TestBedrockToBifrostResponseConversion(t *testing.T) {
 			var err error
 			if tt.input == nil {
 				var bedrockResp *bedrock.BedrockConverseResponse
-				actual, err = bedrockResp.ToBifrostResponsesResponse(ctx)
+				actual, err = bedrockResp.ToBifrostResponsesResponse(ctx, "")
 			} else {
-				actual, err = tt.input.ToBifrostResponsesResponse(ctx)
+				actual, err = tt.input.ToBifrostResponsesResponse(ctx, "")
 			}
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -2480,7 +2480,7 @@ func TestBedrockToBifrostResponse_TraceStoredInProviderExtraFields(t *testing.T)
 		},
 	}
 
-	bifrostResp, err := input.ToBifrostResponsesResponse(ctx)
+	bifrostResp, err := input.ToBifrostResponsesResponse(ctx, "")
 	require.NoError(t, err)
 	require.NotNil(t, bifrostResp)
 
@@ -2647,7 +2647,7 @@ func TestContentFilterMapsToIncomplete(t *testing.T) {
 				StopReason: tc.bedrockStop,
 			}
 
-			bifrostResp, err := original.ToBifrostResponsesResponse(ctx)
+			bifrostResp, err := original.ToBifrostResponsesResponse(ctx, "")
 			require.NoError(t, err)
 			require.NotNil(t, bifrostResp.Status, "status must be set, not left to default to completed")
 			assert.Equal(t, schemas.ResponsesResponseStatusIncomplete, *bifrostResp.Status)
@@ -2688,7 +2688,7 @@ func TestGuardrailTraceResponseRoundTrip(t *testing.T) {
 			},
 		}
 
-		bifrostResp, err := original.ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := original.ToBifrostResponsesResponse(ctx, "")
 		require.NoError(t, err)
 		require.NotNil(t, bifrostResp.ProviderExtraFields)
 		_, hasTrace := bifrostResp.ProviderExtraFields["trace"]
@@ -2720,7 +2720,7 @@ func TestGuardrailTraceResponseRoundTrip(t *testing.T) {
 			},
 		}
 
-		bifrostResp, err := original.ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := original.ToBifrostResponsesResponse(ctx, "")
 		require.NoError(t, err)
 		require.NotNil(t, bifrostResp.ProviderExtraFields)
 
@@ -2781,7 +2781,7 @@ func TestConverseResponseStopSequenceRoundTrip(t *testing.T) {
 
 	t.Run("BedrockUpstream_StopSequenceAndFields", func(t *testing.T) {
 		fields := json.RawMessage(`{"stop_sequence":"three"}`)
-		bifrostResp, err := converseStopSequenceResponse("stop_sequence", fields).ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := converseStopSequenceResponse("stop_sequence", fields).ToBifrostResponsesResponse(ctx, "")
 		require.NoError(t, err)
 		require.NotNil(t, bifrostResp.StopReason)
 		assert.Equal(t, "stop", *bifrostResp.StopReason)
@@ -2795,7 +2795,7 @@ func TestConverseResponseStopSequenceRoundTrip(t *testing.T) {
 	})
 
 	t.Run("BedrockUpstream_StopSequenceWithoutFields", func(t *testing.T) {
-		bifrostResp, err := converseStopSequenceResponse("stop_sequence", nil).ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := converseStopSequenceResponse("stop_sequence", nil).ToBifrostResponsesResponse(ctx, "")
 		require.NoError(t, err)
 		assert.Nil(t, bifrostResp.StopSequence, "no matched sequence is invented when Bedrock did not report one")
 
@@ -2806,7 +2806,7 @@ func TestConverseResponseStopSequenceRoundTrip(t *testing.T) {
 	})
 
 	t.Run("BedrockUpstream_JSONDecodedProviderExtraFields", func(t *testing.T) {
-		bifrostResp, err := converseStopSequenceResponse("stop_sequence", json.RawMessage(`{"stop_sequence":"three"}`)).ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := converseStopSequenceResponse("stop_sequence", json.RawMessage(`{"stop_sequence":"three"}`)).ToBifrostResponsesResponse(ctx, "")
 		require.NoError(t, err)
 		raw, err := json.Marshal(bifrostResp)
 		require.NoError(t, err)
@@ -2820,7 +2820,7 @@ func TestConverseResponseStopSequenceRoundTrip(t *testing.T) {
 	})
 
 	t.Run("BedrockUpstream_EndTurnKeepsProviderExtraFieldsNil", func(t *testing.T) {
-		bifrostResp, err := converseStopSequenceResponse("end_turn", nil).ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := converseStopSequenceResponse("end_turn", nil).ToBifrostResponsesResponse(ctx, "")
 		require.NoError(t, err)
 		assert.Nil(t, bifrostResp.ProviderExtraFields, "a round-trippable stop reason adds nothing to the response")
 
@@ -2854,7 +2854,7 @@ func BenchmarkConverseResponseRoundTripEndTurn(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		bifrostResp, err := upstream.ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := upstream.ToBifrostResponsesResponse(ctx, "")
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -5630,7 +5630,7 @@ func TestBedrockStopReasonMappingResponsesPath(t *testing.T) {
 				},
 			}
 
-			bifrostResp, err := response.ToBifrostResponsesResponse(ctx)
+			bifrostResp, err := response.ToBifrostResponsesResponse(ctx, "")
 			require.NoError(t, err)
 			require.NotNil(t, bifrostResp)
 			require.NotNil(t, bifrostResp.StopReason, "StopReason should be set")
@@ -6102,7 +6102,7 @@ func TestDocumentFormatResponsesPathRoundTrip(t *testing.T) {
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
 			// Inbound: Bedrock -> Bifrost responses messages
-			bifrostMessages := bedrock.ConvertBedrockMessagesToBifrostMessages(ctx, bedrockMessages, nil, false)
+			bifrostMessages := bedrock.ConvertBedrockMessagesToBifrostMessages(ctx, "", bedrockMessages, nil, false)
 			require.NotEmpty(t, bifrostMessages, "expected at least one Bifrost message")
 
 			// Outbound: Bifrost responses messages -> Bedrock
@@ -6916,7 +6916,7 @@ func TestBedrockToBifrostResponsesResponse_RestoresAliasedToolName(t *testing.T)
 		},
 	}
 
-	converted, err := response.ToBifrostResponsesResponse(ctx)
+	converted, err := response.ToBifrostResponsesResponse(ctx, "")
 	require.NoError(t, err)
 	require.Len(t, converted.Output, 1)
 	require.NotNil(t, converted.Output[0].ResponsesToolMessage)
@@ -7061,7 +7061,7 @@ func TestBedrockToBifrostResponsesResponse_StructuredOutput_FinishReasonStop(t *
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyStructuredOutputToolName, soToolName)
 
-	result, err := response.ToBifrostResponsesResponse(ctx)
+	result, err := response.ToBifrostResponsesResponse(ctx, "")
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.NotNil(t, result.StopReason)
@@ -7103,7 +7103,7 @@ func TestBedrockToBifrostResponsesResponse_StructuredOutput_MixedWithRealTools(t
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyStructuredOutputToolName, soToolName)
 
-	result, err := response.ToBifrostResponsesResponse(ctx)
+	result, err := response.ToBifrostResponsesResponse(ctx, "")
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.NotNil(t, result.StopReason)

@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"encoding/base64"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -151,5 +152,49 @@ func TestExtractReasoningItemID_MalformedMarkerFallsThrough(t *testing.T) {
 	}
 	if gotPayload != payload {
 		t.Errorf("ExtractReasoningItemID(%q) payload = %q, want unchanged", payload, gotPayload)
+	}
+}
+
+// Converse returns Claude's redacted thinking as redactedContent, which is Anthropic's
+// redacted_thinking data base64-encoded once (both forms checked live, December 2026).
+// The tag must round-trip the blob byte for byte, decode it to exactly the data InvokeModel
+// and Anthropic's API take, and leave every untagged value alone: signatures, Anthropic's
+// own redacted data and other providers' tokens pass through these helpers unchanged.
+func TestConverseRedactedThinkingTag(t *testing.T) {
+	data := "EtADCnwIFBgCKkDredactedThinkingPayload+/="
+	blob := base64.StdEncoding.EncodeToString([]byte(data))
+
+	tagged := TagConverseRedactedThinking(blob)
+	if tagged != ConverseRedactedThinkingTag+blob {
+		t.Fatalf("TagConverseRedactedThinking(%q) = %q", blob, tagged)
+	}
+	if got, ok := ConverseRedactedThinkingBlob(tagged); !ok || got != blob {
+		t.Errorf("ConverseRedactedThinkingBlob(tagged) = %q, %v; want the blob unchanged", got, ok)
+	}
+	if got, ok := AnthropicRedactedThinkingData(tagged); !ok || got != data {
+		t.Errorf("AnthropicRedactedThinkingData(tagged) = %q, %v; want %q", got, ok, data)
+	}
+
+	for _, untagged := range []string{
+		"",
+		blob,                                   // a Converse blob nobody tagged (OpenAI and xAI on Bedrock)
+		data,                                   // Anthropic's own redacted data
+		"CAQSyQUKEggUEAEYAjgBQgh0aGlua2luZxIM", // a Claude signature
+		"gAAAAABo_openai_encrypted_reasoning",  // an OpenAI token
+		EmbedReasoningItemID(new("rs_1"), tagged), // the tag only counts at offset zero
+	} {
+		if got, ok := ConverseRedactedThinkingBlob(untagged); ok || got != untagged {
+			t.Errorf("ConverseRedactedThinkingBlob(%q) = %q, %v; want it untouched", untagged, got, ok)
+		}
+		if got, ok := AnthropicRedactedThinkingData(untagged); ok || got != untagged {
+			t.Errorf("AnthropicRedactedThinkingData(%q) = %q, %v; want it untouched", untagged, got, ok)
+		}
+	}
+
+	// A tagged value whose blob is not base64 cannot be decoded: it goes out as it is
+	// and the upstream's rejection triggers the usual strip-and-retry.
+	bad := TagConverseRedactedThinking("not base64!")
+	if got, ok := AnthropicRedactedThinkingData(bad); ok || got != bad {
+		t.Errorf("AnthropicRedactedThinkingData(%q) = %q, %v; want it untouched", bad, got, ok)
 	}
 }

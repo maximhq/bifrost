@@ -2,9 +2,11 @@ package anthropic
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"testing"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -295,5 +297,39 @@ func TestToBifrostChatCompletionStream_MixedReasoningBlocksKeepDistinctIndices(t
 	}).ToBifrostChatCompletionStream(ctx, "", state)
 	if got := detailIndexes(resp); len(got) != 1 || got[0] != 2 {
 		t.Errorf("redacted block 2: detail indices = %v, want [2]", got)
+	}
+}
+
+// A reasoning.encrypted detail tagged as Bedrock Converse redacted thinking is decoded to
+// the data Anthropic takes, so a Chat conversation that moves from Converse to
+// InvokeModel or Anthropic's API keeps its redacted reasoning.
+func TestToAnthropicChatRequest_DecodesConverseRedactedThinking(t *testing.T) {
+	data := "EtADCnwIFBgCKkDredactedThinkingPayload+/="
+	tagged := providerUtils.TagConverseRedactedThinking(base64.StdEncoding.EncodeToString([]byte(data)))
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	result, err := ToAnthropicChatRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: schemas.Anthropic,
+		Model:    "claude-sonnet-4-6",
+		Input: []schemas.ChatMessage{
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}},
+			{
+				Role:    schemas.ChatMessageRoleAssistant,
+				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hi")},
+				ChatAssistantMessage: &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{
+					{Index: 0, Type: schemas.BifrostReasoningDetailsTypeEncrypted, Data: &tagged},
+				}},
+			},
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("again")}},
+		},
+		Params: &schemas.ChatParameters{MaxCompletionTokens: schemas.Ptr(2048), Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr("high")}},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	blocks := result.Messages[1].Content.ContentBlocks
+	if len(blocks) == 0 || blocks[0].Type != AnthropicContentBlockTypeRedactedThinking || blocks[0].Data == nil || *blocks[0].Data != data {
+		raw, _ := json.Marshal(result.Messages[1])
+		t.Fatalf("assistant turn = %s, want redacted_thinking data %q first", raw, data)
 	}
 }

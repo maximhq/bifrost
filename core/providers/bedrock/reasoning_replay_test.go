@@ -2,9 +2,12 @@ package bedrock
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"testing"
 
 	"github.com/bytedance/sonic"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -780,4 +783,366 @@ func TestRedactedShapeReplaysSignedReasoningText(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, sig, gjson.GetBytes(raw, "content.0.reasoningContent.reasoningText.signature").String(), "%s", raw)
 	})
+}
+
+// Claude's redacted thinking as AWS returns it (shapes checked live, December 2026):
+// InvokeModel's redacted_thinking.data, and Converse's redactedContent, which is the
+// same data base64-encoded once. Claude accepts each token only in its own block type:
+// a redacted blob sent back as reasoningText.signature is a 400 "Invalid signature in
+// thinking block", which Bifrost used to answer with strip-and-retry on every turn.
+const (
+	claudeConverseModel = "global.anthropic.claude-sonnet-5-5"
+	claudeRedactedData1 = "EtADCnwIFBgCKkDfirstRedactedThinkingPayload+/="
+	claudeRedactedData2 = "Eu4CCnwIFBgCKkDsecondRedactedThinkingPayload=="
+	claudeThinkingSig   = "CAQSyQUKEggUEAEYAjgBQgh0aGlua2luZxIMsignature"
+)
+
+var (
+	claudeRedactedBlob1 = base64.StdEncoding.EncodeToString([]byte(claudeRedactedData1))
+	claudeRedactedBlob2 = base64.StdEncoding.EncodeToString([]byte(claudeRedactedData2))
+)
+
+// claudeRedactedTurn is a Converse assistant turn mixing redacted and signed thinking,
+// in the order Claude produced it.
+func claudeRedactedTurn() []BedrockContentBlock {
+	return []BedrockContentBlock{
+		{ReasoningContent: &BedrockReasoningContent{RedactedContent: new(claudeRedactedBlob1)}},
+		{ReasoningContent: &BedrockReasoningContent{ReasoningText: &BedrockReasoningContentText{Text: new(""), Signature: new(claudeThinkingSig)}}},
+		{ReasoningContent: &BedrockReasoningContent{RedactedContent: new(claudeRedactedBlob2)}},
+		{Text: new("Hi")},
+	}
+}
+
+// streamClaudeRedactedTurn feeds claudeRedactedTurn through the Converse stream converter
+// and returns the items of its output_item.done events, as a streaming client keeps them.
+func streamClaudeRedactedTurn(t *testing.T, model string) []schemas.ResponsesMessage {
+	t.Helper()
+	state := NewBedrockResponsesStreamState()
+	state.Model = &model
+	var done []schemas.ResponsesMessage
+	seq := 0
+	emit := func(chunk *BedrockStreamEvent) {
+		responses, bErr, _ := chunk.ToBifrostResponsesStream(seq, state)
+		require.Nil(t, bErr)
+		for _, r := range responses {
+			if r.Type == schemas.ResponsesStreamResponseTypeOutputItemDone && r.Item != nil {
+				done = append(done, *r.Item)
+			}
+		}
+		seq += len(responses)
+	}
+	emit(&BedrockStreamEvent{Role: new("assistant")})
+	for i, block := range claudeRedactedTurn() {
+		delta := &BedrockContentBlockDelta{Text: block.Text}
+		if rc := block.ReasoningContent; rc != nil {
+			delta = &BedrockContentBlockDelta{ReasoningContent: &BedrockReasoningContentText{RedactedContent: rc.RedactedContent}}
+			if rc.ReasoningText != nil {
+				delta.ReasoningContent = &BedrockReasoningContentText{Signature: rc.ReasoningText.Signature}
+			}
+		}
+		emit(&BedrockStreamEvent{ContentBlockIndex: new(i), Delta: delta})
+		emit(&BedrockStreamEvent{ContentBlockIndex: new(i), ContentBlockStop: true})
+	}
+	emit(&BedrockStreamEvent{StopReason: new("end_turn")})
+	for _, r := range FinalizeBedrockStream(state, seq, &schemas.ResponsesResponseUsage{}, nil) {
+		if r.Type == schemas.ResponsesStreamResponseTypeOutputItemDone && r.Item != nil {
+			done = append(done, *r.Item)
+		}
+	}
+	return done
+}
+
+// replayToConverse sends output back as a client would on the next turn: serialised,
+// decoded, and placed between two user turns. It returns the assistant turn's blocks.
+func replayToConverse(t *testing.T, model string, output []schemas.ResponsesMessage) gjson.Result {
+	t.Helper()
+	raw, err := sonic.Marshal(output)
+	require.NoError(t, err)
+	var echoed []schemas.ResponsesMessage
+	require.NoError(t, json.Unmarshal(raw, &echoed))
+	user := func(text string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: new(text)}}
+	}
+	input := append(append([]schemas.ResponsesMessage{user("hi")}, echoed...), user("again"))
+	messages, _, err := ConvertBifrostMessagesToBedrockMessages(context.Background(), model, input, false)
+	require.NoError(t, err)
+	wire, err := sonic.Marshal(messages)
+	require.NoError(t, err)
+	return gjson.GetBytes(wire, "1.content")
+}
+
+// requireClaudeTurnReplayed asserts the assistant turn reached Converse exactly as AWS
+// produced it: each redacted blob back in redactedContent, in place, never as a signature.
+func requireClaudeTurnReplayed(t *testing.T, content gjson.Result, withSignature bool) {
+	t.Helper()
+	want := []string{claudeRedactedBlob1, claudeThinkingSig, claudeRedactedBlob2, "Hi"}
+	if !withSignature {
+		want = []string{claudeRedactedBlob1, claudeRedactedBlob2, "Hi"}
+	}
+	blocks := content.Array()
+	require.Len(t, blocks, len(want), "assistant turn: %s", content.Raw)
+	for i, w := range want {
+		switch b := blocks[i]; {
+		case w == "Hi":
+			require.Equal(t, w, b.Get("text").String(), "block %d: %s", i, b.Raw)
+		case w == claudeThinkingSig:
+			require.Equal(t, w, b.Get("reasoningContent.reasoningText.signature").String(), "block %d: %s", i, b.Raw)
+			require.True(t, b.Get("reasoningContent.reasoningText.text").Exists(), "block %d: %s", i, b.Raw)
+		default:
+			require.Equal(t, w, b.Get("reasoningContent.redactedContent").String(), "block %d must be AWS's blob: %s", i, b.Raw)
+			require.False(t, b.Get("reasoningContent.reasoningText").Exists(), "block %d sent as a signature: %s", i, b.Raw)
+		}
+	}
+}
+
+func TestConverseRedactedThinkingReplaysAsRedactedContent(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	t.Run("non-streaming turn replays every block in place", func(t *testing.T) {
+		resp := &BedrockConverseResponse{Output: &BedrockConverseOutput{Message: &BedrockMessage{
+			Role: BedrockMessageRoleAssistant, Content: claudeRedactedTurn(),
+		}}}
+		out, err := resp.ToBifrostResponsesResponse(ctx, claudeConverseModel)
+		require.NoError(t, err)
+		require.Len(t, out.Output, 4, "one reasoning item per thinking block, then the message")
+		require.Equal(t, providerUtils.TagConverseRedactedThinking(claudeRedactedBlob1), *out.Output[0].ResponsesReasoning.EncryptedContent)
+		require.Nil(t, out.Output[1].ResponsesReasoning.EncryptedContent, "the signature stays on its content block")
+		require.Equal(t, claudeThinkingSig, *out.Output[1].Content.ContentBlocks[0].Signature)
+		require.Equal(t, providerUtils.TagConverseRedactedThinking(claudeRedactedBlob2), *out.Output[2].ResponsesReasoning.EncryptedContent)
+		ids := map[string]bool{}
+		for _, item := range out.Output[:3] {
+			require.NotNil(t, item.ID)
+			require.False(t, ids[*item.ID], "duplicate reasoning item id %q", *item.ID)
+			ids[*item.ID] = true
+		}
+		requireClaudeTurnReplayed(t, replayToConverse(t, claudeConverseModel, out.Output), true)
+	})
+
+	t.Run("client that keeps only summary and encrypted_content", func(t *testing.T) {
+		// Codex and the Vercel AI SDK send a reasoning item back as id, summary and
+		// encrypted_content; the content blocks are not returned.
+		resp := &BedrockConverseResponse{Output: &BedrockConverseOutput{Message: &BedrockMessage{
+			Role: BedrockMessageRoleAssistant, Content: claudeRedactedTurn(),
+		}}}
+		out, err := resp.ToBifrostResponsesResponse(ctx, claudeConverseModel)
+		require.NoError(t, err)
+		for i := range out.Output {
+			if out.Output[i].Type != nil && *out.Output[i].Type == schemas.ResponsesMessageTypeReasoning {
+				out.Output[i].Content = nil
+			}
+		}
+		requireClaudeTurnReplayed(t, replayToConverse(t, claudeConverseModel, out.Output), false)
+	})
+
+	t.Run("streamed turn replays every block in place", func(t *testing.T) {
+		done := streamClaudeRedactedTurn(t, claudeConverseModel)
+		require.Len(t, done, 4)
+		require.Equal(t, providerUtils.TagConverseRedactedThinking(claudeRedactedBlob1), *done[0].ResponsesReasoning.EncryptedContent)
+		require.Equal(t, claudeThinkingSig, *done[1].ResponsesReasoning.EncryptedContent, "a signature is never tagged")
+		require.Equal(t, providerUtils.TagConverseRedactedThinking(claudeRedactedBlob2), *done[2].ResponsesReasoning.EncryptedContent)
+		requireClaudeTurnReplayed(t, replayToConverse(t, claudeConverseModel, done), true)
+	})
+
+	t.Run("a turn replayed to a different Claude model keeps its blocks", func(t *testing.T) {
+		// The upstream decides what another model can read; Bifrost must still send it.
+		done := streamClaudeRedactedTurn(t, claudeConverseModel)
+		requireClaudeTurnReplayed(t, replayToConverse(t, "us.anthropic.claude-opus-4-6-v1", done), true)
+	})
+
+	t.Run("OpenAI and xAI tokens stay untagged", func(t *testing.T) {
+		for _, model := range []string{"openai.gpt-5.6-luna", "us.xai.grok-4.6"} {
+			resp := &BedrockConverseResponse{Output: &BedrockConverseOutput{Message: &BedrockMessage{
+				Role: BedrockMessageRoleAssistant,
+				Content: []BedrockContentBlock{
+					{ReasoningContent: &BedrockReasoningContent{RedactedContent: new(claudeRedactedBlob1)}},
+					{Text: new("Hi")},
+				},
+			}}}
+			out, err := resp.ToBifrostResponsesResponse(ctx, model)
+			require.NoError(t, err)
+			require.Equal(t, claudeRedactedBlob1, *out.Output[0].ResponsesReasoning.EncryptedContent, model)
+
+			state := NewBedrockResponsesStreamState()
+			state.Model = new(model)
+			responses, bErr, _ := (&BedrockStreamEvent{ContentBlockIndex: new(0), Delta: &BedrockContentBlockDelta{
+				ReasoningContent: &BedrockReasoningContentText{RedactedContent: new(claudeRedactedBlob1)},
+			}}).ToBifrostResponsesStream(0, state)
+			require.Nil(t, bErr)
+			require.Equal(t, claudeRedactedBlob1, *responses[0].Item.ResponsesReasoning.EncryptedContent, model)
+		}
+	})
+
+	t.Run("an untagged token keeps the signature replay", func(t *testing.T) {
+		// Items held from before the tag existed, and every streamed signature, replay as today.
+		item := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeReasoning), ResponsesReasoning: &schemas.ResponsesReasoning{
+			Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: new(claudeThinkingSig),
+		}}
+		blocks := convertBifrostReasoningToBedrockReasoning(&item, schemas.BedrockReasoningShapeText, true, false)
+		require.Len(t, blocks, 1)
+		require.Nil(t, blocks[0].ReasoningContent.RedactedContent)
+		require.Equal(t, claudeThinkingSig, *blocks[0].ReasoningContent.ReasoningText.Signature)
+	})
+
+	t.Run("a tagged token replayed to a redactedContent model goes back untagged", func(t *testing.T) {
+		item := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeReasoning), ResponsesReasoning: &schemas.ResponsesReasoning{
+			EncryptedContent: new(providerUtils.TagConverseRedactedThinking(claudeRedactedBlob1)),
+		}}
+		for _, requireSigned := range []bool{false, true} { // OpenAI, Grok
+			blocks := convertBifrostReasoningToBedrockReasoning(&item, schemas.BedrockReasoningShapeRedacted, requireSigned, !requireSigned)
+			require.Len(t, blocks, 1)
+			require.Equal(t, claudeRedactedBlob1, *blocks[0].ReasoningContent.RedactedContent)
+		}
+	})
+}
+
+// TestConverseRouteRedactedThinkingRoundTrip covers /bedrock/model/{id}/converse and
+// converse-stream: a Converse client gets AWS's own blob, and sending that blob back
+// reaches AWS unchanged, where Bifrost used to turn it into a signature.
+func TestConverseRouteRedactedThinkingRoundTrip(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	tagged := providerUtils.TagConverseRedactedThinking(claudeRedactedBlob1)
+	reasoningItem := schemas.ResponsesMessage{
+		ID: new("rs_1"), Type: new(schemas.ResponsesMessageTypeReasoning),
+		ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: &tagged},
+	}
+
+	t.Run("request", func(t *testing.T) {
+		body := `{"messages":[{"role":"user","content":[{"text":"hi"}]},` +
+			`{"role":"assistant","content":[{"reasoningContent":{"redactedContent":"` + claudeRedactedBlob1 + `"}},{"text":"Hi"}]},` +
+			`{"role":"user","content":[{"text":"again"}]}]}`
+		var req BedrockConverseRequest
+		require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+		req.ModelID = claudeConverseModel
+		breq, err := req.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+		out, err := ToBedrockResponsesRequest(ctx, breq)
+		require.NoError(t, err)
+		wire, err := sonic.Marshal(out.Messages)
+		require.NoError(t, err)
+		require.Equal(t, claudeRedactedBlob1, gjson.GetBytes(wire, "1.content.0.reasoningContent.redactedContent").String(), "%s", wire)
+		require.False(t, gjson.GetBytes(wire, "1.content.0.reasoningContent.reasoningText").Exists(), "%s", wire)
+	})
+
+	t.Run("response", func(t *testing.T) {
+		resp, err := ToBedrockConverseResponse(&schemas.BifrostResponsesResponse{
+			Model: claudeConverseModel,
+			Output: []schemas.ResponsesMessage{reasoningItem, {
+				Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesOutputMessageContentTypeText, Text: new("Hi")},
+				}},
+			}},
+		})
+		require.NoError(t, err)
+		rc := resp.Output.Message.Content[0].ReasoningContent
+		require.NotNil(t, rc)
+		require.Equal(t, claudeRedactedBlob1, *rc.RedactedContent, "the client gets AWS's blob, not the tag")
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		event, err := ToBedrockConverseStreamResponse(&schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, ContentIndex: new(2), Item: &reasoningItem,
+		})
+		require.NoError(t, err)
+		require.True(t, event != nil && event.ContentBlockIndex != nil && event.Delta != nil && event.Delta.ReasoningContent != nil,
+			"a Converse-stream client must get the redacted block: %+v", event)
+		require.Equal(t, 2, *event.ContentBlockIndex)
+		require.Equal(t, claudeRedactedBlob1, *event.Delta.ReasoningContent.RedactedContent)
+
+		// A signature item opens no delta here; its signature streams as before.
+		sigItem := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeReasoning),
+			ResponsesReasoning: &schemas.ResponsesReasoning{EncryptedContent: new(claudeThinkingSig)}}
+		event, err = ToBedrockConverseStreamResponse(&schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, ContentIndex: new(0), Item: &sigItem,
+		})
+		require.NoError(t, err)
+		require.True(t, event == nil || event.Delta == nil, "a signature item must not stream as redactedContent")
+	})
+}
+
+// The Chat path carried the blob as a reasoning.encrypted detail and then dropped it on
+// replay to Claude (#10177), losing the reasoning without an error.
+func TestConverseChatRedactedThinkingReplay(t *testing.T) {
+	resp := &BedrockConverseResponse{Output: &BedrockConverseOutput{Message: &BedrockMessage{
+		Role: BedrockMessageRoleAssistant, Content: claudeRedactedTurn(),
+	}}}
+	bifrostResp, err := resp.ToBifrostChatResponse(context.Background(), claudeConverseModel)
+	require.NoError(t, err)
+	msg := *bifrostResp.Choices[0].ChatNonStreamResponseChoice.Message
+	details := msg.ChatAssistantMessage.ReasoningDetails
+	require.Len(t, details, 3)
+	require.Equal(t, providerUtils.TagConverseRedactedThinking(claudeRedactedBlob1), *details[0].Data)
+	require.Equal(t, claudeThinkingSig, *details[1].Signature)
+	require.Equal(t, providerUtils.TagConverseRedactedThinking(claudeRedactedBlob2), *details[2].Data)
+
+	// The client echoes the message back as JSON.
+	raw, err := sonic.Marshal(msg)
+	require.NoError(t, err)
+	var echoed schemas.ChatMessage
+	require.NoError(t, json.Unmarshal(raw, &echoed))
+	replayed, err := convertMessage(context.Background(), claudeConverseModel, echoed, newBedrockDocNamer())
+	require.NoError(t, err)
+	wire, err := sonic.Marshal(replayed)
+	require.NoError(t, err)
+	requireClaudeTurnReplayed(t, gjson.GetBytes(wire, "content"), true)
+
+	t.Run("stream", func(t *testing.T) {
+		state := NewBedrockStreamState()
+		state.model = claudeConverseModel
+		chunk, bErr, _ := (&BedrockStreamEvent{ContentBlockIndex: new(0), Delta: &BedrockContentBlockDelta{
+			ReasoningContent: &BedrockReasoningContentText{RedactedContent: new(claudeRedactedBlob1)},
+		}}).ToBifrostChatCompletionStream(state)
+		require.Nil(t, bErr)
+		require.Equal(t, providerUtils.TagConverseRedactedThinking(claudeRedactedBlob1),
+			*chunk.Choices[0].ChatStreamResponseChoice.Delta.ReasoningDetails[0].Data)
+	})
+
+	t.Run("an untagged encrypted detail is still not sent to Claude", func(t *testing.T) {
+		// Anthropic's own redacted data and details held from before the tag existed:
+		// nothing marks them as Converse blobs, so the replay leaves them out as before.
+		legacy := schemas.ChatMessage{
+			Role:    schemas.ChatMessageRoleAssistant,
+			Content: &schemas.ChatMessageContent{ContentStr: new("Hi")},
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{
+				{Type: schemas.BifrostReasoningDetailsTypeEncrypted, Data: new(claudeRedactedBlob1)},
+			}},
+		}
+		replayed, err := convertMessage(context.Background(), claudeConverseModel, legacy, newBedrockDocNamer())
+		require.NoError(t, err)
+		wire, err := sonic.Marshal(replayed)
+		require.NoError(t, err)
+		require.False(t, gjson.GetBytes(wire, "content.0.reasoningContent").Exists(), "%s", wire)
+	})
+}
+
+// BenchmarkConverseReasoningReplay measures replaying a ten-turn Claude conversation's
+// reasoning to Converse: signed thinking, the common case the tag check sits in front
+// of, and redacted thinking, which takes the tagged path.
+func BenchmarkConverseReasoningReplay(b *testing.B) {
+	for _, tc := range []struct{ name, encrypted string }{
+		{"signatures", claudeThinkingSig},
+		{"redacted", providerUtils.ConverseRedactedThinkingTag + claudeRedactedBlob1},
+	} {
+		var input []schemas.ResponsesMessage
+		for range 10 {
+			input = append(input,
+				schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: new("next")}},
+				schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeReasoning),
+					ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: new(tc.encrypted)}},
+				schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant),
+					Content: &schemas.ResponsesMessageContent{ContentStr: new("answer")}},
+			)
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := context.Background()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, err := ConvertBifrostMessagesToBedrockMessages(ctx, claudeConverseModel, input, false); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

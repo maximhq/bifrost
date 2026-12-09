@@ -893,7 +893,7 @@ func TestConvertSingleBedrockMessageToBifrostMessages_ImageBlock(t *testing.T) {
 	}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	result := convertSingleBedrockMessageToBifrostMessages(ctx, msg, false)
+	result := convertSingleBedrockMessageToBifrostMessages(ctx, "", msg, false)
 
 	require.Len(t, result, 1)
 	require.NotNil(t, result[0].Content)
@@ -3420,7 +3420,7 @@ func TestInvokeConverseGuardrailBlockReportsEndTurn(t *testing.T) {
 				StopReason: tt.converseStop,
 				Usage:      &BedrockTokenUsage{InputTokens: 1, OutputTokens: 1},
 			}
-			resp, err := converse.ToBifrostResponsesResponse(ctx)
+			resp, err := converse.ToBifrostResponsesResponse(ctx, "")
 			require.NoError(t, err)
 			out, err := ToBedrockInvokeMessagesResponse(ctx, resp)
 			require.NoError(t, err)
@@ -4533,4 +4533,227 @@ func BenchmarkToBedrockInvokeAnthropicResponse(b *testing.B) {
 	for b.Loop() {
 		_ = toBedrockInvokeAnthropicResponse(resp, model)
 	}
+}
+
+// The /bedrock/model/{id}/invoke routes are how Claude Code talks to Bedrock. A
+// redacted_thinking block used to be lost both ways there: the response (and the
+// stream) left it out, and one a client sent back was decoded into nothing, so the
+// model silently lost that reasoning. Each step below is checked byte for byte
+// against the data InvokeModel itself returned.
+func TestInvokeRouteRedactedThinking(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	provider := &BedrockProvider{}
+
+	t.Run("decoder keeps the block as Converse redactedContent", func(t *testing.T) {
+		var block BedrockContentBlock
+		require.NoError(t, sonic.Unmarshal([]byte(`{"type":"redacted_thinking","data":"`+claudeRedactedData1+`"}`), &block))
+		require.NotNil(t, block.ReasoningContent)
+		require.Equal(t, claudeRedactedBlob1, *block.ReasoningContent.RedactedContent)
+
+		var empty BedrockContentBlock
+		require.NoError(t, sonic.Unmarshal([]byte(`{"type":"redacted_thinking","data":""}`), &empty))
+		require.Nil(t, empty.ReasoningContent)
+
+		// A block an /anthropic client got from a Converse-served turn carries the tag.
+		var fromAnthropicRoute BedrockContentBlock
+		tagged := providerUtils.TagConverseRedactedThinking(claudeRedactedBlob1)
+		require.NoError(t, sonic.Unmarshal([]byte(`{"type":"redacted_thinking","data":"`+tagged+`"}`), &fromAnthropicRoute))
+		require.Equal(t, claudeRedactedBlob1, *fromAnthropicRoute.ReasoningContent.RedactedContent)
+	})
+
+	t.Run("a block the client sends back reaches InvokeModel unchanged", func(t *testing.T) {
+		body := `{"anthropic_version":"bedrock-2023-05-31","max_tokens":2048,"thinking":{"type":"adaptive"},"messages":[` +
+			`{"role":"user","content":"hi"},` +
+			`{"role":"assistant","content":[{"type":"redacted_thinking","data":"` + claudeRedactedData1 + `"},` +
+			`{"type":"thinking","thinking":"","signature":"` + claudeThinkingSig + `"},` +
+			`{"type":"redacted_thinking","data":"` + claudeRedactedData2 + `"},{"type":"text","text":"Hi"}]},` +
+			`{"role":"user","content":"again"}]}`
+		var invokeReq BedrockInvokeRequest
+		require.NoError(t, sonic.Unmarshal([]byte(body), &invokeReq))
+		invokeReq.ModelID = claudeConverseModel
+		breq, err := invokeReq.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+		out, bErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, breq, provider.invokeBuildConfig(claudeConverseModel, false, true, nil))
+		require.Nil(t, bErr)
+		assistant := gjson.GetBytes(out, "messages.1.content")
+		require.Equal(t, `[{"type":"redacted_thinking","data":"`+claudeRedactedData1+`"},`+
+			`{"type":"thinking","thinking":"","signature":"`+claudeThinkingSig+`"},`+
+			`{"type":"redacted_thinking","data":"`+claudeRedactedData2+`"},`+
+			`{"type":"text","text":"Hi"}]`, assistant.Raw)
+	})
+
+	reasoning := func(encrypted string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{ID: new("rs_1"), Type: new(schemas.ResponsesMessageTypeReasoning),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: &encrypted}}
+	}
+	text := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesOutputMessageContentTypeText, Text: new("Hi")},
+		}}}
+
+	t.Run("response carries the block", func(t *testing.T) {
+		for name, encrypted := range map[string]string{
+			"InvokeModel's own data":        claudeRedactedData1,
+			"a Converse blob, decoded once": providerUtils.TagConverseRedactedThinking(claudeRedactedBlob1),
+		} {
+			result := toBedrockInvokeAnthropicResponse(&schemas.BifrostResponsesResponse{
+				Output: []schemas.ResponsesMessage{reasoning(encrypted), text},
+			}, claudeConverseModel)
+			raw, err := sonic.Marshal(result.Content)
+			require.NoError(t, err)
+			require.Equal(t, `[{"type":"redacted_thinking","data":"`+claudeRedactedData1+`"},{"type":"text","text":"Hi"}]`, string(raw), name)
+		}
+
+		// A thinking block with a summary keeps its signature on that block, and is not
+		// repeated as redacted_thinking.
+		summarised := reasoning(claudeThinkingSig)
+		summarised.ResponsesReasoning.Summary = []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: "plan"}}
+		result := toBedrockInvokeAnthropicResponse(&schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{summarised}}, claudeConverseModel)
+		raw, err := sonic.Marshal(result.Content)
+		require.NoError(t, err)
+		require.Equal(t, `[{"type":"thinking","thinking":"plan","signature":"`+claudeThinkingSig+`"}]`, string(raw))
+	})
+
+	t.Run("stream opens and closes the block", func(t *testing.T) {
+		item := reasoning(providerUtils.TagConverseRedactedThinking(claudeRedactedBlob1))
+		frames, err := toAnthropicInvokeStreamBytes(ctx, &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: new(0), ContentIndex: new(3), Item: &item,
+		})
+		require.NoError(t, err)
+		require.Len(t, frames, 1)
+		require.JSONEq(t, `{"type":"content_block_start","index":3,"content_block":{"type":"redacted_thinking","data":"`+claudeRedactedData1+`"}}`, string(frames[0]))
+
+		frames, err = toAnthropicInvokeStreamBytes(ctx, &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: new(0), ContentIndex: new(3), Item: &item,
+		})
+		require.NoError(t, err)
+		require.Len(t, frames, 1)
+		require.JSONEq(t, `{"type":"content_block_stop","index":3}`, string(frames[0]))
+
+		// InvokeModel's own redacted block (untagged, no content part) opens with its data when it closes.
+		invokeItem := reasoning(claudeRedactedData1)
+		frames, err = toAnthropicInvokeStreamBytes(ctx, &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: new(1), ContentIndex: new(5), Item: &invokeItem,
+		})
+		require.NoError(t, err)
+		require.Empty(t, frames)
+		frames, err = toAnthropicInvokeStreamBytes(ctx, &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: new(1), ContentIndex: new(5), Item: &invokeItem,
+		})
+		require.NoError(t, err)
+		require.Len(t, frames, 2)
+		require.JSONEq(t, `{"type":"content_block_start","index":5,"content_block":{"type":"redacted_thinking","data":"`+claudeRedactedData1+`"}}`, string(frames[0]))
+		require.JSONEq(t, `{"type":"content_block_stop","index":5}`, string(frames[1]))
+
+		// A thinking item opens its block on content_part.added, as before.
+		thinking := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeReasoning),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}}
+		frames, err = toAnthropicInvokeStreamBytes(ctx, &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: new(0), ContentIndex: new(0), Item: &thinking,
+		})
+		require.NoError(t, err)
+		require.Empty(t, frames)
+	})
+
+	t.Run("an OpenAI token gets no redacted_thinking block", func(t *testing.T) {
+		// The invoke routes answer in Anthropic format for every model but Nova and AI21.
+		// GPT-6's encrypted reasoning is not Anthropic data, so it stays out, as before.
+		const gpt6 = "global.openai.gpt-6-luna"
+		result := toBedrockInvokeAnthropicResponse(&schemas.BifrostResponsesResponse{
+			Output: []schemas.ResponsesMessage{reasoning(claudeRedactedBlob1), text},
+		}, gpt6)
+		raw, err := sonic.Marshal(result.Content)
+		require.NoError(t, err)
+		require.Equal(t, `[{"type":"text","text":"Hi"}]`, string(raw))
+
+		item := reasoning(claudeRedactedBlob1)
+		added := &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: new(0), ContentIndex: new(0), Item: &item}
+		added.ExtraFields.ResolvedModelUsed = gpt6
+		frames, err := toAnthropicInvokeStreamBytes(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), added)
+		require.NoError(t, err)
+		require.Empty(t, frames)
+	})
+
+	t.Run("a Converse-served stream opens each block once", func(t *testing.T) {
+		for _, tc := range []struct {
+			model string
+			want  string
+		}{
+			{claudeConverseModel, "redacted_thinking,thinking,redacted_thinking,text"},
+			{"global.openai.gpt-6-luna", "thinking,thinking,thinking,text"},
+		} {
+			state := NewBedrockResponsesStreamState()
+			state.Model = new(tc.model)
+			sctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			starts, stops := map[int]int{}, map[int]int{}
+			var types []string
+			render := func(rs []*schemas.BifrostResponsesStreamResponse) {
+				for _, r := range rs {
+					r.ExtraFields.ResolvedModelUsed = tc.model
+					frames, err := toAnthropicInvokeStreamBytes(sctx, r)
+					require.NoError(t, err)
+					for _, f := range frames {
+						idx := int(gjson.GetBytes(f, "index").Int())
+						switch gjson.GetBytes(f, "type").String() {
+						case "content_block_start":
+							starts[idx]++
+							types = append(types, gjson.GetBytes(f, "content_block.type").String())
+						case "content_block_stop":
+							stops[idx]++
+						}
+					}
+				}
+			}
+			seq := 0
+			emit := func(ev *BedrockStreamEvent) {
+				rs, bErr, _ := ev.ToBifrostResponsesStream(seq, state)
+				require.Nil(t, bErr)
+				seq += len(rs)
+				render(rs)
+			}
+			for i, block := range claudeRedactedTurn() {
+				delta := &BedrockContentBlockDelta{Text: block.Text}
+				if rc := block.ReasoningContent; rc != nil {
+					delta = &BedrockContentBlockDelta{ReasoningContent: &BedrockReasoningContentText{RedactedContent: rc.RedactedContent}}
+					if rc.ReasoningText != nil {
+						delta.ReasoningContent = &BedrockReasoningContentText{Signature: rc.ReasoningText.Signature}
+					}
+				}
+				emit(&BedrockStreamEvent{ContentBlockIndex: new(i), Delta: delta})
+				emit(&BedrockStreamEvent{ContentBlockIndex: new(i), ContentBlockStop: true})
+			}
+			emit(&BedrockStreamEvent{StopReason: new("end_turn")})
+			render(FinalizeBedrockStream(state, seq, &schemas.ResponsesResponseUsage{}, nil))
+			require.Equal(t, tc.want, strings.Join(types, ","), tc.model)
+			for idx, n := range starts {
+				require.Equal(t, 1, n, "%s: index %d opened %d times", tc.model, idx, n)
+			}
+			// Converse closes its reasoning items with content_index 0 (the part within the item),
+			// so their stops do not land on their own blocks here; that predates this test.
+			require.NotEmpty(t, stops, tc.model)
+		}
+	})
+
+	t.Run("a Converse turn continued on InvokeModel", func(t *testing.T) {
+		// A conversation moves from Converse to InvokeModel when it picks up a feature
+		// only InvokeModel serves; its earlier redacted blocks must arrive decoded.
+		resp := &BedrockConverseResponse{Output: &BedrockConverseOutput{Message: &BedrockMessage{
+			Role: BedrockMessageRoleAssistant, Content: claudeRedactedTurn(),
+		}}}
+		converse, err := resp.ToBifrostResponsesResponse(ctx, claudeConverseModel)
+		require.NoError(t, err)
+		input := append([]schemas.ResponsesMessage{{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}}, converse.Output...)
+		input = append(input, schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: new("again")}})
+		out, bErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock, Model: claudeConverseModel, Input: input,
+		}, provider.invokeBuildConfig(claudeConverseModel, false, true, nil))
+		require.Nil(t, bErr)
+		assistant := gjson.GetBytes(out, "messages.1.content")
+		require.Equal(t, `[{"type":"redacted_thinking","data":"`+claudeRedactedData1+`"},`+
+			`{"type":"thinking","thinking":"","signature":"`+claudeThinkingSig+`"},`+
+			`{"type":"redacted_thinking","data":"`+claudeRedactedData2+`"},`+
+			`{"type":"text","text":"Hi"}]`, assistant.Raw)
+	})
 }

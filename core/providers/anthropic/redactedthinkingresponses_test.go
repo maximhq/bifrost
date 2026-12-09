@@ -2,10 +2,12 @@ package anthropic
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"testing"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -499,4 +501,82 @@ func TestToAnthropicResponsesRequest_ReplaysRedactedItemWithEmptySummaryList(t *
 		t.Fatalf("ToAnthropicResponsesRequest: %v", err)
 	}
 	assertRedactedThinkingPrecedesToolUse(t, out, encrypted)
+}
+
+// Redacted thinking that Bedrock Converse produced travels tagged (see
+// providerUtils.ConverseRedactedThinkingTag), because Converse's blob is Anthropic's
+// data base64-encoded once. A request to Anthropic's API, InvokeModel, Vertex or Azure
+// decodes it to the data they take; the /anthropic response keeps the tag, so the block
+// still replays on Converse when the client sends it back. Untagged data, Anthropic's
+// own, goes out byte for byte as before.
+func TestConverseRedactedThinkingOnAnthropicRequests(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	data := "EtADCnwIFBgCKkDredactedThinkingPayload+/="
+	tagged := providerUtils.TagConverseRedactedThinking(base64.StdEncoding.EncodeToString([]byte(data)))
+	user := func(text string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: new(text)}}
+	}
+	reasoning := func(encrypted string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{ID: new("rs_1"), Type: new(schemas.ResponsesMessageTypeReasoning),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: &encrypted}}
+	}
+	answer := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesOutputMessageContentTypeText, Text: new("Hi")},
+		}}}
+
+	for name, tc := range map[string]struct{ encrypted, want string }{
+		"Converse blob is decoded":           {tagged, data},
+		"Anthropic's own data is untouched":  {data, data},
+		"another provider's token untouched": {"gAAAAABo_openai_token", "gAAAAABo_openai_token"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+				Provider: schemas.Anthropic, Model: "claude-sonnet-4-6",
+				Input:  []schemas.ResponsesMessage{user("hi"), reasoning(tc.encrypted), answer, user("again")},
+				Params: &schemas.ResponsesParameters{MaxOutputTokens: new(2048), Reasoning: &schemas.ResponsesParametersReasoning{Effort: new("high")}},
+			})
+			if err != nil {
+				t.Fatalf("ToAnthropicResponsesRequest: %v", err)
+			}
+			blocks := out.Messages[1].Content.ContentBlocks
+			if len(blocks) == 0 || blocks[0].Type != AnthropicContentBlockTypeRedactedThinking || blocks[0].Data == nil || *blocks[0].Data != tc.want {
+				raw, _ := json.Marshal(out.Messages[1])
+				t.Fatalf("assistant turn = %s, want redacted_thinking data %q first", raw, tc.want)
+			}
+		})
+	}
+
+	t.Run("the /anthropic response keeps the tag for the next turn", func(t *testing.T) {
+		resp := ToAnthropicResponsesResponse(ctx, &schemas.BifrostResponsesResponse{
+			Output: []schemas.ResponsesMessage{reasoning(tagged), answer},
+		})
+		if len(resp.Content) == 0 || resp.Content[0].Type != AnthropicContentBlockTypeRedactedThinking || resp.Content[0].Data == nil || *resp.Content[0].Data != tagged {
+			raw, _ := json.Marshal(resp.Content)
+			t.Fatalf("content = %s, want redacted_thinking data %q", raw, tagged)
+		}
+
+		// The client sends the block back unchanged; Bifrost reads it as Converse redacted thinking again.
+		next := &AnthropicMessageRequest{
+			Model:     "bedrock/global.anthropic.claude-sonnet-5-5",
+			MaxTokens: 2048,
+			Messages: []AnthropicMessage{
+				{Role: AnthropicMessageRoleUser, Content: AnthropicContent{ContentStr: new("hi")}},
+				{Role: AnthropicMessageRoleAssistant, Content: AnthropicContent{ContentBlocks: resp.Content}},
+				{Role: AnthropicMessageRoleUser, Content: AnthropicContent{ContentStr: new("again")}},
+			},
+		}
+		breq := next.ToBifrostResponsesRequest(ctx)
+		for _, msg := range breq.Input {
+			if msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeReasoning {
+				if msg.ResponsesReasoning == nil || msg.ResponsesReasoning.EncryptedContent == nil || *msg.ResponsesReasoning.EncryptedContent != tagged {
+					raw, _ := json.Marshal(msg)
+					t.Fatalf("replayed reasoning item = %s, want encrypted_content %q", raw, tagged)
+				}
+				return
+			}
+		}
+		t.Fatal("the replayed redacted_thinking block was lost")
+	})
 }
