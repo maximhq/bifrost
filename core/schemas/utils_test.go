@@ -240,6 +240,15 @@ func TestIsClefModel(t *testing.T) {
 	}
 }
 
+func TestIsAmazonErgoModel(t *testing.T) {
+	for _, model := range []string{"amazon.ergo-1.0", "global.amazon.ergo-1.0", "us.amazon.ergo-1.0", "Global.Amazon.Ergo-1.0"} {
+		assert.True(t, IsAmazonErgoModel(model), model)
+	}
+	for _, model := range []string{"amazon.nova-pro-v1:0", "ergo-1.0", "openrouter/amazon/ergo-1.0", ""} {
+		assert.False(t, IsAmazonErgoModel(model), model)
+	}
+}
+
 func TestIsFireworksDecisionModel(t *testing.T) {
 	for _, model := range []string{"accounts/fireworks/models/rune", "fireworks/rune", "rune", "Accounts/Fireworks/Models/Rune", "accounts/fireworks/models/rune-flash"} {
 		assert.True(t, IsFireworksDecisionModel(model), model)
