@@ -379,7 +379,6 @@ import (
 	"github.com/google/uuid"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -27702,7 +27701,7 @@ func newOpenAPIUpdateTestConfig(t *testing.T, failRebuilds bool) (*Config, *sche
 }
 
 // storeMCPClientEdit writes client to its stored row the way the update handler does before it
-// calls UpdateMCPClient.
+// calls ReloadMCPClient.
 func storeMCPClientEdit(t *testing.T, cfg *Config, client *schemas.MCPClientConfig) {
 	t.Helper()
 	row, err := mcpClientConfigToTable(client)
@@ -27710,48 +27709,51 @@ func storeMCPClientEdit(t *testing.T, cfg *Config, client *schemas.MCPClientConf
 	require.NoError(t, cfg.ConfigStore.UpdateMCPClientConfig(context.Background(), client.ID, &row))
 }
 
-// TestUpdateMCPClient_SharedConnectFailureStillAppliesFields: when the runtime
-// saved an update but could not reconnect with it, the management copy (the
-// live store) takes the update too, so it agrees with the database and the
-// runtime instead of serving the old document and merging later edits against it.
-func TestUpdateMCPClient_SharedConnectFailureStillAppliesFields(t *testing.T) {
+// TestReloadMCPClient_FailedConnectStillAppliesFields: when the runtime took
+// an edit but could not reconnect with it, the reload answers a
+// *NotAppliedError and the management copy (the live store) holds the edit
+// too, so it agrees with the database and the runtime instead of serving the
+// old document and merging later edits against it.
+func TestReloadMCPClient_FailedConnectStillAppliesFields(t *testing.T) {
 	cfg, stored := newOpenAPIUpdateTestConfig(t, true)
 	update := *stored
 	update.OpenAPIConfig = &schemas.MCPOpenAPIConfig{Spec: "spec-b"}
 	update.ToolsToExecute = schemas.WhiteList{"listPets"}
 	storeMCPClientEdit(t, cfg, &update)
-	err := cfg.UpdateMCPClient(context.Background(), stored.ID)
-	require.ErrorIs(t, err, mcp.ErrMCPSharedConnectFailedAfterUpdate)
+	err := cfg.ReloadMCPClient(context.Background(), stored.ID)
+	require.ErrorContains(t, err, "client updated, but rebuilding the OpenAPI server from the new configuration failed")
+	assert.True(t, IsNotApplied(err), "a connect that fails is a failed build, not a failed re-read")
+	assert.True(t, IsSavedNotApplied(err), "and the route answers it as saved but not applied")
 	got, ok := cfg.liveMCPClient(stored.ID)
 	require.True(t, ok)
 	assert.Equal(t, "spec-b", got.Config.OpenAPIConfig.Spec)
 	assert.Equal(t, schemas.WhiteList{"listPets"}, got.Config.ToolsToExecute)
 }
 
-// TestUpdateMCPClient_RequirePublicTargetOnlyTightens: the management copy can
+// TestReloadMCPClient_RequirePublicTargetOnlyTightens: the management copy can
 // gain the public-target restriction from an update but never loses it.
-func TestUpdateMCPClient_RequirePublicTargetOnlyTightens(t *testing.T) {
+func TestReloadMCPClient_RequirePublicTargetOnlyTightens(t *testing.T) {
 	cfg, stored := newOpenAPIUpdateTestConfig(t, false)
 	update := *stored
 	update.RequirePublicTarget = true
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	got, ok := cfg.liveMCPClient(stored.ID)
 	require.True(t, ok)
 	assert.True(t, got.Config.RequirePublicTarget)
 
 	update.RequirePublicTarget = false
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	got, ok = cfg.liveMCPClient(stored.ID)
 	require.True(t, ok)
 	assert.True(t, got.Config.RequirePublicTarget)
 }
 
-// TestUpdateMCPClient_KeepsTheDescription: an update carries the description into the live store
-// and the runtime, and a later update of another field that sends the same description (as the
-// handler does when the request omits it) keeps it in both.
-func TestUpdateMCPClient_KeepsTheDescription(t *testing.T) {
+// TestReloadMCPClient_KeepsTheDescription: a reload carries the description into the live store
+// and the runtime, and a later reload of another field's edit that stores the same description (as
+// the handler does when the request omits it) keeps it in both.
+func TestReloadMCPClient_KeepsTheDescription(t *testing.T) {
 	cfg, stored := newOpenAPIUpdateTestConfig(t, false)
 	runtimeDescription := func() string {
 		clients, err := cfg.client.GetMCPClients()
@@ -27768,13 +27770,13 @@ func TestUpdateMCPClient_KeepsTheDescription(t *testing.T) {
 	update := *stored
 	update.Description = "Pets: list, adopt and return"
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	assert.Equal(t, "Pets: list, adopt and return", liveDescription(), "the live store")
 	assert.Equal(t, "Pets: list, adopt and return", runtimeDescription(), "the runtime")
 
 	update.ToolsToExecute = schemas.WhiteList{"listPets"}
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	assert.Equal(t, "Pets: list, adopt and return", liveDescription(), "the live store keeps it")
 	assert.Equal(t, "Pets: list, adopt and return", runtimeDescription(), "the runtime keeps it")
 }
@@ -28022,10 +28024,10 @@ func TestLoadMCPConfig_UpgradeFillKeepsEveryStoredField(t *testing.T) {
 	assert.Equal(t, configstore.MCPClientConfigFromTable(after), *cfg.boot.mcpClients[0], "the client the boot keeps matches the row written")
 }
 
-// TestUpdateMCPClient_UnsetPerUserDiscoveryKeepsStored: an update that leaves
+// TestReloadMCPClient_UnsetPerUserDiscoveryKeepsStored: an update that leaves
 // per_user_discovery unset keeps the stored value, matching the database and
 // the runtime, instead of clearing the management copy.
-func TestUpdateMCPClient_UnsetPerUserDiscoveryKeepsStored(t *testing.T) {
+func TestReloadMCPClient_UnsetPerUserDiscoveryKeepsStored(t *testing.T) {
 	cfg, stored := newOpenAPIUpdateTestConfig(t, false)
 	stored.PerUserDiscovery = schemas.Ptr(false)
 	storeMCPClientEdit(t, cfg, stored)
@@ -28033,7 +28035,7 @@ func TestUpdateMCPClient_UnsetPerUserDiscoveryKeepsStored(t *testing.T) {
 	update := *stored
 	update.PerUserDiscovery = nil
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	live, ok := cfg.liveMCPClient(stored.ID)
 	require.True(t, ok)
 	got := live.Config.PerUserDiscovery

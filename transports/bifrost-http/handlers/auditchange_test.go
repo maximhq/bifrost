@@ -1234,16 +1234,19 @@ func TestCommitPoint_DeleteProvider(t *testing.T) {
 	}
 }
 
-// failingRuntimeUpdateMCPManager fails the in-memory update after the row is written.
+// failingRuntimeUpdateMCPManager reports the runtime as refusing the client once its row is
+// written, as a runtime whose connect fails does, and leaves memory to the test's fixture.
 type failingRuntimeUpdateMCPManager struct {
 	fakeMCPManagerVerifyOnly
 }
 
-func (*failingRuntimeUpdateMCPManager) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
-	return errors.New("runtime update failed")
+// ReloadMCPClient answers as a build that fails after memory took the change does.
+func (*failingRuntimeUpdateMCPManager) ReloadMCPClient(_ context.Context, id string, _ ...livestore.RefreshOption) error {
+	return lib.NotApplied(livestore.KindMCPClient, id, errors.New("runtime update failed"))
 }
 
-// rollbackStore commits the first client write and fails the rollback write when failRollback is set.
+// rollbackStore counts the client writes and fails every one after the first when failRollback is
+// set, so a write of the old row back after the first would show.
 type rollbackStore struct {
 	mockUpdateConfigStore
 	failRollback bool
@@ -1257,41 +1260,32 @@ func (s *rollbackStore) UpdateMCPClientConfig(ctx context.Context, id string, ro
 	return nil
 }
 
-func TestCommitPoint_MCPClientUpdateRuntimeFailure(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		failRollback bool
-		recorded     bool
-	}{
-		{"rollback restores the row", false, false},
-		{"rollback fails so the write stands", true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			SetLogger(&mockLogger{})
-			existing := &schemas.MCPClientConfig{ID: "client-rb", Name: "rb_mcp", EndpointSlug: "rb-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"), AuthType: schemas.MCPAuthTypeNone}
-			store := libtest.MCPClients(t, libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}), existing)
-			cfgStore := &rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}, failRollback: tc.failRollback}
-			store.ConfigStore = cfgStore
-			h := &MCPHandler{store: store, manager: &failingRuntimeUpdateMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
+// TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsTheEdit checks that an MCP client update the
+// runtime refuses once its row is written keeps the saved edit instead of writing the old row back,
+// records the change and answers the saved-but-not-loaded 500.
+func TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsTheEdit(t *testing.T) {
+	SetLogger(&mockLogger{})
+	existing := &schemas.MCPClientConfig{ID: "client-rb", Name: "rb_mcp", EndpointSlug: "rb-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"), AuthType: schemas.MCPAuthTypeNone}
+	store := libtest.MCPClients(t, libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}), existing)
+	cfgStore := &rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}}
+	store.ConfigStore = cfgStore
+	h := &MCPHandler{store: store, manager: &failingRuntimeUpdateMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
-			disabled := true
-			body, err := json.Marshal(MCPClientUpdateRequest{Disabled: &disabled})
-			if err != nil {
-				t.Fatalf("marshal: %v", err)
-			}
-			ctx := &fasthttp.RequestCtx{}
-			ctx.SetUserValue("id", existing.ID)
-			ctx.Request.SetBody(body)
-			h.updateMCPClient(ctx)
-
-			requireStatus(t, ctx, fasthttp.StatusInternalServerError)
-			if cfgStore.updates != 2 {
-				t.Fatalf("expected the write and its rollback, got %d writes", cfgStore.updates)
-			}
-			changes := liveAuditChanges(ctx)
-			requireRecordedOrNone(t, changes, tc.recorded, "mcp_client.updated")
-		})
+	disabled := true
+	body, err := json.Marshal(MCPClientUpdateRequest{Disabled: &disabled})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
 	}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.SetUserValue("id", existing.ID)
+	ctx.Request.SetBody(body)
+	h.updateMCPClient(ctx)
+
+	requireSavedNotLoaded(t, ctx, "MCP client updated")
+	if cfgStore.updates != 1 {
+		t.Fatalf("expected the write alone, with no rollback write, got %d writes", cfgStore.updates)
+	}
+	requireRecordedOrNone(t, liveAuditChanges(ctx), true, "mcp_client.updated")
 }
 
 // notLoadedUpdateMCPManager reports an MCP client update as saved but not loaded into memory, as an
@@ -1300,8 +1294,8 @@ type notLoadedUpdateMCPManager struct {
 	fakeMCPManagerVerifyOnly
 }
 
-// UpdateMCPClient reports the saved edit as not loaded.
-func (*notLoadedUpdateMCPManager) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
+// ReloadMCPClient reports the saved edit as not loaded.
+func (*notLoadedUpdateMCPManager) ReloadMCPClient(context.Context, string, ...livestore.RefreshOption) error {
 	return &lib.SavedNotAppliedError{Err: errCommitPointInjected}
 }
 
@@ -1351,8 +1345,9 @@ func (s *storedDiscoveryRollbackStore) GetMCPClientByID(ctx context.Context, id 
 
 // TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery: the stored row has
 // per_user_discovery on while the running client has it off. An update that omits the flag merges
-// onto the stored row, so it brings the runtime up to the stored value; when the runtime update
-// fails, the write stands, the change is recorded with the stored value, and memory keeps its own.
+// onto the stored row, so it brings the runtime up to the stored value; when the runtime refuses
+// it, the write stands, the change is recorded with the stored value, and the handler leaves memory
+// to its manager, which did not take the edit here.
 func TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery(t *testing.T) {
 	SetLogger(&mockLogger{})
 	off := false

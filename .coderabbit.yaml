@@ -294,9 +294,11 @@ reviews:
     - path: "{core,transports/bifrost-http/handlers,transports/bifrost-http/server,transports/bifrost-http/lib,plugins/routing}/**/*.go"
       instructions: |
         Rule: Runtimes behave alike (AGENTS.md "Runtimes behave alike", skill .claude/skills/live-store/SKILL.md
-        section "Runtime kinds"). Whatever a saved record builds on a node (a provider's instance, a relay's endpoint,
-        an agent's runtime, a model router's classifiers, a plugin's instance) is validated before the write, never
-        rolled back after it, and built by its manager once memory holds the record.
+        section "Runtime kinds"). Whatever a saved record builds on a node (a provider's instance, an MCP client's
+        connection, a relay's endpoint, an agent's runtime, a model router's classifiers, a plugin's instance) is
+        validated before the write, never rolled back after it, and built by its manager once memory holds the record.
+        A stdio MCP client is the one kind written without a dial, since its server cannot be reached without starting its
+        process: its record is validated and its command looked up on PATH before the write.
 
         Review only code the PR adds or changes. Flag:
         - a handler that writes the config store again in the branch of its manager's failure (a rollback, a restore
@@ -305,15 +307,20 @@ reviews:
         - a create path that skips the validator its update runs (RelayManager.ValidateRelay, AgentManager.ValidateAgent,
           PluginManager.ValidatePlugin);
         - a create, or an update that renames, that runs its validator or any other check that builds, fetches or dials
-          (a relay's endpoint build, an agent's card fetch, a model router's classifier check) before it checks that the
-          name is free, so a taken name would answer that check's error instead of 409;
+          (a relay's endpoint build, an agent's card fetch, a model router's classifier check, an MCP client's token
+          request or dial) before it checks that the name is free, so a taken name would answer that check's error
+          instead of 409;
+        - an MCP client connection change (a create, an enable, an edit to what the connection is built from) written
+          before it is dialed, other than a stdio create, enable or edit (its command is looked up on PATH, not
+          dialed) or a client the check does not dial (an OpenAPI or in-process client, a disabled client, one waiting
+          for its admin step, a per-user client whose callers bring their own credential), or a new exception not
+          listed in AGENTS.md;
         - a manager Reload<X> or Remove<X> for one of these kinds that does not re-read the row (refreshRow) or drop the
           record (removeRecord) before it has the runtime build, or that returns a failed build as anything but a
           *lib.NotAppliedError, or a failed re-read as anything but a *lib.SavedNotAppliedError;
         - a core Reload<X> that stops or replaces the running runtime before the new one is built, or drops it when a
           build fails.
-        TestAFailedBuildKeepsThePreviousRuntime and TestRepositoryHandlersRollBackNothingAfterACommit pin this; the writes that do not take the shape yet are queued
-        entries in tests/managersplit/allowlist.txt. Do not flag an entry there; flag a new crossing it does not name.
+        TestAFailedBuildKeepsThePreviousRuntime and TestRepositoryHandlersRollBackNothingAfterACommit pin this.
     - path: "{core/mcp/**,core/internal/mcptests/**,framework/mcpcatalog/**,framework/oauth2/**,framework/modelcatalog/mcp_library_sync.go,plugins/governance/mcp*.go,transports/bifrost-http/handlers/mcp*.go,transports/bifrost-http/handlers/bifrostmcp.go,transports/bifrost-http/handlers/virtualmcp.go,transports/bifrost-http/lib/config_virtual_mcp.go}"
       instructions: |
         Rule: Every MCP change ships with MCP harness cases (AGENTS.md "Every MCP change ships with MCP harness cases",

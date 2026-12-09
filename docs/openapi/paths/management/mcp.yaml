@@ -244,6 +244,18 @@ client:
       per_user_headers needs "http" or "openapi": each call opens its own
       connection, so all three return 400 on "sse" and "stdio". An omitted
       auth_type is "headers".
+
+      A shared "http" or "sse" client is connected with its own credential
+      before it is saved, and one the server refuses is not created (422). An
+      "aws_sigv4" client whose server names a message endpoint on another
+      origin, or answers the signed request with a redirect, is not created
+      either and answers 400, since the signer refuses both on every attempt. A
+      "stdio" client is not started before it is saved: one whose command is
+      not on the gateway's PATH is not created (400), and any other is saved
+      first and then started; a start that fails answers 500 with code
+      saved_not_applied, and the client is kept, with its connection checker
+      retrying. The same answer, with the client kept, follows any other
+      connect that fails once the client is saved.
     tags:
       - MCP
     requestBody:
@@ -270,7 +282,14 @@ client:
                 - $ref: '../../schemas/management/common.yaml#/SuccessResponse'
                 - $ref: '../../schemas/management/oauth.yaml#/OAuthFlowInitiation'
       '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+        description: >-
+          The request is invalid, or an "aws_sigv4" client's server named a
+          message endpoint on another origin or answered the signed request
+          with a redirect, which the signer refuses. Nothing is created.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '409':
         description: >-
           Another MCP client already has the name, or an MCP client or Virtual
@@ -288,11 +307,12 @@ client:
           "aws_sigv4".
       '422':
         description: |
-          A per-user client failed verification during create, and was not
-          created: per_user_headers sample values were rejected upstream, or
-          for token_exchange the admin credential exchange failed, the
-          admin's Bifrost sign-in has expired (sign in to Bifrost again and
-          retry), or the upstream verification connection failed.
+          The client failed verification during create, and was not created:
+          a shared "http" or "sse" client's server refused the connection,
+          per_user_headers sample values were rejected upstream, or for
+          token_exchange the admin credential exchange failed, the admin's
+          Bifrost sign-in has expired (sign in to Bifrost again and retry), or
+          the upstream verification connection failed.
         content:
           application/json:
             schema:
@@ -326,6 +346,28 @@ client-by-id:
       a field actually changes (see MCPClientUpdateRequest.oauth_config).
       Optionally provide vk_configs to manage which virtual keys have access to this MCP server and with which tools. When provided, this fully replaces all existing VK assignments in a single atomic transaction.
       Set disabled: true to shut down the client's connection and workers without removing it. Set disabled: false to reconnect a previously disabled client.
+      An edit that enables an HTTP or SSE client, or changes how an enabled one
+      connects (its headers, TLS settings, credentials, session stickiness or
+      max_protocol_version), is first tried against the server with the edited
+      settings, and one the server refuses changes nothing (422). A client whose
+      callers each sign in (a per-user auth type), or one awaiting its admin's
+      verification, is not tried. Once the edit
+      is saved, a connect that fails answers 500 with code saved_not_applied
+      and the edit stays: a client being enabled, or given a persistent
+      connection, is kept with its connection checker retrying, and an HTTP
+      or SSE client that already holds a persistent connection keeps serving
+      on it and uses the edit from its next reconnect
+      (POST /api/mcp/client/{id}/reconnect applies it now). The exception is
+      a connect that finds the client's OAuth credential needs
+      re-authorization: the client is then left with no connection and moves
+      to needs_reauth until it is reauthorized. An OpenAPI client is rebuilt
+      from scratch, so its tool calls fail until a rebuild succeeds; its
+      connection checker retries, and the reconnect route retries now. A
+      per-call client uses the edit from its next call, and when the tool
+      discovery that follows the edit fails, POST
+      /api/mcp/client/{id}/refresh-tools retries it. Enabling a "stdio"
+      client whose command is not on the gateway's PATH changes nothing
+      (400).
     tags:
       - MCP
     parameters:
@@ -371,6 +413,15 @@ client-by-id:
           application/json:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '422':
+        description: |
+          Nothing is changed: the edit enables the client or changes how it
+          connects, and the MCP server refused the connection with the edited
+          settings.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
@@ -621,6 +672,18 @@ client-complete-oauth:
           before redirecting back" (a shared "oauth" reauthorize whose flow
           never actually resolved via a callback).
         $ref: '../../openapi.yaml#/components/responses/Conflict'
+      '422':
+        description: |
+          The MCP server refused the connection with the new OAuth credentials,
+          so the client was not saved: a shared "oauth" client was not created
+          or changed, though the token its sign-in stored stays with its OAuth
+          config; for a per_user_oauth client, revoking the admin token is
+          attempted (a failure is logged, not answered) and the client is left
+          as it was.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':

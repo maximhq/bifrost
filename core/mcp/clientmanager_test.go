@@ -2519,7 +2519,7 @@ func TestUpdateClient_OpenAPI_SpecChangeRebuildsServer(t *testing.T) {
 	start := time.Now()
 	accountOf(m).set(newOpenAPITestConfig("petstore", "fail"))
 	err := m.UpdateClient(config.ID)
-	require.ErrorIs(t, err, ErrMCPSharedConnectFailedAfterUpdate)
+	require.ErrorIs(t, err, errMCPSharedConnectFailedAfterUpdate)
 	// The connect plugin gate flattens the dial error into a BifrostError, so the
 	// sentinel is not in the chain here; the message and the timing are the pins.
 	require.ErrorContains(t, err, "cannot produce a server")

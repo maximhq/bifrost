@@ -273,17 +273,6 @@ func GovernanceLogTimestampPrecision(config *lib.Config) time.Duration {
 	return 0
 }
 
-// AddMCPClient adds a new MCP client to the in-memory store
-func (s *BifrostHTTPServer) AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
-	if err := s.Config.AddMCPClient(ctx, clientConfig.ID, opts...); err != nil {
-		return err
-	}
-	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
-		logger.Warn("failed to sync MCP servers after adding client: %v", err)
-	}
-	return nil
-}
-
 // ReconnectMCPClient reconnects an MCP client to the in-memory store
 func (s *BifrostHTTPServer) ReconnectMCPClient(ctx context.Context, id string) error {
 	// Check if client is registered in Bifrost (can be not registered if client initialization failed)
@@ -324,17 +313,6 @@ func (s *BifrostHTTPServer) RefreshMCPClientTools(ctx context.Context, id string
 	return s.Client.RefreshMCPClientTools(ctx, id)
 }
 
-// UpdateMCPClient updates an MCP client in the in-memory store
-func (s *BifrostHTTPServer) UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
-	if err := s.Config.UpdateMCPClient(ctx, id, opts...); err != nil {
-		return err
-	}
-	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
-		logger.Warn("failed to sync MCP servers after editing client: %v", err)
-	}
-	return nil
-}
-
 // SyncMCPServersAfterToolsChange re-syncs the hosted /mcp server after a discovery change, so
 // checker refreshes and reconnects show up there like handler-driven updates. Writing the
 // discovery to the client's row is the shared discovery store's job. Best-effort: a failure is
@@ -348,15 +326,16 @@ func (s *BifrostHTTPServer) SyncMCPServersAfterToolsChange(ctx context.Context, 
 	}
 }
 
-// UpdateMCPClientCredentials saves credentials and refreshes the MCP server configuration.
-func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id string, newConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
-	if err := s.Config.UpdateMCPClientCredentials(ctx, id, opts...); err != nil {
-		return err
+// UpdateMCPClientCredentials reconnects an MCP client with the credentials the handler wrote (see
+// lib.Config.UpdateMCPClientCredentials): a failed re-read is a *lib.SavedNotAppliedError and a
+// reconnect that fails a *lib.NotAppliedError, the previous connection serving meanwhile. The hosted
+// MCP server is synced whatever that returned.
+func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	err := s.Config.UpdateMCPClientCredentials(ctx, id, opts...)
+	if syncErr := s.MCPServerHandler.SyncMCPServer(ctx); syncErr != nil {
+		logger.Warn("failed to sync MCP servers after updating client connection: %v", syncErr)
 	}
-	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
-		logger.Warn("failed to sync MCP servers after updating client connection: %v", err)
-	}
-	return nil
+	return err
 }
 
 // RemoveMCPClient makes memory and the runtime follow an MCP client delete the caller committed: the
@@ -384,12 +363,25 @@ func (s *BifrostHTTPServer) CloseAndMarkNeedsReauth(_ context.Context, id string
 	return s.Client.CloseAndMarkNeedsReauth(id)
 }
 
-// ReloadMCPClient re-reads an MCP client's row into the live store after a handler wrote a change
-// the runtime does not serve from, through lib.RefreshLiveStore (RefreshRetry unless opts are
-// given); the runtime is left as it is. When the retries run out the previous record is kept and a
-// *lib.SavedNotAppliedError returned.
+// ReloadMCPClient makes memory and the runtime follow an MCP client row a handler wrote (see
+// lib.Config.ReloadMCPClient): the record is re-read with RefreshRetry unless opts are given, then
+// the runtime connects, edits, enables or disables the client from it. A failed re-read is a
+// *lib.SavedNotAppliedError, and memory and the runtime stay as they were; a runtime that does not
+// take the record is a *lib.NotAppliedError, and memory holds the change. The hosted MCP server is
+// synced whatever that returned, so it lists what the runtime serves.
 func (s *BifrostHTTPServer) ReloadMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
-	return s.refreshRow(ctx, livestore.KindMCPClient, id, opts...)
+	err := s.Config.ReloadMCPClient(ctx, id, opts...)
+	if syncErr := s.MCPServerHandler.SyncMCPServer(ctx); syncErr != nil {
+		logger.Warn("failed to sync MCP servers after reloading client: %v", syncErr)
+	}
+	return err
+}
+
+// VerifyMCPClient checks that an MCP client configuration connects, as a build of it would, without
+// keeping the client or a connection (see bifrost.VerifyMCPClient); it answers nil for a client it
+// cannot check without building it (a stdio client) or that a build would not dial.
+func (s *BifrostHTTPServer) VerifyMCPClient(ctx context.Context, config *schemas.MCPClientConfig) (*schemas.MCPDiscovery, error) {
+	return s.Client.VerifyMCPClient(ctx, config)
 }
 
 // VerifyHeadersConnection delegates to the Bifrost client to verify an MCP

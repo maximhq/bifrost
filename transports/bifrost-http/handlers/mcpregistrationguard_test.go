@@ -156,7 +156,13 @@ type failingMCPManager struct {
 	MCPManager
 }
 
-func (failingMCPManager) AddMCPClient(context.Context, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
+// VerifyMCPClient reports that the manager was reached.
+func (failingMCPManager) VerifyMCPClient(context.Context, *schemas.MCPClientConfig) (*schemas.MCPDiscovery, error) {
+	return nil, errors.New("manager must not be reached")
+}
+
+// ReloadMCPClient reports that the manager was reached.
+func (failingMCPManager) ReloadMCPClient(context.Context, string, ...livestore.RefreshOption) error {
 	return errors.New("manager must not be reached")
 }
 

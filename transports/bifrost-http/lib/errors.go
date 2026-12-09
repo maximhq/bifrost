@@ -38,8 +38,8 @@ func IsSavedNotApplied(err error) bool {
 }
 
 // NotAppliedError is a write that is saved and in memory but that this node could not rebuild its
-// runtime from (a provider's instance, a relay's endpoint, an agent's runtime, a model router, a
-// plugin's instance): the runtime built before keeps serving, or none does when none was built yet.
+// runtime from (a provider's instance, an MCP client's connection, a relay's endpoint, an agent's
+// runtime, a model router, a plugin's instance): the runtime built before keeps serving, or none does when none was built yet.
 // It is never a reason to undo the write. A route answers it as saved but not applied
 // (IsSavedNotApplied); unlike a *SavedNotAppliedError, it says memory holds the change.
 type NotAppliedError struct {
