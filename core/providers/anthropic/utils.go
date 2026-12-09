@@ -1503,7 +1503,7 @@ func SupportsNativeSafeguards(ctx *schemas.BifrostContext, provider schemas.Mode
 // enabling a surface later is a catalog change rather than a code change.
 //
 // Claude API direct accepts it on the models that support auto mode: Sonnet 5,
-// Opus 4.7 or later (covering 4.8 and 5), and the Fable family.
+// Opus 4.7 or later (covering 4.8 and 5), Haiku 5.5, and the Fable family.
 //
 // Claude cloud surfaces require dangerous-tool-use-2026-09-03 alongside the
 // field. The shared request builder injects that beta after capability filtering.
@@ -1517,7 +1517,7 @@ func DefaultSupportsSafeguards(provider schemas.ModelProvider, model string) boo
 	default:
 		return false
 	}
-	return IsSonnet5Plus(model) || IsOpus47Plus(model) || IsFableFamily(model)
+	return IsSonnet5Plus(model) || IsOpus47Plus(model) || IsHaiku5Plus(model) || IsFableFamily(model)
 }
 
 // DefaultEagerInputStreaming reports whether Bifrost opts custom tools into

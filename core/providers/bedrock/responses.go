@@ -2525,6 +2525,15 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 		bifrostReq.Params.ExtraParams["cache_control"] = cc
 	}
 
+	// Claude Code's auto-mode safeguards rides the same way, under the key the Anthropic
+	// ingress uses: the provider serves it on InvokeModel and the Anthropic builder gates it.
+	if sg, ok := request.ExtraParams["safeguards"]; ok && sg != nil {
+		if bifrostReq.Params.ExtraParams == nil {
+			bifrostReq.Params.ExtraParams = make(map[string]interface{})
+		}
+		bifrostReq.Params.ExtraParams["safeguards"] = sg
+	}
+
 	// Convert additional model request fields to extra params
 	if request.AdditionalModelRequestFields.Len() > 0 {
 		fieldsToForward := request.AdditionalModelRequestFields
