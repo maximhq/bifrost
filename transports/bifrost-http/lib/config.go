@@ -2734,6 +2734,24 @@ func ResolveMCPClientAuthType(authType schemas.MCPAuthType, connectionType schem
 	}
 }
 
+// NormalizeMCPClientDescription returns an MCP client description trimmed of surrounding
+// whitespace, or why it cannot be stored. Models read the description in the code mode
+// catalogue, so it must stay one short line: at most schemas.MaxMCPClientDescriptionLength
+// characters (the unit config.schema.json's maxLength counts) and no control or line-separator characters (newline, carriage return and tab
+// included). The API create and update and the config.json load all apply it.
+func NormalizeMCPClientDescription(description string) (string, error) {
+	description = strings.TrimSpace(description)
+	if length := utf8.RuneCountInString(description); length > schemas.MaxMCPClientDescriptionLength {
+		return "", fmt.Errorf("description must be at most %d characters, got %d", schemas.MaxMCPClientDescriptionLength, length)
+	}
+	if strings.ContainsFunc(description, func(r rune) bool {
+		return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+	}) {
+		return "", fmt.Errorf("description must be a single line without control characters")
+	}
+	return description, nil
+}
+
 // mcpClientCredentialsLoadTimeout bounds discovering a client_credentials token
 // endpoint while loading config.json, so an unreachable upstream delays startup
 // by at most this long.
@@ -2784,6 +2802,13 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 				continue
 			}
 			c.AuthType = authType
+			description, err := NormalizeMCPClientDescription(c.Description)
+			if err != nil {
+				logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, err)
+				configData.rejectMCPClient(c)
+				continue
+			}
+			c.Description = description
 			// Lowercased here so the runtime and the store hold the keys the API would save.
 			c.PerUserHeaderKeys = mcputils.CanonicalizeHeaderKeys(c.PerUserHeaderKeys)
 			// The token endpoint is discovered and stored the same way the API does
@@ -3752,6 +3777,7 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 	return configstoreTables.TableMCPClient{
 		ClientID:               clientConfig.ID,
 		Name:                   clientConfig.Name,
+		Description:            clientConfig.Description,
 		EndpointSlug:           clientConfig.EndpointSlug,
 		IsCodeModeClient:       clientConfig.IsCodeModeClient,
 		ServerTypeOnSlug:       clientConfig.ServerTypeOnSlug,

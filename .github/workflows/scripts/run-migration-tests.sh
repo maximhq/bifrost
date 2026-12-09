@@ -1858,9 +1858,9 @@ query|NULL
 priority|0
 simple_medium_boundary|NULL
 medium_complex_boundary|NULL
-simple_phrases_json|NULL
-medium_phrases_json|NULL
-complex_phrases_json|NULL
+simple_phrases_json|'["hello"]'
+medium_phrases_json|'["summarize"]'
+complex_phrases_json|'["design a distributed system"]'
 semantic_provider|NULL
 semantic_embedding_model|NULL
 semantic_timeout_ns|NULL

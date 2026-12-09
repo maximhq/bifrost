@@ -261608,8 +261608,10 @@
                   "  pm.expect(result.instructions, 'instructions missing entirely - sse_mcp should still contribute: ' + pm.response.text()).to.be.a('string');",
                   "  pm.expect(result.instructions, 'a non-code-mode upstream must still be aggregated: ' + result.instructions).to.include('<mcp_server name=\"sse_mcp\">');",
                   "  // Its tools were replaced by the four meta-tools, so guidance naming them does not belong",
-                  "  // in a block every request pays for. It rides in the server's .pyi stub instead.",
-                  "  pm.expect(result.instructions, 'code mode client leaked into the aggregate: ' + result.instructions).to.not.include(pm.collectionVariables.get('codeModeInstructionsClient'));",
+                  "  // in a block every request pays for. It rides in the server's .pyi stub instead; the aggregate",
+                  "  // only names the server, on the code mode pointer line.",
+                  "  var codeModeClient = pm.collectionVariables.get('codeModeInstructionsClient');",
+                  "  pm.expect(result.instructions, 'code mode client leaked into the aggregate: ' + result.instructions).to.not.include('<mcp_server name=\\\"' + codeModeClient + '\\\">');",
                   "});"
                 ]
               }
