@@ -10778,6 +10778,7 @@
     "provider_with_rapidmlx_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10819,6 +10820,9 @@
         },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
+        },
+        "passthrough": {
+          "$ref": "#/$defs/passthrough_policy"
         },
         "custom_provider_config": {
           "$ref": "#/$defs/custom_provider_config"
