@@ -45,6 +45,40 @@ Use an absolute HTTP or HTTPS callback URL without credentials embedded in the U
   An in-memory KV store loses pending deliveries on restart. Log stores such as ClickHouse are built for recording and querying events, rather than repeatedly updating a delivery queue. Agent Logs still record notification and delivery attempts, while the configuration database tracks what remains to be delivered.
 </Accordion>
 
+## How callback secrets are stored
+
+Bifrost stores your notification token and callback credentials exactly as you send them and sends them back as your values. A value that starts with `env.` or `vault.` is still your value: Bifrost never reads it as a reference to its own environment or vault. HTTP header values cannot carry leading whitespace, so a token that starts with spaces arrives without them.
+
+| Deployment | How the token and credentials are stored |
+| --- | --- |
+| An encryption key is configured | Encrypted with the key (AES-256-GCM). |
+| No encryption key, no vault writes | As you sent them, in plain text. |
+| No encryption key, vault writes configured | Not stored. A registration that carries a token or credentials is refused: JSON-RPC returns an invalid params error and REST returns `400`, both naming the encryption key. A registration without them is accepted. |
+
+Callback secrets are never written to, read from or removed from a vault. A refused explicit registration changes nothing on the agent server, so an existing registration keeps working. The table applies when a registration is saved: existing registrations keep the storage they were saved with until they are registered again, so adding an encryption key or turning on vault writes later does not change rows already stored.
+
+<Warning>
+Configure the **same encryption key** on every Bifrost node that saves registrations or delivers updates before you send push traffic to it. A node that cannot decrypt a registration's secrets does not send them: the delivery stops at once and records `encryption key unavailable or wrong`. Restore the key the secrets were stored with, or register the callback again.
+</Warning>
+
+<Accordion title="Upgrading from an earlier release">
+  Earlier releases read a stored token or credentials that started with `env.` or `vault.` as a reference to the gateway's own environment variable or vault entry. On upgrade, every registration saved with such a value is suspended. Bifrost never resolves or sends it, and each delivery for it stops at once with an error telling you to register the push configuration again. Registrations saved with other values keep working.
+
+  1. Stop every node that runs an earlier release, including nodes that only deliver updates, before the upgraded nodes accept traffic. Earlier nodes still resolve such values.
+  2. For each suspended registration, call the A2A create-task-push-configuration operation **through Bifrost** again with the same task ID and **the same config ID**, plus the callback URL and callback authentication. Reusing the config ID replaces the suspended registration instead of adding a second one.
+  3. Deliveries that already stopped are not retried. Read the task's current state with the A2A get-task operation; later updates are delivered normally. An identical update sent again by the agent counts as a duplicate and is not delivered again.
+
+  Earlier releases with vault writes stored callback secrets in shared vault entries named `<vault prefix>/config_agent_push_configs/<agent name>/token` and `.../auth_credentials` (the prefix is `bifrost` by default). Bifrost never deletes them. Once no node runs an earlier release, remove them with your vault's own tools.
+</Accordion>
+
+<Accordion title="Downgrading to an earlier release">
+  An earlier release resolves stored callback secrets as gateway references. Keep push notifications turned off on it until you can run a release with this change again:
+
+  1. Before it starts, set the External Client URL to an empty value. In `config.json`, set `"a2a_external_client_url": ""` under `client` explicitly: removing the key keeps a URL saved in the database. Without `config.json`, clear **External Client URL** in **Agents → Agent Settings** and save. This turns off Agent Gateway protocol operations, push registration and the push ingress on that release.
+  2. Check every node: **Agents → Agent Settings** shows no External Client URL, and a `POST` to `/agents/a2a/<agent name>/push/callback` returns `503`.
+  3. Make sure no delivery is pending: an earlier release keeps delivering queued updates even with External Client URL cleared. Let nodes with this change finish the queue first, or delete the rows with `status = 'pending'` from `config_agent_push_deliveries`.
+</Accordion>
+
 ## Manage saved configurations
 
 Open **Agent Gateway → Push Configurations** to find registrations by agent, task ID, config ID, or callback URL. The table also shows the tenant and last update time. Click an agent, identifier, or callback URL to filter by it. Right-click the same value to copy it.

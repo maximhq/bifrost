@@ -1,4 +1,3 @@
-- feat: speech sessions are logged with their full input text
-- feat: streamed multipart passthrough uploads are summarized with each part's content type
-- fix: log previews for agent-loop requests use the latest tool call or result
-- chore: upgraded Go to 1.27.4, core to v1.16.0 and framework to v1.13.0
+- feat: logs record safeguard requests, per-tool outcomes and classifier stages, and hold the parent row until the verdicts arrive
+- feat: honor the provider's `raw_request_response_mode` when storing raw payloads
+- chore: upgraded core to v1.19.0 and framework to v1.16.0

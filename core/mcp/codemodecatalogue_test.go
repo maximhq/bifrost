@@ -41,11 +41,17 @@ func newCatalogueManager(t *testing.T) *MCPManager {
 	m := newManagerWithInstructions(t)
 	addCodeModeClient(t, m, "codey")
 	addCodeModeClient(t, m, "scripty")
-	m.mu.Lock()
-	m.clientMap["codey-id"].ExecutionConfig.Description = "Runs build scripts"
-	m.mu.Unlock()
+	setRecord(t, m, "codey-id", func(config *schemas.MCPClientConfig) { config.Description = "Runs build scripts" })
 	m.toolsManager.SetCodeMode(newCatalogueCodeMode())
 	return m
+}
+
+// setRecord replaces the client's record in m's test account with a copy that has edit applied.
+func setRecord(t *testing.T, m *MCPManager, id string, edit func(*schemas.MCPClientConfig)) {
+	t.Helper()
+	edited, err := editedRecord(m, id, edit)
+	require.NoError(t, err)
+	accountOf(m).set(edited)
 }
 
 // listToolFilesDescription is the listToolFiles description GetAvailableTools lists on ctx.
@@ -84,7 +90,9 @@ func TestCodeModeCatalogue_FollowsWhatTheCallerCanReach(t *testing.T) {
 		{name: "include tools", ctx: scoped(schemas.MCPContextKeyIncludeTools, []string{"codey-*"}), want: header + "\n- codey: Runs build scripts"},
 		{
 			name: "server with no visible tool", ctx: plain(), want: header + "\n- codey: Runs build scripts",
-			setup: func(m *MCPManager) { m.clientMap["scripty-id"].ExecutionConfig.ToolsToExecute = []string{} },
+			setup: func(m *MCPManager) {
+				setRecord(t, m, "scripty-id", func(config *schemas.MCPClientConfig) { config.ToolsToExecute = []string{} })
+			},
 		},
 		{name: "gateway install", ctx: schemas.NewBifrostContext(WithGatewayTools(context.Background()), schemas.NoDeadline), want: catalogueBaseDescription},
 		{name: "gateway sync", ctx: schemas.NewBifrostContext(WithAllTools(context.Background()), schemas.NoDeadline), want: catalogueBaseDescription},
@@ -180,7 +188,7 @@ func TestCodeModePointer(t *testing.T) {
 	})
 
 	t.Run("stands alone, and needs a code mode implementation", func(t *testing.T) {
-		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 		addCodeModeClient(t, m, "codey")
 		assert.Empty(t, m.GetAggregatedServerInstructions(context.Background()), "no code mode implementation, no code mode tools to point at")
 
@@ -217,7 +225,7 @@ func TestCodeModePointer(t *testing.T) {
 	})
 
 	t.Run("injected once into chat and responses requests", func(t *testing.T) {
-		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 		addCodeModeClient(t, m, "codey")
 		m.toolsManager.SetCodeMode(newCatalogueCodeMode())
 
@@ -243,12 +251,12 @@ func TestCodeModePointer(t *testing.T) {
 func BenchmarkGetAvailableTools_CodeModeCatalogue(b *testing.B) {
 	for _, codeMode := range []bool{false, true} {
 		b.Run(fmt.Sprintf("code_mode=%v", codeMode), func(b *testing.B) {
-			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			m.toolsManager.SetCodeMode(newCatalogueCodeMode())
 			for i := range 10 {
 				name := fmt.Sprintf("client%02d", i)
 				config := &schemas.MCPClientConfig{ID: name, Name: name, ToolsToExecute: []string{"*"}, IsCodeModeClient: codeMode, Description: "Reads and writes " + name}
-				m.clientMap[name] = &schemas.MCPClientState{Name: name, ExecutionConfig: config}
+				putClient(m, &schemas.MCPClientState{Name: name, ExecutionConfig: config})
 				tools := map[string]schemas.ChatTool{}
 				for j := range 5 {
 					tool := fmt.Sprintf("%s-tool%d", name, j)

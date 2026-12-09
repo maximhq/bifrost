@@ -22,6 +22,7 @@ import (
 	coremcp "github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
@@ -37,8 +38,8 @@ var sseHeartbeatInterval = 15 * time.Second
 // every caller, so it carries no caller's name.
 const mcpServerName = "bifrost"
 
-// MCPToolExecutor interface defines the method needed for executing MCP tools
-type MCPToolManager interface {
+// MCPToolExecutor runs MCP tools for the MCP server endpoint.
+type MCPToolExecutor interface {
 	GetAvailableMCPTools(ctx context.Context) []schemas.ChatTool
 	// GetMCPServerInstructions returns the upstream instructions this request may see,
 	// already aggregated and size-bounded. Scoped by the same context the tool filter reads.
@@ -65,18 +66,10 @@ type MCPGatewayAdmitter interface {
 	MCPClientToolAccess(ctx *schemas.BifrostContext, slug string, access schemas.Access) (served []string, ok bool)
 }
 
-// VirtualKeyCache resolves a virtual key by its row ID from an in-memory cache,
-// letting the JWT auth path avoid a per-request database read. Satisfied by the
-// governance plugin's in-memory store. Optional: when nil (or a cache miss), the
-// handler falls back to the config store.
-type VirtualKeyCache interface {
-	GetVirtualKeyByID(ctx context.Context, vkID string) (*tables.TableVirtualKey, bool)
-}
-
 // MCPServerHandler manages HTTP requests for MCP server operations
 // It implements the MCP protocol over HTTP streaming (SSE) for MCP clients
 type MCPServerHandler struct {
-	toolManager MCPToolManager
+	toolExecutor MCPToolExecutor
 	// admitter answers what the request may reach. Optional: without one nothing resolves access,
 	// and every request is served unrestricted.
 	admitter MCPGatewayAdmitter
@@ -85,10 +78,6 @@ type MCPServerHandler struct {
 	// governance's: whether a user-mode caller still exists, and whether user mode is offered at
 	// all. Optional.
 	identityResolver OAuth2IdentityResolver
-	// vkCache serves by-ID virtual key lookups on the JWT auth path from the
-	// governance in-memory store, avoiding a per-request DB read. Optional: a nil
-	// cache or a miss falls back to the config store. See getVirtualKeyByID.
-	vkCache VirtualKeyCache
 	// mcpServer is the one server every caller is served from, for the life of the handler. What
 	// each caller sees of it is decided per request, from the tool list stamped on the request
 	// context, so nothing about it is per caller. Its tools are replaced in place on a registry change.
@@ -119,9 +108,7 @@ func (h *MCPServerHandler) SetTokenValidator(validator MCPTokenValidator) {
 func (h *MCPServerHandler) VerifyBifrostToken(ctx *fasthttp.RequestCtx, rawToken, audience string) (*MCPTokenClaims, error) {
 	// Never verify against an issuer derived from the request Host header, which
 	// the caller controls: with none pinned, no token is accepted.
-	h.config.Mu.RLock()
-	oauthCfg := h.config.ClientConfig.OAuth2ServerConfig
-	h.config.Mu.RUnlock()
+	oauthCfg := h.config.ClientSettings().OAuth2ServerConfig
 	if oauthCfg == nil || strings.TrimSpace(oauthCfg.IssuerURL.GetValue()) == "" {
 		return nil, fmt.Errorf("issuer_url is not set")
 	}
@@ -143,36 +130,32 @@ func (h *MCPServerHandler) GatewayAudience(ctx *fasthttp.RequestCtx) string {
 	return oauth2GatewayAudience(ctx, h.config)
 }
 
-// getVirtualKeyByID resolves a virtual key by its row ID for the JWT auth path,
-// preferring the governance in-memory cache and falling back to the config store
-// on a miss (e.g. a key created since the cache last refreshed) or when no cache
-// is wired. Whether the key may be used is not decided here: governance refuses a
-// key that is inactive or expired, from the grant it resolves for it.
-func (h *MCPServerHandler) getVirtualKeyByID(ctx context.Context, vkID string) (*tables.TableVirtualKey, error) {
-	return virtualKeyByID(ctx, h.vkCache, h.config.ConfigStore, vkID)
-}
-
-// NewMCPServerHandler creates a new MCP server handler instance
-func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolManager MCPToolManager, admitter MCPGatewayAdmitter, identityResolver OAuth2IdentityResolver, vkCache VirtualKeyCache) (*MCPServerHandler, error) {
+// NewMCPServerHandler creates a new MCP server handler instance. config, with its client config and
+// live store, and toolExecutor are required. admitter may be nil, in which case nothing governs the
+// gateway and a request reaches every enabled client; identityResolver may be nil, in which case
+// the user-mode checks on a token are skipped.
+func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolExecutor MCPToolExecutor, admitter MCPGatewayAdmitter, identityResolver OAuth2IdentityResolver) (*MCPServerHandler, error) {
 	if config == nil {
-		return nil, fmt.Errorf("config is required")
+		return nil, MissingDependency("mcp server", "config")
 	}
-	if toolManager == nil {
-		return nil, fmt.Errorf("tool manager is required")
+	if toolExecutor == nil {
+		return nil, MissingDependency("mcp server", "toolExecutor")
+	}
+	if config.LiveStore == nil {
+		return nil, MissingDependency("mcp server", "config.LiveStore")
 	}
 
 	handler := &MCPServerHandler{
-		toolManager:      toolManager,
+		toolExecutor:     toolExecutor,
 		admitter:         admitter,
 		config:           config,
 		identityResolver: identityResolver,
-		vkCache:          vkCache,
 	}
 
-	handler.served, _ = toolManager.(MCPResourcesAndPromptsServer)
+	handler.served, _ = toolExecutor.(MCPResourcesAndPromptsServer)
 	handler.mcpServer = handler.buildServer()
 	handler.transport = newMCPTransport(handler.mcpServer)
-	handler.UpdateServerMaxProtocolVersion(config.ClientConfig.MCPServerMaxProtocolVersion)
+	handler.UpdateServerMaxProtocolVersion(config.ClientSettings().MCPServerMaxProtocolVersion)
 	if err := handler.SyncMCPServer(ctx); err != nil {
 		return nil, fmt.Errorf("failed to sync all MCP servers: %w", err)
 	}
@@ -182,7 +165,7 @@ func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolManager MC
 	// request need not pay the load. This is the single startup warm path for both
 	// OSS and enterprise. Best-effort — the verify path lazily loads it on a miss —
 	// but a failure is logged since a persistent one means OAuth cannot work.
-	if config.ClientConfig.IsMCPOAuthDiscoveryEnabled() {
+	if config.ClientSettings().IsMCPOAuthDiscoveryEnabled() {
 		if _, err := handler.config.GetOAuth2SigningKey(ctx); err != nil {
 			logger.Warn("mcp: failed to warm oauth2 signing key: %v", err)
 		}
@@ -359,7 +342,14 @@ func runMCPStreamCompleter(completerSlot *atomic.Value) []schemas.PluginLogEntry
 // The lists are read without the trigger's identity: some syncs run on an admin's request,
 // and a client with per_user_discovery on would otherwise publish that admin's own discovery to
 // every caller. Such a client is served through placeholders instead (see mcpserverpercaller.go).
+//
+// A nil handler syncs nothing and returns nil: an MCP client change can be applied before the
+// server builds its handler (while it boots), and building the handler syncs every MCP server,
+// so the change is not lost.
 func (h *MCPServerHandler) SyncMCPServer(_ context.Context) error {
+	if h == nil {
+		return nil
+	}
 	ctx := context.Background()
 	h.syncMu.Lock()
 	defer h.syncMu.Unlock()
@@ -381,7 +371,7 @@ func (h *MCPServerHandler) install(perCaller *perCallerEntries) {
 	h.perCaller.Store(h.perCaller.Load().union(perCaller))
 	// App-only tools are installed too; who may see and call them is decided per request.
 	// Installs every tool /mcp or a client's /mcp/<slug> may serve; code mode is decided per request.
-	availableTools := h.toolManager.GetAvailableMCPTools(coremcp.WithGatewayTools(ctx))
+	availableTools := h.toolExecutor.GetAvailableMCPTools(coremcp.WithGatewayTools(ctx))
 	tools, index := h.serverTools(availableTools)
 	index = h.indexServerTypesOnSlug(ctx, index, availableTools)
 	tools = append(tools, h.perCallerServerTools(perCaller, tools)...)
@@ -425,7 +415,7 @@ func (h *MCPServerHandler) forwardDiscoverInstructions(ctx context.Context, _ an
 // setInstructions applies the request's upstream instructions. Silent when there are none, so no
 // upstream instructions means no field at all rather than an empty one.
 func (h *MCPServerHandler) setInstructions(ctx context.Context, field *string) {
-	if instructions := h.toolManager.GetMCPServerInstructions(ctx); instructions != "" {
+	if instructions := h.toolExecutor.GetMCPServerInstructions(ctx); instructions != "" {
 		*field = instructions
 	}
 }
@@ -510,7 +500,8 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 
 	// Execute the tool via tool executor
 	ctx = withInputResumption(withCallerCapabilities(ctx), request.Params.MultiRoundTripParams)
-	toolMessage, err := h.toolManager.ExecuteChatMCPTool(ctx, &toolCall)
+	ctx = withProgressRelay(ctx, request.Params.Meta)
+	toolMessage, err := h.toolExecutor.ExecuteChatMCPTool(ctx, &toolCall)
 	if err != nil {
 		logger.Debug("[mcp-server] tool handler error tool=%q error=%s", toolName, bifrost.GetErrorMessage(err))
 		if authReq := err.ExtraFields.MCPAuthRequired; authReq != nil {
@@ -526,6 +517,31 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 		result.RequestState = coremcp.WrapRoundTripState(coremcp.CallRoundTripID(ctx), result.RequestState)
 	}
 	return result
+}
+
+// withProgressRelay sends the caller the progress the upstream reports on this call, under the
+// caller's own progressToken. Without a token, ctx is returned unchanged.
+func withProgressRelay(ctx context.Context, meta *mcp.Meta) context.Context {
+	if meta == nil || meta.ProgressToken == nil {
+		return ctx
+	}
+	srv := server.ServerFromContext(ctx)
+	if srv == nil {
+		return ctx
+	}
+	token := meta.ProgressToken
+	return context.WithValue(ctx, schemas.BifrostContextKeyMCPProgressReporter, coremcp.ProgressReporter(func(callCtx context.Context, progress float64, total *float64, message string) {
+		params := map[string]any{"progressToken": token, "progress": progress}
+		if total != nil {
+			params["total"] = *total
+		}
+		if message != "" {
+			params["message"] = message
+		}
+		if err := srv.SendNotificationToClient(callCtx, string(mcp.MethodNotificationProgress), params); err != nil {
+			logger.Debug("[mcp-server] progress not relayed: %v", err)
+		}
+	}))
 }
 
 // gatewayTool is the MCP form of a Bifrost tool, as tools/list sends it.
@@ -670,7 +686,7 @@ func (h *MCPServerHandler) narrowListedTools(ctx context.Context, _ any, _ *mcp.
 	var available []schemas.ChatTool
 	listsCatalogue := slices.ContainsFunc(result.Tools, func(tool mcp.Tool) bool { return tool.Name == coremcp.ToolTypeListToolFiles })
 	if listsCatalogue || narrowed || perCaller != nil {
-		available = h.toolManager.GetAvailableMCPTools(callerCtx)
+		available = h.toolExecutor.GetAvailableMCPTools(callerCtx)
 	}
 	if listsCatalogue {
 		describeCodeModeServers(available, result)
@@ -707,10 +723,7 @@ func (h *MCPServerHandler) narrowListedTools(ctx context.Context, _ any, _ *mcp.
 // indexServerTypesOnSlug records the clients whose own /mcp/<slug> overrides code mode, and whether the
 // code-mode tools were installed only for such a slug.
 func (h *MCPServerHandler) indexServerTypesOnSlug(ctx context.Context, index *gatewayToolIndex, installed []schemas.ChatTool) *gatewayToolIndex {
-	if h.config == nil {
-		return index
-	}
-	modes := h.config.GetMCPServerTypesOnSlug()
+	modes := h.serverTypesOnSlug()
 	if len(modes) == 0 {
 		return index
 	}
@@ -718,7 +731,7 @@ func (h *MCPServerHandler) indexServerTypesOnSlug(ctx context.Context, index *ga
 		index = &gatewayToolIndex{}
 	}
 	index.serverTypesOnSlug = modes
-	index.codeModeOnlyOnSlug = listsCodeModeTools(installed) && !listsCodeModeTools(h.toolManager.GetAvailableMCPTools(coremcp.WithAllTools(ctx)))
+	index.codeModeOnlyOnSlug = listsCodeModeTools(installed) && !listsCodeModeTools(h.toolExecutor.GetAvailableMCPTools(coremcp.WithAllTools(ctx)))
 	return index
 }
 
@@ -738,6 +751,47 @@ func describeCodeModeServers(available []schemas.ChatTool, result *mcp.ListTools
 		}
 		return
 	}
+}
+
+// mcpClientCodeModes is the code mode of an MCP client whose server_type_on_slug overrides
+// is_code_mode_client.
+type mcpClientCodeModes struct {
+	Global bool // on /mcp, Virtual MCPs and LLM requests
+	OnSlug bool // on its own /mcp/<slug>
+}
+
+// serverTypesOnSlug returns every enabled MCP client with a server_type_on_slug override, keyed by
+// client name; nil when none has one.
+func (h *MCPServerHandler) serverTypesOnSlug() map[string]mcpClientCodeModes {
+	var result map[string]mcpClientCodeModes
+	h.config.LiveStore.Collections.MCPClients.Range(func(client *registry.MCPClient) bool {
+		if client.Config.Disabled {
+			return true
+		}
+		onSlug, overrides := client.Config.ServerTypeOnSlug.CodeModeOverride()
+		if !overrides {
+			return true
+		}
+		if result == nil {
+			result = make(map[string]mcpClientCodeModes)
+		}
+		result[client.Config.Name] = mcpClientCodeModes{Global: client.Config.IsCodeModeClient, OnSlug: onSlug}
+		return true
+	})
+	return result
+}
+
+// enabledMCPClientBySlug returns the MCP client served at /mcp/<slug>. A disabled client is not
+// found, so its endpoint is not served (admit 403).
+func (h *MCPServerHandler) enabledMCPClientBySlug(slug string) (*registry.MCPClient, bool) {
+	if slug == "" {
+		return nil, false
+	}
+	client, ok := h.config.LiveStore.Collections.MCPClients.GetBy(registry.MCPClientBySlug, slug)
+	if !ok || client.Config.Disabled {
+		return nil, false
+	}
+	return client, true
 }
 
 // listsCodeModeTools reports whether tools include the code-mode tools.
@@ -893,9 +947,9 @@ func mcpAuthRequiredToolResult(authReq *schemas.MCPAuthRequiredError) string {
 // governed, so a client slug is served whole, as /mcp serves it.
 func (h *MCPServerHandler) admitBySlug(bifrostCtx *schemas.BifrostContext, slug string, access schemas.Access) *mcpRefusal {
 	if h.admitter == nil {
-		if _, clientName, found := h.config.GetMCPClientBySlug(slug); found {
-			bifrostCtx.SetValue(schemas.MCPContextKeyIncludeTools, []string{clientName + "-*"})
-			bifrostCtx.SetValue(schemas.BifrostContextKeyMCPGatewayClient, clientName)
+		if client, found := h.enabledMCPClientBySlug(slug); found {
+			bifrostCtx.SetValue(schemas.MCPContextKeyIncludeTools, []string{client.Config.Name + "-*"})
+			bifrostCtx.SetValue(schemas.BifrostContextKeyMCPGatewayClient, client.Config.Name)
 			return nil
 		}
 		return &mcpRefusal{status: fasthttp.StatusForbidden, message: "access_denied"}
@@ -907,13 +961,13 @@ func (h *MCPServerHandler) admitBySlug(bifrostCtx *schemas.BifrostContext, slug 
 	}
 	if served, ok := h.admitter.MCPClientToolAccess(bifrostCtx, slug, access); ok {
 		bifrostCtx.SetValue(schemas.MCPContextKeyIncludeTools, served)
-		if _, clientName, found := h.config.GetMCPClientBySlug(slug); found {
-			bifrostCtx.SetValue(schemas.BifrostContextKeyMCPGatewayClient, clientName)
+		if client, found := h.enabledMCPClientBySlug(slug); found {
+			bifrostCtx.SetValue(schemas.BifrostContextKeyMCPGatewayClient, client.Config.Name)
 		}
 		return nil
 	}
 	// The wire answer stays 403 either way so slugs can't be probed; the log says which it was.
-	if _, _, found := h.config.GetMCPClientBySlug(slug); found {
+	if _, found := h.enabledMCPClientBySlug(slug); found {
 		logger.Debug("mcp: refused /mcp/%s: MCP client exists but the caller's access does not grant it", slug)
 	} else {
 		logger.Debug("mcp: refused /mcp/%s: no enabled MCP client and no Virtual MCP granted to the caller has this slug", slug)
@@ -961,20 +1015,18 @@ func (h *MCPServerHandler) refuseOrigin(ctx *fasthttp.RequestCtx) bool {
 // originAllowed guards /mcp against DNS rebinding. Without auth, "*" and same-origin do not count
 // (a rebound page is same-origin); with auth, allowed_origins applies as configured.
 func (h *MCPServerHandler) originAllowed(origin string) bool {
-	h.config.Mu.RLock()
-	enforceAuth, allowed := h.config.ClientConfig.EnforceAuthOnInference, h.config.ClientConfig.AllowedOrigins
-	h.config.Mu.RUnlock()
+	cc := h.config.ClientSettings()
+	enforceAuth, allowed := cc.EnforceAuthOnInference, cc.AllowedOrigins
 	if enforceAuth {
 		return IsOriginAllowed(origin, allowed)
 	}
 	return originExplicitlyAllowed(origin, allowed)
 }
 
-// authSettings reads the two settings admission depends on under the config lock.
+// authSettings reads the two settings admission depends on, from one client settings record.
 func (h *MCPServerHandler) authSettings() (enforceAuth bool, authMode tables.MCPServerAuthMode) {
-	h.config.Mu.RLock()
-	defer h.config.Mu.RUnlock()
-	return h.config.ClientConfig.EnforceAuthOnInference, h.config.ClientConfig.MCPServerAuthMode
+	cc := h.config.ClientSettings()
+	return cc.EnforceAuthOnInference, cc.MCPServerAuthMode
 }
 
 // discoveryEnabled reports whether Bifrost-issued OAuth tokens are accepted on /mcp, which is also
@@ -1073,7 +1125,7 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 					return fmt.Errorf("user is no longer active")
 				}
 			}
-			return injectJWTContext(bifrostCtx, claims, nil)
+			return injectJWTContext(bifrostCtx, claims, "")
 
 		case schemas.MCPAuthModeSession:
 			// Session-mode tokens carry no verified identity. When the operator
@@ -1085,7 +1137,7 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				ctx.Response.Header.Set("WWW-Authenticate", wwwAuthenticateValue(ctx, h.config))
 				return fmt.Errorf("authentication required; session-mode tokens are not accepted when authentication is enforced - re-authenticate with a virtual key or user identity")
 			}
-			return injectJWTContext(bifrostCtx, claims, nil)
+			return injectJWTContext(bifrostCtx, claims, "")
 
 		case schemas.MCPAuthModeVK:
 			// Live virtual-key identity cutoff: when virtual-key identity has been
@@ -1103,14 +1155,14 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			}
 			// The token names the key by row ID; governance resolves keys by value, so the
 			// row is read to stamp the value. Nothing else about the key is decided here.
-			vk, err := h.getVirtualKeyByID(ctx, claims.Subject)
+			vkValue, err := virtualKeyValueByID(h.config.LiveStore, claims.Subject)
 			if err != nil {
 				return err
 			}
-			return injectJWTContext(bifrostCtx, claims, vk)
+			return injectJWTContext(bifrostCtx, claims, vkValue)
 
 		default:
-			return injectJWTContext(bifrostCtx, claims, nil)
+			return injectJWTContext(bifrostCtx, claims, "")
 		}
 	}
 
@@ -1192,6 +1244,22 @@ func convertToolFunctionParametersToMCPInputSchema(params *schemas.ToolFunctionP
 			return true
 		})
 		inputSchema.Defs = defs
+	}
+
+	// A root-level oneOf/anyOf/allOf (a tagged union) carries the tool's arguments; mcp-go writes
+	// AdditionalFields back out as top-level keywords.
+	for keyword, branches := range map[string][]schemas.OrderedMap{"oneOf": params.OneOf, "anyOf": params.AnyOf, "allOf": params.AllOf} {
+		if len(branches) == 0 {
+			continue
+		}
+		if inputSchema.AdditionalFields == nil {
+			inputSchema.AdditionalFields = make(map[string]any, 1)
+		}
+		members := make([]any, len(branches))
+		for i := range branches {
+			members[i] = &branches[i]
+		}
+		inputSchema.AdditionalFields[keyword] = members
 	}
 
 	return inputSchema
@@ -1302,8 +1370,9 @@ func mcpRequestHeader(ctx *fasthttp.RequestCtx) http.Header {
 	return header
 }
 
-// opensMCPStream reports whether the request is one whose answer is an SSE stream: the legacy GET
-// stream, or a 2026-07-28 subscriptions/listen. Everything else is answered inline.
+// opensMCPStream reports whether the request is one whose answer may be an SSE stream: the legacy GET
+// stream, a 2026-07-28 subscriptions/listen, or a tools/call that asks for progress. Everything else
+// is answered inline.
 func opensMCPStream(ctx *fasthttp.RequestCtx) bool {
 	if ctx.IsGet() {
 		return true
@@ -1311,10 +1380,17 @@ func opensMCPStream(ctx *fasthttp.RequestCtx) bool {
 	if !ctx.IsPost() {
 		return false
 	}
-	if method := ctx.Request.Header.Peek(mcp.HeaderMethod); len(method) > 0 {
-		return string(method) == string(mcp.MethodSubscriptionsListen)
+	method := string(ctx.Request.Header.Peek(mcp.HeaderMethod))
+	if method == "" {
+		method = gjson.GetBytes(ctx.PostBody(), "method").Str
 	}
-	return gjson.GetBytes(ctx.PostBody(), "method").Str == string(mcp.MethodSubscriptionsListen)
+	switch method {
+	case string(mcp.MethodSubscriptionsListen):
+		return true
+	case string(mcp.MethodToolsCall):
+		return gjson.GetBytes(ctx.PostBody(), "params._meta.progressToken").Exists()
+	}
+	return false
 }
 
 // mcpBufferedWriter writes an inline answer straight into the fasthttp response. It reports that it

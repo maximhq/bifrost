@@ -807,6 +807,16 @@ func (m *ToolsManager) ExecuteTool(
 	clientConn *client.Client,
 	executionConfig *schemas.MCPClientConfig,
 ) (*schemas.BifrostMCPResponse, error) {
+	return m.executeToolWithResolved(ctx, request, clientConn, executionConfig, nil)
+}
+
+func (m *ToolsManager) executeToolWithResolved(
+	ctx *schemas.BifrostContext,
+	request *schemas.BifrostMCPRequest,
+	clientConn *client.Client,
+	executionConfig *schemas.MCPClientConfig,
+	resolvedTool *schemas.ChatTool,
+) (*schemas.BifrostMCPResponse, error) {
 	// Validate request is not nil
 	if request == nil {
 		return nil, fmt.Errorf("request cannot be nil")
@@ -843,7 +853,7 @@ func (m *ToolsManager) ExecuteTool(
 	now := time.Now()
 
 	// Execute the tool in Chat format (internal execution format)
-	chatResult, clientName, originalToolName, err := m.executeToolInternal(ctx, toolCall, clientConn, executionConfig)
+	chatResult, clientName, originalToolName, err := m.executeToolInternal(ctx, toolCall, clientConn, executionConfig, resolvedTool)
 	if err != nil {
 		return nil, err
 	}
@@ -889,6 +899,7 @@ func (m *ToolsManager) executeToolInternal(
 	toolCall *schemas.ChatAssistantMessageToolCall,
 	clientConn *client.Client,
 	executionConfig *schemas.MCPClientConfig,
+	cachedTool *schemas.ChatTool,
 ) (*schemas.ChatMessage, string, string, error) {
 	toolName := *toolCall.Function.Name
 
@@ -948,6 +959,12 @@ func (m *ToolsManager) executeToolInternal(
 			Arguments: arguments,
 		},
 	}
+	if cachedTool == nil && m.clientManager != nil && executionConfig != nil {
+		if t, ok := m.clientManager.GetToolsForClient(ctx, executionConfig.ID)[toolName]; ok {
+			cachedTool = &t
+		}
+	}
+	ApplyParamHeaders(clientConn, &callRequest, cachedTool)
 
 	// ToolCallRetryConfig, not ConnectRetryConfig/PerCallConnectRetryConfig:
 	// unlike a bare connect, this call may not be idempotent, so it only gets
@@ -1011,7 +1028,7 @@ func (m *ToolsManager) executeToolInternal(
 			// The background reconnect stays independent of it either way:
 			// triggerBackgroundReconnect runs on context.Background().
 			recoveryCtx := schemas.NewBifrostContext(toolCtx, schemas.NoDeadline)
-			retryResponse, recovered, budgetExhausted := m.attemptCallFailureRecovery(recoveryCtx, toolName, callRequest, executionConfig, toolExecutionTimeout)
+			retryResponse, recovered, budgetExhausted := m.attemptCallFailureRecovery(recoveryCtx, toolName, callRequest, executionConfig, cachedTool, toolExecutionTimeout)
 			recoveryExhaustedBudget = budgetExhausted
 			if recovered {
 				// Mirrors the non-retry success path below, IsError included.
@@ -1111,6 +1128,7 @@ func (m *ToolsManager) attemptCallFailureRecovery(
 	toolName string,
 	callRequest mcp.CallToolRequest,
 	executionConfig *schemas.MCPClientConfig,
+	cachedTool *schemas.ChatTool,
 	toolExecutionTimeout time.Duration,
 ) (*mcp.CallToolResult, bool, bool) {
 	state, stateDiscovery := m.clientManager.GetClientForTool(ctx, toolName)
@@ -1127,8 +1145,10 @@ func (m *ToolsManager) attemptCallFailureRecovery(
 	// to retry would auto-retry an actually-destructive tool whose server
 	// simply never set the hint.
 	retryOptedOut := false
+	retryTool := cachedTool
 	if state != nil {
 		if tool, ok := stateDiscovery.GetTools()[toolName]; ok {
+			retryTool = &tool
 			readOnly := false
 			destructive := true
 			idempotent := false
@@ -1153,10 +1173,15 @@ func (m *ToolsManager) attemptCallFailureRecovery(
 	var retryResponse *mcp.CallToolResult
 	recovered, budgetExhausted := m.recoverCall(ctx, toolName, state, executionConfig, toolExecutionTimeout, retryOptedOut,
 		func(state *schemas.MCPClientState) bool {
-			_, ok := m.clientManager.GetToolsForClient(ctx, state.ExecutionConfig.ID)[toolName]
-			return ok
+			reconnectedTools := m.clientManager.GetToolsForClient(ctx, state.ExecutionConfig.ID)
+			if updated, ok := reconnectedTools[toolName]; ok {
+				retryTool = &updated
+				return true
+			}
+			return false
 		},
 		func(ctx context.Context, conn *client.Client) error {
+			ApplyParamHeaders(conn, &callRequest, retryTool)
 			var err error
 			retryResponse, err = CallUpstreamTool(ctx, conn, callRequest, true)
 			return err

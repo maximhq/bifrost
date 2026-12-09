@@ -17,7 +17,7 @@ virtual-keys:
       Returns a list of all virtual keys with their configurations.
 
       **Pagination:** with none of `limit`, `offset`, `search`, `export`, `sort_by` or a
-      filter parameter, the response holds every virtual key, including each key's `value`.
+      filter parameter, the response holds every virtual key, including each key's `value` (see `redact_values`).
       Any of those parameters switches to the paged path: one page of at most 100 keys,
       25 by default, ordered by `created_at` ascending unless `sort_by` says otherwise. A
       `limit` above 100 is clamped to 100 without an error, so `?limit=1000` returns the
@@ -41,6 +41,15 @@ virtual-keys:
           If true, returns virtual keys from in-memory cache instead of database.
           Filtering, sorting and pagination parameters are not applied in this mode;
           combining it with user_id is rejected with a 400.
+        schema:
+          type: boolean
+          default: false
+      - name: redact_values
+        in: query
+        description: >-
+          If true, each virtual key's `value` is masked to its first and last 4
+          characters (for example `sk-b************************1234`). Works with
+          every other parameter, including `from_memory`.
         schema:
           type: boolean
           default: false
@@ -95,10 +104,21 @@ virtual-keys:
           type: string
       - name: sort_by
         in: query
-        description: Field to sort by
+        description: >-
+          Field to sort by. `budget_used` orders by the share of budget used on the key's fullest
+          budget, against its limit plus any active override, then by amount spent. `budget_spent`
+          orders by the most spent on any one budget, then by share used. `budget_limit` orders by the
+          largest budget limit plus any active override, comparing amounts across reset windows as they
+          are, then by amount spent. Both use the budgets the
+          response shows, so a key governed by an access profile sorts by the profile's budgets, and
+          keys with no budget come last in either order. `rate_limit_used` orders by the fuller of the
+          token and request windows, `rate_limit_tokens` and `rate_limit_requests` by the tokens or
+          requests used in the current window, and `rate_limit_token_limit` and `rate_limit_request_limit`
+          by the largest token or request limit. They use the rate limit the response shows, and keys
+          with nothing to compare come last.
         schema:
           type: string
-          enum: [name, budget_spent, created_at, status]
+          enum: [name, budget_used, budget_spent, budget_limit, rate_limit_used, rate_limit_tokens, rate_limit_requests, rate_limit_token_limit, rate_limit_request_limit, created_at, status]
       - name: order
         in: query
         description: Sort order
@@ -149,6 +169,8 @@ virtual-keys:
         $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createVirtualKey
@@ -186,6 +208,8 @@ virtual-keys:
         $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 virtual-keys-quota:
   get:
@@ -250,6 +274,8 @@ virtual-keys-quota:
                   type: string
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 virtual-keys-by-id:
   get:
@@ -281,6 +307,15 @@ virtual-keys-by-id:
         schema:
           type: boolean
           default: false
+      - name: redact_values
+        in: query
+        description: >-
+          If true, each virtual key's `value` is masked to its first and last 4
+          characters (for example `sk-b************************1234`). Works with
+          every other parameter, including `from_memory`.
+        schema:
+          type: boolean
+          default: false
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -304,6 +339,8 @@ virtual-keys-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: updateVirtualKey
@@ -354,6 +391,8 @@ virtual-keys-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteVirtualKey
@@ -396,6 +435,8 @@ virtual-keys-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 virtual-keys-rotate-by-id:
   post:
@@ -451,7 +492,13 @@ virtual-keys-rotate-by-id:
         content:
           application/json:
             schema:
-              $ref: "../../schemas/management/governance.yaml#/VirtualKeyResponse"
+              allOf:
+                - $ref: "../../schemas/management/governance.yaml#/VirtualKeyResponse"
+                - type: object
+                  properties:
+                    warning:
+                      type: string
+                      description: Set when the new value was saved but the in-memory reload failed. The old value may still work until the key is saved again or Bifrost restarts
       "404":
         description: Virtual key not found
         content:
@@ -460,6 +507,8 @@ virtual-keys-rotate-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 virtual-keys-budget-override:
   put:
@@ -524,6 +573,8 @@ virtual-keys-budget-override:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteVirtualKeyBudgetOverride
@@ -574,6 +625,8 @@ virtual-keys-budget-override:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 virtual-keys-rotate:
   post:
@@ -632,6 +685,11 @@ virtual-keys-rotate:
                   description: Map of virtual key ID to failure reason for keys that could not be rotated
                   additionalProperties:
                     type: string
+                warnings:
+                  type: object
+                  description: Map of virtual key ID to warning for keys whose new value was saved but whose in-memory reload failed. The old value may still work until the key is saved again or Bifrost restarts
+                  additionalProperties:
+                    type: string
       "400":
         description: Invalid request (empty or missing IDs)
         content:
@@ -661,6 +719,8 @@ virtual-keys-rotate:
                   description: Map of virtual key ID to failure reason
                   additionalProperties:
                     type: string
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 # Teams CRUD
 
@@ -680,10 +740,11 @@ teams:
     description: |
       Returns a list of all teams.
 
-      **Pagination:** without `limit`, `offset` or `search`, the response holds every
-      team. Any of the three switches to the paged path: one page of at most 100 teams,
-      25 by default, ordered by `created_at` ascending. A `limit` above 100 is clamped
-      to 100 without an error. Page with `offset` until `offset >= total_count`.
+      **Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds
+      every team. Any of the four switches to the paged path: one page of at most 100
+      teams, 25 by default, ordered by `sort_by` when it is set and by `created_at`
+      ascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page
+      with `offset` until `offset >= total_count`.
     tags:
       - Governance
     parameters:
@@ -713,6 +774,24 @@ teams:
         description: Case-insensitive substring match against the team name
         schema:
           type: string
+      - name: sort_by
+        in: query
+        description: >-
+          Field to sort by. `member_count` and `customer_count` need Enterprise. `budget_used` is the fullest budget's share of its limit plus any active override,
+          `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request
+          windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and
+          `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts
+          compare an access profile's limits when one governs the team, and rows with nothing to compare
+          come last in either order. Each row still shows the team's own budgets and rate limit.
+        schema:
+          type: string
+          enum: [name, created_at, virtual_key_count, member_count, customer_count, budget_used, budget_spent, budget_limit, rate_limit_used, rate_limit_tokens, rate_limit_requests, rate_limit_token_limit, rate_limit_request_limit]
+      - name: order
+        in: query
+        description: Sort direction
+        schema:
+          type: string
+          enum: [asc, desc]
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -723,8 +802,12 @@ teams:
           application/json:
             schema:
               $ref: "../../schemas/management/governance.yaml#/ListTeamsResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createTeam
@@ -762,6 +845,8 @@ teams:
         $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 teams-by-id:
   get:
@@ -808,6 +893,8 @@ teams-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: updateTeam
@@ -858,6 +945,8 @@ teams-by-id:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteTeam
@@ -900,6 +989,8 @@ teams-by-id:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 # Customers CRUD
 
@@ -919,10 +1010,11 @@ customers:
     description: |
       Returns a list of all customers.
 
-      **Pagination:** without `limit`, `offset` or `search`, the response holds every
-      customer. Any of the three switches to the paged path: one page of at most 100
-      customers, 25 by default, ordered by `created_at` ascending. A `limit` above 100
-      is clamped to 100 without an error. Page with `offset` until `offset >= total_count`.
+      **Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds
+      every customer. Any of the four switches to the paged path: one page of at most 100
+      customers, 25 by default, ordered by `sort_by` when it is set and by `created_at`
+      ascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page
+      with `offset` until `offset >= total_count`.
     tags:
       - Governance
     parameters:
@@ -947,6 +1039,24 @@ customers:
         description: Case-insensitive substring match against the customer name
         schema:
           type: string
+      - name: sort_by
+        in: query
+        description: >-
+          Field to sort by. `budget_used` is the fullest budget's share of its limit plus any active override,
+          `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request
+          windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and
+          `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts
+          compare an access profile's limits when one governs the customer, and rows with nothing to compare
+          come last in either order. Each row still shows the customer's own budgets and rate limit.
+        schema:
+          type: string
+          enum: [name, created_at, team_count, virtual_key_count, budget_used, budget_spent, budget_limit, rate_limit_used, rate_limit_tokens, rate_limit_requests, rate_limit_token_limit, rate_limit_request_limit]
+      - name: order
+        in: query
+        description: Sort direction
+        schema:
+          type: string
+          enum: [asc, desc]
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -957,8 +1067,12 @@ customers:
           application/json:
             schema:
               $ref: "../../schemas/management/governance.yaml#/ListCustomersResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createCustomer
@@ -996,6 +1110,8 @@ customers:
         $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 customers-by-id:
   get:
@@ -1042,6 +1158,8 @@ customers-by-id:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: updateCustomer
@@ -1092,6 +1210,8 @@ customers-by-id:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteCustomer
@@ -1134,6 +1254,8 @@ customers-by-id:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 # Budgets and Rate Limits GET operations
 
@@ -1166,6 +1288,8 @@ budgets:
               $ref: "../../schemas/management/governance.yaml#/ListBudgetsResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 rate-limits:
   get:
@@ -1196,6 +1320,8 @@ rate-limits:
               $ref: "../../schemas/management/governance.yaml#/ListRateLimitsResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 # Routing Rules CRUD
 
@@ -1278,6 +1404,8 @@ model-configs:
               $ref: "../../schemas/management/governance.yaml#/ListModelConfigsResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createModelConfig
@@ -1328,6 +1456,8 @@ model-configs:
               $ref: "../../schemas/management/common.yaml#/ErrorResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 model-configs-by-id:
   get:
@@ -1374,6 +1504,8 @@ model-configs-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: updateModelConfig
@@ -1424,6 +1556,8 @@ model-configs-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteModelConfig
@@ -1466,6 +1600,8 @@ model-configs-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 # Provider Governance
 
@@ -1505,6 +1641,8 @@ provider-governance:
               $ref: "../../schemas/management/governance.yaml#/ListProviderGovernanceResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 provider-governance-by-name:
   put:
@@ -1556,6 +1694,8 @@ provider-governance-by-name:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deleteProviderGovernance
@@ -1598,6 +1738,8 @@ provider-governance-by-name:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 # Pricing Overrides CRUD
 
 pricing-overrides:
@@ -1677,6 +1819,8 @@ pricing-overrides:
               $ref: "../../schemas/management/governance.yaml#/ListPricingOverridesResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createPricingOverride
@@ -1714,6 +1858,8 @@ pricing-overrides:
         $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 pricing-overrides-by-id:
   put:
@@ -1765,6 +1911,8 @@ pricing-overrides-by-id:
               $ref: "../../schemas/inference/common.yaml#/BifrostError"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deletePricingOverride
@@ -1801,5 +1949,7 @@ pricing-overrides-by-id:
               $ref: "../../schemas/management/common.yaml#/MessageResponse"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 # Complexity Analyzer Config

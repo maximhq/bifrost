@@ -4,6 +4,7 @@ import {
 	CLOUDFLARE_DECISION_MODEL,
 	DATABRICKS_DECISION_MODEL,
 	DEFAULT_DECISION_MODEL,
+	FIREWORKS_DECISION_MODEL,
 	GEMINI_DECISION_MODEL,
 	OPENAI_DECISION_MODEL,
 	OPENROUTER_DECISION_MODEL,
@@ -64,22 +65,28 @@ export function decisionProviderIconKey(provider: ModelProvider): ProviderIconTy
 }
 
 // isDecisionProvider reports a provider that answers /v1/decisions natively:
-// Typesafe, OpenRouter, Cloudflare (Clef), Perplexity, Ollama, Azure
-// (Microsoft-Decision-1), Databricks (ai_decide, System One), vLLM and SGLang (every
-// model they load), OpenAI or a custom provider built on it (their decision models,
-// such as gpt-6-luna), Gemini or a custom provider built on it (gemini-decision-1),
-// or a custom provider built on the Typesafe base (Laya, Nimble, Clef). Other
-// providers would only emulate decisions through chat, so decision-model pickers
-// never offer them.
+// Typesafe, OpenRouter, Cloudflare (Clef), Perplexity, Ollama, Fireworks (Rune), Azure
+// (Microsoft-Decision-1), Databricks (ai_decide, System One), Baseten (its
+// decision-models/ deployments), vLLM and SGLang (every model they load), OpenAI or
+// a custom provider built on it (their decision models, such as gpt-6-luna), Gemini
+// or a custom provider built on it (gemini-decision-1), or a custom provider built
+// on the Typesafe base (Laya, Nimble, Clef). Other providers would only emulate
+// decisions through chat, so decision-model pickers never offer them. A custom
+// provider whose allowed_requests turns decisions off is left out too, since the
+// gateway rejects its decision calls; no allowed_requests block at all allows them.
 export function isDecisionProvider(provider: ModelProvider): boolean {
+	const allowedRequests = provider.custom_provider_config?.allowed_requests;
+	if (allowedRequests && allowedRequests.decisions !== true) return false;
 	return (
 		provider.name === "typesafe" ||
 		provider.name === "openrouter" ||
 		provider.name === "cloudflare" ||
 		provider.name === "perplexity" ||
 		provider.name === "ollama" ||
+		provider.name === "fireworks" ||
 		provider.name === "azure" ||
 		provider.name === "databricks" ||
+		provider.name === "baseten" ||
 		provider.name === "vllm" ||
 		provider.name === "sgl" ||
 		isOpenAIDecisionProvider(provider) ||
@@ -110,8 +117,8 @@ export function selfHostedModelGroups(providerName: string): SelfHostedModelGrou
 }
 
 // defaultDecisionModel is the model a newly selected provider starts on: Jev's
-// latest alias (named per provider), Clef Flash on Cloudflare, Azure's and
-// Databricks' decision models, OpenAI's and Gemini's decision
+// latest alias (named per provider), Clef Flash on Cloudflare, Rune on Fireworks,
+// Azure's and Databricks' decision models, OpenAI's and Gemini's decision
 // models (a custom provider built on either starts empty, as only its listing says
 // what it serves), the Clef model a custom provider's Cloudflare URL serves, or
 // the first checkpoint of the model a self-hosted provider is named after (Laya
@@ -122,6 +129,7 @@ export function defaultDecisionModel(provider: ModelProvider | undefined): strin
 	if (provider?.name === "openrouter") return OPENROUTER_DECISION_MODEL;
 	if (provider?.name === "cloudflare") return CLOUDFLARE_DECISION_MODEL;
 	if (provider?.name === "perplexity") return PERPLEXITY_DECISION_MODEL;
+	if (provider?.name === "fireworks") return FIREWORKS_DECISION_MODEL;
 	if (provider?.name === "ollama") return "";
 	if (provider?.name === "vllm" || provider?.name === "sgl") return "";
 	if (provider?.name === "azure") return AZURE_DECISION_MODEL;
@@ -141,5 +149,5 @@ export function defaultDecisionModel(provider: ModelProvider | undefined): strin
 export function listsDecisionModels(provider: ModelProvider | undefined, providerName: string): boolean {
 	if (provider ? isOpenAIDecisionProvider(provider) : providerName === "openai") return true;
 	if (provider ? isGeminiDecisionProvider(provider) : providerName === "gemini") return true;
-	return ["openrouter", "cloudflare", "perplexity", "ollama", "azure", "databricks", "vllm", "sgl"].includes(providerName);
+	return ["openrouter", "cloudflare", "perplexity", "ollama", "fireworks", "azure", "databricks", "baseten", "vllm", "sgl"].includes(providerName);
 }

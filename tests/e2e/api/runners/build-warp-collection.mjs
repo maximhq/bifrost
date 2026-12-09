@@ -26,7 +26,8 @@
 //
 // Answers come from a live model, so checks are structural (no error, the right
 // tools ran, the right filter was applied) plus keyword checks against seeded
-// facts, and each question case is retried once before it fails. The retry and
+// facts, and each question case is retried once before it fails (a provider's
+// upstream_error is re-sent on a separate budget first). The retry and
 // ask_user handling live in lib/warp-case.mjs, which this script embeds in the
 // collection as source text.
 //
@@ -360,13 +361,16 @@ const FOLDERS = [
         },
       },
       {
+        // The prompt says to count before listing, so Warp may count the
+        // topic's requests and link the filtered list rather than print rows.
+        // Either way the topic filter has to reach the logs.
         id: "topics-drill-down",
         name: "Lists the requests in a topic through the topic filter",
         ask: "List the requests in the largest topic.",
         expect: {
-          toolsAll: ["list_topics", "query_logs"],
-          maxToolCalls: 4,
-          argsMatch: [{ tool: "query_logs", pattern: "\"topic_ids\"" }],
+          toolsAll: ["list_topics"],
+          maxToolCalls: 5,
+          argsMatch: [{ tool: ["query_logs", "count_logs"], pattern: "\"topic_ids\"" }],
           answerNone: [FEATURE_LINK],
         },
       },

@@ -17,6 +17,7 @@ import (
 
 // BifrostChatRequest is the request struct for chat completion requests
 type BifrostChatRequest struct {
+	SafeguardStage int             `json:"-"` // Internal review request. Never execute tools.
 	Provider       ModelProvider   `json:"provider"`
 	Model          string          `json:"model"`
 	Input          []ChatMessage   `json:"input,omitempty"`
@@ -653,7 +654,7 @@ type ToolFunctionParameters struct {
 	Type                 string                      `json:"type"`                           // Type of the parameters
 	Description          *string                     `json:"description,omitempty"`          // Description of the parameters
 	Properties           *OrderedMap                 `json:"properties"`                     // Parameter properties - always include even if empty (required by JSON Schema and some providers like OpenAI)
-	Required             []string                    `json:"required,omitempty"`             // Required parameter names
+	Required             []string                    `json:"required,omitzero"`              // Required parameter names; nil is omitted, [] is kept for strict zero-argument tools
 	AdditionalProperties *AdditionalPropertiesStruct `json:"additionalProperties,omitempty"` // Whether to allow additional properties
 	Enum                 []string                    `json:"enum,omitempty"`                 // Enum values for the parameters
 
@@ -701,12 +702,24 @@ func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
 	if t.explicitEmptyObject && !t.hasDefinedSchemaFields() {
 		return []byte("{}"), nil
 	}
+	type Alias ToolFunctionParameters
+	// An empty properties beside a root oneOf/anyOf/allOf constrains nothing and reads
+	// as "no parameters" to some models (Gemini 3 calls the tool with {}), so omit it.
+	if (len(t.OneOf) > 0 || len(t.AnyOf) > 0 || len(t.AllOf) > 0) && (t.Properties == nil || t.Properties.Len() == 0) {
+		data, err := MarshalSorted(struct {
+			Alias
+			Properties *OrderedMap `json:"properties,omitempty"`
+		}{Alias: Alias(t)})
+		if err != nil {
+			return nil, err
+		}
+		return t.keyOrder.Apply(data)
+	}
 	if t.Properties == nil {
 		// Initialize with an empty map (not nil values) so it marshals to {} instead of null
 		// Required by OpenAI and JSON Schema spec
 		t.Properties = &OrderedMap{values: make(map[string]interface{})}
 	}
-	type Alias ToolFunctionParameters
 	data, err := MarshalSorted(Alias(t))
 	if err != nil {
 		return nil, err
@@ -1661,11 +1674,12 @@ type ChatInputAudio struct {
 
 // ChatInputFile represents a file in a message.
 type ChatInputFile struct {
-	FileData *string `json:"file_data,omitempty"` // Base64 encoded file data
-	FileURL  *string `json:"file_url,omitempty"`  // Direct URL to file
-	FileID   *string `json:"file_id,omitempty"`   // Reference to uploaded file
-	Filename *string `json:"filename,omitempty"`  // Name of the file
-	FileType *string `json:"file_type,omitempty"` // Type of the file
+	FileContent json.RawMessage `json:"file_content,omitempty"` // Custom document content: a string or array of text blocks, preserving citation boundaries
+	FileData    *string         `json:"file_data,omitempty"`    // Base64 encoded file data
+	FileURL     *string         `json:"file_url,omitempty"`     // Direct URL to file
+	FileID      *string         `json:"file_id,omitempty"`      // Reference to uploaded file
+	Filename    *string         `json:"filename,omitempty"`     // Name of the file
+	FileType    *string         `json:"file_type,omitempty"`    // Type of the file
 }
 
 // ChatToolMessage represents a tool message in a chat conversation.
@@ -1867,6 +1881,8 @@ type ChatAssistantMessageToolCall struct {
 	Custom       *ChatAssistantMessageToolCallCustom  `json:"custom,omitempty"` // set for type "custom"; Function is then omitted on the wire
 	ExtraContent json.RawMessage                      `json:"extra_content,omitempty"`
 	CacheControl *CacheControl                        `json:"cache_control,omitempty"` // Anthropic-family cache breakpoint on the tool_use block
+
+	ThoughtSignature *string `json:"thoughtSignature,omitempty"` // Databricks' wire field for a Gemini signature; Bifrost carries it in ID after "_ts_"
 }
 
 // customToolCallWire encodes a tool call without its function object when it is a custom call.
@@ -2135,6 +2151,8 @@ type BifrostLLMUsage struct {
 	// AudioSeconds carries duration-based audio usage when a provider reports
 	// seconds instead of tokens.
 	AudioSeconds *float64 `json:"audio_seconds,omitempty"`
+	// Avatar is billable realtime avatar time, kept from the Responses usage it came from.
+	Avatar *AvatarUsage `json:"avatar,omitempty"`
 	// SearchUnits is the billable unit for rerank: Cohere and Bedrock both define one unit as
 	// a single query against up to 100 document chunks, so a request over that many chunks
 	// bills as several. Distinct from ChatCompletionTokensDetails.NumSearchQueries, which
@@ -2380,7 +2398,7 @@ type BifrostCost struct {
 	OutputCostDetails     *OutputCostDetails     `json:"output_cost_details,omitempty"`
 	AdditionalCost        float64                `json:"additional_cost,omitempty"`
 	AdditionalCostDetails *AdditionalCostDetails `json:"additional_cost_details,omitempty"`
-	TotalCost             float64                `json:"total_cost,omitempty"`
+	TotalCost             float64                `json:"total_cost"`
 }
 
 // MergeBifrostLLMUsage returns a usage value containing the sum of base and add.
@@ -2772,6 +2790,7 @@ type OutputCostDetails struct {
 	ReasoningCost     float64 `json:"reasoning_cost,omitempty"`
 	CitationCost      float64 `json:"citation_cost,omitempty"`
 	SearchQueriesCost float64 `json:"search_queries_cost,omitempty"`
+	AvatarCost        float64 `json:"avatar_cost,omitempty"` // Realtime avatar time
 }
 
 // AdditionalCostDetails breaks AdditionalCost down by category; sub-fields sum to
@@ -2915,6 +2934,7 @@ func (a *OutputCostDetails) deepCopy() *OutputCostDetails {
 		ReasoningCost:     a.ReasoningCost,
 		CitationCost:      a.CitationCost,
 		SearchQueriesCost: a.SearchQueriesCost,
+		AvatarCost:        a.AvatarCost,
 	}
 }
 
@@ -2981,6 +3001,7 @@ func (a *OutputCostDetails) add(b *OutputCostDetails) *OutputCostDetails {
 		ReasoningCost:     a.ReasoningCost + b.ReasoningCost,
 		CitationCost:      a.CitationCost + b.CitationCost,
 		SearchQueriesCost: a.SearchQueriesCost + b.SearchQueriesCost,
+		AvatarCost:        a.AvatarCost + b.AvatarCost,
 	}
 }
 
@@ -3087,6 +3108,7 @@ func (u *BifrostLLMUsage) DeepCopy() *BifrostLLMUsage {
 		c.SearchUnits = &su
 	}
 	c.ToolUsage = u.ToolUsage.DeepCopy()
+	c.Avatar = u.Avatar.DeepCopy()
 	c.Cost = u.Cost.DeepCopy()
 	if u.CostInUsdTicks != nil {
 		t := *u.CostInUsdTicks

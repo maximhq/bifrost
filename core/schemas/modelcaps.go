@@ -144,6 +144,7 @@ const (
 	FieldPromptCacheKey       = "prompt_cache_key"
 	FieldPromptCacheRetention = "prompt_cache_retention"
 	FieldPromptCacheOptions   = "prompt_cache_options"
+	FieldBackgroundOptions    = "background_options"
 	FieldVerbosity            = "verbosity"
 	FieldStore                = "store"
 	FieldWebSearchOptions     = "web_search_options"
@@ -316,6 +317,16 @@ func (c ModelCaps) SupportsCustomTools(fallback bool) bool {
 	return fallback
 }
 
+// SupportsRootSchemaComposition reports whether the model accepts a root-level
+// oneOf/anyOf/allOf in function parameters in every tool-choice mode. Models that do
+// not get it flattened.
+func (c ModelCaps) SupportsRootSchemaComposition(fallback bool) bool {
+	if c.record != nil && c.record.SupportsRootSchemaComposition != nil {
+		return *c.record.SupportsRootSchemaComposition
+	}
+	return fallback
+}
+
 // SupportsPromptCaching reports whether the model supports explicit prompt caching
 // at all. It is the base feature that SupportsPromptCachingScope and
 // SupportsExtendedCacheTTL refine, and it is what gates breakpoint injection: a
@@ -463,6 +474,16 @@ func (c ModelCaps) SupportsNativeStructuredOutput(fallback bool) bool {
 	return fallback
 }
 
+// SupportsVision reports whether the model accepts image inputs in user
+// content. Prefers the datasheet's supports_vision boolean, falling back to the
+// caller's default when no record is registered.
+func (c ModelCaps) SupportsVision(fallback bool) bool {
+	if c.record != nil && c.record.SupportsVision != nil {
+		return *c.record.SupportsVision
+	}
+	return fallback
+}
+
 // SupportsResponseSchemaWithTools reports whether the model accepts a JSON
 // response format alongside function declarations. Models without it reject the
 // pairing, so the response-format hint is dropped to keep tool calling working.
@@ -576,6 +597,48 @@ func (c ModelCaps) SupportsBashTool(fallback bool) bool {
 func (c ModelCaps) SupportsMemoryTool(fallback bool) bool {
 	if c.record != nil && c.record.SupportsMemoryTool != nil {
 		return *c.record.SupportsMemoryTool
+	}
+	return fallback
+}
+
+// SupportsComputerUse reports whether the model accepts OpenAI's hosted computer
+// (or computer_use_preview) tool.
+func (c ModelCaps) SupportsComputerUse(fallback bool) bool {
+	if c.record != nil && c.record.SupportsComputerUse != nil {
+		return *c.record.SupportsComputerUse
+	}
+	return fallback
+}
+
+// SupportsFileSearch reports whether the model accepts OpenAI's hosted file_search tool.
+func (c ModelCaps) SupportsFileSearch(fallback bool) bool {
+	if c.record != nil && c.record.SupportsFileSearch != nil {
+		return *c.record.SupportsFileSearch
+	}
+	return fallback
+}
+
+// SupportsImageGenTool reports whether the model accepts OpenAI's hosted image_generation tool.
+func (c ModelCaps) SupportsImageGenTool(fallback bool) bool {
+	if c.record != nil && c.record.SupportsImageGenTool != nil {
+		return *c.record.SupportsImageGenTool
+	}
+	return fallback
+}
+
+// SupportsApplyPatch reports whether the model accepts OpenAI's apply_patch tool.
+func (c ModelCaps) SupportsApplyPatch(fallback bool) bool {
+	if c.record != nil && c.record.SupportsApplyPatch != nil {
+		return *c.record.SupportsApplyPatch
+	}
+	return fallback
+}
+
+// SupportsProgrammaticToolCalling reports whether the model accepts OpenAI's
+// programmatic_tool_calling tool.
+func (c ModelCaps) SupportsProgrammaticToolCalling(fallback bool) bool {
+	if c.record != nil && c.record.SupportsProgrammaticToolCalling != nil {
+		return *c.record.SupportsProgrammaticToolCalling
 	}
 	return fallback
 }
@@ -729,6 +792,15 @@ func (c ModelCaps) SupportsInputExamples(fallback bool) bool {
 func (c ModelCaps) SupportsEagerInputStreaming(fallback bool) bool {
 	if c.record != nil && c.record.SupportsEagerInputStreaming != nil {
 		return *c.record.SupportsEagerInputStreaming
+	}
+	return fallback
+}
+
+// SupportsStreamFunctionCallArguments reports whether the model streams function call
+// arguments when asked (Vertex Gemini toolConfig.functionCallingConfig.streamFunctionCallArguments).
+func (c ModelCaps) SupportsStreamFunctionCallArguments(fallback bool) bool {
+	if c.record != nil && c.record.SupportsStreamFunctionCallArgs != nil {
+		return *c.record.SupportsStreamFunctionCallArgs
 	}
 	return fallback
 }
