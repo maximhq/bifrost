@@ -1266,7 +1266,8 @@ func TestEvictionWithoutQueuedPartialKeepsPendingEntry(t *testing.T) {
 		t.Fatal("expected the pending entry released once the partial was queued")
 	}
 	queued := <-plugin.writeQueue
-	if queued.log == nil || queued.log.ID != "req-full" || len(queued.log.InputHistoryParsed) != 1 {
+	// Queued rows are serialized, so the input is in its column, not the parsed field.
+	if queued.log == nil || queued.log.ID != "req-full" || !strings.Contains(queued.log.InputHistory, "input") {
 		t.Fatalf("expected the queued partial to carry the input, got %+v", queued.log)
 	}
 }
@@ -2271,10 +2272,12 @@ func TestReconcileAppliesFinalVisibility(t *testing.T) {
 // are stored as a size placeholder instead of raw bytes, and that a text
 // preview cut inside a multi-byte character keeps its text with the partial
 // character dropped. Raw NUL bytes and invalid UTF-8 are what Postgres rejects
-// with SQLSTATE 22021, failing the whole batch INSERT.
+// with SQLSTATE 22021, failing the whole batch INSERT. The rows go through the
+// enqueue path, which is where the writer prepares them.
 func TestProcessBatchOmitsBinaryBodies(t *testing.T) {
 	store := newTestStore(t)
-	plugin := &LoggerPlugin{ctx: context.Background(), store: store, logger: testLogger{}}
+	plugin := &LoggerPlugin{ctx: context.Background(), store: store, logger: testLogger{},
+		writeQueue: make(chan *writeQueueEntry, 2), writerConfig: (&logstore.WriterConfig{}).WithDefaults()}
 
 	audio := "ID3\x03\x00\x00\x00\x00\xff\xfb\x90"
 	multipart := "--b\r\nContent-Type: audio/wav\r\n\r\nRIFF\x24\x00\x00\x00WAVE\r\n--b--"
@@ -2285,7 +2288,11 @@ func TestProcessBatchOmitsBinaryBodies(t *testing.T) {
 		RawRequest: multipart, RawResponse: cutPreview, PassthroughRequestBody: `{"ok":true}`, PassthroughResponseBody: audio}
 	update := &logstore.Log{ID: "binary-insert", RawResponse: eventStream}
 
-	if left := plugin.processBatch(context.Background(), []*writeQueueEntry{{log: insert}, {logUpdate: update}}); len(left) != 0 {
+	if !plugin.tryEnqueueLogEntry(insert, nil) {
+		t.Fatal("expected the insert to be queued")
+	}
+	plugin.enqueueLogUpdate(update, nil)
+	if left := plugin.processBatch(context.Background(), []*writeQueueEntry{<-plugin.writeQueue, <-plugin.writeQueue}); len(left) != 0 {
 		t.Fatalf("expected no unwritten entries, got %d", len(left))
 	}
 	row, err := store.FindByID(context.Background(), "binary-insert")
@@ -2375,7 +2382,12 @@ func TestDeferredGuardrailRowWaitsForResult(t *testing.T) {
 	if written.DeferredGuardrail != nil {
 		t.Fatal("written row still references the pending result")
 	}
-	if len(written.GuardrailDebugParsed.Detections) != 2 {
+	// Queued rows are serialized and drop their parsed fields; read the guardrail
+	// result back from its column.
+	if err := written.DeserializeFields(); err != nil {
+		t.Fatalf("DeserializeFields() error = %v", err)
+	}
+	if written.GuardrailDebugParsed == nil || len(written.GuardrailDebugParsed.Detections) != 2 {
 		t.Fatalf("expected input and output detections, got %+v", written.GuardrailDebugParsed.Detections)
 	}
 	if written.RedactionData == nil || written.RedactionData.ReversibleMappings.Output["[EMAIL_2]"] != "sam@example.com" ||
@@ -2453,7 +2465,10 @@ func TestDeferredGuardrailHiddenRowGetsNoRedactionData(t *testing.T) {
 	if written.RedactionData != nil {
 		t.Fatalf("hidden row must not carry redaction mappings, got %+v", written.RedactionData)
 	}
-	if len(written.GuardrailDebugParsed.Detections) != 2 {
+	if err := written.DeserializeFields(); err != nil {
+		t.Fatalf("DeserializeFields() error = %v", err)
+	}
+	if written.GuardrailDebugParsed == nil || len(written.GuardrailDebugParsed.Detections) != 2 {
 		t.Fatalf("detections are recorded regardless of content policy, got %+v", written.GuardrailDebugParsed.Detections)
 	}
 }
@@ -2473,7 +2488,11 @@ func TestReleaseHeldGuardrailRowsWritesRowOnce(t *testing.T) {
 	if len(plugin.writeQueue) != 1 {
 		t.Fatalf("a result after release must not write the row again, got %d writes", len(plugin.writeQueue))
 	}
-	if written := (<-plugin.writeQueue).log; written != entry || len(written.GuardrailDebugParsed.Detections) != 1 {
+	written := (<-plugin.writeQueue).log
+	if err := written.DeserializeFields(); err != nil {
+		t.Fatalf("DeserializeFields() error = %v", err)
+	}
+	if written != entry || written.GuardrailDebugParsed == nil || len(written.GuardrailDebugParsed.Detections) != 1 {
 		t.Fatalf("released row must be written as built, got %+v", written.GuardrailDebugParsed)
 	}
 }
@@ -2723,5 +2742,202 @@ func TestRelayEvictionRetryLeavesPendingEntryIntact(t *testing.T) {
 	}
 	if !pending.entry.CreatedAt.IsZero() {
 		t.Fatal("CreatedAt must not be reset on the kept entry")
+	}
+}
+
+// TestQueuedLogIsSerializedAndReleased pins that a queued row carries its payload
+// in the serialized columns rather than the parsed fields, that the queue counts
+// its real size, and that the store still writes the same content.
+func TestQueuedLogIsSerializedAndReleased(t *testing.T) {
+	store := newTestStore(t)
+	plugin := &LoggerPlugin{ctx: context.Background(), store: store, logger: testLogger{},
+		writeQueue: make(chan *writeQueueEntry, 1), writerConfig: (&logstore.WriterConfig{}).WithDefaults()}
+	content := "hello from the write queue"
+	entry := &logstore.Log{ID: "serialized-row", Timestamp: time.Now().UTC(), Provider: "openai", Model: "gpt-4o", Status: "success", Object: "chat.completion",
+		InputHistoryParsed: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &content}}}}
+
+	if !plugin.tryEnqueueLogEntry(entry, nil) {
+		t.Fatal("expected the row to be queued")
+	}
+	queued := <-plugin.writeQueue
+	if queued.log.InputHistoryParsed != nil {
+		t.Fatal("expected the parsed input released once the row was queued")
+	}
+	if !strings.Contains(queued.log.InputHistory, content) {
+		t.Fatalf("expected the serialized input to hold the content, got %q", queued.log.InputHistory)
+	}
+	if want := int64(estimateLogEntrySize(queued.log)); queued.queuedBytes != want || plugin.queuedLogBytes.Load() != want {
+		t.Fatalf("queuedBytes = %d, queuedLogBytes = %d, want both %d", queued.queuedBytes, plugin.queuedLogBytes.Load(), want)
+	}
+
+	if left := plugin.processBatch(context.Background(), []*writeQueueEntry{queued}); len(left) != 0 {
+		t.Fatalf("expected no unwritten entries, got %d", len(left))
+	}
+	row, err := store.FindByID(context.Background(), "serialized-row")
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if len(row.InputHistoryParsed) != 1 || row.InputHistoryParsed[0].Content == nil || row.InputHistoryParsed[0].Content.ContentStr == nil || *row.InputHistoryParsed[0].Content.ContentStr != content {
+		t.Fatalf("expected the stored input to round-trip, got %+v", row.InputHistoryParsed)
+	}
+}
+
+// TestWriteQueueCapsQueuedBytes pins that the bytes of queued rows are capped at
+// max_batch_bytes, so a burst of large rows is dropped instead of piling up in
+// memory, and that a single row larger than the cap is still accepted when the
+// queue holds nothing else.
+func TestWriteQueueCapsQueuedBytes(t *testing.T) {
+	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 10), writerConfig: logstore.WriterConfig{MaxBatchBytes: 8 * 1024}}
+	row := func(id string, size int) *logstore.Log {
+		return &logstore.Log{ID: id, RawRequest: strings.Repeat("x", size)}
+	}
+
+	if !plugin.tryEnqueueLogEntry(row("a", 5000), nil) {
+		t.Fatal("expected the first row, under the cap, to be queued")
+	}
+	first := plugin.queuedLogBytes.Load()
+	if plugin.tryEnqueueLogEntry(row("b", 5000), nil) {
+		t.Fatal("expected the second row to be refused: together the rows exceed max_batch_bytes")
+	}
+	if got := plugin.queuedLogBytes.Load(); got != first {
+		t.Fatalf("queuedLogBytes = %d after a refused row, want %d", got, first)
+	}
+
+	// The batch writer takes the first row, which frees its bytes.
+	taken := <-plugin.writeQueue
+	plugin.queuedLogBytes.Add(-taken.queuedBytes)
+	if !plugin.tryEnqueueLogEntry(row("c", 20000), nil) {
+		t.Fatal("expected a row larger than the cap to be queued when nothing else is")
+	}
+	if plugin.tryEnqueueLogEntry(row("d", 10), nil) {
+		t.Fatal("expected a row behind an oversized one to be refused until it is taken")
+	}
+}
+
+// chunkRecordingStore records the row count of every BatchCreateIfNotExists call.
+type chunkRecordingStore struct {
+	logstore.LogStore
+	calls []int
+}
+
+func (s *chunkRecordingStore) BatchCreateIfNotExists(_ context.Context, entries []*logstore.Log) error {
+	s.calls = append(s.calls, len(entries))
+	return nil
+}
+
+// TestInsertLogsInByteChunks pins that log rows are written in INSERTs of at most
+// maxInsertChunkBytes of serialized rows, and that a row larger than that is
+// written on its own.
+func TestInsertLogsInByteChunks(t *testing.T) {
+	store := &chunkRecordingStore{}
+	plugin := &LoggerPlugin{store: store, logger: testLogger{}}
+	third := strings.Repeat("x", maxInsertChunkBytes/3)
+	var logs []*logstore.Log
+	for i := 0; i < 7; i++ {
+		// Each row is a third of the cap plus the estimate's fixed overhead, so two fit per INSERT.
+		logs = append(logs, &logstore.Log{ID: fmt.Sprintf("row-%d", i), RawRequest: third})
+	}
+	if err := plugin.insertLogsInByteChunks(context.Background(), logs); err != nil {
+		t.Fatalf("insertLogsInByteChunks() error = %v", err)
+	}
+	if want := []int{2, 2, 2, 1}; !reflect.DeepEqual(store.calls, want) {
+		t.Fatalf("INSERT row counts = %v, want %v", store.calls, want)
+	}
+
+	store.calls = nil
+	oversized := &logstore.Log{ID: "oversized", RawRequest: strings.Repeat("y", maxInsertChunkBytes+1)}
+	small := &logstore.Log{ID: "small", RawRequest: "z"}
+	if err := plugin.insertLogsInByteChunks(context.Background(), []*logstore.Log{small, oversized, small}); err != nil {
+		t.Fatalf("insertLogsInByteChunks() error = %v", err)
+	}
+	if want := []int{1, 1, 1}; !reflect.DeepEqual(store.calls, want) {
+		t.Fatalf("INSERT row counts = %v, want %v", store.calls, want)
+	}
+}
+
+// TestEstimateLogEntrySizeCountsPayloadColumns pins that the size estimate counts every column that
+// can carry a request-sized payload. A queued row is serialized, so a column the estimate skips lets a
+// large document (an OCR input, an edited image) through the queue's byte cap and into one oversized
+// INSERT chunk.
+func TestEstimateLogEntrySizeCountsPayloadColumns(t *testing.T) {
+	payload := strings.Repeat("x", 1<<20)
+	for name, row := range map[string]*logstore.Log{
+		"ocr_input":             {OCRInput: payload},
+		"image_edit_input":      {ImageEditInput: payload},
+		"image_variation_input": {ImageVariationInput: payload},
+		"live_session":          {LiveSession: payload},
+		"plugin_logs":           {PluginLogs: payload},
+		"redaction_mapping":     {RedactionMapping: payload},
+	} {
+		if got := estimateLogEntrySize(row); got < len(payload) {
+			t.Errorf("%s: estimate = %d, want at least the %d-byte column", name, got, len(payload))
+		}
+	}
+}
+
+// benchmarkChatRow builds a chat row with one user message of size bytes, as PostLLMHook hands it to
+// the writer: payloads in the parsed fields, columns still empty.
+func benchmarkChatRow(text *string) *logstore.Log {
+	return &logstore.Log{ID: "bench-row", Timestamp: time.Now().UTC(), Provider: "openai", Model: "gpt-4o", Status: "success", Object: "chat.completion",
+		InputHistoryParsed:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: text}}},
+		OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: text}}}
+}
+
+// BenchmarkEnqueueLogEntry measures what queuing a row costs its caller. "send_only" is the enqueue
+// on main, a channel send; "serialize_and_send" is tryEnqueueLogEntry, which now serializes the row
+// and drops its parsed payloads before the send.
+func BenchmarkEnqueueLogEntry(b *testing.B) {
+	for _, size := range []int{4 << 10, 1 << 20} {
+		text := strings.Repeat("x", size)
+		b.Run(fmt.Sprintf("send_only/%dKiB", size>>10), func(b *testing.B) {
+			queue := make(chan *writeQueueEntry, 1)
+			b.ReportAllocs()
+			for b.Loop() {
+				queue <- &writeQueueEntry{log: benchmarkChatRow(&text)}
+				<-queue
+			}
+		})
+		b.Run(fmt.Sprintf("serialize_and_send/%dKiB", size>>10), func(b *testing.B) {
+			plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 1), writerConfig: (&logstore.WriterConfig{}).WithDefaults()}
+			b.ReportAllocs()
+			for b.Loop() {
+				if !plugin.tryEnqueueLogEntry(benchmarkChatRow(&text), nil) {
+					b.Fatal("row not queued")
+				}
+				taken := <-plugin.writeQueue
+				plugin.queuedLogBytes.Add(-taken.queuedBytes)
+			}
+		})
+	}
+}
+
+// BenchmarkSerializeAtInsert measures the SerializeFields call GORM's BeforeCreate makes at insert.
+// "parsed_row" is a row as main queued it, which serializes there; "queued_row" is a row the writer
+// already serialized at enqueue, so the call has nothing left to marshal.
+func BenchmarkSerializeAtInsert(b *testing.B) {
+	for _, size := range []int{4 << 10, 1 << 20} {
+		text := strings.Repeat("x", size)
+		b.Run(fmt.Sprintf("parsed_row/%dKiB", size>>10), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := benchmarkChatRow(&text).SerializeFields(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		queued := benchmarkChatRow(&text)
+		if err := queued.SerializeFields(); err != nil {
+			b.Fatal(err)
+		}
+		logstore.ClearParsedPayload(queued)
+		b.Run(fmt.Sprintf("queued_row/%dKiB", size>>10), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				row := *queued
+				if err := row.SerializeFields(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
