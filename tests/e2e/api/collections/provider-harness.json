@@ -356612,6 +356612,57 @@
           "response": []
         },
         {
+          "name": "gemini/gemini-2.5-flash interactions system and developer input_audio url is skipped and their text kept - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "var body = pm.response.json();",
+                  "pm.test('answer retains both instructions', function () {",
+                  "  var text = [];",
+                  "  (body.output || []).forEach(function (item) {",
+                  "    if (item.type === 'message') (item.content || []).forEach(function (part) {",
+                  "      if (part.type === 'output_text' && typeof part.text === 'string') text.push(part.text);",
+                  "    });",
+                  "  });",
+                  "  var answer = text.join(' ').trim();",
+                  "  pm.expect(answer, pm.response.text()).to.not.be.empty;",
+                  "  pm.expect(answer).to.match(/\\bmarigold\\b/i);",
+                  "  pm.expect(answer).to.match(/\\bcobalt\\b/i);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"store\": false,\n  \"max_output_tokens\": 1024,\n  \"input\": [\n    {\n      \"role\": \"system\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Include the word MARIGOLD in your answer.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://127.0.0.1/audio.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"developer\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Also include the word COBALT in your answer.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://127.0.0.1/audio.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"What is two plus two?\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"tool_search\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
           "name": "gemini/gemini-2.5-flash chat completions input_audio url is downloaded and understood - #2200",
           "event": [
             {
