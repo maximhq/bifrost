@@ -116,10 +116,12 @@ func matchesPerUserHeaderKey(name string, perUserKeys []string) bool {
 // Write boundaries that MUST call these:
 //   - createMCPClient / updateMCPClient / resolvePerUserHeaderKeys
 //     (handlers/mcp.go) for MCPClientConfig.PerUserHeaderKeys
-//   - flowSubmit (handlers/mcp_per_user_headers.go) for the
+//   - flowSubmit (handlers/mcpheaders.go) for the
 //     user-submitted credential.Headers map
-//   - loadMCPClientConfigFromFile (lib/config.go) for the config.json
-//     load path
+//   - loadMCPConfig (lib/config.go) for the config.json load path
+//   - TableMCPClient.BeforeSave and UpdateMCPClientConfig (configstore) for
+//     every stored MCPClientConfig.PerUserHeaderKeys; AfterFind lowercases
+//     rows stored before that
 //
 // New write paths added in the future must canonicalize too — there is
 // no defensive case-folding on the read side anymore.

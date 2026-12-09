@@ -2709,6 +2709,7 @@ func clearParsedForCopy(l *Log) {
 	l.OverheadBreakdownParsed = nil
 	l.BatchDebugParsed = nil
 	l.VideoDebugParsed = nil
+	l.SafeguardsParsed = nil
 	l.BudgetIDsParsed = nil
 	l.RateLimitIDsParsed = nil
 	l.TeamIDsParsed, l.TeamNamesParsed = nil, nil
