@@ -1457,23 +1457,18 @@ func TestCommitPoint_MCPClientDiscoveryFlipReadBackFailure(t *testing.T) {
 	}
 }
 
-// providerDeleteFailStore commits provider writes and fails the delete a rollback starts with, or reports deleteErr after it.
+// providerDeleteFailStore fails a provider delete before it commits when failDelete is set.
 type providerDeleteFailStore struct {
 	configstore.ConfigStore
 	failDelete bool
-	deleteErr  error
 }
 
-// DeleteProvider fails before the delete when failDelete is set, and otherwise deletes through the
-// store and then reports deleteErr.
+// DeleteProvider fails when failDelete is set, and deletes through the store otherwise.
 func (s *providerDeleteFailStore) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
 	if s.failDelete {
 		return errCommitPointInjected
 	}
-	if err := s.ConfigStore.DeleteProvider(ctx, provider, tx...); err != nil {
-		return err
-	}
-	return s.deleteErr
+	return s.ConfigStore.DeleteProvider(ctx, provider, tx...)
 }
 
 const commitPointProxySecret = "proxy-secret-commit-point"
@@ -1491,47 +1486,33 @@ func commitPointProviderBody(t *testing.T) []byte {
 	return body
 }
 
-func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		failDelete   bool
-		deleteErr    error
-		wantRecorded bool
-	}{
-		{"rollback removes the provider", false, nil, false},
-		{"rollback fails so the provider stays", true, nil, true},
-		{"rollback removes the provider, then fails", false, &lib.SavedNotAppliedError{Err: errCommitPointInjected}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			SetLogger(&mockLogger{})
-			lib.SetLogger(&mockLogger{})
-			cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
-			store := &providerDeleteFailStore{ConfigStore: cfg.ConfigStore, failDelete: tc.failDelete, deleteErr: tc.deleteErr}
-			cfg.ConfigStore = store
-			h := withLiveProviders(&ProviderHandler{
-				config:  cfg,
-				client:  newProviderTestClient(t, cfg),
-				manager: &mockProviderManager{reloadErr: errCommitPointInjected},
-			})
-			ctx := newTestRequestCtx(string(commitPointProviderBody(t)))
-			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
-			h.addProvider(ctx)
+// TestCommitPoint_ProviderCreateKeepsTheRowItCouldNotApply checks a provider create whose instance
+// cannot be built after the write keeps the row, records the change once and answers the
+// saved-but-not-applied 500: nothing deletes what the create saved.
+func TestCommitPoint_ProviderCreateKeepsTheRowItCouldNotApply(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
+	h := withLiveProviders(&ProviderHandler{
+		config:  cfg,
+		client:  newProviderTestClient(t, cfg),
+		manager: &mockProviderManager{reloadErr: &lib.NotAppliedError{Kind: livestore.KindProvider, ID: "audit-openai", Err: errCommitPointInjected}},
+	})
+	ctx := newTestRequestCtx(string(commitPointProviderBody(t)))
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	h.addProvider(ctx)
 
-			requireStatus(t, ctx, fasthttp.StatusInternalServerError)
-			stored, err := store.ConfigStore.GetProvidersConfig(context.Background())
-			if err != nil {
-				t.Fatalf("read providers: %v", err)
-			}
-			if _, kept := stored["audit-openai"]; kept != tc.failDelete {
-				t.Fatalf("stored provider kept=%v, want %v", kept, tc.failDelete)
-			}
-			changes := liveAuditChanges(ctx)
-			requireRecordedOrNone(t, changes, tc.wantRecorded, "provider.created")
-			if tc.wantRecorded {
-				requireNoSecret(t, changes[0], commitPointProxySecret)
-			}
-		})
+	requireSavedNotLoaded(t, ctx, "Provider created")
+	stored, err := cfg.ConfigStore.GetProvidersConfig(context.Background())
+	if err != nil {
+		t.Fatalf("read providers: %v", err)
 	}
+	if _, kept := stored["audit-openai"]; !kept {
+		t.Fatal("the created provider is kept")
+	}
+	changes := liveAuditChanges(ctx)
+	requireRecordedOrNone(t, changes, true, "provider.created")
+	requireNoSecret(t, changes[0], commitPointProxySecret)
 }
 
 // TestCommitPoint_ProviderCreateKeepsTheRowWhenOnlyTheReloadFails checks a provider create whose
@@ -1837,32 +1818,32 @@ func TestCommitPoint_ModelRouterUpdateSuccessRecordsReadBack(t *testing.T) {
 	requireCommitPointChange(t, ctx, "model_router.updated", "name", "Renamed")
 }
 
-// failingReloadPluginsLoader refuses every plugin load.
+// failingReloadPluginsLoader answers every plugin reload with err.
 type failingReloadPluginsLoader struct {
 	noopPluginManager
+	err error
 }
 
-func (failingReloadPluginsLoader) ReloadPlugin(context.Context, string, *string, any, *schemas.PluginPlacement, *int) error {
-	return errors.New("plugin failed to load")
+// ReloadPlugin answers err.
+func (l failingReloadPluginsLoader) ReloadPlugin(context.Context, string, ...livestore.RefreshOption) error {
+	return l.err
 }
 
-// restoreFailingPluginStore fails the delete that restoring the previous row starts with.
-type restoreFailingPluginStore struct {
-	configstore.ConfigStore
-}
+// pluginNotLoaded is a plugin this node could not load; pluginNotInMemory one memory did not take.
+var (
+	pluginNotLoaded   = failingReloadPluginsLoader{err: &lib.NotAppliedError{Kind: livestore.KindPlugin, ID: "otel", Err: errors.New("plugin failed to load")}}
+	pluginNotInMemory = failingReloadPluginsLoader{err: &lib.SavedNotAppliedError{Err: errors.New("config store unreachable")}}
+)
 
-func (s *restoreFailingPluginStore) DeletePlugin(context.Context, string, ...*gorm.DB) error {
-	return errors.New("restore write failed")
-}
-
-func TestCommitPoint_PluginUpdateLoadFailure(t *testing.T) {
+// A plugin update is saved whatever its reload returns, so it is recorded either way, and a reload
+// that fails answers the saved-but-not-applied 500.
+func TestCommitPoint_PluginUpdateReloadFailure(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		failRestore  bool
-		wantRecorded bool
+		name    string
+		manager PluginManager
 	}{
-		{"restored row records nothing", false, false},
-		{"failed restore keeps the event", true, true},
+		{"a plugin this node cannot load", pluginNotLoaded},
+		{"a row memory did not take", pluginNotInMemory},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
@@ -1870,20 +1851,14 @@ func TestCommitPoint_PluginUpdateLoadFailure(t *testing.T) {
 			if err := store.CreatePlugin(context.Background(), &configstoreTables.TablePlugin{Name: "otel", Enabled: true, Config: map[string]any{}}); err != nil {
 				t.Fatalf("seed plugin: %v", err)
 			}
-			var cfgStore configstore.ConfigStore = store
-			if tc.failRestore {
-				cfgStore = &restoreFailingPluginStore{ConfigStore: store}
-			}
-			h := &PluginsHandler{manager: failingReloadPluginsLoader{}, configStore: cfgStore}
+			h := &PluginsHandler{manager: tc.manager, configStore: store}
 			ctx := newTestRequestCtx(`{"enabled":true,"config":{}}`)
 			ctx.Request.Header.SetMethod("PUT")
 			ctx.SetUserValue("name", "otel")
 			h.updatePlugin(ctx)
 
-			if ctx.Response.StatusCode() == fasthttp.StatusOK {
-				t.Fatalf("expected the load failure to fail the request: %s", ctx.Response.Body())
-			}
-			requireRecordedOrNone(t, liveAuditChanges(ctx), tc.wantRecorded, "plugin.updated")
+			requireSavedNotLoaded(t, ctx, "Plugin updated")
+			requireRecordedOrNone(t, liveAuditChanges(ctx), true, "plugin.updated")
 		})
 	}
 }
@@ -1894,7 +1869,7 @@ type marshallerOnLoadPluginsLoader struct {
 	loaded bool
 }
 
-func (l *marshallerOnLoadPluginsLoader) ReloadPlugin(context.Context, string, *string, any, *schemas.PluginPlacement, *int) error {
+func (l *marshallerOnLoadPluginsLoader) ReloadPlugin(context.Context, string, ...livestore.RefreshOption) error {
 	l.loaded = true
 	return nil
 }
@@ -2037,21 +2012,13 @@ func TestCommitPoint_VirtualMCPUpdateRecordedWhenKeyReadFails(t *testing.T) {
 	requireCommitPointChange(t, ctx, "virtual_mcp.updated", "name", "new-name")
 }
 
-// pluginCreateFailStore fails the rollback delete or the read-back after a plugin write commits:
-// every read-back with failReadBack, only the first with failReadBackOnce.
+// pluginCreateFailStore fails the read-back after a plugin write commits: every read-back with
+// failReadBack, only the first with failReadBackOnce.
 type pluginCreateFailStore struct {
 	configstore.ConfigStore
-	failDelete       bool
 	failReadBack     bool
 	failReadBackOnce bool
 	getCalls         int
-}
-
-func (s *pluginCreateFailStore) DeletePlugin(ctx context.Context, name string, tx ...*gorm.DB) error {
-	if s.failDelete {
-		return errCommitPointInjected
-	}
-	return s.ConfigStore.DeletePlugin(ctx, name, tx...)
 }
 
 func (s *pluginCreateFailStore) GetPlugin(ctx context.Context, name string) (*configstoreTables.TablePlugin, error) {
@@ -2068,18 +2035,17 @@ func TestCommitPoint_PluginCreate(t *testing.T) {
 		name         string
 		loader       PluginManager
 		enabled      bool
-		failDelete   bool
 		failReadBack bool
-		wantRecorded bool
+		notLoaded    bool
 	}{
-		{"load fails, rollback succeeds", failingReloadPluginsLoader{}, true, false, false, false},
-		{"load fails, rollback fails", failingReloadPluginsLoader{}, true, true, false, true},
-		{"read-back fails", noopPluginManager{}, false, false, true, true},
-		{"success", noopPluginManager{}, false, false, false, true},
+		{"a plugin this node cannot load", pluginNotLoaded, true, false, true},
+		{"a row memory did not take", pluginNotInMemory, true, false, true},
+		{"read-back fails", noopPluginManager{}, false, true, false},
+		{"success", noopPluginManager{}, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
-			store := &pluginCreateFailStore{ConfigStore: setupPricingOverrideHandlerStore(t), failDelete: tc.failDelete, failReadBack: tc.failReadBack}
+			store := &pluginCreateFailStore{ConfigStore: setupPricingOverrideHandlerStore(t), failReadBack: tc.failReadBack}
 			h := &PluginsHandler{manager: tc.loader, configStore: store}
 			body, err := json.Marshal(map[string]any{"name": "audit-plugin", "enabled": tc.enabled, "path": path})
 			if err != nil {
@@ -2089,7 +2055,10 @@ func TestCommitPoint_PluginCreate(t *testing.T) {
 			ctx.Request.Header.SetMethod("POST")
 			h.createPlugin(ctx)
 
-			requireRecordedOrNone(t, liveAuditChanges(ctx), tc.wantRecorded, "plugin.created")
+			if tc.notLoaded {
+				requireSavedNotLoaded(t, ctx, "Plugin created")
+			}
+			requireRecordedOrNone(t, liveAuditChanges(ctx), true, "plugin.created")
 		})
 	}
 }

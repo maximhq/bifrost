@@ -249,10 +249,13 @@ relays:
     summary: Create relay
     description: |
       Validates and stores a relay, then serves it at `/relay/{name}` immediately. Secrets are written through
-      the config store so vault and encryption hooks apply; the response returns them redacted. A relay that
-      stores but cannot go live (an unparseable CA or proxy) is rolled back and reported as 400. A relay
-      that is stored but could not be applied answers 500 with error code `saved_not_applied` and is not
-      served until it is saved again or Bifrost restarts.
+      the config store so vault and encryption hooks apply; the response returns them redacted. The endpoint
+      is compiled before the relay is stored, so one that cannot go live (an unparseable CA or proxy) answers
+      400 and stores nothing. A relay that is stored but could not be applied (it could not be loaded, or its
+      endpoint did not compile once stored because the global proxy changed meanwhile) stays stored and
+      answers 500 with error code `saved_not_applied`; it is not served until a later save or a restart
+      builds it. A restart builds the same stored relay, so an endpoint that does not compile keeps failing
+      until the relay or the global proxy is changed.
       Requires the config store; returns 503 when it is disabled.
     tags:
       - Relays

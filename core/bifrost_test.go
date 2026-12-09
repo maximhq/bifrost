@@ -2525,6 +2525,47 @@ func TestReloadProvider_StopsAProviderTheAccountNoLongerLists(t *testing.T) {
 	}
 }
 
+// TestAProviderThatCannotBeBuiltLeavesNoQueueBehind checks that a provider whose instance cannot be
+// built (a custom provider with an unsupported base type) leaves no request queue, wait group or
+// provider behind, whether a request or a reload prepares it, so the next request gets the build's
+// error again instead of a queue no worker reads.
+func TestAProviderThatCannotBeBuiltLeavesNoQueueBehind(t *testing.T) {
+	account := NewMockAccount()
+	b, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer b.Shutdown()
+
+	broken := schemas.ModelProvider("broken-custom")
+	account.AddProvider(broken, 1, 10)
+	account.mu.Lock()
+	account.configs[broken].CustomProviderConfig = &schemas.CustomProviderConfig{BaseProviderType: "unsupported-base"}
+	account.mu.Unlock()
+
+	for _, prepare := range []struct {
+		name string
+		run  func() error
+	}{
+		{"a request", func() error { _, err := b.getProviderQueue(broken); return err }},
+		{"a reload", func() error { return b.ReloadProvider(broken) }},
+		{"a request after both", func() error { _, err := b.getProviderQueue(broken); return err }},
+	} {
+		if err := prepare.run(); err == nil {
+			t.Fatalf("%s: a provider that cannot be built returns the build's error", prepare.name)
+		}
+		if _, held := b.requestQueues.Load(broken); held {
+			t.Fatalf("%s: no request queue is left for a provider that was not built", prepare.name)
+		}
+		if _, held := b.waitGroups.Load(broken); held {
+			t.Fatalf("%s: no wait group is left for a provider that was not built", prepare.name)
+		}
+		if b.providerInSlice(broken) {
+			t.Fatalf("%s: no provider instance is published", prepare.name)
+		}
+	}
+}
+
 // listHookAccount is a MockAccount that runs afterList once a provider listing decided its answer,
 // before it returns, so a test can change the account between a caller's read and what it does next.
 type listHookAccount struct {

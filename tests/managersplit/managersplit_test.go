@@ -384,15 +384,7 @@ func TestCompareNamesUnlistedAndStaleEntries(t *testing.T) {
 // runtime owns, add it to allowlist.txt with its group and reason.
 func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
 	repo := filepath.Join("..", "..")
-	root := filepath.Join(repo, "transports", "bifrost-http")
-	parse := func(dir string) []*ast.File {
-		files, err := ParseDir(filepath.Join(root, dir))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return files
-	}
-	handlers, server, lib := parse("handlers"), parse("server"), parse("lib")
+	handlers, server, lib := parseTransport(t, "handlers"), parseTransport(t, "server"), parseTransport(t, "lib")
 	findings := HandlerRefreshes("handlers", handlers)
 	findings = append(findings, HandlerConfigRefreshes("handlers", handlers, LiveStoreRefreshers(lib, "Config"))...)
 	findings = append(findings, ManagerWrites("server", server, "BifrostHTTPServer", ManagerMethods(handlers), StoreWriters(lib, "Config"))...)
@@ -401,7 +393,7 @@ func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
 		t.Fatal(err)
 	}
 	findings = append(findings, coreStores...)
-	unlisted, stale, err := Compare(findings, "allowlist.txt")
+	unlisted, stale, err := Compare(findings, "allowlist.txt", HandlerRefresh, ManagerWrite, CoreStore)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,6 +403,131 @@ func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
 			continue
 		}
 		t.Errorf("crossing between handler and manager: %s; move the database work into the handler and the memory work into the manager, or allowlist it with its reason", f)
+	}
+	for _, entry := range stale {
+		t.Errorf("allowlist entry names nothing any more, remove it: %s", entry)
+	}
+}
+
+// parseTransport parses the non-test files of one package of the HTTP transport.
+func parseTransport(t *testing.T, dir string) []*ast.File {
+	t.Helper()
+	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// TestRollbacksReportsAWriteInTheBranchOfAFailedManagerCall checks a handler is reported for each
+// config-store write it makes in the branch that handles a failed manager call, the error assigned
+// in the if's init or the statement before it, from a call on the manager or through a method that
+// makes one, and a write reached directly, through its own method or through a configuration method
+// that writes, a branch that tells the failure apart as saved but not applied included. A write in
+// the branch of a failed database call, a write after the branch, and a manager failure handled
+// without a write are not reported.
+func TestRollbacksReportsAWriteInTheBranchOfAFailedManagerCall(t *testing.T) {
+	files := parseSource(t, `package p
+type H struct{ manager Manager; config *Config; configStore Store }
+func (h *H) direct() {
+	if err := h.manager.ReloadThing(ctx, id); err != nil {
+		h.configStore.DeleteThing(ctx, id)
+	}
+}
+func (h *H) before() {
+	err := h.manager.ReloadThing(ctx, id)
+	if err != nil && !IsSavedNotApplied(err) {
+		h.undo(ctx)
+	}
+}
+func (h *H) undo(ctx context.Context) { h.configStore.UpdateThing(ctx, nil) }
+func (h *H) throughHelper() {
+	if err := h.reload(ctx); err != nil {
+		h.config.RemoveThing(ctx, id)
+	}
+}
+func (h *H) reload(ctx context.Context) error { return h.manager.ReloadThing(ctx, id) }
+func (h *H) otherDomain() {
+	if err := h.governanceManager.ReloadKey(ctx, id); err != nil {
+		h.configStore.DeleteKey(ctx, id)
+	}
+}
+func (h *H) databaseFailure() {
+	if err := h.configStore.CreateThing(ctx, t); err != nil {
+		h.configStore.DeleteThing(ctx, id)
+	}
+}
+func (h *H) writeAfter() {
+	if err := h.manager.ReloadThing(ctx, id); err != nil {
+		return
+	}
+	h.configStore.UpdateThing(ctx, nil)
+}
+func (h *H) answered() {
+	if err := h.manager.ReloadThing(ctx, id); err != nil {
+		SendReloadFailure(ctx, "thing updated")
+		h.configStore.GetThing(ctx, id)
+	}
+}
+func (h *H) savedApart() {
+	if err := h.manager.ReloadThing(ctx, id); err != nil {
+		if lib.IsSavedNotApplied(err) {
+			h.configStore.ClearThingPending(ctx, id)
+			return
+		}
+		h.configStore.RestoreThing(ctx, id)
+	}
+}
+func (h *H) elseIf() {
+	if h.configStore == nil {
+		return
+	} else if err := h.manager.ReloadThing(ctx, id); err != nil {
+		h.configStore.DeleteThing(ctx, id)
+	}
+}
+func (h *H) savedApartInAChain() {
+	if err := h.manager.ReloadThing(ctx, id); err != nil {
+		if errors.Is(err, ErrNothingToDo) {
+			log(err)
+		} else if lib.IsNotApplied(err) {
+			h.configStore.ClearThingPending(ctx, id)
+		} else {
+			h.configStore.DeleteThing(ctx, id)
+		}
+	}
+}
+`)
+	writers := map[string]bool{"RemoveThing": true}
+	got := names(Rollbacks("p", files, writers))
+	want := []string{
+		"rollback H.before ConfigStore.UpdateThing",
+		"rollback H.direct ConfigStore.DeleteThing",
+		"rollback H.elseIf ConfigStore.DeleteThing",
+		"rollback H.otherDomain ConfigStore.DeleteKey",
+		"rollback H.savedApart ConfigStore.ClearThingPending",
+		"rollback H.savedApart ConfigStore.RestoreThing",
+		"rollback H.savedApartInAChain ConfigStore.ClearThingPending",
+		"rollback H.savedApartInAChain ConfigStore.DeleteThing",
+		"rollback H.throughHelper Config.RemoveThing",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("rollbacks:\n got %q\nwant %q", got, want)
+	}
+}
+
+// TestRepositoryHandlersRollBackNothingAfterACommit fails on a handler that writes the config store
+// again in the branch that handles its manager's failure (a rollback, or a delete of the row it
+// wrote), when the allowlist does not name it, and on a rollback entry that names nothing any more.
+// A write a handler committed stays: a failed re-read or a failed build answers SendReloadFailure,
+// and a failed build keeps the runtime built before ("Runtimes behave alike" in AGENTS.md).
+func TestRepositoryHandlersRollBackNothingAfterACommit(t *testing.T) {
+	findings := Rollbacks("handlers", parseTransport(t, "handlers"), StoreWriters(parseTransport(t, "lib"), "Config"))
+	unlisted, stale, err := Compare(findings, "allowlist.txt", Rollback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range unlisted {
+		t.Errorf("rollback after a commit: %s; keep the write and answer the manager's failure with SendReloadFailure, or allowlist it with its reason", f)
 	}
 	for _, entry := range stale {
 		t.Errorf("allowlist entry names nothing any more, remove it: %s", entry)

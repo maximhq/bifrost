@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -102,6 +103,17 @@ func mcpClientsOf(c *Config) []*schemas.MCPClientConfig {
 		out = append(out, &config)
 		return true
 	})
+	return out
+}
+
+// pluginsOf returns the plugins c's live store holds, in name order.
+func pluginsOf(c *Config) []*registry.Plugin {
+	var out []*registry.Plugin
+	c.LiveStore.Collections.Plugins.Range(func(p *registry.Plugin) bool {
+		out = append(out, p)
+		return true
+	})
+	slices.SortFunc(out, func(a, b *registry.Plugin) int { return strings.Compare(a.Name, b.Name) })
 	return out
 }
 

@@ -821,6 +821,42 @@ func TestModelRouterCreateRefusals(t *testing.T) {
 	}
 }
 
+// refusingClassifierManager is a model router manager whose classifier check refuses every config
+// and counts the checks it is asked for.
+type refusingClassifierManager struct {
+	modelRouterManagerFake
+	checks int
+}
+
+// ValidateComplexityAnalyzerConfig counts the check and refuses the config.
+func (m *refusingClassifierManager) ValidateComplexityAnalyzerConfig(context.Context, *complexity.AnalyzerConfig) error {
+	m.checks++
+	return errors.New("semantic complexity embedding executor is unavailable")
+}
+
+// TestModelRouterNameIsCheckedBeforeItsClassifiers checks that a create naming a router another
+// router in the scope has, and a rename to such a name, answer 409 before the router's classifiers
+// are checked, so the conflict is reported whatever that check would say; a free name is then
+// refused by the check.
+func TestModelRouterNameIsCheckedBeforeItsClassifiers(t *testing.T) {
+	h, _, _ := modelRouterHandler(t)
+	modelRouterOK(t, h.createModelRouter, routerBody("support", "Support"), nil)
+	modelRouterOK(t, h.createModelRouter, routerBody("billing", "Billing"), nil)
+	refusing := &refusingClassifierManager{}
+	h.manager = refusing
+
+	status, body := call(t, h.createModelRouter, routerBody("fresh", "Support"), nil)
+	assert.Equal(t, fasthttp.StatusConflict, status, "a create with a taken name: %v", body)
+	status, body = call(t, h.updateModelRouter, routerBody("ignored", "Support"), map[string]string{"router_id": "billing"})
+	assert.Equal(t, fasthttp.StatusConflict, status, "a rename to a taken name: %v", body)
+	assert.Zero(t, refusing.checks, "the classifiers are not checked")
+
+	status, body = call(t, h.createModelRouter, routerBody("fresh", "Fresh"), nil)
+	assert.Equal(t, fasthttp.StatusBadRequest, status, "%v", body)
+	assert.Contains(t, modelRouterErrorMessage(body), "embedding executor is unavailable")
+	assert.Equal(t, 1, refusing.checks)
+}
+
 // TestModelRouterIDsAreDecodedFromThePath pins that a router's id may carry
 // characters a client has to encode in a path, and that every route that names
 // a router decodes its id: the router matches the path as it was sent and hands

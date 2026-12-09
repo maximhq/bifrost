@@ -861,8 +861,9 @@ type Config struct {
 	ConfigMarshallers    atomic.Pointer[map[string]schemas.ConfigMarshallerPlugin] // Derived cache (auto-rebuilt)
 	PluginLoader         plugins.PluginLoader
 
-	// Plugin metadata from config file/database
-	PluginConfigs []*schemas.PluginConfig
+	// PluginLimits is config.json's semaphore_size and inject_timeout of each plugin that sets them,
+	// which no plugin row stores; set at boot and read whenever the tracer's plugins are set.
+	PluginLimits []PluginLimit
 
 	// Plugin status tracking (co-located with plugin instances)
 	pluginStatusMu sync.RWMutex
@@ -6581,8 +6582,31 @@ func loadAuthConfig(ctx context.Context, config *Config, configData *ConfigData)
 	return nil
 }
 
-// loadPlugins loads and merges plugins from file
+// PluginLimit is the concurrency budget and inject timeout config.json gives one plugin.
+type PluginLimit struct {
+	Name          string
+	SemaphoreSize *int
+	InjectTimeout *string
+}
+
+// pluginLimitsOf returns the limits each of config.json's plugins sets, in file order, leaving out
+// the plugins that set neither.
+func pluginLimitsOf(plugins []*schemas.PluginConfig) []PluginLimit {
+	var limits []PluginLimit
+	for _, p := range plugins {
+		if p == nil || (p.SemaphoreSize == nil && p.InjectTimeout == nil) {
+			continue
+		}
+		limits = append(limits, PluginLimit{Name: p.Name, SemaphoreSize: p.SemaphoreSize, InjectTimeout: p.InjectTimeout})
+	}
+	return limits
+}
+
+// loadPlugins merges the stored plugins with config.json's into config.boot.plugins, which the live
+// store loads, and syncs the result into the config store. config.json's semaphore_size and
+// inject_timeout, which no row stores, go to config.PluginLimits.
 func loadPlugins(ctx context.Context, config *Config, configData *ConfigData) {
+	config.PluginLimits = pluginLimitsOf(configData.Plugins)
 	// Hash of config.json recorded at each stored plugin's last sync, keyed by plugin name.
 	storedPluginHashes := make(map[string]string)
 	// First load plugins from DB
@@ -6593,7 +6617,7 @@ func loadPlugins(ctx context.Context, config *Config, configData *ConfigData) {
 			logger.Warn("failed to get plugins from store: %v", err)
 		}
 		if plugins != nil {
-			config.PluginConfigs = make([]*schemas.PluginConfig, len(plugins))
+			config.boot.plugins = make([]*schemas.PluginConfig, len(plugins))
 			for i, plugin := range plugins {
 				pluginConfig := &schemas.PluginConfig{
 					Name:      plugin.Name,
@@ -6610,7 +6634,7 @@ func loadPlugins(ctx context.Context, config *Config, configData *ConfigData) {
 					}
 				}
 				storedPluginHashes[plugin.Name] = plugin.ConfigHash
-				config.PluginConfigs[i] = pluginConfig
+				config.boot.plugins[i] = pluginConfig
 			}
 		}
 	}
@@ -6683,14 +6707,14 @@ func mergePlugins(ctx context.Context, config *Config, configData *ConfigData, s
 	logger.Debug("processing plugins from config file")
 	// File hashes reconciled this run, by plugin name, to persist as the new baseline.
 	syncedHashes := make(map[string]string, len(configData.Plugins))
-	if len(config.PluginConfigs) == 0 {
+	if len(config.boot.plugins) == 0 {
 		logger.Debug("no plugins found in store, using plugins from config file")
-		config.PluginConfigs = make([]*schemas.PluginConfig, 0, len(configData.Plugins))
+		config.boot.plugins = make([]*schemas.PluginConfig, 0, len(configData.Plugins))
 		for _, plugin := range configData.Plugins {
 			if plugin == nil {
 				continue
 			}
-			config.PluginConfigs = append(config.PluginConfigs, plugin)
+			config.boot.plugins = append(config.boot.plugins, plugin)
 			fileHash, err := generatePluginConfigHash(plugin)
 			if err != nil {
 				logger.Warn("failed to generate config hash for plugin %s: %v", plugin.Name, err)
@@ -6709,12 +6733,12 @@ func mergePlugins(ctx context.Context, config *Config, configData *ConfigData, s
 				// next startup re-evaluates instead of persisting an empty hash.
 				logger.Warn("failed to generate config hash for plugin %s: %v", plugin.Name, err)
 			}
-			existingIdx := slices.IndexFunc(config.PluginConfigs, func(p *schemas.PluginConfig) bool {
+			existingIdx := slices.IndexFunc(config.boot.plugins, func(p *schemas.PluginConfig) bool {
 				return p.Name == plugin.Name
 			})
 			if existingIdx == -1 {
-				logger.Debug("adding new plugin %s to config.PluginConfigs", plugin.Name)
-				config.PluginConfigs = append(config.PluginConfigs, plugin)
+				logger.Debug("adding new plugin %s from the config file", plugin.Name)
+				config.boot.plugins = append(config.boot.plugins, plugin)
 				if err == nil {
 					syncedHashes[plugin.Name] = fileHash
 				}
@@ -6728,17 +6752,12 @@ func mergePlugins(ctx context.Context, config *Config, configData *ConfigData, s
 			storedHash := storedHashes[plugin.Name]
 			if err == nil && (storedHash == fileHash || storedHash == "") {
 				logger.Debug("no config file change for plugin %s, keeping stored config", plugin.Name)
-				// semaphore_size and inject_timeout are declared in config.json but not
-				// persisted on the plugin row, so carry them over rather than dropping
-				// them along with the file entry.
-				config.PluginConfigs[existingIdx].SemaphoreSize = plugin.SemaphoreSize
-				config.PluginConfigs[existingIdx].InjectTimeout = plugin.InjectTimeout
 				syncedHashes[plugin.Name] = fileHash
 				continue
 			}
 			logger.Debug("config hash mismatch for plugin %s, syncing from config file", plugin.Name)
-			carryPluginOrderingFields(plugin, config.PluginConfigs[existingIdx])
-			config.PluginConfigs[existingIdx] = plugin
+			carryPluginOrderingFields(plugin, config.boot.plugins[existingIdx])
+			config.boot.plugins[existingIdx] = plugin
 			if err == nil {
 				syncedHashes[plugin.Name] = fileHash
 			}
@@ -6748,7 +6767,7 @@ func mergePlugins(ctx context.Context, config *Config, configData *ConfigData, s
 	// Update store
 	if config.ConfigStore != nil {
 		logger.Debug("updating plugins in store")
-		for _, plugin := range config.PluginConfigs {
+		for _, plugin := range config.boot.plugins {
 			pluginConfigCopy, err := DeepCopy(plugin.Config)
 			if err != nil {
 				logger.Warn("failed to deep copy plugin config, skipping database update: %v", err)
@@ -6782,7 +6801,7 @@ func syncPluginsFromFile(ctx context.Context, config *Config, configData *Config
 	logger.Debug("source_of_truth=config.json: syncing plugins exactly from config file")
 	if config.ConfigStore == nil {
 		// No store to reconcile against, so in-memory cannot diverge from the DB.
-		config.PluginConfigs = configData.Plugins
+		config.boot.plugins = configData.Plugins
 		return
 	}
 	keep := make(map[string]bool, len(configData.Plugins))
@@ -6842,13 +6861,13 @@ func syncPluginsFromFile(ctx context.Context, config *Config, configData *Config
 		return nil
 	})
 	if err != nil {
-		// Leave config.PluginConfigs untouched so in-memory state stays consistent
+		// Leave config.boot.plugins untouched so in-memory state stays consistent
 		// with the DB, which rolled back on failure.
 		logger.Warn("failed to sync plugins from config file: %v", err)
 		return
 	}
 	// Only adopt the file-declared plugins in memory after the durable commit.
-	config.PluginConfigs = configData.Plugins
+	config.boot.plugins = configData.Plugins
 }
 
 // ResolveFrameworkPricingConfig resolves framework pricing configuration.
@@ -8232,14 +8251,9 @@ func loadGlobalProxyConfig(ctx context.Context, config *Config) {
 	config.boot.proxy = proxyConfig
 }
 
-// RebuildProxyInheritingProviders rebuilds every provider that has no proxy_config of its own, so
-// their clients pick up (or drop) the global proxy the proxy settings record holds without a
-// restart. Providers with their own proxy are untouched: theirs always wins.
-func (c *Config) RebuildProxyInheritingProviders() error {
-	c.Mu.RLock()
-	client := c.client
-	// Released before ReloadProvider: it calls GetConfigForProvider, which takes RLock.
-	c.Mu.RUnlock()
+// ProxyInheritingProviders lists the providers memory holds with no proxy_config of their own, whose
+// instances resolve the global proxy when they are built.
+func (c *Config) ProxyInheritingProviders() []schemas.ModelProvider {
 	var inheriting []schemas.ModelProvider
 	c.LiveStore.Collections.Providers.Range(func(p *registry.Provider) bool {
 		if !hasOwnProxy(p.Config.ProxyConfig) {
@@ -8247,20 +8261,7 @@ func (c *Config) RebuildProxyInheritingProviders() error {
 		}
 		return true
 	})
-
-	if client == nil {
-		return nil
-	}
-	var errs []error
-	for _, provider := range inheriting {
-		if err := client.ReloadProvider(provider); err != nil {
-			errs = append(errs, fmt.Errorf("provider %s: %w", provider, err))
-		}
-	}
-	if len(errs) > 0 {
-		return fmt.Errorf("failed to apply global proxy to providers: %w", errors.Join(errs...))
-	}
-	return nil
+	return inheriting
 }
 
 // liveProvider returns a provider's record from the live store.
@@ -9321,33 +9322,6 @@ func (c *Config) GetProviderKeys(provider schemas.ModelProvider) []schemas.Key {
 		return nil
 	}
 	return append([]schemas.Key(nil), (*list)...)
-}
-
-// RemoveProvider deletes a provider and its keys from the config store and drops it from the live
-// store, for a provider add that is rolled back. When the store holds no such provider the live
-// store still drops it, and ErrNotFound is returned.
-func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
-	if c.ConfigStore == nil {
-		return ErrNoConfigStore
-	}
-	var notFound error
-	if err := c.ConfigStore.DeleteProvider(ctx, provider); err != nil {
-		if !errors.Is(err, configstore.ErrNotFound) {
-			return fmt.Errorf("failed to delete provider config from store: %w", err)
-		}
-		notFound = ErrNotFound // already deleted: memory only has to catch up
-	}
-	if !c.IsProviderConfigured(provider) {
-		return notFound
-	}
-	if err := c.removeProvider(ctx, provider); err != nil {
-		if notFound != nil {
-			return err
-		}
-		return &SavedNotAppliedError{Err: err}
-	}
-	logger.Info("Removed provider: %s", provider)
-	return notFound
 }
 
 // SetBifrostClient sets the Bifrost client in the store.

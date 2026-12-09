@@ -215,8 +215,8 @@ func TestGetConfigForProvider_InheritedSkipTLSVerifyDoesNotLeak(t *testing.T) {
 }
 
 // TestReloadGlobalProxyWithoutClientReadsTheRecord checks that re-reading the global proxy record
-// and rebuilding the providers that inherit it works before the core client exists, and that the
-// accessor then returns the stored proxy.
+// works before the core client exists, that the accessor then returns the stored proxy, and that a
+// provider with no proxy of its own is listed as inheriting it.
 func TestReloadGlobalProxyWithoutClientReadsTheRecord(t *testing.T) {
 	store := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Vertex: {}}, nil)
 	global := enabledGlobalProxy()
@@ -224,9 +224,7 @@ func TestReloadGlobalProxyWithoutClientReadsTheRecord(t *testing.T) {
 	if err := store.RefreshGlobalProxySettings(context.Background()); err != nil {
 		t.Fatalf("RefreshGlobalProxySettings: %v", err)
 	}
-	if err := store.RebuildProxyInheritingProviders(); err != nil {
-		t.Fatalf("RebuildProxyInheritingProviders: %v", err)
-	}
+	require.Equal(t, []schemas.ModelProvider{schemas.Vertex}, store.ProxyInheritingProviders())
 	if got := store.GlobalProxyConfig(); got == nil || got.URL != global.URL || got.NoProxy != global.NoProxy {
 		t.Errorf("the stored global proxy must be read, got %+v", got)
 	}

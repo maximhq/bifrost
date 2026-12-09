@@ -2517,7 +2517,7 @@ func TestGatewayRuleFallbackToADeletedProviderIsSkipped(t *testing.T) {
 		gwRule(t, "R1", "", "", gwTarget(gwA, "m", ""), schemas.Ptr(`["gw-c/m","gw-b/m"]`)),
 	}})
 	// Delete C the way the server does: from the transport's config and from core.
-	if err := g.config.RemoveProvider(context.Background(), gwC); err != nil {
+	if err := deleteProviderRow(context.Background(), g.config, gwC); err != nil {
 		t.Fatalf("removing C from the config: %v", err)
 	}
 	if err := g.client.RemoveProvider(gwC); err != nil {
