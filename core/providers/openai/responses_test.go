@@ -2772,6 +2772,69 @@ func TestToOpenAIResponsesRequest_StripsThoughtSignatureFromCallID(t *testing.T)
 	}
 }
 
+// TestToOpenAIResponsesRequest_EncryptedFunctionArgsOnlyToOpenAI checks a replayed encrypted_function_args
+// reaches OpenAI and no other host, as Codex does, and that the caller's history keeps it.
+func TestToOpenAIResponsesRequest_EncryptedFunctionArgsOnlyToOpenAI(t *testing.T) {
+	type host struct {
+		provider schemas.ModelProvider
+		base     schemas.ModelProvider // set for a custom provider
+		keep     bool
+	}
+	hosts := []host{
+		{provider: schemas.OpenAI, keep: true},
+		{provider: schemas.Azure},
+		{provider: schemas.BedrockMantle},
+		{provider: schemas.Bedrock},
+		{provider: schemas.Vertex},
+		{provider: schemas.XAI},
+		{provider: schemas.OpenRouter},
+		{provider: schemas.Fireworks},
+		{provider: schemas.Perplexity},
+		{provider: schemas.Databricks},
+		{provider: schemas.Baseten},
+		{provider: schemas.BytePlus},
+		{provider: schemas.GithubCopilot},
+		{provider: schemas.VLLM},
+		{provider: "my-openai-compatible", base: schemas.OpenAI},
+	}
+	input := func(args []string) []schemas.ResponsesMessage {
+		return []schemas.ResponsesMessage{
+			{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: new("spawn a worker")}},
+			{Type: new(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: new("call_1"), Name: new("spawn_agent"), Namespace: new("collaboration"),
+				Arguments: new(`{"message":"read clue-a.txt"}`), EncryptedFunctionArgs: new(args)}},
+			{Type: new(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: new("call_1"), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: new("spawned")}}},
+		}
+	}
+	for _, h := range hosts {
+		for name, args := range map[string][]string{"plaintext": {}, "encrypted": {"message"}} {
+			t.Run(string(h.provider)+"/"+name, func(t *testing.T) {
+				ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+				defer cancel()
+				if h.base != "" {
+					ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, h.base)
+				}
+				req := &schemas.BifrostResponsesRequest{Provider: h.provider, Model: "gpt-5.4-mini", Input: input(args)}
+				compact := &schemas.BifrostCompactionRequest{Provider: h.provider, Model: "gpt-5.4-mini", Input: input(args)}
+
+				result := ToOpenAIResponsesRequest(ctx, req)
+				require.NotNil(t, result)
+				body, err := sonic.Marshal(result.Input)
+				require.NoError(t, err)
+				compacted, err := sonic.Marshal(ToOpenAICompactionRequest(ctx, compact).Input)
+				require.NoError(t, err)
+
+				for label, sent := range map[string][]byte{"responses": body, "compaction": compacted} {
+					require.Equal(t, h.keep, strings.Contains(string(sent), `"encrypted_function_args"`), "%s body: %s", label, sent)
+				}
+				require.Equal(t, args, *req.Input[1].ResponsesToolMessage.EncryptedFunctionArgs, "caller's history was mutated")
+			})
+		}
+	}
+}
+
 // TestToOpenAIResponsesRequest_DropsForeignCustomToolCallItemID checks a custom_tool_call id must begin with "ctc".
 func TestToOpenAIResponsesRequest_DropsForeignCustomToolCallItemID(t *testing.T) {
 	for _, tc := range []struct {
@@ -5606,6 +5669,36 @@ func BenchmarkToOpenAIResponsesRequestInput(b *testing.B) {
 				_ = ToOpenAIResponsesRequest(nil, req)
 			}
 		})
+	}
+}
+
+// BenchmarkToOpenAIResponsesRequestEncryptedFunctionArgs measures a 20-call history on OpenAI and on Azure,
+// with and without encrypted_function_args on the calls.
+func BenchmarkToOpenAIResponsesRequestEncryptedFunctionArgs(b *testing.B) {
+	history := func(withField bool) []schemas.ResponsesMessage {
+		var input []schemas.ResponsesMessage
+		for range 20 {
+			call := &schemas.ResponsesToolMessage{CallID: new("call_bench"), Name: new("spawn_agent"), Arguments: new(`{"message":"go"}`)}
+			if withField {
+				call.EncryptedFunctionArgs = new([]string{})
+			}
+			input = append(input,
+				schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: call},
+				schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: new("call_bench"), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: new("ok")}}})
+		}
+		return input
+	}
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure} {
+		for name, withField := range map[string]bool{"without_field": false, "with_field": true} {
+			b.Run(string(provider)+"/"+name, func(b *testing.B) {
+				req := &schemas.BifrostResponsesRequest{Provider: provider, Model: "gpt-5.4-mini", Input: history(withField)}
+				b.ReportAllocs()
+				for b.Loop() {
+					_ = ToOpenAIResponsesRequest(nil, req)
+				}
+			})
+		}
 	}
 }
 

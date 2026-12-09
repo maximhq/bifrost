@@ -545,3 +545,49 @@ func (l *passthroughTestLogger) SetOutputType(outputType schemas.LoggerOutputTyp
 func (l *passthroughTestLogger) LogHTTPRequest(level schemas.LogLevel, msg string) schemas.LogEventBuilder {
 	return schemas.NoopLogEvent
 }
+
+// InvokeAgent files can name s3Location sources AWS reads on the caller's behalf, and the
+// passthrough forwards the body as written. A restricted caller's locations follow the storage
+// rule before the request is signed; an unrestricted caller's body is forwarded as before.
+func TestBedrockPassthroughRestrictedCallerS3Locations(t *testing.T) {
+	const path = "/agents/AGENT123456/agentAliases/ALIAS12345/sessions/session-1/text"
+	const body = `{"inputText":"summarize","sessionState":{"files":[{"name":"a.pdf","useCase":"CHAT","source":{"sourceType":"S3","s3Location":{"uri":"s3://caller-bucket/a.pdf"}}}]}}`
+	send := func(t *testing.T, restricted bool, batchConfig *schemas.BatchS3Config) (*passthroughTarget, *schemas.BifrostError) {
+		target := newPassthroughTarget(t, http.StatusOK, `{"ok":true}`, map[string]string{"Content-Type": "application/json"})
+		ctx := passthroughCtx(t)
+		if restricted {
+			ctx.RestrictCallerStorageLocations()
+		}
+		key := target.key("")
+		key.BedrockKeyConfig.BatchS3Config = batchConfig
+		_, bifrostErr := target.provider.Passthrough(ctx, key, &schemas.BifrostPassthroughRequest{
+			Method: http.MethodPost, Path: path, Body: []byte(body), SafeHeaders: map[string]string{"Content-Type": "application/json"},
+		})
+		return target, bifrostErr
+	}
+
+	t.Run("restricted caller, key lists no bucket: 403 before AWS", func(t *testing.T) {
+		target, bifrostErr := send(t, true, nil)
+		require.NotNil(t, bifrostErr)
+		require.NotNil(t, bifrostErr.StatusCode)
+		assert.Equal(t, http.StatusForbidden, *bifrostErr.StatusCode)
+		assert.Contains(t, bifrostErr.Error.Message, "caller-bucket")
+		assert.Contains(t, bifrostErr.Error.Message, "allow_any_bucket")
+		assert.Empty(t, target.requests())
+	})
+	t.Run("restricted caller, listed bucket: forwarded", func(t *testing.T) {
+		target, bifrostErr := send(t, true, &schemas.BatchS3Config{Buckets: []schemas.S3BucketConfig{{BucketName: "caller-bucket"}}})
+		require.Nil(t, bifrostErr, "%+v", bifrostErr)
+		assert.Len(t, target.requests(), 1)
+	})
+	t.Run("restricted caller, allow_any_bucket: forwarded", func(t *testing.T) {
+		target, bifrostErr := send(t, true, &schemas.BatchS3Config{AllowAnyBucket: true})
+		require.Nil(t, bifrostErr, "%+v", bifrostErr)
+		assert.Len(t, target.requests(), 1)
+	})
+	t.Run("unrestricted caller, key lists no bucket: forwarded", func(t *testing.T) {
+		target, bifrostErr := send(t, false, nil)
+		require.Nil(t, bifrostErr, "%+v", bifrostErr)
+		assert.Len(t, target.requests(), 1)
+	})
+}

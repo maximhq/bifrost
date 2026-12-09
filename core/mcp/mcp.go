@@ -176,7 +176,7 @@ type clientConn struct {
 	CancelFunc        context.CancelFunc               // Cancel function for SSE connections
 	State             schemas.MCPConnectionState       // Connection state (healthy, unstable, needs_reauth, ...)
 	LastFailure       *schemas.MCPConnectionFailure    // Why State is not Healthy; nil while Healthy
-	ConnGeneration    uint64                           // Counts connection swaps; late writers bound to an older Conn compare against it
+	ConnGeneration    uint64                           // Counts connection and per-call credential swaps; late writers compare against it
 	LastDiscoveryHash string                           // Content hash of the last discovery the change callback fired for
 
 	dialed              *schemas.MCPClientConfig // the Account's record the connection was built from; see clientConn

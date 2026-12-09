@@ -1163,6 +1163,7 @@ func describeFilterSpaceTool() Tool {
 		name: "describe_filter_space",
 		description: "Report who is asking, what teams/customers/business units they could mean, and the real values that appear in this deployment's logs - models, apps, stop reasons, virtual keys, routing rules, provider keys, aliases, routing engines, tool call names and metadata keys - up to 50 of each, not necessarily every one that exists. " +
 			"Call this before filtering by a name you are not certain about: guessing a model or key name returns an empty result that looks like a real finding. " +
+			"It does not list users: take a named person's user id from query_usage_by with dimension user. " +
 			"Every list here is what logged traffic contains, not what is configured - the result's coverage note says so - so a virtual key that exists but has not been used is absent here and is still found by describe_virtual_key by its exact name. " +
 			"If a deployment has more than 50 of something, this list is a sample, not the full set - pass search to narrow to the specific value you need rather than treating an absence here as proof it does not exist. " +
 			"Also call it whenever a question about usage, spend or performance does not say whose traffic it means - with a known user, their own traffic is the default; without one there is no default, so ask. " +
