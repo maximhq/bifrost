@@ -1,1 +1,2 @@
+- fix: a mocked Responses API reply reports the request's model, and a rule that overrides the model no longer panics on Responses requests [@Manoj7ar](https://github.com/Manoj7ar)
 - chore: upgraded core to v1.19.0 and framework to v1.16.0

@@ -846,13 +846,17 @@ func (p *MockerPlugin) generateSuccessShortCircuit(req *schemas.BifrostRequest, 
 	}
 
 	provider, model, _ := req.GetRequestFields()
+	responseModel := model
+	if content.Model != nil {
+		responseModel = *content.Model
+	}
 
 	// Create mock response with proper structure
 	mockResponse := &schemas.BifrostResponse{}
 
 	if req.RequestType == schemas.ChatCompletionRequest || req.RequestType == schemas.ChatCompletionStreamRequest {
 		mockResponse.ChatResponse = &schemas.BifrostChatResponse{
-			Model: model,
+			Model: responseModel,
 			Usage: &usage,
 			Choices: []schemas.BifrostResponseChoice{
 				{
@@ -878,6 +882,7 @@ func (p *MockerPlugin) generateSuccessShortCircuit(req *schemas.BifrostRequest, 
 	} else if req.RequestType == schemas.ResponsesRequest {
 		mockResponse.ResponsesResponse = &schemas.BifrostResponsesResponse{
 			CreatedAt: int(time.Now().Unix()),
+			Model:     responseModel,
 			Output: []schemas.ResponsesMessage{
 				{
 					Role: bifrost.Ptr(schemas.ResponsesInputMessageRoleAssistant),
@@ -905,6 +910,7 @@ func (p *MockerPlugin) generateSuccessShortCircuit(req *schemas.BifrostRequest, 
 			SequenceNumber: 0,
 			Response: &schemas.BifrostResponsesResponse{
 				CreatedAt: int(time.Now().Unix()),
+				Model:     responseModel,
 				Output: []schemas.ResponsesMessage{
 					{
 						Role: bifrost.Ptr(schemas.ResponsesInputMessageRoleAssistant),
@@ -927,11 +933,6 @@ func (p *MockerPlugin) generateSuccessShortCircuit(req *schemas.BifrostRequest, 
 				Latency:                int64(time.Since(startTime).Milliseconds()),
 			},
 		}
-	}
-
-	// Override model if specified
-	if content.Model != nil {
-		mockResponse.ChatResponse.Model = *content.Model
 	}
 
 	// Only create raw response map if there are custom fields (avoid allocation)

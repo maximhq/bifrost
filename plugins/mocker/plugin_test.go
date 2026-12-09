@@ -450,6 +450,82 @@ func TestMockerPlugin_Statistics(t *testing.T) {
 	}
 }
 
+// TestMockerPlugin_ResponseModel checks the model a mocked response reports on every request type
+// the plugin answers: the request's model, or the rule's override when it sets one.
+func TestMockerPlugin_ResponseModel(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	input := []schemas.ResponsesMessage{{
+		Role:    bifrost.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: bifrost.Ptr("Hello")},
+	}}
+	requests := map[schemas.RequestType]*schemas.BifrostRequest{
+		schemas.ChatCompletionRequest: {
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4"},
+		},
+		schemas.ChatCompletionStreamRequest: {
+			RequestType: schemas.ChatCompletionStreamRequest,
+			ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4"},
+		},
+		schemas.ResponsesRequest: {
+			RequestType:      schemas.ResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: input},
+		},
+		schemas.ResponsesStreamRequest: {
+			RequestType:      schemas.ResponsesStreamRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: input},
+		},
+	}
+
+	for _, override := range []*string{nil, bifrost.Ptr("mock-model")} {
+		want := "gpt-4"
+		if override != nil {
+			want = *override
+		}
+		plugin, err := Init(MockerConfig{
+			Enabled: true,
+			Rules: []MockRule{{
+				Name:        "model",
+				Enabled:     true,
+				Probability: 1.0,
+				Responses: []Response{{
+					Type:    ResponseTypeSuccess,
+					Content: &SuccessResponse{Message: "mocked", Model: override},
+				}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		for requestType, req := range requests {
+			t.Run(string(requestType)+"/"+want, func(t *testing.T) {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("PreLLMHook panicked: %v", r)
+					}
+				}()
+				_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+				if err != nil || shortCircuit == nil || shortCircuit.Response == nil {
+					t.Fatalf("expected a mocked response, got short-circuit %+v, error %v", shortCircuit, err)
+				}
+				resp := shortCircuit.Response
+				var got string
+				switch {
+				case resp.ChatResponse != nil:
+					got = resp.ChatResponse.Model
+				case resp.ResponsesResponse != nil:
+					got = resp.ResponsesResponse.Model
+				case resp.ResponsesStreamResponse != nil && resp.ResponsesStreamResponse.Response != nil:
+					got = resp.ResponsesStreamResponse.Response.Model
+				}
+				if got != want {
+					t.Errorf("model = %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
 // TestMockerPlugin_ValidationErrors tests configuration validation
 func TestMockerPlugin_ValidationErrors(t *testing.T) {
 	tests := []struct {
