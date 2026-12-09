@@ -1711,3 +1711,47 @@ func TestWarpIndexLogSkipsDeserializeWhileDisabled(t *testing.T) {
 		t.Fatalf("disabled Warp parsed the row: %+v", entry.InputHistoryParsed)
 	}
 }
+
+// warpConversationReads records whether a conversation read reached the store.
+type warpConversationReads struct {
+	logstore.WarpConversationStore
+	read bool
+}
+
+func (s *warpConversationReads) GetWarpConversation(context.Context, string, string) (*logstore.WarpConversation, error) {
+	s.read = true
+	return nil, logstore.ErrWarpConversationNotFound
+}
+
+// TestWarpConversationReadFollowsLogContentAccess checks a stored conversation, which quotes log
+// content the way chat does, is refused to the same callers chat is.
+func TestWarpConversationReadFollowsLogContentAccess(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		access LogContentAccessChecker
+		status int
+	}{
+		{name: "content denied", access: staticContentAccess{mcp: true}, status: fasthttp.StatusForbidden},
+		{name: "content allowed", access: staticContentAccess{llm: true}, status: fasthttp.StatusNotFound},
+		{name: "no checker", status: fasthttp.StatusNotFound},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &warpConversationReads{}
+			handler := &WarpHandler{service: warp.NewService(nil, warp.WithConfigStore(&recordingWarpStore{}), warp.WithConversationStore(store))}
+			handler.enabled = func() bool { return true }
+			if tt.access != nil {
+				handler.SetLogContentAccessChecker(tt.access)
+			}
+			r := router.New()
+			handler.RegisterRoutes(r)
+			ctx := requestCtx()
+			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+			ctx.Request.SetRequestURI("/api/warp/conversations/c1")
+
+			r.Handler(ctx)
+
+			require.Equal(t, tt.status, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			require.Equal(t, tt.status != fasthttp.StatusForbidden, store.read)
+		})
+	}
+}
