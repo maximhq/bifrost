@@ -3706,6 +3706,21 @@ const block = (name, body) => `<mcp_server name="${name}">\n${body}\n</mcp_serve
 const instructionsEqual = (v, label) => A.custom(`instructions are ${label || displayLit(v)}`, [
   `pm.expect(pm.response.json().result.instructions, 'body: ' + pm.response.text()).to.equal(${lit(v)});`,
 ]);
+// cmPointer is the line the instructions end with when the caller reaches code-mode servers, which get no block.
+const cmPointer = (names) => `MCP servers available through code mode: ${names.join(", ")}. Each one is a server: find its tools with listToolFiles and readToolFile, then call them from executeToolCode as <server>.<tool>(...).`;
+// cmCatalogue is the block listToolFiles' description ends with: one line per code-mode server the caller reaches,
+// "<name>: <description>", or "<name> (N tools: a, b)" for a client with no description.
+const CM_CATALOGUE_HEAD = "\n\nServers available through code mode:";
+const cmCatalogue = (lines) => CM_CATALOGUE_HEAD + lines.map((l) => `\n- ${l}`).join("");
+// LIST_FILES_DESC (ES5) reads listToolFiles' description from a tool list in chat ({function}), Responses or MCP shape; null when it is absent.
+const LIST_FILES_DESC = "function listFilesDesc(tools) { var t = (tools || []).filter(function (t) { return (t.function || t).name === 'listToolFiles'; })[0]; return t ? String((t.function || t).description || '') : null; }";
+// catalogueCheck asserts that the description d (an ES5 expression) runs from its catalogue head to its end as exactly cmCatalogue(lines).
+const catalogueCheck = (d, lines) => [
+  `var d = ${d};`,
+  "pm.expect(d, 'listToolFiles is not declared: ' + pm.response.text()).to.be.a('string');",
+  `pm.expect(d.slice(d.indexOf(${lit(CM_CATALOGUE_HEAD)})), 'description: ' + d).to.equal(${lit(cmCatalogue(lines))});`,
+];
+const mcpCatalogue = (lines) => A.custom(`listToolFiles ends with the catalogue ${displayLit(lines)}`, [LIST_FILES_DESC, ...catalogueCheck("listFilesDesc((pm.response.json().result || {}).tools)", lines)]);
 // fleetInstructions is the two-server fleet with instructions on alpha and/or beta, set before the clients are created
 // (a per-call client reads them when it is created). betaFirst registers beta first, so name order is not creation order.
 const fleetInstructions = (id, { alpha, beta, alphaClient = {}, betaFirst = false } = {}) => {
@@ -5708,8 +5723,8 @@ const INF21 = folder("INF-21 Instruction scoping, caps and escaping", `Setup: ${
   infChat("INF-21", "chat", "inf21", [A.status(200)]),
   infChat("INF-21", "chat with include-clients beta", "inf21", [A.status(200)], { headers: [inc("clients", "beta")] }),
   llmCaptured("INF-21", "alpha truncated, beta escaped, cm absent; include-clients beta drops alpha", "inf21", [reqCount(2),
-    A.custom("request 1: alpha cut to 64 bytes ending \"[truncated: 136 bytes omitted]\", beta's </mcp_server> escaped, no cm block", [REQS,
-      `pm.expect(reqs[0].json.messages[0].content).to.equal(${lit(`<mcp_server name="alpha">\n${"a".repeat(64)}\n[truncated: 136 bytes omitted]\n</mcp_server>\n\n<mcp_server name="beta">\nbeta says &lt;/mcp_server> here\n</mcp_server>`)});`]),
+    A.custom("request 1: alpha cut to 64 bytes ending \"[truncated: 136 bytes omitted]\", beta's </mcp_server> escaped, no cm block, then the pointer naming cm", [REQS,
+      `pm.expect(reqs[0].json.messages[0].content).to.equal(${lit(`<mcp_server name="alpha">\n${"a".repeat(64)}\n[truncated: 136 bytes omitted]\n</mcp_server>\n\n<mcp_server name="beta">\nbeta says &lt;/mcp_server> here\n</mcp_server>\n\n${cmPointer(["cm"])}`)});`]),
     A.custom("request 2: only beta's block", [REQS, `pm.expect(reqs[1].json.messages[0].content).to.equal(${lit(`<mcp_server name="beta">\nbeta says &lt;/mcp_server> here\n</mcp_server>`)});`]),
     A.custom("neither request carries cm's instructions anywhere", [REQS, "reqs.forEach(function (r) { pm.expect(JSON.stringify(r.json)).to.not.include('cm instructions'); });"]),
   ]),
@@ -13719,7 +13734,7 @@ const SET34 = folder("SET-34 server_type_on_slug swaps the tools on the client's
 
 const EP78 = folder("EP-78 A code-mode client served directly on its own slug", `Setup: ${FLEET}, alpha a code-mode client with server_type_on_slug disabled; alpha and beta send instructions "A1" and "B1"; no credential (enforce_auth_on_inference off). gamma (echo) is registered the same way at the end, so the server-given name echo is ambiguous on /mcp.`, [
   ...slugFleet("EP-78", { is_code_mode_client: true, server_type_on_slug: "disabled" }, {}),
-  initialize("EP-78", "initialize on /mcp carries beta's block only", [instructionsEqual(block("beta", "B1"))]),
+  initialize("EP-78", "initialize on /mcp carries beta's block, then the pointer naming alpha", [instructionsEqual(`${block("beta", "B1")}\n\n${cmPointer(["alpha"])}`)]),
   initialize("EP-78", "initialize on /mcp/alpha carries alpha's block", [instructionsEqual(block("alpha", "A1"))], { path: "/mcp/alpha" }),
   list("EP-78", "/mcp lists the code-mode tools and beta", "/mcp", [], [A.status(200), codeModeAnd(["beta-echo"])]),
   list("EP-78", "/mcp/alpha lists alpha's tools directly", "/mcp/alpha", [], [A.status(200), toolSetIs(["alpha-add", "alpha-echo"])]),
@@ -13840,6 +13855,143 @@ const PUD91 = folder("PUD-91 A per-user client in code mode on its own slug only
   list("PUD-91", "VK-B's /mcp/pud91 offers pud91-connect only", "/mcp/pud91", [vkOf("pud91", "b")], [A.status(200), toolSetIs(["pud91-connect"])]),
   deleteClient("PUD-91", "pud91-h"),
   pudVKDelete("PUD-91", "pud91", "a"), pudVKDelete("PUD-91", "pud91", "b"),
+]);
+
+// ---------------------------------------------------------------- code mode catalogue (INF-84, EP-87, GOV-40, SET-36, ADM-94)
+// A caller that reaches code mode servers is told about them up front: listToolFiles' description ends with the
+// catalogue (cmCatalogue) and the server instructions end with the pointer (cmPointer), on chat completions, Responses
+// and /mcp alike, each built from what that caller can reach.
+const cmClient = (id, server, tools, over = {}) => [
+  ...freshServer(id, server, tools),
+  createClient(id, httpClient(`${id.toLowerCase()}-${server}`, server, server, { tools_to_execute: ["*"], is_code_mode_client: true, ...over }), `setup: register ${server} as a code-mode client${over.description ? ` described ${displayLit(over.description)}` : " with no description"}`),
+];
+// reqCatalogue asserts that logged request i declares listToolFiles and its description ends with the catalogue of lines.
+const reqCatalogue = (i, lines) => A.custom(`request ${i + 1}: listToolFiles ends with the catalogue ${displayLit(lines)}`, [REQS, LIST_FILES_DESC, ...catalogueCheck(`listFilesDesc(reqs[${i}] && reqs[${i}].json.tools)`, lines)]);
+const reqSystemIs = (i, text, label) => A.custom(`request ${i + 1} opens with the system message ${label}`, [REQS, `pm.expect(reqs[${i}] && reqs[${i}].json.messages[0], 'request: ' + JSON.stringify(reqs[${i}] && reqs[${i}].json)).to.eql({ role: 'system', content: ${lit(text)} });`]);
+const reqInstructionsAre = (i, text, label) => A.custom(`request ${i + 1}'s instructions are ${label}`, [REQS, `pm.expect(reqs[${i}] && reqs[${i}].json.instructions, 'request: ' + JSON.stringify(reqs[${i}] && reqs[${i}].json)).to.equal(${lit(text)});`]);
+const reqToolSet = (i, names) => A.custom(`request ${i + 1} declares exactly ${displayLit([...names].sort())}`, [REQS, `pm.expect((reqs[${i}] && reqs[${i}].tools || []).slice().sort(), 'body: ' + pm.response.text()).to.eql(${lit([...names].sort())});`]);
+const vkKey = (v) => ({ key: "x-bf-vk", value: `{{${v}}}` });
+
+const INF84_DESC = "Notes and reminders for the INF-84 team";
+const INF84_ALL = [`cm: ${INF84_DESC}`, "cm2 (1 tool: echo)"];
+const INF84_AGG = `${block("alpha", "A1")}\n\n${cmPointer(["cm", "cm2"])}`;
+const INF84 = folder("INF-84 Code mode catalogue and pointer on chat and Responses", `Setup: ${LLM_TEXT}; alpha (echo, add, greet) registered as client alpha, per call, tools_to_execute ["*"], sending instructions "A1"; cm (echo, add) a code-mode client described ${displayLit(INF84_DESC)}; cm2 (echo) a code-mode client with no description. A chat, a streamed chat and a Responses request with no header, then a chat with x-bf-mcp-include-clients cm, a chat with alpha and a Responses request with cm2.`, [
+  ...freshServer("INF-84", "alpha", ["echo", "add", "greet"]),
+  setInstructions("INF-84", "alpha", "A1", "\"A1\""),
+  alphaClient("INF-84"),
+  ...cmClient("INF-84", "cm", ["echo", "add"], { description: INF84_DESC }),
+  ...cmClient("INF-84", "cm2", ["echo"]),
+  llmScript("INF-84", "inf84", TEXT_OK),
+  infChat("INF-84", "chat", "inf84", [A.status(200)]),
+  infChat("INF-84", "streamed chat", "inf84", [A.status(200), A.custom("the stream ends with [DONE]", ["pm.expect(pm.response.text().trim().slice(-12), 'stream').to.equal('data: [DONE]');"])], { body: { stream: true } }),
+  infResponses("INF-84", "Responses request", "inf84", [A.status(200)]),
+  infChat("INF-84", "chat with include-clients cm", "inf84", [A.status(200)], { headers: [inc("clients", "cm")] }),
+  infChat("INF-84", "chat with include-clients alpha", "inf84", [A.status(200)], { headers: [inc("clients", "alpha")] }),
+  infResponses("INF-84", "Responses request with include-clients cm2", "inf84", [A.status(200)], { headers: [inc("clients", "cm2")] }),
+  llmCaptured("INF-84", "each request names exactly the code mode servers it reaches, in listToolFiles and in the instructions", "inf84", [reqCount(6),
+    reqCatalogue(0, INF84_ALL), reqSystemIs(0, INF84_AGG, "alpha's block, then the pointer naming cm and cm2"),
+    reqCatalogue(1, INF84_ALL), reqSystemIs(1, INF84_AGG, "alpha's block, then the pointer naming cm and cm2"),
+    reqCatalogue(2, INF84_ALL), reqInstructionsAre(2, INF84_AGG, "alpha's block, then the pointer naming cm and cm2"),
+    reqToolSet(3, CODE_MODE_TOOLS), reqCatalogue(3, [`cm: ${INF84_DESC}`]), reqSystemIs(3, cmPointer(["cm"]), "the pointer naming cm only"),
+    reqToolSet(4, ALPHA3), reqSystemIs(4, block("alpha", "A1"), "alpha's block only, no pointer"),
+    reqToolSet(5, CODE_MODE_TOOLS), reqCatalogue(5, ["cm2 (1 tool: echo)"]), reqInstructionsAre(5, cmPointer(["cm2"]), "the pointer naming cm2 only"),
+  ]),
+  deleteClient("INF-84", "inf-84-cm2"),
+  deleteClient("INF-84", "inf-84-cm"),
+  deleteClient("INF-84", "inf-84-alpha"),
+]);
+
+const EP87_DESC = "Notes and reminders for the EP-87 team";
+const EP87_ALL = [`cm: ${EP87_DESC}`, "cm2 (1 tool: echo)"];
+const EP87 = folder("EP-87 Code mode catalogue and pointer on /mcp", `Setup: alpha (echo, add) registered as client alpha, per call, tools_to_execute ["*"], sending instructions "A1"; cm (echo, add) a code-mode client described ${displayLit(EP87_DESC)}; cm2 (echo) a code-mode client with no description; an anonymous caller (enforce_auth_on_inference off). initialize and tools/list on /mcp with no header, with x-bf-mcp-include-clients cm and with alpha, and on cm2's own slug /mcp/cm2.`, [
+  ...freshServer("EP-87", "alpha", ["echo", "add"]),
+  setInstructions("EP-87", "alpha", "A1", "\"A1\""),
+  createClient("EP-87", httpClient("ep-87-alpha", "alpha", "alpha", { tools_to_execute: ["*"] }), "setup: register client alpha"),
+  ...cmClient("EP-87", "cm", ["echo", "add"], { description: EP87_DESC }),
+  ...cmClient("EP-87", "cm2", ["echo"]),
+  initialize("EP-87", "initialize", [instructionsEqual(`${block("alpha", "A1")}\n\n${cmPointer(["cm", "cm2"])}`, "alpha's block, then the pointer naming cm and cm2")]),
+  list("EP-87", "tools/list", "/mcp", [], [A.status(200), codeModeAnd(["alpha-add", "alpha-echo"]), mcpCatalogue(EP87_ALL)]),
+  initialize("EP-87", "initialize with include-clients cm", [instructionsEqual(cmPointer(["cm"]), "the pointer naming cm only")], { headers: [MCP_ACCEPT, inc("clients", "cm")] }),
+  list("EP-87", "tools/list with include-clients cm", "/mcp", [inc("clients", "cm")], [A.status(200), toolSetIs(CODE_MODE_TOOLS), mcpCatalogue([`cm: ${EP87_DESC}`])]),
+  initialize("EP-87", "initialize with include-clients alpha", [instructionsEqual(block("alpha", "A1"), "alpha's block only, no pointer")], { headers: [MCP_ACCEPT, inc("clients", "alpha")] }),
+  list("EP-87", "tools/list with include-clients alpha", "/mcp", [inc("clients", "alpha")], [A.status(200), toolSetIs(["alpha-add", "alpha-echo"])]),
+  initialize("EP-87", "initialize on /mcp/cm2", [instructionsEqual(cmPointer(["cm2"]), "the pointer naming cm2 only")], { path: "/mcp/cm2" }),
+  list("EP-87", "tools/list on /mcp/cm2", "/mcp/cm2", [], [A.status(200), toolSetIs(CODE_MODE_TOOLS), mcpCatalogue(["cm2 (1 tool: echo)"])]),
+  deleteClient("EP-87", "ep-87-cm2"),
+  deleteClient("EP-87", "ep-87-cm"),
+  deleteClient("EP-87", "ep-87-alpha"),
+]);
+
+const GOV40_DESC = "Second server for the GOV-40 team";
+const GOV40 = folder("GOV-40 Code mode catalogue scoped to the VK", `Setup: ${LLM_TEXT}; cm (echo, add) a code-mode client with no description; cm2 (echo) a code-mode client described ${displayLit(GOV40_DESC)}; no other client; a VK granted the openai provider and cm ["echo"], then switched to cm2 ["*"]; enforce_auth_on_inference off, so a request with no VK reaches both.`, [
+  ...cmClient("GOV-40", "cm", ["echo", "add"]),
+  ...cmClient("GOV-40", "cm2", ["echo"], { description: GOV40_DESC }),
+  govVK("GOV-40", [{ mcp_client_name: "cm", tools_to_execute: ["echo"] }]),
+  llmScript("GOV-40", "gov40", TEXT_OK),
+  infChat("GOV-40", "control: chat with no VK", "gov40", [A.status(200)]),
+  infChat("GOV-40", "chat with the VK", "gov40", [A.status(200)], vkUse("gov40_vk")),
+  infResponses("GOV-40", "Responses request with the VK", "gov40", [A.status(200)], vkUse("gov40_vk")),
+  initialize("GOV-40", "/mcp initialize with the VK", [instructionsEqual(cmPointer(["cm"]), "the pointer naming cm only")], { headers: [MCP_ACCEPT, vkKey("gov40_vk")] }),
+  list("GOV-40", "/mcp tools/list with the VK", "/mcp", [vkKey("gov40_vk")], [A.status(200), toolSetIs(CODE_MODE_TOOLS), mcpCatalogue(["cm (1 tool: echo)"])]),
+  request("GOV-40", "switch the VK's grant to cm2 [\"*\"]", "PUT", "/api/governance/virtual-keys/{{gov40_vk_id}}", { body: { mcp_configs: [{ mcp_client_name: "cm2", tools_to_execute: ["*"] }] }, asserts: [A.status(200)] }),
+  infChat("GOV-40", "chat with the VK after the switch", "gov40", [A.status(200)], vkUse("gov40_vk")),
+  initialize("GOV-40", "/mcp initialize with the VK after the switch", [instructionsEqual(cmPointer(["cm2"]), "the pointer naming cm2 only")], { headers: [MCP_ACCEPT, vkKey("gov40_vk")] }),
+  list("GOV-40", "/mcp tools/list with the VK after the switch", "/mcp", [vkKey("gov40_vk")], [A.status(200), toolSetIs(CODE_MODE_TOOLS), mcpCatalogue([`cm2: ${GOV40_DESC}`])]),
+  llmCaptured("GOV-40", "no VK names both servers; the VK names only the server and tools it is granted", "gov40", [reqCount(4),
+    reqCatalogue(0, ["cm (2 tools: add, echo)", `cm2: ${GOV40_DESC}`]), reqSystemIs(0, cmPointer(["cm", "cm2"]), "the pointer naming cm and cm2"),
+    reqCatalogue(1, ["cm (1 tool: echo)"]), reqSystemIs(1, cmPointer(["cm"]), "the pointer naming cm only"),
+    reqCatalogue(2, ["cm (1 tool: echo)"]), reqInstructionsAre(2, cmPointer(["cm"]), "the pointer naming cm only"),
+    reqCatalogue(3, [`cm2: ${GOV40_DESC}`]), reqSystemIs(3, cmPointer(["cm2"]), "the pointer naming cm2 only"),
+  ]),
+  vkDelete("GOV-40", "teardown: delete the VK", "gov40_vk"),
+  deleteClient("GOV-40", "gov-40-cm2"),
+  deleteClient("GOV-40", "gov-40-cm"),
+]);
+
+const SET36_BOOT = "SET-36 boot description";
+const SET36 = folder("SET-36 Client description is stored, read back, edited and cleared live", `Setup: ${LLM_TEXT}; cm (echo, add) created as a code-mode client described "  SET-36 first  " (surrounding spaces); then its description is changed to "SET-36 second", left out of an update, and cleared with "", with no restart. The runner's config.json declares set36_d, described ${displayLit(SET36_BOOT)}, with tools_to_execute [] on fleet server set36, which nothing serves.`, [
+  ...cmClient("SET-36", "cm", ["echo", "add"], { description: "  SET-36 first  " }),
+  getClient("SET-36", "set-36-cm", "the description reads back trimmed", [clientField("config.description", "SET-36 first")]),
+  llmScript("SET-36", "set36", TEXT_OK),
+  infChat("SET-36", "chat", "set36", [A.status(200)]),
+  list("SET-36", "/mcp tools/list", "/mcp", [], [A.status(200), mcpCatalogue(["cm: SET-36 first"])]),
+  request("SET-36", "change the description to \"SET-36 second\"", "PUT", "/api/mcp/client/set-36-cm", { body: { description: "SET-36 second" }, asserts: [A.status(200)] }),
+  getClient("SET-36", "set-36-cm", "the new description reads back", [clientField("config.description", "SET-36 second")]),
+  infChat("SET-36", "chat after the change", "set36", [A.status(200)]),
+  list("SET-36", "/mcp tools/list after the change", "/mcp", [], [A.status(200), mcpCatalogue(["cm: SET-36 second"])]),
+  request("SET-36", "an update that leaves description out", "PUT", "/api/mcp/client/set-36-cm", { body: { tools_to_auto_execute: ["echo"] }, asserts: [A.status(200)] }),
+  getClient("SET-36", "set-36-cm", "the description is kept", [clientField("config.description", "SET-36 second")]),
+  request("SET-36", "clear the description with \"\"", "PUT", "/api/mcp/client/set-36-cm", { body: { description: "" }, asserts: [A.status(200)] }),
+  getClient("SET-36", "set-36-cm", "there is no description", [A.custom("config has no description", ["pm.expect(pm.response.json().clients[0].config.description || '', 'body: ' + pm.response.text()).to.equal('');"])]),
+  infChat("SET-36", "chat after clearing", "set36", [A.status(200)]),
+  list("SET-36", "/mcp tools/list after clearing", "/mcp", [], [A.status(200), mcpCatalogue(["cm (2 tools: add, echo)"])]),
+  llmCaptured("SET-36", "each chat's catalogue carries the description current at the time", "set36", [reqCount(3),
+    reqCatalogue(0, ["cm: SET-36 first"]), reqCatalogue(1, ["cm: SET-36 second"]), reqCatalogue(2, ["cm (2 tools: add, echo)"]),
+  ]),
+  getClient("SET-36", "set36-d", "the config.json client reads back its description", [clientField("config.description", SET36_BOOT)]),
+  deleteClient("SET-36", "set-36-cm"),
+]);
+
+// ADM-94 creates its invalid clients on a port nothing listens on: they are refused before any dial.
+const ADM94_LINE = "description must be a single line without control characters";
+const ADM94 = folder("ADM-94 Client description validation", "Setup: dashboard auth on, admin credentials; fleet server adm94 (echo) for the client that is created, described with 200 \"é\" (200 characters, 400 bytes), then updated.", [
+  ...[["201 \"x\"", "x".repeat(201), "description must be at most 200 characters, got 201"],
+    ["201 \"é\" (characters, not bytes, are counted)", "é".repeat(201), "description must be at most 200 characters, got 201"],
+    ["a newline", "line one\nline two", ADM94_LINE],
+    ["a tab", "tab\there", ADM94_LINE],
+    ["U+2028", "line one line two", ADM94_LINE]].map(([label, description, msg]) =>
+    request("ADM-94", `create with a description holding ${label} is rejected`, "POST", "/api/mcp/client", { body: clientBody({ name: "adm94_bad", description }), asserts: [A.status(400), A.msgEquals(msg)] })),
+  ...freshServer("ADM-94", "adm94", ["echo"]),
+  createClient("ADM-94", httpClient("adm94-c", "adm94", "adm94", { tools_to_execute: ["*"], description: "é".repeat(200) }), "setup: create client adm94 described with 200 \"é\""),
+  getClient("ADM-94", "adm94-c", "200 \"é\" reads back whole", [clientField("config.description", "é".repeat(200))]),
+  request("ADM-94", "an update to 201 \"x\" is rejected", "PUT", "/api/mcp/client/adm94-c", { body: { description: "x".repeat(201) }, asserts: [A.status(400), A.msgEquals("description must be at most 200 characters, got 201")] }),
+  request("ADM-94", "an update holding \\r\\n is rejected", "PUT", "/api/mcp/client/adm94-c", { body: { description: "a\r\nb" }, asserts: [A.status(400), A.msgEquals(ADM94_LINE)] }),
+  getClient("ADM-94", "adm94-c", "the rejected updates left the description as it was", [clientField("config.description", "é".repeat(200))]),
+  request("ADM-94", "an update to 200 \"x\" between spaces is accepted", "PUT", "/api/mcp/client/adm94-c", { body: { description: ` ${"x".repeat(200)} ` }, asserts: [A.status(200)] }),
+  getClient("ADM-94", "adm94-c", "it reads back trimmed", [clientField("config.description", "x".repeat(200))]),
+  request("ADM-94", "an update to spaces only is accepted", "PUT", "/api/mcp/client/adm94-c", { body: { description: "   " }, asserts: [A.status(200)] }),
+  getClient("ADM-94", "adm94-c", "it clears the description", [A.custom("config has no description", ["pm.expect(pm.response.json().clients[0].config.description || '', 'body: ' + pm.response.text()).to.equal('');"])]),
+  deleteClient("ADM-94", "adm94-c"),
 ]);
 
 // ================================================================ BMC: Bifrost MCP on /v1/mcp
@@ -14923,14 +15075,14 @@ const collection = {
     { key: "admin_auth_header", value: "" },
   ],
   item: [
-    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93]),
+    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
-    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
+    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
-    section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
-    section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83]),
+    section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
+    section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
