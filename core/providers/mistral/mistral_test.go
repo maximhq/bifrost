@@ -731,6 +731,48 @@ func TestMistralChatCompletionCitationContentArray(t *testing.T) {
 	require.Equal(t, " in the annual report.", *message.Content.ContentBlocks[2].Text)
 }
 
+// A non-streaming answer can interleave text and thinking in an order the flattening
+// cannot express. The remaining blocks must survive untouched instead of failing the
+// whole call, which is what the body did before this handler existed.
+func TestMistralChatCompletionTextThenThinkingContentArray(t *testing.T) {
+	t.Parallel()
+
+	const responseBody = `{"id":"mistral-text-then-thinking","object":"chat.completion","created":1,"model":"magistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"The answer is 391."},{"type":"thinking","thinking":[{"type":"text","text":"Cross-check 391."}]}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13}}`
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("unexpected local request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(responseBody))
+	}))
+	defer server.Close()
+
+	provider := mistral.NewMistralProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 30},
+	}, bifrost.NewNoOpLogger())
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	response, bifrostErr := provider.ChatCompletion(ctx, schemas.Key{Value: *schemas.NewSecretVar("offline-mistral-key")}, &schemas.BifrostChatRequest{
+		Provider: schemas.Mistral,
+		Model:    "magistral-small-latest",
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("What is 17 times 23?")}}},
+	})
+	require.Nil(t, bifrostErr)
+	require.Len(t, response.Choices, 1)
+
+	message := response.Choices[0].Message
+	require.NotNil(t, message)
+	require.NotNil(t, message.Content)
+	require.Nil(t, message.Content.ContentStr)
+	require.Len(t, message.Content.ContentBlocks, 2)
+	require.Equal(t, schemas.ChatContentBlockType("text"), message.Content.ContentBlocks[0].Type)
+	require.Equal(t, "The answer is 391.", *message.Content.ContentBlocks[0].Text)
+	require.Equal(t, schemas.ChatContentBlockType("thinking"), message.Content.ContentBlocks[1].Type)
+}
+
 // A retrieve must land on /v1/models/{model} with the key's bearer token, map Mistral's
 // model card onto the Bifrost shape, surface an upstream 404, and refuse a path-shaping id.
 func TestMistralModelRetrieve(t *testing.T) {

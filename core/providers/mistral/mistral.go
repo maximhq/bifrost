@@ -350,6 +350,18 @@ func normalizeMistralContentArray(body []byte, container string, strict bool) ([
 		return body, nil
 	}
 
+	// unsupported reports a block the flattening cannot represent. A streamed chunk
+	// cannot keep the raw array, so strict fails the call. A non-streaming body can:
+	// return it as the provider sent it, which is the shape the caller got before
+	// this handler existed. That covers unknown block types as well as text and
+	// thinking in an order the flattening cannot express, such as thinking after text.
+	unsupported := func(format string, args ...interface{}) ([]byte, error) {
+		if !strict {
+			return body, nil
+		}
+		return nil, fmt.Errorf(format, args...)
+	}
+
 	// Rebuild choices once, avoiding a full response rewrite for every choice.
 	var rebuilt bytes.Buffer
 	rebuilt.Grow(len(choices.Raw))
@@ -363,45 +375,38 @@ func normalizeMistralContentArray(body []byte, container string, strict bool) ([
 			for blockIndex, block := range content.Array() {
 				blockType := block.Get("type")
 				if !block.IsObject() || blockType.Type != gjson.String {
-					if !strict {
-						return body, nil
-					}
-					return nil, fmt.Errorf("unsupported mistral content block at choices[%d].%s[%d]: expected text or thinking block", choiceIndex, contentField, blockIndex)
+					return unsupported("unsupported mistral content block at choices[%d].%s[%d]: expected text or thinking block", choiceIndex, contentField, blockIndex)
 				}
 				switch blockType.String() {
 				case "text":
 					blockText := block.Get("text")
 					if blockText.Type != gjson.String {
-						return nil, fmt.Errorf("unsupported mistral content block at choices[%d].%s[%d]: text must be a string", choiceIndex, contentField, blockIndex)
+						return unsupported("unsupported mistral content block at choices[%d].%s[%d]: text must be a string", choiceIndex, contentField, blockIndex)
 					}
 					text.WriteString(blockText.String())
 					hasText = true
 				case "thinking":
 					// Mistral only emits a leading thinking chunk; one after text cannot be reordered into reasoning.
 					if hasText {
-						return nil, fmt.Errorf("unsupported mistral content block at choices[%d].%s[%d]: thinking block after text", choiceIndex, contentField, blockIndex)
+						return unsupported("unsupported mistral content block at choices[%d].%s[%d]: thinking block after text", choiceIndex, contentField, blockIndex)
 					}
 					thinking := block.Get("thinking")
 					if !thinking.IsArray() {
-						return nil, fmt.Errorf("unsupported mistral content block at choices[%d].%s[%d]: thinking must be an array", choiceIndex, contentField, blockIndex)
+						return unsupported("unsupported mistral content block at choices[%d].%s[%d]: thinking must be an array", choiceIndex, contentField, blockIndex)
 					}
 					for _, chunk := range thinking.Array() {
 						chunkText := chunk.Get("text")
 						if chunk.Get("type").String() != "text" || chunkText.Type != gjson.String {
-							return nil, fmt.Errorf("unsupported mistral content block at choices[%d].%s[%d]: thinking must contain text blocks", choiceIndex, contentField, blockIndex)
+							return unsupported("unsupported mistral content block at choices[%d].%s[%d]: thinking must contain text blocks", choiceIndex, contentField, blockIndex)
 						}
 						reasoning.WriteString(chunkText.String())
 					}
 					hasReasoning = true
 				default:
-					if !strict {
-						// A non-streaming answer can carry block types this flattening does
-						// not model, such as the citation reference block Mistral returns
-						// after a tool supplies source documents. They are valid there, so
-						// leave the body as the provider sent it instead of failing the call.
-						return body, nil
-					}
-					return nil, fmt.Errorf("unsupported mistral content block at choices[%d].%s[%d]: expected text or thinking block", choiceIndex, contentField, blockIndex)
+					// A non-streaming answer can carry block types this flattening does
+					// not model, such as the citation reference block Mistral returns
+					// after a tool supplies source documents.
+					return unsupported("unsupported mistral content block at choices[%d].%s[%d]: expected text or thinking block", choiceIndex, contentField, blockIndex)
 				}
 			}
 			encodedText, err := providerUtils.MarshalSorted(text.String())
