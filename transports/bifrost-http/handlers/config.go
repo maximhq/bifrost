@@ -88,7 +88,7 @@ func getPasswordPolicyFailures(password string) []string {
 }
 
 // ConfigManager makes memory follow saved settings. The handler writes the rows; each reload
-// re-reads the settings record through lib.RefreshLiveStore (AdminRetry unless opts are given),
+// re-reads the settings record through lib.RefreshLiveStore (RefreshRetry unless opts are given),
 // keeps the previous record and returns a *lib.SavedNotAppliedError when that read still fails,
 // and applies the record, never the request, to the running server.
 type ConfigManager interface {
@@ -117,6 +117,14 @@ type ConfigHandler struct {
 	store   *lib.Config
 	manager ConfigManager
 	saveMu  sync.Mutex // Serializes updateConfig from snapshot through publication
+	// sockets closes every open dashboard socket when a credential change flushes the sessions.
+	// Nil leaves them open.
+	sockets DashboardSockets
+}
+
+// SetDashboardSockets gives the handler the dashboard sockets a credential change closes.
+func (h *ConfigHandler) SetDashboardSockets(sockets DashboardSockets) {
+	h.sockets = sockets
 }
 
 // NewConfigHandler creates a new handler for configuration management. manager and store (with its
@@ -972,6 +980,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Copied only when sent (validated up front), so an omitted field keeps the stored placement.
+	if _, present := clientConfigFields["safeguards_classifier"]; present {
+		model := payload.ClientConfig.SafeguardsClassifier
+		if !model.Valid() {
+			SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
+			return
+		}
+		updatedConfig.SafeguardsClassifier = model
+	}
 	if _, present := clientConfigFields["extra_fields_placement"]; present {
 		updatedConfig.ExtraFieldsPlacement = payload.ClientConfig.ExtraFieldsPlacement
 	}
@@ -1424,6 +1440,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		if authChanged {
 			if flushErr = h.store.ConfigStore.FlushSessions(ctx); flushErr != nil {
 				logger.Warn("updated auth config but failed to flush existing sessions, please restart the server: %v", flushErr)
+			}
+			// Sockets authenticate only at the upgrade, so they end with the credentials they were
+			// opened under, whether or not the flush worked. Clients reconnect with new sessions.
+			if h.sockets != nil {
+				h.sockets.CloseAllClients()
 			}
 		}
 		if reloadErr != nil {

@@ -32,8 +32,10 @@ func isValidMetadataKey(key string) bool {
 	return key != "" && len(key) <= 256 && validMetadataKeyRegex.MatchString(key)
 }
 
-const bulkUpdateCostChunkSize = 500
-const sessionLogPageLimit = 50
+const (
+	bulkUpdateCostChunkSize = 500
+	sessionLogPageLimit     = 50
+)
 
 const (
 	// defaultMaxQueryLimit is a safety cap for unbounded queries (FindAll, FindAllDistinct).
@@ -600,6 +602,11 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 			"(cost IS NULL OR cost <= 0) AND status NOT IN ('error') AND COALESCE(batch_debug, '') NOT LIKE ?",
 			"%\"echo\":true%")
 	}
+	if filters.SafeguardClassifierOnly {
+		if expr, ok := jsonTopLevelNumberExpr(s.db.Dialector.Name(), "safeguards", "stage"); ok {
+			baseQuery = baseQuery.Where(expr+" IN ?", []string{"1", "2"})
+		}
+	}
 	if len(filters.CacheHitTypes) > 0 {
 		// Only keep allowed values to avoid passing arbitrary input into the JSON path expression.
 		valid := make([]string, 0, len(filters.CacheHitTypes))
@@ -1134,6 +1141,9 @@ func (s *RDBLogStore) BulkUpdateCost(ctx context.Context, updates map[string]Cos
 // inc_number values are observed, subsequent scans use inc_number so rows flushed
 // late by the async log writer are not skipped. Actual-reset windows filter each
 // resource and dimension before aggregation; excluded rows still advance the cursor.
+// A rate limit windows.ExcludeCachedReadTokens names takes each row's total minus
+// its cached read tokens, never below zero; the cached read column is selected only
+// when that set is non-empty.
 func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, windows NodeUsageWindows) (*NodeUsageAggregate, error) {
 	type logRow struct {
 		ID           string    `gorm:"column:id"`
@@ -1144,7 +1154,18 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		BudgetIDs    *string   `gorm:"column:budget_ids"`
 		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
 	}
-	var rows []logRow
+	// cachedReadLogRow is a logRow with its cached read tokens, scanned only when
+	// some rate limit leaves cached reads out.
+	type cachedReadLogRow struct {
+		ID           string    `gorm:"column:id"`
+		Timestamp    time.Time `gorm:"column:timestamp"`
+		IncNumber    *int64    `gorm:"column:inc_number"`
+		Cost         float64   `gorm:"column:cost"`
+		TotalTokens  int64     `gorm:"column:total_tokens"`
+		CachedReads  int64     `gorm:"column:cached_read_tokens"`
+		BudgetIDs    *string   `gorm:"column:budget_ids"`
+		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
+	}
 
 	query := s.db.WithContext(ctx).Model(&Log{}).
 		Where("cluster_node_id = ?", nodeID).
@@ -1173,21 +1194,15 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		query = query.Where("timestamp > ?", cursor.Timestamp)
 	}
 
-	err := query.
-		Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, budget_ids, rate_limit_ids").
-		Order(orderBy).
-		Find(&rows).Error
-	if err != nil {
-		return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
-	}
-
 	budgetCosts := make(map[string]float64)
 	rateLimitRequests := make(map[string]int64)
 	rateLimitTokens := make(map[string]int64)
-
 	maxCursor := cursor // preserve incoming cursor so zero rows don't rewind
-	for i := range rows {
-		row := &rows[i]
+
+	// addRow advances the cursor past row and adds it to the budgets and rate limits it
+	// names; cachedRead is the row's cached read count, read only for the rate limits
+	// that leave cached reads out.
+	addRow := func(row *logRow, cachedRead int64) {
 		if row.Timestamp.After(maxCursor.Timestamp) || (row.Timestamp.Equal(maxCursor.Timestamp) && row.ID > maxCursor.LogID) {
 			maxCursor.Timestamp = row.Timestamp
 			maxCursor.LogID = row.ID
@@ -1231,7 +1246,11 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 							rateLimitRequests[id]++
 						}
 						if cutoff := windows.Tokens[id]; cutoff == 0 || row.Timestamp.UnixNano() >= cutoff {
-							rateLimitTokens[id] += row.TotalTokens
+							if windows.ExcludeCachedReadTokens[id] {
+								rateLimitTokens[id] += max(row.TotalTokens-max(cachedRead, 0), 0)
+							} else {
+								rateLimitTokens[id] += row.TotalTokens
+							}
 						}
 					}
 				}
@@ -1239,11 +1258,43 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		}
 	}
 
+	// The cached read column is scanned only when some rate limit leaves cached
+	// reads out, so a scan with none reads and allocates what it did without it.
+	// Either way each scanned row is added once, with no second copy of the result.
+	rowCount := 0
+	if len(windows.ExcludeCachedReadTokens) > 0 {
+		var withReads []cachedReadLogRow
+		if err := query.
+			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, COALESCE(cached_read_tokens, 0) as cached_read_tokens, budget_ids, rate_limit_ids").
+			Order(orderBy).
+			Find(&withReads).Error; err != nil {
+			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
+		}
+		for i := range withReads {
+			r := &withReads[i]
+			row := logRow{ID: r.ID, Timestamp: r.Timestamp, IncNumber: r.IncNumber, Cost: r.Cost, TotalTokens: r.TotalTokens, BudgetIDs: r.BudgetIDs, RateLimitIDs: r.RateLimitIDs}
+			addRow(&row, r.CachedReads)
+		}
+		rowCount = len(withReads)
+	} else {
+		var rows []logRow
+		if err := query.
+			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, budget_ids, rate_limit_ids").
+			Order(orderBy).
+			Find(&rows).Error; err != nil {
+			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
+		}
+		for i := range rows {
+			addRow(&rows[i], 0)
+		}
+		rowCount = len(rows)
+	}
+
 	return &NodeUsageAggregate{
 		BudgetCosts:       budgetCosts,
 		RateLimitRequests: rateLimitRequests,
 		RateLimitTokens:   rateLimitTokens,
-		RowCount:          len(rows),
+		RowCount:          rowCount,
 		MaxTimestamp:      maxCursor.Timestamp,
 		MaxLogID:          maxCursor.LogID,
 		NextCursor:        maxCursor,
@@ -1600,6 +1651,8 @@ func (s *RDBLogStore) attachChildAggregatesWhere(ctx context.Context, logs []Log
 	childFilters.RootsOnly = false
 	childFilters.GroupSessions = false
 	childFilters.ParentRequestID = ""
+	// A session scopes the listed turns, not their children: internal calls carry no session id.
+	childFilters.SessionID = ""
 
 	query := s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), childFilters)
 	if narrow != nil {
@@ -1685,8 +1738,42 @@ func (s *RDBLogStore) attachSessionAggregates(ctx context.Context, logs []Log, f
 	}
 
 	bySession := make(map[string]int, len(aggs))
+	var rolled []string // Only sessions with more than one row show totals.
 	for i, agg := range aggs {
 		bySession[agg.SessionID] = i
+		if agg.RowCount > 1 {
+			rolled = append(rolled, agg.SessionID)
+		}
+	}
+	if len(rolled) == 0 {
+		return nil
+	}
+	var extras []struct {
+		SessionID   string  `gorm:"column:session_id"`
+		TotalCost   float64 `gorm:"column:total_cost"`
+		TotalTokens int64   `gorm:"column:total_tokens"`
+	}
+	// Filtered like the turns counted above, which also bounds the scan by the page's time range.
+	turns := func(columns string) *gorm.DB {
+		return s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), sessionFilters).Select(columns).Where("session_id IN ?", rolled)
+	}
+	byTurn := s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), sessionFilters).
+		Select("parent_request_id, COALESCE(SUM(cost), 0) AS total_cost, COALESCE(SUM(total_tokens), 0) AS total_tokens").
+		Where("(session_id IS NULL OR session_id = '') AND parent_request_id IN (?)", turns("id")).
+		Group("parent_request_id")
+	err = s.db.WithContext(ctx).Table("(?) AS c", byTurn).
+		Select("t.session_id, SUM(c.total_cost) AS total_cost, SUM(c.total_tokens) AS total_tokens").
+		Joins("JOIN (?) AS t ON t.id = c.parent_request_id", turns("id, session_id")).
+		Group("t.session_id").
+		Scan(&extras).Error
+	if err != nil {
+		return fmt.Errorf("failed to aggregate session child logs: %w", err)
+	}
+	for _, extra := range extras {
+		if i, ok := bySession[extra.SessionID]; ok {
+			aggs[i].TotalCost += extra.TotalCost
+			aggs[i].TotalTokens += extra.TotalTokens
+		}
 	}
 	for i := range logs {
 		if logs[i].SessionID == nil {
@@ -1898,7 +1985,7 @@ func (s *RDBLogStore) listSelectColumns() string {
 		// Only guardrail blocks, whose errors are bounded, are listed (see below).
 		"latency", "upstream_latency", "overhead_latency", "token_usage", "cost", "status", "stream", "stop_reason",
 		fmt.Sprintf("substr(content_summary, 1, %d) AS content_summary", MaxContentSummaryBytes),
-		"metadata",
+		"metadata", "safeguards",
 		"batch_debug",
 		// video_debug tells a settled video's aggregate cost row apart from the
 		// submission it settles; without it the list shows the same video twice.

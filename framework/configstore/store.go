@@ -328,9 +328,9 @@ type ConfigStore interface {
 
 	// MCP config CRUD
 	GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, error)
-	GetMCPClientConfigs(ctx context.Context) ([]*schemas.MCPClientConfig, error)
+	// GetMCPClients reads every MCP client row, in the order the clients were created.
+	GetMCPClients(ctx context.Context) ([]tables.TableMCPClient, error)
 	GetMCPClientByID(ctx context.Context, id string) (*tables.TableMCPClient, error)
-	GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error)
 	GetMCPClientByName(ctx context.Context, name string) (*tables.TableMCPClient, error)
 	// MCPEndpointSlugTaken reports whether a Virtual MCP or MCP client already
 	// serves /mcp/<slug>.
@@ -339,7 +339,9 @@ type ConfigStore interface {
 	UpdateMCPClientOAuthConfigID(ctx context.Context, clientID string, oauthConfigID *string) error
 	ClearMCPClientPendingVerification(ctx context.Context, clientID string) error
 	GetMCPClientsPaginated(ctx context.Context, params MCPClientsQueryParams) ([]tables.TableMCPClient, int64, error)
-	CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig) error
+	// CreateMCPClientConfig inserts the client's row with discovery, what verifying it found,
+	// stored on the same row; nil stores none.
+	CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) error
 	UpdateMCPClientConfig(ctx context.Context, id string, clientConfig *tables.TableMCPClient) error
 	// UpdateMCPClientConfigHash writes only config_hash, and only while it still equals oldHash.
 	UpdateMCPClientConfigHash(ctx context.Context, clientID, oldHash, newHash string) (bool, error)
@@ -454,8 +456,10 @@ type ConfigStore interface {
 	// Agent Gateway push relay persistence, mirroring agent.PushStore for the
 	// same wrapper-forwarding reason as the registration CRUD above.
 	SaveAgentPushConfig(ctx context.Context, config *schemas.AgentPushConfig) error
+	PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error)
 	BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error
 	GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
+	GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
 	GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*schemas.AgentPushConfig, error)
 	ListAgentPushConfigs(ctx context.Context, agentName, taskID string) ([]schemas.AgentPushConfig, error)
 	ListAgentPushConfigsPaginated(ctx context.Context, query schemas.AgentPushConfigQuery) ([]schemas.AgentPushConfig, int64, error)
@@ -1080,9 +1084,6 @@ type ConfigStore interface {
 	// re-evaluates every VK that holds a credential for the changed MCP.
 	ReconcileOauthAfterMCPChange(ctx context.Context, mcpClientID string) error
 	ReconcileMCPHeadersAfterMCPChange(ctx context.Context, mcpClientID string) error
-
-	// Not found retry wrapper
-	RetryOnNotFound(ctx context.Context, fn func(ctx context.Context) (any, error), maxRetries int, retryDelay time.Duration) (any, error)
 
 	// Prompt Repository - Folders
 	GetFolders(ctx context.Context) ([]tables.TableFolder, error)

@@ -149,6 +149,7 @@ export function LogsFilterSidebar({ filters, onFiltersChange }: LogsSidebarProps
 					<TopicFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<SessionFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<CostFilter filters={filters} onFiltersChange={onFiltersChange} />
+					<SafetyClassificationFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<StopReasonFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<ToolCallsFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<MetadataFilters filters={filters} onFiltersChange={onFiltersChange} />
@@ -1552,6 +1553,29 @@ function CostFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentPr
 				checked={!!filters.missing_cost_only}
 				onCheckedChange={(checked) => onFiltersChange({ ...filters, missing_cost_only: !!checked })}
 				testId="cost-filter-missing-only-checkbox"
+			/>
+		</FilterSection>
+	);
+}
+
+// ---------------------------------------------------------------------------
+// SafetyClassificationFilter – only the gateway's safeguard classifier calls
+// ---------------------------------------------------------------------------
+
+function SafetyClassificationFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
+	const { t } = useTranslation("observability");
+	const hasActive = !!filters.safeguard_classifier_only;
+	return (
+		<FilterSection
+			title={t("filters.safetyClassification")}
+			defaultOpen={defaultOpen || hasActive}
+			testId="safety-classification-filter-toggle"
+		>
+			<CheckboxFilterItem
+				label={t("filters.showSafetyClassificationOnly")}
+				checked={!!filters.safeguard_classifier_only}
+				onCheckedChange={(checked) => onFiltersChange({ ...filters, safeguard_classifier_only: !!checked })}
+				testId="safety-classification-filter-only-checkbox"
 			/>
 		</FilterSection>
 	);

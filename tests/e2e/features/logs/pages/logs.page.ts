@@ -152,6 +152,24 @@ export class LogsPage extends BasePage {
    * custom-entry flow, so the filter applies even when no logged response has
    * called that tool yet.
    */
+  async filterBySafetyClassificationOnly(): Promise<void> {
+    await this.dismissToasts()
+
+    const toggle = this.page.locator('[data-testid="safety-classification-filter-toggle"]')
+    if (!(await toggle.isVisible().catch(() => false))) {
+      await this.filtersButton.first().waitFor({ state: 'visible' })
+      await this.filtersButton.first().click()
+      await toggle.waitFor({ state: 'visible', timeout: 5000 })
+    }
+    await toggle.click()
+
+    const checkbox = this.page.locator('[data-testid="safety-classification-filter-only-checkbox"]')
+    await checkbox.waitFor({ state: 'visible', timeout: 5000 })
+    await checkbox.click()
+
+    await waitForNetworkIdle(this.page)
+  }
+
   async filterByToolCallName(name: string): Promise<void> {
     await this.dismissToasts()
 

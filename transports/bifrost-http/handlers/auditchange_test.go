@@ -402,7 +402,7 @@ func TestAuditChange_MCPClientDeleteRecordedWhenRuntimeRemovalFails(t *testing.T
 		Name:             "audit_delete",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("create client: %v", err)
 	}
 	h := &MCPHandler{store: libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: cfgStore}, libtest.Settings{Client: &configstore.ClientConfig{}}), manager: failingRemoveMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
@@ -1369,16 +1369,6 @@ func (s *storedDiscoveryRollbackStore) GetMCPClientByID(ctx context.Context, id 
 	return row, nil
 }
 
-// GetMCPClientConfigByID reads the client back from the stored row.
-func (s *storedDiscoveryRollbackStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
-	row, err := s.GetMCPClientByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	config := configstore.MCPClientConfigFromTable(row)
-	return &config, nil
-}
-
 // TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery: the stored row has
 // per_user_discovery on while the running client has it off. An update that omits the flag merges
 // onto the stored row, so it brings the runtime up to the stored value; when the runtime update
@@ -1423,15 +1413,15 @@ func (s *readBackFailingMCPStore) UpdateMCPClientConfig(ctx context.Context, id 
 	return s.ConfigStore.UpdateMCPClientConfig(ctx, id, row)
 }
 
-// GetMCPClientConfigByID fails every read of a client once the update committed.
-func (s *readBackFailingMCPStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
+// GetMCPClientByID fails every read of a client once the update committed.
+func (s *readBackFailingMCPStore) GetMCPClientByID(ctx context.Context, id string) (*configstoreTables.TableMCPClient, error) {
 	if s.updated {
 		if s.readErr != nil {
 			return nil, s.readErr
 		}
 		return nil, errCommitPointInjected
 	}
-	return s.ConfigStore.GetMCPClientConfigByID(ctx, id)
+	return s.ConfigStore.GetMCPClientByID(ctx, id)
 }
 
 // TestCommitPoint_MCPClientDiscoveryFlipReadBackFindsTheClientGone checks a committed
@@ -2387,6 +2377,30 @@ func seedStoredAdmin(t *testing.T, store configstore.ConfigStore, password strin
 		t.Fatalf("seed auth config: %v", err)
 	}
 	return hash
+}
+
+// TestAuthChangeClosesEveryDashboardSocket checks a save that changes the dashboard credentials
+// closes every open dashboard socket along with the session flush, and that a save which leaves
+// them alone closes none.
+func TestAuthChangeClosesEveryDashboardSocket(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	seedStoredAdmin(t, store, "Current-Pass-1234!")
+	cfg := newTestOAuth2Config(t, store, configstoreTables.MCPServerAuthModeHeaders, false)
+	sockets := &recordingDashboardSockets{}
+	h := &ConfigHandler{store: cfg, manager: authConfigTestManager{store: store}}
+	h.SetDashboardSockets(sockets)
+
+	unchanged := putConfigCtx(`{"client_config":{"log_retention_days":7}}`)
+	h.updateConfig(unchanged)
+	requireStatus(t, unchanged, fasthttp.StatusOK)
+	require.Zero(t, sockets.closedAll, "a save that leaves the credentials alone keeps sockets open")
+
+	changed := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"Replacement-Pass-5678!"}}`)
+	h.updateConfig(changed)
+	requireStatus(t, changed, fasthttp.StatusOK)
+	require.Equal(t, 1, sockets.closedAll, "a credential change closes every dashboard socket")
+	require.Empty(t, sockets.closedSessions)
 }
 
 func TestCommitPoint_AuthConfigRecordedWhenSessionFlushFails(t *testing.T) {

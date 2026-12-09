@@ -50,4 +50,4 @@ Enterprise requires PostgreSQL for both stores, which is exactly what every path
 
 ## Versioning
 
-`render.yaml`, `.do/deploy.template.yaml` and `deploy/heroku/Dockerfile` pin the image tag; `.github/workflows/scripts/bump-deploy-image-tags.sh` moves them on each stable transport release. The Terraform examples, the Fly.io config, the Koyeb button and the Railway template default to `latest` so a fresh clone or template deploy always works, and the docs tell operators to pin afterward.
+`render.yaml`, `.do/deploy.template.yaml` and `deploy/heroku/Dockerfile` pin the image tag. So do `deploy/image-tag` (the tag the deploy scripts use for a first deploy), the Fly.io config `deploy/fly/fly.toml`, the two Kubernetes ingress example values files and the nginx compose example; `.github/workflows/scripts/bump-deploy-image-tags.sh` moves all of them on each stable transport release. The Terraform examples, the Koyeb button and the Railway template default to `latest` so a fresh clone or template deploy always works, and the docs tell operators to pin afterward.

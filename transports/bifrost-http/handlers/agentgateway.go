@@ -138,7 +138,7 @@ func (h *AgentGatewayHandler) ReloadRegistration(ctx context.Context, name strin
 	if err != nil {
 		return err
 	}
-	return h.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindAgent, ID: view.Name}}, lib.DBLookupRetry()...)
+	return h.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindAgent, ID: view.Name}}, lib.RefreshRetry()...)
 }
 
 // RemoveRegistration unpublishes one runtime and removes its enabled-agent policy, for a delete

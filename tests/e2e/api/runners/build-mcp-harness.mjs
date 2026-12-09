@@ -6833,6 +6833,23 @@ const ADM70 = folder("ADM-70 Per-user header flow submit", `Setup: ${HDR_TEXT("a
   ...hdrTeardown("ADM-70", "adm70"),
 ]);
 
+const ADM93 = folder("ADM-93 A config.json per_user_headers client with mixed-case keys", `Setup: admin credentials; fleet server adm93 (echo_tool, add_tool) requires x-key: good; ${BOOT_TEXT("adm93-h", "a per_user_headers", "adm93")}, per_user_header_keys ["X-Key"], tool_sync_interval "5s"; vk1, a VK granted every tool of adm93_h.`, [
+  ...freshServer("ADM-93", "adm93", ["echo_tool", "add_tool"]),
+  mockAuth("ADM-93", "adm93", "setup: adm93 requires x-key: good", { require_headers: { "x-key": "good" } }),
+  vkCreate("ADM-93", "setup: create vk1, granted every tool of it", { name: "ADM-93 adm93 vk1", mcp_configs: [{ mcp_client_name: "adm93_h", tools_to_execute: ["*"] }] }, "adm93_vk1"),
+  getClient("ADM-93", "adm93-h", "pending_verification, with the key stored lowercase", [clientState("pending_verification"), configField("per_user_header_keys", ["x-key"])]),
+  verifyHeaders("ADM-93", "verify-headers with X-Key good", "adm93-h", { "X-Key": "good" }, [A.status(200), A.jsonEquals("status", "success"), A.jsonEquals("tools_count", 2)]),
+  getClient("ADM-93", "adm93-h", "healthy, with an active headers credential", [clientState("healthy"), credKind("headers"), credStatus("active")]),
+  request("ADM-93", "adm93 adds extra_tool", "POST", "/control/adm93/tools/add", { base: CHAOS, noAuth: true, body: { tool: { name: "extra_tool" } }, asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('adm93_t0', Date.now());"] }),
+  getClient("ADM-93", "adm93-h", "the tool sync lists extra_tool within 20s and the client stays healthy", [clientState("healthy"), toolNamesAre(ADM86_TOOLS), seenWithin("adm93-h", 20)], { pre: pollClientsTools({ "adm93-h": 20 }, 3, "adm93_t0") }),
+  hdrFlow("ADM-93", "a call with vk1 opens a header flow", "adm93", "adm93_f"),
+  request("ADM-93", "the flow asks for the lowercase key", "GET", `${HDR_FLOWS}{{adm93_f}}`, { asserts: [A.status(200), A.custom("required_header_keys is [\"x-key\"]", ["pm.expect(pm.response.json().required_header_keys, 'body: ' + pm.response.text()).to.eql(['x-key']);"])] }),
+  hdrSubmit("ADM-93", "submit X-Key good", "adm93_f", { "X-Key": "good" }, [A.status(200)]),
+  sessionsHas("ADM-93", "vk1's sessions entry is active", "adm93-h", "s.kind === 'header' && s.status === 'active' && s.virtual_key && s.virtual_key.id === pm.collectionVariables.get('adm93_vk1_id')", "one header entry for vk1, active"),
+  execTool("ADM-93", "the call with vk1 now reaches adm93", "adm93_h-echo_tool", [A.status(200)], vkExec("adm93_vk1")),
+  ...hdrTeardown("ADM-93", "adm93"),
+]);
+
 const ADM71 = folder("ADM-71 Resubmission merges stored values", `Setup: ${HDR_TEXT("adm71")}, verified with verify-headers; vk1 submits x-key good plus x-other, as in ADM-70; key x-extra is then added and a call with vk1 opens a second flow.`, [
   ...hdrSetup("ADM-71", "adm71"),
   verifyHeaders("ADM-71", "setup: verify-headers", "adm71-h", { "x-key": "good" }, [A.status(200)]),
@@ -11474,6 +11491,70 @@ const PUD59 = folder("PUD-59 A refresh that loses to a newer sign-in keeps the n
   pudVKDelete("PUD-59", "pud59", "a"),
 ]);
 
+// ADM-91 sits here, after the race helpers it uses.
+const adm91OnMcp = "tools.filter(function (t) { return t.name.indexOf('adm91_k-') === 0; }).map(function (t) { return t.name; }).sort()";
+const ADM91 = folder("ADM-91 A refresh that loses to a header edit keeps the edit's tools", "Setup: admin credentials; fleet server adm91 identifies callers by X-Key: old sees echo_tool and old_tool, new sees echo_tool, add_tool and new_tool; client adm91-k, auth headers with X-Key old, per call on adm91; a gate holds old's tools/list. refresh-tools is sent; while its discovery waits at the gate, the client's headers are changed to X-Key new; then the gate opens.", [
+  ...freshServer("ADM-91", "adm91", ["echo_tool"]),
+  mockAuth("ADM-91", "adm91", "setup: adm91 identifies callers by X-Key", { identity_header: "X-Key" }),
+  overlay("ADM-91", "adm91", "old", ["echo_tool", "old_tool"]),
+  overlay("ADM-91", "adm91", "new", ["echo_tool", "add_tool", "new_tool"]),
+  createClient("ADM-91", httpClient("adm91-k", "adm91_k", "adm91", { auth_type: "headers", headers: { "X-Key": "old" }, tools_to_execute: ["*"] }), "setup: create the headers client"),
+  getClient("ADM-91", "adm91-k", "control: the client holds old's tools", [clientState("healthy"), toolNamesAre(["echo_tool", "old_tool"])]),
+  gatesSet("ADM-91", "adm91", { name: "g91", method: "tools/list", identity: "old" }),
+  race("ADM-91", "refresh-tools waits at the gate while the headers change to X-Key new", "adm91", "g91", { method: "POST", url: "{{base_url}}/api/mcp/client/adm91-k/refresh-tools", header: ADMIN_H },
+    [sendStep({ method: "PUT", url: "{{base_url}}/api/mcp/client/adm91-k", header: { ...ADMIN_H, ...JSON_H }, body: { headers: { "X-Key": "new" } } })], "adm91_race",
+    [raceHeld("adm91_race"), raceStep("adm91_race", 0, 200),
+      A.custom("the edit answered status success, message \"MCP client edited successfully\"", [RACE("adm91_race"), "var edit = JSON.parse((race.steps[0] || {}).body);", "pm.expect([edit.status, edit.message], 'race: ' + JSON.stringify(race)).to.eql(['success', 'MCP client edited successfully']);"]),
+      raceFirst("adm91_race", "refresh-tools answered 200, status success, message \"MCP client tools refreshed successfully\", with the 3 tools the edit installed", ["pm.expect(first.code, 'race: ' + JSON.stringify(race)).to.equal(200);", "pm.expect(JSON.parse(first.body), 'race: ' + JSON.stringify(race)).to.eql({ message: 'MCP client tools refreshed successfully', status: 'success', tool_count: 3 });"])]),
+  getClient("ADM-91", "adm91-k", "the client is healthy with new's tools and no last_failure", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool", "new_tool"]),
+    A.custom("there is no last_failure", ["pm.expect(pm.response.json().clients[0].last_failure == null, 'body: ' + pm.response.text()).to.equal(true);"])]),
+  request("ADM-91", "/mcp lists new's tools", "POST", "/mcp", {
+    noAuth: true, raw: JSON.stringify(listMsg), headers: [MCP_ACCEPT], pre: pollMcpList(`JSON.stringify(${adm91OnMcp}) === '["adm91_k-add_tool","adm91_k-echo_tool","adm91_k-new_tool"]'`),
+    asserts: [A.status(200), A.custom("adm91_k's tools are exactly [\"adm91_k-add_tool\",\"adm91_k-echo_tool\",\"adm91_k-new_tool\"]", [
+      "var tools = pm.response.json().result.tools;",
+      `pm.expect(${adm91OnMcp}, 'body: ' + pm.response.text()).to.eql(["adm91_k-add_tool", "adm91_k-echo_tool", "adm91_k-new_tool"]);`,
+    ])],
+  }),
+  gatesClear("ADM-91", "adm91"),
+  deleteClient("ADM-91", "adm91-k"),
+]);
+
+// FETCH_SITE_OTHER_SITE is the Sec-Fetch-Site value a browser sends for a request a page on another site made.
+const FETCH_SITE_OTHER_SITE = "cross-site";
+// adm92Write sends POST /api/mcp/client as a browser holding the admin's session cookie would: the cookie is the
+// only credential, with the given Origin and Sec-Fetch-Site. A write from another origin that is let through creates the
+// client; the step after each refused write asserts it does not exist, and only then is it removed.
+const adm92Write = (title, clientId, origin, fetchSite, asserts) => request("ADM-92", title, "POST", "/api/mcp/client", {
+  noAuth: true, noCookies: true,
+  body: httpClient(clientId, clientId.replace(/-/g, "_"), "adm92", { tools_to_execute: ["*"] }),
+  pre: ["pm.variables.set('adm92_own_origin', pm.variables.get('base_url').replace(/^(https?:\\/\\/[^/]+).*$/, '$1'));"],
+  headers: [{ key: "Cookie", value: "token={{admin_cookie}}" }, { key: "Origin", value: origin }, { key: "Sec-Fetch-Site", value: fetchSite }],
+  asserts,
+});
+// adm92Absent asserts, right after a refused write and before any cleanup, that the client list exists and holds no
+// client clientId.
+const adm92Absent = (clientId) => request("ADM-92", `no client ${clientId} was created`, "GET", `/api/mcp/clients?server=${clientId}`, {
+  asserts: [A.status(200), A.custom("the client list is returned and holds no client", [
+    "var clients = pm.response.json().clients;",
+    "pm.expect(clients, 'body: ' + pm.response.text()).to.be.an('array');",
+    "pm.expect(clients.length, 'body: ' + pm.response.text()).to.equal(0);",
+  ])],
+});
+const ADM92 = folder("ADM-92 A cookie-authenticated client write from another site is refused", "Setup: dashboard auth on; the admin logs in and holds the session cookie; fleet server adm92 serves echo_tool. Each write carries only the cookie, as a browser does. A page on another site (https://other.example, with Sec-Fetch-Site naming another site) and a page on another localhost port (Sec-Fetch-Site same-site) are refused with 403 and create nothing; the dashboard's own same-origin write succeeds.", [
+  ...freshServer("ADM-92", "adm92", ["echo_tool"]),
+  adminLogin("ADM-92"),
+  adm92Write("Origin https://other.example on another site is refused", "adm92-x", "https://other.example", FETCH_SITE_OTHER_SITE, [A.status(403)]),
+  adm92Absent("adm92-x"),
+  deleteIfPresent("ADM-92", "adm92-x"),
+  adm92Write("another localhost port (http://localhost:1, same-site) is refused", "adm92-p", "http://localhost:1", "same-site", [A.status(403)]),
+  adm92Absent("adm92-p"),
+  deleteIfPresent("ADM-92", "adm92-p"),
+  adm92Write("control: the dashboard's own origin (same-origin) creates the client", "adm92-o", "{{adm92_own_origin}}", "same-origin", [A.status(200)]),
+  getClient("ADM-92", "adm92-o", "control: the same-origin client exists", []),
+  deleteClient("ADM-92", "adm92-o"),
+  adminLogout("ADM-92"),
+]);
+
 const PUD60 = folder("PUD-60 can_refresh and refusals on header rows", `Setup: ${HDOOR_TEXT("pud60")} with VK-A signed in and VK-B's flow left pending; pud60u, as pud60 with per_user_discovery unset, VK-A signed in through a header flow; pud60s, the same unset client where session pud60-sess signed in, then per_user_discovery turned on; HDOOR(pud60k) with VK-C signed in, then header key x-extra added; HDOOR(pud60p) with VK-D signed in, then per_user_discovery turned off and on again, which leaves it awaiting verification.`, [
   ...hdoor("PUD-60", "pud60"),
   ...hdoor("PUD-60", "pud60u", { flag: false }),
@@ -12562,20 +12643,47 @@ const AUTH66_KEY = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM4
 const AUTH66_PUB = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEe59J7+bOWtGLH4hTI0PvqgbZfnZM\nGt/NdK6ZgGoPLYbkg12NrbWCYpMF9UIeu7U4jiQYRhfX3hgzWpQpQvs3zw==\n-----END PUBLIC KEY-----\n";
 const ccBody = (clientId, name, server, cc) => httpClient(clientId, name, server, { auth_type: "client_credentials", client_credentials: cc, tools_to_execute: ["*"] });
 // ccTokens checks clientId's client_credentials token requests sent with clientAuth: at least one, each 200, each
-// with resource the mock path resourcePath ("" for none).
-const ccTokens = (clientId, clientAuth, resourcePath) => A.custom(`${clientId}'s ${clientAuth} token requests succeeded, resource ${resourcePath === "" ? "omitted" : resourcePath}`, [
+// with resource the mock path resourcePath ("" for none). With forResource set it checks only the requests for
+// that resource, for a clientId that Bifrost clients of several resources share.
+const ccTokens = (clientId, clientAuth, resourcePath, forResource = false) => A.custom(`${clientId}'s ${clientAuth} token requests ${forResource ? "for this resource " : ""}succeeded, resource ${resourcePath === "" ? "omitted" : resourcePath}`, [
   `var want = ${resourcePath === "" ? "''" : `pm.variables.get('chaos_url') + ${lit(resourcePath)}`};`,
-  `var r = pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)} && e.client_auth === ${lit(clientAuth)}; });`,
+  `var r = pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)} && e.client_auth === ${lit(clientAuth)}${forResource ? " && (e.resource || '') === want" : ""}; });`,
   "pm.expect(r.length, 'log: ' + JSON.stringify(r)).to.be.at.least(1);",
   "r.forEach(function (e) { pm.expect(e.status, JSON.stringify(e)).to.equal(200); pm.expect(e.resource || '', JSON.stringify(e)).to.equal(want); });",
 ]);
-const saveCCTokens = (id, server, p) => mockGet(id, server, `setup: record ${server}'s client_credentials token count`, [], [
-  `pm.collectionVariables.set('${p}_cc', pm.response.json().oauth.counters.token_client_credentials);`,
+// ccTokenCount is how many client_credentials token requests of clientId the mock's log holds.
+const ccTokenCount = (clientId) => `pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)}; }).length`;
+// ccOwnTokens checks every client_credentials token request of clientId, whatever it authenticated with: at least
+// one, each sent with clientAuth, each 200, each with resource the mock path resourcePath. For a clientId one
+// Bifrost client alone uses.
+const ccOwnTokens = (clientId, clientAuth, resourcePath) => A.custom(`each of ${clientId}'s token requests used ${clientAuth} and succeeded, resource ${resourcePath}`, [
+  `var want = pm.variables.get('chaos_url') + ${lit(resourcePath)};`,
+  `var r = pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)}; });`,
+  "pm.expect(r.length, 'log: ' + JSON.stringify(r)).to.be.at.least(1);",
+  `r.forEach(function (e) { pm.expect(e.client_auth, JSON.stringify(e)).to.equal(${lit(clientAuth)}); pm.expect(e.status, JSON.stringify(e)).to.equal(200); pm.expect(e.resource || '', JSON.stringify(e)).to.equal(want); });`,
 ]);
-const AUTH66 = folder("AUTH-66 OAuth client credentials", `Setup: ${ALLOWLIST_TEXT}; fleet servers auth66 and auth66n (echo_tool, add_tool) as OAuth protected resources. auth66's authorization server accepts the client_credentials grant (private_key_jwt with ES256/RS256 advertised) and knows C1 (secret S1) and K1 (an EC P-256 public key); auth66n's knows C1 but does not offer the grant. Clients with auth_type client_credentials and no token_url are created on them.`, [
+// ccTokensGrewByOne checks clientId's token request count is one more than the count saved under variable: a
+// rejected token is replaced with one token request.
+const ccTokensGrewByOne = (clientId, variable) => A.custom(`${clientId} sent exactly one more token request`, [
+  `pm.expect(${ccTokenCount(clientId)}, 'body: ' + pm.response.text()).to.equal(Number(pm.collectionVariables.get(${lit(variable)})) + 1);`,
+]);
+// ccMethodTokenCount is how many client_credentials token requests of clientId sent with clientAuth for the mock
+// path resourcePath the mock's log holds.
+const ccMethodTokenCount = (clientId, clientAuth, resourcePath) => `pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)} && e.client_auth === ${lit(clientAuth)} && (e.resource || '') === pm.variables.get('chaos_url') + ${lit(resourcePath)}; }).length`;
+// ccMethodTokensAre checks that count is n more than the count saved under variable.
+const ccMethodTokensAre = (clientId, clientAuth, resourcePath, variable, n) => A.custom(`${clientId} sent exactly ${n} more ${clientAuth} token request${n === 1 ? "" : "s"} for ${resourcePath}`, [
+  `pm.expect(${ccMethodTokenCount(clientId, clientAuth, resourcePath)}, 'body: ' + pm.response.text()).to.equal(Number(pm.collectionVariables.get(${lit(variable)})) + ${n});`,
+]);
+// gatewayToolsOf checks the tools the gateway's tools/list shows under prefix are exactly names.
+const gatewayToolsOf = (prefix, names) => A.custom(`tools/list shows ${displayLit(names)} under ${prefix}`, [
+  `var names = pm.response.json().result.tools.map(function (t) { return t.name; }).filter(function (n) { return n.indexOf(${lit(prefix)}) === 0; }).sort();`,
+  `pm.expect(names, 'body: ' + pm.response.text()).to.eql(${lit(names.map((n) => prefix + n))});`,
+]);
+const AUTH66 = folder("AUTH-66 OAuth client credentials", `Setup: ${ALLOWLIST_TEXT}; fleet servers auth66 and auth66n (echo_tool, add_tool) as OAuth protected resources. auth66's authorization server accepts the client_credentials grant (private_key_jwt with ES256/RS256 advertised) and knows C1 (secret S1), K1 (an EC P-256 public key) and B1 (secret SB1); auth66n's knows C1 but does not offer the grant; auth66t's knows C1 and issues access tokens that live 4s. Clients with auth_type client_credentials and no token_url are created on them; config.json client auth66_b on auth66 uses B1, which no other client does.`, [
   ...allowlistOn("AUTH-66"),
-  ...asServer("AUTH-66", "auth66", { client_credentials: true, clients: [{ client_id: "C1", client_secret: "S1" }, { client_id: "K1", public_key_pem: AUTH66_PUB }] }),
+  ...asServer("AUTH-66", "auth66", { client_credentials: true, clients: [{ client_id: "C1", client_secret: "S1" }, { client_id: "K1", public_key_pem: AUTH66_PUB }, { client_id: "B1", client_secret: "SB1" }] }),
   ...asServer("AUTH-66", "auth66n", { clients: [{ client_id: "C1", client_secret: "S1" }] }),
+  ...asServer("AUTH-66", "auth66t", { client_credentials: true, access_ttl: "4s", clients: [{ client_id: "C1", client_secret: "S1" }] }),
   createExpect("AUTH-66", "create with a client secret: the token endpoint is discovered and one token is requested", ccBody("auth66-s", "auth66s", "auth66", { client_id: "C1", client_secret: "S1" }), [A.status(200)]),
   getClient("AUTH-66", "auth66-s", "the discovered token endpoint is stored, Basic was chosen, and the secret is masked", [A.custom("token_url, auth_method and a masked client_secret", [
     "var cc = pm.response.json().clients[0].config.client_credentials;",
@@ -12584,48 +12692,68 @@ const AUTH66 = folder("AUTH-66 OAuth client credentials", `Setup: ${ALLOWLIST_TE
     "pm.expect(cc.client_secret.value).to.not.equal('S1');",
   ])]),
   execTool("AUTH-66", "execute auth66s-echo_tool", "auth66s-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "the call ran as C1, on a token minted with HTTP Basic for the MCP server's resource", [identityCalls("C1", 1), ccTokens("C1", "client_secret_basic", "/s/auth66/mcp")]),
-  saveCCTokens("AUTH-66", "auth66", "auth66a"),
+  mockGet("AUTH-66", "auth66", "the call ran as C1, on a token minted with HTTP Basic for the MCP server's resource", [identityCalls("C1", 1), ccTokens("C1", "client_secret_basic", "/s/auth66/mcp")], [
+    `pm.collectionVariables.set('auth66a_tokens', ${ccTokenCount("C1")});`,
+  ]),
   mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire C1's access token, which Bifrost still believes is good", { identity: "C1" }),
   execTool("AUTH-66", "execute after the upstream rejects the cached token", "auth66s-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "a new token was minted for the rejected one", [A.custom("token_client_credentials grew", [
-    "pm.expect(pm.response.json().oauth.counters.token_client_credentials, 'body: ' + pm.response.text()).to.be.above(Number(pm.collectionVariables.get('auth66a_cc')));",
-  ])]),
-  clientPut("AUTH-66", "an update that drops token_url keeps a masked secret only if resent", "auth66-s", { client_credentials: { client_id: "C1", client_secret: "<redacted>" } }, [A.status(400), A.msgContains("must be resent explicitly")]),
+  mockGet("AUTH-66", "auth66", "a new C1 token was minted for the rejected one", [identityCalls("C1", 2), ccTokensGrewByOne("C1", "auth66a_tokens")]),
+  clientPut("AUTH-66", "an update that drops token_url keeps a masked secret only if resent", "auth66-s", { client_credentials: { client_id: "C1", client_secret: "<redacted>" } }, [A.status(400), A.msgEquals("client_credentials.client_secret and private_key must be resent explicitly when token_url or assertion_audience changes")]),
   clientPut("AUTH-66", "an update with the same token endpoint keeps the masked secret", "auth66-s", { client_credentials: { token_url: `${CHAOS}/s/auth66/as/token`, client_id: "C1", client_secret: "<redacted>", auth_method: "client_secret_basic" } }, [A.status(200)]),
+  overlay("AUTH-66", "auth66", "C1", ["echo_tool", "add_tool", "sub_tool"], "setup: C1 now sees sub_tool as well, which only a new discovery can find"),
+  mockGet("AUTH-66", "auth66", "setup: record C1's client_secret_post token requests for the MCP server's resource", [], [
+    `pm.collectionVariables.set('auth66s_post', ${ccMethodTokenCount("C1", "client_secret_post", "/s/auth66/mcp")});`,
+  ]),
+  clientPut("AUTH-66", "a credential update on the healthy per-call client: the secret resent, now sent in the body", "auth66-s", { client_credentials: { token_url: `${CHAOS}/s/auth66/as/token`, client_id: "C1", client_secret: "S1", auth_method: "client_secret_post" } }, [A.status(200)]),
+  getClient("AUTH-66", "auth66-s", "the update discovered C1's tools again", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool", "sub_tool"])]),
+  rpc("AUTH-66", "tools/list on the gateway shows the rediscovered tools", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { asserts: [A.status(200), gatewayToolsOf("auth66s-", ["add_tool", "echo_tool", "sub_tool"])] }),
   execTool("AUTH-66", "execute after the update", "auth66s-echo_tool", [A.status(200)]),
+  // Two requests: the save checks the new credentials with one token it does not keep, and the client's discovery
+  // requests the one it caches.
+  mockGet("AUTH-66", "auth66", "the save and the client's discovery each requested a token with the secret in the body, for the MCP server's resource", [identityCalls("C1", 3), ccTokens("C1", "client_secret_post", "/s/auth66/mcp", true), ccMethodTokensAre("C1", "client_secret_post", "/s/auth66/mcp", "auth66s_post", 2)]),
+  mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire C1's access token again, so the updated client must request another", { identity: "C1" }),
+  execTool("AUTH-66", "execute after the upstream rejects the updated client's token", "auth66s-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66", "the replacement token was requested with the secret in the body as well", [identityCalls("C1", 4), ccTokens("C1", "client_secret_post", "/s/auth66/mcp", true), ccMethodTokensAre("C1", "client_secret_post", "/s/auth66/mcp", "auth66s_post", 3)]),
+  mockPost("AUTH-66", "auth66", "tools/overlay", "setup: C1 sees the server's own tools again", { identity: "C1", clear: true }),
   createExpect("AUTH-66", "create with auth_method client_secret_post", ccBody("auth66-p", "auth66p", "auth66", { client_id: "C1", client_secret: "S1", auth_method: "client_secret_post", resource: "" }), [A.status(200)]),
   execTool("AUTH-66", "execute auth66p-echo_tool", "auth66p-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "client_secret_post sends the secret in the body, and an empty resource is not sent", [ccTokens("C1", "client_secret_post", "")]),
+  mockGet("AUTH-66", "auth66", "client_secret_post sends the secret in the body, and an empty resource is not sent", [ccTokens("C1", "client_secret_post", "", true)]),
   createExpect("AUTH-66", "create with a private key: ES256 is chosen from the P-256 key", ccBody("auth66-k", "auth66k", "auth66", { client_id: "K1", private_key: AUTH66_KEY }), [A.status(200)]),
   getClient("AUTH-66", "auth66-k", "signing_algorithm ES256 was stored", [A.custom("signing_algorithm is ES256", [
     "pm.expect(pm.response.json().clients[0].config.client_credentials.signing_algorithm, 'body: ' + pm.response.text()).to.equal('ES256');",
   ])]),
   execTool("AUTH-66", "execute auth66k-echo_tool", "auth66k-echo_tool", [A.status(200)]),
   mockGet("AUTH-66", "auth66", "the call ran as K1, authenticated with a verified private_key_jwt assertion", [identityCalls("K1", 1), ccTokens("K1", "private_key_jwt", "/s/auth66/mcp")]),
-  request("AUTH-66", "a secret the authorization server refuses fails the create", "POST", "/api/mcp/client", { body: ccBody("auth66-w", "auth66w", "auth66", { client_id: "C1", client_secret: "wrong" }), asserts: [A.status(400), A.msgContains("the token endpoint refused the client credentials: invalid_client")] }),
-  request("AUTH-66", "an authorization server that does not offer the grant fails the create", "POST", "/api/mcp/client", { body: ccBody("auth66-n", "auth66n", "auth66n", { client_id: "C1", client_secret: "S1" }), asserts: [A.status(400), A.msgContains("does not advertise the client_credentials grant")] }),
+  request("AUTH-66", "an authorization server that does not offer the grant fails the create", "POST", "/api/mcp/client", { body: ccBody("auth66-n", "auth66n", "auth66n", { client_id: "C1", client_secret: "S1" }), asserts: [A.status(400), A.custom("error message names the server and the missing grant", [
+    "var b = pm.response.json();",
+    "pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.equal('the authorization server for ' + pm.variables.get('chaos_url') + '/s/auth66n/mcp does not advertise the client_credentials grant; set client_credentials.token_url to use its token endpoint anyway');",
+  ])] }),
   mockGet("AUTH-66", "auth66n", "no token was requested from the server without the grant", [oauthCountsAre({ token_client_credentials: 0 })]),
   createExpect("AUTH-66", "create an SSE client with client_credentials: discovery runs and a token is requested over SSE", sseClient("auth66-sse", "auth66sse", "auth66", { auth_type: "client_credentials", client_credentials: { client_id: "C1", client_secret: "S1" }, tools_to_execute: ["*"] }), [A.status(200)]),
   execTool("AUTH-66", "execute auth66sse-echo_tool over SSE", "auth66sse-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "SSE call ran as C1 with the C1 token minted for the MCP server resource", [identityCalls("C1", 2), ccTokens("C1", "client_secret_basic", "/s/auth66/mcp")]),
-  saveCCTokens("AUTH-66", "auth66", "auth66sse_a"),
-  mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire C1's token so the SSE client must refresh", { identity: "C1" }),
-  execTool("AUTH-66", "execute after token expiry on SSE", "auth66sse-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "a fresh token was minted for the SSE client after expiry", [A.custom("token_client_credentials grew past the SSE-create count", [
-    "pm.expect(pm.response.json().oauth.counters.token_client_credentials, 'body: ' + pm.response.text()).to.be.above(Number(pm.collectionVariables.get('auth66sse_a_cc')));",
-  ])]),
+  mockGet("AUTH-66", "auth66", "SSE call ran as C1 with the C1 token minted for the SSE server resource", [identityCalls("C1", 6), ccTokens("C1", "client_secret_basic", "/s/auth66/sse", true)]),
   deleteClient("AUTH-66", "auth66-sse"),
-  getClient("AUTH-66", "auth66-b", "the config.json client_credentials client becomes healthy after the fleet server is set up", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool"])], { pre: waitForClient("auth66-b", "c.state === 'healthy'", 80) }),
+  createExpect("AUTH-66", "create an SSE client on the server whose tokens live 4s", sseClient("auth66-t", "auth66t", "auth66t", { auth_type: "client_credentials", client_credentials: { client_id: "C1", client_secret: "S1" }, tools_to_execute: ["*"] }), [A.status(200)]),
+  execTool("AUTH-66", "execute auth66t-echo_tool over SSE", "auth66t-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66t", "the SSE call ran as C1 on a token for the SSE server resource", [identityCalls("C1", 1), ccOwnTokens("C1", "client_secret_basic", "/s/auth66t/sse")], [
+    `pm.collectionVariables.set('auth66t_tokens', ${ccTokenCount("C1")});`,
+  ]),
+  mockPost("AUTH-66", "auth66t", "streams/drop", "setup: drop auth66t's SSE streams, so the client must open a new one"),
+  // The reconnect waits out the token's 4s life, so the new stream cannot open on the token the first one used.
+  request("AUTH-66", "reconnect the SSE client once its token has expired", "POST", "/api/mcp/client/auth66-t/reconnect", { pre: ["setTimeout(function () {}, 4500);"], asserts: [A.status(200)] }),
+  execTool("AUTH-66", "execute auth66t-echo_tool on the reopened stream", "auth66t-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66t", "the reopened stream runs as C1 on one new token for the SSE server resource", [identityCalls("C1", 2), ccOwnTokens("C1", "client_secret_basic", "/s/auth66t/sse"), ccTokensGrewByOne("C1", "auth66t_tokens")]),
+  deleteClient("AUTH-66", "auth66-t"),
+  getClient("AUTH-66", "auth66-b", "the config.json client_credentials client becomes healthy after the fleet server is set up", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool"])], { pre: waitForClient("auth66-b", "c.state === 'healthy' && (c.tools || []).length === 2", 80) }),
   execTool("AUTH-66", "execute auth66_b-echo_tool on the boot-loaded client", "auth66_b-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "boot-loaded config.json client called the token endpoint and ran as C1", [ccTokens("C1", "client_secret_basic", "/s/auth66/mcp")]),
-  saveCCTokens("AUTH-66", "auth66", "auth66b_a"),
-  mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire C1's token so the boot-loaded client must refresh", { identity: "C1" }),
+  mockGet("AUTH-66", "auth66", "the boot-loaded client ran as B1, and each of its token requests succeeded for the MCP server's resource", [identityCalls("B1", 1), ccOwnTokens("B1", "client_secret_basic", "/s/auth66/mcp")], [
+    `pm.collectionVariables.set('auth66b_tokens', ${ccTokenCount("B1")});`,
+  ]),
+  mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire B1's token so the boot-loaded client must refresh", { identity: "B1" }),
   execTool("AUTH-66", "execute auth66_b-echo_tool after token expiry on boot-loaded client", "auth66_b-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "a fresh token was minted for the boot-loaded client after expiry", [A.custom("token_client_credentials grew past the boot-loaded-create count", [
-    "pm.expect(pm.response.json().oauth.counters.token_client_credentials, 'body: ' + pm.response.text()).to.be.above(Number(pm.collectionVariables.get('auth66b_a_cc')));",
-  ])]),
-  deleteClient("AUTH-66", "auth66-s"), deleteClient("AUTH-66", "auth66-p"), deleteClient("AUTH-66", "auth66-k"),
+  mockGet("AUTH-66", "auth66", "the boot-loaded client minted a fresh B1 token after expiry and ran as B1 again", [identityCalls("B1", 2), ccOwnTokens("B1", "client_secret_basic", "/s/auth66/mcp"), ccTokensGrewByOne("B1", "auth66b_tokens")]),
+  request("AUTH-66", "a secret the authorization server refuses fails the create", "POST", "/api/mcp/client", { body: ccBody("auth66-w", "auth66w", "auth66", { client_id: "C1", client_secret: "wrong" }), asserts: [A.status(400), A.msgEquals("the token endpoint refused the client credentials: invalid_client: unknown client or wrong client_secret")] }),
+  deleteClient("AUTH-66", "auth66-s"), deleteClient("AUTH-66", "auth66-p"), deleteClient("AUTH-66", "auth66-k"), deleteClient("AUTH-66", "auth66-b"),
   restoreConfig("AUTH-66"),
 ]);
 
@@ -12692,10 +12820,16 @@ const sigv4Verified = (accessKey, region, service) => A.custom(`every request wa
   "pm.expect(log.length, 'sigv4: ' + JSON.stringify(s)).to.be.above(0);",
   `log.forEach(function (e) { pm.expect(e.result, JSON.stringify(e)).to.equal('ok'); pm.expect(e.region, JSON.stringify(e)).to.equal(${lit(region)}); pm.expect(e.service, JSON.stringify(e)).to.equal(${lit(service)}); pm.expect(e.session_token, JSON.stringify(e)).to.equal(true); pm.expect(e.signed_headers.split(';'), JSON.stringify(e)).to.include('x-amz-security-token'); ${accessKey === "*" ? "" : `pm.expect(e.access_key_id, JSON.stringify(e)).to.equal(${lit(accessKey)});`} });`,
 ]);
-// sigv4Failure checks the client's last_failure message carries the SigV4 refusal.
-const sigv4Failure = (text) => A.custom(`last_failure says ${displayLit(text)}`, [
-  `pm.expect(((pm.response.json().clients[0].last_failure || {}).message || ''), 'body: ' + pm.response.text()).to.include(${lit(text)});`,
+// sigv4Failure checks the client's last_failure message carries the SigV4 refusal, and none of
+// the upstream's own refusal text (absent), which can echo signed request material.
+const sigv4Failure = (text, absent) => A.custom(`last_failure says ${displayLit(text)} and not ${displayLit(absent)}`, [
+  "var failure = ((pm.response.json().clients[0].last_failure || {}).message || '');",
+  `pm.expect(failure, 'body: ' + pm.response.text()).to.include(${lit(text)});`,
+  `pm.expect(failure, 'body: ' + pm.response.text()).to.not.include(${lit(absent)});`,
 ]);
+// The fixed reasons Bifrost reports a refused signed request with, never the server's words.
+const SIGV4_SCOPE_REFUSAL = "refused the signed request with HTTP 403: the credential scope (region or service) does not match what the server expects";
+const SIGV4_DENIED_REFUSAL = "refused the signed request with HTTP 403: AccessDenied: the signing identity is not authorized to call this server";
 const AUTH67 = folder("AUTH-67 AWS SigV4 (IAM) auth", "Setup: Bifrost's default AWS credential chain is the fleet's fake account (Pod Identity endpoint and STS); fleet servers auth67 (echo_tool, add_tool) accepting only SigV4 for us-east-1/bedrock-agentcore, auth67r accepting only the role session " + AUTH67_ROLE_ID + ", and auth67o whose REST surface accepts only SigV4 for us-east-1/execute-api; auth67d serves an OpenAPI document with no auth. Clients with auth_type aws_sigv4 are created on them.", [
   awsReset("AUTH-67"),
   ...freshServer("AUTH-67", "auth67", ["echo_tool", "add_tool"]),
@@ -12730,9 +12864,9 @@ const AUTH67 = folder("AUTH-67 AWS SigV4 (IAM) auth", "Setup: Bifrost's default 
   ])]),
   deleteClient("AUTH-67", "auth67-sse"),
   createExpect("AUTH-67", "a per-call client signing for the wrong region is created, but its discovery is refused", sigv4Client("auth67-w", "auth67w", "auth67", { region: "us-west-2" }), [A.status(200)]),
-  getClient("AUTH-67", "auth67-w", "its health is unstable with the server's reason", [clientState("unstable"), sigv4Failure("refused the signed request with HTTP 403: credential scope is for us-west-2/bedrock-agentcore, expected us-east-1/bedrock-agentcore")]),
+  getClient("AUTH-67", "auth67-w", "its health is unstable with the server's reason", [clientState("unstable"), sigv4Failure(SIGV4_SCOPE_REFUSAL, "credential scope is for us-west-2/bedrock-agentcore")]),
   deleteClient("AUTH-67", "auth67-w"),
-  request("AUTH-67", "a persistent connection signing for the wrong region fails the create with the server's reason", "POST", "/api/mcp/client", { body: sigv4Client("auth67-ws", "auth67ws", "auth67", { region: "us-west-2" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains("refused the signed request with HTTP 403: credential scope is for us-west-2/bedrock-agentcore, expected us-east-1/bedrock-agentcore")] }),
+  request("AUTH-67", "a persistent connection signing for the wrong region fails the create with the server's reason", "POST", "/api/mcp/client", { body: sigv4Client("auth67-ws", "auth67ws", "auth67", { region: "us-west-2" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains(SIGV4_SCOPE_REFUSAL), A.msgNotContains("credential scope is for us-west-2/bedrock-agentcore")] }),
   request("AUTH-67", "a service outside the allowlist is refused before anything is signed", "POST", "/api/mcp/client", { body: sigv4Client("auth67-x", "auth67x", "auth67", { region: "us-east-1", service: "s3" }), asserts: [A.status(400), A.msgContains("aws_sigv4.service must be one of bedrock-agentcore, aws-mcp, lambda, execute-api")] }),
   request("AUTH-67", "a role from an unset env var is refused rather than signing as Bifrost's own identity", "POST", "/api/mcp/client", { body: sigv4Client("auth67-u", "auth67u", "auth67", { region: "us-east-1", role_arn: "env.BIFROST_AUTH67_UNSET_ROLE" }), asserts: [A.status(400), A.msgContains("aws_sigv4.role_arn references env.BIFROST_AUTH67_UNSET_ROLE, which does not resolve to an IAM role ARN")] }),
   request("AUTH-67", "an Authorization header on an aws_sigv4 client is refused", "POST", "/api/mcp/client", { body: sigv4Client("auth67-h", "auth67h", "auth67", { region: "us-east-1" }, { headers: { Authorization: "Bearer x" } }), asserts: [A.status(400), A.msgContains("is set by the SigV4 signer and cannot be configured")] }),
@@ -12765,8 +12899,8 @@ const AUTH67 = folder("AUTH-67 AWS SigV4 (IAM) auth", "Setup: Bifrost's default 
     "pm.expect(r[0].session_name).to.equal('bifrost-auth67');",
     "pm.expect(r[0].caller).to.equal('pod');",
   ])]),
-  request("AUTH-67", "an identity IAM does not allow fails the create with AccessDenied", "POST", "/api/mcp/client", { body: sigv4Client("auth67-d", "auth67d", "auth67r", { region: "us-east-1" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains("refused the signed request with HTTP 403: AccessDenied: pod is not authorized")] }),
-  request("AUTH-67", "a role whose trust policy needs an external ID fails the create without one", "POST", "/api/mcp/client", { body: sigv4Client("auth67-e", "auth67e", "auth67r", { region: "us-east-1", role_arn: AUTH67_ROLE, session_name: "no-external-id" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains("could not get AWS credentials"), A.msgContains("requires the external ID")] }),
+  request("AUTH-67", "an identity IAM does not allow fails the create with AccessDenied", "POST", "/api/mcp/client", { body: sigv4Client("auth67-d", "auth67d", "auth67r", { region: "us-east-1" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains(SIGV4_DENIED_REFUSAL), A.msgNotContains("pod is not authorized")] }),
+  request("AUTH-67", "a role whose trust policy needs an external ID fails the create without one", "POST", "/api/mcp/client", { body: sigv4Client("auth67-e", "auth67e", "auth67r", { region: "us-east-1", role_arn: AUTH67_ROLE, session_name: "no-external-id" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgEquals("Failed to connect MCP client: failed to initialize MCP client: transport error: failed to send request: failed to send request: aws_sigv4: could not get AWS credentials for region us-east-1 (AccessDenied)"), A.msgNotContains("requires the external ID"), A.msgNotContains("trust policy")] }),
 
   ...freshServer("AUTH-67", "auth67o", ["echo_tool"]),
   sigv4Auth("AUTH-67", "auth67o", { region: "us-east-1", service: "execute-api" }),
@@ -12781,6 +12915,200 @@ const AUTH67 = folder("AUTH-67 AWS SigV4 (IAM) auth", "Setup: Bifrost's default 
     "calls.forEach(function (c) { pm.expect(c.headers.Authorization, JSON.stringify(c)).to.equal(undefined); pm.expect(c.headers['X-Amz-Date'], JSON.stringify(c)).to.equal(undefined); });",
   ])]),
   deleteClient("AUTH-67", "auth67-p"), deleteClient("AUTH-67", "auth67-r"), deleteClient("AUTH-67", "auth67-o"),
+]);
+
+// sigv4Log reads a fleet server's SigV4 log into `log` for an A.custom check.
+const SIGV4_LOG = "var log = (pm.response.json().sigv4 || {}).log || [];";
+// awsRotate issues the fake account's pod a new access key from the next credential fetch on.
+const awsRotate = (id, key) => request(id, `setup: rotate the pod's access key to ${key}`, "POST", "/aws/rotate", { base: CHAOS, noAuth: true, body: {}, asserts: [A.status(200), A.custom(`pod_access_key_id is ${key}`, [`pm.expect(pm.response.json().pod_access_key_id, 'body: ' + pm.response.text()).to.equal(${lit(key)});`])] });
+const credentialFetches = (n) => A.custom(`credential_fetches is ${n}`, [`pm.expect(pm.response.json().credential_fetches, 'body: ' + pm.response.text()).to.equal(${n});`]);
+const SIGV4_EXPIRED_REFUSAL = "refused the signed request with HTTP 403: the signature or security token is expired";
+const AUTH71 = folder("AUTH-71 aws_sigv4 refreshes stale credentials once when a connect is refused", "Setup: the fake AWS account reset to pod key AKIDCHAOSPOD; a fleet server auth71 (echo_tool) accepting only SigV4 for eu-west-1/bedrock-agentcore; a per-call aws_sigv4 client on it for eu-west-1. Then the pod's key is rotated and the server refuses the old key as expired, so Bifrost's cached credentials are stale; then every key is refused as expired.", [
+  awsReset("AUTH-71"),
+  ...freshServer("AUTH-71", "auth71", ["echo_tool"]),
+  sigv4Auth("AUTH-71", "auth71", { region: "eu-west-1", service: "bedrock-agentcore" }),
+  createExpect("AUTH-71", "setup: create a per-call client signing for eu-west-1", sigv4Client("auth71-p", "auth71p", "auth71", { region: "eu-west-1" }), [A.status(200)]),
+  execTool("AUTH-71", "control: execute with the first credentials", "auth71p-echo_tool", [A.status(200)]),
+  awsState("AUTH-71", "control: the credentials were fetched once", [credentialFetches(1)]),
+  awsRotate("AUTH-71", "AKIDCHAOSPOD1"),
+  sigv4Auth("AUTH-71", "auth71", { region: "eu-west-1", service: "bedrock-agentcore", expired_keys: ["AKIDCHAOSPOD"] }),
+  mockPost("AUTH-71", "auth71", "counters/reset", "setup: reset auth71's counters and SigV4 log", {}),
+  execTool("AUTH-71", "execute with stale credentials: the refused connect refreshes them and the retry succeeds", "auth71p-echo_tool", [A.status(200)]),
+  awsState("AUTH-71", "the refusal refreshed the credentials once", [credentialFetches(2)]),
+  mockGet("AUTH-71", "auth71", "the stale key was refused as expired, then only the refreshed key was used, and accepted", [A.custom("AKIDCHAOSPOD refused as expired, then AKIDCHAOSPOD1 verified on every later request", [
+    SIGV4_LOG,
+    "var stale = log.filter(function (e) { return e.access_key_id === 'AKIDCHAOSPOD'; });",
+    "var fresh = log.slice(stale.length);",
+    "pm.expect(stale.length, JSON.stringify(log)).to.be.above(0);",
+    "stale.forEach(function (e, i) { pm.expect(log[i], JSON.stringify(log)).to.eql(e); pm.expect(e.result, JSON.stringify(log)).to.equal('ExpiredTokenException: The security token included in the request is expired'); });",
+    "pm.expect(fresh.length, JSON.stringify(log)).to.be.above(0);",
+    "fresh.forEach(function (e) { pm.expect(e.access_key_id, JSON.stringify(log)).to.equal('AKIDCHAOSPOD1'); pm.expect(e.result, JSON.stringify(log)).to.equal('ok'); });",
+  ])]),
+  awsRotate("AUTH-71", "AKIDCHAOSPOD2"),
+  sigv4Auth("AUTH-71", "auth71", { region: "eu-west-1", service: "bedrock-agentcore", expired_keys: ["AKIDCHAOSPOD", "AKIDCHAOSPOD1", "AKIDCHAOSPOD2"] }),
+  mockPost("AUTH-71", "auth71", "counters/reset", "setup: reset auth71's counters and SigV4 log", {}),
+  execTool("AUTH-71", "execute when the refreshed credentials are refused too: the fixed refusal, no second refresh", "auth71p-echo_tool", [A.status(400), A.msgEquals("failed to establish ephemeral MCP connection: transport error: failed to send request: failed to send request: aws_sigv4: the MCP server " + SIGV4_EXPIRED_REFUSAL)]),
+  awsState("AUTH-71", "one refresh for the call, not two", [credentialFetches(3)]),
+  mockGet("AUTH-71", "auth71", "the cached key was refused, then the one refreshed key, and nothing was verified", [A.custom("AKIDCHAOSPOD1 refused, then AKIDCHAOSPOD2 refused, no third key, nothing verified", [
+    SIGV4_LOG,
+    "var keys = log.map(function (e) { return e.access_key_id; });",
+    "var firstFresh = keys.indexOf('AKIDCHAOSPOD2');",
+    "pm.expect(keys[0], JSON.stringify(log)).to.equal('AKIDCHAOSPOD1');",
+    "pm.expect(firstFresh, JSON.stringify(log)).to.be.above(0);",
+    "keys.forEach(function (k, i) { pm.expect(k, JSON.stringify(log)).to.equal(i < firstFresh ? 'AKIDCHAOSPOD1' : 'AKIDCHAOSPOD2'); });",
+    "log.forEach(function (e) { pm.expect(e.result, JSON.stringify(log)).to.equal('ExpiredTokenException: The security token included in the request is expired'); });",
+    "pm.expect(pm.response.json().sigv4.verified, JSON.stringify(log)).to.equal(0);",
+  ])]),
+  deleteClient("AUTH-71", "auth71-p"),
+  awsReset("AUTH-71"),
+]);
+
+const AUTH72 = folder("AUTH-72 aws_sigv4 over SSE refuses a message endpoint on another origin", "Setup: a fleet server auth72 (echo_tool) accepting only SigV4 for us-east-1/bedrock-agentcore, reached through the fleet's TLS listener; aws_sigv4 SSE clients on its https URL with the listener's certificate as ca_cert_pem. The server first advertises its own https message endpoint, then the same host and port over plain http.", [
+  request("AUTH-72", "setup: read the fleet's TLS listener and its certificate", "GET", "/control", { base: CHAOS, noAuth: true, asserts: [A.status(200), A.custom("the fleet has a TLS listener", [
+    "pm.expect(pm.response.json().tls_url, 'body: ' + pm.response.text()).to.match(/^https:/);",
+  ])], extraTests: [
+    "var b = pm.response.json();",
+    "pm.collectionVariables.set('auth72_tls', b.tls_url);",
+    // The same host and port as the TLS listener, over plain http: only the scheme differs.
+    "pm.collectionVariables.set('auth72_http', b.tls_url.replace(/^https:/, 'http:'));",
+    "pm.collectionVariables.set('auth72_ca', JSON.stringify(b.tls_cert_pem).slice(1, -1));",
+  ] }),
+  ...freshServer("AUTH-72", "auth72", ["echo_tool"]),
+  sigv4Auth("AUTH-72", "auth72", { region: "us-east-1", service: "bedrock-agentcore" }),
+  createExpect("AUTH-72", "control: an SSE client whose server advertises its own https endpoint connects", sseClient("auth72-ok", "auth72ok", "auth72", { connection_string: "{{auth72_tls}}/s/auth72/sse", tls_config: { ca_cert_pem: "{{auth72_ca}}" }, auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1" }, tools_to_execute: ["*"] }), [A.status(200)]),
+  execTool("AUTH-72", "control: execute over the same-origin endpoint", "auth72ok-echo_tool", [A.status(200)]),
+  mockGet("AUTH-72", "auth72", "control: the message posts went to the https endpoint, signed", [A.custom("a verified POST to /sse/message", [
+    SIGV4_LOG,
+    "pm.expect(log.some(function (e) { return e.method === 'POST' && /\\/sse\\/message$/.test(e.path) && e.result === 'ok'; }), JSON.stringify(log)).to.equal(true);",
+  ])]),
+  deleteClient("AUTH-72", "auth72-ok"),
+  sigv4Auth("AUTH-72", "auth72", { region: "us-east-1", service: "bedrock-agentcore", sse_endpoint_base: "{{auth72_http}}" }),
+  mockPost("AUTH-72", "auth72", "counters/reset", "setup: reset auth72's counters and SigV4 log", {}),
+  request("AUTH-72", "an SSE client whose server advertises an http endpoint is refused", "POST", "/api/mcp/client", { body: sseClient("auth72-x", "auth72x", "auth72", { connection_string: "{{auth72_tls}}/s/auth72/sse", tls_config: { ca_cert_pem: "{{auth72_ca}}" }, auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1" }, tools_to_execute: ["*"] }), asserts: [A.status(400), A.msgEquals("Failed to connect MCP client: failed to initialize MCP client: transport error: failed to send request: aws_sigv4: not signing a request to an origin other than the configured MCP server"), A.msgNotContains("session=")] }),
+  mockGet("AUTH-72", "auth72", "only the signed stream reached the server: no message post, signed or not", [A.custom("the log holds the SSE GET and no POST", [
+    SIGV4_LOG,
+    "pm.expect(log.some(function (e) { return e.method === 'GET' && /\\/sse$/.test(e.path) && e.result === 'ok'; }), JSON.stringify(log)).to.equal(true);",
+    "pm.expect(log.filter(function (e) { return e.method === 'POST'; }), JSON.stringify(log)).to.eql([]);",
+  ])]),
+  request("AUTH-72", "no client auth72-x was created", "GET", "/api/mcp/clients?server=auth72-x", { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] }),
+]);
+
+const AUTH73_SECRET = "auth73-redirect-secret-0123456789";
+const AUTH73_MARKER = "auth73-stream-marker";
+const AUTH73_REDIRECT = "aws_sigv4: the server answered the signed request with a redirect, which is not followed";
+// lastFailureIs checks the client's last_failure message is exactly text.
+const lastFailureIs = (text) => A.custom(`last_failure is ${displayLit(text)}`, [
+  `pm.expect(((pm.response.json().clients[0].last_failure || {}).message || ''), 'body: ' + pm.response.text()).to.equal(${lit(text)});`,
+]);
+const AUTH73 = folder("AUTH-73 aws_sigv4 refuses a redirect without repeating its target", `Setup: a fleet server auth73 (echo_tool) accepting only SigV4 for us-east-1/bedrock-agentcore that answers every request with a 307 to auth73b with ${AUTH73_SECRET} in the query; a fleet server auth73b (echo_tool) with no auth; aws_sigv4 HTTP clients on auth73, per-call and persistent, and an SSE client whose stream URL carries ${AUTH73_MARKER}; a fleet server auth73o accepting only SigV4 for us-east-1/execute-api whose REST surface answers GET /pets/7 with a 307 to auth73b, and an aws_sigv4 OpenAPI client on it.`, [
+  awsReset("AUTH-73"),
+  ...freshServer("AUTH-73", "auth73b", ["echo_tool"]),
+  ...freshServer("AUTH-73", "auth73", ["echo_tool"]),
+  sigv4Auth("AUTH-73", "auth73", { region: "us-east-1", service: "bedrock-agentcore" }),
+  mockPost("AUTH-73", "auth73", "faults", `setup: auth73 redirects every request to auth73b with ${AUTH73_SECRET} in the query`, { faults: { redirect_to: `${CHAOS}/s/auth73b/mcp?token=${AUTH73_SECRET}` } }),
+  createExpect("AUTH-73", "a per-call client is created, but its discovery meets the redirect", sigv4Client("auth73-p", "auth73p", "auth73", { region: "us-east-1" }), [A.status(200)]),
+  getClient("AUTH-73", "auth73-p", "its health is unstable with the fixed redirect refusal and no URL", [clientState("unstable"), lastFailureIs("failed to verify MCP connection: failed to initialize MCP connection for verification: transport error: failed to send request: failed to send request: " + AUTH73_REDIRECT), A.custom("the response never names the redirect target", [
+    `pm.expect(pm.response.text()).to.not.include(${lit(AUTH73_SECRET)});`,
+    "pm.expect(pm.response.text()).to.not.include('/s/auth73b/');",
+  ])]),
+  deleteClient("AUTH-73", "auth73-p"),
+  request("AUTH-73", "a persistent client's create fails with the fixed redirect refusal and no URL", "POST", "/api/mcp/client", { body: sigv4Client("auth73-s", "auth73s", "auth73", { region: "us-east-1" }, { needs_session_stickiness: true }), asserts: [A.status(400), A.msgEquals("Failed to connect MCP client: failed to initialize MCP client: transport error: failed to send request: failed to send request: " + AUTH73_REDIRECT), A.msgNotContains(AUTH73_SECRET), A.msgNotContains("/s/auth73b/")] }),
+  request("AUTH-73", "no client auth73-s was created", "GET", "/api/mcp/clients?server=auth73-s", { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] }),
+  request("AUTH-73", "an SSE client's create fails on the stream's redirect with the fixed refusal and no URL", "POST", "/api/mcp/client", { body: sseClient("auth73-sse", "auth73sse", "auth73", { connection_string: `${CHAOS}/s/auth73/sse?marker=${AUTH73_MARKER}`, auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1" }, tools_to_execute: ["*"] }), asserts: [A.status(400), A.msgEquals("Failed to connect MCP client: failed to start MCP client transport: failed to connect to SSE stream: " + AUTH73_REDIRECT), A.msgNotContains(AUTH73_SECRET), A.msgNotContains(AUTH73_MARKER), A.msgNotContains("/s/auth73b/")] }),
+  request("AUTH-73", "no client auth73-sse was created", "GET", "/api/mcp/clients?server=auth73-sse", { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] }),
+  ...freshServer("AUTH-73", "auth73o", ["echo_tool"]),
+  sigv4Auth("AUTH-73", "auth73o", { region: "us-east-1", service: "execute-api" }),
+  mockPost("AUTH-73", "auth73o", "routes/add", `setup: auth73o answers GET /pets/7 with a 307 to auth73b with ${AUTH73_SECRET} in the query`, { route: { method: "GET", path: "/pets/7", status: 307, headers: { Location: `${CHAOS}/s/auth73b/rest/pets/7?token=${AUTH73_SECRET}` } } }),
+  createExpect("AUTH-73", "setup: create an aws_sigv4 OpenAPI client on auth73o's REST surface", oasClient("auth73-o", "auth73o", "auth73o", { auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1", service: "execute-api" } }), [A.status(200)]),
+  execArgs("AUTH-73", "an OpenAPI call answered with a redirect fails with the fixed refusal and no URL", "auth73o-getPetById", { petId: "7" }, [A.status(200), A.custom("the tool result is an error with the fixed refusal alone", [
+    "var b = pm.response.json();",
+    "pm.expect(b.is_error, 'body: ' + pm.response.text()).to.equal(true);",
+    `pm.expect(b.content, 'body: ' + pm.response.text()).to.equal(${lit("request to upstream failed: " + AUTH73_REDIRECT)});`,
+    "pm.expect(b.content).to.not.include('/pets/7');",
+    `pm.expect(b.content).to.not.include(${lit(AUTH73_SECRET)});`,
+    "pm.expect(b.content).to.not.include('/s/auth73b/');",
+  ])]),
+  deleteClient("AUTH-73", "auth73-o"),
+  mockGet("AUTH-73", "auth73b", "the redirect was never followed: auth73b received no MCP request and no REST call", [A.custom("counters.requests is 0", ["pm.expect(pm.response.json().counters.requests, 'body: ' + pm.response.text()).to.equal(0);"]), noRestCalls()]),
+  mockPost("AUTH-73", "auth73", "faults/clear", "teardown: auth73 stops redirecting", {}),
+]);
+
+const AUTH74 = folder("AUTH-74 aws_sigv4 retries a transient credential-fetch failure and recovers", "Setup: the fake AWS account reset; its Pod Identity endpoint answers the next 9 credential fetches 500, every fetch the first connect attempt makes (three signed requests, each retried three times by the AWS SDK); a fleet server auth74 (echo_tool) accepting only SigV4 for ap-south-1/bedrock-agentcore; a persistent aws_sigv4 client on it for ap-south-1, a region no other test signs for, so no credentials are cached.", [
+  awsReset("AUTH-74"),
+  ...freshServer("AUTH-74", "auth74", ["echo_tool"]),
+  sigv4Auth("AUTH-74", "auth74", { region: "ap-south-1", service: "bedrock-agentcore" }),
+  request("AUTH-74", "setup: the Pod Identity endpoint answers the next 9 credential fetches 500", "POST", "/aws/fail-credentials", { base: CHAOS, noAuth: true, body: { count: 9 }, asserts: [A.status(200)] }),
+  createExpect("AUTH-74", "create a persistent client while credentials fail: the connect retries and then connects", sigv4Client("auth74-s", "auth74s", "auth74", { region: "ap-south-1" }, { needs_session_stickiness: true }), [A.status(200)]),
+  awsState("AUTH-74", "the 9 failed fetches came first, then fetches succeeded", [A.custom("credential_failures is 9 and credential_fetches is at least 10", [
+    "var b = pm.response.json();",
+    "pm.expect(b.credential_failures, 'body: ' + pm.response.text()).to.equal(9);",
+    "pm.expect(b.credential_fetches, 'body: ' + pm.response.text()).to.be.at.least(10);",
+  ])]),
+  execTool("AUTH-74", "execute auth74s-echo_tool with the recovered credentials", "auth74s-echo_tool", [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  mockGet("AUTH-74", "auth74", "the call reached the server as the pod, every request signed for ap-south-1", [callsIs("echo_tool", 1), identityCalls("pod", 1), sigv4Verified("AKIDCHAOSPOD", "ap-south-1", "bedrock-agentcore"), A.custom("a signed POST carried the tools/call", [
+    "var log = (pm.response.json().sigv4 || {}).log || [];",
+    "pm.expect(log.filter(function (e) { return e.method === 'POST' && e.result === 'ok'; }).length, JSON.stringify(log)).to.be.above(1);",
+  ])]),
+  deleteClient("AUTH-74", "auth74-s"),
+  awsReset("AUTH-74"),
+]);
+
+// sigv4Readback checks a client's stored aws_sigv4 block reads back with region and, when given, service.
+const sigv4Readback = (region, service) => A.custom(`aws_sigv4 reads back with region ${region}${service ? ` and service ${service}` : ""}`, [
+  "var c = pm.response.json().clients[0].config;",
+  "pm.expect(c.auth_type, 'body: ' + pm.response.text()).to.equal('aws_sigv4');",
+  `pm.expect(c.aws_sigv4.region.value, 'body: ' + pm.response.text()).to.equal(${lit(region)});`,
+  ...(service ? [`pm.expect(c.aws_sigv4.service, 'body: ' + pm.response.text()).to.equal(${lit(service)});`] : []),
+]);
+const AUTH75 = folder("AUTH-75 aws_sigv4 clients declared in config.json", "Setup: config.json declares three aws_sigv4 clients signing for us-west-1, a region no other test signs for, with tools_to_execute [] so no other test sees their tools: auth75-h (http, per-call) and auth75-s (sse) on fleet server auth75, and auth75-o (openapi, document from the spec_file auth75-pets.json, service execute-api) on auth75o's REST surface. The fleet seeds auth75 and auth75o with SigV4 for us-west-1 already on, so the clients connect signed from boot. The test reads each block back, widens each client to every tool, calls through it and deletes the three. A reload of config.json is a restart, which this harness (one Bifrost per run) cannot do.", [
+  mockPost("AUTH-75", "auth75", "counters/reset", "setup: reset auth75's counters and SigV4 log", {}),
+  mockPost("AUTH-75", "auth75o", "counters/reset", "setup: reset auth75o's counters and SigV4 log", {}),
+  getClient("AUTH-75", "auth75-h", "the http client's aws_sigv4 block from config.json reads back", [sigv4Readback("us-west-1")]),
+  getClient("AUTH-75", "auth75-s", "the SSE client is healthy from boot, and its aws_sigv4 block from config.json reads back", [clientState("healthy"), sigv4Readback("us-west-1")], { pre: waitForClient("auth75-s", "c.state === 'healthy'", 160) }),
+  getClient("AUTH-75", "auth75-o", "the OpenAPI client's aws_sigv4 block from config.json reads back", [sigv4Readback("us-west-1", "execute-api")]),
+  clientPut("AUTH-75", "setup: auth75-h exposes every tool", "auth75-h", { tools_to_execute: ["*"] }, [A.status(200)]),
+  clientPut("AUTH-75", "setup: auth75-s exposes every tool", "auth75-s", { tools_to_execute: ["*"] }, [A.status(200)]),
+  clientPut("AUTH-75", "setup: auth75-o exposes every tool", "auth75-o", { tools_to_execute: ["*"] }, [A.status(200)]),
+  execTool("AUTH-75", "execute auth75h-echo_tool: the per-call connection is signed", "auth75h-echo_tool", [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  getClient("AUTH-75", "auth75-s", "the SSE client is healthy after the edit", [clientState("healthy")], { pre: waitForClient("auth75-s", "c.state === 'healthy'", 160) }),
+  execTool("AUTH-75", "execute auth75s-echo_tool over SSE", "auth75s-echo_tool", [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  mockGet("AUTH-75", "auth75", "both clients' calls ran as the pod, every request signed for us-west-1/bedrock-agentcore", [callsIs("echo_tool", 2), identityCalls("pod", 2), sigv4Verified("AKIDCHAOSPOD", "us-west-1", "bedrock-agentcore")]),
+  execArgs("AUTH-75", "execute getPetById: the API call is signed", "auth75o-getPetById", { petId: "7" }, [A.status(200), toolContent(echoOf("GET", "/pets/7", "", ""))]),
+  mockGet("AUTH-75", "auth75o", "the API call was verified for us-west-1/execute-api", [sigv4Verified("AKIDCHAOSPOD", "us-west-1", "execute-api")]),
+  // Later sections share this Bifrost, and an anonymous tools/list there must not see these clients' tools.
+  deleteClient("AUTH-75", "auth75-h"), deleteClient("AUTH-75", "auth75-s"), deleteClient("AUTH-75", "auth75-o"),
+  request("AUTH-75", "teardown: no auth75 client is left", "GET", "/api/mcp/clients?search=auth75", { asserts: [A.status(200), A.custom("no client named auth75* is returned", ["pm.expect((pm.response.json().clients || []).filter(function (c) { return /^auth75/.test(c.config.client_id); }), 'body: ' + pm.response.text()).to.eql([]);"])] }),
+]);
+
+const awsFailCredentials = (id, count) => request(id, `setup: the Pod Identity endpoint answers the next ${count} credential fetches 500`, "POST", "/aws/fail-credentials", { base: CHAOS, noAuth: true, body: { count }, asserts: [A.status(200)] });
+const awsShortLife = (id) => request(id, "setup: the Pod Identity endpoint issues credentials that last 1 second, so every signed request fetches again", "POST", "/aws/credential-life", { base: CHAOS, noAuth: true, body: { seconds: 1 }, asserts: [A.status(200)] });
+const credentialFailures = (n) => A.custom(`credential_failures is ${n}`, [`pm.expect(pm.response.json().credential_failures, 'body: ' + pm.response.text()).to.equal(${n});`]);
+// AUTH76_STEPS runs one connected client through a tool call whose credential fetch fails once
+// (three fetches, the AWS SDK's attempts for one) and recovers, then one that keeps failing.
+// before is credential_failures when the steps start, failure the exact error the failing call answers.
+const AUTH76_STEPS = (client, tool, label, before, failure) => [
+  mockPost("AUTH-76", "auth76", "counters/reset", "setup: reset auth76's counters", {}),
+  awsFailCredentials("AUTH-76", 3),
+  execTool("AUTH-76", `${label}: a tool call whose credential fetch fails once is retried before anything is sent, and succeeds`, tool, [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  awsState("AUTH-76", `${label}: the three failed fetches were spent, and later fetches succeeded`, [credentialFailures(before + 3)]),
+  mockGet("AUTH-76", "auth76", `${label}: the tool call reached the server once, signed by the pod`, [callsIs("echo_tool", 1), identityCalls("pod", 1)]),
+  getClient("AUTH-76", client, `${label}: the client is still healthy`, [clientState("healthy")]),
+  awsFailCredentials("AUTH-76", 9),
+  execTool("AUTH-76", `${label}: a tool call whose credential fetch keeps failing fails with the fixed reason`, tool, [A.status(400), A.msgEquals(failure)]),
+  awsState("AUTH-76", `${label}: the failing call spent its nine fetches`, [credentialFailures(before + 12)]),
+  mockGet("AUTH-76", "auth76", `${label}: the failing call never reached the server`, [callsIs("echo_tool", 1)]),
+];
+const AUTH76 = folder("AUTH-76 aws_sigv4 credential fetch failing during a tool call", "Setup: a fleet server auth76 (echo_tool) accepting only SigV4 for eu-central-1/bedrock-agentcore, a region no other test signs for; a persistent HTTP and an SSE aws_sigv4 client on it. The fake AWS account issues credentials that last 1 second, so every signed request fetches credentials, and its Pod Identity endpoint fails a set number of fetches after the clients connect. Per-call clients fetch credentials while they connect, which AUTH-74 covers, so they are not driven here.", [
+  awsReset("AUTH-76"),
+  ...freshServer("AUTH-76", "auth76", ["echo_tool"]),
+  sigv4Auth("AUTH-76", "auth76", { region: "eu-central-1", service: "bedrock-agentcore" }),
+  awsShortLife("AUTH-76"),
+  createExpect("AUTH-76", "setup: create a persistent HTTP client", sigv4Client("auth76-s", "auth76s", "auth76", { region: "eu-central-1" }, { needs_session_stickiness: true }), [A.status(200)]),
+  createExpect("AUTH-76", "setup: create an SSE client", sseClient("auth76-e", "auth76e", "auth76", { auth_type: "aws_sigv4", aws_sigv4: { region: "eu-central-1" }, tools_to_execute: ["*"] }), [A.status(200)]),
+  ...AUTH76_STEPS("auth76-s", "auth76s-echo_tool", "HTTP", 0, "MCP tool call failed for auth76s-echo_tool: transport error: failed to send request: failed to send request: aws_sigv4: could not get AWS credentials for region eu-central-1 (ServiceUnavailable): mcp tool call failed"),
+  ...AUTH76_STEPS("auth76-e", "auth76e-echo_tool", "SSE", 12, "MCP tool call failed for auth76e-echo_tool: transport error: failed to send request: aws_sigv4: could not get AWS credentials for region eu-central-1 (ServiceUnavailable): mcp tool call failed"),
+  awsReset("AUTH-76"),
+  deleteClient("AUTH-76", "auth76-s"), deleteClient("AUTH-76", "auth76-e"),
 ]);
 
 // AUTH70_CFG is a pre-registered client's oauth_config on auth70 with the given authorize_url, so only that URL varies.
@@ -14035,9 +14363,10 @@ const WMG11 = folder("WMG-11 By default Warp offers reads only, and a write it n
 // WMG-12 pins the behaviour until then.
 const WMG_COUPLED = [WMG01, WMG02, WMG03, WMG04, WMG05, WMG06, WMG07, WMG08, WMG09, WMG10, WMG11];
 
-// WMG12_REFUSAL is the tool result Warp's loop hands back for a tool name it does not offer, byte for byte. Its inner
-// quotes are not escaped, so it is compared as text rather than parsed.
-const WMG12_REFUSAL = '{"error":"no tool named "createVirtualKey" is available"}';
+// WMG12_MESSAGE is the error Warp's loop hands back for a tool name it does not offer, and WMG12_REFUSAL that tool
+// result byte for byte: a JSON object whose error is the message, its inner quotes escaped.
+const WMG12_MESSAGE = 'no tool named "createVirtualKey" is available';
+const WMG12_REFUSAL = JSON.stringify({ error: WMG12_MESSAGE });
 // WMG12_REPLY is the scripted model's answer. A reply that rests on no tool data gets one nudge from the loop asking it
 // to reply again, so the model answers twice and the turn makes three model requests.
 const WMG12_REPLY = "I can't create virtual keys.";
@@ -14087,6 +14416,8 @@ const WMG12 = folder("WMG-12 Warp without the Bifrost MCP offers no management t
       "  pm.expect(outs.length, 'request ' + (i + 1) + ' function_call_output items: ' + JSON.stringify(outs)).to.equal(1);",
       "  pm.expect(outs[0].call_id, 'request ' + (i + 1) + ' call_id').to.equal('w1');",
       `  pm.expect(outs[0].output, 'request ' + (i + 1) + ' output').to.equal(${lit(WMG12_REFUSAL)});`,
+      "  var parsed; try { parsed = JSON.parse(outs[0].output); } catch (e) { pm.expect.fail('request ' + (i + 1) + ' output is not valid JSON: ' + outs[0].output); }",
+      `  pm.expect(parsed.error, 'request ' + (i + 1) + ' parsed error').to.equal(${lit(WMG12_MESSAGE)});`,
       "});"]),
   ]),
   keysNamed("WMG-12", "nothing was written", "wmg12-key", 0),
@@ -14391,7 +14722,7 @@ const NET10 = folder("NET-10 Hosts the proxy's policy blocks", `Setup: ${NET_TEX
 // NET-11 reaches the fleet as https://chaos.proxy.test; the proxy decrypts the tunnel and relays plain http.
 const PROXIED_TLS = "https://{{net_proxied_host}}";
 const tlsClient = (clientId, name, server, over = {}) => ({ client_id: clientId, name, connection_type: "http", connection_string: `${PROXIED_TLS}/s/${server}/mcp`, auth_type: "none", tools_to_execute: ["*"], ...over });
-const NET11 = folder("NET-11 A TLS-inspecting proxy", `Setup: ${NET_TEXT}; the mock proxy decrypts CONNECT tunnels with certificates from its own CA; fleet server net11 reached as https://chaos.proxy.test. First the proxy's CA is set as proxy_config.ca_cert_pem, then not at all, then only as the client's tls_config.ca_cert_pem; last an OAuth client over https with the proxy CA set.`, [
+const NET11 = folder("NET-11 A TLS-inspecting proxy", `Setup: ${NET_TEXT}; the mock proxy decrypts CONNECT tunnels with certificates from its own CA; fleet server net11 reached as https://chaos.proxy.test. First the proxy's CA is set as proxy_config.ca_cert_pem, then not at all, then only as the client's tls_config.ca_cert_pem; then an OAuth client over https with the proxy CA set; last, with mcp_oauth_private_allowlist ["127.0.0.1"] and the fleet TLS listener's certificate as proxy_config.ca_cert_pem, an OAuth client on that listener's loopback URL, which never goes through the proxy.`, [
   netSetup("NET-11"), ...freshServer("NET-11", "net11", ["echo_tool", "add_tool"]), ...asServer("NET-11", "net11o"),
   proxyMode("NET-11", "setup: the mock proxy inspects TLS, log cleared", { intercept: true }),
   proxyOn("NET-11", "setup: global proxy on with the inspecting proxy's CA", { ca_cert_pem: "{{net_proxy_ca_json}}" }),
@@ -14406,11 +14737,25 @@ const NET11 = folder("NET-11 A TLS-inspecting proxy", `Setup: ${NET_TEXT}; the m
   }),
   getClient("NET-11", "net11-c", "the client is healthy with both tools", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool"])], { extraTests: TIMING }),
   proxyOn("NET-11", "global proxy on with the inspecting proxy's CA again", { ca_cert_pem: "{{net_proxy_ca_json}}" }),
-  request("NET-11", "create an OAuth client over https with the proxy CA set globally", "POST", "/api/mcp/client", {
-    body: oauthBody("net11-o", "net11o", "net11o", { connection_string: `${PROXIED_TLS}/s/net11o/mcp` }),
-    asserts: [A.skip(A.status(200)), A.skip(statusIs("pending_oauth")),
-      A.custom("today: discovery refuses the proxy's certificate", ["pm.expect(pm.response.text()).to.include('certificate signed by unknown authority');"])], extraTests: TIMING,
+  createOAuth("NET-11", "create an OAuth client over https with the proxy CA set globally: discovery and registration trust the proxy's CA", oauthBody("net11-o", "net11o", "net11o", { connection_string: `${PROXIED_TLS}/s/net11o/mcp` }), "net11o", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net11-o"),
+    A.custom("authorize_url is the server's own on the proxy-only name, for a registered client", ["pm.expect(pm.response.json().authorize_url, 'body: ' + pm.response.text()).to.match(/^https:\\/\\/chaos\\.proxy\\.test:\\d+\\/s\\/net11o\\/as\\/authorize\\?client_id=dcr-/);"])]),
+  request("NET-11", "setup: read the fleet's TLS listener and its certificate", "GET", "/control", { base: CHAOS, noAuth: true, asserts: [A.status(200), A.custom("the fleet has a TLS listener", [
+    "pm.expect(pm.response.json().tls_url, 'body: ' + pm.response.text()).to.match(/^https:\\/\\/127\\.0\\.0\\.1:/);",
+  ])], extraTests: [
+    "var b = pm.response.json();",
+    "pm.collectionVariables.set('net11_tls', b.tls_url);",
+    "pm.collectionVariables.set('net11_tls_ca_json', JSON.stringify(b.tls_cert_pem).slice(1, -1));",
+  ] }),
+  readConfig("NET-11"), putConfig("NET-11", 'setup: mcp_oauth_private_allowlist ["127.0.0.1"]', ["cc.mcp_oauth_private_allowlist = ['127.0.0.1'];"], [A.status(200)]),
+  proxyOn("NET-11", "setup: global proxy on with the fleet TLS listener's certificate as its CA", { ca_cert_pem: "{{net11_tls_ca_json}}" }),
+  request("NET-11", "create an OAuth client on the loopback TLS listener: a direct request gains no trust from the global proxy CA", "POST", "/api/mcp/client", {
+    body: oauthBody("net11-d", "net11d", "net11o", { connection_string: "{{net11_tls}}/s/net11o/mcp" }),
+    asserts: [A.status(400), A.custom("discovery refuses the listener's certificate", [
+      "pm.expect(pm.response.json().error.message, 'body: ' + pm.response.text()).to.match(/^Failed to initiate OAuth flow: .*x509: certificate signed by unknown authority/);",
+    ])], extraTests: TIMING,
   }),
+  restoreConfig("NET-11"),
   deleteClient("NET-11", "net11-g"), deleteClient("NET-11", "net11-n"), deleteClient("NET-11", "net11-c"), ...netTeardown("NET-11"),
 ]);
 
@@ -14474,6 +14819,97 @@ const NET14 = folder("NET-14 A middlebox that cuts idle connections", `Setup: ${
   deleteClient("NET-14", "net14-c"), ...netTeardown("NET-14"),
 ]);
 
+// NET-15's authorization server publishes its registration endpoint on private.proxy.test. The harness starts Bifrost
+// with BIFROST_HARNESS_OAUTH_HOSTS mapping that name to 127.0.0.1 and chaos.proxy.test to no address, so Bifrost's own
+// lookup answers loopback for the one and not found for the other on every machine, while the mock proxy forwards both
+// names to the fleet like every *.proxy.test name.
+const NET15_REG_HOST = "private.proxy.test";
+const NET15_REG = `http://${NET15_REG_HOST}:{{net_chaos_port}}/s/net15/as/register`;
+const net15Forwarded = (n) => `pm.expect(log.filter(function (e) { return e.host === ${lit(NET15_REG_HOST)}; }).length, 'log: ' + JSON.stringify(log)).to.equal(${n});`;
+// net15Denied asserts the complete refusal; the registration URL carries the fleet's port, read at run time.
+const net15Denied = A.custom("the error is the complete refusal of the private registration endpoint", [
+  `var reg = 'http://${NET15_REG_HOST}:' + pm.collectionVariables.get('net_chaos_port') + '/s/net15/as/register';`,
+  `var want = 'Failed to initiate OAuth flow: dynamic client registration failed: registration request failed: Post "' + reg + '": blocked proxied connection: blocked connection to non-public address 127.0.0.1 (host ${NET15_REG_HOST}). Please provide client_id manually';`,
+  "var b = pm.response.json();",
+  "pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.equal(want);",
+]);
+const NET15 = folder("NET-15 A discovered endpoint that resolves to a private address", `Setup: ${NET_TEXT}; fleet server net15 as an OAuth protected resource whose authorization server publishes its registration endpoint as ${NET15_REG}, a name Bifrost resolves to 127.0.0.1 (BIFROST_HARNESS_OAUTH_HOSTS) and the mock proxy forwards to the fleet; OAuth clients created on it by its proxy-only name, first with no mcp_oauth_private_allowlist, then with mcp_oauth_private_allowlist ["${NET15_REG_HOST}"].`, [
+  netSetup("NET-15"), ...asServer("NET-15", "net15", { registration_endpoint: NET15_REG }),
+  readConfig("NET-15"), putConfig("NET-15", "setup: no mcp_oauth_private_allowlist", ["cc.mcp_oauth_private_allowlist = [];"], [A.status(200)]),
+  proxyMode("NET-15", "setup: the mock proxy accepts everything, log cleared"), proxyOn("NET-15", "setup: turn the global proxy on for API traffic"),
+  request("NET-15", "create an OAuth client: the registration POST to a private address is refused before the proxy", "POST", "/api/mcp/client", {
+    body: oauthBody("net15-a", "net15a", "net15", { connection_string: `${PROXIED}/s/net15/mcp` }),
+    asserts: [A.status(400), net15Denied],
+  }),
+  proxyLog("NET-15", "discovery went through the proxy and the registration POST never reached it", [
+    allProxied, logHas("GET", "/oauth-authorization-server|openid-configuration/"), net15Forwarded(0)]),
+  putConfig("NET-15", `setup: mcp_oauth_private_allowlist ["${NET15_REG_HOST}"]`, [`cc.mcp_oauth_private_allowlist = [${lit(NET15_REG_HOST)}];`], [A.status(200)]),
+  proxyMode("NET-15", "setup: log cleared"),
+  createOAuth("NET-15", "create an OAuth client with the name allowlisted: registration goes through the proxy and succeeds", oauthBody("net15-b", "net15b", "net15", { connection_string: `${PROXIED}/s/net15/mcp` }), "net15", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net15-b"),
+    A.custom("authorize_url is the server's own on the proxy-only name, for the registered client", ["pm.expect(pm.response.json().authorize_url, 'body: ' + pm.response.text()).to.match(/^http:\\/\\/chaos\\.proxy\\.test:\\d+\\/s\\/net15\\/as\\/authorize\\?client_id=dcr-/);"])]),
+  proxyLog("NET-15", "the allowlisted registration POST was forwarded through the proxy and registered", [logHas("POST", "/^\\/s\\/net15\\/as\\/register$/", 201), net15Forwarded(1)]),
+  restoreConfig("NET-15"), ...netTeardown("NET-15"),
+]);
+
+// NET-16 reaches its server on 203.0.113.10, a public documentation address the mock proxy is told to forward to the
+// fleet: Bifrost's create gate requires a target that resolves to a public address when the caller passed no credential
+// check, and an IP literal needs no DNS. The authorization server publishes its registration endpoint on chaos.proxy.test,
+// which BIFROST_HARNESS_OAUTH_HOSTS makes unresolvable for Bifrost while the mock proxy forwards it.
+const NET16_PUBLIC = "203.0.113.10";
+const NET16_CONN = `http://${NET16_PUBLIC}:{{net_chaos_port}}/s/net16/mcp`;
+const NET16_REG = "http://chaos.proxy.test:{{net_chaos_port}}/s/net16/as/register";
+const net16Registered = (n) => `pm.expect(log.filter(function (e) { return e.method === 'POST' && /\\/s\\/net16\\/as\\/register$/.test(e.path); }).length, 'log: ' + JSON.stringify(log)).to.equal(${n});`;
+const NET16 = folder("NET-16 OAuth requests of a client created without a credential", `Setup: ${NET_TEXT}; the mock proxy also forwards ${NET16_PUBLIC} to the fleet; fleet server net16 as an OAuth protected resource reached as ${NET16_CONN}, whose authorization server publishes its registration endpoint as ${NET16_REG}, a name Bifrost cannot resolve (BIFROST_HARNESS_OAUTH_HOSTS). First /api/mcp/client is in whitelisted_routes, so the create carries no credential and its client may reach public destinations only; then the same create with admin credentials.`, [
+  netSetup("NET-16"), ...asServer("NET-16", "net16", { registration_endpoint: NET16_REG }),
+  proxyMode("NET-16", `setup: the mock proxy also forwards ${NET16_PUBLIC}, log cleared`, { forward: [NET16_PUBLIC] }), proxyOn("NET-16", "setup: turn the global proxy on for API traffic"),
+  readConfig("NET-16"), whitelist("NET-16", ["/api/mcp/client"]),
+  unauthReq("NET-16", "create an OAuth client without a credential: the registration endpoint Bifrost cannot resolve is refused before the proxy", "POST", "/api/mcp/client", oauthBody("net16-a", "net16a", "net16", { connection_string: NET16_CONN }), [A.status(400), A.custom("the error is the complete refusal of the unresolvable registration endpoint", [
+    "var reg = 'http://chaos.proxy.test:' + pm.collectionVariables.get('net_chaos_port') + '/s/net16/as/register';",
+    "var want = 'Failed to initiate OAuth flow: dynamic client registration failed: registration request failed: Post \"' + reg + '\": blocked proxied connection: DNS lookup failed: lookup chaos.proxy.test: no such host. Please provide client_id manually';",
+    "pm.expect(pm.response.json().error.message, 'body: ' + pm.response.text()).to.equal(want);",
+  ])]),
+  proxyLog("NET-16", "discovery went through the proxy and the registration POST never reached it", [
+    `pm.expect(log.filter(function (e) { return e.host === ${lit(NET16_PUBLIC)} && e.method === 'GET'; }).length, 'log: ' + JSON.stringify(log)).to.be.at.least(1);`, net16Registered(0)]),
+  restoreConfig("NET-16"),
+  proxyMode("NET-16", "setup: log cleared", { forward: [NET16_PUBLIC] }),
+  createOAuth("NET-16", "the same create with admin credentials: the name is left to the proxy and registration succeeds", oauthBody("net16-b", "net16b", "net16", { connection_string: NET16_CONN }), "net16", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net16-b")]),
+  proxyLog("NET-16", "the admin's registration POST was forwarded through the proxy and registered", [logHas("POST", "/\\/s\\/net16\\/as\\/register$/", 201), net16Registered(1)]),
+  ...netTeardown("NET-16"),
+]);
+
+// NET-17 reaches the mock's proxy over TLS: its port also speaks TLS with a certificate for localhost from the proxy's
+// CA, so https://localhost:<proxy port> names the same proxy. With refuse_connect it answers CONNECT with 403, as a proxy
+// that only forwards plain http does.
+const net17NoConnect = "pm.expect(log.filter(function (e) { return e.method === 'CONNECT'; }).length, 'log: ' + JSON.stringify(log)).to.equal(0);";
+const NET17 = folder("NET-17 Plain http OAuth through an https proxy that refuses CONNECT", `Setup: ${NET_TEXT.replace("type http", "type http, URL https://localhost:<proxy port>, the proxy's CA as ca_cert_pem")}; the mock proxy refuses CONNECT; fleet server net17 as an OAuth protected resource reached as ${PROXIED}/s/net17/mcp; an OAuth client net17-c on it, consent as id1. Then the proxy inspects TLS instead and an OAuth client net17-t is created on ${PROXIED_TLS}/s/net17/mcp.`, [
+  netSetup("NET-17"), ...asServer("NET-17", "net17"),
+  request("NET-17", "setup: name the mock's proxy over TLS", "GET", "/control", { base: CHAOS, noAuth: true, asserts: [A.status(200)], extraTests: [
+    "pm.collectionVariables.set('net_proxy_tls_url', pm.response.json().proxy.url.replace(/^http:\\/\\/127\\.0\\.0\\.1:/, 'https://localhost:'));",
+  ] }),
+  proxyMode("NET-17", "setup: the mock proxy refuses CONNECT, log cleared", { refuse_connect: true }),
+  proxyOn("NET-17", "setup: global proxy on as https://localhost:<proxy port> with the proxy's CA", { url: "{{net_proxy_tls_url}}", ca_cert_pem: "{{net_proxy_ca_json}}" }),
+  createOAuth("NET-17", "create the OAuth client on plain http: discovery and registration are forwarded, not tunnelled", oauthBody("net17-c", "net17", "net17", { connection_string: `${PROXIED}/s/net17/mcp` }), "net17", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net17-c"),
+    A.custom("authorize_url is the server's own on the proxy-only name, for a registered client", ["pm.expect(pm.response.json().authorize_url, 'body: ' + pm.response.text()).to.match(/^http:\\/\\/chaos\\.proxy\\.test:\\d+\\/s\\/net17\\/as\\/authorize\\?client_id=dcr-/);"])]),
+  request("NET-17", "consent as id1", "GET", "", {
+    base: "{{net17_au_local}}&login_hint=id1", noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Host", value: PROXIED_HOST }],
+    pre: ["pm.collectionVariables.set('net17_au_local', pm.collectionVariables.get('net17_au').replace(/^https?:\\/\\/[^/]+/, pm.variables.get('chaos_url')));"],
+    asserts: [A.status(302)], extraTests: ["pm.collectionVariables.set('net17_cb', pm.response.headers.get('Location'));"],
+  }),
+  followCallback("NET-17", "follow the callback: the code exchange is forwarded too", "net17", callbackSuccess()),
+  proxyLog("NET-17", "discovery, registration and the code exchange reached the proxy in absolute form and none as CONNECT", [allProxied, net17NoConnect,
+    logHas("GET", "/^\\/\\.well-known\\/oauth-protected-resource/"), logHas("GET", "/oauth-authorization-server|openid-configuration/"),
+    logHas("POST", "/^\\/s\\/net17\\/as\\/register$/", 201), logHas("POST", "/^\\/s\\/net17\\/as\\/token$/")]),
+  proxyMode("NET-17", "setup: the mock proxy inspects TLS instead, log cleared", { intercept: true }),
+  createOAuth("NET-17", "create an OAuth client on https: its requests are tunnelled with CONNECT", oauthBody("net17-t", "net17t", "net17", { connection_string: `${PROXIED_TLS}/s/net17/mcp` }), "net17t", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net17-t")]),
+  proxyLog("NET-17", "the https OAuth requests went through CONNECT tunnels", [allProxied,
+    "pm.expect(log.filter(function (e) { return e.method === 'CONNECT' && e.status === 200; }).length, 'log: ' + JSON.stringify(log)).to.be.at.least(1);"]),
+  ...netTeardown("NET-17"),
+]);
+
 const collection = {
   info: {
     _postman_id: "bifrost-mcp-harness",
@@ -14487,8 +14923,8 @@ const collection = {
     { key: "admin_auth_header", value: "" },
   ],
   item: [
-    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70]),
+    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
@@ -14502,7 +14938,7 @@ const collection = {
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
     section("WMG Warp and the Bifrost MCP", "Warp while it is not coupled to the Bifrost MCP: it offers no management tool and runs no write, whatever its settings allow. The coupled cases (WMG_COUPLED) return here when it is.", [WMG12]),
-    section("NET Network paths", "Bifrost on a restricted network: MCP and OAuth traffic through an outbound proxy, no_proxy, a proxy that is down or asks for credentials, which proxy setting covers MCP, and what firewalls do: dropped traffic, a proxy's block policy, TLS inspection, an upstream that cannot reach Bifrost, a client document host that refuses or hangs, and idle cuts.", [NET01, NET02, NET03, NET04, NET05, NET06, NET07, NET08, NET09, NET10, NET11, NET12, NET13, NET14]),
+    section("NET Network paths", "Bifrost on a restricted network: MCP and OAuth traffic through an outbound proxy, no_proxy, a proxy that is down or asks for credentials, which proxy setting covers MCP, and what firewalls do: dropped traffic, a proxy's block policy, TLS inspection, an upstream that cannot reach Bifrost, a client document host that refuses or hangs, idle cuts, a discovered endpoint that resolves to a private address, the OAuth requests of a client created without a credential, and plain http OAuth through an https proxy that refuses CONNECT.", [NET01, NET02, NET03, NET04, NET05, NET06, NET07, NET08, NET09, NET10, NET11, NET12, NET13, NET14, NET15, NET16, NET17]),
   ],
 };
 

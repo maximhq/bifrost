@@ -1358,6 +1358,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	for _, problem := range unresolvedInjectedTools(config.boot.providers, config.boot.mcpClientExists) {
 		logger.Warn("%s; requests to this provider are sent without it until the client exists", problem)
 	}
+	for _, line := range bedrockKeysRefusingCallerBuckets(config.boot.providers, config.boot.providerKeys) {
+		logger.Warn("%s", line)
+	}
 	// 7. Webhook endpoints
 	loadWebhooksConfig(ctx, config, &configData)
 	// 7a. Relays (before governance, whose virtual keys may grant them)
@@ -2753,13 +2756,12 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 		// the source of truth, by declared client_id (syncMCPConfigFromFile).
 		storedByName := map[string]*schemas.MCPClientConfig{}
 		storedByID := map[string]*schemas.MCPClientConfig{}
-		if storedClients, err := config.ConfigStore.GetMCPClientConfigs(ctx); err == nil {
-			for _, stored := range storedClients {
-				if stored != nil {
-					storedByName[stored.Name] = stored
-					if stored.ID != "" {
-						storedByID[stored.ID] = stored
-					}
+		if rows, err := config.ConfigStore.GetMCPClients(ctx); err == nil {
+			for i := range rows {
+				stored := configstore.MCPClientConfigFromTable(&rows[i])
+				storedByName[stored.Name] = &stored
+				if stored.ID != "" {
+					storedByID[stored.ID] = &stored
 				}
 			}
 		}
@@ -2780,6 +2782,8 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 				continue
 			}
 			c.AuthType = authType
+			// Lowercased here so the runtime and the store hold the keys the API would save.
+			c.PerUserHeaderKeys = mcputils.CanonicalizeHeaderKeys(c.PerUserHeaderKeys)
 			// The token endpoint is discovered and stored the same way the API does
 			// on save; a client whose endpoint cannot be resolved is skipped. A stored
 			// client keeps its auth type, connection string, public-only rule, and its
@@ -2875,8 +2879,14 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 			logger.Warn("failed to get MCP config from store: %v", err)
 		} else if tableMCPConfig != nil {
 			config.MCPConfig = tableMCPConfig
-			if stored, err = config.ConfigStore.GetMCPClientConfigs(ctx); err != nil {
+			if rows, err := config.ConfigStore.GetMCPClients(ctx); err != nil {
 				logger.Warn("failed to get MCP clients from store: %v", err)
+			} else {
+				stored = make([]*schemas.MCPClientConfig, 0, len(rows))
+				for i := range rows {
+					client := configstore.MCPClientConfigFromTable(&rows[i])
+					stored = append(stored, &client)
+				}
 			}
 		}
 	}
@@ -2973,11 +2983,12 @@ func pinnedPerUserDiscoveryError(fileClient, existing *schemas.MCPClientConfig) 
 // runtime):
 //   - OauthConfigID links the oauth_configs row (token / provider config)
 //     created by the admin's browser flow.
-//   - DiscoveredTools is populated by the
-//     one-time admin verification for per-user auth types.
 //   - PendingOAuthConfig stays whatever the store holds: the stash declared
 //     at creation while verification is pending, nil once the OAuth callback
 //     has cleared it.
+//
+// What the client discovered needs no carrying: the row update leaves the
+// discovery columns alone when the row it is given carries none.
 //
 // The returned list names the immutable fields whose file values differ from
 // the stored ones, for the caller's advisory log. authorizedOauth is the
@@ -3059,15 +3070,6 @@ func pinMCPClientImmutableFields(fileClient, existing *schemas.MCPClientConfig) 
 	}
 
 	fileClient.OauthConfigID = existing.OauthConfigID
-	if len(fileClient.DiscoveredTools) == 0 {
-		fileClient.DiscoveredTools = existing.DiscoveredTools
-		fileClient.DiscoveredInstructions = existing.DiscoveredInstructions
-	}
-	if fileClient.DiscoveredResources == nil && fileClient.DiscoveredResourceTemplates == nil && fileClient.DiscoveredPrompts == nil {
-		fileClient.DiscoveredResources = existing.DiscoveredResources
-		fileClient.DiscoveredResourceTemplates = existing.DiscoveredResourceTemplates
-		fileClient.DiscoveredPrompts = existing.DiscoveredPrompts
-	}
 
 	// Not immutable, and an explicit file declaration (true or false) is
 	// honored same as the update API — but an undeclared (nil) file value
@@ -3354,11 +3356,6 @@ func applyMCPClientPinnedStateToRow(row *configstoreTables.TableMCPClient, clien
 	row.ClientCredentials = clientConfig.ClientCredentials
 	row.AWSSigV4 = clientConfig.AWSSigV4
 	row.OauthConfigID = clientConfig.OauthConfigID
-	row.DiscoveredTools = clientConfig.DiscoveredTools
-	row.DiscoveredInstructions = clientConfig.DiscoveredInstructions
-	row.DiscoveredResources = clientConfig.DiscoveredResources
-	row.DiscoveredResourceTemplates = clientConfig.DiscoveredResourceTemplates
-	row.DiscoveredPrompts = clientConfig.DiscoveredPrompts
 	row.PendingOAuthConfig = clientConfig.PendingOAuthConfig
 	row.NeedsSessionStickiness = clientConfig.NeedsSessionStickiness
 	row.RequirePublicTarget = clientConfig.RequirePublicTarget
@@ -3375,17 +3372,15 @@ func mcpClientPerUserDiscoveryOn(c *schemas.MCPClientConfig) bool {
 
 // readBackPerUserDiscoveryChange copies onto client what turning
 // per_user_discovery on or off reset in its stored row (see the store's
-// UpdateMCPClientConfig): the record of its admin step, and the stored tools it
-// no longer has.
+// UpdateMCPClientConfig): the record of its admin step. The runtime drops the
+// discovery the row no longer has when it takes the change.
 func readBackPerUserDiscoveryChange(ctx context.Context, store configstore.ConfigStore, client *schemas.MCPClientConfig) {
-	stored, err := store.GetMCPClientConfigByID(ctx, client.ID)
+	stored, err := store.GetMCPClientByID(ctx, client.ID)
 	if err != nil {
 		logger.Warn("failed to read back MCP client %q after per_user_discovery changed: %v", client.Name, err)
 		return
 	}
-	client.PendingVerification = stored.PendingVerification
-	client.DiscoveredTools = stored.DiscoveredTools
-	client.DiscoveredInstructions = stored.DiscoveredInstructions
+	client.PendingVerification = stored.AwaitsAdminVerification()
 }
 
 // mcpClientStartsPendingVerification reports whether a client declared in
@@ -3465,9 +3460,9 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 					noteConfigFileApplied("mcp_client", newClientConfig.Name)
 					newClientConfig.ID = existingClientConfig.ID
 					// Pin immutable fields to their stored values and carry
-					// server-side verification state (authorized OAuth link,
-					// discovered tools) the file cannot express, so a config
-					// edit does not reset a verified client.
+					// server-side verification state (authorized OAuth link)
+					// the file cannot express, so a config edit does not reset
+					// a verified client.
 					authorizedOauth := authorizedOauthRowForComparison(ctx, config.ConfigStore, newClientConfig, existingClientConfig)
 					incompleteRotation := rotateMCPOauthConfigFromFile(ctx, config.ConfigStore, existingClientConfig.Name, newClientConfig.PendingOAuthConfig, authorizedOauth)
 					rotateMCPTokenExchangeConfigFromFile(ctx, config.ConfigStore, existingClientConfig.ID, existingClientConfig.Name, newClientConfig.TokenExchange, existingClientConfig.TokenExchange)
@@ -3572,7 +3567,7 @@ func mcpClientRowWithFilePrices(stored *schemas.MCPClientConfig, filePrices map[
 // createFileMCPClient stores a config.json MCP client. When a node booting at the same time stored it
 // first, the client takes that row's ID and slug, so every node serves it under the same identity.
 func createFileMCPClient(ctx context.Context, store configstore.ConfigStore, client *schemas.MCPClientConfig) {
-	err := store.CreateMCPClientConfig(ctx, client)
+	err := store.CreateMCPClientConfig(ctx, client, nil) // a config.json client carries no discovery
 	if err == nil {
 		return
 	}
@@ -3714,6 +3709,9 @@ func reconcileMCPProtocolCap(field, declared string, stored *string) bool {
 	return true
 }
 
+// mcpClientConfigToTable converts a config.json MCP client into the row the store writes, refusing
+// settings the store cannot hold. The row carries no discovery, so an update written with it keeps
+// the discovery the stored row holds.
 func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreTables.TableMCPClient, error) {
 	if clientConfig == nil {
 		return configstoreTables.TableMCPClient{}, nil
@@ -3776,8 +3774,6 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		ToolPricing:            clientConfig.ToolPricing,
 		AllowByDefault:         clientConfig.AllowByDefault,
 		Disabled:               clientConfig.Disabled,
-		DiscoveredTools:        clientConfig.DiscoveredTools,
-		DiscoveredInstructions: clientConfig.DiscoveredInstructions,
 		PerUserHeaderKeys:      mcputils.CanonicalizeHeaderKeys(clientConfig.PerUserHeaderKeys),
 		TokenExchange:          clientConfig.TokenExchange,
 		ClientCredentials:      clientConfig.ClientCredentials,
@@ -3785,10 +3781,6 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		PendingOAuthConfig:     clientConfig.PendingOAuthConfig,
 		OpenAPIConfig:          clientConfig.OpenAPIConfig,
 		ConfigHash:             clientConfig.ConfigHash,
-
-		DiscoveredResources:         clientConfig.DiscoveredResources,
-		DiscoveredResourceTemplates: clientConfig.DiscoveredResourceTemplates,
-		DiscoveredPrompts:           clientConfig.DiscoveredPrompts,
 	}, nil
 }
 
@@ -3904,9 +3896,9 @@ func syncMCPConfigFromFile(ctx context.Context, config *Config, configData *Conf
 			adds = append(adds, fileClient)
 		} else {
 			// Pin immutable fields to their stored values and carry
-			// server-side verification state (authorized OAuth link,
-			// discovered tools) the file cannot express, so the every-boot
-			// overwrite does not reset a verified client. The advisory log
+			// server-side verification state (authorized OAuth link) the
+			// file cannot express, so the every-boot overwrite does not
+			// reset a verified client. The advisory log
 			// is gated on the stored hash so it fires once per file edit,
 			// not on every boot.
 			fileEdited := existing.ConfigHash != fileHash
@@ -8914,7 +8906,7 @@ func (c *Config) liveProviderKey(provider schemas.ModelProvider, keyID string) (
 
 // refreshRef brings one record a write just changed into the live store through RefreshLiveStore;
 // noun names the record's kind in the error it returns, which is a *SavedNotAppliedError. opts,
-// when given, replace AdminRetry for the read.
+// when given, replace RefreshRetry for the read.
 func (c *Config) refreshRef(ctx context.Context, noun string, ref livestore.Ref, opts ...livestore.RefreshOption) error {
 	if err := RefreshLiveStore(ctx, c.LiveStore, []livestore.Ref{ref}, opts...); err != nil {
 		return fmt.Errorf("failed to refresh %s %s: %w", noun, ref.ID, err)
@@ -8928,7 +8920,7 @@ func (c *Config) liveMCPClient(id string) (*registry.MCPClient, bool) {
 }
 
 // refreshMCPClient re-reads an MCP client's row into the live store; a row that is gone removes it.
-// opts, when given, replace AdminRetry for the read.
+// opts, when given, replace RefreshRetry for the read.
 func (c *Config) refreshMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	return c.refreshRef(ctx, "MCP client", livestore.Ref{Kind: livestore.KindMCPClient, ID: id}, opts...)
 }
@@ -9001,6 +8993,29 @@ func (c *Config) ShouldEnforceVKObjectOwnership() bool {
 // Unset, or any other value, means union.
 func (c *Config) ShouldIntersectEntityAccessProfiles() bool {
 	return c.ClientSettings().EntityAccessProfileMode == configstoreTables.EntityAccessProfileModeIntersect
+}
+
+// SafeguardModels returns the classifier pair the provider names, the client-wide pair, and whether
+// decisions are emulated through Responses (compat.convert_decision_to_responses).
+func (c *Config) SafeguardModels(provider schemas.ModelProvider) (local, global *schemas.SafeguardsClassifier, emulate bool) {
+	if p, ok := c.liveProvider(provider); ok {
+		local = p.Config.SafeguardsClassifier
+	}
+	client := c.ClientSettings()
+	return local, client.SafeguardsClassifier, client.Compat.ConvertDecisionToResponses
+}
+
+// HasSafeguardModels reports whether any provider or the client config names a classifier pair.
+func (c *Config) HasSafeguardModels() bool {
+	if c.ClientSettings().SafeguardsClassifier != nil {
+		return true
+	}
+	found := false
+	c.LiveStore.Collections.Providers.Range(func(p *registry.Provider) bool {
+		found = p.Config.SafeguardsClassifier != nil
+		return !found
+	})
+	return found
 }
 
 // ShouldSendExtraFieldsInHeaders reports client.extra_fields_placement == "headers"; unset means body.
@@ -10780,6 +10795,40 @@ func unresolvedInjectedTools(providers map[schemas.ModelProvider]configstore.Pro
 	return problems
 }
 
+// bedrockKeysRefusingCallerBuckets returns one line per Bedrock provider (or custom provider built
+// on it) naming its keys that list no buckets in batch_s3_config and do not set allow_any_bucket.
+// Such a key refuses every S3 location a virtual-key caller names (file, batch and s3:// media
+// requests), so operators who relied on naming buckets per request learn at boot which keys
+// changed and the two ways to allow them. keys are boot's, held apart from the provider configs.
+// Lines and names are sorted so the boot log is stable.
+func bedrockKeysRefusingCallerBuckets(providers map[schemas.ModelProvider]configstore.ProviderConfig, keys map[schemas.ModelProvider][]schemas.Key) []string {
+	var lines []string
+	for provider, config := range providers {
+		base := provider
+		if config.CustomProviderConfig != nil && config.CustomProviderConfig.BaseProviderType != "" {
+			base = config.CustomProviderConfig.BaseProviderType
+		}
+		if base != schemas.Bedrock {
+			continue
+		}
+		var names []string
+		for _, key := range keys[provider] {
+			if key.BedrockKeyConfig != nil && key.BedrockKeyConfig.BatchS3Config != nil &&
+				(len(key.BedrockKeyConfig.BatchS3Config.Buckets) > 0 || key.BedrockKeyConfig.BatchS3Config.AllowAnyBucket) {
+				continue
+			}
+			names = append(names, strconv.Quote(key.Name))
+		}
+		if len(names) == 0 {
+			continue
+		}
+		sort.Strings(names)
+		lines = append(lines, fmt.Sprintf("provider %s keys %s list no buckets in batch_s3_config: virtual-key requests that name an S3 location with these keys are refused; list the buckets in batch_s3_config.buckets, or set batch_s3_config.allow_any_bucket to accept any bucket", provider, strings.Join(names, ", ")))
+	}
+	sort.Strings(lines)
+	return lines
+}
+
 // ValidateCustomProviderUpdate validates that immutable fields in CustomProviderConfig are not changed during updates
 func ValidateCustomProviderUpdate(newConfig, existingConfig configstore.ProviderConfig, provider schemas.ModelProvider) error {
 	// If neither config has CustomProviderConfig, no validation needed
@@ -11632,4 +11681,147 @@ func grantableAgentNames(ctx context.Context, store configstore.ConfigStore, gra
 		out = append(out, g.AgentName)
 	}
 	return out, nil
+}
+
+// SupportsDecisions reports whether the listed model serves decisions natively,
+// by the rule the provider's Decision call gates on, so the listing neither
+// offers a model the request would reject nor hides one it would serve. A
+// custom provider is gated by its allowed requests alone: every model when it
+// allows decisions on a base that serves them (Typesafe, serving Laya, Nimble,
+// or Clef, OpenAI, exposing /v1/decisions, or vLLM and SGLang, serving
+// /v1/systemone for every loaded model), since its server rejects a
+// model it does not serve. A custom provider on the Gemini base lists only
+// Gemini Decision models, as its Decision gates them, since the same server
+// serves chat models too. Typesafe lists every model, and any other provider
+// a model the datasheet marks supports_decisions, or without a row the
+// provider's name-based fallback (the gpt-6-luna family on OpenAI, a TypeSafe
+// System One model on OpenRouter, a Clef model on Cloudflare, a decider model on
+// Perplexity, a System One model on Ollama, a decision-models/ slug on Baseten,
+// a Gemini Decision model on Gemini, Rune on Fireworks, a Microsoft decision model or the
+// gpt-6-luna family on Azure, which serves it on /openai/v1/decisions). vLLM
+// and SGLang serve decisions for every model they load, so every listed model qualifies.
+// Any other provider hosting gpt-6-luna serves it as a chat model (OpenRouter
+// serves its decisions under its own id, openai/gpt-6-luna-decisions, marked by
+// its datasheet row). A key alias is checked as the model it points at, as the
+// request path checks it; on Azure the alias is the model name and its target a
+// deployment name of the user's choosing, so the alias name is checked too.
+func (c *Config) SupportsDecisions(provider schemas.ModelProvider, model string) bool {
+	if custom := c.customDecisionProviderConfig(provider); custom != nil {
+		return custom.IsOperationAllowed(schemas.DecisionRequest) &&
+			(custom.BaseProviderType == schemas.Typesafe || custom.BaseProviderType == schemas.OpenAI ||
+				custom.BaseProviderType == schemas.VLLM || custom.BaseProviderType == schemas.SGL ||
+				(custom.BaseProviderType == schemas.Gemini && schemas.IsGeminiDecisionModel(c.decisionAliasTarget(provider, model))))
+	}
+	if provider == schemas.Typesafe || provider == schemas.VLLM || provider == schemas.SGL {
+		return true
+	}
+	return nativeDecisionModel(provider, model, c.decisionAliasTarget(provider, model))
+}
+
+// UsesDecisionClassifier checks the model capability. A custom provider or a
+// vLLM server can expose a Decisions route while also hosting ordinary chat models.
+func (c *Config) UsesDecisionClassifier(provider schemas.ModelProvider, listed string) bool {
+	model := c.decisionAliasTarget(provider, listed)
+	base := provider
+	if custom := c.customDecisionProviderConfig(provider); custom != nil {
+		base = custom.BaseProviderType
+		if !custom.IsOperationAllowed(schemas.DecisionRequest) {
+			return false
+		}
+	}
+	if row := schemas.ResolveModelCaps(provider, model).Record(); row != nil && row.SupportsDecisions != nil {
+		return *row.SupportsDecisions
+	}
+	return base == schemas.Typesafe || nativeDecisionModel(base, listed, model)
+}
+
+// SupportsClassifierScore accepts a native Decisions model or a text model for stage 1.
+func (c *Config) SupportsClassifierScore(provider schemas.ModelProvider, listed string) bool {
+	return c.UsesDecisionClassifier(provider, listed) || c.SupportsClassifierText(provider, listed)
+}
+
+func nativeDecisionModel(provider schemas.ModelProvider, listed, model string) bool {
+	var fallback bool
+	switch {
+	case provider == schemas.OpenAI:
+		fallback = schemas.DefaultSupportsDecisions(model)
+	case provider == schemas.Azure:
+		fallback = schemas.IsMicrosoftDecisionModel(listed) || schemas.IsMicrosoftDecisionModel(model) ||
+			schemas.DefaultSupportsDecisions(listed) || schemas.DefaultSupportsDecisions(model)
+	case provider == schemas.OpenRouter:
+		fallback = schemas.IsTypesafeModel(model)
+	case provider == schemas.Cloudflare:
+		fallback = schemas.IsClefModel(model)
+	case provider == schemas.Perplexity:
+		fallback = schemas.IsPerplexityDeciderModel(model)
+	case provider == schemas.Ollama:
+		fallback = schemas.IsOllamaDecisionModel(model)
+	case provider == schemas.Databricks:
+		fallback = schemas.IsDatabricksDecisionModel(model)
+	case provider == schemas.Baseten:
+		fallback = schemas.IsBasetenDecisionModel(model)
+	case provider == schemas.Gemini:
+		fallback = schemas.IsGeminiDecisionModel(model)
+	case provider == schemas.Fireworks:
+		fallback = schemas.IsFireworksDecisionModel(model)
+	}
+	return schemas.ResolveModelCaps(provider, model).SupportsDecisions(fallback)
+}
+
+// customDecisionProviderConfig returns the provider's custom configuration, or nil for
+// a built-in provider or one that is not configured.
+func (c *Config) customDecisionProviderConfig(provider schemas.ModelProvider) *schemas.CustomProviderConfig {
+	p, ok := c.liveProvider(provider)
+	if !ok {
+		return nil
+	}
+	return p.Config.CustomProviderConfig
+}
+
+// decisionAliasTarget returns the model a key alias points at, in the order the
+// request path resolves it (schemas.ResolveCanonicalModel): the alias's
+// ModelName, then its ModelID. A name that is not an alias is returned as is.
+// The listing names key aliases as models, and a capability lookup on the
+// alias itself finds nothing, so it is resolved through the catalog's alias
+// index first, as GetModelCapabilityEntryForModel does for the details listing.
+func (c *Config) decisionAliasTarget(provider schemas.ModelProvider, model string) string {
+	catalog := c.ModelCatalog
+	if catalog == nil {
+		return model
+	}
+	owner, ok := catalog.ResolveAlias(provider, model)
+	if !ok {
+		return model
+	}
+	if name := owner.Config.ModelName; name != nil && *name != "" {
+		return *name
+	}
+	if owner.Config.ModelID != "" {
+		return owner.Config.ModelID
+	}
+	return model
+}
+
+// SupportsClassifierText permits uncatalogued deployments and known conversational models.
+func (c *Config) SupportsClassifierText(provider schemas.ModelProvider, model string) bool {
+	// Classifier prompts are chat requests.
+	if custom := c.customDecisionProviderConfig(provider); custom != nil && !custom.IsOperationAllowed(schemas.ChatCompletionRequest) {
+		return false
+	}
+	if c.UsesDecisionClassifier(provider, model) {
+		return false
+	}
+	if c.ModelCatalog == nil {
+		return true
+	}
+	entry := c.ModelCatalog.GetModelCapabilityEntryForModel(model, provider)
+	if entry == nil {
+		return true
+	}
+	switch entry.Mode {
+	case "", "chat", "responses":
+		return true
+	default:
+		return false
+	}
 }

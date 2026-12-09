@@ -140,10 +140,10 @@ func settingsRef(kind livestore.Kind) livestore.Ref {
 }
 
 // RefreshClientSettings re-reads the client settings record after its row was written, through
-// RefreshLiveStore: AdminRetry unless opts are given (a peer applying a change made elsewhere
-// passes DBLookupRetry). A read that still fails keeps the previous record and returns a
-// *SavedNotAppliedError, and so does a missing row: the client settings row is written at boot and
-// never deleted, so a missing one is a failed read, not a removal.
+// RefreshLiveStore with RefreshRetry unless opts are given. A read that still fails keeps the
+// previous record and returns a *SavedNotAppliedError, and so does a missing row: the client
+// settings row is written at boot and never deleted, so a missing one is a failed read, not a
+// removal (livestore.KeepMissing).
 func (c *Config) RefreshClientSettings(ctx context.Context, opts ...livestore.RefreshOption) error {
 	return c.refreshSettings(ctx, livestore.KindClientSettings, keepMissingRow(opts))
 }
@@ -174,13 +174,14 @@ func (c *Config) RefreshComplexitySettings(ctx context.Context, opts ...livestor
 	return c.refreshSettings(ctx, livestore.KindComplexitySettings, opts)
 }
 
-// keepMissingRow returns opts, AdminRetry when there are none, for a refresh that keeps the record of
-// a row it does not find. Options that wait for the row, as DBLookupRetry's do, still apply.
+// keepMissingRow returns opts, RefreshRetry when there are none, with livestore.KeepMissing, for a
+// refresh that keeps the record of a row it does not find. The retries the options give still run
+// before the row is reported missing.
 func keepMissingRow(opts []livestore.RefreshOption) []livestore.RefreshOption {
 	if len(opts) == 0 {
-		opts = AdminRetry()
+		opts = RefreshRetry()
 	}
-	return append([]livestore.RefreshOption{livestore.RetryMissing(0, 0)}, opts...)
+	return append([]livestore.RefreshOption{livestore.KeepMissing()}, opts...)
 }
 
 // refreshSettings re-reads the record of a settings kind through RefreshLiveStore with opts.
