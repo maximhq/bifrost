@@ -391310,6 +391310,189 @@
           }
         }
       ]
+    },
+    {
+      "name": "450. Bedrock native Converse carries serviceTier (#9535 / PR #10949)",
+      "description": "/bedrock/model/{modelId}/converse and /converse-stream dropped the request's serviceTier: BedrockConverseRequest.ToBifrostResponsesRequest never read the field, so Params.ServiceTier stayed empty and every request reached Bedrock on the default tier, even for a model whose datasheet row lists priority and flex. The Converse response never carried the served tier back either.\n\nProduction path: POST /bedrock/model/{id}/converse(-stream) -> ToBifrostResponsesRequest maps serviceTier.type onto Params.ServiceTier -> ToBedrockResponsesRequest sends it through bedrockServiceTierForModel (the datasheet capability gate shared with /v1/chat/completions and /v1/responses) -> Bedrock Converse. On the way back ToBedrockConverseResponseWithContext echoes Bedrock's own serviceTier.\n\nEach row reads the provider-bound request back from the log (x-bf-store-raw-request-response) because the Converse response cannot show what Bifrost sent. The non-streaming row also checks the echoed serviceTier. The rows rely on the Nova Pro datasheet row listing priority and flex; if that row changes, the gate drops the tier and these rows fail on the raw_request check. Unit tests: TestConverseIngressCarriesServiceTier and TestConverseEgressEchoesServiceTier in core/providers/bedrock/servicetiercapabilities_test.go.",
+      "item": [
+        {
+          "name": "bedrock/us.amazon.nova-pro-v1:0 /bedrock converse: serviceTier priority reaches Bedrock and is echoed - bedrock-converse-service-tier - #9535",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('bedrockConverseServiceTierRequestId', reqId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text() || '';",
+                  "pm.test('converse with serviceTier priority answered', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text.slice(0, 500)).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('the Converse response echoes the tier that served it', function () {",
+                  "  pm.expect(body.serviceTier, 'no serviceTier in the Converse response: ' + text.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(body.serviceTier.type, 'wrong serviceTier echoed: ' + JSON.stringify(body.serviceTier)).to.equal('priority');",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Bounded: thirty reads a second apart.",
+                  "var reqId = pm.variables.get('bedrockConverseServiceTierRequestId');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + encodeURIComponent(reqId), method: 'GET' }, function (err, res) {",
+                  "    var rr = null;",
+                  "    if (!err && res.code === 200) {",
+                  "      rr = (res.json() || {}).raw_request;",
+                  "      if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "    }",
+                  "    if (rr) {",
+                  "      pm.test('the Converse request Bifrost sent carries serviceTier priority', function () {",
+                  "        pm.expect(rr.serviceTier, 'serviceTier was dropped on the way to Bedrock: ' + JSON.stringify(rr).slice(0, 400)).to.be.an('object');",
+                  "        pm.expect(rr.serviceTier.type, 'wrong serviceTier sent: ' + JSON.stringify(rr.serviceTier)).to.equal('priority');",
+                  "        pm.expect(rr, 'OpenAI spelling leaked into Converse: ' + JSON.stringify(rr).slice(0, 400)).to.not.have.property('service_tier');",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('log row carries the provider-bound raw_request', function () { pm.expect.fail('log ' + reqId + ' never carried raw_request: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-store-raw-request-response",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"Reply with exactly: OK\"\n        }\n      ]\n    }\n  ],\n  \"inferenceConfig\": {\n    \"maxTokens\": 16\n  },\n  \"serviceTier\": {\n    \"type\": \"priority\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/us.amazon.nova-pro-v1:0/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "us.amazon.nova-pro-v1:0",
+                "converse"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/us.amazon.nova-pro-v1:0 /bedrock converse-stream: serviceTier flex reaches Bedrock - bedrock-converse-service-tier - #9535",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var reqId = pm.variables.replaceIn('{{$guid}}');",
+                  "pm.variables.set('bedrockConverseStreamServiceTierRequestId', reqId);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: reqId });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text() || '';",
+                  "pm.test('converse-stream with serviceTier flex answered', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text.slice(0, 500)).to.equal(200);",
+                  "  var ct = pm.response.headers.get('content-type') || '';",
+                  "  pm.expect(ct, 'expected vnd.amazon.eventstream, got ' + ct).to.include('vnd.amazon.eventstream');",
+                  "  pm.expect(text, 'stream did not finish with messageStop').to.include('messageStop');",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Bounded: thirty reads a second apart.",
+                  "var reqId = pm.variables.get('bedrockConverseStreamServiceTierRequestId');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + encodeURIComponent(reqId), method: 'GET' }, function (err, res) {",
+                  "    var rr = null;",
+                  "    if (!err && res.code === 200) {",
+                  "      rr = (res.json() || {}).raw_request;",
+                  "      if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "    }",
+                  "    if (rr) {",
+                  "      pm.test('the Converse request Bifrost sent carries serviceTier flex', function () {",
+                  "        pm.expect(rr.serviceTier, 'serviceTier was dropped on the way to Bedrock: ' + JSON.stringify(rr).slice(0, 400)).to.be.an('object');",
+                  "        pm.expect(rr.serviceTier.type, 'wrong serviceTier sent: ' + JSON.stringify(rr.serviceTier)).to.equal('flex');",
+                  "        pm.expect(rr, 'OpenAI spelling leaked into Converse: ' + JSON.stringify(rr).slice(0, 400)).to.not.have.property('service_tier');",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('log row carries the provider-bound raw_request', function () { pm.expect.fail('log ' + reqId + ' never carried raw_request: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-store-raw-request-response",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"Reply with exactly: OK\"\n        }\n      ]\n    }\n  ],\n  \"inferenceConfig\": {\n    \"maxTokens\": 16\n  },\n  \"serviceTier\": {\n    \"type\": \"flex\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/us.amazon.nova-pro-v1:0/converse-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "us.amazon.nova-pro-v1:0",
+                "converse-stream"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
