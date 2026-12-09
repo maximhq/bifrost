@@ -28691,3 +28691,54 @@ func BenchmarkSafeguardNativeScoreEligibility(b *testing.B) {
 		})
 	}
 }
+
+// TestGetMCPHeaderCombinedAllowlist_KeepsNamedHeadersBesideWildcard checks that the combined
+// allowlist holds every header an MCP client names even when another client allows every header,
+// with "*" once.
+func TestGetMCPHeaderCombinedAllowlist_KeepsNamedHeadersBesideWildcard(t *testing.T) {
+	cfg := &Config{MCPConfig: &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{
+		{AllowedExtraHeaders: schemas.WhiteList{"*"}},
+		nil,
+		{AllowedExtraHeaders: schemas.WhiteList{"x-agent-token"}},
+		{AllowedExtraHeaders: schemas.WhiteList{"*"}},
+		{},
+	}}}
+	if got, want := cfg.GetMCPHeaderCombinedAllowlist(), (schemas.WhiteList{"x-agent-token", "*"}); !slices.Equal(got, want) {
+		t.Errorf("combined allowlist = %v, want %v", got, want)
+	}
+	if got := (&Config{}).GetMCPHeaderCombinedAllowlist(); len(got) != 0 {
+		t.Errorf("combined allowlist with no MCP clients = %v, want empty", got)
+	}
+}
+
+// BenchmarkGetMCPHeaderCombinedAllowlist measures the per-request build of the combined allowlist
+// with no MCP clients, clients naming headers, one client allowing every header, and a client
+// allowing every header ahead of clients naming headers.
+func BenchmarkGetMCPHeaderCombinedAllowlist(b *testing.B) {
+	named := func(n int) []*schemas.MCPClientConfig {
+		clients := make([]*schemas.MCPClientConfig, n)
+		for i := range clients {
+			clients[i] = &schemas.MCPClientConfig{AllowedExtraHeaders: schemas.WhiteList{fmt.Sprintf("x-tenant-%d", i), fmt.Sprintf("x-token-%d", i)}}
+		}
+		return clients
+	}
+	wildcard := &schemas.MCPClientConfig{AllowedExtraHeaders: schemas.WhiteList{"*"}}
+	cases := []struct {
+		name    string
+		clients []*schemas.MCPClientConfig
+	}{
+		{"none", nil},
+		{"named", named(10)},
+		{"wildcard", []*schemas.MCPClientConfig{wildcard}},
+		{"wildcard-then-named", append([]*schemas.MCPClientConfig{wildcard}, named(10)...)},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			cfg := &Config{MCPConfig: &schemas.MCPConfig{ClientConfigs: tc.clients}}
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = cfg.GetMCPHeaderCombinedAllowlist()
+			}
+		})
+	}
+}

@@ -8986,7 +8986,8 @@ func (c *Config) SetHeaderMatcher(m *HeaderMatcher) {
 	c.headerMatcher.Store(m)
 }
 
-// GetMCPHeaderCombinedAllowlist returns the combined allowlist for MCP headers across all MCP clients.
+// GetMCPHeaderCombinedAllowlist returns the combined allowlist for MCP headers across all MCP clients:
+// every entry a client lists, and "*" once, last, when any client allows every header.
 // This method acquires a muMCP read lock and is safe for concurrent access from hot paths.
 func (c *Config) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 	c.muMCP.RLock()
@@ -8997,14 +8998,19 @@ func (c *Config) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 	}
 
 	allowlist := schemas.WhiteList{}
+	unrestricted := false
 	for _, mcpClient := range c.MCPConfig.ClientConfigs {
 		if mcpClient == nil {
 			continue
 		}
 		if mcpClient.AllowedExtraHeaders.IsUnrestricted() {
-			return schemas.WhiteList{"*"}
+			unrestricted = true
+			continue
 		}
 		allowlist = append(allowlist, mcpClient.AllowedExtraHeaders...)
+	}
+	if unrestricted {
+		allowlist = append(allowlist, "*")
 	}
 	return allowlist
 }

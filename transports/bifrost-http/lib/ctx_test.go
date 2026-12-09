@@ -41,6 +41,7 @@ type testHandlerStore struct {
 	allowDirectKeys      bool
 	extraFieldsInHeaders bool
 	captureClientIP      bool
+	mcpHeaderAllowlist   schemas.WhiteList
 }
 
 func (s testHandlerStore) GetHeaderMatcher() *HeaderMatcher                      { return s.matcher }
@@ -50,7 +51,7 @@ func (s testHandlerStore) GetAsyncJobExecutor() *logstore.AsyncJobExecutor      
 func (s testHandlerStore) GetAsyncJobResultTTL() int                             { return 0 }
 func (s testHandlerStore) GetKVStore() *kvstore.Store                            { return nil }
 func (s testHandlerStore) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
-	return schemas.WhiteList{}
+	return s.mcpHeaderAllowlist
 }
 func (s testHandlerStore) ShouldAllowPerRequestStorageOverride() bool      { return false }
 func (s testHandlerStore) ShouldAllowPerRequestRawOverride() bool          { return false }
@@ -275,6 +276,91 @@ func TestConvertToBifrostContext_AsyncWebhookHeaderSurvivesStarAllowlist(t *test
 	extraHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
 	if _, ok := extraHeaders["x-bf-async-webhook"]; ok {
 		t.Error("expected reserved x-bf-async-webhook to be consumed, not forwarded as an extra header")
+	}
+}
+
+// TestConvertToBifrostContext_MCPExtraHeadersWithGlobalHeaderFilter pins where a caller's header
+// goes when MCP clients' allowed_extra_headers and the global header filter both apply: a header
+// an MCP client names reaches MCP servers whatever the global filter says and reaches providers
+// only when the global allowlist names it too, and a header only a client's "*" allows goes to
+// MCP servers and through the global filter as any other header does.
+func TestConvertToBifrostContext_MCPExtraHeadersWithGlobalHeaderFilter(t *testing.T) {
+	filter := func(allow, deny []string) *configstoreTables.GlobalHeaderFilterConfig {
+		return &configstoreTables.GlobalHeaderFilterConfig{Allowlist: allow, Denylist: deny}
+	}
+	cases := []struct {
+		name         string
+		filter       *configstoreTables.GlobalHeaderFilterConfig
+		mcpAllowlist schemas.WhiteList
+		wantProvider []string
+		wantMCP      []string
+	}{
+		{"global star, client names the header", filter([]string{"*"}, nil), schemas.WhiteList{"x-agent-token"}, []string{"x-other"}, []string{"x-agent-token"}},
+		{"global star and denylist, client names the header", filter([]string{"*"}, []string{"x-agent-*"}), schemas.WhiteList{"x-agent-token"}, []string{"x-other"}, []string{"x-agent-token"}},
+		{"global prefix, client names the header", filter([]string{"x-agent-*"}, nil), schemas.WhiteList{"x-agent-token"}, nil, []string{"x-agent-token"}},
+		{"global names the header, client names the header", filter([]string{"x-agent-token"}, nil), schemas.WhiteList{"x-agent-token"}, []string{"x-agent-token"}, []string{"x-agent-token"}},
+		{"global names the header and denies it, client names the header", filter([]string{"x-agent-token"}, []string{"x-agent-token"}), schemas.WhiteList{"x-agent-token"}, nil, []string{"x-agent-token"}},
+		{"global star, client names the header by regex", filter([]string{"*"}, nil), schemas.WhiteList{"regex:x-agent-.*"}, []string{"x-other"}, []string{"x-agent-token"}},
+		{"global star, client star", filter([]string{"*"}, nil), schemas.WhiteList{"*"}, []string{"x-agent-token", "x-other"}, []string{"x-agent-token", "x-other"}},
+		{"global star and denylist, client star", filter([]string{"*"}, []string{"x-agent-*"}), schemas.WhiteList{"*"}, []string{"x-other"}, []string{"x-other"}},
+		{"global star, one client star and one naming the header", filter([]string{"*"}, nil), schemas.WhiteList{"x-agent-token", "*"}, []string{"x-other"}, []string{"x-agent-token", "x-other"}},
+		{"global star, no client allowlist", filter([]string{"*"}, nil), nil, []string{"x-agent-token", "x-other"}, nil},
+		{"no global filter, client names the header", nil, schemas.WhiteList{"x-agent-token"}, nil, []string{"x-agent-token"}},
+		{"global denylist only, client names the header", filter(nil, []string{"x-agent-token"}), schemas.WhiteList{"x-agent-token"}, nil, []string{"x-agent-token"}},
+		{"no global filter, client star", nil, schemas.WhiteList{"*"}, nil, []string{"x-agent-token", "x-other"}},
+	}
+	names := func(headers map[string][]string) []string {
+		var out []string
+		for _, name := range []string{"x-agent-token", "x-other"} {
+			if _, ok := headers[name]; ok {
+				out = append(out, name)
+			}
+		}
+		return out
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set("X-Agent-Token", "token-1")
+			ctx.Request.Header.Set("X-Other", "other-1")
+
+			bifrostCtx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{matcher: NewHeaderMatcher(tc.filter), mcpHeaderAllowlist: tc.mcpAllowlist})
+			defer cancel()
+
+			providerHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+			mcpHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyMCPExtraHeaders).(map[string][]string)
+			if got := names(providerHeaders); !slices.Equal(got, tc.wantProvider) {
+				t.Errorf("provider headers = %v, want %v", got, tc.wantProvider)
+			}
+			if got := names(mcpHeaders); !slices.Equal(got, tc.wantMCP) {
+				t.Errorf("MCP headers = %v, want %v", got, tc.wantMCP)
+			}
+			if values := mcpHeaders["x-agent-token"]; len(values) > 1 {
+				t.Errorf("x-agent-token carried %d values to MCP servers, want 1", len(values))
+			}
+		})
+	}
+
+	// A header named by a client and by the global allowlist that providers never receive
+	// (the security denylist, a reserved x-bf- name) still reaches MCP servers, once.
+	for _, header := range []string{"cookie", "x-bf-agent-token"} {
+		t.Run("global and client name "+header, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set(header, "value-1")
+
+			store := testHandlerStore{matcher: NewHeaderMatcher(filter([]string{header}, nil)), mcpHeaderAllowlist: schemas.WhiteList{header}}
+			bifrostCtx, cancel := ConvertToBifrostContext(ctx, store)
+			defer cancel()
+
+			providerHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+			mcpHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyMCPExtraHeaders).(map[string][]string)
+			if _, ok := providerHeaders[header]; ok {
+				t.Errorf("%s reached providers", header)
+			}
+			if got := mcpHeaders[header]; !slices.Equal(got, []string{"value-1"}) {
+				t.Errorf("MCP %s = %v, want [value-1]", header, got)
+			}
+		})
 	}
 }
 
@@ -1041,6 +1127,28 @@ func BenchmarkConvertToBifrostContextVirtualKeyHeader(b *testing.B) {
 	for b.Loop() {
 		_, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
 		cancel()
+	}
+}
+
+// BenchmarkConvertToBifrostContextMCPExtraHeaders measures the header walk under a "*" global
+// allowlist with no MCP client allowlist (the common case), with a client naming one header, and
+// with a client allowing every header.
+func BenchmarkConvertToBifrostContextMCPExtraHeaders(b *testing.B) {
+	matcher := NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"*"}})
+	for name, allowlist := range map[string]schemas.WhiteList{"none": nil, "named": {"x-agent-token"}, "star": {"*"}} {
+		b.Run("mcp="+name, func(b *testing.B) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			ctx.Request.Header.Set("User-Agent", "OpenAI/Python 2.8.1")
+			ctx.Request.Header.Set("Anthropic-Beta", "beta-1")
+			ctx.Request.Header.Set("X-Agent-Token", "token-1")
+			store := testHandlerStore{matcher: matcher, mcpHeaderAllowlist: allowlist}
+			b.ReportAllocs()
+			for b.Loop() {
+				_, cancel := ConvertToBifrostContext(ctx, store)
+				cancel()
+			}
+		})
 	}
 }
 
