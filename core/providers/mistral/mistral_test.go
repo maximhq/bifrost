@@ -726,12 +726,14 @@ func TestMistralChatCompletionCitationContentArray(t *testing.T) {
 	require.NotNil(t, message.Content.ContentBlocks[0].Text)
 	require.Equal(t, "The filings are", *message.Content.ContentBlocks[0].Text)
 	require.Equal(t, schemas.ChatContentBlockType("reference"), message.Content.ContentBlocks[1].Type)
+	require.Equal(t, []int{0}, message.Content.ContentBlocks[1].ReferenceIDs)
 	require.Equal(t, schemas.ChatContentBlockType("text"), message.Content.ContentBlocks[2].Type)
 	require.NotNil(t, message.Content.ContentBlocks[2].Text)
 	require.Equal(t, " in the annual report.", *message.Content.ContentBlocks[2].Text)
 
 	// The gateway answers the client with the JSON form of this response, so the
-	// reference block has to survive that pass too, in place, not only the decode.
+	// reference block has to survive that pass too, in place and with its payload,
+	// not only the decode.
 	wire, err := json.Marshal(response)
 	require.NoError(t, err)
 
@@ -739,8 +741,9 @@ func TestMistralChatCompletionCitationContentArray(t *testing.T) {
 		Choices []struct {
 			Message struct {
 				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
+					Type         string `json:"type"`
+					Text         string `json:"text"`
+					ReferenceIDs []int  `json:"reference_ids"`
 				} `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
@@ -751,6 +754,7 @@ func TestMistralChatCompletionCitationContentArray(t *testing.T) {
 	require.Equal(t, "text", sent.Choices[0].Message.Content[0].Type)
 	require.Equal(t, "The filings are", sent.Choices[0].Message.Content[0].Text)
 	require.Equal(t, "reference", sent.Choices[0].Message.Content[1].Type)
+	require.Equal(t, []int{0}, sent.Choices[0].Message.Content[1].ReferenceIDs)
 	require.Equal(t, "text", sent.Choices[0].Message.Content[2].Type)
 	require.Equal(t, " in the annual report.", sent.Choices[0].Message.Content[2].Text)
 }

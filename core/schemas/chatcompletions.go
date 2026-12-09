@@ -1435,6 +1435,11 @@ type ChatContentBlock struct {
 	CacheControl *CacheControl `json:"cache_control,omitempty"`
 	Citations    *Citations    `json:"citations,omitempty"`
 
+	// ReferenceIDs is Mistral's reference block payload: the indexes into the
+	// response citations the block points at. Without it the block decodes as a
+	// bare type and the citation payload is lost on the way to the client.
+	ReferenceIDs []int `json:"reference_ids,omitempty"`
+
 	// PromptCacheBreakpoint marks an explicit prompt-cache breakpoint on this block (OpenAI gpt-5.6+).
 	PromptCacheBreakpoint *PromptCacheBreakpoint `json:"prompt_cache_breakpoint,omitempty"`
 
