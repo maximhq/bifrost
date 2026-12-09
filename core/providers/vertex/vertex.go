@@ -5738,6 +5738,17 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 		bifrostErr *schemas.BifrostError
 	)
 
+	// The Gemini converter trims the model name, so normalize it before the family
+	// check, GCS forwarding, and endpoint selection all read it: a padded numeric
+	// fine-tuned ID such as " 123 " must still reach the numeric countTokens endpoint.
+	if !schemas.IsAnthropicModelFamily(ctx, request.Model) {
+		if normalized := gemini.NormalizeModelName(request.Model); normalized != request.Model {
+			normalizedRequest := *request
+			normalizedRequest.Model = normalized
+			request = &normalizedRequest
+		}
+	}
+
 	// Only the Anthropic count-tokens rawPredict endpoint and the Gemini-family
 	// countTokens endpoint exist; every other Vertex publisher -- Mistral, Llama, ...
 	// -- has no count-tokens route. Reject those models before any URL resolution or

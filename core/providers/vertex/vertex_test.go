@@ -273,3 +273,38 @@ func TestVertexCountTokensRejectsUnsupportedModelBeforeDownloadingAudio(t *testi
 	assert.Contains(t, bifrostErr.GetErrorString(), "count tokens is not supported for model: mistral-small-2503")
 	assert.Equal(t, int32(0), audioHits.Load(), "audio URL must not be downloaded for a rejected model")
 }
+
+// TestVertexCountTokensNormalizesPaddedNumericModel pins that CountTokens trims the
+// model the same way the Gemini converter does before its family check: a padded
+// fine-tuned ID such as " 123 " is routed to the numeric countTokens endpoint (which
+// needs a project number) instead of being rejected as an unsupported publisher.
+func TestVertexCountTokensNormalizesPaddedNumericModel(t *testing.T) {
+	config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 10}}
+	config.CheckAndSetDefaults()
+	provider, err := vertex.NewVertexProvider(config, nil)
+	if err != nil {
+		t.Fatalf("NewVertexProvider: %v", err)
+	}
+
+	key := schemas.Key{VertexKeyConfig: &schemas.VertexKeyConfig{
+		ProjectID:       *schemas.NewSecretVar("proj"),
+		Region:          *schemas.NewSecretVar("us-central1"),
+		AuthCredentials: *schemas.NewSecretVar("test-credentials"),
+	}}
+	request := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Vertex,
+		Model:    " 123 ",
+		Input: []schemas.ResponsesMessage{
+			{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+			},
+		},
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, bifrostErr := provider.CountTokens(ctx, key, request)
+	require.NotNil(t, bifrostErr, "no project number is configured, so the numeric endpoint must refuse")
+	assert.NotContains(t, bifrostErr.GetErrorString(), "count tokens is not supported")
+	assert.Contains(t, bifrostErr.GetErrorString(), "project number is not set for fine-tuned models")
+}
