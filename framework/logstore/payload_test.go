@@ -715,3 +715,24 @@ func TestPayloadTextBytesCountsEveryPayloadField(t *testing.T) {
 		assert.Equal(t, int64(len(value)), payloadTextBytes(&l), "payload field %s", field)
 	}
 }
+
+// TestStripChatMessageAttachments_VideoURL keeps a video_url data URI out of the DB
+// preview the same way image and audio payloads are kept out, without touching the
+// caller's message, which still backs the object-storage copy.
+func TestStripChatMessageAttachments_VideoURL(t *testing.T) {
+	const dataURI = "data:video/mp4;base64,AAAAIGZ0eXBpc29t"
+	msg := schemas.ChatMessage{
+		Role: schemas.ChatMessageRoleUser,
+		Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("describe this clip")},
+			{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: dataURI}},
+		}},
+	}
+
+	stripped := stripChatMessageAttachments(&msg)
+
+	require.NotNil(t, stripped.Content.ContentBlocks[1].VideoURLStruct)
+	assert.Equal(t, attachmentStrippedPlaceholder, stripped.Content.ContentBlocks[1].VideoURLStruct.URL)
+	assert.Equal(t, "describe this clip", *stripped.Content.ContentBlocks[0].Text)
+	assert.Equal(t, dataURI, msg.Content.ContentBlocks[1].VideoURLStruct.URL, "caller's message must not be mutated")
+}
