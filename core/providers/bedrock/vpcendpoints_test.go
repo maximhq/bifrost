@@ -3,6 +3,8 @@ package bedrock
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -348,4 +350,83 @@ func TestNetworkConfigBaseURLPrivateEndpointNeedsAllowPrivateNetwork(t *testing.
 	require.NotNil(t, bifrostErr)
 	require.NotNil(t, bifrostErr.Error)
 	assert.Contains(t, bifrostErr.Error.Message, "allow_private_network", "the client-facing message must say how to reach a private endpoint")
+}
+
+type bedrockWarningLogger struct {
+	noopLogger
+	warnings []string
+}
+
+func (l *bedrockWarningLogger) Warn(msg string, args ...any) {
+	l.warnings = append(l.warnings, fmt.Sprintf(msg, args...))
+}
+
+func TestBedrockPrivateDialWarnsOnce(t *testing.T) {
+	logger := &bedrockWarningLogger{}
+	provider, err := NewBedrockProvider(&schemas.ProviderConfig{}, logger)
+	require.NoError(t, err)
+
+	dial := provider.client.Transport.(*http.Transport).DialContext
+	_, err = dial(t.Context(), "tcp", "169.254.0.1:443")
+	require.ErrorContains(t, err, "always blocked")
+	require.Empty(t, logger.warnings, "the private-network setting cannot allow link-local addresses")
+
+	// Use the resolved private address directly so the test needs no VPC or DNS.
+	const privateAddr = "10.255.255.1:443"
+	_, err = dial(t.Context(), "tcp", privateAddr)
+	require.ErrorContains(t, err, "allow_private_network")
+	require.Len(t, logger.warnings, 1, "the first private dial rejection should warn the operator")
+	assert.Contains(t, logger.warnings[0], "bedrock")
+	assert.Contains(t, logger.warnings[0], "network_config.allow_private_network")
+
+	realtimeDial := provider.realtimeClient.Transport.(*http.Transport).DialContext
+	_, err = realtimeDial(t.Context(), "tcp", privateAddr)
+	require.ErrorContains(t, err, "allow_private_network")
+	assert.Len(t, logger.warnings, 1, "both transports should share the same warning")
+}
+
+func TestBedrockHTTPSProxyPrivateDialWarnsOnce(t *testing.T) {
+	logger := &bedrockWarningLogger{}
+	var warned sync.Once
+	blocked := &providerUtils.DialBlockedError{IP: net.ParseIP("10.255.255.1"), Reason: providerUtils.DialBlockedPrivate}
+	proxyURL, err := url.Parse("https://proxy.example:443")
+	require.NoError(t, err)
+
+	for range 2 {
+		transport := &http.Transport{
+			Proxy: http.ProxyURL(proxyURL),
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return nil, blocked
+			},
+		}
+		providerUtils.DialHTTPSProxyWithHopTLS(transport, nil)
+		warnOnPrivateDial(transport, schemas.Bedrock, logger, &warned)
+		req, err := http.NewRequest(http.MethodPost, "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/converse", nil)
+		require.NoError(t, err)
+		proxy, err := transport.Proxy(req)
+		require.NoError(t, err)
+		require.Nil(t, proxy, "the hop dialer handles the HTTPS proxy")
+		conn, err := transport.DialContext(t.Context(), "tcp", req.URL.Host+":443")
+		require.Nil(t, conn)
+		require.ErrorContains(t, err, "dial proxy:")
+		require.ErrorIs(t, err, blocked, "the original policy rejection must survive wrapping")
+		require.Len(t, logger.warnings, 1, "both transports must share one warning")
+		assert.Contains(t, logger.warnings[0], "bedrock")
+		assert.Contains(t, logger.warnings[0], "network_config.allow_private_network")
+	}
+}
+
+func BenchmarkBedrockPrivateDialBlocked(b *testing.B) {
+	provider, err := NewBedrockProvider(&schemas.ProviderConfig{}, noopLogger{})
+	require.NoError(b, err)
+	dial := provider.client.Transport.(*http.Transport).DialContext
+	ctx := b.Context()
+	const addr = "10.255.255.1:443"
+	_, err = dial(ctx, "tcp", addr)
+	require.ErrorContains(b, err, "allow_private_network")
+
+	b.ResetTimer()
+	for range b.N {
+		_, _ = dial(ctx, "tcp", addr)
+	}
 }

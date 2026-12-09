@@ -1,6 +1,8 @@
 # All variables pass through to the bifrost module.
 # Defaults match the parent module's defaults.
 
+# No validation here: tests/root_validation.tftest.hcl runs the invalid-input
+# cases against the root module itself so they pin the root's rules.
 variable "cloud_provider" { type = string }
 variable "service" { type = string }
 variable "region" { type = string }
@@ -84,9 +86,15 @@ variable "autoscaling_cpu_threshold" { default = 80 }
 variable "autoscaling_memory_threshold" { default = 80 }
 variable "domain_name" { default = null }
 variable "certificate_arn" { default = null }
+variable "ecs_enable_https" { default = false }
+variable "ecs_https_hostname" { default = null }
+variable "restrict_load_balancer_egress" { default = false }
 variable "create_cluster" { default = true }
+variable "endpoint_public_access" { default = true }
+variable "public_access_cidrs" { default = null }
 variable "kubernetes_namespace" { default = "bifrost" }
 variable "node_count" { default = 3 }
+variable "network_policy" { default = null }
 variable "node_machine_type" { default = null }
 variable "volume_size_gb" { default = 10 }
 variable "gcp_project_id" { default = null }
@@ -99,3 +107,24 @@ variable "ingress_annotations" {
   default = {}
 }
 variable "ingress_path" { default = "/" }
+
+variable "setup_token" {
+  type      = string
+  default   = null
+  sensitive = true
+}
+
+variable "create_database" { default = false }
+variable "database_name" { default = "bifrost" }
+variable "database_user" { default = "bifrost" }
+variable "database_instance_class" { default = null }
+variable "database_storage_gb" { default = 20 }
+variable "database_deletion_protection" { default = false }
+variable "database_skip_final_snapshot" { default = true }
+variable "generate_secrets" { default = false }
+variable "key_vault_network_default_action" { default = "Deny" }
+variable "image_registry_credentials" {
+  default   = []
+  sensitive = true
+}
+variable "service_type" { default = "ClusterIP" }

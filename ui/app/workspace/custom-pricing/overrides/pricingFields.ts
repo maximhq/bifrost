@@ -581,6 +581,18 @@ export const PRICING_FIELDS = [
 		group: "audio",
 		requestTypeGroups: ["chat", "audio"],
 	},
+	{
+		key: "output_cost_per_avatar_second",
+		labelKey: "customPricing.fields.output_cost_per_avatar_second",
+		group: "audio",
+		requestTypeGroups: ["chat", "audio"],
+	},
+	{
+		key: "output_cost_per_custom_avatar_second",
+		labelKey: "customPricing.fields.output_cost_per_custom_avatar_second",
+		group: "audio",
+		requestTypeGroups: ["chat", "audio"],
+	},
 	// Image fields
 	{
 		key: "input_cost_per_image_token",

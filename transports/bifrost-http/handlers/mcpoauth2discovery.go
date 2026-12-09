@@ -31,9 +31,12 @@ type OAuth2DiscoveryHandler struct {
 	extensions OAuth2Extensions
 }
 
-// NewOAuth2DiscoveryHandler creates a new discovery handler.
-func NewOAuth2DiscoveryHandler(store *lib.Config) *OAuth2DiscoveryHandler {
-	return &OAuth2DiscoveryHandler{store: store}
+// NewOAuth2DiscoveryHandler creates a new discovery handler. store is required.
+func NewOAuth2DiscoveryHandler(store *lib.Config) (*OAuth2DiscoveryHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("oauth2 discovery", "store")
+	}
+	return &OAuth2DiscoveryHandler{store: store}, nil
 }
 
 // RegisterRoutes wires all well-known discovery routes. Routes are always
@@ -52,12 +55,9 @@ func (h *OAuth2DiscoveryHandler) RegisterRoutes(r *router.Router, middlewares ..
 }
 
 // discoveryEnabled reports whether OAuth discovery is active, reading the mode
-// from the in-memory ClientConfig under the read lock.
+// from the client settings.
 func (h *OAuth2DiscoveryHandler) discoveryEnabled() bool {
-	h.store.Mu.RLock()
-	enabled := h.store.ClientConfig.IsMCPOAuthDiscoveryEnabled()
-	h.store.Mu.RUnlock()
-	return enabled
+	return h.store.ClientSettings().IsMCPOAuthDiscoveryEnabled()
 }
 
 // handlePRM serves GET /.well-known/oauth-protected-resource[/{path}].

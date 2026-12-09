@@ -16,6 +16,7 @@ logs_store
 ├── type            (sqlite | postgres | clickhouse)
 ├── config          (SQLite path, or Postgres / ClickHouse connection)
 ├── object_storage              ← S3, GCS, or Azure payload offload (optional)
+├── object_storage_peers        ← other regions' buckets this node reads from (optional)
 ├── object_storage_exclude_fields
 └── object_storage_exclude_request_types
 ```
@@ -434,6 +435,103 @@ Changing backends does not move existing data. Before switching:
 ### Manual deletes still cascade
 
 Single and batch deletes triggered explicitly (via the UI's **Delete log** action or the underlying `DeleteLog` / `DeleteLogs` APIs) **do** remove the associated objects from S3, GCS, or Azure Blob Storage at the same time. Only the time-based retention sweep is bucket-blind.
+
+A delete removes the object from the store the row names. When a row has moved between regions, the copy its previous region kept is not deleted: another region can move the row back and rewrite that key at any time, and a delete cannot rule that out first. Lifecycle rules on every peer bucket expire those copies, which is one more reason to set them on each region's bucket and not only on the local one.
+
+## Multiple regions with one logs database
+
+Run one Bifrost deployment per region against a shared logs database, and each region can upload payloads to a bucket in its own region. Give every bucket an `id` and list the other regions' buckets under `object_storage_peers`. Any region can then open, reprice and delete any log, wherever its payload was written.
+
+### How it works
+
+- A node uploads only to its own `object_storage`. Once the upload lands, the node sets `has_object` on the log row together with `object_store_id`, the `id` of the bucket it wrote to.
+- To open a log, a node reads the bucket the row names: its own, or the peer with that `id`. It builds the object key with that bucket's own `prefix` and `format`, so regions can use different prefixes, and JSON in one region and Parquet in another.
+- Deletes from the UI or the API go to the bucket the row names.
+- Some updates land on a different region from the one that wrote the log: a streamed completion, an MCP tool result, a Relay reply. The node reads the stored object from the other region, writes the merged object to its own bucket, and moves the row to its own `id`. If that row update fails, the row keeps pointing at the other region's copy. The other region's copy is never deleted by the move, because that region can move the row back and rewrite the same key at any time. It expires under that bucket's lifecycle rule.
+- A2A log updates work differently, in every region and with or without peers: each update writes a new object revision. The node reads the stored object from the bucket the row names, updates the row to reference the new revision, deletes the previous object, and then uploads the new one. If that upload is dropped or fails, the row keeps only its database previews.
+- A node never writes to a peer bucket. The reachability check at startup reads one key under the peer's prefix and takes a not-found answer as proof the bucket is reachable.
+
+This applies to LLM, MCP tool, A2A and Relay logs.
+
+### Configuration
+
+Each region keeps its own bucket in `object_storage` and lists the others as peers. A peer entry takes the same fields as `object_storage`, plus a required `id`. The Mumbai deployment:
+
+```json
+{
+  "logs_store": {
+    "enabled": true,
+    "type": "postgres",
+    "config": { "...": "..." },
+    "object_storage": {
+      "id": "ap-south-1",
+      "type": "s3",
+      "bucket": "bifrost-logs-mumbai",
+      "region": "ap-south-1",
+      "prefix": "bifrost",
+      "compress": true
+    },
+    "object_storage_peers": [
+      {
+        "id": "ap-southeast-1",
+        "type": "s3",
+        "bucket": "bifrost-logs-singapore",
+        "region": "ap-southeast-1",
+        "prefix": "bifrost",
+        "compress": true,
+        "role_arn": "arn:aws:iam::123456789012:role/BifrostReadSingaporeLogs"
+      }
+    ]
+  }
+}
+```
+
+The Singapore deployment mirrors it: `ap-southeast-1` in `object_storage`, `ap-south-1` under `object_storage_peers`.
+
+Each region needs its own config, because its `id` and its peer list differ. `id`, `prefix`, `type`, `format` and `compression` are plain strings and do not resolve `env.` references: a peer whose `prefix` is `env.LOG_PREFIX` looks for objects under the literal `env.LOG_PREFIX/`. The bucket, endpoint, region and credential fields resolve them as usual.
+
+| Field | Description |
+|-------|-------------|
+| `object_storage.id` | Names this bucket on the log rows whose payloads it holds. Up to 64 characters. Required when `object_storage_peers` is set |
+| `object_storage_peers` | Other regions' buckets. Each entry takes the `object_storage` fields and a required `id` |
+
+Bifrost refuses to start if `object_storage_peers` is set and `object_storage.id` is missing, if a peer has no `id`, if two buckets share an `id`, or if an `id` is longer than 64 characters.
+
+### Permissions
+
+A node needs the usual permissions on its own bucket (see [Required IAM permissions](#required-iam-permissions)). On a peer S3 bucket it reads and deletes, and never writes:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PeerBucket",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": "arn:aws:s3:::bifrost-logs-singapore"
+    },
+    {
+      "Sid": "PeerObjects",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::bifrost-logs-singapore/*"
+    }
+  ]
+}
+```
+
+`s3:ListBucket` makes a read of a missing key answer not-found instead of access denied, which is what the startup check relies on. Add `kms:Decrypt` on the peer bucket's key if it uses KMS. Use `role_arn` on the peer entry to assume a role that the bucket owner grants, so no static keys move between regions. On GCS, grant `storage.objects.get` and `storage.objects.delete`, for example a custom role with those two permissions; `roles/storage.objectViewer` alone cannot delete. On Azure, `Storage Blob Data Reader` cannot delete either, so grant `Storage Blob Data Contributor` on the peer container, or a custom role with read and delete on blobs. The startup check only reads, so no create permission is needed anywhere.
+
+### Things to know
+
+- **Retention runs per bucket.** The retention cleaner deletes database rows only. Give every regional bucket its own lifecycle rule with the same retention, which also expires the copies that moves leave behind, as described in [What does NOT get deleted automatically](#what-does-not-get-deleted-automatically).
+- **Set `id` before regions share a database.** Rows written without an `id` have no `object_store_id`, and every node reads them from its own bucket. Logs another region wrote that way stay unreadable outside that region.
+- **Keep ids stable.** Rows keep the `id` they were written with, so do not rename an `id` once rows carry it.
+- **An unreachable peer does not stop startup.** Bifrost logs a warning and starts. That region's logs open without their payload until the peer answers.
+- **Unknown ids are skipped.** A row naming an `id` the node has no config for opens without its payload, and Bifrost logs a warning naming the missing `id`. Deleting the log leaves its object in place. A late update still writes the row's columns, but its payload is not uploaded. MCP tool log and A2A log updates that change a body return an error and change nothing.
+- **Opening another region's log is a cross-region read.** Expect that region's latency and your cloud's inter-region transfer cost per log opened. The list view reads only the database and is unaffected.
+- **Helm.** The chart has no values for `id` or `object_storage_peers` yet. Use [BYO config.json](#byo-config-json).
 
 ## Configuration via Helm
 

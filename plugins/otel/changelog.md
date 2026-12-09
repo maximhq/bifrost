@@ -1,1 +1,3 @@
 - [feat]: expose trace export failures and circuit-breaker skips as OTLP counters [@Constantine3](https://github.com/Constantine3)
+- feat: `custom_labels` option adds user-defined dimensions to OTel metrics (requires `metrics_enabled`)
+- chore: upgraded core to v1.19.0 and framework to v1.16.0
