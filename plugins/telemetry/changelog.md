@@ -1,4 +1,2 @@
-- feat: `bifrost_provider_queue_wait_seconds` histogram for time spent waiting for a provider worker
-- fix: `bifrost_upstream_latency_seconds` excludes provider queue wait (thanks [@sam-klaviyo](https://github.com/sam-klaviyo)!)
-- fix: `bifrost_active_requests` no longer leaks on streams cancelled before headers
-- chore: upgraded Go to 1.27.4, core to v1.16.0 and framework to v1.13.0
+- chore: share custom label filtering and context dimension helpers with the OTel plugin
+- chore: upgraded core to v1.19.0 and framework to v1.16.0

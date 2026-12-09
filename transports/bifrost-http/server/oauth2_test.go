@@ -9,6 +9,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -157,10 +158,20 @@ func TestDropStaleMCPOAuthState(t *testing.T) {
 // TestStopOAuth2BackgroundStopsClientGatewaysWithoutSweepWorker pins that shutdown drains the
 // client gateways even without a config store, where no OAuth2 sweep worker is started.
 func TestStopOAuth2BackgroundStopsClientGatewaysWithoutSweepWorker(t *testing.T) {
-	gateways, err := handlers.NewClientGatewayHandler(&lib.Config{LiveStore: liveStoreForTest(t)}, nil, nil)
+	gateways, err := handlers.NewClientGatewayHandler(libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	require.NoError(t, err)
-	s := &BifrostHTTPServer{ClientGateways: gateways}
+	s := &BifrostHTTPServer{ClientGatewayHandler: gateways}
 	s.stopOAuth2Background()
 	assert.True(t, gateways.Closed(), "client gateway telemetry must be stopped when no sweep worker runs")
 	assert.Nil(t, s.OAuth2SweepWorker)
+}
+
+// TestBifrostHTTPServer_IsMCPCredentialActionAllowedOnOthers pins that the OSS base returns true,
+// letting callers act on any credential. OSS has no user authentication, so ownedByCaller is
+// always false, and without this the credential actions (revoke/refresh) always return 403.
+func TestBifrostHTTPServer_IsMCPCredentialActionAllowedOnOthers(t *testing.T) {
+	s := &BifrostHTTPServer{}
+	for _, action := range []handlers.MCPCredentialAction{handlers.MCPCredentialActionRefresh, handlers.MCPCredentialActionRevoke} {
+		assert.True(t, s.IsMCPCredentialActionAllowedOnOthers(nil, action), "OSS base must allow action %s", action)
+	}
 }

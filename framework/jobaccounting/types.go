@@ -153,17 +153,22 @@ type UsageReporter interface {
 	ReportUsage(ctx context.Context, usage UsageReport) error
 }
 
+// UsageReport is one settled job's usage and cost, attributed to the budgets and
+// rate limits its request carried.
 type UsageReport struct {
-	RequestID    string
-	Provider     schemas.ModelProvider
-	Model        string
-	Cost         float64
-	TokensUsed   int64
-	BudgetIDs    []string
-	RateLimitIDs []string
-	UserID       string
-	VirtualKeyID string
-	ModelUsage   []ModelUsage
+	RequestID  string
+	Provider   schemas.ModelProvider
+	Model      string
+	Cost       float64
+	TokensUsed int64
+	// CachedReadTokens is the part of TokensUsed served from the provider's prompt
+	// cache. It is already inside TokensUsed; zero when the usage has no read detail.
+	CachedReadTokens int64
+	BudgetIDs        []string
+	RateLimitIDs     []string
+	UserID           string
+	VirtualKeyID     string
+	ModelUsage       []ModelUsage
 	// SkipRequestCount reports tokens and cost without a request: the job's create already
 	// counted as one (an interaction run), so its settlement must not count a second.
 	SkipRequestCount bool
@@ -174,6 +179,9 @@ type ModelUsage struct {
 	Model      string
 	Cost       float64
 	TokensUsed int64
+	// CachedReadTokens is the part of this model's TokensUsed served from the
+	// provider's prompt cache; zero when its usage has no read detail.
+	CachedReadTokens int64
 }
 
 type PricingManager interface {
@@ -219,6 +227,37 @@ type Settler interface {
 	// every settled job to nothing. Each kind reprices from its own debug blob
 	// instead, using the same rules it settled with.
 	RepriceFromLog(entry *logstore.Log, pricing PricingManager) (*RepricedCost, error)
+}
+
+// PollScheduler is an optional Settler hook for a kind that sets its own poll schedule. Its jobs get
+// no jitter and no MaxPollAttempts cap, so the kind must end them itself, and it counts the polls it
+// sends itself, so a reschedule does not add one.
+type PollScheduler interface {
+	NextPollAt(job *cstables.TableProviderJob, now time.Time) time.Time
+}
+
+// LogsRecorder is where a kind's settled job is logged and billed.
+type LogsRecorder interface {
+	// Ready reports whether the recorder has what it needs to settle jobs.
+	Ready() bool
+	// SourceLog loads the row of the request that created the job, or nil.
+	SourceLog(ctx context.Context, job *cstables.TableProviderJob, baseLog *logstore.Log) *logstore.Log
+	// MirrorSettled copies an already-written price onto a caller that lost the claim.
+	MirrorSettled(ctx context.Context, settler Settler, out *Outcome)
+	// Entry builds the log row for one settlement.
+	Entry(req JobRequest, settlement *Settlement, out *Outcome, now time.Time, userAgent string) LogsRecord
+}
+
+// LogsRecord is one settled job's log row: it writes the row, emits it and charges its cost.
+type LogsRecord interface {
+	// ClearCost records the cost as unknown rather than zero.
+	ClearCost()
+	// Write stores the record idempotently.
+	Write(ctx context.Context) error
+	Emit(ctx context.Context)
+	// CanReport is false when nothing bills this record, which leaves the job's reported marker unset.
+	CanReport() bool
+	Report(ctx context.Context) error
 }
 
 // ErrPricingInputsUnavailable marks a row that could not be priced because no rate
@@ -298,6 +337,11 @@ type Settlement struct {
 	// Model labels the aggregate row. Object is the request type recorded on it.
 	Model  string
 	Object schemas.RequestType
+
+	// BilledAt is the instant the settlement was priced at, when that is not the moment it was
+	// written. The aggregate row is stamped with it, so a reprice, which reads the time of day
+	// off the row, charges what the settlement charged. Zero means priced at settlement.
+	BilledAt time.Time
 
 	// ApplyDebug attaches this kind's typed detail to the aggregate row. Keeping it
 	// a closure lets logstore.Log stay fully typed while the engine stays generic.

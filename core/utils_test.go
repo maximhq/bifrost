@@ -405,6 +405,8 @@ func TestClearCtxForFallback(t *testing.T) {
 		schemas.BifrostContextKeyLoadBalancerAttempt,
 		// A fallback model decides its own structured-output path.
 		schemas.BifrostContextKeyStructuredOutputGrammarRetry,
+		// Tools the previous attempt's provider dropped; the next attempt reports its own.
+		schemas.BifrostContextKeyDroppedUnsupportedTools,
 	}
 	// The next attempt resolves its own limits, which needs the same credential and caller.
 	preserved := []schemas.BifrostContextKey{
@@ -957,6 +959,8 @@ func TestClearContextForInternalRequestShedsEveryKeyOnFreshChild(t *testing.T) {
 		schemas.BifrostContextKeyExtraHeaders:          map[string]string{"x-caller": "secret"},
 		schemas.BifrostContextKeyPassthroughHeaders:    map[string]string{"x-caller": "secret"},
 		schemas.BifrostContextKeyURLPath:               "/v1/caller/path",
+		schemas.BifrostContextKeyJobAccounting:         true,
+		schemas.BifrostContextKeyStreamProviderJob:     &schemas.BifrostPassthroughJob{ID: "v1_x"},
 	}
 
 	caller := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)

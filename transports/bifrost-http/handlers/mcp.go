@@ -34,12 +34,20 @@ import (
 	"gorm.io/gorm"
 )
 
+// MCPManager applies saved MCP client changes to the running server: the
+// client runtime, its discovery and the per-user credential caches. The MCP
+// handlers write the database; the manager makes memory follow. A deployment
+// may wrap its methods, for example to reach other nodes.
 type MCPManager interface {
-	AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig) error
+	AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error
+	// RemoveMCPClient makes memory and the runtime follow an MCP client delete the handler committed:
+	// the runtime stops serving the client and its record is dropped, with the records that granted
+	// it re-read; the caches bound to the client are evicted on every exit. A failure means memory or
+	// the runtime did not follow the saved delete.
 	RemoveMCPClient(ctx context.Context, id string) error
-	UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig) error
+	UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error
 	// UpdateMCPClientCredentials reconnects an existing MCP client using updated headers
-	UpdateMCPClientCredentials(ctx context.Context, id string, newConfig *schemas.MCPClientConfig) error
+	UpdateMCPClientCredentials(ctx context.Context, id string, newConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error
 	ReconnectMCPClient(ctx context.Context, id string) error
 	// RefreshMCPClientTools re-discovers a client's tools from its upstream
 	// server on demand and reports how many it serves afterwards. Unlike
@@ -68,40 +76,104 @@ type MCPManager interface {
 	// auth type, connection type, and needs_session_stickiness into account
 	// together.
 	RequiresPerCallConnection(config *schemas.MCPClientConfig) bool
+	// IsMCPAllowedForUser reports whether the user may call the MCP client named
+	// mcpClientName, which decides whether they may connect their own credential
+	// to it from the dashboard.
+	IsMCPAllowedForUser(ctx context.Context, mcpClientName, userID string) bool
+	// IsMCPCredentialActionAllowedOnOthers reports whether the caller of ctx may take
+	// action on a per-user MCP credential that is not their own. A caller may
+	// always act on their own.
+	IsMCPCredentialActionAllowedOnOthers(ctx *fasthttp.RequestCtx, action MCPCredentialAction) bool
+	// EvictOauthTokenCacheByID drops the cached per-user MCP OAuth access
+	// token backed by the given token row ID after a database write that
+	// bypassed the OAuth provider's own write paths. The server also forwards
+	// the provider's own write evictions here, since those reach only this
+	// process.
+	EvictOauthTokenCacheByID(ctx context.Context, tokenID string)
+	// EvictOauthTokenCacheByMCPClient drops every cached per-user MCP OAuth
+	// access token bound to the given MCP client after a client-level
+	// mutation that invalidates its token rows as a set (credential
+	// rotation, access reconciliation, client deletion).
+	EvictOauthTokenCacheByMCPClient(ctx context.Context, mcpClientID string)
+	// EvictMCPHeaderCredentialCacheByID drops the cached per-user MCP header
+	// credential backed by the given credential row ID after a database
+	// write that bypassed the headers provider's own write paths. The server
+	// also forwards the provider's own write evictions here, since those
+	// reach only this process.
+	EvictMCPHeaderCredentialCacheByID(ctx context.Context, credentialID string)
+	// EvictMCPHeaderCredentialCacheByMCPClient drops every cached per-user
+	// MCP header credential bound to the given MCP client after a
+	// client-level mutation that invalidates its credential rows as a set
+	// (needs_update schema flip, access reconciliation, client deletion).
+	EvictMCPHeaderCredentialCacheByMCPClient(ctx context.Context, mcpClientID string)
+	// EvictMCPPerUserDiscoveryCache drops one caller's cached per-user
+	// discovery of one MCP client. The server forwards every write the
+	// per-user discovery store makes here, since the store's own eviction
+	// reaches only this process; handlers call it after deleting a caller's
+	// credential, whose discovery is deleted with it.
+	EvictMCPPerUserDiscoveryCache(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string)
+	// EvictMCPPerUserDiscoveryCacheByMCPClient drops every caller's cached
+	// per-user discovery of one MCP client after a client-level write deleted
+	// them with the credentials or settings they were made under (OAuth
+	// credential rotation, required header keys added, connection settings
+	// edited).
+	EvictMCPPerUserDiscoveryCacheByMCPClient(ctx context.Context, mcpClientID string)
 }
 
 // MCPHandler manages HTTP requests for MCP tool operations
 type MCPHandler struct {
-	client            *bifrost.Bifrost
-	store             *lib.Config
-	mcpManager        MCPManager
+	client *bifrost.Bifrost
+	store  *lib.Config
+	// manager applies saved client changes to the runtime and invalidates
+	// cached per-user credentials (OAuth access tokens and header
+	// credentials) after mutations that rewrite or delete their rows through
+	// the configstore (credential rotation, needs_update schema flips, access
+	// reconciliation). Always wired by the server.
+	manager           MCPManager
 	governanceManager GovernanceManager
 	oauthHandler      *OAuthHandler
-	// mcpCredentialCacheManager invalidates cached per-user credentials
-	// (OAuth access tokens and header credentials) after mutations that
-	// rewrite or delete their rows through the configstore (credential
-	// rotation, needs_update schema flips, access reconciliation). Always
-	// wired by the server; see the interface doc for the non-nil requirement.
-	mcpCredentialCacheManager MCPCredentialCacheManager
 }
 
-// NewMCPHandler creates a new MCP handler instance
+// NewMCPHandler creates a new MCP handler instance. manager, governanceManager, client, store (with
+// its OAuth and per-user headers providers and its live store) and oauthHandler are required.
 func NewMCPHandler(
-	mcpManager MCPManager,
+	manager MCPManager,
 	governanceManager GovernanceManager,
 	client *bifrost.Bifrost,
 	store *lib.Config,
 	oauthHandler *OAuthHandler,
-	mcpCredentialCacheManager MCPCredentialCacheManager,
-) *MCPHandler {
-	return &MCPHandler{
-		client:                    client,
-		store:                     store,
-		mcpManager:                mcpManager,
-		governanceManager:         governanceManager,
-		oauthHandler:              oauthHandler,
-		mcpCredentialCacheManager: mcpCredentialCacheManager,
+) (*MCPHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("mcp", "manager")
 	}
+	if governanceManager == nil {
+		return nil, MissingDependency("mcp", "governanceManager")
+	}
+	if client == nil {
+		return nil, MissingDependency("mcp", "client")
+	}
+	if store == nil {
+		return nil, MissingDependency("mcp", "store")
+	}
+	if store.OAuthProvider == nil {
+		return nil, MissingDependency("mcp", "store.OAuthProvider")
+	}
+	if store.MCPHeadersProvider == nil {
+		return nil, MissingDependency("mcp", "store.MCPHeadersProvider")
+	}
+	if oauthHandler == nil {
+		return nil, MissingDependency("mcp", "oauthHandler")
+	}
+	if store.LiveStore == nil {
+		return nil, MissingDependency("mcp", "store.LiveStore")
+	}
+	return &MCPHandler{
+		client:            client,
+		store:             store,
+		manager:           manager,
+		governanceManager: governanceManager,
+		oauthHandler:      oauthHandler,
+	}, nil
 }
 
 // RegisterRoutes registers all MCP-related routes
@@ -263,7 +335,7 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 		return
 	}
 
-	clientConfig, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, id)
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("MCP client '%s' not found", id))
@@ -272,6 +344,8 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load MCP client: %v", err))
 		return
 	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	clientConfig := &stored
 	if clientConfig.AuthType != schemas.MCPAuthTypeOauth && clientConfig.AuthType != schemas.MCPAuthTypePerUserOauth {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("reauthorize only applies to OAuth-based clients (oauth, per_user_oauth), got %q", clientConfig.AuthType))
 		return
@@ -298,10 +372,6 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 	// registers, and the admin sign-in after it only verifies that registration.
 	if !reregisterClient && perUserDiscoveryOn(clientConfig) {
 		SendError(ctx, fasthttp.StatusBadRequest, "MCP client has per_user_discovery on and keeps no admin credential to refresh: each caller signs in with their own")
-		return
-	}
-	if h.store.OAuthProvider == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
 		return
 	}
 
@@ -342,12 +412,12 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 			// baked into its transport) knows about it. Through the cache
 			// manager rather than the provider, so a clustered deployment's
 			// override reaches its peers.
-			h.mcpCredentialCacheManager.EvictOauthTokenCacheByMCPClient(ctx, clientConfig.ID)
+			h.manager.EvictOauthTokenCacheByMCPClient(ctx, clientConfig.ID)
 			// The cascade deleted every caller's discovery of the client too.
 			if clientConfig.PerUserDiscovery != nil && *clientConfig.PerUserDiscovery {
-				h.mcpCredentialCacheManager.EvictMCPPerUserDiscoveryCacheByMCPClient(ctx, clientConfig.ID)
+				h.manager.EvictMCPPerUserDiscoveryCacheByMCPClient(ctx, clientConfig.ID)
 			}
-			if err := h.mcpManager.CloseAndMarkNeedsReauth(ctx, clientConfig.ID); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
+			if err := h.manager.CloseAndMarkNeedsReauth(ctx, clientConfig.ID); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
 				logger.Error(fmt.Sprintf("Failed to close MCP client %s's connection after registering a new OAuth client: %v", clientConfig.ID, err))
 			}
 		}
@@ -413,7 +483,7 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 // status endpoint answers from the flow row instead, which stays "pending"
 // until the callback actually completes.
 func (h *MCPHandler) startAdminSignIn(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig, redirectURI, initiateFailure, completeStep string) (map[string]any, string, error) {
-	flowInitiation, flowID, err := h.store.OAuthProvider.InitiateUserOAuthFlow(ctx, *clientConfig.OauthConfigID, clientConfig.ID, redirectURI, schemas.MCPAuthModeAdmin)
+	flowInitiation, flowID, err := h.store.OAuthProvider.InitiateUserOAuthFlow(ctx, *clientConfig.OauthConfigID, clientConfig.ID, redirectURI, schemas.MCPAuthModeAdmin, "")
 	if err != nil {
 		return nil, initiateFailure, err
 	}
@@ -461,7 +531,7 @@ func (h *MCPHandler) initiateMCPClientVerification(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	clientConfig, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, id)
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("MCP client '%s' not found", id))
@@ -470,6 +540,8 @@ func (h *MCPHandler) initiateMCPClientVerification(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load MCP client: %v", err))
 		return
 	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	clientConfig := &stored
 
 	if clientConfig.AuthType != schemas.MCPAuthTypeOauth && clientConfig.AuthType != schemas.MCPAuthTypePerUserOauth {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("initiate-verification only applies to OAuth-based clients (oauth, per_user_oauth), got %q", clientConfig.AuthType))
@@ -547,10 +619,6 @@ func awaitsVerificationOnItsRegistration(config *schemas.MCPClientConfig) bool {
 // bootstrap: it discovers the tools with the admin's token, keeps that token as
 // the admin credential and clears the pending record.
 func (h *MCPHandler) initiateVerificationOnRegistration(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig) {
-	if h.store.OAuthProvider == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
-		return
-	}
 	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
 	response, failed, err := h.startAdminSignIn(ctx, clientConfig, redirectURI, "Failed to initiate OAuth flow", "activate")
 	if err != nil {
@@ -577,15 +645,15 @@ type VerifyMCPClientHeadersRequest struct {
 // POST /api/mcp/client/{id}/verify-headers.
 //
 // Surfaced on per-user-headers MCP clients in two situations: clients
-// sitting in pending_verification (declared in config.json or otherwise
-// persisted without DiscoveredTools) awaiting their one-time bootstrap
+// sitting in pending_verification (declared in config.json, or otherwise
+// stored without tools) awaiting their one-time bootstrap
 // verification, and already-verified clients whose retained admin
 // discovery credential sits in needs_update and needs repair. Either way
 // the admin enters sample header values in the UI form; this handler runs
 // the same VerifyHeadersConnection the UI Create flow runs (admin sample
 // values → upstream connection → tools/list → discovered tools), retains
-// the values as the admin discovery credential, persists DiscoveredTools
-// on the row, and triggers a runtime refresh.
+// the values as the admin discovery credential, stores the tools on the
+// row, and triggers a runtime refresh.
 //
 // Synchronous: no callback, no popup. On success the client transitions
 // to connected; on failure the row stays in pending_verification and the
@@ -612,6 +680,39 @@ func perUserDiscoveryOn(config *schemas.MCPClientConfig) bool {
 	return config != nil && config.PerUserDiscovery != nil && *config.PerUserDiscovery
 }
 
+// settleBootstrapToken settles the admin's bootstrap-verification token of a per_user_oauth
+// client whose row is saved: it is promoted to the client's admin sign-in, which periodic tool
+// discovery reads, or deleted when per_user_discovery is on and the client keeps no admin
+// sign-in. A failure is logged: the client works without it, but its tool list cannot be
+// refreshed until the admin repairs the discovery credential.
+func (h *MCPHandler) settleBootstrapToken(ctx context.Context, oauthConfigID, clientID string, keepsAdminDiscovery bool) {
+	if !keepsAdminDiscovery {
+		if revokeErr := h.oauthHandler.RevokeToken(ctx, oauthConfigID); revokeErr != nil {
+			logger.Warn(fmt.Sprintf("failed to revoke admin bootstrap token after verification of MCP client %s: %v", clientID, revokeErr))
+		}
+		return
+	}
+	if promoteErr := h.store.ConfigStore.PromoteSharedOauthTokenToAdmin(ctx, oauthConfigID, clientID); promoteErr != nil {
+		logger.Warn(fmt.Sprintf("failed to retain admin bootstrap token for MCP client %s: %v", clientID, promoteErr))
+	}
+}
+
+// clearSavedBootstrapRecord clears the pending verification record of a client bootstrapped from
+// config.json whose OAuth completion saved its row although memory did not follow, and reports
+// whether the record was cleared. A client that was not bootstrapped has no record to clear. A
+// failure is logged: the client returns to pending_verification on restart until verification
+// runs again.
+func (h *MCPHandler) clearSavedBootstrapRecord(ctx context.Context, clientID string, configBootstrap bool) bool {
+	if !configBootstrap {
+		return false
+	}
+	if err := h.store.ConfigStore.ClearMCPClientPendingVerification(ctx, clientID); err != nil {
+		logger.Error(fmt.Sprintf("[OAuth Complete] MCP client %s completed authorization, but clearing its pending bootstrap config failed: %v. It returns to pending_verification on restart; re-run verification to retry.", clientID, err))
+		return false
+	}
+	return true
+}
+
 // activateVerifiedClient hands the runtime the result of config's admin
 // verification once the store has recorded it: the discovery it found, whose
 // resources, prompts and instructions are written to the row first (the full
@@ -620,26 +721,26 @@ func perUserDiscoveryOn(config *schemas.MCPClientConfig) bool {
 // passed. That config goes through the credential update, the same path a
 // completed OAuth sign-in takes to end a client's pending_verification. A
 // client already verified has nothing left to update there, which is not a
-// failure. Any other failure is only logged: the store has the record, which
+// failure. A failure to load the record into memory is returned, a
+// *lib.SavedNotAppliedError the caller answers as a saved change memory did
+// not follow. Any other failure is only logged: the store has the record, which
 // the client is read from again when it is next loaded.
-func (h *MCPHandler) activateVerifiedClient(ctx context.Context, config *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) {
+func (h *MCPHandler) activateVerifiedClient(ctx context.Context, config *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) error {
 	if perUserDiscoveryOn(config) {
 		verified := *config
 		verified.PendingVerification = false
 		if err := h.updateMCPClientCredentialsWithRetry(ctx, config.ID, &verified); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
+			if lib.IsSavedNotApplied(err) {
+				return err
+			}
 			logger.Warn(fmt.Sprintf("failed to activate MCP client %s after its verification: %v", config.ID, err))
 		}
-		return
+		return nil
 	}
 	h.persistMCPDiscovery(ctx, config.ID, discovery)
-	h.mcpManager.SetClientDiscovery(config.ID, discovery)
+	h.manager.SetClientDiscovery(config.ID, discovery)
+	return nil
 }
-
-// errVerificationNotReloaded marks a recordAdminVerification failure that came
-// after the store recorded the verification: only reading the row back into
-// memory failed. A retry would find the client verified and could not run the
-// step again, so the caller still activates the client before reporting it.
-var errVerificationNotReloaded = errors.New("verification recorded but not reloaded into memory")
 
 // recordAdminVerification records in the store that config, still waiting for
 // its admin step, passed it. Only a client with per_user_discovery on is read
@@ -647,7 +748,9 @@ var errVerificationNotReloaded = errors.New("verification recorded but not reloa
 // failure is returned, for the caller to report: the client works now but would
 // read as unverified again after a restart. For any other client the tools
 // already stored record the step, so a failure is only logged. Once the record
-// is written, a failure to reload the row wraps errVerificationNotReloaded.
+// is written, a failure to reload the row is a *lib.SavedNotAppliedError: a
+// retry would find the client verified and could not run the step again, so the
+// caller still activates the client before reporting it.
 func (h *MCPHandler) recordAdminVerification(ctx context.Context, config *schemas.MCPClientConfig) error {
 	if !config.PendingVerification {
 		return nil
@@ -655,7 +758,7 @@ func (h *MCPHandler) recordAdminVerification(ctx context.Context, config *schema
 	err := h.store.ConfigStore.ClearMCPClientPendingVerification(ctx, config.ID)
 	if err == nil {
 		if refreshErr := h.refreshMCPClientRow(ctx, config.ID); refreshErr != nil {
-			return fmt.Errorf("%w: MCP client %s: %w", errVerificationNotReloaded, config.ID, refreshErr)
+			return fmt.Errorf("MCP client %s: %w", config.ID, refreshErr)
 		}
 	}
 	if err != nil && !perUserDiscoveryOn(config) {
@@ -683,7 +786,7 @@ func isPrematureOAuthCompletion(flow *configstoreTables.TableMCPOauthFlow, now t
 // getMCPClientRuntimeState returns the live MCPConnectionState the running
 // manager currently holds for id, or "" if the client isn't registered
 // there — MCPClientConfig.State (the DB-sourced struct) is never populated
-// by GetMCPClientConfigByID, since state isn't a DB column; this is the
+// by MCPClientConfigFromTable, since state isn't a DB column; this is the
 // only way to read it for a single client outside the paginated list path.
 func (h *MCPHandler) getMCPClientRuntimeState(id string) (schemas.MCPConnectionState, error) {
 	clients, err := h.client.GetMCPClients()
@@ -714,13 +817,21 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	clientConfig, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, id)
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("MCP client '%s' not found", id))
 			return
 		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load MCP client: %v", err))
+		return
+	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	clientConfig := &stored
+	// Verification dials the stored connection string, so it carries the same rule
+	// as creating the client: a caller that reached this endpoint with no credential
+	// check may only have Bifrost dial a public address.
+	if rejectPrivateMCPTargetIfAuthBypassed(ctx, string(clientConfig.ConnectionType), clientConfig.ConnectionString) {
 		return
 	}
 	if clientConfig.AuthType != schemas.MCPAuthTypePerUserHeaders {
@@ -763,7 +874,7 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	discovery, verifyErr := h.mcpManager.VerifyHeadersConnection(bifrostCtx, clientConfig, canonUserHeaders)
+	discovery, verifyErr := h.manager.VerifyHeadersConnection(bifrostCtx, verificationConfigFor(ctx, clientConfig), canonUserHeaders)
 	if verifyErr != nil {
 		SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("Verification failed: %v", verifyErr))
 		return
@@ -776,12 +887,15 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 	// silently restore any fields an admin edited in the meantime (name,
 	// filters, pricing, disabled). A fresh read narrows that window to the
 	// moments between this read and the write. Nothing has been activated
-	// or persisted yet, so a failed reload leaves the retry path open.
-	clientConfig, err = h.store.ConfigStore.GetMCPClientConfigByID(ctx, id)
+	// or persisted yet, so a failed reload leaves the retry path open. Read
+	// as the row, so the replay answer below can count the tools it stores.
+	reloaded, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Verification succeeded but reloading the client for activation failed: %v", err))
 		return
 	}
+	reloadedConfig := configstore.MCPClientConfigFromTable(reloaded)
+	clientConfig = &reloadedConfig
 	// Re-check the replay guard against the freshly reloaded row: a
 	// concurrent verify-headers call (e.g. a double-click) may have
 	// completed its own discovery and recorded the client as verified during
@@ -800,20 +914,21 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 	// and run to completion, or the admin credential (retained further
 	// below) could never be repaired once a client has been verified once.
 	if isConcurrentVerifyReplay(wasPendingVerificationBeforeThisRequest, !clientConfig.PendingVerification) {
+		// The concurrent request stored its tools on the row before recording the verification.
+		storedTools := len(reloaded.DiscoveredTools)
 		SendJSON(ctx, map[string]any{
 			"status":      "success",
-			"message":     fmt.Sprintf("MCP client verified. %d tools discovered. Each user will submit their own header values on first tool use.", len(clientConfig.DiscoveredTools)),
-			"tools_count": len(clientConfig.DiscoveredTools),
+			"message":     fmt.Sprintf("MCP client verified. %d tools discovered. Each user will submit their own header values on first tool use.", storedTools),
+			"tools_count": storedTools,
 		})
 		return
 	}
 	// A client with per_user_discovery on keeps neither the discovery nor, below,
 	// the admin's credential: each caller discovers with their own.
 	keepsAdminDiscovery := !perUserDiscoveryOn(clientConfig)
+	var kept *schemas.MCPDiscovery
 	if keepsAdminDiscovery {
-		clientConfig.DiscoveredTools = tools
-		clientConfig.DiscoveredResources, clientConfig.DiscoveredResourceTemplates, clientConfig.DiscoveredPrompts = discovery.Resources, discovery.ResourceTemplates, discovery.Prompts
-		clientConfig.DiscoveredInstructions = discovery.Instructions
+		kept = discovery
 	}
 
 	// Activate the runtime client BEFORE persisting so a partial failure
@@ -836,7 +951,8 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 	// (ConfigHash only gates the connection-metadata block), so the update
 	// must carry the full config; a sparse struct would zero name,
 	// headers, pricing, and the other editable fields. clientConfig was
-	// re-loaded after discovery and carries the discovered tools.
+	// re-loaded after discovery; the tools are the ones kept from it, and none
+	// (which keeps the stored column) for a client that keeps no discovery.
 	//
 	// per_user_discovery is left unset, keeping the stored value: an update
 	// racing this one may have changed it.
@@ -866,7 +982,7 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 		MaxInstructionsLength:  clientConfig.MaxInstructionsLength,
 		AllowByDefault:         clientConfig.AllowByDefault,
 		PerUserHeaderKeys:      clientConfig.PerUserHeaderKeys,
-		DiscoveredTools:        clientConfig.DiscoveredTools,
+		DiscoveredTools:        kept.GetTools(),
 		Disabled:               clientConfig.Disabled,
 	}
 	if err := h.store.ConfigStore.UpdateMCPClientConfig(ctx, clientConfig.ID, updateReq); err != nil {
@@ -904,14 +1020,16 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 	// verification. A record written but not reloaded is a failed reload like
 	// the one above.
 	if err := h.recordAdminVerification(ctx, clientConfig); err != nil {
-		if !errors.Is(err, errVerificationNotReloaded) {
+		if !lib.IsSavedNotApplied(err) {
 			logger.Error(fmt.Sprintf("[PARTIAL SUCCESS] MCP client %s was verified but recording the verification failed: %v. Retry this endpoint to re-run verification.", clientConfig.ID, err))
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Verified successfully but recording the verification failed. Retry this endpoint to re-run verification: %v", err))
 			return
 		}
 		reloadErr = errors.Join(reloadErr, err)
 	}
-	h.activateVerifiedClient(ctx, clientConfig, discovery)
+	if err := h.activateVerifiedClient(ctx, clientConfig, discovery); err != nil {
+		reloadErr = errors.Join(reloadErr, err)
+	}
 
 	// Retain the admin's sample header values as the auth_mode='admin'
 	// credential so the periodic tool syncer (ClientToolSyncer.performSync)
@@ -924,7 +1042,7 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 	// since the client is verified and serving; it just means the tool list
 	// can't refresh (bootstrap) or the client keeps projecting needs_reauth
 	// until this endpoint is retried (repair).
-	if keepsAdminDiscovery && h.store.MCPHeadersProvider != nil {
+	if keepsAdminDiscovery {
 		if err := h.store.MCPHeadersProvider.UpsertCredential(ctx, &schemas.MCPHeadersUserCredential{
 			MCPClientID: clientConfig.ID,
 			AuthMode:    schemas.MCPAuthModeAdmin,
@@ -976,13 +1094,21 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	clientConfig, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, id)
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("MCP client '%s' not found", id))
 			return
 		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load MCP client: %v", err))
+		return
+	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	clientConfig := &stored
+	// Verification dials the stored connection string, so it carries the same rule
+	// as creating the client: a caller that reached this endpoint with no credential
+	// check may only have Bifrost dial a public address.
+	if rejectPrivateMCPTargetIfAuthBypassed(ctx, string(clientConfig.ConnectionType), clientConfig.ConnectionString) {
 		return
 	}
 	if clientConfig.AuthType != schemas.MCPAuthTypeTokenExchange {
@@ -999,7 +1125,7 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 	// retained admin credential actually needs repair. The write path below
 	// (activation, persistence, credential retention) is unconditional on
 	// success either way.
-	if h.store.OAuthProvider == nil || !h.store.OAuthProvider.TokenExchangeAvailable() {
+	if !h.store.OAuthProvider.TokenExchangeAvailable() {
 		SendError(ctx, fasthttp.StatusBadRequest, "token exchange is unavailable: user-identity authentication with an exchange client must be configured")
 		return
 	}
@@ -1022,7 +1148,7 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	discovery, verifyErr := h.mcpManager.VerifyPerUserOAuthConnection(bifrostCtx, clientConfig, adminResponse.AccessToken)
+	discovery, verifyErr := h.manager.VerifyPerUserOAuthConnection(bifrostCtx, verificationConfigFor(ctx, clientConfig), adminResponse.AccessToken)
 	if verifyErr != nil {
 		SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("Verification failed: %v", verifyErr))
 		return
@@ -1034,18 +1160,19 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 	// upstream round-trip, and activating before persisting keeps every
 	// partial failure retryable through this endpoint (the row's
 	// verification record is set last).
-	clientConfig, err = h.store.ConfigStore.GetMCPClientConfigByID(ctx, id)
+	row, err = h.store.ConfigStore.GetMCPClientByID(ctx, id)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Verification succeeded but reloading the client for activation failed: %v", err))
 		return
 	}
+	stored = configstore.MCPClientConfigFromTable(row)
+	clientConfig = &stored
 	// A client with per_user_discovery on keeps neither the discovery nor, below,
 	// the admin's credential: each caller exchanges and discovers their own.
 	keepsAdminDiscovery := !perUserDiscoveryOn(clientConfig)
+	var kept *schemas.MCPDiscovery
 	if keepsAdminDiscovery {
-		clientConfig.DiscoveredTools = tools
-		clientConfig.DiscoveredResources, clientConfig.DiscoveredResourceTemplates, clientConfig.DiscoveredPrompts = discovery.Resources, discovery.ResourceTemplates, discovery.Prompts
-		clientConfig.DiscoveredInstructions = discovery.Instructions
+		kept = discovery
 	}
 
 	if err := h.updateMCPClientWithRetry(bifrostCtx, clientConfig.ID, clientConfig); err != nil {
@@ -1056,7 +1183,9 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 
 	// Persist the discovered tools. Full struct for the same reason as
 	// verify-headers: the store writes every editable column from the given
-	// struct, so a sparse one would zero the other editable fields.
+	// struct, so a sparse one would zero the other editable fields. The tools
+	// are the ones kept, and none (which keeps the stored column) for a client
+	// that keeps no discovery.
 	//
 	// per_user_discovery is left unset, keeping the stored value: an update
 	// racing this one may have changed it.
@@ -1086,7 +1215,7 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 		MaxInstructionsLength:  clientConfig.MaxInstructionsLength,
 		AllowByDefault:         clientConfig.AllowByDefault,
 		TokenExchange:          clientConfig.TokenExchange,
-		DiscoveredTools:        clientConfig.DiscoveredTools,
+		DiscoveredTools:        kept.GetTools(),
 		Disabled:               clientConfig.Disabled,
 	}
 	if err := h.store.ConfigStore.UpdateMCPClientConfig(ctx, clientConfig.ID, updateReq); err != nil {
@@ -1121,14 +1250,16 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 	// verification. A record written but not reloaded is a failed reload like
 	// the one above.
 	if err := h.recordAdminVerification(ctx, clientConfig); err != nil {
-		if !errors.Is(err, errVerificationNotReloaded) {
+		if !lib.IsSavedNotApplied(err) {
 			logger.Error(fmt.Sprintf("[PARTIAL SUCCESS] MCP client %s was verified but recording the verification failed: %v. Retry this endpoint to re-run verification.", clientConfig.ID, err))
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Verified successfully but recording the verification failed. Retry this endpoint to re-run verification: %v", err))
 			return
 		}
 		reloadErr = errors.Join(reloadErr, err)
 	}
-	h.activateVerifiedClient(ctx, clientConfig, discovery)
+	if err := h.activateVerifiedClient(ctx, clientConfig, discovery); err != nil {
+		reloadErr = errors.Join(reloadErr, err)
+	}
 
 	// Retain the admin credential for the periodic tool syncer and the
 	// refresh worker. Deliberately last, mirroring verify-headers: on a
@@ -1161,10 +1292,15 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 // reference metadata passes through intact.
 // oauthBootstrapErrorStatus is the status for a failed OAuth bootstrap: 400 for a request the caller
 // must change, such as discovery refused because the target is a private address the private
-// allowlist does not permit, or endpoints discovery could not find, and 500 otherwise.
+// allowlist does not permit, a destination refused before the proxy was contacted, endpoints
+// discovery could not find, or an authorize URL that is not an absolute http(s) URL, and 500
+// otherwise.
 func oauthBootstrapErrorStatus(err error) int {
 	var blocked *network.PrivateTargetNotAllowedError
-	if errors.Is(err, oauth2.ErrClientMetadataDocumentWithClientID) || errors.Is(err, oauth2.ErrClientMetadataDocumentUnavailable) || errors.Is(err, oauth2.ErrOAuthDiscoveryFailed) || errors.As(err, &blocked) {
+	if errors.Is(err, oauth2.ErrProxiedLookupUnavailable) { // checked first: it may be wrapped in a 400 error
+		return fasthttp.StatusInternalServerError
+	}
+	if errors.Is(err, oauth2.ErrClientMetadataDocumentWithClientID) || errors.Is(err, oauth2.ErrClientMetadataDocumentUnavailable) || errors.Is(err, oauth2.ErrOAuthDiscoveryFailed) || errors.Is(err, oauth2.ErrInvalidAuthorizeURL) || errors.Is(err, oauth2.ErrProxiedDestinationBlocked) || errors.As(err, &blocked) {
 		return fasthttp.StatusBadRequest
 	}
 	return fasthttp.StatusInternalServerError
@@ -1644,18 +1780,20 @@ func (h *MCPHandler) forceSyncMCPLibrary(ctx *fasthttp.RequestCtx) {
 		count, err = h.store.ModelCatalog.ForceReloadMCPLibrary(ctx)
 	} else {
 		// Resolve the effective MCP library URL from framework config (DB → file → default).
+		// A URL saved through the API is fetched under the public-address rule it
+		// was accepted under; one from config.json may be on the operator's network.
 		mcpLibraryURL := modelcatalog.DefaultMCPLibraryURL
-		// Snapshot under the read lock; updateConfig swaps this pointer from
-		// another request goroutine.
-		h.store.Mu.RLock()
-		storedFrameworkConfig := h.store.FrameworkConfig
-		h.store.Mu.RUnlock()
-		if storedFrameworkConfig != nil && storedFrameworkConfig.Pricing != nil && storedFrameworkConfig.Pricing.MCPLibraryURL != nil {
-			if u := *storedFrameworkConfig.Pricing.MCPLibraryURL; u != "" {
-				mcpLibraryURL = u
-			}
+		publicOnly := false
+		pricing := h.store.FrameworkSettings().Pricing
+		if u := pricing.MCPLibraryURL; u != nil && *u != "" {
+			mcpLibraryURL = *u
+			publicOnly = pricing.MCPLibraryURLPublicOnly && *u != modelcatalog.DefaultMCPLibraryURL
 		}
-		count, err = modelcatalog.SyncMCPLibrary(ctx, mcpLibraryURL, h.store.ConfigStore)
+		if publicOnly {
+			count, err = modelcatalog.SyncMCPLibraryPublicOnly(ctx, mcpLibraryURL, h.store.ConfigStore)
+		} else {
+			count, err = modelcatalog.SyncMCPLibrary(ctx, mcpLibraryURL, h.store.ConfigStore)
+		}
 	}
 	if err != nil {
 		logger.Error("failed to sync MCP library: %v", err)
@@ -1963,6 +2101,8 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 			Disabled:               dbClient.Disabled,
 			PerUserHeaderKeys:      dbClient.PerUserHeaderKeys,
 			TokenExchange:          dbClient.TokenExchange,
+			ClientCredentials:      dbClient.ClientCredentials,
+			AWSSigV4:               dbClient.AWSSigV4,
 			OpenAPIConfig:          dbClient.OpenAPIConfig,
 		}
 		// Populate oauth client credentials from pre-fetched batch
@@ -2039,7 +2179,7 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 				CallersByTool: callersByTool,
 			}
 			resp.setResourcesAndPrompts(&connectedClient)
-			if aggregator, ok := h.mcpManager.(MCPClusterStateAggregator); ok {
+			if aggregator, ok := h.manager.(MCPClusterStateAggregator); ok {
 				local := schemas.MCPInstanceState{State: resolvedState, LastFailure: resp.LastFailure}
 				if aggState, nodeStates := aggregator.AggregateMCPClientState(clientConfig.ID, local); nodeStates != nil {
 					resp.State = aggState
@@ -2088,7 +2228,7 @@ func (h *MCPHandler) reconnectMCPClient(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "cannot reconnect a disabled MCP client: enable the client first")
 		return
 	}
-	if err := h.mcpManager.ReconnectMCPClient(ctx, id); err != nil {
+	if err := h.manager.ReconnectMCPClient(ctx, id); err != nil {
 		// Per-user OAuth (and any future client type that opts out of the
 		// shared-connection model) is a 400-class error: the request is
 		// well-formed, the client just doesn't support this operation.
@@ -2100,10 +2240,8 @@ func (h *MCPHandler) reconnectMCPClient(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	var reconnectedState map[string]any
-	if h.client != nil {
-		if state, stateErr := h.getMCPClientRuntimeState(id); stateErr == nil && state != "" {
-			reconnectedState = map[string]any{"state": state}
-		}
+	if state, stateErr := h.getMCPClientRuntimeState(id); stateErr == nil && state != "" {
+		reconnectedState = map[string]any{"state": state}
 	}
 	h.recordMCPClientAction(ctx, "mcp_client.reconnected", id, "", reconnectedState)
 	SendJSON(ctx, map[string]any{
@@ -2132,7 +2270,7 @@ func (h *MCPHandler) refreshMCPClientTools(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "cannot refresh tools for a disabled MCP client: enable the client first")
 		return
 	}
-	count, err := h.mcpManager.RefreshMCPClientTools(ctx, id)
+	count, err := h.manager.RefreshMCPClientTools(ctx, id)
 	if err != nil {
 		// An unknown client is the caller naming something that does not
 		// exist, not a discovery failure.
@@ -2239,8 +2377,8 @@ func (m *MCPSyncInterval) Resolve(existing time.Duration) (time.Duration, error)
 // UserHeaders carries a sample set of per-user-headers values used only for
 // upstream verification + tool discovery during create. Mirrors the per-user
 // OAuth flow where the admin's temp access token is used the same way: the
-// server runs discovery, attaches DiscoveredTools to the persisted config,
-// and discards the credentials. Ignored for non-per_user_headers auth types.
+// server runs discovery, stores the discovery with the client, and discards
+// the credentials. Ignored for non-per_user_headers auth types.
 //
 // The embedded table's tool_pricing is decoded but not used: through the API,
 // prices are set with an update, the only API path that stores them.
@@ -2286,31 +2424,33 @@ const maxToolSyncIntervalMinutes = int64(math.MaxInt64) / int64(time.Minute)
 // Immutable fields (connection_type, auth_type, connection_string, stdio_config) are not
 // accepted here; they cannot be changed after creation.
 type MCPClientUpdateRequest struct {
-	Name                   *string                         `json:"name,omitempty"`
-	Disabled               *bool                           `json:"disabled,omitempty"`
-	AllowByDefault         *bool                           `json:"allow_by_default,omitempty"`
-	IsCodeModeClient       *bool                           `json:"is_code_mode_client,omitempty"`
-	ServerTypeOnSlug       *string                         `json:"server_type_on_slug,omitempty"` // "inherit", "enabled" or "disabled"
-	IsPingAvailable        *bool                           `json:"is_ping_available,omitempty"`
-	NeedsSessionStickiness *bool                           `json:"needs_session_stickiness,omitempty"`
-	ToolSyncInterval       *MCPSyncInterval                `json:"tool_sync_interval,omitempty"`
-	MaxProtocolVersion     *string                         `json:"max_protocol_version,omitempty"` // "" = use the global setting
-	ToolExecutionTimeout   *int                            `json:"tool_execution_timeout,omitempty"`
-	MaxInstructionsLength  *int                            `json:"max_instructions_length,omitempty"`
-	Headers                map[string]schemas.SecretVar    `json:"headers,omitempty"`
-	AllowedExtraHeaders    *schemas.WhiteList              `json:"allowed_extra_headers,omitempty"`
-	ToolPricing            map[string]float64              `json:"tool_pricing,omitempty"`
-	ToolsToExecute         *schemas.WhiteList              `json:"tools_to_execute,omitempty"`
-	ToolsToAutoExecute     *schemas.WhiteList              `json:"tools_to_auto_execute,omitempty"`
-	PromptsToExpose        *schemas.WhiteList              `json:"prompts_to_expose,omitempty"`
-	ResourcesToExpose      *schemas.WhiteList              `json:"resources_to_expose,omitempty"`
-	PerUserHeaderKeys      *[]string                       `json:"per_user_header_keys,omitempty"`
-	PerUserDiscovery       *bool                           `json:"per_user_discovery,omitempty"`
-	TokenExchange          *schemas.MCPTokenExchangeConfig `json:"token_exchange,omitempty"`
-	TLSConfig              *schemas.MCPTLSConfig           `json:"tls_config,omitempty"`
-	VKConfigs              *[]MCPVKConfigRequest           `json:"vk_configs,omitempty"`
-	OauthConfig            *OAuthConfigRequest             `json:"oauth_config,omitempty"`
-	OpenAPIConfig          *schemas.MCPOpenAPIConfig       `json:"openapi_config,omitempty"` // openapi clients only; replaces the spec/credentials (PATCH-style inside the block)
+	Name                   *string                             `json:"name,omitempty"`
+	Disabled               *bool                               `json:"disabled,omitempty"`
+	AllowByDefault         *bool                               `json:"allow_by_default,omitempty"`
+	IsCodeModeClient       *bool                               `json:"is_code_mode_client,omitempty"`
+	ServerTypeOnSlug       *string                             `json:"server_type_on_slug,omitempty"` // "inherit", "enabled" or "disabled"
+	IsPingAvailable        *bool                               `json:"is_ping_available,omitempty"`
+	NeedsSessionStickiness *bool                               `json:"needs_session_stickiness,omitempty"`
+	ToolSyncInterval       *MCPSyncInterval                    `json:"tool_sync_interval,omitempty"`
+	MaxProtocolVersion     *string                             `json:"max_protocol_version,omitempty"` // "" = use the global setting
+	ToolExecutionTimeout   *int                                `json:"tool_execution_timeout,omitempty"`
+	MaxInstructionsLength  *int                                `json:"max_instructions_length,omitempty"`
+	Headers                map[string]schemas.SecretVar        `json:"headers,omitempty"`
+	AllowedExtraHeaders    *schemas.WhiteList                  `json:"allowed_extra_headers,omitempty"`
+	ToolPricing            map[string]float64                  `json:"tool_pricing,omitempty"`
+	ToolsToExecute         *schemas.WhiteList                  `json:"tools_to_execute,omitempty"`
+	ToolsToAutoExecute     *schemas.WhiteList                  `json:"tools_to_auto_execute,omitempty"`
+	PromptsToExpose        *schemas.WhiteList                  `json:"prompts_to_expose,omitempty"`
+	ResourcesToExpose      *schemas.WhiteList                  `json:"resources_to_expose,omitempty"`
+	PerUserHeaderKeys      *[]string                           `json:"per_user_header_keys,omitempty"`
+	PerUserDiscovery       *bool                               `json:"per_user_discovery,omitempty"`
+	TokenExchange          *schemas.MCPTokenExchangeConfig     `json:"token_exchange,omitempty"`
+	ClientCredentials      *schemas.MCPClientCredentialsConfig `json:"client_credentials,omitempty"`
+	AWSSigV4               *schemas.MCPAWSSigV4Config          `json:"aws_sigv4,omitempty"`
+	TLSConfig              *schemas.MCPTLSConfig               `json:"tls_config,omitempty"`
+	VKConfigs              *[]MCPVKConfigRequest               `json:"vk_configs,omitempty"`
+	OauthConfig            *OAuthConfigRequest                 `json:"oauth_config,omitempty"`
+	OpenAPIConfig          *schemas.MCPOpenAPIConfig           `json:"openapi_config,omitempty"` // openapi clients only; replaces the spec/credentials (PATCH-style inside the block)
 
 	// AllowOnAllVirtualKeys is the earlier name of allow_by_default, still accepted. AllowByDefault
 	// decides when both are sent; see schemas.ResolveAllowByDefault.
@@ -2356,6 +2496,22 @@ func rejectPrivateMCPTargetIfAuthBypassed(ctx *fasthttp.RequestCtx, connType str
 	return rejectPrivateURLIfAuthBypassed(ctx, connectionString.GetValue())
 }
 
+// verificationConfigFor returns the client config a verification dials with. The gate
+// above resolves the hostname once, before verification, and the verification transport
+// resolves it again when it connects. For a caller that reached the endpoint with no
+// credential check, the dial therefore follows the public-address rule as well: the
+// config handed to verification is a copy with RequirePublicTarget set, which selects the
+// dialer that checks every resolved address as it connects. The stored client is not
+// modified, so an authenticated admin still verifies a private client as before.
+func verificationConfigFor(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig) *schemas.MCPClientConfig {
+	if clientConfig == nil || clientConfig.RequirePublicTarget || !isAuthBypassed(ctx) {
+		return clientConfig
+	}
+	publicOnly := *clientConfig
+	publicOnly.RequirePublicTarget = true
+	return &publicOnly
+}
+
 // rejectPrivateURLIfAuthBypassed is the URL-shaped form of the gate above,
 // shared with the openapi paths (spec_url and the upstream base_url carry the
 // same SSRF exposure as an MCP connection_string). Returns true if the request
@@ -2398,11 +2554,15 @@ func privateTargetRefusal(rawURL string) (string, bool) {
 	}
 	for _, ip := range ips {
 		if !network.IsPublicIP(ip) {
-			return "unauthenticated callers cannot register MCP clients that connect to loopback, private-network, or link-local addresses; set an admin password to allow this", true
+			return privateMCPTargetRefusal, true
 		}
 	}
 	return "", false
 }
+
+// privateMCPTargetRefusal is the refusal for a caller that passed no credential check and names an
+// MCP target that resolves to a loopback, private-network or link-local address.
+const privateMCPTargetRefusal = "unauthenticated callers cannot register MCP clients that connect to loopback, private-network, or link-local addresses; set an admin password to allow this"
 
 // rejectStdioMCPClientIfAuthBypassed refuses to register a stdio MCP client for
 // a caller that was let through because dashboard auth is unconfigured or
@@ -2425,6 +2585,23 @@ func rejectStdioMCPClientIfAuthBypassed(ctx *fasthttp.RequestCtx, connType strin
 	return true
 }
 
+// rejectAWSSigV4IfAuthBypassed refuses to register an aws_sigv4 MCP client, or to
+// change one's aws_sigv4 block, for a caller let through because dashboard auth is
+// unconfigured or disabled. Such a client signs requests with Bifrost's own AWS
+// identity (and any role it may assume), which is no more a caller's to direct
+// than a stored secret reference. Returns true if the request was rejected (the
+// error response has already been written).
+func rejectAWSSigV4IfAuthBypassed(ctx *fasthttp.RequestCtx, authType string, block *schemas.MCPAWSSigV4Config) bool {
+	if authType != string(schemas.MCPAuthTypeAWSSigV4) && block == nil {
+		return false
+	}
+	if bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); !bypassed {
+		return false
+	}
+	SendError(ctx, fasthttp.StatusForbidden, "Configuring an aws_sigv4 MCP client requires an authenticated admin session: it signs requests with Bifrost's own AWS identity. Enable dashboard authentication, or provision this client via config.json instead.")
+	return true
+}
+
 // resourceCredentialResendRequired refuses an update that changes where the
 // id_jag resource credential is sent (the audience it is discovered from,
 // resource_token_endpoint, or the client assertion's audience) while keeping
@@ -2440,16 +2617,44 @@ func resourceCredentialResendRequired(existing, req *schemas.MCPTokenExchangeCon
 	targetChanged := req.ResourceTokenEndpointURL() != existing.ResourceTokenEndpointURL() ||
 		strings.TrimSpace(req.ResourceAssertionAudience) != strings.TrimSpace(existing.ResourceAssertionAudience) ||
 		strings.TrimSpace(req.Audience) != strings.TrimSpace(existing.Audience)
-	if targetChanged && (req.ResourceClientSecret.IsMaskedPlaceholder() || req.ResourcePrivateKey.IsMaskedPlaceholder()) {
+	if credentialResendRequired(targetChanged, req.ResourceClientSecret, req.ResourcePrivateKey) {
 		return fmt.Errorf("token_exchange.resource_client_secret and resource_private_key must be resent explicitly when audience, resource_token_endpoint or resource_assertion_audience changes")
 	}
 	return nil
 }
 
+// clientCredentialsResendRequired is resourceCredentialResendRequired for a
+// client_credentials block: a changed token_url (an emptied one is discovered
+// again) or assertion_audience needs the secret or key resent.
+func clientCredentialsResendRequired(existing, req *schemas.MCPClientCredentialsConfig) error {
+	if existing == nil || req == nil {
+		return nil
+	}
+	if credentialResendRequired(req.TargetChangedFrom(existing), req.ClientSecret, req.PrivateKey) {
+		return fmt.Errorf("client_credentials.client_secret and private_key must be resent explicitly when token_url or assertion_audience changes")
+	}
+	return nil
+}
+
+// credentialResendRequired reports whether an update that changes where a stored
+// credential is sent keeps any of creds through a masked placeholder: the stored
+// credential was never paired with the new target.
+func credentialResendRequired(targetChanged bool, creds ...*schemas.SecretVar) bool {
+	if !targetChanged {
+		return false
+	}
+	for _, c := range creds {
+		if c.IsMaskedPlaceholder() {
+			return true
+		}
+	}
+	return false
+}
+
 // mcpClientSecretReferences lists the credential-bearing fields of an MCP
 // client request whose value is an env./vault. reference rather than a literal.
 // Keys are wire field names so a refusal can name what to change.
-func mcpClientSecretReferences(headers map[string]schemas.SecretVar, connectionString *schemas.SecretVar, oauth *OAuthConfigRequest, tokenExchange *schemas.MCPTokenExchangeConfig, tlsConfig *schemas.MCPTLSConfig, openAPI *schemas.MCPOpenAPIConfig) []string {
+func mcpClientSecretReferences(headers map[string]schemas.SecretVar, connectionString *schemas.SecretVar, oauth *OAuthConfigRequest, tokenExchange *schemas.MCPTokenExchangeConfig, clientCredentials *schemas.MCPClientCredentialsConfig, tlsConfig *schemas.MCPTLSConfig, openAPI *schemas.MCPOpenAPIConfig) []string {
 	var refs []string
 	isRef := func(v *schemas.SecretVar) bool { return v != nil && v.Type() != schemas.SecretTypePlainText }
 	for name, value := range headers {
@@ -2486,6 +2691,17 @@ func mcpClientSecretReferences(headers map[string]schemas.SecretVar, connectionS
 			refs = append(refs, "token_exchange.resource_private_key")
 		}
 	}
+	if clientCredentials != nil {
+		if isRef(clientCredentials.ClientID) {
+			refs = append(refs, "client_credentials.client_id")
+		}
+		if isRef(clientCredentials.ClientSecret) {
+			refs = append(refs, "client_credentials.client_secret")
+		}
+		if isRef(clientCredentials.PrivateKey) {
+			refs = append(refs, "client_credentials.private_key")
+		}
+	}
 	if tlsConfig != nil && isRef(tlsConfig.CACertPEM) {
 		refs = append(refs, "tls_config.ca_cert_pem")
 	}
@@ -2514,7 +2730,6 @@ func rejectSecretReferencesIfAuthBypassed(ctx *fasthttp.RequestCtx, refs []strin
 	return true
 }
 
-// addMCPClient handles POST /api/mcp/client - Add a new MCP client
 // endpointSlugDerivable reports whether a usable /mcp/<slug> can be derived from the caller's
 // endpoint_slug, or failing that the name. The create handlers check this before any upstream dial
 // so an underivable slug fails with a 400 rather than after contacting the MCP server.
@@ -2526,6 +2741,7 @@ func endpointSlugDerivable(endpointSlug, name string) bool {
 	return configstore.Slugify(base) != ""
 }
 
+// addMCPClient handles POST /api/mcp/client - Add a new MCP client
 func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, h.store)
 	defer cancel()
@@ -2571,6 +2787,12 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	req.AuthType = string(authType)
+	// Refused before any auth-mode branch: the OAuth ones return pending_oauth
+	// early and would otherwise drop the block silently.
+	if req.ClientCredentials != nil && authType != schemas.MCPAuthTypeClientCredentials {
+		SendError(ctx, fasthttp.StatusBadRequest, "client_credentials can only be set for client_credentials clients")
+		return
+	}
 	isOpenAPIClient := req.ConnectionType == string(schemas.MCPConnectionTypeOpenAPI)
 
 	// Both gates run before anything else: registering a client is what makes
@@ -2579,7 +2801,15 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 	if rejectStdioMCPClientIfAuthBypassed(ctx, req.ConnectionType) {
 		return
 	}
-	if rejectSecretReferencesIfAuthBypassed(ctx, mcpClientSecretReferences(req.Headers, req.ConnectionString, req.OauthConfig, req.TokenExchange, req.TLSConfig, req.OpenAPIConfig)) {
+	if rejectAWSSigV4IfAuthBypassed(ctx, req.AuthType, req.AWSSigV4) {
+		return
+	}
+	// Checked here, not with the block below: the per-user branches return before it.
+	if req.AuthType != string(schemas.MCPAuthTypeAWSSigV4) && req.AWSSigV4 != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "aws_sigv4 can only be set for aws_sigv4 clients")
+		return
+	}
+	if rejectSecretReferencesIfAuthBypassed(ctx, mcpClientSecretReferences(req.Headers, req.ConnectionString, req.OauthConfig, req.TokenExchange, req.ClientCredentials, req.TLSConfig, req.OpenAPIConfig)) {
 		return
 	}
 	if rejectPrivateMCPTargetIfAuthBypassed(ctx, req.ConnectionType, req.ConnectionString) {
@@ -2645,9 +2875,9 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 	var preparedOpenAPI *preparedOpenAPIClient
 	if isOpenAPIClient {
 		switch req.AuthType {
-		case "", string(schemas.MCPAuthTypeNone), string(schemas.MCPAuthTypeHeaders), string(schemas.MCPAuthTypePerUserHeaders):
+		case "", string(schemas.MCPAuthTypeNone), string(schemas.MCPAuthTypeHeaders), string(schemas.MCPAuthTypePerUserHeaders), string(schemas.MCPAuthTypeAWSSigV4):
 		default:
-			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("auth_type %q is not supported for connection_type 'openapi' (use none, headers or per_user_headers)", req.AuthType))
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("auth_type %q is not supported for connection_type 'openapi' (use none, headers, per_user_headers or aws_sigv4)", req.AuthType))
 			return
 		}
 		if req.ConnectionString != nil && strings.TrimSpace(req.ConnectionString.GetValue()) != "" {
@@ -2808,24 +3038,23 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		}
 
 		// Verify connection and discover tools using the admin's sample
-		// header values. Discovered tools land on schemasConfig before we
-		// persist so the DB row includes them from the start — same
+		// header values. The discovery is stored with the client in the
+		// create, so the DB row includes it from the start, the same
 		// convention as the per-user OAuth branch below. Pass the canon
 		// form so the verify path sees the same keys the schema declares.
 		// A client with per_user_discovery on keeps no discovery: each caller
 		// discovers their own.
-		discovery, verifyErr := h.mcpManager.VerifyHeadersConnection(bifrostCtx, schemasConfig, canonUserHeaders)
+		discovery, verifyErr := h.manager.VerifyHeadersConnection(bifrostCtx, schemasConfig, canonUserHeaders)
 		if verifyErr != nil {
 			SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("Verification failed: %v", verifyErr))
 			return
 		}
+		var kept *schemas.MCPDiscovery
 		if !perUserDiscoveryOn(schemasConfig) {
-			schemasConfig.DiscoveredTools = discovery.Tools
-			schemasConfig.DiscoveredResources, schemasConfig.DiscoveredResourceTemplates, schemasConfig.DiscoveredPrompts = discovery.Resources, discovery.ResourceTemplates, discovery.Prompts
-			schemasConfig.DiscoveredInstructions = discovery.Instructions
+			kept = discovery
 		}
 
-		if err := h.store.ConfigStore.CreateMCPClientConfig(ctx, schemasConfig); err != nil {
+		if err := h.store.ConfigStore.CreateMCPClientConfig(ctx, schemasConfig, kept); err != nil {
 			if errors.Is(err, configstore.ErrAlreadyExists) {
 				SendError(ctx, fasthttp.StatusConflict, "An MCP client with this name already exists")
 				return
@@ -2849,7 +3078,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		// verified and serves callers either way, and verify-headers can store
 		// the credential later. A client with per_user_discovery on keeps no
 		// admin credential: each caller discovers with their own.
-		if h.store.MCPHeadersProvider != nil && !perUserDiscoveryOn(schemasConfig) {
+		if !perUserDiscoveryOn(schemasConfig) {
 			if err := h.store.MCPHeadersProvider.UpsertCredential(ctx, &schemas.MCPHeadersUserCredential{
 				MCPClientID: schemasConfig.ID,
 				AuthMode:    schemas.MCPAuthModeAdmin,
@@ -2859,7 +3088,16 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 				logger.Warn(fmt.Sprintf("failed to retain admin header credential for MCP client %s: %v", schemasConfig.ID, err))
 			}
 		}
-		if err := h.mcpManager.AddMCPClient(bifrostCtx, schemasConfig); err != nil {
+		if err := h.manager.AddMCPClient(bifrostCtx, schemasConfig); err != nil {
+			if lib.IsSavedNotApplied(err) {
+				// The client is saved; only memory did not follow, so the row stays and is linked
+				// into the config.json Virtual MCPs that name it, as a loaded client is.
+				logger.Error(fmt.Sprintf("failed to reload MCP client %s after create: %v", schemasConfig.ID, err))
+				lib.RecordAuditChange(ctx, "mcp_client.created", "mcp_client", schemasConfig.ID, schemasConfig.Name, nil, auditMCPClient(h.store, schemasConfig))
+				h.relinkConfigVirtualMCPs(ctx, schemasConfig.Name)
+				SendReloadFailure(ctx, "MCP client created")
+				return
+			}
 			if delErr := h.store.ConfigStore.DeleteMCPClientConfig(ctx, schemasConfig.ID); delErr != nil {
 				logger.Error(fmt.Sprintf("Failed to roll back MCP client config after AddMCPClient failure: %v", delErr))
 				lib.RecordAuditChange(ctx, "mcp_client.created", "mcp_client", schemasConfig.ID, schemasConfig.Name, nil, auditMCPClient(h.store, schemasConfig))
@@ -2892,7 +3130,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, "auth_type 'token_exchange' is not supported")
 			return
 		}
-		if h.store.OAuthProvider == nil || !h.store.OAuthProvider.TokenExchangeAvailable() {
+		if !h.store.OAuthProvider.TokenExchangeAvailable() {
 			SendError(ctx, fasthttp.StatusBadRequest, "auth_type 'token_exchange' requires user-identity authentication with an exchange client to be configured")
 			return
 		}
@@ -2919,17 +3157,9 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		// identity token and a virtual key; the 'error' conflict behavior
 		// would reject exactly those requests, so the two settings are
 		// mutually exclusive (enforced in both directions — see the
-		// client-config update path).
-		clientConfig, cfgErr := h.store.ConfigStore.GetClientConfig(ctx)
-		if cfgErr != nil {
-			// Fail closed: silently skipping this check on a read error
-			// would let a token_exchange client be created while
-			// dual_credential_conflict_behavior is still 'error', the exact
-			// pairing this validation exists to prevent.
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load client config to validate dual_credential_conflict_behavior: %v", cfgErr))
-			return
-		}
-		if clientConfig != nil && clientConfig.DualCredentialConflictBehavior == configstoreTables.DualCredentialConflictBehaviorError {
+		// client-config update path). The setting is read from the client
+		// settings record.
+		if h.store.ClientSettings().DualCredentialConflictBehavior == configstoreTables.DualCredentialConflictBehaviorError {
 			SendError(ctx, fasthttp.StatusBadRequest, "auth_type 'token_exchange' cannot be used while dual_credential_conflict_behavior is 'error': change it to 'prefer_idp' or 'prefer_vk' first")
 			return
 		}
@@ -2981,6 +3211,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		// activation as the admin discovery credential (see the retention
 		// block below).
 		var adminResponse *schemas.OAuth2TokenExchangeResponse
+		var kept *schemas.MCPDiscovery
 		response, exchangeErr := h.store.OAuthProvider.ExchangeAdminCredential(bifrostCtx, schemasConfig)
 		switch {
 		case errors.Is(exchangeErr, schemas.ErrExchangeSubjectTokenMissing):
@@ -2993,7 +3224,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("Admin credential exchange failed: %v", exchangeErr))
 			return
 		default:
-			discovery, verifyErr := h.mcpManager.VerifyPerUserOAuthConnection(bifrostCtx, schemasConfig, response.AccessToken)
+			discovery, verifyErr := h.manager.VerifyPerUserOAuthConnection(bifrostCtx, schemasConfig, response.AccessToken)
 			if verifyErr != nil {
 				SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("Verification failed: %v", verifyErr))
 				return
@@ -3002,13 +3233,11 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			// admin's credential: each caller discovers with their own.
 			if !perUserDiscoveryOn(schemasConfig) {
 				adminResponse = response
-				schemasConfig.DiscoveredTools = discovery.Tools
-				schemasConfig.DiscoveredResources, schemasConfig.DiscoveredResourceTemplates, schemasConfig.DiscoveredPrompts = discovery.Resources, discovery.ResourceTemplates, discovery.Prompts
-				schemasConfig.DiscoveredInstructions = discovery.Instructions
+				kept = discovery
 			}
 		}
 
-		if err := h.store.ConfigStore.CreateMCPClientConfig(ctx, schemasConfig); err != nil {
+		if err := h.store.ConfigStore.CreateMCPClientConfig(ctx, schemasConfig, kept); err != nil {
 			if errors.Is(err, configstore.ErrAlreadyExists) {
 				SendError(ctx, fasthttp.StatusConflict, "An MCP client with this name already exists")
 				return
@@ -3024,7 +3253,22 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to create MCP config: %v", err))
 			return
 		}
-		if err := h.mcpManager.AddMCPClient(bifrostCtx, schemasConfig); err != nil {
+		if err := h.manager.AddMCPClient(bifrostCtx, schemasConfig); err != nil {
+			if lib.IsSavedNotApplied(err) {
+				// The client is saved; only memory did not follow, so the row stays, is linked into
+				// the config.json Virtual MCPs that name it and keeps the admin credential, as a
+				// loaded client does.
+				logger.Error(fmt.Sprintf("failed to reload MCP client %s after create: %v", schemasConfig.ID, err))
+				lib.RecordAuditChange(ctx, "mcp_client.created", "mcp_client", schemasConfig.ID, schemasConfig.Name, nil, auditMCPClient(h.store, schemasConfig))
+				h.relinkConfigVirtualMCPs(ctx, schemasConfig.Name)
+				if adminResponse != nil {
+					if retainErr := h.store.OAuthProvider.RetainExchangeAdminCredential(ctx, schemasConfig, adminResponse); retainErr != nil {
+						logger.Warn(fmt.Sprintf("failed to retain admin exchange credential for MCP client %s: %v", schemasConfig.ID, retainErr))
+					}
+				}
+				SendReloadFailure(ctx, "MCP client created")
+				return
+			}
 			if delErr := h.store.ConfigStore.DeleteMCPClientConfig(ctx, schemasConfig.ID); delErr != nil {
 				logger.Error(fmt.Sprintf("Failed to roll back MCP client config after AddMCPClient failure: %v", delErr))
 				lib.RecordAuditChange(ctx, "mcp_client.created", "mcp_client", schemasConfig.ID, schemasConfig.Name, nil, auditMCPClient(h.store, schemasConfig))
@@ -3046,7 +3290,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			}
 		}
 
-		message := fmt.Sprintf("MCP client registered. %d tools discovered. Callers' identity tokens are exchanged automatically on each tool use.", len(schemasConfig.DiscoveredTools))
+		message := fmt.Sprintf("MCP client registered. %d tools discovered. Callers' identity tokens are exchanged automatically on each tool use.", len(kept.GetTools()))
 		switch {
 		case schemasConfig.PendingVerification:
 			message = "MCP client registered in pending verification. Verify it from an identity-authenticated session to discover tools."
@@ -3237,6 +3481,37 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// client_credentials: nothing interactive. The token endpoint is discovered
+	// when not given and checked against what the authorization server
+	// advertises, and one token is requested, before anything is stored; the
+	// client then connects like a headers client.
+	var clientCredentials *schemas.MCPClientCredentialsConfig
+	if req.AuthType == string(schemas.MCPAuthTypeClientCredentials) {
+		if req.ClientCredentials == nil {
+			SendError(ctx, fasthttp.StatusBadRequest, "client_credentials is required for client_credentials auth type")
+			return
+		}
+		resolved, err := h.store.OAuthProvider.ResolveClientCredentials(ctx, strings.TrimSpace(req.ConnectionString.GetValue()), req.RequirePublicTarget, req.ClientCredentials)
+		if err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+		clientCredentials = resolved
+	}
+
+	// aws_sigv4: the block and the headers are checked here; the client then
+	// connects like a headers client, and that connect is its first signed request.
+	if req.AuthType == string(schemas.MCPAuthTypeAWSSigV4) {
+		if err := req.AWSSigV4.Validate(); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+		if err := schemas.CheckAWSSigV4Headers(req.Headers, req.AllowedExtraHeaders); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	// Convert to schemas.MCPClientConfig for runtime bifrost client (without tool_pricing)
 	schemasConfig := &schemas.MCPClientConfig{
 		ID:                     req.ClientID,
@@ -3264,6 +3539,8 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		ToolExecutionTimeout:   resolvedToolExecutionTimeout,
 		MaxInstructionsLength:  resolvedMaxInstructionsLength,
 		AllowByDefault:         req.AllowByDefault,
+		ClientCredentials:      clientCredentials,
+		AWSSigV4:               req.AWSSigV4,
 	}
 	if preparedOpenAPI != nil {
 		schemasConfig.OpenAPIConfig = preparedOpenAPI.config
@@ -3272,7 +3549,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 
 	// Creating MCP client config in config store
 	if h.store.ConfigStore != nil {
-		if err := h.store.ConfigStore.CreateMCPClientConfig(ctx, schemasConfig); err != nil {
+		if err := h.store.ConfigStore.CreateMCPClientConfig(ctx, schemasConfig, nil); err != nil {
 			if errors.Is(err, configstore.ErrAlreadyExists) {
 				SendError(ctx, fasthttp.StatusConflict, "An MCP client with this name already exists")
 				return
@@ -3289,7 +3566,16 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
-	if err := h.mcpManager.AddMCPClient(bifrostCtx, schemasConfig); err != nil {
+	if err := h.manager.AddMCPClient(bifrostCtx, schemasConfig); err != nil {
+		if lib.IsSavedNotApplied(err) {
+			// The client is saved; only memory did not follow, so the row stays and is linked
+			// into the config.json Virtual MCPs that name it, as a loaded client is.
+			logger.Error(fmt.Sprintf("failed to reload MCP client %s after create: %v", schemasConfig.ID, err))
+			lib.RecordAuditChange(ctx, "mcp_client.created", "mcp_client", schemasConfig.ID, schemasConfig.Name, nil, auditMCPClient(h.store, schemasConfig))
+			h.relinkConfigVirtualMCPs(ctx, schemasConfig.Name)
+			SendReloadFailure(ctx, "MCP client created")
+			return
+		}
 		// Delete the created config from config store
 		if h.store.ConfigStore != nil {
 			if err := h.store.ConfigStore.DeleteMCPClientConfig(ctx, schemasConfig.ID); err != nil {
@@ -3299,7 +3585,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 				return
 			}
 		}
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to connect MCP client: %v", err))
+		SendError(ctx, mcpConnectFailureStatus(err), fmt.Sprintf("Failed to connect MCP client: %v", err))
 		return
 	}
 	h.relinkConfigVirtualMCPs(ctx, schemasConfig.Name)
@@ -3309,6 +3595,36 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		"status":  "success",
 		"message": "MCP client connected successfully",
 	})
+}
+
+// mcpConnectFailureStatus is the status a create answers when the new client could not
+// connect: 400 when the aws_sigv4 signer refused a request the configured server led it to
+// (a message endpoint on another origin, a redirect), which the same configuration repeats
+// on every attempt; 500 for any other failure.
+func mcpConnectFailureStatus(err error) int {
+	if errors.Is(err, mcputils.ErrAWSSigV4OriginMismatch) || errors.Is(err, mcputils.ErrAWSSigV4Redirect) {
+		return fasthttp.StatusBadRequest
+	}
+	return fasthttp.StatusInternalServerError
+}
+
+// storedMCPClientConfig reads MCP client id's stored row and converts it with the live store's
+// loader converter, for an update to merge onto. It returns the config, the row, and whether the
+// row exists. Without a config store it returns runtime, the live record, which is then the
+// client's only copy, and no row.
+func (h *MCPHandler) storedMCPClientConfig(ctx context.Context, id string, runtime *schemas.MCPClientConfig) (*schemas.MCPClientConfig, *configstoreTables.TableMCPClient, bool, error) {
+	if h.store.ConfigStore == nil {
+		return runtime, nil, true, nil
+	}
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+	if errors.Is(err, configstore.ErrNotFound) {
+		return nil, nil, false, nil
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	config := configstore.MCPClientConfigFromTable(row)
+	return &config, row, true, nil
 }
 
 // updateMCPClient handles PUT /api/mcp/client/{id} - Edit MCP client
@@ -3348,15 +3664,32 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Fetch existing config first — needed to resolve optional fields before validation.
-	// It keeps its pre-update values throughout: UpdateMCPClient below replaces the live
-	// store's record rather than changing this one.
-	existingConfig := findMCPClientConfig(h.store, id)
-	if existingConfig == nil {
+	// The stored row is the merge base: a field the request omits keeps what the database
+	// holds, never the live record, which may be behind a change another node made. Without a
+	// config store the live record is the client's only copy and serves as the base.
+	// runtimeConfig is the live record, kept for what compares with the running client and for
+	// the audit; it keeps its pre-update values throughout, since UpdateMCPClient below replaces
+	// the live store's record rather than changing this one. A client memory does not hold has no
+	// running client to update, so it answers 404 like one the database does not hold.
+	runtimeConfig := findMCPClientConfig(h.store, id)
+	if runtimeConfig == nil {
 		SendError(ctx, fasthttp.StatusNotFound, "MCP client not found")
 		return
 	}
-	before := auditMCPClient(h.store, existingConfig)
-	if rejectSecretReferencesIfAuthBypassed(ctx, mcpClientSecretReferences(req.Headers, nil, req.OauthConfig, req.TokenExchange, req.TLSConfig, req.OpenAPIConfig)) {
+	existingConfig, oldDBConfig, found, err := h.storedMCPClientConfig(ctx, id, runtimeConfig)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get existing mcp client config: %v", err))
+		return
+	}
+	if !found {
+		SendError(ctx, fasthttp.StatusNotFound, "MCP client not found")
+		return
+	}
+	before := auditMCPClient(h.store, runtimeConfig)
+	if rejectAWSSigV4IfAuthBypassed(ctx, "", req.AWSSigV4) {
+		return
+	}
+	if rejectSecretReferencesIfAuthBypassed(ctx, mcpClientSecretReferences(req.Headers, nil, req.OauthConfig, req.TokenExchange, req.ClientCredentials, req.TLSConfig, req.OpenAPIConfig)) {
 		return
 	}
 	if err := validateNeedsSessionStickiness(req.NeedsSessionStickiness, existingConfig.ConnectionType); err != nil {
@@ -3426,8 +3759,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// verified on enable instead, which dials for real.
 	sharedHeaderAuth := existingConfig.AuthType == schemas.MCPAuthTypeHeaders || existingConfig.AuthType == schemas.MCPAuthTypeNone
 	remoteTransport := existingConfig.ConnectionType == schemas.MCPConnectionTypeHTTP || existingConfig.ConnectionType == schemas.MCPConnectionTypeSSE
-	staticHeadersChanged := sharedHeaderAuth && remoteTransport && !disabled &&
-		req.Headers != nil && !mcpHeadersEqual(existingConfig.Headers, headers)
+	// Whether an edit changes the connection compares with the running client, not the stored
+	// row: a row another process wrote may be ahead of what this client dials with. That holds for
+	// settings the request leaves out too, since the update takes the stored ones.
+	staticHeadersChanged := sharedHeaderAuth && remoteTransport && !disabled && !mcpHeadersEqual(runtimeConfig.Headers, headers)
 
 	// TLSConfig: if omitted keep existing; if provided, restore raw CACertPEM when the
 	// incoming value is the redacted placeholder returned by the API.
@@ -3443,13 +3778,23 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		}
 		tlsConfig = &tlsCopy
 	}
+	// Weakening TLS would expose what an aws_sigv4 client signs with Bifrost's own identity.
+	if authBypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); authBypassed &&
+		existingConfig.AuthType == schemas.MCPAuthTypeAWSSigV4 && !mcpTLSConfigEqual(existingConfig.TLSConfig, tlsConfig) {
+		SendError(ctx, fasthttp.StatusForbidden, "Changing the TLS settings of an aws_sigv4 MCP client requires an authenticated admin session: its requests are signed with Bifrost's own AWS identity. Enable dashboard authentication, or provision this client via config.json instead.")
+		return
+	}
 	// A TLS edit is baked into the live transport the same way a header is, so
 	// it takes the same path: tried first where the pre-flight can reach the
 	// upstream with the client's own credential (headers and none), then
 	// applied by redialing.
-	tlsChanged := remoteTransport && !disabled && !mcpTLSConfigEqual(existingConfig.TLSConfig, tlsConfig)
+	tlsChanged := remoteTransport && !disabled && !mcpTLSConfigEqual(runtimeConfig.TLSConfig, tlsConfig)
 	preflightConnectionEdit := staticHeadersChanged || (tlsChanged && sharedHeaderAuth)
-	connectionEditChanged := (staticHeadersChanged || tlsChanged) && !existingConfig.Disabled
+	// An aws_sigv4 client's headers are set on its live connection too. They aren't
+	// checked against the server first: VerifyHeadersConnection doesn't sign.
+	sigV4HeadersChanged := existingConfig.AuthType == schemas.MCPAuthTypeAWSSigV4 && remoteTransport && !disabled &&
+		!mcpHeadersEqual(runtimeConfig.Headers, headers)
+	connectionEditChanged := (staticHeadersChanged || sigV4HeadersChanged || tlsChanged) && !runtimeConfig.Disabled
 	resolvedMaxProtocolVersion := existingConfig.MaxProtocolVersion
 	if req.MaxProtocolVersion != nil {
 		if err := schemas.ValidateMCPMaxProtocolVersion("max_protocol_version", *req.MaxProtocolVersion); err != nil {
@@ -3561,6 +3906,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		candidate := mergeOpenAPIConfigUpdate(existingConfig.OpenAPIConfig, req.OpenAPIConfig, openAPIOptionsSent(ctx.PostBody()))
 		if authBypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); authBypassed && req.OpenAPIConfig != nil &&
 			openAPITargetChanged(existingConfig.OpenAPIConfig, candidate) && openAPIRetargetCarriesStoredSecrets(existingConfig, candidate, headers) {
+			if existingConfig.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+				SendError(ctx, fasthttp.StatusForbidden, "Changing an aws_sigv4 OpenAPI client's spec, spec_url or base_url requires an authenticated admin session: its requests are signed with Bifrost's own AWS identity. Enable dashboard authentication, or provision this client via config.json instead.")
+				return
+			}
 			SendError(ctx, fasthttp.StatusForbidden, "Changing an OpenAPI client's spec, spec_url or base_url while it keeps stored credentials or headers requires an authenticated admin session; dashboard auth is currently disabled or unconfigured. Send replacement security_credentials and headers (or {} to clear them), or enable dashboard authentication.")
 			return
 		}
@@ -3684,11 +4033,9 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		// Same check as at create.
-		if h.store.OAuthProvider != nil {
-			if err := h.store.OAuthProvider.ValidateTokenExchangeConfig(ctx, req.TokenExchange); err != nil {
-				SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-				return
-			}
+		if err := h.store.OAuthProvider.ValidateTokenExchangeConfig(ctx, req.TokenExchange); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
 		}
 	}
 	// A real change to the token_exchange scoping block invalidates the
@@ -3702,6 +4049,69 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// "Re-verify as me". Unlike OAuth there's no per-user row to cascade —
 	// end-user exchanged tokens are cache-only and simply re-exchange fresh
 	// on the next call once evicted below.
+	// client_credentials: masked values keep the stored ones, and the block is
+	// resolved again (discovery when token_url was cleared, then a token
+	// request) only when something changed. A change is applied to the live
+	// client like a header edit.
+	clientCredentials := existingConfig.ClientCredentials
+	if req.ClientCredentials != nil {
+		if existingConfig.AuthType != schemas.MCPAuthTypeClientCredentials {
+			SendError(ctx, fasthttp.StatusBadRequest, "client_credentials can only be set for client_credentials clients")
+			return
+		}
+		if err := clientCredentialsResendRequired(existingConfig.ClientCredentials, req.ClientCredentials); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+		req.ClientCredentials.KeepMaskedFrom(existingConfig.ClientCredentials)
+		if !req.ClientCredentials.Equal(existingConfig.ClientCredentials) {
+			// An unauthenticated caller gets the public-address rule, as on create.
+			if authBypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); authBypassed {
+				requirePublicTarget = true
+			}
+			resolved, err := h.store.OAuthProvider.ResolveClientCredentials(ctx, strings.TrimSpace(existingConfig.ConnectionString.GetValue()), requirePublicTarget, req.ClientCredentials)
+			if err != nil {
+				SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+				return
+			}
+			clientCredentials = resolved
+		}
+	}
+
+	// aws_sigv4: the block is replaced whole and checked; a change re-signs the
+	// live client's connection like a header edit. The headers are checked
+	// against the signer's whatever changed, since either may be edited alone.
+	awsSigV4 := existingConfig.AWSSigV4
+	if req.AWSSigV4 != nil {
+		if existingConfig.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+			SendError(ctx, fasthttp.StatusBadRequest, "aws_sigv4 can only be set for aws_sigv4 clients")
+			return
+		}
+		req.AWSSigV4.KeepMaskedFrom(existingConfig.AWSSigV4)
+		if err := req.AWSSigV4.Validate(); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+		if !req.AWSSigV4.Equal(existingConfig.AWSSigV4) {
+			awsSigV4 = req.AWSSigV4
+		}
+	}
+	connectionEditChanged = connectionEditChanged || (!runtimeConfig.Disabled &&
+		(!clientCredentials.Equal(runtimeConfig.ClientCredentials) || !awsSigV4.Equal(runtimeConfig.AWSSigV4)))
+	if existingConfig.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+		headers, extras := existingConfig.Headers, existingConfig.AllowedExtraHeaders
+		if req.Headers != nil {
+			headers = req.Headers
+		}
+		if req.AllowedExtraHeaders != nil {
+			extras = *req.AllowedExtraHeaders
+		}
+		if err := schemas.CheckAWSSigV4Headers(headers, extras); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	shouldMarkExchangeNeedsReauth := req.TokenExchange != nil &&
 		existingConfig.AuthType == schemas.MCPAuthTypeTokenExchange &&
 		existingConfig.TokenExchange.DiffersFrom(req.TokenExchange)
@@ -3773,6 +4183,12 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			resolvedOauthFields.ClientSecret = req.OauthConfig.ClientSecret
 		}
 		if trimmed := strings.TrimSpace(req.OauthConfig.AuthorizeURL); trimmed != "" {
+			// The authorize URL is opened in the user's browser: refuse anything but
+			// an absolute http(s) URL, as the create path does.
+			if err := oauth2.ValidateAuthorizeURL(trimmed); err != nil {
+				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("%v: %v", oauth2.ErrInvalidAuthorizeURL, err))
+				return
+			}
 			resolvedOauthFields.AuthorizeURL = trimmed
 		}
 		if trimmed := strings.TrimSpace(req.OauthConfig.TokenURL); trimmed != "" {
@@ -3855,7 +4271,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			}
 		}
 		bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, h.store)
-		_, verifyErr := h.mcpManager.VerifyHeadersConnection(bifrostCtx, &verifyConfig, verifyHeaders)
+		_, verifyErr := h.manager.VerifyHeadersConnection(bifrostCtx, &verifyConfig, verifyHeaders)
 		cancel()
 		if verifyErr != nil {
 			edited := "headers"
@@ -3877,22 +4293,12 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// UpdateMCPClient even run, would mean a later failure in either reports
 	// this request as failed while every holder was already signed out.
 
-	var oldDBConfig *configstoreTables.TableMCPClient
-	pendingVerification := existingConfig.PendingVerification
-	if h.store.ConfigStore != nil {
-		var err error
-		oldDBConfig, err = h.store.ConfigStore.GetMCPClientByID(ctx, id)
-		if err != nil {
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get existing mcp client config: %v", err))
-			return
-		}
-	}
 	// The request flips per_user_discovery when the value differs from the runtime's, or, when it
 	// sends the flag, from the stored one, which the store compares against: a committed flip whose
 	// read-back or runtime update failed leaves the two apart until the runtime catches up.
 	storedPerUserDiscovery := oldDBConfig != nil && oldDBConfig.PerUserDiscovery != nil && *oldDBConfig.PerUserDiscovery
 	wantPerUserDiscovery := perUserDiscovery != nil && *perUserDiscovery
-	perUserDiscoveryChanged := perUserDiscoveryOn(existingConfig) != wantPerUserDiscovery ||
+	perUserDiscoveryChanged := perUserDiscoveryOn(runtimeConfig) != wantPerUserDiscovery ||
 		(req.PerUserDiscovery != nil && oldDBConfig != nil && storedPerUserDiscovery != wantPerUserDiscovery)
 
 	perUserHeaderKeys := resolvePerUserHeaderKeys(existingConfig, req)
@@ -3934,6 +4340,8 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		Disabled:               disabled,
 		PerUserHeaderKeys:      perUserHeaderKeys,
 		TokenExchange:          tokenExchange,
+		ClientCredentials:      clientCredentials,
+		AWSSigV4:               awsSigV4,
 		TLSConfig:              tlsConfig,
 		OpenAPIConfig:          resolvedOpenAPIConfig,
 		PerUserDiscovery:       req.PerUserDiscovery, // only what was asked: the store keeps its own value when nil, and runs a flip only on a change
@@ -3990,9 +4398,11 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		Disabled:               disabled,
 		PerUserHeaderKeys:      perUserHeaderKeys,
 		TokenExchange:          tokenExchange,
+		ClientCredentials:      clientCredentials,
+		AWSSigV4:               awsSigV4,
 		OpenAPIConfig:          resolvedOpenAPIConfig,
 		PerUserDiscovery:       perUserDiscovery,
-		PendingVerification:    pendingVerification,
+		PendingVerification:    existingConfig.PendingVerification,
 	}
 
 	if h.store.ConfigStore != nil {
@@ -4016,7 +4426,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		// below delete them with the credentials they were made with. Every node
 		// drops its cached copies once the update ends, whichever step it ends at.
 		if perUserDiscoveryOn(existingConfig) || storedPerUserDiscovery {
-			defer h.mcpCredentialCacheManager.EvictMCPPerUserDiscoveryCacheByMCPClient(ctx, id)
+			defer h.manager.EvictMCPPerUserDiscoveryCacheByMCPClient(ctx, id)
 		}
 		// Turning the flag on or off also reset the record of the client's admin
 		// step, which the runtime takes from this update, read back here. Turning
@@ -4030,21 +4440,24 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		// applied and brings the runtime up to it.
 		if perUserDiscoveryChanged {
 			if perUserDiscovery != nil && *perUserDiscovery {
-				h.mcpCredentialCacheManager.EvictOauthTokenCacheByMCPClient(ctx, id)
-				h.mcpCredentialCacheManager.EvictMCPHeaderCredentialCacheByMCPClient(ctx, id)
+				h.manager.EvictOauthTokenCacheByMCPClient(ctx, id)
+				h.manager.EvictMCPHeaderCredentialCacheByMCPClient(ctx, id)
 			}
-			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, id)
+			// Read back with the retries a reload gives its re-read, so one failed read does not
+			// leave the running client behind the committed flip.
+			stored, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableMCPClient, error) {
+				return h.store.ConfigStore.GetMCPClientByID(readCtx, id)
+			})
 			if err != nil {
 				// The flip committed with every resolved field of this request.
-				lib.RecordAuditChange(ctx, "mcp_client.updated", "mcp_client", id, name, before, auditMCPClient(h.store, mcpClientAfterUpdate(existingConfig, schemasConfig)))
-				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("per_user_discovery was changed, but reading the client back failed, so the running client does not have the change yet; send the request again to apply it: %v", err))
+				lib.RecordAuditChange(ctx, "mcp_client.updated", "mcp_client", id, name, before, auditMCPClient(h.store, mcpClientAfterUpdate(runtimeConfig, schemasConfig)))
+				logger.Error(fmt.Sprintf("per_user_discovery of MCP client %s was changed, but reading the client back failed, so the running client does not have the change yet; the same request sent again applies it: %v", id, err))
+				sendReadBackFailure(ctx, err, "MCP client updated", func(error) { SendError(ctx, fasthttp.StatusNotFound, "MCP client not found") })
 				return
 			}
-			pendingVerification = stored.PendingVerification
+			schemasConfig.PendingVerification = stored.AwaitsAdminVerification()
 		}
 	}
-
-	schemasConfig.PendingVerification = pendingVerification
 
 	// Compare per-call-ness before/after so the response can tell the admin
 	// whether this update actually changed how the client connects (only
@@ -4053,10 +4466,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// sides). UpdateMCPClient below applies the change live: it closes the
 	// persistent connection if this just became per-call, or dials one if it
 	// just became sticky.
-	wasPerCallConnection := h.mcpManager.RequiresPerCallConnection(existingConfig)
-	isPerCallConnection := h.mcpManager.RequiresPerCallConnection(schemasConfig)
-	// Snapshotted now: existingConfig is the live entry the runtime update replaces.
-	afterConfig := *mcpClientAfterUpdate(existingConfig, schemasConfig)
+	wasPerCallConnection := h.manager.RequiresPerCallConnection(runtimeConfig)
+	isPerCallConnection := h.manager.RequiresPerCallConnection(schemasConfig)
+	// Snapshotted now: runtimeConfig is the live entry the runtime update replaces.
+	afterConfig := *mcpClientAfterUpdate(runtimeConfig, schemasConfig)
 	if req.PerUserDiscovery == nil && oldDBConfig != nil {
 		afterConfig.PerUserDiscovery = oldDBConfig.PerUserDiscovery // an omitted flag keeps the stored value, which can differ from the runtime's
 	}
@@ -4073,7 +4486,11 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// needs_session_stickiness with one of those other changes. The dial failure is
 	// folded into the final response instead of an early one.
 	var sharedConnectErr error
-	if err := h.mcpManager.UpdateMCPClient(ctx, id, schemasConfig); err != nil {
+	// notLoadedErr records a saved edit that memory did not follow, from the client update or
+	// the credential update below. Like sharedConnectErr it does not end the request: every
+	// later step still runs, and the request then answers the saved-but-not-loaded 500.
+	var notLoadedErr error
+	if err := h.manager.UpdateMCPClient(ctx, id, schemasConfig); err != nil {
 		// ErrMCPEnableConnectFailed joins ErrMCPSharedConnectFailedAfterUpdate
 		// here for the same reason: the runtime already committed the change
 		// (the client is un-disabled, with a checker retrying — its state
@@ -4087,6 +4504,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			// checker retrying the dial. Keep the persisted row.
 			logger.Error(fmt.Sprintf("MCP client %s updated, but its shared connection could not be established: %v", id, err))
 			sharedConnectErr = err
+		} else if lib.IsSavedNotApplied(err) {
+			// The edit is saved; only memory did not follow, so the row keeps it.
+			logger.Error(fmt.Sprintf("failed to reload MCP client %s after update: %v", id, err))
+			notLoadedErr = err
 		} else {
 			// Rollback DB update to keep DB and memory in sync, unless it flipped
 			// per_user_discovery (see the read-back above).
@@ -4144,7 +4565,11 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		if err := h.updateMCPClientCredentialsWithRetry(ctx, id, schemasConfig); err != nil &&
 			!errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
 			logger.Error(fmt.Sprintf("MCP client %s updated, but applying the new headers or TLS settings to the live client failed: %v", id, err))
-			if isPerCallConnection {
+			// Memory not following the saved edit is the saved-but-not-loaded answer, not a
+			// partial success, which is only for a client that could not connect.
+			if lib.IsSavedNotApplied(err) {
+				notLoadedErr = err
+			} else if isPerCallConnection {
 				toolRefreshErr = err
 			} else {
 				sharedConnectErr = err
@@ -4153,7 +4578,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	}
 
 	if rebuildOpenAPIServer && sharedConnectErr == nil {
-		if _, err := h.mcpManager.RefreshMCPClientTools(ctx, id); err != nil {
+		if _, err := h.manager.RefreshMCPClientTools(ctx, id); err != nil {
 			logger.Error(fmt.Sprintf("MCP client %s updated, but rebuilding its OpenAPI server from spec_url failed: %v", id, err))
 			toolRefreshErr = err
 		}
@@ -4174,7 +4599,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		if rotated {
-			h.mcpCredentialCacheManager.EvictOauthTokenCacheByMCPClient(ctx, id)
+			h.manager.EvictOauthTokenCacheByMCPClient(ctx, id)
 			// Rotation just cascaded every token bound to this oauth_config to
 			// needs_reauth in the DB, but the in-memory client above only took
 			// the edited record; its live connection, if any, is
@@ -4185,7 +4610,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			// what actually matters for correctness, and the health
 			// monitor's next cycle would eventually catch a connection this
 			// call failed to close.
-			if err := h.mcpManager.CloseAndMarkNeedsReauth(ctx, id); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
+			if err := h.manager.CloseAndMarkNeedsReauth(ctx, id); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
 				logger.Error(fmt.Sprintf("Failed to close MCP client %s's connection after OAuth credential rotation: %v", id, err))
 			}
 		}
@@ -4213,7 +4638,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		// (RequiresPerCallConnection), so the call would unconditionally hit
 		// its early-return no-op — there's no shared connection to close and
 		// no clientState.State that anything reads for this auth type.
-		h.mcpCredentialCacheManager.EvictOauthTokenCacheByMCPClient(ctx, existingConfig.ID)
+		h.manager.EvictOauthTokenCacheByMCPClient(ctx, existingConfig.ID)
 	}
 
 	// If the per-user-headers schema now requires additional keys, flip every
@@ -4236,7 +4661,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		} else {
 			// Cached copies still carry the pre-flip status and values; drop
 			// them so the next lookup reads the needs_update rows.
-			h.mcpCredentialCacheManager.EvictMCPHeaderCredentialCacheByMCPClient(ctx, existingConfig.ID)
+			h.manager.EvictMCPHeaderCredentialCacheByMCPClient(ctx, existingConfig.ID)
 		}
 	}
 
@@ -4354,8 +4779,8 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			}
 			// Reconciliation may have orphaned or reactivated token and
 			// credential rows; cached copies no longer reflect the database.
-			h.mcpCredentialCacheManager.EvictOauthTokenCacheByMCPClient(ctx, id)
-			h.mcpCredentialCacheManager.EvictMCPHeaderCredentialCacheByMCPClient(ctx, id)
+			h.manager.EvictOauthTokenCacheByMCPClient(ctx, id)
+			h.manager.EvictMCPHeaderCredentialCacheByMCPClient(ctx, id)
 		}
 	}
 
@@ -4372,7 +4797,11 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	}
 	if keysReloadErr != nil {
 		logger.Error(fmt.Sprintf("failed to reload the virtual keys granting MCP client %s after update: %v", id, keysReloadErr))
-		SendError(ctx, fasthttp.StatusInternalServerError, "MCP client updated in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "MCP client updated")
+		return
+	}
+	if notLoadedErr != nil {
+		SendReloadFailure(ctx, "MCP client updated")
 		return
 	}
 	// The partial-success sentences follow message as sentences of their own,
@@ -4411,47 +4840,30 @@ func (h *MCPHandler) deleteMCPClient(ctx *fasthttp.RequestCtx) {
 		targetName = existing.Name
 	}
 	before := auditMCPClient(h.store, existing)
-	// The delete cascades over the virtual keys' grants of this client. The keys holding one are listed
-	// first and reloaded once the rows are gone: left as cached, their grant would apply again to a
-	// client created later under the same client_id. Keys that cannot be listed cannot be reloaded, so
-	// nothing is deleted then; an unknown id falls through to the delete's 404.
-	var grantingVKs []string
-	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
-	if err == nil {
-		grantingVKs, err = h.virtualKeysGrantingMCPClient(ctx, row.ID)
-	}
-	if err != nil && !errors.Is(err, configstore.ErrNotFound) {
-		logger.Error(fmt.Sprintf("failed to read the virtual keys granting MCP client %s before deleting it: %v", id, err))
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to read the virtual keys that grant this MCP client, so nothing was deleted")
+	if h.store.ConfigStore == nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to delete MCP config: config store is not available")
 		return
 	}
-	// Delete from DB first to avoid memory/DB inconsistency if DB delete fails
-	if h.store.ConfigStore != nil {
-		if err := h.store.ConfigStore.DeleteMCPClientConfig(ctx, id); err != nil {
-			// An unknown id leaves nothing to remove: the runtime manager is not reached.
-			if errors.Is(err, configstore.ErrNotFound) {
-				SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("failed to delete MCP config: %v", err))
-				return
-			}
-			logger.Error(fmt.Sprintf("Failed to delete MCP client config from database: %v", err))
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to delete MCP config: %v", err))
+	// The delete cascades over the virtual keys' grants of this client. The client's removal below
+	// re-reads the keys that held one, through the live store's links: left as cached, their grant
+	// would apply again to a client created later under the same client_id.
+	if err := h.store.ConfigStore.DeleteMCPClientConfig(ctx, id); err != nil {
+		// An unknown id leaves nothing to remove: the runtime manager is not reached.
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("failed to delete MCP config: %v", err))
 			return
 		}
-	}
-	// The row is gone even if the runtime removal below fails.
-	lib.RecordAuditChange(ctx, "mcp_client.deleted", "mcp_client", id, targetName, before, nil)
-	keysReloadErr := reloadGrantingVirtualKeys(ctx, h.governanceManager, grantingVKs)
-	// RemoveMCPClient also evicts the client's cached OAuth access tokens
-	// and header credentials internally, covering the rows the database
-	// delete above cascaded over. It runs whether or not the keys reloaded, so
-	// the deleted client is never left connected.
-	if err := h.mcpManager.RemoveMCPClient(ctx, id); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to remove MCP client: %v", err))
+		logger.Error(fmt.Sprintf("Failed to delete MCP client config from database: %v", err))
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to delete MCP config")
 		return
 	}
-	if keysReloadErr != nil {
-		logger.Error(fmt.Sprintf("failed to reload the virtual keys granting MCP client %s after delete: %v", id, keysReloadErr))
-		SendError(ctx, fasthttp.StatusInternalServerError, "MCP client deleted in database but failed to reload in-memory state")
+	// The row is gone even if the removal below fails.
+	lib.RecordAuditChange(ctx, "mcp_client.deleted", "mcp_client", id, targetName, before, nil)
+	// RemoveMCPClient also evicts the client's cached OAuth access tokens and header credentials,
+	// covering the rows the database delete above cascaded over.
+	if err := h.manager.RemoveMCPClient(ctx, id); err != nil {
+		logger.Error(fmt.Sprintf("failed to remove MCP client %s from memory after its delete: %v", id, err))
+		SendReloadFailure(ctx, "MCP client deleted")
 		return
 	}
 	SendJSON(ctx, map[string]any{
@@ -4571,28 +4983,28 @@ func (h *MCPHandler) persistMCPDiscovery(ctx context.Context, clientID string, d
 }
 
 // refreshMCPClientRow re-reads an MCP client's row into the live store after the handler wrote
-// the row itself rather than through the MCP manager, retrying a failed read with lib.AdminRetry.
-// When the retries run out it keeps the previous record and returns the error: the write stands,
-// and the caller reports that memory did not follow it.
+// the row itself rather than through the MCP manager, through lib.RefreshLiveStore. When the
+// retries run out it keeps the previous record and returns the error: the write stands, and the
+// caller reports that memory did not follow it.
 func (h *MCPHandler) refreshMCPClientRow(ctx context.Context, id string) error {
-	return h.store.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}}, lib.AdminRetry()...)
+	return lib.RefreshLiveStore(ctx, h.store.LiveStore, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}})
 }
 
 // sendMCPClientReloadError logs and answers a failed post-write refresh of an MCP client: the row
 // was written, but memory still holds the previous client.
 func sendMCPClientReloadError(ctx *fasthttp.RequestCtx, action string, err error) {
 	logger.Error(fmt.Sprintf("failed to reload MCP client after %s: %v", action, err))
-	SendError(ctx, fasthttp.StatusInternalServerError, "MCP client updated in database but failed to reload in-memory state")
+	SendReloadFailure(ctx, "MCP client updated")
 }
 
-// updateMCPClientWithRetry calls mcpManager.UpdateMCPClient with a short retry loop
+// updateMCPClientWithRetry calls manager.UpdateMCPClient with a short retry loop
 func (h *MCPHandler) updateMCPClientWithRetry(ctx context.Context, id string, config *schemas.MCPClientConfig) error {
 	const maxAttempts = 3
 	const retryDelay = 500 * time.Millisecond
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		lastErr = h.mcpManager.UpdateMCPClient(ctx, id, config)
+		lastErr = h.manager.UpdateMCPClient(ctx, id, config)
 		if lastErr == nil {
 			return nil
 		}
@@ -4635,14 +5047,14 @@ func mcpHeadersEqual(a, b map[string]schemas.SecretVar) bool {
 	return true
 }
 
-// updateMCPClientCredentialsWithRetry calls mcpManager.UpdateMCPClientCredentials with a short retry loop.
+// updateMCPClientCredentialsWithRetry calls manager.UpdateMCPClientCredentials with a short retry loop.
 func (h *MCPHandler) updateMCPClientCredentialsWithRetry(ctx context.Context, id string, config *schemas.MCPClientConfig) error {
 	const maxAttempts = 3
 	const retryDelay = 500 * time.Millisecond
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		lastErr = h.mcpManager.UpdateMCPClientCredentials(ctx, id, config)
+		lastErr = h.manager.UpdateMCPClientCredentials(ctx, id, config)
 		if lastErr == nil {
 			return nil
 		}
@@ -4674,15 +5086,17 @@ func (h *MCPHandler) updateMCPClientCredentialsWithRetry(ctx context.Context, id
 // promoted a retry can no longer run, so a failed in-memory reload still hands
 // the runtime the discovery before the request answers 500.
 func (h *MCPHandler) completePerUserOAuthAdminRepair(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, oauthConfigID, clientID string) {
-	clientConfig, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, clientID)
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, clientID)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load MCP client: %v", err))
 		return
 	}
-	if clientConfig == nil {
+	if row == nil {
 		SendError(ctx, fasthttp.StatusNotFound, "MCP client no longer exists")
 		return
 	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	clientConfig := &stored
 
 	accessToken, err := h.oauthHandler.GetAccessToken(ctx, oauthConfigID)
 	if err != nil {
@@ -4690,7 +5104,7 @@ func (h *MCPHandler) completePerUserOAuthAdminRepair(ctx *fasthttp.RequestCtx, b
 		return
 	}
 
-	discovery, err := h.mcpManager.VerifyPerUserOAuthConnection(bifrostCtx, clientConfig, accessToken)
+	discovery, err := h.manager.VerifyPerUserOAuthConnection(bifrostCtx, clientConfig, accessToken)
 	if err != nil {
 		// The fresh credential is unusable; revoke it so it isn't left
 		// behind as a dangling shared row. The existing admin row and the
@@ -4707,15 +5121,17 @@ func (h *MCPHandler) completePerUserOAuthAdminRepair(ctx *fasthttp.RequestCtx, b
 	// upstream network round-trip, and pushing the pre-verification snapshot
 	// into the full-row write below would silently restore any fields an
 	// admin edited in the meantime.
-	clientConfig, err = h.store.ConfigStore.GetMCPClientConfigByID(ctx, clientID)
+	row, err = h.store.ConfigStore.GetMCPClientByID(ctx, clientID)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Verification succeeded but reloading the client failed: %v", err))
 		return
 	}
-	if clientConfig == nil {
+	if row == nil {
 		SendError(ctx, fasthttp.StatusNotFound, "Verification succeeded but the MCP client no longer exists")
 		return
 	}
+	stored = configstore.MCPClientConfigFromTable(row)
+	clientConfig = &stored
 
 	// A client with per_user_discovery on keeps no admin credential: this
 	// sign-in (through a newly registered client, say) only verified it, so it
@@ -4748,14 +5164,10 @@ func (h *MCPHandler) completePerUserOAuthAdminRepair(ctx *fasthttp.RequestCtx, b
 		return
 	}
 
-	clientConfig.DiscoveredTools = tools
-	clientConfig.DiscoveredResources, clientConfig.DiscoveredResourceTemplates, clientConfig.DiscoveredPrompts = discovery.Resources, discovery.ResourceTemplates, discovery.Prompts
-	clientConfig.DiscoveredInstructions = discovery.Instructions
-
 	// Persist the refreshed tool set via UpdateMCPClientConfig. The store
 	// unconditionally writes every editable column from the given struct, so
 	// the update must carry the full config; clientConfig was re-loaded
-	// above and carries the discovered tools.
+	// above, and the tools are the ones the verification found.
 	//
 	// per_user_discovery is left unset, keeping the stored value: an update
 	// racing this one may have changed it.
@@ -4785,7 +5197,7 @@ func (h *MCPHandler) completePerUserOAuthAdminRepair(ctx *fasthttp.RequestCtx, b
 		MaxInstructionsLength:  clientConfig.MaxInstructionsLength,
 		AllowByDefault:         clientConfig.AllowByDefault,
 		PerUserHeaderKeys:      clientConfig.PerUserHeaderKeys,
-		DiscoveredTools:        clientConfig.DiscoveredTools,
+		DiscoveredTools:        tools,
 		Disabled:               clientConfig.Disabled,
 	}
 	// Past this point the credential is already promoted, so failures here
@@ -4816,9 +5228,9 @@ func (h *MCPHandler) completePerUserOAuthAdminRepair(ctx *fasthttp.RequestCtx, b
 	// 409 and could not hand it over again.
 	reloadErr := h.refreshMCPClientRow(ctx, clientConfig.ID)
 
-	// Refresh the manager's config with the discovered tools, then set them
-	// on the client. Per-user auth clients hold no shared upstream
-	// connection, so there is nothing to reconnect.
+	// Refresh the manager's config, then set the discovered tools on the
+	// client. Per-user auth clients hold no shared upstream connection, so
+	// there is nothing to reconnect.
 	if err := h.updateMCPClientWithRetry(bifrostCtx, clientConfig.ID, clientConfig); err != nil {
 		logger.Error(fmt.Sprintf(
 			"[PARTIAL SUCCESS] Admin discovery credential for MCP client %s was repaired but refreshing the runtime client failed: %v",
@@ -4826,7 +5238,7 @@ func (h *MCPHandler) completePerUserOAuthAdminRepair(ctx *fasthttp.RequestCtx, b
 		))
 	}
 	h.persistMCPDiscovery(ctx, clientConfig.ID, discovery)
-	h.mcpManager.SetClientDiscovery(clientConfig.ID, discovery)
+	h.manager.SetClientDiscovery(clientConfig.ID, discovery)
 	if reloadErr != nil {
 		sendMCPClientReloadError(ctx, "repairing its discovery credential", reloadErr)
 		return
@@ -4952,13 +5364,29 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				SendError(ctx, fasthttp.StatusConflict, "Authorization has not completed yet: the browser flow may still be open, or the upstream provider rejected it before redirecting back. Wait for it to finish, or retry reauthorize.")
 				return
 			}
-			reauthClientConfig, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, dbClient.ClientID)
-			if err != nil || reauthClientConfig == nil {
+			reauthRow, err := h.store.ConfigStore.GetMCPClientByID(ctx, dbClient.ClientID)
+			if err != nil || reauthRow == nil {
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load MCP client: %v", err))
 				return
 			}
+			reauthStored := configstore.MCPClientConfigFromTable(reauthRow)
+			reauthClientConfig := &reauthStored
+			// The new token is saved; the sign-in is recorded whenever memory follows it or only
+			// failed to.
+			recordReauthorized := func() {
+				h.recordMCPClientAction(ctx, "mcp_client.oauth_completed", reauthClientConfig.ID, reauthClientConfig.Name, map[string]any{
+					"auth_type":       reauthClientConfig.AuthType,
+					"oauth_config_id": oauthConfigID,
+					"outcome":         "reauthorized",
+				})
+			}
 			if err := h.updateMCPClientCredentialsWithRetry(bifrostCtx, reauthClientConfig.ID, reauthClientConfig); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
 				logger.Error(fmt.Sprintf("Failed to apply refreshed OAuth credentials to the live MCP client %s: %v", reauthClientConfig.ID, err))
+				if lib.IsSavedNotApplied(err) {
+					recordReauthorized()
+					SendReloadFailure(ctx, "MCP client OAuth credentials updated")
+					return
+				}
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("OAuth credentials refreshed but applying them to the live client failed: %v", err))
 				return
 			}
@@ -4971,14 +5399,10 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			// the fresh credential is already what the next dial after
 			// re-enabling will use.
 			successMsg := "MCP client re-authorized and reconnected successfully"
-			if h.mcpManager.RequiresPerCallConnection(reauthClientConfig) {
+			if h.manager.RequiresPerCallConnection(reauthClientConfig) {
 				successMsg = "MCP client re-authorized and tools refreshed successfully"
 			}
-			h.recordMCPClientAction(ctx, "mcp_client.oauth_completed", reauthClientConfig.ID, reauthClientConfig.Name, map[string]any{
-				"auth_type":       reauthClientConfig.AuthType,
-				"oauth_config_id": oauthConfigID,
-				"outcome":         "reauthorized",
-			})
+			recordReauthorized()
 			SendJSON(ctx, map[string]any{"status": "success", "message": successMsg})
 			return
 		}
@@ -4999,11 +5423,13 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				return
 			}
 		}
-		mcpClientConfig, err = h.store.ConfigStore.GetMCPClientConfigByID(ctx, dbClient.ClientID)
-		if err != nil || mcpClientConfig == nil {
+		row, err := h.store.ConfigStore.GetMCPClientByID(ctx, dbClient.ClientID)
+		if err != nil || row == nil {
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load MCP client: %v", err))
 			return
 		}
+		stored := configstore.MCPClientConfigFromTable(row)
+		mcpClientConfig = &stored
 		mcpClientConfig.OauthConfigID = &oauthConfigID
 		// Drop the bootstrap stash and the pending record from the in-memory
 		// config so the MCP manager's reconnect path takes the normal connect
@@ -5037,7 +5463,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		defer h.oauthHandler.RemovePendingMCPClient(oauthConfigID)
 
 		// Verify connection and discover tools using admin's temp token
-		discovery, err := h.mcpManager.VerifyPerUserOAuthConnection(bifrostCtx, mcpClientConfig, accessToken)
+		discovery, err := h.manager.VerifyPerUserOAuthConnection(bifrostCtx, mcpClientConfig, accessToken)
 		if err != nil {
 			// Nothing worth retaining on a failed verification: revoke the
 			// admin's temp token immediately so it isn't left behind (it
@@ -5051,15 +5477,15 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		}
 		tools := discovery.Tools
 
-		// Attach discovered tools before persisting so the DB row includes them
-		// from the start. A client with per_user_discovery on keeps neither the
-		// discovery nor, below, the admin's sign-in: each caller discovers with
-		// their own.
+		// Store the discovery with the row the client is persisted as, so the
+		// DB row includes it from the start. A client with per_user_discovery
+		// on keeps neither the discovery nor, below, the admin's sign-in: each
+		// caller discovers with their own, and its update keeps the stored
+		// tool column as it is.
 		keepsAdminDiscovery := !perUserDiscoveryOn(mcpClientConfig)
+		var kept *schemas.MCPDiscovery
 		if keepsAdminDiscovery {
-			mcpClientConfig.DiscoveredTools = tools
-			mcpClientConfig.DiscoveredResources, mcpClientConfig.DiscoveredResourceTemplates, mcpClientConfig.DiscoveredPrompts = discovery.Resources, discovery.ResourceTemplates, discovery.Prompts
-			mcpClientConfig.DiscoveredInstructions = discovery.Instructions
+			kept = discovery
 		}
 
 		if isUpdateFlow {
@@ -5092,7 +5518,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				MaxInstructionsLength:  mcpClientConfig.MaxInstructionsLength,
 				AllowByDefault:         mcpClientConfig.AllowByDefault,
 				PerUserHeaderKeys:      mcpClientConfig.PerUserHeaderKeys,
-				DiscoveredTools:        mcpClientConfig.DiscoveredTools,
+				DiscoveredTools:        kept.GetTools(),
 				Disabled:               mcpClientConfig.Disabled,
 			}
 			if err := h.store.ConfigStore.UpdateMCPClientConfig(ctx, mcpClientConfig.ID, updateReq); err != nil {
@@ -5100,6 +5526,21 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				return
 			}
 			if err := h.updateMCPClientWithRetry(bifrostCtx, mcpClientConfig.ID, mcpClientConfig); err != nil {
+				if lib.IsSavedNotApplied(err) {
+					// The update is saved; only memory did not follow, so the row keeps it. As for a
+					// loaded client, what verification found is stored and handed to the runtime, and
+					// the bootstrap token and bootstrap record are settled. A verified record that
+					// also fails to load is the same saved-but-not-loaded answer.
+					logger.Error(fmt.Sprintf("[OAuth Complete] failed to reload MCP client %s after update: %v", mcpClientConfig.ID, err))
+					if activationErr := h.activateVerifiedClient(ctx, mcpClientConfig, discovery); activationErr != nil {
+						logger.Error(fmt.Sprintf("[OAuth Complete] failed to load the verified record of MCP client %s: %v", mcpClientConfig.ID, activationErr))
+					}
+					h.settleBootstrapToken(ctx, oauthConfigID, mcpClientConfig.ID, keepsAdminDiscovery)
+					bootstrapCleared := h.clearSavedBootstrapRecord(ctx, mcpClientConfig.ID, configBootstrap)
+					h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, bootstrapCleared, len(tools))
+					SendReloadFailure(ctx, "MCP client updated")
+					return
+				}
 				if rollbackErr := h.store.ConfigStore.UpdateMCPClientConfig(ctx, mcpClientConfig.ID, &oldDBConfig); rollbackErr != nil {
 					logger.Error(fmt.Sprintf("Failed to rollback MCP client DB update: %v. please restart bifrost to keep core and database in sync", rollbackErr))
 					// The update stays saved but the bootstrap record was never cleared, so no bootstrap outcome.
@@ -5112,9 +5553,9 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				return
 			}
 		} else {
-			// Persist MCP client config in config store (BeforeSave hook serializes DiscoveredTools)
+			// Persist MCP client config in config store, with the kept discovery on its row
 			if h.store.ConfigStore != nil {
-				if err := h.store.ConfigStore.CreateMCPClientConfig(ctx, mcpClientConfig); err != nil {
+				if err := h.store.ConfigStore.CreateMCPClientConfig(ctx, mcpClientConfig, kept); err != nil {
 					if errors.Is(err, configstore.ErrAlreadyExists) {
 						SendError(ctx, fasthttp.StatusConflict, "An MCP client with this name already exists")
 						return
@@ -5133,7 +5574,23 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			}
 
 			// Add MCP client to manager (skips connection for per_user_oauth)
-			if err := h.mcpManager.AddMCPClient(bifrostCtx, mcpClientConfig); err != nil {
+			if err := h.manager.AddMCPClient(bifrostCtx, mcpClientConfig); err != nil {
+				if lib.IsSavedNotApplied(err) {
+					// The client is saved; only memory did not follow, so the row stays and the
+					// pending entry it came from is done.
+					logger.Error(fmt.Sprintf("[OAuth Complete] failed to reload MCP client %s after create: %v", mcpClientConfig.ID, err))
+					h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, configBootstrap, len(tools))
+					if removeErr := h.oauthHandler.RemovePendingMCPClient(oauthConfigID); removeErr != nil {
+						logger.Warn(fmt.Sprintf("[OAuth Complete] Failed to clear pending MCP client config: %v", removeErr))
+					}
+					// The row is saved, so its bootstrap token is settled as for a loaded client:
+					// periodic discovery finds the admin sign-in once memory catches up. It is
+					// linked into the config.json Virtual MCPs that name it the same way.
+					h.settleBootstrapToken(ctx, oauthConfigID, mcpClientConfig.ID, keepsAdminDiscovery)
+					h.relinkConfigVirtualMCPs(ctx, mcpClientConfig.Name)
+					SendReloadFailure(ctx, "MCP client created")
+					return
+				}
 				// Clean up DB entry on failure
 				if h.store.ConfigStore != nil {
 					if delErr := h.store.ConfigStore.DeleteMCPClientConfig(ctx, mcpClientConfig.ID); delErr != nil {
@@ -5149,8 +5606,9 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			h.relinkConfigVirtualMCPs(ctx, mcpClientConfig.Name)
 		}
 
-		// Set discovered tools on the client
-		h.activateVerifiedClient(ctx, mcpClientConfig, discovery)
+		// Set discovered tools on the client. A failure to load the activated record into memory
+		// is answered once the steps below that the saved client still needs have run.
+		activationErr := h.activateVerifiedClient(ctx, mcpClientConfig, discovery)
 
 		// Retain the admin's bootstrap-verification token instead of
 		// discarding it via RevokeToken: promote the row CompleteOAuthFlow
@@ -5169,13 +5627,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		// until the admin repairs the discovery credential.
 		// A client with per_user_discovery on keeps no admin sign-in: the token
 		// is deleted instead, the same way a failed verification deletes it.
-		if !keepsAdminDiscovery {
-			if revokeErr := h.oauthHandler.RevokeToken(ctx, oauthConfigID); revokeErr != nil {
-				logger.Warn(fmt.Sprintf("failed to revoke admin bootstrap token after verification of MCP client %s: %v", mcpClientConfig.ID, revokeErr))
-			}
-		} else if promoteErr := h.store.ConfigStore.PromoteSharedOauthTokenToAdmin(ctx, oauthConfigID, mcpClientConfig.ID); promoteErr != nil {
-			logger.Warn(fmt.Sprintf("failed to retain admin bootstrap token for MCP client %s: %v", mcpClientConfig.ID, promoteErr))
-		}
+		h.settleBootstrapToken(ctx, oauthConfigID, mcpClientConfig.ID, keepsAdminDiscovery)
 
 		// For clients bootstrapped from config.json, record that
 		// verification succeeded, dropping the bootstrap stash with it.
@@ -5206,6 +5658,10 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			}
 		}
 
+		if activationErr != nil {
+			sendMCPClientReloadError(ctx, "verifying it", activationErr)
+			return
+		}
 		logger.Debug(fmt.Sprintf("[OAuth Complete] Per-user OAuth MCP client verified and created: %s (%d tools)", mcpClientConfig.ID, len(tools)))
 		message := fmt.Sprintf("OAuth configuration verified successfully. %d tools discovered. Each user will authenticate individually when using this MCP server.", len(tools))
 		if isUpdateFlow {
@@ -5215,12 +5671,22 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Standard server-level OAuth completion
+	// Standard server-level OAuth completion. Its audit records count the
+	// tools the row stores, which this completion leaves as they are: a
+	// configuration from the pending stash carries no discovery, so only a
+	// bootstrap completion, whose configuration is read from the row, counts
+	// any.
+	storedTools := 0
+	if configBootstrap && existingDBConfig != nil {
+		storedTools = len(existingDBConfig.DiscoveredTools)
+	}
 	if isUpdateFlow {
 		oldDBConfig := *existingDBConfig
 		// The store writes every editable column unconditionally, so the row
 		// must carry the full config: omitting a field here silently resets
 		// it (a per-client timeout back to the global, or the TLS config).
+		// The discovered tools are the exception: left unset, the stored
+		// column is kept.
 		updateReq := &configstoreTables.TableMCPClient{
 			ClientID:               mcpClientConfig.ID,
 			Name:                   mcpClientConfig.Name,
@@ -5246,7 +5712,6 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			MaxInstructionsLength:  mcpClientConfig.MaxInstructionsLength,
 			TLSConfig:              mcpClientConfig.TLSConfig,
 			AllowByDefault:         mcpClientConfig.AllowByDefault,
-			DiscoveredTools:        mcpClientConfig.DiscoveredTools,
 			Disabled:               mcpClientConfig.Disabled,
 		}
 		if err := h.store.ConfigStore.UpdateMCPClientConfig(ctx, mcpClientConfig.ID, updateReq); err != nil {
@@ -5264,11 +5729,22 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				// below instead of rolling back the DB update that already
 				// succeeded.
 				logger.Debug(fmt.Sprintf("[OAuth Complete] Client %s uses per-call connections; nothing to reconnect after OAuth update", mcpClientConfig.ID))
+			} else if lib.IsSavedNotApplied(err) {
+				// The new credentials are saved; only memory did not follow, so the row keeps them,
+				// and the pending entry and bootstrap record are cleared as for a loaded client.
+				logger.Error(fmt.Sprintf("[OAuth Complete] failed to reload MCP client %s after its OAuth update: %v", mcpClientConfig.ID, err))
+				if removeErr := h.oauthHandler.RemovePendingMCPClient(oauthConfigID); removeErr != nil {
+					logger.Warn(fmt.Sprintf("[OAuth Complete] Failed to clear pending MCP client config: %v", removeErr))
+				}
+				bootstrapCleared := h.clearSavedBootstrapRecord(ctx, mcpClientConfig.ID, configBootstrap)
+				h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, bootstrapCleared, storedTools)
+				SendReloadFailure(ctx, "MCP client OAuth credentials updated")
+				return
 			} else {
 				if rollbackErr := h.store.ConfigStore.UpdateMCPClientConfig(ctx, mcpClientConfig.ID, &oldDBConfig); rollbackErr != nil {
 					logger.Error(fmt.Sprintf("Failed to rollback MCP client DB update: %v. please restart bifrost to keep core and database in sync", rollbackErr))
 					// The update stays saved but the bootstrap record was never cleared, so no bootstrap outcome.
-					h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, false, len(mcpClientConfig.DiscoveredTools))
+					h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, false, storedTools)
 				}
 				if refreshErr := h.refreshMCPClientRow(ctx, mcpClientConfig.ID); refreshErr != nil {
 					logger.Error(fmt.Sprintf("failed to reload MCP client %s after rolling back its update: %v", mcpClientConfig.ID, refreshErr))
@@ -5280,7 +5756,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		}
 	} else {
 		if h.store.ConfigStore != nil {
-			if err := h.store.ConfigStore.CreateMCPClientConfig(ctx, mcpClientConfig); err != nil {
+			if err := h.store.ConfigStore.CreateMCPClientConfig(ctx, mcpClientConfig, nil); err != nil {
 				if errors.Is(err, configstore.ErrAlreadyExists) {
 					SendError(ctx, fasthttp.StatusConflict, "An MCP client with this name already exists")
 					return
@@ -5299,11 +5775,23 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		}
 
 		// Add MCP client to Bifrost and connect
-		if err := h.mcpManager.AddMCPClient(bifrostCtx, mcpClientConfig); err != nil {
+		if err := h.manager.AddMCPClient(bifrostCtx, mcpClientConfig); err != nil {
+			if lib.IsSavedNotApplied(err) {
+				// The client is saved; only memory did not follow, so the row stays and the
+				// pending entry it came from is done.
+				logger.Error(fmt.Sprintf("[OAuth Complete] failed to reload MCP client %s after create: %v", mcpClientConfig.ID, err))
+				h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, configBootstrap, storedTools)
+				if removeErr := h.oauthHandler.RemovePendingMCPClient(oauthConfigID); removeErr != nil {
+					logger.Warn(fmt.Sprintf("[OAuth Complete] Failed to clear pending MCP client config: %v", removeErr))
+				}
+				h.relinkConfigVirtualMCPs(ctx, mcpClientConfig.Name)
+				SendReloadFailure(ctx, "MCP client created")
+				return
+			}
 			if h.store.ConfigStore != nil {
 				if delErr := h.store.ConfigStore.DeleteMCPClientConfig(ctx, mcpClientConfig.ID); delErr != nil {
 					logger.Warn(fmt.Sprintf("Failed to rollback MCP client config after add failure: %v", delErr))
-					h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, configBootstrap, len(mcpClientConfig.DiscoveredTools))
+					h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, configBootstrap, storedTools)
 				}
 			}
 			logger.Error(fmt.Sprintf("[OAuth Complete] Failed to connect MCP client: %v", err))
@@ -5327,10 +5815,10 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 	// The record is still set, so re-running verification retries the
 	// whole flow including this clear.
 	if !configBootstrap {
-		h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, false, len(mcpClientConfig.DiscoveredTools))
+		h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, false, storedTools)
 	} else if err := h.store.ConfigStore.ClearMCPClientPendingVerification(ctx, mcpClientConfig.ID); err != nil {
 		// The verification committed but the bootstrap record did not clear, so it is recorded without the bootstrap outcome.
-		h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, false, len(mcpClientConfig.DiscoveredTools))
+		h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, false, storedTools)
 		logger.Error(fmt.Sprintf(
 			"[PARTIAL SUCCESS] OAuth MCP client %s completed authorization but clearing the pending bootstrap config failed: %v. "+
 				"Runtime and database state have drifted: the client is connected now but will return to pending_verification on restart. Re-run verification to retry.",
@@ -5339,7 +5827,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Client connected but clearing the pending bootstrap config failed, so it will return to pending_verification on restart. Re-run verification to retry: %v", err))
 		return
 	} else {
-		h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, true, len(mcpClientConfig.DiscoveredTools))
+		h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, true, storedTools)
 		if err := h.refreshMCPClientRow(ctx, mcpClientConfig.ID); err != nil {
 			sendMCPClientReloadError(ctx, "clearing its pending bootstrap config", err)
 			return
@@ -5535,9 +6023,9 @@ func (h *MCPHandler) refreshMCPClientOnAssignedVirtualKeys(ctx context.Context, 
 }
 
 // virtualKeysGrantingMCPClient lists the virtual keys holding a grant of the MCP client whose row id is
-// dbID, or nothing when no governance manager would reload them.
+// dbID, or nothing without a config store to read the grants from.
 func (h *MCPHandler) virtualKeysGrantingMCPClient(ctx context.Context, dbID uint) ([]string, error) {
-	if h.store == nil || h.store.ConfigStore == nil || h.governanceManager == nil {
+	if h.store.ConfigStore == nil {
 		return nil, nil
 	}
 	assignedVKs, err := h.store.ConfigStore.GetVirtualKeyMCPConfigsByMCPClientID(ctx, dbID)
@@ -5616,15 +6104,9 @@ func (h *MCPHandler) recordMCPClientOAuthCompletion(ctx *fasthttp.RequestCtx, cf
 // a failure is logged and never fails the client registration. A failed reload is retried here,
 // since the row is already rewritten and no later reconcile would report it again.
 func (h *MCPHandler) relinkConfigVirtualMCPs(ctx context.Context, clientName string) {
-	if h.store == nil {
-		return
-	}
 	ids, err := h.store.ReconcileFileVirtualMCPsForClient(ctx, clientName)
 	if err != nil {
 		logger.Warn(fmt.Sprintf("failed to link MCP client %q into config.json virtual MCPs: %v", clientName, err))
-		return
-	}
-	if h.governanceManager == nil {
 		return
 	}
 	for _, id := range ids {
@@ -5647,7 +6129,7 @@ func (h *MCPHandler) reloadVirtualMCPWithRetry(ctx context.Context, id uint) err
 	backoff := relinkReloadBackoff
 	var err error
 	for attempt := 1; attempt <= relinkReloadAttempts; attempt++ {
-		if _, err = h.governanceManager.ReloadVirtualMCP(ctx, id); err == nil {
+		if err = h.governanceManager.ReloadVirtualMCP(ctx, id); err == nil {
 			return nil
 		}
 		if attempt == relinkReloadAttempts {

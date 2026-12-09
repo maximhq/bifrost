@@ -143,6 +143,10 @@
 			"noData": "Keine {{dimension}}-Nutzungsdaten für diesen Zeitraum verfügbar.",
 			"attributedTooltipShort": "Zugeordnet – eine Anfrage wird für jedes {{dimension}} gezählt, zu dem sie gehört, daher kann dies die tatsächliche Anzahl der Anfragen überschreiten.",
 			"attributedTooltipLong": "Eine Anfrage wird für jedes {{dimension}} gezählt, zu dem sie gehört, daher kann dies die Gesamtzahl der Anfragen überschreiten.",
+			"groupBy": "Gruppieren nach",
+			"groupByModel": "Modell",
+			"groupByModelProvider": "Modell + Anbieter",
+			"servedBy": "Bereitgestellt von {{providers}}",
 			"newBadge": "neu",
 			"requestsCount_one": "{{formattedCount}} Anfrage",
 			"requestsCount_other": "{{formattedCount}} Anfragen"
@@ -343,6 +347,11 @@
 			"servedByFallback": "Bereitgestellt durch (Fallback)",
 			"servedModel": "Bereitgestelltes Modell",
 			"stopReason": "Stoppgrund",
+			"safeguards": "Schutzmaßnahmen",
+			"safeguardVerdict": "Urteil",
+			"safeguardStage": "Stufe",
+			"safeguardToolCalls": "Tool-Aufrufe",
+			"safeguardsBadge": "Schutzmaßnahmen: {{verdict}}",
 			"parentRequestID": "Übergeordnete Request-ID",
 			"filterThisSession": "· Diese Session filtern",
 			"selectedKey": "Ausgewählter Schlüssel",
@@ -511,7 +520,8 @@
 				"perRequestFee": "Gebühr pro Anfrage",
 				"reasoning": "Reasoning",
 				"citations": "Zitate",
-				"webSearch": "Websuche"
+				"webSearch": "Websuche",
+				"avatar": "Avatar"
 			},
 			"costPerSecond": "≈ {{value}}＄ pro Sekunde",
 			"costPer1k": "≈ {{value}}＄ pro 1k",
@@ -700,6 +710,14 @@
 			"turnNumber": "Runde {{turn}}",
 			"turn": "Runde",
 			"settledCostRow": "abgerechnete Kosten",
+			"safeguardsClassifier": "Klassifikator für den automatischen Modus",
+			"flagged": "Markiert",
+			"approved": "Genehmigt",
+			"verdictUnavailable": "Nicht verfügbar",
+			"classificationStage": "Klassifizierung",
+			"classificationStageHelp": "Ein schnelles Modell bewertet das mögliche Schadenspotenzial jedes Tool-Aufrufs von 0 bis 100. Aufrufe mit 50 oder mehr gehen in die Tool-Prüfung, die übrigen werden genehmigt.",
+			"toolsReviewStage": "Tool-Prüfung",
+			"toolsReviewStageHelp": "Ein stärkeres Modell prüft jeden von der Klassifizierung eskalierten Aufruf gegen die Anfrage des Nutzers und die Richtlinie und markiert ihn bei einer Endbewertung von 50 oder mehr.",
 			"fallbackIndex": "Fallback {{index}}",
 			"linked": "verknüpft",
 			"expandTurnChain": "{{summary}} dieser Runde aufklappen",
@@ -794,6 +812,7 @@
 			"toastExported_other": "{{count}} Protokolle exportiert",
 			"toastFailed": "Export fehlgeschlagen: {{error}}",
 			"summary": {
+				"jobId": "Job-ID: {{value}}",
 				"search": "Suche „{{value}}“",
 				"request": "Anfrage „{{value}}“",
 				"providers": "Anbieter ({{total}})",
@@ -820,6 +839,21 @@
 		"batchMixedModel": "gemischt"
 	},
 	"relayLogs": {
+		"jobReasons": {
+			"relay_job_row_missing": "Die Abrechnungszeile wurde vor der Belastung gelöscht",
+			"relay_job_relay_deleted": "Das Relay wurde gelöscht oder konnte nicht geladen werden, bevor der Job fertig war",
+			"relay_job_no_usage": "Die letzte Antwort enthielt keine Nutzung",
+			"relay_job_rejected": "Der Upstream hat die Job-ID abgelehnt",
+			"relay_job_access_denied": "Der Upstream hat den Zugriff verweigert",
+			"relay_job_gone": "Der Upstream kennt den Job nicht mehr",
+			"relay_job_timeout": "Vor dem Timeout nicht fertig",
+			"relay_job_params": "Job-Einstellungen nicht lesbar"
+		},
+		"jobOutcome": {
+			"unpriced": "Ohne Preis",
+			"failed": "Fehlgeschlagen",
+			"succeeded": "Erfolgreich"
+		},
 		"fields": {
 			"relay": "Relay",
 			"kind": "Art",
@@ -838,7 +872,11 @@
 			"no": "Nein"
 		},
 		"columns": {
-			"jobBadge": "JOB",
+			"startsJob": "Startet Job {{id}}",
+			"jobUntracked": "Job nicht verfolgt",
+			"jobUnpriced": "Ohne Preis: {{reason}}",
+			"jobFailed": "Fehlgeschlagen: {{status}}",
+			"jobBadge": "Job",
 			"noRoute": "Keine Route",
 			"route": "Route {{route}}",
 			"settled": "Abgerechnet: {{status}}",
@@ -878,6 +916,14 @@
 			"perRequest": "{{value}}/Anfrage"
 		},
 		"detail": {
+			"jobStatusStat": "Job-Status",
+			"jobNotSettled": "Noch nicht abgerechnet",
+			"jobSettlementFailed": "Die Abrechnung konnte nicht geprüft werden.",
+			"jobSettlement": "Job-Abrechnung",
+			"jobUntracked": "Job nicht verfolgt",
+			"costUnpriced": "ohne Preis",
+			"unpricedBody": "Bifrost konnte diesen Job nicht bepreisen. Seine Kosten sind unbekannt, und der Job selbst wurde nicht belastet. Der Startaufruf behielt seine eigene Belastung.",
+			"unpricedTitle": "Job ohne Preis",
 			"loadingDetails": "Relay-Protokolldetails werden geladen",
 			"notFound": "Relay-Protokoll nicht gefunden",
 			"loadFailed": "Dieses Relay-Protokoll konnte nicht geladen werden.",
@@ -908,6 +954,11 @@
 			"tokensNotPricedValue": "{{input}} ein / {{output}} aus",
 			"matchedRoute": "Zugeordnete Route",
 			"parentLog": "Übergeordnetes Protokoll",
+			"jobLastStatus": "Letzter Job-Status",
+			"jobLastHttpStatus": "HTTP-Status der letzten Abfrage",
+			"jobSettledAt": "Abgerechnet am",
+			"jobSettledBy": "Abgerechnet durch Statusabfrage",
+			"jobLastError": "Warum ohne Preis beendet",
 			"responseBodyPreview": "Antwortinhalt (Vorschau)",
 			"filterByValue": "Relay-Aufrufe mit diesem Wert anzeigen",
 			"queryParameters": "Query-Parameter",
@@ -917,6 +968,7 @@
 			"contentHidden": "Die Inhaltsprotokollierung wurde für diese Anfrage deaktiviert."
 		},
 		"filters": {
+			"unpriced": "Jobs ohne Preis",
 			"reset": "Zurücksetzen",
 			"searchRelays": "Relays suchen",
 			"searchMethods": "Methoden suchen",
@@ -938,7 +990,15 @@
 			"label": "Relay-Zugriff",
 			"tooltip": "Erlaube diesem Schlüssel, Relays unter <strong>/relay/&lt;name&gt;/...</strong> aufzurufen. Die Kosten jedes Aufrufs werden den Budgets des Schlüssels belastet. Ohne freigegebenes Relay darf der Schlüssel keines aufrufen.",
 			"selectRelay": "Relay zum Hinzufügen auswählen",
-			"remove": "{{name}} entfernen"
+			"remove": "{{name}} entfernen",
+			"allRoutes": "Alle Routen",
+			"allRoutesDescription": "Jede Route dieses Relays, auch Aufrufe, die keiner Route entsprechen",
+			"selectRoutes": "Routen auswählen",
+			"allRoutesAllowed": "Alle Routen erlaubt",
+			"noRoutesSelected": "Keine Routen ausgewählt",
+			"deletedRoute": "Gelöschte Route",
+			"routeCount_one": "{{count}} Route",
+			"routeCount_other": "{{count}} Routen"
 		}
 	},
 	"mcpLogs": {
@@ -1131,6 +1191,8 @@
 			"enableOverheadBreakdown": "Overhead-Aufschlüsselung aktivieren",
 			"metricsEndpoint": "Metrik-Endpunkt",
 			"metricsHeadersHelp": "Wird zusätzlich zu den allgemeinen Headern nur an den Metrik-Endpunkt gesendet (z. B. ein Databricks-Tabellenname).",
+			"customLabels": "Benutzerdefinierte Labels",
+			"customLabelsHelp": "Kommagetrennte Liste von Label-Namen, die jeder Metrik hinzugefügt werden. Jedes Label erhält seinen Wert aus dem passenden x-bf-dim-*-Request-Header oder aus einem Wert, den ein Plugin für die Anfrage setzt.",
 			"pushInterval": "Push-Intervall (Sekunden)",
 			"pushIntervalHelp": "Wie oft Metriken gesendet werden sollen (1–300 Sekunden)",
 			"exportRawPayloads": "Rohe Payloads exportieren",
@@ -1217,6 +1279,8 @@
 		"searchOrAddABusinessUnit": "Geschäftsbereich suchen oder hinzufügen",
 		"searchOrAddAProject": "Projekt suchen oder hinzufügen",
 		"showMissingCostOnly": "Nur fehlende Kosten anzeigen",
+		"safetyClassification": "Sicherheitsklassifizierung",
+		"showSafetyClassificationOnly": "Nur Sicherheitsklassifizierung anzeigen",
 		"localCaching": "Lokales Caching",
 		"noMetadataKeys": "Keine Metadaten-Schlüssel",
 		"searchMetadata": "Metadaten suchen...",

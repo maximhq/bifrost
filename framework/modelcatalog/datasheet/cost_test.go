@@ -3895,6 +3895,82 @@ func TestCalculateCost_VideoRetrieveIsNotBilled(t *testing.T) {
 	assert.Zero(t, s.CalculateCost(resp, nil))
 }
 
+// A read or cancel of a stored run is a status read too: every GET of a finished Gemini Interaction repeats
+// the run's full usage. Only the create is priced; job accounting settles the run once, so a read that
+// reports one prices at zero, a cost the provider reported included. A retrieve no run covers, such as an
+// OpenAI background response, keeps the cost its provider reports.
+func TestCalculateCost_ResponsesLifecycleReadsAreNotBilled(t *testing.T) {
+	model := chatPricing(0.000002, 0.000012)
+	model.Provider, model.Model = "gemini", "gemini-3.8-flash"
+	store := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(model.Model, model.Provider, model.Mode): model,
+	})
+	priced := func(requestType schemas.RequestType, job *schemas.BifrostPassthroughJob, reported *schemas.BifrostCost) float64 {
+		extra := schemas.BifrostResponseExtraFields{RequestType: requestType, RoutingInfo: routingInfoFor(schemas.Gemini, "gemini-3.8-flash")}
+		response := &schemas.BifrostResponsesResponse{
+			Usage:       &schemas.ResponsesResponseUsage{InputTokens: 1000, OutputTokens: 100, TotalTokens: 1100, Cost: reported},
+			ProviderJob: job, ExtraFields: extra,
+		}
+		if requestType == schemas.ResponsesRetrieveStreamRequest {
+			return store.CalculateCost(&schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted, Response: response, ExtraFields: extra}}, nil)
+		}
+		return store.CalculateCost(&schemas.BifrostResponse{ResponsesResponse: response}, nil)
+	}
+	run, reported := &schemas.BifrostPassthroughJob{ID: "v1_x", Terminal: true}, &schemas.BifrostCost{TotalCost: 0.5}
+	assert.Greater(t, priced(schemas.ResponsesRequest, nil, nil), 0.0, "the create is billed")
+	for _, read := range []schemas.RequestType{schemas.ResponsesRetrieveRequest, schemas.ResponsesRetrieveStreamRequest, schemas.ResponsesCancelRequest} {
+		assert.Zero(t, priced(read, run, nil), read)
+		assert.Zero(t, priced(read, run, reported), read)
+		assert.Zero(t, priced(read, nil, nil), read)
+	}
+	assert.InDelta(t, 0.5, priced(schemas.ResponsesRetrieveRequest, nil, reported), 1e-9, "no run covers it")
+	assert.InDelta(t, 0.5, priced(schemas.ResponsesCancelRequest, nil, reported), 1e-9)
+}
+
+// A stored Responses response repeats its full usage on every read once it has finished. The
+// work was charged when it ran: from the create, or for a background response from its
+// settlement. A retrieve, a streamed replay or a cancel is a read and is not billed again.
+func TestCalculateCost_ResponsesReadIsNotBilled(t *testing.T) {
+	row := chatPricing(0.000002, 0.000008)
+	row.Provider, row.Model = "openai", "gpt-4o-mini"
+	store := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(row.Model, row.Provider, row.Mode): row,
+	})
+	finished := func(requestType schemas.RequestType) *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+			Usage: &schemas.ResponsesResponseUsage{InputTokens: 1000, OutputTokens: 100, TotalTokens: 1100},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: requestType,
+				RoutingInfo: routingInfoFor(schemas.OpenAI, "gpt-4o-mini"),
+			},
+		}}
+	}
+	require.InDelta(t, 1000*0.000002+100*0.000008, store.CalculateCost(finished(schemas.ResponsesRequest), nil), 1e-12, "the create is priced")
+	for _, read := range []schemas.RequestType{schemas.ResponsesRetrieveRequest, schemas.ResponsesRetrieveStreamRequest, schemas.ResponsesCancelRequest} {
+		assert.Zero(t, store.CalculateCost(finished(read), nil), "%s is a read", read)
+		assert.Nil(t, store.CalculateCostBreakdown(finished(read), nil), "%s is a read", read)
+	}
+
+	// A server tool is priced at its own model, so it prices even on a read that names no model
+	// for the response itself. It is still a read.
+	tools := imageGenToolTestStore(t)
+	withImage := func(requestType schemas.RequestType, model string) *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+			Usage: &schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 2, TotalTokens: 12, ToolUsage: &schemas.ToolUsage{ImageGen: &schemas.ImageGenToolUsage{
+				InputTokens: 100, OutputTokens: 5000, TotalTokens: 5100,
+				InputTokensDetails:  &schemas.ImageGenTokenDetails{TextTokens: 100},
+				OutputTokensDetails: &schemas.ImageGenTokenDetails{ImageTokens: 5000},
+			}}},
+			ExtraFields: schemas.BifrostResponseExtraFields{RequestType: requestType, RoutingInfo: routingInfoFor(schemas.OpenAI, model)},
+		}}
+	}
+	require.Positive(t, tools.CalculateCost(withImage(schemas.ResponsesRequest, "gpt-6.1-sol"), nil), "the create is charged for the images")
+	for _, read := range []schemas.RequestType{schemas.ResponsesRetrieveRequest, schemas.ResponsesRetrieveStreamRequest, schemas.ResponsesCancelRequest} {
+		assert.Zero(t, tools.CalculateCost(withImage(read, ""), nil), "%s repeats the image usage and is not charged for it", read)
+		assert.Zero(t, tools.CalculateCost(withImage(read, "gpt-6.1-sol"), nil), "%s repeats the image usage and is not charged for it", read)
+	}
+}
+
 // A Gemini Interactions poll names no model on the request: the agent that ran comes back on the
 // response as ServedModel, and the run is priced at that agent's rates. Without it the record has
 // no model to look up and is left unpriced.
@@ -7931,6 +8007,66 @@ func TestCalculateCost_VoiceLiveRates(t *testing.T) {
 			assert.InDelta(t, tt.wantInput, bd.InputCost, 1e-12)
 			assert.InDelta(t, tt.wantOutput, bd.OutputCost, 1e-12)
 			assert.InDelta(t, tt.wantInput+tt.wantOutput, s.CalculateCost(resp, nil), 1e-12)
+		})
+	}
+}
+
+func TestCalculateCost_Avatar(t *testing.T) {
+	const standardRate, customRate = 0.50 / 60, 0.60 / 60 // Azure's per-minute real-time avatar prices
+	tests := []struct {
+		name           string
+		standardRate   *float64
+		customRate     *float64
+		costPerRequest *float64
+		avatar         *schemas.AvatarUsage
+		want           float64 // avatar cost
+		wantFee        float64 // flat per-request fee on the input side
+	}{
+		{name: "standard avatar", standardRate: new(standardRate), customRate: new(customRate), avatar: &schemas.AvatarUsage{Seconds: 371, Tier: schemas.AvatarTierStandard}, want: 371 * standardRate},
+		{name: "an empty tier bills the standard rate", standardRate: new(standardRate), customRate: new(customRate), avatar: &schemas.AvatarUsage{Seconds: 60}, want: 60 * standardRate},
+		{name: "custom avatar at the custom rate", standardRate: new(standardRate), customRate: new(customRate), avatar: &schemas.AvatarUsage{Seconds: 100, Tier: schemas.AvatarTierCustom}, want: 100 * customRate},
+		{name: "custom avatar without a custom rate bills the standard rate", standardRate: new(standardRate), avatar: &schemas.AvatarUsage{Seconds: 100, Tier: schemas.AvatarTierCustom}, want: 100 * standardRate},
+		{name: "custom rate alone does not price a standard avatar", customRate: new(customRate), avatar: &schemas.AvatarUsage{Seconds: 100}},
+		{name: "no avatar rates bills nothing", avatar: &schemas.AvatarUsage{Seconds: 120}},
+		{name: "no avatar time bills nothing", standardRate: new(standardRate), avatar: &schemas.AvatarUsage{}},
+		{name: "an avatar row pays no per-request fee", standardRate: new(standardRate), costPerRequest: new(0.01), avatar: &schemas.AvatarUsage{Seconds: 371}, want: 371 * standardRate},
+		{name: "a row without avatar time still pays the per-request fee", standardRate: new(standardRate), costPerRequest: new(0.01), wantFee: 0.01},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pricing := configstoreTables.TableModelPricing{
+				Model:                           "gpt-realtime",
+				Provider:                        "azure",
+				Mode:                            "responses",
+				InputCostPerToken:               new(0.000002),
+				OutputCostPerToken:              new(0.000008),
+				OutputCostPerAvatarSecond:       tt.standardRate,
+				OutputCostPerCustomAvatarSecond: tt.customRate,
+				CostPerRequest:                  tt.costPerRequest,
+			}
+			s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+				makeKeyNormalized(pricing.Model, pricing.Provider, pricing.Mode): pricing,
+			})
+			resp := &schemas.BifrostResponse{
+				ResponsesResponse: &schemas.BifrostResponsesResponse{
+					Usage: &schemas.ResponsesResponseUsage{Avatar: tt.avatar},
+					ExtraFields: schemas.BifrostResponseExtraFields{
+						RequestType:    schemas.RealtimeRequest,
+						RoutingInfo:    routingInfoFor(schemas.Azure, "gpt-realtime"),
+						PricingSurface: schemas.PricingSurfaceVoiceLive,
+					},
+				},
+			}
+
+			assert.InDelta(t, tt.want+tt.wantFee, s.CalculateCost(resp, nil), 1e-12)
+			bd := s.CalculateCostBreakdown(resp, nil)
+			require.NotNil(t, bd)
+			assert.InDelta(t, tt.wantFee, bd.InputCost, 1e-12)
+			assert.InDelta(t, tt.want, bd.OutputCost, 1e-12)
+			if tt.want > 0 {
+				require.NotNil(t, bd.OutputCostDetails)
+				assert.InDelta(t, tt.want, bd.OutputCostDetails.AvatarCost, 1e-12)
+			}
 		})
 	}
 }

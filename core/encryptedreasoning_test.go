@@ -3,9 +3,11 @@ package bifrost
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1134,6 +1136,8 @@ func TestShouldStripReasoningAfterClientError(t *testing.T) {
 		{"anthropic retired thinking mode", "\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\" and \"output_config.effort\" instead.", 400, false},
 		{"openrouter outer envelope alone", "Provider returned error", 400, false},
 		{"openrouter after the provider lifts metadata.raw", "Provider returned error (Anthropic): messages.1.content.0: Invalid `signature` in `thinking` block", 400, true},
+		{"anthropic prefix binding mismatch", "messages.402.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header. This block was created as the first `thinking` block after its prompt, but another one now precedes it.", 400, false},
+		{"openrouter wrapping a prefix binding mismatch", "Provider returned error (Anthropic): messages.4.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.", 400, false},
 		{"anthropic latest-turn block is never healable", "messages.3.content.0: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.", 400, false},
 		{"unauthorized", "invalid encrypted reasoning", 401, false},
 		{"sigv4 mismatch", "The request signature we calculated does not match the signature you provided", 403, false},
@@ -1547,6 +1551,19 @@ func TestIsEncryptedReasoningRejection(t *testing.T) {
 				Error: &schemas.ErrorField{
 					Type:    schemas.Ptr("invalid_request_error"),
 					Message: "messages.1.content.0: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.",
+				},
+			},
+			want: false,
+		},
+		// A prefix binding mismatch: the signature is valid, but the content before the
+		// block changed. Stripping cannot fix it (see shouldStripReasoningAfterClientError).
+		{
+			name: "anthropic prefix binding mismatch is not an encryption refusal",
+			err: &schemas.BifrostError{
+				StatusCode: schemas.Ptr(400),
+				Error: &schemas.ErrorField{
+					Type:    schemas.Ptr("invalid_request_error"),
+					Message: "messages.402.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header. This block was created as the first `thinking` block after its prompt, but another one now precedes it.",
 				},
 			},
 			want: false,
@@ -2157,6 +2174,38 @@ func TestStripUnverifiableReasoning_ChatShape(t *testing.T) {
 			t.Errorf("expected the reasoning text to survive, got %+v", d[0].Text)
 		}
 	})
+}
+
+// The Gemini chat converter also replays a tool call's signature from
+// extra_content.google.thought_signature, so the strip has to remove it there too.
+func TestStripUnverifiableReasoning_ChatToolCallExtraContent(t *testing.T) {
+	original := json.RawMessage(`{"google":{"thought_signature":"c2ln","other":true}}`)
+	toolCalls := []schemas.ChatAssistantMessageToolCall{
+		{ID: schemas.Ptr("call_1"), ExtraContent: original},
+		{ID: schemas.Ptr("call_2")},
+	}
+	req := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{
+		Provider: schemas.Gemini,
+		Model:    "gemini-3.6-flash",
+		Input: []schemas.ChatMessage{{
+			Role:                 schemas.ChatMessageRoleAssistant,
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: toolCalls},
+		}},
+	}}
+
+	if !stripUnverifiableReasoning(nil, req) {
+		t.Fatal("expected the strip to report a change")
+	}
+	got := req.ChatRequest.Input[0].ChatAssistantMessage.ToolCalls[0].ExtraContent
+	if string(got) != `{"google":{"other":true}}` {
+		t.Errorf("expected only thought_signature to be removed, got %s", got)
+	}
+	if string(toolCalls[0].ExtraContent) != `{"google":{"thought_signature":"c2ln","other":true}}` {
+		t.Errorf("expected the caller's extra_content to be untouched, got %s", toolCalls[0].ExtraContent)
+	}
+	if stripUnverifiableReasoning(nil, req) {
+		t.Error("expected no change on a second pass")
+	}
 }
 
 // TestStripUnverifiableReasoning_ResponsesContentBlockSignature covers the second half
@@ -2819,6 +2868,71 @@ func TestExecuteRequestWithRetries_HealsThinkingSignatureOnRawAnthropicChat(t *t
 	}
 }
 
+// TestExecuteRequestWithRetries_HealsRedactedThinkingOnRawAnthropicResponses pins the Claude
+// Code passthrough route: /anthropic/v1/messages is typed as a Responses request but its raw
+// body is an Anthropic messages array, which the Responses `input` stripper never finds.
+func TestExecuteRequestWithRetries_HealsRedactedThinkingOnRawAnthropicResponses(t *testing.T) {
+	config := createTestConfig(0, time.Millisecond, time.Millisecond)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+	logger := NewDefaultLogger(schemas.LogLevelError)
+
+	req := &schemas.BifrostRequest{
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.Anthropic,
+			Model:    "claude-sonnet-5-5",
+			Input: []schemas.ResponsesMessage{{
+				Role:    new(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: new("continue")},
+			}},
+		},
+	}
+	req.ResponsesRequest.RawRequestBody = []byte(`{"model":"claude-sonnet-5-5","messages":[` +
+		`{"role":"user","content":"run the tests"},` +
+		`{"role":"assistant","content":[` +
+		`{"type":"redacted_thinking","data":"brid_rs_abc|gAAAAABforeign"},` +
+		`{"type":"text","text":"On it."}` +
+		`]},` +
+		`{"role":"user","content":"continue"}` +
+		`],"max_tokens":1024,"stream":true}`)
+
+	status := 400
+	callCount := 0
+	var secondAttemptBody string
+	handler := func(_ schemas.Key) (string, *schemas.BifrostError) {
+		callCount++
+		if callCount == 1 {
+			return "", &schemas.BifrostError{
+				StatusCode: &status,
+				Error:      &schemas.ErrorField{Message: "messages.1.content.0: Invalid `data` in `redacted_thinking` block"},
+			}
+		}
+		secondAttemptBody = string(req.ResponsesRequest.RawRequestBody)
+		return "success", nil
+	}
+
+	result, err := executeRequestWithRetries(ctx, config, handler, nil,
+		schemas.ResponsesStreamRequest, schemas.Anthropic, "claude-sonnet-5-5", req, logger)
+
+	if err != nil {
+		t.Fatalf("expected the stripped retry to succeed, got %v", err)
+	}
+	if result != "success" {
+		t.Fatalf("expected 'success', got %q", result)
+	}
+	if callCount != 2 {
+		t.Fatalf("expected 2 attempts (original + stripped retry), got %d", callCount)
+	}
+	if strings.Contains(secondAttemptBody, "redacted_thinking") || strings.Contains(secondAttemptBody, "gAAAAABforeign") {
+		t.Errorf("the retry still carried the refused redacted_thinking block: %s", secondAttemptBody)
+	}
+	if !strings.Contains(secondAttemptBody, `"On it."`) || !strings.Contains(secondAttemptBody, `"stream":true`) {
+		t.Errorf("expected the rest of the body to survive into the retry, got %s", secondAttemptBody)
+	}
+}
+
 // TestExecuteRequestWithRetries_HealsThinkingSignatureOnChatShape is the consequence
 // test: the predicate answering correctly only matters if the retry it gates actually
 // reaches the upstream with the signature removed.
@@ -3383,5 +3497,206 @@ func TestStripUnverifiableReasoning_ChatShape_GeminiToolCallIDSignature(t *testi
 	// A second call finds nothing left and must not buy another upstream attempt.
 	if stripUnverifiableReasoning(nil, req) {
 		t.Error("expected no change once the ids are bare")
+	}
+}
+
+// TestStripResponsesEncryptedContentKeepsToolSearchItems pins that the fail-soft strip takes the signature
+// off a Google tool search item and keeps the item: the search and the definitions it loaded are history
+// the next turn needs, not reasoning.
+func TestStripResponsesEncryptedContentKeepsToolSearchItems(t *testing.T) {
+	var input []schemas.ResponsesMessage
+	for _, itemJSON := range []string{
+		`{"type":"message","role":"user","content":"convert"}`,
+		`{"type":"tool_search_call","call_id":"ts_1","execution":"server","status":"completed","arguments":{"function_names":["f"]},"encrypted_content":"c2ln"}`,
+		`{"type":"tool_search_output","call_id":"ts_1","execution":"server","status":"completed","tools":[{"type":"function","name":"f"}],"encrypted_content":"c2ln"}`,
+		`{"type":"reasoning","summary":[],"encrypted_content":"c2ln"}`,
+		`{"type":"function_call","call_id":"fc_1","name":"f","arguments":"{}"}`,
+	} {
+		var item schemas.ResponsesMessage
+		if err := schemas.Unmarshal([]byte(itemJSON), &item); err != nil {
+			t.Fatal(err)
+		}
+		input = append(input, item)
+	}
+	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-6-sol", Input: input}}
+	if !stripResponsesEncryptedContent(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), req) {
+		t.Fatal("nothing was stripped")
+	}
+	var types []string
+	for _, m := range req.ResponsesRequest.Input {
+		types = append(types, string(*m.Type))
+		raw, err := schemas.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "c2ln") {
+			t.Errorf("a signature survived: %s", raw)
+		}
+		if m.IsVerbatimItem() {
+			t.Errorf("%s is still held as the caller's bytes, so no converter can rebuild it", *m.Type)
+		}
+	}
+	if want := []string{"message", "tool_search_call", "tool_search_output", "function_call"}; !slices.Equal(types, want) {
+		t.Errorf("items = %v, want %v", types, want)
+	}
+	if tools := string(req.ResponsesRequest.Input[2].ToolSearchOutputTools); !strings.Contains(tools, `"f"`) {
+		t.Errorf("the loaded definitions are kept, got %s", tools)
+	}
+}
+
+// TestExecuteRequestWithRetries_PrefixBindingMismatchRetriesWithDropBlock pins that a thinking
+// block bound to a different conversation earns one retry of the unchanged body with the
+// drop-block flag set, so the builders send thinking.block_binding "drop_block" and the host
+// drops only the bad block. Stripping every thinking block instead would get a 200 whose new
+// block is bound to a prefix with no thinking, failing every later turn the same way. A caller
+// that set its own binding, a host without the binding beta, and token counting get the 400.
+func TestExecuteRequestWithRetries_PrefixBindingMismatchRetriesWithDropBlock(t *testing.T) {
+	const bindingMessage = "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header. This block was created as the first `thinking` block after its prompt, but another one now precedes it."
+	rawBody := func(thinking string) string {
+		return `{"model":"claude-sonnet-5-5","messages":[` +
+			`{"role":"user","content":"run the tests"},` +
+			`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EsgBsig1"},{"type":"text","text":"On it."}]},` +
+			`{"role":"user","content":"continue"},` +
+			`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EsgBsig2"},{"type":"text","text":"Done."}]},` +
+			`{"role":"user","content":"next"}` +
+			`],"max_tokens":1024,"thinking":` + thinking + `}`
+	}
+	input := []schemas.ResponsesMessage{{
+		Role:    new(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: new("next")},
+	}}
+	cases := []struct {
+		name         string
+		provider     schemas.ModelProvider
+		requestType  schemas.RequestType
+		req          func() *schemas.BifrostRequest
+		bothFail     bool
+		wantAttempts int
+	}{
+		{"azure claude code raw body retries once", schemas.Azure, schemas.ResponsesStreamRequest, func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Azure, Model: "claude-sonnet-5-5", Input: input, RawRequestBody: []byte(rawBody(`{"type":"adaptive"}`))}}
+		}, false, 2},
+		{"bedrock typed responses retries once", schemas.Bedrock, schemas.ResponsesRequest, func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: "global.anthropic.claude-sonnet-5-5", Input: input}}
+		}, false, 2},
+		{"anthropic chat retries once", schemas.Anthropic, schemas.ChatCompletionRequest, func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Anthropic, Model: "claude-sonnet-5-5", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("next")}}}}}
+		}, false, 2},
+		{"a retry refused again returns the 400 without a third attempt", schemas.Azure, schemas.ResponsesRequest, func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Azure, Model: "claude-sonnet-5-5", Input: input, RawRequestBody: []byte(rawBody(`{"type":"adaptive"}`))}}
+		}, true, 2},
+		{"caller binding in the raw body gets the 400", schemas.Azure, schemas.ResponsesStreamRequest, func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Azure, Model: "claude-sonnet-5-5", Input: input, RawRequestBody: []byte(rawBody(`{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"error"}}`))}}
+		}, false, 1},
+		{"caller binding in a responses extra param gets the 400", schemas.Anthropic, schemas.ResponsesRequest, func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: "claude-sonnet-5-5", Input: input, Params: &schemas.ResponsesParameters{ExtraParams: map[string]interface{}{
+				"thinking": map[string]interface{}{"type": "adaptive", "block_binding": map[string]interface{}{"prefix_mismatch_behavior": "error"}},
+			}}}}
+		}, false, 1},
+		{"caller binding in a chat extra param gets the 400", schemas.Vertex, schemas.ChatCompletionStreamRequest, func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.Vertex, Model: "claude-sonnet-5-5", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("next")}}}, Params: &schemas.ChatParameters{ExtraParams: map[string]interface{}{
+				"thinking": map[string]interface{}{"type": "adaptive", "block_binding": map[string]interface{}{"prefix_mismatch_behavior": "error"}},
+			}}}}
+		}, false, 1},
+		{"host without the binding beta gets the 400", schemas.OpenRouter, schemas.ResponsesRequest, func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenRouter, Model: "anthropic/claude-sonnet-5-5", Input: input}}
+		}, false, 1},
+		{"token counting gets the 400", schemas.Anthropic, schemas.CountTokensRequest, func() *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{CountTokensRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: "claude-sonnet-5-5", Input: input}}
+		}, false, 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			config := createTestConfig(0, time.Millisecond, time.Millisecond)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			if c.provider == schemas.Azure {
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+			}
+			req := c.req()
+			var before string
+			if req.ResponsesRequest != nil {
+				before = string(req.ResponsesRequest.RawRequestBody)
+			}
+			attempts := 0
+			var flags []bool
+			handler := func(_ schemas.Key) (string, *schemas.BifrostError) {
+				attempts++
+				flag, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockRetry).(bool)
+				flags = append(flags, flag)
+				if attempts == 1 || c.bothFail {
+					return "", &schemas.BifrostError{StatusCode: schemas.Ptr(400), Error: &schemas.ErrorField{Type: schemas.Ptr("invalid_request_error"), Message: bindingMessage}}
+				}
+				return "ok", nil
+			}
+			_, err := executeRequestWithRetries(ctx, config, handler, nil, c.requestType, c.provider, "claude-sonnet-5-5", req, NewDefaultLogger(schemas.LogLevelError))
+			if attempts != c.wantAttempts {
+				t.Fatalf("attempts = %d, want %d", attempts, c.wantAttempts)
+			}
+			if flags[0] {
+				t.Errorf("the first attempt carried the drop-block flag")
+			}
+			if c.wantAttempts == 2 && !flags[1] {
+				t.Errorf("the retry went out without the drop-block flag")
+			}
+			if (err == nil) != (c.wantAttempts == 2 && !c.bothFail) {
+				t.Errorf("err = %v, want success only when the retry succeeds", err)
+			}
+			if req.ResponsesRequest != nil && string(req.ResponsesRequest.RawRequestBody) != before {
+				t.Errorf("the request body was rewritten; the retry must only add the binding:\n got %s\nwant %s", req.ResponsesRequest.RawRequestBody, before)
+			}
+			if flag, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockRetry).(bool); flag {
+				t.Errorf("the drop-block flag outlived the request; a fallback or a reused context would send drop_block on its first attempt")
+			}
+		})
+	}
+}
+
+// TestExecuteRequestWithRetries_DropBlockRetryRefusedReturnsTheBindingError pins that when the
+// drop_block retry is itself refused with a 400 (a host that rejects the field or its beta), the
+// caller gets the original "bound to a different conversation" 400, which clients that heal act
+// on, not the retry's error. A retry that fails transiently keeps its own error.
+func TestExecuteRequestWithRetries_DropBlockRetryRefusedReturnsTheBindingError(t *testing.T) {
+	const bindingMessage = "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+	for _, c := range []struct {
+		name       string
+		retryErr   *schemas.BifrostError
+		wantStatus int
+		wantMsg    string
+	}{
+		{"retry refused with a 400 naming thinking", &schemas.BifrostError{StatusCode: schemas.Ptr(400), Error: &schemas.ErrorField{Message: "thinking.block_binding: Extra inputs are not permitted"}}, 400, bindingMessage},
+		{"retry failed upstream", &schemas.BifrostError{StatusCode: schemas.Ptr(529), Error: &schemas.ErrorField{Message: "Overloaded"}}, 529, "Overloaded"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			config := createTestConfig(0, time.Millisecond, time.Millisecond)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+			body := `{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"a"},{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EsgBsig1"},{"type":"text","text":"b"}]},{"role":"user","content":"next"}],"max_tokens":1024,"thinking":{"type":"adaptive"}}`
+			req := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.Azure, Model: "claude-sonnet-5-5", Input: []schemas.ResponsesMessage{{
+				Role:    new(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: new("next")},
+			}}, RawRequestBody: []byte(body)}}
+			attempts := 0
+			handler := func(_ schemas.Key) (string, *schemas.BifrostError) {
+				attempts++
+				if attempts == 1 {
+					return "", &schemas.BifrostError{StatusCode: schemas.Ptr(400), Error: &schemas.ErrorField{Message: bindingMessage}}
+				}
+				return "", c.retryErr
+			}
+			_, err := executeRequestWithRetries(ctx, config, handler, nil, schemas.ResponsesRequest, schemas.Azure, "claude-sonnet-5-5", req, NewDefaultLogger(schemas.LogLevelError))
+			if attempts != 2 {
+				t.Fatalf("attempts = %d, want 2", attempts)
+			}
+			if err == nil || err.StatusCode == nil || *err.StatusCode != c.wantStatus || err.Error == nil || err.Error.Message != c.wantMsg {
+				t.Fatalf("err = %+v, want status %d with message %q", err, c.wantStatus, c.wantMsg)
+			}
+			if got := string(req.ResponsesRequest.RawRequestBody); got != body {
+				t.Errorf("the refused retry stripped the history; the strip-and-retry must stay off once drop_block is in play:\n got %s\nwant %s", got, body)
+			}
+		})
 	}
 }

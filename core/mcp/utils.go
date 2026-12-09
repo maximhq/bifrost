@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -21,6 +23,7 @@ import (
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -413,9 +416,15 @@ func (e misconfiguredError) Unwrap() error { return e.err }
 
 // isPermanentConnectError reports connect failures that no retry can fix: a
 // misconfigured client, an upstream speaking only protocol versions this client
-// does not support, and a server certificate this client does not trust. Each
-// is matched by type, so it holds through any wrapping that keeps the chain.
+// does not support, a server certificate this client does not trust, and an
+// aws_sigv4 signer failure that repeats on every attempt (a refused origin,
+// redirect or signature, or a credential failure that is not retryable; see
+// utils.IsPermanentAWSSigV4Error). Each is matched by type, so it holds through
+// any wrapping that keeps the chain.
 func isPermanentConnectError(err error) bool {
+	if utils.IsPermanentAWSSigV4Error(err) {
+		return true
+	}
 	if _, ok := errors.AsType[misconfiguredError](err); ok {
 		return true
 	}
@@ -488,6 +497,16 @@ func isTransientError(err error) bool {
 	errStr := err.Error()
 	if errors.Is(err, ErrMCPProtocolVersionAboveMax) || isAuthRequiredError(err) || isPermanentConnectError(err) {
 		return false
+	}
+
+	// An aws_sigv4 credential failure has fixed text, so the decision the signer recorded
+	// from the SDK error it carries is final, both ways. It is checked ahead of the context
+	// rule below: a credential fetch's own deadline (the SDK's metadata client times out on
+	// its own) is retryable, while a fetch the request's context stopped (the caller's or a
+	// per-attempt one) is not, and ExecuteWithRetry also stops on the caller's context
+	// before the next attempt and during the backoff.
+	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
+		return credErr.Retryable
 	}
 
 	// Context errors are NEVER retryable - they indicate the operation exceeded its deadline
@@ -654,6 +673,17 @@ var transientErrorSubstrings = []string{
 func isTransientToolCallError(err error) bool {
 	if err == nil {
 		return false
+	}
+	// A later round's failure is never retried from the first round, which the upstream
+	// already processed (see retryUnsentRound).
+	if _, later := errors.AsType[*laterRoundError](err); later {
+		return false
+	}
+	// An aws_sigv4 credential fetch fails in the signer before the request is sent, so
+	// the upstream never saw this round; the signer's typed decision says whether a
+	// later attempt can succeed (its text is fixed and names no cause).
+	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
+		return credErr.Retryable
 	}
 	errStr := strings.ToLower(err.Error())
 	// Auth failures, and any error that reads like one, are checked first,
@@ -979,6 +1009,28 @@ var bifrostClientCapabilities = mcp.ClientCapabilities{
 	Extensions: map[string]any{schemas.MCPAppsExtension: map[string]any{"mimeTypes": []string{schemas.MCPAppsMimeType}}},
 }
 
+// clientCredentialsCapabilities is bifrostClientCapabilities plus the OAuth Client
+// Credentials extension, for clients that authenticate with it.
+var clientCredentialsCapabilities = withExtension(bifrostClientCapabilities, schemas.MCPOAuthClientCredentialsExtension)
+
+// withExtension returns a copy of base that also declares the extension name, with no settings.
+func withExtension(base mcp.ClientCapabilities, name string) mcp.ClientCapabilities {
+	base.Extensions = maps.Clone(base.Extensions)
+	if base.Extensions == nil {
+		base.Extensions = map[string]any{}
+	}
+	base.Extensions[name] = struct{}{}
+	return base
+}
+
+// clientCapabilitiesFor returns the capabilities Bifrost declares when connecting with config.
+func clientCapabilitiesFor(config *schemas.MCPClientConfig) mcp.ClientCapabilities {
+	if config != nil && config.AuthType == schemas.MCPAuthTypeClientCredentials {
+		return clientCredentialsCapabilities
+	}
+	return bifrostClientCapabilities
+}
+
 // manualInputRoundTrips leaves an upstream's input_required to CallUpstreamTool instead of mcp-go's loop.
 var manualInputRoundTrips = client.WithManualInputRoundTrips()
 
@@ -1000,6 +1052,166 @@ func upstreamContext(ctx context.Context, conn *client.Client, relayed mcp.Clien
 	return client.WithRequestClientCapabilities(ctx, answerable), answerable, hasCaller
 }
 
+// clearParamHeaders removes any stale Mcp-Param-* headers from req.Header and
+// restores Request.Method to MethodToolsCall when it was cleared for a prior
+// modern-protocol attempt (so a legacy retry sends a clean tools/call request).
+func clearParamHeaders(req *mcp.CallToolRequest) {
+	if req.Request.Method == "" {
+		req.Request.Method = string(mcp.MethodToolsCall)
+	}
+	if len(req.Header) == 0 {
+		return
+	}
+	for name := range req.Header {
+		if strings.HasPrefix(strings.ToLower(name), "mcp-param-") {
+			delete(req.Header, name)
+		}
+	}
+}
+
+const (
+	maxSafeParamHeaderInt = 1<<53 - 1
+	minSafeParamHeaderInt = -(1<<53 - 1)
+)
+
+// ApplyParamHeaders attaches SEP-2243 Mcp-Param-* headers derived from tool's
+// validated x-mcp-header input schema bindings when conn speaks a modern protocol
+// revision (2026-07-28+). mcp-go's Client only mirrors those headers when the
+// same Client instance ran tools/list; per-call ephemeral connections, reconnects,
+// and discovery-cached tools skip tools/list on the executing Client.
+//
+// Request.Method is cleared when outbound headers are attached because mcp-go's
+// outboundHeader drops Request.Header whenever Request.Method is non-empty
+// (callToolOnce passes MethodToolsCall directly).
+func ApplyParamHeaders(conn *client.Client, req *mcp.CallToolRequest, tool *schemas.ChatTool) {
+	if conn == nil || req == nil || tool == nil {
+		return
+	}
+	// Check protocol version before any schema inspection so legacy connections
+	// pay only the cheap version check and header cleanup.
+	if !mcp.IsModernProtocol(conn.ProtocolVersion()) {
+		clearParamHeaders(req)
+		return
+	}
+	var bindings []mcp.ParamHeaderBinding
+	if tool.MCP != nil && tool.MCP.HasParamHeaders != nil {
+		if !*tool.MCP.HasParamHeaders {
+			clearParamHeaders(req)
+			return
+		}
+		bindings = tool.MCP.ParamHeaderBindings
+		if len(bindings) == 0 {
+			bindings = schemas.ExtractChatToolParamHeaderBindings(tool)
+		}
+	} else {
+		// Legacy persisted record where HasParamHeaders has not yet been backfilled.
+		bindings = schemas.ExtractChatToolParamHeaderBindings(tool)
+	}
+	if len(bindings) == 0 {
+		clearParamHeaders(req)
+		return
+	}
+	argsMap, ok := paramHeaderArgumentsMap(req.Params.Arguments)
+	if !ok {
+		clearParamHeaders(req)
+		return
+	}
+	clearParamHeaders(req)
+	attached := 0
+	for _, binding := range bindings {
+		rawVal, found := lookupParamHeaderValue(argsMap, binding.Path)
+		if !found || rawVal == nil {
+			continue
+		}
+		prim := normalizeParamHeaderPrimitive(rawVal)
+		if prim == nil {
+			continue
+		}
+		encoded, ok := mcp.EncodeHeaderValue(prim)
+		if !ok {
+			continue
+		}
+		if req.Header == nil {
+			req.Header = make(http.Header, len(bindings))
+		}
+		req.Header.Set(binding.HeaderName(), encoded)
+		attached++
+	}
+	if attached > 0 {
+		req.Request.Method = ""
+	}
+}
+
+func paramHeaderArgumentsMap(args any) (map[string]any, bool) {
+	if args == nil {
+		return nil, false
+	}
+	if m, ok := args.(map[string]any); ok {
+		return m, true
+	}
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return nil, false
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return nil, false
+	}
+	return decoded, true
+}
+
+func lookupParamHeaderValue(args map[string]any, path []string) (any, bool) {
+	if len(path) == 0 || len(args) == 0 {
+		return nil, false
+	}
+	cur := any(args)
+	for _, key := range path {
+		m, ok := cur.(map[string]any)
+		if !ok || m == nil {
+			return nil, false
+		}
+		cur, ok = m[key]
+		if !ok {
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func normalizeParamHeaderPrimitive(value any) any {
+	switch v := value.(type) {
+	case string, bool, int64, int:
+		return v
+	case int32:
+		return int64(v)
+	case uint:
+		if v <= maxSafeParamHeaderInt {
+			return int64(v)
+		}
+		return nil
+	case uint64:
+		if v <= maxSafeParamHeaderInt {
+			return int64(v)
+		}
+		return nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v != math.Trunc(v) {
+			return nil
+		}
+		if v < minSafeParamHeaderInt || v > maxSafeParamHeaderInt {
+			return nil
+		}
+		return int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n >= minSafeParamHeaderInt && n <= maxSafeParamHeaderInt {
+			return n
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
 // CallUpstreamTool sends call on conn. With relay, a gateway caller gets an upstream's input_required
 // result back unchanged when it can answer every request in it, or when the upstream only asks it to
 // retry later, and its retry's answers and requestState are sent upstream. Anyone else gets an
@@ -1009,6 +1221,9 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 	var relayed mcp.ClientCapabilities
 	if relay {
 		relayed = relayedClientCapabilities
+		var stopProgress func()
+		call, stopProgress = withProgressToken(ctx, call)
+		defer stopProgress()
 	}
 	ctx, answerable, hasCaller := upstreamContext(ctx, conn, relayed)
 	relay = relay && hasCaller
@@ -1019,6 +1234,9 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 	}
 	for round := 1; ; round++ {
 		result, err := CallToolWithin(ctx, conn, call)
+		if err != nil && round > 1 {
+			result, err = retryUnsentRound(ctx, conn, call, err)
+		}
 		if err != nil || !result.NeedsInput() {
 			return result, err
 		}
@@ -1032,6 +1250,40 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 		call.Params.RequestState = result.RequestState
 	}
 }
+
+// retryUnsentRound handles a failed round after the first. When its aws_sigv4 credential
+// fetch failed (before anything was sent) and a later attempt can succeed, the same round,
+// RequestState included, is sent again, up to ToolCallRetryConfig's retries and backoff. A
+// credential failure that remains is returned as a laterRoundError, so the tool-call retry
+// never starts the call over from its first round, which the upstream already processed.
+// Any other error is returned as it is. It runs only on a failed round.
+func retryUnsentRound(ctx context.Context, conn *client.Client, call mcp.CallToolRequest, err error) (*mcp.CallToolResult, error) {
+	for attempt := 0; attempt < ToolCallRetryConfig.MaxRetries && utils.IsRetryableAWSSigV4CredentialError(err); attempt++ {
+		select {
+		case <-ctx.Done():
+			return nil, &laterRoundError{err: err}
+		case <-time.After(ToolCallRetryConfig.InitialBackoff):
+		}
+		var result *mcp.CallToolResult
+		if result, err = CallToolWithin(ctx, conn, call); err == nil {
+			return result, nil
+		}
+	}
+	if _, credential := errors.AsType[*utils.AWSSigV4CredentialError](err); credential {
+		return nil, &laterRoundError{err: err}
+	}
+	return nil, err
+}
+
+// laterRoundError marks a credential failure of a tool call's later round: the upstream
+// processed an earlier round, so the call is not retried from the start.
+type laterRoundError struct{ err error }
+
+// Error returns the wrapped error's text.
+func (e *laterRoundError) Error() string { return e.err.Error() }
+
+// Unwrap returns the wrapped error.
+func (e *laterRoundError) Unwrap() error { return e.err }
 
 // canAnswer reports whether a caller declaring answerable can answer every request. An empty set asks
 // only for a retry, which any caller can do.
@@ -1632,16 +1884,24 @@ func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) sch
 		}
 	}
 
+	var description *string
+	if mcpTool.Description != "" {
+		description = schemas.Ptr(mcpTool.Description)
+	}
+
 	return schemas.ChatTool{
 		Type: schemas.ChatToolTypeFunction,
 		Function: &schemas.ChatToolFunction{
 			Name:        mcpTool.Name,
-			Description: schemas.Ptr(mcpTool.Description),
+			Description: description,
 			Parameters: &schemas.ToolFunctionParameters{
 				Type:       mcpTool.InputSchema.Type,
 				Properties: properties,
 				Required:   mcpTool.InputSchema.Required,
 				Defs:       defs,
+				OneOf:      rootComposition(mcpTool.InputSchema, "oneOf", logger),
+				AnyOf:      rootComposition(mcpTool.InputSchema, "anyOf", logger),
+				AllOf:      rootComposition(mcpTool.InputSchema, "allOf", logger),
 			},
 		},
 		Annotations: annotations,
@@ -1649,8 +1909,67 @@ func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) sch
 	}
 }
 
-// toolMetadata is the title, icons and output schema mcpTool declares, or nil when it declares none.
+// rootComposition returns the root-level oneOf, anyOf or allOf of an MCP input schema, which mcp-go
+// keeps in AdditionalFields. A tagged union declares its arguments this way, so dropping it would
+// leave the tool with no parameters. Boolean members become their object forms (true as {}, false
+// as {"not": {}}), since the branches are objects; a value that is not a list of schemas is skipped.
+func rootComposition(schema mcp.ToolInputSchema, keyword string, logger schemas.Logger) []schemas.OrderedMap {
+	value, ok := schema.AdditionalFields[keyword]
+	if !ok {
+		return nil
+	}
+	items, ok := value.([]any)
+	if !ok {
+		logger.Debug("%s Ignoring root %s that is not an array", MCPLogPrefix, keyword)
+		return nil
+	}
+	branches := make([]schemas.OrderedMap, 0, len(items))
+	for _, item := range items {
+		var branch map[string]any
+		switch member := item.(type) {
+		case bool:
+			branch = map[string]any{}
+			if !member {
+				branch["not"] = map[string]any{}
+			}
+		case map[string]any:
+			branch = member
+			fixBranchArraySchemas(branch, logger)
+		default:
+			logger.Debug("%s Ignoring root %s with a member that is not a schema", MCPLogPrefix, keyword)
+			return nil
+		}
+		// Keys sorted for the same reason as properties: a stable tool JSON and tools hash.
+		branches = append(branches, *schemas.OrderedMapFromMap(branch))
+	}
+	return branches
+}
+
+// fixBranchArraySchemas repairs array schemas in a composition branch's properties and in the
+// branches of its own oneOf, anyOf and allOf, which the flattener can merge into the root.
+func fixBranchArraySchemas(branch map[string]any, logger schemas.Logger) {
+	if properties, ok := branch["properties"].(map[string]any); ok {
+		FixArraySchemas(properties, logger)
+	}
+	for _, keyword := range []string{"oneOf", "anyOf", "allOf"} {
+		members, _ := branch[keyword].([]any)
+		for _, member := range members {
+			if nested, ok := member.(map[string]any); ok {
+				fixBranchArraySchemas(nested, logger)
+			}
+		}
+	}
+}
+
+// toolMetadata returns the title, icons, output schema and validated parameter-header bindings
+// mcpTool declares. It always records HasParamHeaders (false included) so modern tool calls
+// avoid re-walking unannotated schemas at runtime.
 func toolMetadata(mcpTool *mcp.Tool) *schemas.MCPToolMetadata {
+	if mcpTool == nil {
+		return nil
+	}
+	bindings := schemas.ExtractMCPParamHeaderBindings(mcpTool)
+	hasParamHeaders := len(bindings) > 0
 	outputSchema := mcpTool.RawOutputSchema
 	if outputSchema == nil && declaresOutputSchema(mcpTool.OutputSchema) {
 		outputSchema, _ = json.Marshal(mcpTool.OutputSchema)
@@ -1663,10 +1982,14 @@ func toolMetadata(mcpTool *mcp.Tool) *schemas.MCPToolMetadata {
 	if mcpTool.Meta != nil && (mcpTool.Meta.ProgressToken != nil || len(mcpTool.Meta.AdditionalFields) > 0) {
 		meta, _ = json.Marshal(mcpTool.Meta)
 	}
-	if mcpTool.Title == "" && len(mcpTool.Icons) == 0 && outputSchema == nil && meta == nil {
-		return nil
+	metadata := &schemas.MCPToolMetadata{
+		Title:               mcpTool.Title,
+		Icons:               mcpTool.Icons,
+		OutputSchema:        outputSchema,
+		Meta:                meta,
+		HasParamHeaders:     schemas.Ptr(hasParamHeaders),
+		ParamHeaderBindings: bindings,
 	}
-	metadata := &schemas.MCPToolMetadata{Title: mcpTool.Title, Icons: mcpTool.Icons, OutputSchema: outputSchema, Meta: meta}
 	if meta != nil {
 		metadata.UIResourceURI, metadata.Visibility = appsUIMeta(meta)
 	}
@@ -1788,6 +2111,23 @@ func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
 	if err := ValidatePerUserDiscovery(config); err != nil {
 		return err
 	}
+	if config.AuthType == schemas.MCPAuthTypeClientCredentials {
+		// The token goes on an HTTP request, which a STDIO subprocess never receives.
+		if config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
+			return fmt.Errorf("client_credentials auth type is not supported for STDIO connection type in client '%s' (use http or sse)", config.Name)
+		}
+		if err := config.ClientCredentials.Validate(); err != nil {
+			return fmt.Errorf("%w in client '%s'", err, config.Name)
+		}
+		if config.OauthConfigID != nil && *config.OauthConfigID != "" {
+			return fmt.Errorf("oauth_config_id must not be set for client_credentials auth type in client '%s'", config.Name)
+		}
+	}
+	if config.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+		if err := validateAWSSigV4ClientConfig(config); err != nil {
+			return err
+		}
+	}
 	if config.AuthType == schemas.MCPAuthTypeTokenExchange {
 		if config.TokenExchange == nil || strings.TrimSpace(config.TokenExchange.Audience) == "" {
 			return fmt.Errorf("token_exchange.audience is required (non-empty) for token_exchange auth type in client '%s'", config.Name)
@@ -1801,6 +2141,26 @@ func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
 		if err := config.TokenExchange.ValidateProfile(); err != nil {
 			return fmt.Errorf("%w in client '%s'", err, config.Name)
 		}
+	}
+	return nil
+}
+
+// validateAWSSigV4ClientConfig checks an aws_sigv4 client: an HTTP-reachable server,
+// a valid aws_sigv4 block, and no configured or forwardable header the signer owns.
+func validateAWSSigV4ClientConfig(config *schemas.MCPClientConfig) error {
+	switch config.ConnectionType {
+	case schemas.MCPConnectionTypeHTTP, schemas.MCPConnectionTypeSSE, schemas.MCPConnectionTypeOpenAPI:
+	default:
+		return fmt.Errorf("aws_sigv4 auth type needs connection_type http, sse or openapi in client '%s'", config.Name)
+	}
+	if err := config.AWSSigV4.Validate(); err != nil {
+		return fmt.Errorf("%w in client '%s'", err, config.Name)
+	}
+	if config.OauthConfigID != nil && *config.OauthConfigID != "" {
+		return fmt.Errorf("oauth_config_id must not be set for aws_sigv4 auth type in client '%s'", config.Name)
+	}
+	if err := schemas.CheckAWSSigV4Headers(config.Headers, config.AllowedExtraHeaders); err != nil {
+		return fmt.Errorf("%w in client '%s'", err, config.Name)
 	}
 	return nil
 }
@@ -1831,9 +2191,9 @@ func validateOpenAPIClientConfig(config *schemas.MCPClientConfig) error {
 		return fmt.Errorf("openapi_config.max_response_bytes must not be negative in client '%s'", config.Name)
 	}
 	switch config.AuthType {
-	case "", schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypePerUserHeaders:
+	case "", schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeAWSSigV4:
 	default:
-		return fmt.Errorf("auth_type %q is not supported for openapi connection type in client '%s' (use none, headers or per_user_headers)", config.AuthType, config.Name)
+		return fmt.Errorf("auth_type %q is not supported for openapi connection type in client '%s' (use none, headers, per_user_headers or aws_sigv4)", config.AuthType, config.Name)
 	}
 	return nil
 }

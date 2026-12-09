@@ -39,9 +39,10 @@ type SidekiqHandler struct {
 }
 
 // NewSidekiqHandler returns a handler; a nil runner makes its routes answer 503. A nil store
-// (config store disabled) is refused earlier, by RequireConfigStoreMiddleware.
-func NewSidekiqHandler(store SidekiqJobsStore, runner SidekiqJobsRunner) *SidekiqHandler {
-	return &SidekiqHandler{store: store, runner: runner}
+// (config store disabled) is refused earlier, by RequireConfigStoreMiddleware. Nothing is
+// required, so the error is always nil.
+func NewSidekiqHandler(store SidekiqJobsStore, runner SidekiqJobsRunner) (*SidekiqHandler, error) {
+	return &SidekiqHandler{store: store, runner: runner}, nil
 }
 
 // RegisterRoutes registers the generic job routes.

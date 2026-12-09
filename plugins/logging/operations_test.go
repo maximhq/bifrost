@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -20,11 +21,13 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	coremcp "github.com/maximhq/bifrost/core/mcp"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
+	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
@@ -323,7 +326,7 @@ func TestAntigravityLogClassification(t *testing.T) {
 func TestPreLLMHookSetsAppContextFromDetectedApp(t *testing.T) {
 	store := newTestStore(t)
 	defer store.Close(context.Background())
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -365,7 +368,7 @@ func TestPreLLMHookSetsAppContextFromDetectedApp(t *testing.T) {
 func TestPreLLMHookContextKeyComesFromUserAgentNotAgentHeader(t *testing.T) {
 	store := newTestStore(t)
 	defer store.Close(context.Background())
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -404,7 +407,7 @@ func TestPreLLMHookContextKeyComesFromUserAgentNotAgentHeader(t *testing.T) {
 func TestCustomUserAgentMappingOverridesBuiltInDetection(t *testing.T) {
 	store := newTestStore(t)
 	defer store.Close(context.Background())
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -423,10 +426,36 @@ func TestCustomUserAgentMappingOverridesBuiltInDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUserAgentMapping() error = %v", err)
 	}
+	require.NoError(t, plugin.ReloadUserAgentMappings(context.Background()))
 
 	if got := plugin.detectAppFromUserAgent("claude-cli/2.1.168 (external, cli)"); got != "Internal Claude Wrapper" {
 		t.Fatalf("expected custom app mapping, got %q", got)
 	}
+	if got := plugin.detectAppFromUserAgent("Claude-CLI/2.1.168"); got != "Internal Claude Wrapper" {
+		t.Fatalf("expected regex mapping to ignore case, got %q", got)
+	}
+}
+
+// A mapping written by another node reaches this node's matcher only through a reload.
+func TestUserAgentMappingWriteNeedsReloadToTakeEffect(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close(context.Background())
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	require.NoError(t, store.CreateUserAgentMapping(context.Background(), &logstore.UserAgentMapping{
+		ID: "peer-mapping", Pattern: "phareos-lint", MatchType: string(schemas.UserAgentMappingMatchTypeContains),
+		App: "phareos lint", IsActive: true, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}))
+	require.Equal(t, schemas.UserAgentAppOther, plugin.detectAppFromUserAgent("phareos-lint/1.0"))
+
+	require.NoError(t, plugin.ReloadUserAgentMappings(context.Background()))
+	require.Equal(t, "phareos lint", plugin.detectAppFromUserAgent("phareos-lint/1.0"))
+
+	require.NoError(t, store.DeleteUserAgentMapping(context.Background(), "peer-mapping"))
+	require.NoError(t, plugin.ReloadUserAgentMappings(context.Background()))
+	require.Equal(t, schemas.UserAgentAppOther, plugin.detectAppFromUserAgent("phareos-lint/1.0"))
 }
 
 // Values longer than their columns (and the schema's maxLength) are a client
@@ -461,7 +490,7 @@ func TestValidateUserAgentMappingRejectsOversizedValues(t *testing.T) {
 func TestPreLLMHookSetsAppContextFromCustomMapping(t *testing.T) {
 	store := newTestStore(t)
 	defer store.Close(context.Background())
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -479,6 +508,7 @@ func TestPreLLMHookSetsAppContextFromCustomMapping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUserAgentMapping() error = %v", err)
 	}
+	require.NoError(t, plugin.ReloadUserAgentMappings(context.Background()))
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-custom-app-context")
 	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
@@ -503,8 +533,7 @@ func TestPreLLMHookSetsAppContextFromCustomMapping(t *testing.T) {
 
 func TestPostLLMHookNoPendingErrorPreservesMetadata(t *testing.T) {
 	store := newTestStore(t)
-	loggingHeaders := []string{"x-custom-log"}
-	plugin, err := Init(context.Background(), &Config{LoggingHeaders: &loggingHeaders}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{LoggingHeaders: []string{"x-custom-log"}}), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -650,6 +679,75 @@ func (c *captureObsPlugin) Inject(_ context.Context, trace *schemas.Trace) error
 // tokens, request type, and enrichment dimensions, so the trace-fed connectors
 // (Datadog/BigQuery/Splunk/OTEL/Kafka/Pub-Sub) can record batch/video cost that the
 // async settlement path would otherwise keep out of the tracing pipeline entirely.
+// relayTraceCapture copies the attributes of each relay span the tracer flushes; the trace itself is
+// reused once Inject returns, so it is read here.
+type relayTraceCapture struct {
+	spans chan map[string]any
+	dims  chan map[string]string // optional; the trace's x-bf-dim-* dimensions
+}
+
+func (c *relayTraceCapture) GetName() string { return "relay-trace-capture" }
+func (c *relayTraceCapture) Cleanup() error  { return nil }
+func (c *relayTraceCapture) Inject(_ context.Context, trace *schemas.Trace) error {
+	if c.dims != nil {
+		c.dims <- maps.Clone(schemas.TraceDimensions(trace.Attributes))
+	}
+	for _, span := range trace.Spans {
+		if span != nil && span.Kind == schemas.SpanKindRelay {
+			c.spans <- maps.Clone(span.Attributes)
+		}
+	}
+	return nil
+}
+
+// A settled relay job is reported as a one-span relay trace marked as a settlement, carrying the
+// job's cost and its relay, route and key, so the trace-fed connectors count it in relay cost.
+func TestEmitRelaySettlementEmitsAMarkedRelaySpan(t *testing.T) {
+	logger := testLogger{}
+	tracer := tracing.NewTracer(tracing.NewTraceStore(time.Minute, logger), nil, logger)
+	capture := &relayTraceCapture{spans: make(chan map[string]any, 1), dims: make(chan map[string]string, 2)}
+	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{capture}, nil)
+	plugin := &LoggerPlugin{ctx: context.Background()}
+	plugin.SetSettlementTracer(tracer)
+
+	cost := 0.3
+	plugin.EmitRelaySettlement(context.Background(), &logstore.RelayLog{ID: "job-row", RelayName: "textract", RoutePath: "/v1/textract",
+		JobID: schemas.Ptr("j-1"), Cost: &cost, VirtualKeyID: schemas.Ptr("vk-1"), VirtualKeyName: schemas.Ptr("team-key"),
+		UserID: schemas.Ptr("u-1"), UserEmail: schemas.Ptr("ada@example.com"), App: schemas.Ptr("Custom Mapped App"), UserAgent: schemas.Ptr("claude-cli/1.0.0"),
+		TeamIDsParsed: []string{"t-1", "t-2"}, TeamNamesParsed: []string{"Search", "Docs"}}, map[string]string{"region": "eu-west"})
+	select {
+	case dims := <-capture.dims:
+		require.Equal(t, map[string]string{"region": "eu-west"}, dims, "the start call's custom labels")
+	case <-time.After(2 * time.Second):
+		t.Fatal("no settlement trace was flushed")
+	}
+	select {
+	case attrs := <-capture.spans:
+		require.Equal(t, true, attrs[schemas.AttrBifrostRelayJobSettlement])
+		require.Equal(t, 0.3, attrs[schemas.AttrBifrostRelayCost])
+		require.Equal(t, "textract", attrs[schemas.AttrBifrostRelayName])
+		require.Equal(t, "/v1/textract", attrs[schemas.AttrBifrostRelayRoutePath])
+		require.Equal(t, "j-1", attrs[schemas.AttrBifrostRelayJobID])
+		require.Equal(t, "team-key", attrs[schemas.AttrBifrostVirtualKeyName])
+		// The same enrichment a live relay or LLM span carries: user, app and every team.
+		require.Equal(t, "u-1", attrs[schemas.AttrBifrostUserID])
+		require.Equal(t, "ada@example.com", attrs[schemas.AttrBifrostUserEmail])
+		require.Equal(t, schemas.DetectAppFromUserAgent("claude-cli/1.0.0"), attrs[schemas.AttrBifrostApp], "the live span's built-in label, not the row's custom mapping")
+		require.NotEqual(t, "Custom Mapped App", attrs[schemas.AttrBifrostApp])
+		require.Equal(t, []string{"t-1", "t-2"}, attrs[schemas.AttrBifrostTeamIDs])
+	case <-time.After(2 * time.Second):
+		t.Fatal("no settlement trace was flushed")
+	}
+
+	// A job row without a charge reports nothing.
+	plugin.EmitRelaySettlement(context.Background(), &logstore.RelayLog{ID: "unpriced", RelayName: "textract"}, nil)
+	select {
+	case <-capture.spans:
+		t.Fatal("an unpriced job row emitted a trace")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
 func TestEmitAggregateLogEmitsSettlementSpan(t *testing.T) {
 	logger := testLogger{}
 	tracer := tracing.NewTracer(tracing.NewTraceStore(time.Minute, logger), nil, logger)
@@ -824,8 +922,7 @@ func TestLogDeleteSubscribersAreToldOfPartialDeletes(t *testing.T) {
 
 func TestPostLLMHookStreamingErrorPreservesHeaderMetadata(t *testing.T) {
 	store := newTestStore(t)
-	loggingHeaders := []string{"x-custom-log"}
-	plugin, err := Init(context.Background(), &Config{LoggingHeaders: &loggingHeaders}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{LoggingHeaders: []string{"x-custom-log"}}), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -920,7 +1017,7 @@ func TestPostLLMHookCancelledStreamLogsCost(t *testing.T) {
 	}
 	pricingManager := catalogWithDatasheetForTest(t, ds)
 
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, pricingManager, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), pricingManager, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1044,7 +1141,7 @@ func TestPostLLMHookCancelledStreamLogsCost(t *testing.T) {
 
 func TestPostLLMHookContextTimeoutLogsCancelledStatus(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1097,7 +1194,7 @@ func TestPostLLMHookContextTimeoutLogsCancelledStatus(t *testing.T) {
 
 func TestPostLLMHookProviderTimeoutRemainsErrorStatus(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1150,7 +1247,7 @@ func TestPostLLMHookProviderTimeoutRemainsErrorStatus(t *testing.T) {
 
 func TestPostLLMHookCapturesComplexityRoutingContext(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1359,7 +1456,7 @@ func TestApplyInternalCallCostsRoutingOwnershipAndBudgetFlag(t *testing.T) {
 // already-parsed token counters must be left untouched (not double-applied).
 func TestApplyErrorBillingFromBilledUsage_ComputesCostWhenTokensAlreadyParsed(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, newTestPricingManager(t), nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), newTestPricingManager(t), nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1417,7 +1514,7 @@ func TestApplyErrorBillingFromBilledUsage_ComputesCostWhenTokensAlreadyParsed(t 
 // input/output split carried on the stored usage.
 func TestApplyErrorBillingFromBilledUsage_PricesEstimatedUsage(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, newTestPricingManager(t), nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), newTestPricingManager(t), nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1468,7 +1565,7 @@ func TestApplyErrorBillingFromBilledUsage_PricesEstimatedUsage(t *testing.T) {
 // and must not leak into input/output.
 func TestApplyInternalCallCosts_DenormalizesGuardrailToAdditional(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, newTestPricingManager(t), nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), newTestPricingManager(t), nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1507,7 +1604,7 @@ func TestApplyInternalCallCosts_DenormalizesGuardrailToAdditional(t *testing.T) 
 // backfilled from BilledUsage.
 func TestApplyErrorBillingFromBilledUsage_FillsTokensAndCostWhenUnparsed(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, newTestPricingManager(t), nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), newTestPricingManager(t), nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1847,7 +1944,7 @@ func TestApplyMCPCorrelationFieldsBoundsAgentCorrelationID(t *testing.T) {
 // snapshot accumulated before logging's post-hook runs.
 func TestMCPHooksPersistPluginLogs(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -1969,7 +2066,7 @@ func TestMCPHooksPersistPluginLogs(t *testing.T) {
 // the arguments it captured too early, not only the result.
 func TestPostMCPHookDropsArgumentsWhenContentIsDisabledLate(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2075,7 +2172,7 @@ func findMCPToolLog(t *testing.T, store logstore.LogStore, id string) *logstore.
 // answers, and a call outside a round trip has no round_trip_id.
 func TestMCPRoundTripsAreLoggedAndLinked(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2159,7 +2256,7 @@ func TestMCPRoundTripsAreLoggedAndLinked(t *testing.T) {
 // query and fragment credentials ride in, and a plain call carries none.
 func TestMCPAppsUseIsLogged(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2201,7 +2298,7 @@ func TestPostMCPHookSkipsSignInPrompts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTestStore(t)
-			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 			if err != nil {
 				t.Fatalf("Init() error = %v", err)
 			}
@@ -2344,7 +2441,7 @@ func (loggingPipeline) RunMCPPostConnectionHooks(_ *schemas.BifrostContext, resp
 // "connect" is logged as usual.
 func TestMCPConnectCallsAreNotLogged(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 	notes := &schemas.MCPClientConfig{
 		ID: "notes-id", Name: "notes", AuthType: schemas.MCPAuthTypePerUserOauth, ConnectionType: schemas.MCPConnectionTypeHTTP,
@@ -2435,7 +2532,7 @@ func (aliceDiscoversConnect) GetDiscovery(ctx context.Context, client *schemas.M
 // upstream tool, its row carries the tool and server like any other.
 func TestMCPUpstreamConnectNamedByALaterPluginIsLogged(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 	notes := &schemas.MCPClientConfig{
 		ID: "notes-id", Name: "notes", AuthType: schemas.MCPAuthTypePerUserOauth, ConnectionType: schemas.MCPConnectionTypeHTTP,
@@ -2474,7 +2571,7 @@ func TestMCPUpstreamConnectNamedByALaterPluginIsLogged(t *testing.T) {
 // only mark the row content_hidden.
 func TestPostLLMHookDropsCapturedInputWhenContentIsDisabledLate(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2545,7 +2642,7 @@ func TestPostLLMHookDropsCapturedInputWhenContentIsDisabledLate(t *testing.T) {
 // the mappings that would reveal redactions in them must not be kept either.
 func TestPostMCPHookSkipsRedactionMappingsWhenContentIsHidden(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{RetainContentInObjectStorage: new(true), ObjectStorageEnabled: true}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{ObjectStorageEnabled: true}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{RetainContentInObjectStorage: true}), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2641,7 +2738,7 @@ func TestPreMCPHookHoldsArgumentsUntilGovernanceStampsTheKey(t *testing.T) {
 
 	t.Run("stale cleanup persists no arguments for an unresolved key", func(t *testing.T) {
 		store := newTestStore(t)
-		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 		if err != nil {
 			t.Fatalf("Init() error = %v", err)
 		}
@@ -2671,7 +2768,7 @@ func TestPreMCPHookHoldsArgumentsUntilGovernanceStampsTheKey(t *testing.T) {
 
 	t.Run("arguments are attached once the resolved key keeps content on", func(t *testing.T) {
 		store := newTestStore(t)
-		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 		if err != nil {
 			t.Fatalf("Init() error = %v", err)
 		}
@@ -2694,7 +2791,7 @@ func TestPreMCPHookHoldsArgumentsUntilGovernanceStampsTheKey(t *testing.T) {
 
 	t.Run("arguments are dropped once the resolved key turns content off", func(t *testing.T) {
 		store := newTestStore(t)
-		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 		if err != nil {
 			t.Fatalf("Init() error = %v", err)
 		}
@@ -2721,7 +2818,7 @@ func TestPreMCPHookHoldsArgumentsUntilGovernanceStampsTheKey(t *testing.T) {
 // whose virtual key governance has not stamped yet: the key may turn content off once it does.
 func TestPreLLMHookNotificationCarriesNoInputWhileKeyIsUnresolved(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2757,7 +2854,7 @@ func TestPreLLMHookNotificationCarriesNoInputWhileKeyIsUnresolved(t *testing.T) 
 // captured provisionally because the presented key may turn content on, stays out of the notification.
 func TestPreLLMHookNotificationCarriesNoEmbeddingInputWhileKeyIsUnresolved(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{DisableContentLogging: new(true)}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2808,7 +2905,7 @@ func TestKeyTurningContentOnOverClientFlagKeepsEarlyCapturedContent(t *testing.T
 
 	t.Run("passthrough body", func(t *testing.T) {
 		store := newTestStore(t)
-		plugin, err := Init(context.Background(), &Config{DisableContentLogging: new(true)}, testLogger{}, store, nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 		if err != nil {
 			t.Fatalf("Init() error = %v", err)
 		}
@@ -2855,7 +2952,7 @@ func TestKeyTurningContentOnOverClientFlagKeepsEarlyCapturedContent(t *testing.T
 
 	t.Run("mcp arguments", func(t *testing.T) {
 		store := newTestStore(t)
-		plugin, err := Init(context.Background(), &Config{DisableContentLogging: new(true)}, testLogger{}, store, nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 		if err != nil {
 			t.Fatalf("Init() error = %v", err)
 		}
@@ -2952,7 +3049,7 @@ func TestLayersStampedAfterPreHooksDecideCapturedContent(t *testing.T) {
 	}
 
 	t.Run("mcp user layer off drops held arguments", func(t *testing.T) {
-		plugin, err := Init(context.Background(), &Config{}, testLogger{}, newTestStore(t), nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, newTestStore(t), nil, livestoretest.Loaded(t), nil, nil)
 		if err != nil {
 			t.Fatalf("Init() error = %v", err)
 		}
@@ -2966,7 +3063,7 @@ func TestLayersStampedAfterPreHooksDecideCapturedContent(t *testing.T) {
 	})
 
 	t.Run("mcp user layer on keeps held arguments over a disabled client flag", func(t *testing.T) {
-		plugin, err := Init(context.Background(), &Config{DisableContentLogging: new(true)}, testLogger{}, newTestStore(t), nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, newTestStore(t), nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 		if err != nil {
 			t.Fatalf("Init() error = %v", err)
 		}
@@ -2981,7 +3078,7 @@ func TestLayersStampedAfterPreHooksDecideCapturedContent(t *testing.T) {
 
 	t.Run("provider key on keeps input over a disabled client flag", func(t *testing.T) {
 		store := newTestStore(t)
-		plugin, err := Init(context.Background(), &Config{DisableContentLogging: new(true)}, testLogger{}, store, nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 		if err != nil {
 			t.Fatalf("Init() error = %v", err)
 		}
@@ -3132,7 +3229,7 @@ func TestProjectDecisionAppliesToContentCapturedBeforeAdmission(t *testing.T) {
 
 	t.Run("project turning content on over the client flag keeps llm input", func(t *testing.T) {
 		store := newTestStore(t)
-		plugin, err := Init(context.Background(), &Config{DisableContentLogging: new(true)}, testLogger{}, store, nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 		require.NoError(t, err)
 		ctx := projectNamingCtx("req-project-on-llm", schemas.HeaderGovernanceProjectID)
 		_, _, err = plugin.PreLLMHook(ctx, passthroughRequest(`{"training_file":"file-kept"}`))
@@ -3149,7 +3246,7 @@ func TestProjectDecisionAppliesToContentCapturedBeforeAdmission(t *testing.T) {
 
 	t.Run("project turning content off drops llm input", func(t *testing.T) {
 		store := newTestStore(t)
-		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 		require.NoError(t, err)
 		ctx := projectNamingCtx("req-project-off-llm", schemas.HeaderGovernanceProjectName)
 		_, _, err = plugin.PreLLMHook(ctx, passthroughRequest(`{"training_file":"file-secret"}`))
@@ -3165,7 +3262,7 @@ func TestProjectDecisionAppliesToContentCapturedBeforeAdmission(t *testing.T) {
 
 	t.Run("processing notification carries no input before admission", func(t *testing.T) {
 		store := newTestStore(t)
-		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = plugin.Cleanup() })
 		var notified []*logstore.Log
@@ -3179,7 +3276,7 @@ func TestProjectDecisionAppliesToContentCapturedBeforeAdmission(t *testing.T) {
 
 	t.Run("mcp arguments are held until admission and dropped for a content-off project", func(t *testing.T) {
 		store := newTestStore(t)
-		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 		require.NoError(t, err)
 		ctx := projectNamingCtx("req-project-off-mcp", schemas.HeaderGovernanceProjectID)
 		ctx.SetValue(schemas.BifrostContextKeyMCPLogID, "mcp-project-off")
@@ -3200,7 +3297,7 @@ func TestProjectDecisionAppliesToContentCapturedBeforeAdmission(t *testing.T) {
 
 	t.Run("mcp arguments are attached for a project turning content on over the client flag", func(t *testing.T) {
 		store := newTestStore(t)
-		plugin, err := Init(context.Background(), &Config{DisableContentLogging: new(true)}, testLogger{}, store, nil, nil, nil)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 		require.NoError(t, err)
 		ctx := projectNamingCtx("req-project-on-mcp", schemas.HeaderGovernanceProjectID)
 		ctx.SetValue(schemas.BifrostContextKeyMCPLogID, "mcp-project-on")
@@ -3221,7 +3318,7 @@ func TestProjectDecisionAppliesToContentCapturedBeforeAdmission(t *testing.T) {
 // PostMCPHook claims the pending entry first, the reaper's claim fails and must leave the held
 // arguments for PostMCPHook to attach, not delete them out from under it.
 func TestClaimStaleMCPEntryLeavesHeldArgumentsWhenPostHookWon(t *testing.T) {
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, newTestStore(t), nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, newTestStore(t), nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -3252,7 +3349,7 @@ func TestClaimStaleMCPEntryLeavesHeldArgumentsWhenPostHookWon(t *testing.T) {
 // created without a pending pre-hook entry still carry DAC ownership fields.
 func TestPostMCPHookFallbackStampsGovernanceFields(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -3306,7 +3403,7 @@ func TestPostMCPHookFallbackStampsGovernanceFields(t *testing.T) {
 // MCP logs are committed as terminal errors instead of being silently dropped.
 func TestCleanupStalePendingMCPLogsPersistsErrorFallback(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -3365,7 +3462,7 @@ func TestCleanupStalePendingMCPLogsPersistsErrorFallback(t *testing.T) {
 // older than the TTL but whose LastActivity is recent must NOT be reaped.
 func TestActiveStreamSurvivesCleanup(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -3400,7 +3497,7 @@ func TestActiveStreamSurvivesCleanup(t *testing.T) {
 // TTL (no chunk activity for the whole idle window) must be deleted.
 func TestIdlePendingEntryEvicted(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -3430,7 +3527,7 @@ func TestIdlePendingEntryEvicted(t *testing.T) {
 
 func TestCleanupStalePendingAgentLogsUsesTimestamp(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, plugin.Cleanup())
@@ -3461,7 +3558,7 @@ func TestCleanupStalePendingAgentLogsUsesTimestamp(t *testing.T) {
 // would silently skip and leave the pending row to expire as a fake TTL error.
 func TestPreMCPHookSkipsPrefixedCodemodeTool(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -3654,6 +3751,7 @@ func TestStoreOrEnqueueRetryPreservesAllEntries(t *testing.T) {
 	// Simulate fallback/retry scenario where multiple PostLLMHook calls
 	// store entries under the same traceID. All entries must be preserved.
 	plugin := &LoggerPlugin{
+		live:       livestoretest.Loaded(t),
 		logger:     testLogger{},
 		writeQueue: make(chan *writeQueueEntry, 10),
 	}
@@ -3722,6 +3820,7 @@ func TestStoreOrEnqueueRetryPreservesAllEntries(t *testing.T) {
 func injectAndCollect(t *testing.T, entries []*logstore.Log, upstreamMs, overheadMs float64) map[string]*logstore.Log {
 	t.Helper()
 	plugin := &LoggerPlugin{
+		live:       livestoretest.Loaded(t),
 		logger:     testLogger{},
 		writeQueue: make(chan *writeQueueEntry, len(entries)),
 	}
@@ -3809,7 +3908,7 @@ func TestInject_OverheadTieBrokenByID(t *testing.T) {
 // upstream, the first row reaches back to the request start, the last row reaches the
 // request end, and upstream spent between the rows (a tool call) lands on neither.
 func TestInject_SequentialAttemptsEachCarryOwnLatency(t *testing.T) {
-	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
 	traceID := "trace-agent-turns"
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
@@ -3900,6 +3999,34 @@ func TestConvertToProcessedStreamResponseUsesResponsesStreamTypeForWebSocketResp
 	}
 	if processed.StreamType != "responses" {
 		t.Fatalf("expected stream type responses, got %s", processed.StreamType)
+	}
+}
+
+func TestApplyRealtimeOutputToEntryKeepsAvatarUsage(t *testing.T) {
+	plugin := &LoggerPlugin{}
+	entry := &logstore.Log{}
+	result := &schemas.BifrostResponse{
+		ResponsesResponse: &schemas.BifrostResponsesResponse{
+			Output: []schemas.ResponsesMessage{},
+			Usage:  &schemas.ResponsesResponseUsage{Avatar: &schemas.AvatarUsage{Seconds: 308, Tier: schemas.AvatarTierStandard}},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.RealtimeRequest,
+			},
+		},
+	}
+
+	plugin.applyRealtimeOutputToEntry(entry, result, false, true)
+	if err := entry.SerializeFields(); err != nil {
+		t.Fatalf("SerializeFields() error = %v", err)
+	}
+	if entry.TokenUsageParsed == nil || entry.TokenUsageParsed.Avatar == nil {
+		t.Fatalf("TokenUsageParsed = %+v, want the avatar time kept", entry.TokenUsageParsed)
+	}
+	if got := *entry.TokenUsageParsed.Avatar; got != (schemas.AvatarUsage{Seconds: 308, Tier: schemas.AvatarTierStandard}) {
+		t.Fatalf("TokenUsageParsed.Avatar = %+v, want 308 s standard", got)
+	}
+	if !strings.Contains(entry.TokenUsage, `"avatar":{"seconds":308,"tier":"standard"}`) {
+		t.Fatalf("stored TokenUsage = %s, want the avatar time in it", entry.TokenUsage)
 	}
 }
 
@@ -4300,7 +4427,7 @@ func TestContentLoggingEnabledHelper(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			p := &LoggerPlugin{disableContentLogging: tc.globalDisable}
+			p := policyTestPlugin(t, tc.globalDisable, nil, false)
 
 			var ctx *schemas.BifrostContext
 			if tc.ctxOverride != nil {
@@ -4319,8 +4446,7 @@ func TestContentLoggingEnabledHelper(t *testing.T) {
 
 // TestContentLoggingEnabledHelperNilCtx verifies nil context falls back to global config.
 func TestContentLoggingEnabledHelperNilCtx(t *testing.T) {
-	disabled := true
-	p := &LoggerPlugin{disableContentLogging: &disabled}
+	p := &LoggerPlugin{live: livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true})}
 	if p.contentLoggingEnabled(nil) {
 		t.Error("expected false with nil ctx and global disable=true")
 	}
@@ -4330,11 +4456,10 @@ func TestContentLoggingEnabledHelperNilCtx(t *testing.T) {
 // to updateLogEntry stores output even when the plugin's global toggle is disabled.
 func TestUpdateLogEntryPerRequestOverrideEnablesContent(t *testing.T) {
 	store := newTestStore(t)
-	disabled := true
 	plugin := &LoggerPlugin{
-		store:                 store,
-		logger:                testLogger{},
-		disableContentLogging: &disabled, // global: off
+		store:  store,
+		logger: testLogger{},
+		live:   livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), // global: off
 	}
 
 	requestID := "req-per-request-enable"
@@ -4448,8 +4573,7 @@ func TestApplyNonStreamingOutputToEntryContentLoggingDisabled(t *testing.T) {
 // TestApplyNonStreamingOutputToEntryContentLoggingEnabled verifies that output fields are
 // stored when contentLoggingEnabled=true regardless of the global plugin config.
 func TestApplyNonStreamingOutputToEntryContentLoggingEnabled(t *testing.T) {
-	disabled := true
-	plugin := &LoggerPlugin{disableContentLogging: &disabled} // global off, but explicit true passed
+	plugin := &LoggerPlugin{live: livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true})} // global off, but explicit true passed
 	entry := &logstore.Log{}
 
 	chatText := "should appear"
@@ -4843,7 +4967,7 @@ func TestAccountBatchResults_EmptyResultsMarksUnpriceable(t *testing.T) {
 func TestAccountBatchResults_RepeatedFetchDisplaysPriceWithoutBilling(t *testing.T) {
 	store := newTestStore(t)
 	bs := newFakeBatchStore()
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, bs, newTestPricingManager(t), nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, bs, livestoretest.Loaded(t), newTestPricingManager(t), nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -4939,7 +5063,7 @@ func (noopBatchFetcher) FetchBatchResults(context.Context, *cstables.TableProvid
 // wg.Add concurrently with that Wait — which is a WaitGroup contract violation and
 // would leave a sweeper writing through a closed plugin.
 func TestStartBatchAccountingSweeperAfterCleanupIsRefused(t *testing.T) {
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, newTestStore(t), newFakeBatchStore(), newTestPricingManager(t), nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, newTestStore(t), newFakeBatchStore(), livestoretest.Loaded(t), newTestPricingManager(t), nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -5288,6 +5412,7 @@ func newTracedContext(t *testing.T) (*schemas.BifrostContext, *tracing.Tracer, s
 // tracer, not a timer, so it holds however late the hook lands.
 func TestStoreOrEnqueueAfterInjectStillWrites(t *testing.T) {
 	plugin := &LoggerPlugin{
+		live:       livestoretest.Loaded(t),
 		logger:     testLogger{},
 		writeQueue: make(chan *writeQueueEntry, 10),
 	}
@@ -5318,6 +5443,7 @@ func TestStoreOrEnqueueAfterInjectStillWrites(t *testing.T) {
 // plugin logs and the trace's authoritative latency before it is written.
 func TestStoreOrEnqueueBeforeInjectStillParks(t *testing.T) {
 	plugin := &LoggerPlugin{
+		live:       livestoretest.Loaded(t),
 		logger:     testLogger{},
 		writeQueue: make(chan *writeQueueEntry, 10),
 	}
@@ -5400,7 +5526,7 @@ func TestEmitAggregateLogEmitsSettlementCostBreakdown(t *testing.T) {
 }
 
 func TestObserveA2AEventEnqueuesCorrelatedBoundedEventRow(t *testing.T) {
-	plugin := &LoggerPlugin{writeQueue: make(chan *writeQueueEntry, 1), logger: testLogger{}}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry, 1), logger: testLogger{}}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "operation-1")
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
@@ -5472,7 +5598,7 @@ func TestObserveA2AEventEnqueuesCorrelatedBoundedEventRow(t *testing.T) {
 }
 
 func TestObserveA2AEventQueueFailureDoesNotPanic(t *testing.T) {
-	plugin := &LoggerPlugin{writeQueue: make(chan *writeQueueEntry), logger: testLogger{}}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry), logger: testLogger{}}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "operation-1")
 	require.NotPanics(t, func() {
@@ -5505,8 +5631,8 @@ func TestA2AHooksApplyFinalContentPolicy(t *testing.T) {
 		wantHidden   bool
 		wantPayloads bool
 	}{
-		{name: "dropped", plugin: policyTestPlugin(nil, nil, true), wantPayloads: false},
-		{name: "hidden", plugin: policyTestPlugin(nil, boolPtr(true), true), wantHidden: true, wantPayloads: true},
+		{name: "dropped", plugin: policyTestPlugin(t, nil, nil, true), wantPayloads: false},
+		{name: "hidden", plugin: policyTestPlugin(t, nil, boolPtr(true), true), wantHidden: true, wantPayloads: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			test.plugin.writeQueue = make(chan *writeQueueEntry, 1)
@@ -5544,10 +5670,10 @@ func TestPostA2AHookSanitizesErrorPayloadsByContentPolicy(t *testing.T) {
 		shouldStoreRaw bool
 		wantRaw        bool
 	}{
-		{name: "visible raw disabled", plugin: policyTestPlugin(nil, nil, true)},
-		{name: "visible raw enabled", plugin: policyTestPlugin(nil, nil, true), shouldStoreRaw: true, wantRaw: true},
-		{name: "hidden", plugin: policyTestPlugin(nil, boolPtr(true), true), shouldStoreRaw: true},
-		{name: "dropped", plugin: policyTestPlugin(nil, nil, true), shouldStoreRaw: true},
+		{name: "visible raw disabled", plugin: policyTestPlugin(t, nil, nil, true)},
+		{name: "visible raw enabled", plugin: policyTestPlugin(t, nil, nil, true), shouldStoreRaw: true, wantRaw: true},
+		{name: "hidden", plugin: policyTestPlugin(t, nil, boolPtr(true), true), shouldStoreRaw: true},
+		{name: "dropped", plugin: policyTestPlugin(t, nil, nil, true), shouldStoreRaw: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			test.plugin.writeQueue = make(chan *writeQueueEntry, 1)
@@ -5583,7 +5709,7 @@ func TestPostA2AHookSanitizesErrorPayloadsByContentPolicy(t *testing.T) {
 }
 
 func TestObserveA2AEventAppliesContentPolicy(t *testing.T) {
-	plugin := policyTestPlugin(nil, nil, true)
+	plugin := policyTestPlugin(t, nil, nil, true)
 	plugin.writeQueue = make(chan *writeQueueEntry, 1)
 	ctx := policyCtx(false, map[schemas.BifrostContextKey]bool{schemas.BifrostContextKeyGovernanceDisableContentLogging: true})
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "operation-policy")
@@ -5598,7 +5724,7 @@ func TestObserveA2AEventAppliesContentPolicy(t *testing.T) {
 
 // TestA2ASubscriptionLogOwnsRESTTaskID reproduces reuse of the adaptor's borrowed URL buffer before the queued log is written.
 func TestA2ASubscriptionLogOwnsRESTTaskID(t *testing.T) {
-	plugin := policyTestPlugin(nil, nil, true)
+	plugin := policyTestPlugin(t, nil, nil, true)
 	plugin.writeQueue = make(chan *writeQueueEntry, 1)
 	ctx := policyCtx(false, nil)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "rest-subscription")
@@ -5707,7 +5833,7 @@ func TestA2AHooksCaptureCallerCorrelationID(t *testing.T) {
 		{name: "post hook only", preHook: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			plugin := &LoggerPlugin{writeQueue: make(chan *writeQueueEntry, 1)}
+			plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry, 1)}
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-caller-"+test.name)
 			ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"x-bf-agent-correlation-id": "task-parent"})
@@ -5759,7 +5885,7 @@ func TestA2AHooksCaptureRequestPayload(t *testing.T) {
 }
 
 func TestA2AHooksRecordPublicAgentCardOperationAndBody(t *testing.T) {
-	plugin := &LoggerPlugin{writeQueue: make(chan *writeQueueEntry, 1)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry, 1)}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-public-card")
 	req := &schemas.BifrostA2ARequest{
@@ -5796,7 +5922,7 @@ func TestA2AHooksRecordPublicAgentCardOperationAndBody(t *testing.T) {
 // TestPostA2AHookCopiesLatencyBreakdown verifies the provisional upstream and
 // overhead measured by the agent gate are copied onto the request row.
 func TestPostA2AHookCopiesLatencyBreakdown(t *testing.T) {
-	plugin := &LoggerPlugin{writeQueue: make(chan *writeQueueEntry, 1)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry, 1)}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-a2a-latency")
 	up, ov := int64(7), int64(3)
@@ -5990,7 +6116,7 @@ func TestRefusalLogOutcome(t *testing.T) {
 // TestA2ARawCaptureContentPolicy verifies raw captures follow the same content policy as typed bodies.
 func TestA2ARawCaptureContentPolicy(t *testing.T) {
 	for _, disabled := range []bool{false, true} {
-		plugin := policyTestPlugin(boolPtr(disabled), nil, false)
+		plugin := policyTestPlugin(t, boolPtr(disabled), nil, false)
 		plugin.writeQueue = make(chan *writeQueueEntry, 1)
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		ctx.SetValue(schemas.BifrostContextKeyRequestID, "raw-policy")
@@ -6046,7 +6172,7 @@ func TestPostMCPHookLogsToolMediaAsPlaceholders(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTestStore(t)
-			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 			if err != nil {
 				t.Fatalf("Init() error = %v", err)
 			}
@@ -6092,7 +6218,7 @@ func TestPostMCPHookLogsToolMediaAsPlaceholders(t *testing.T) {
 // method, arguments and result (blobs become placeholders, see schemas.ResourceContentsForLog).
 func TestMCPHooksLogPromptAndResourceReads(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	read := func(logID string, req *schemas.BifrostMCPRequest, resp *schemas.BifrostMCPResponse) {
@@ -6147,7 +6273,7 @@ func TestMCPHooksLogPromptAndResourceReads(t *testing.T) {
 // keep a resource's full URI, and the codemode skip applies to tool calls only.
 func TestMCPHooksLogReadsWithLongOrCodemodeNames(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 	read := func(logID string, req *schemas.BifrostMCPRequest, resp *schemas.BifrostMCPResponse) {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -6195,7 +6321,7 @@ func TestMCPHooksLogLongResourceURIOnPostgres(t *testing.T) {
 	cfg := testPostgresConnConfig()
 	openTestPostgres(t, cfg)
 	store := newTestPostgresStore(t, cfg)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	logID := fmt.Sprintf("mcp-long-uri-pg-%d", time.Now().UnixNano())
@@ -6226,7 +6352,7 @@ func TestMCPHooksLogLongResourceURIOnPostgres(t *testing.T) {
 // tool call, the baseline, beside the prompt and resource reads this plugin now logs too.
 func BenchmarkMCPHooks(b *testing.B) {
 	store := newTestStore(b)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(b), nil, nil)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -6276,7 +6402,7 @@ func BenchmarkMCPHooks(b *testing.B) {
 // logged under the server that answered, which the response names.
 func TestMCPHooksLogReadUnderTheServerThatAnswered(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-moved-read")
@@ -6301,7 +6427,7 @@ func TestMCPHooksLogReadUnderTheServerThatAnswered(t *testing.T) {
 
 func TestMCPHooksLogResourceURIWithoutCredentials(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 	read := func(logID, uri string, contentOff bool) {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -6375,7 +6501,7 @@ func (s *endpointJobStore) UpsertProviderJob(_ context.Context, job *cstables.Ta
 }
 
 func TestRelayLogRow(t *testing.T) {
-	plugin := policyTestPlugin(nil, nil, true)
+	plugin := policyTestPlugin(t, nil, nil, true)
 	plugin.captureClientIP = true
 	plugin.writeQueue = make(chan *writeQueueEntry, 4)
 	ctx := policyCtx(false, nil)
@@ -6421,7 +6547,7 @@ func TestRelayLogRow(t *testing.T) {
 	require.Nil(t, entry.RequestHeadersParsed, "headers are kept only when the logging headers or the route's matchers name them")
 
 	// Content logging off: the row keeps the charge and drops the bodies and headers.
-	hidden := policyTestPlugin(boolPtr(true), nil, false)
+	hidden := policyTestPlugin(t, boolPtr(true), nil, false)
 	hidden.writeQueue = make(chan *writeQueueEntry, 1)
 	ctx = policyCtx(false, nil)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-hidden")
@@ -6440,7 +6566,7 @@ func TestRelayLogRow(t *testing.T) {
 // An oversized User-Agent is clamped to its column, as on LLM rows, so the row is not lost at
 // insert time together with its cost and attribution.
 func TestRelayLogClampsUserAgent(t *testing.T) {
-	plugin := policyTestPlugin(nil, nil, true)
+	plugin := policyTestPlugin(t, nil, nil, true)
 	plugin.writeQueue = make(chan *writeQueueEntry, 2)
 	ctx := policyCtx(false, nil)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-long-ua")
@@ -6492,22 +6618,22 @@ func TestRelayLogMetadataAndMatchedHeaders(t *testing.T) {
 	wantMetadata := map[string]any{"x-tenant-id": "acme", "team": "platform", "environment": "staging", "cost_center": "r&d"}
 	wantMatched := map[string]string{"x-amz-target": "Textract.AnalyzeDocument", "x-api-key": schemas.RedactSensitiveHeaders(map[string]string{"x-api-key": "tvly-secret"})["x-api-key"]}
 
-	plugin := policyTestPlugin(nil, nil, true)
-	plugin.loggingHeaders = &[]string{"x-tenant-*"}
+	plugin := policyTestPlugin(t, nil, nil, true)
+	plugin.live = livestoretest.WithClientSettings(t, configstore.ClientConfig{LoggingHeaders: []string{"x-tenant-*"}})
 	entry := run(t, plugin, false)
 	require.Equal(t, wantMetadata, entry.MetadataParsed, "the configured pattern, the dimension, and the key's metadata merged after governance (its team wins over the caller's label)")
 	require.Equal(t, wantMatched, entry.RequestHeadersParsed, "only the headers the route matched on, with the value that selected the route, the credential redacted")
 	require.NotEqual(t, "tvly-secret", entry.RequestHeadersParsed["x-api-key"])
 
-	plugin = policyTestPlugin(nil, nil, true)
-	plugin.loggingHeaders = &[]string{"x-tenant-*"}
+	plugin = policyTestPlugin(t, nil, nil, true)
+	plugin.live = livestoretest.WithClientSettings(t, configstore.ClientConfig{LoggingHeaders: []string{"x-tenant-*"}})
 	entry = run(t, plugin, true)
 	require.True(t, entry.ContentHidden)
 	require.Nil(t, entry.RequestBody, "content logging off drops the bodies")
 	require.Equal(t, wantMetadata, entry.MetadataParsed, "but not the metadata")
 	require.Equal(t, wantMatched, entry.RequestHeadersParsed, "nor the matched headers")
 
-	plugin = policyTestPlugin(nil, nil, true)
+	plugin = policyTestPlugin(t, nil, nil, true)
 	plugin.writeQueue = make(chan *writeQueueEntry, 1)
 	ctx := policyCtx(false, nil)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-no-headers")
@@ -6522,7 +6648,7 @@ func TestRelayLogMetadataAndMatchedHeaders(t *testing.T) {
 }
 
 func TestRelayLogRefusalRecordsLatency(t *testing.T) {
-	plugin := policyTestPlugin(nil, nil, true)
+	plugin := policyTestPlugin(t, nil, nil, true)
 	plugin.writeQueue = make(chan *writeQueueEntry, 2)
 	ctx := policyCtx(false, nil)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-denied")
@@ -6616,7 +6742,7 @@ func TestInject_RelayRowTakesTracePluginLogs(t *testing.T) {
 
 // Relay rows keep plugin logs and matched header values whole, as LLM rows do: no relay-only cap.
 func TestRelayLogKeepsPluginLogsAndHeaderValuesWhole(t *testing.T) {
-	plugin := policyTestPlugin(nil, nil, false)
+	plugin := policyTestPlugin(t, nil, nil, false)
 	plugin.writeQueue = make(chan *writeQueueEntry, 1)
 	ctx := policyCtx(false, nil)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-uncapped")
@@ -6643,7 +6769,7 @@ func TestRelayLogKeepsPluginLogsAndHeaderValuesWhole(t *testing.T) {
 // its raw error for the object alone, as an LLM row offloads its payload and error_details: the
 // database row is stripped of both.
 func TestRelayLogHiddenContentRetainsQueryAndRawError(t *testing.T) {
-	plugin := policyTestPlugin(boolPtr(true), boolPtr(true), true)
+	plugin := policyTestPlugin(t, boolPtr(true), boolPtr(true), true)
 	plugin.writeQueue = make(chan *writeQueueEntry, 1)
 	ctx := policyCtx(false, nil)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-hidden-retained")
@@ -6694,14 +6820,14 @@ func TestRelayLogContentPolicy(t *testing.T) {
 	}
 
 	t.Run("on by default", func(t *testing.T) {
-		entry := run(t, policyTestPlugin(nil, nil, false), nil)
+		entry := run(t, policyTestPlugin(t, nil, nil, false), nil)
 		require.False(t, entry.ContentHidden)
 		require.Equal(t, `{"query":"x"}`, *entry.RequestBody)
 		require.Equal(t, `{"ok":true}`, *entry.ResponseBody)
 		require.Equal(t, "/search?q=private", entry.Path)
 	})
 	t.Run("virtual key turns it off after the request was captured", func(t *testing.T) {
-		entry := run(t, policyTestPlugin(nil, nil, false), boolPtr(true))
+		entry := run(t, policyTestPlugin(t, nil, nil, false), boolPtr(true))
 		require.True(t, entry.ContentHidden, "the row says it carries no content")
 		require.Nil(t, entry.RequestBody)
 		require.Nil(t, entry.ResponseBody)
@@ -6709,19 +6835,19 @@ func TestRelayLogContentPolicy(t *testing.T) {
 		require.Equal(t, 200, entry.StatusCode, "metadata is still recorded")
 	})
 	t.Run("virtual key turns it back on when the plugin has it off", func(t *testing.T) {
-		entry := run(t, policyTestPlugin(boolPtr(true), nil, false), boolPtr(false))
+		entry := run(t, policyTestPlugin(t, boolPtr(true), nil, false), boolPtr(false))
 		require.False(t, entry.ContentHidden)
 		require.Equal(t, `{"query":"x"}`, *entry.RequestBody)
 	})
 	t.Run("retention in object storage keeps the bodies hidden for offload", func(t *testing.T) {
-		entry := run(t, policyTestPlugin(boolPtr(true), boolPtr(true), true), nil)
+		entry := run(t, policyTestPlugin(t, boolPtr(true), boolPtr(true), true), nil)
 		require.True(t, entry.ContentHidden, "the row is never revealed")
 		require.Equal(t, `{"query":"x"}`, *entry.RequestBody, "the hybrid store offloads the bodies and keeps none on the row")
 		require.Equal(t, `{"ok":true}`, *entry.ResponseBody)
 		require.Equal(t, "/search", entry.Path, "query values are caller content")
 	})
 	t.Run("retention without object storage keeps nothing", func(t *testing.T) {
-		entry := run(t, policyTestPlugin(boolPtr(true), boolPtr(true), false), nil)
+		entry := run(t, policyTestPlugin(t, boolPtr(true), boolPtr(true), false), nil)
 		require.True(t, entry.ContentHidden)
 		require.Nil(t, entry.RequestBody)
 		require.Nil(t, entry.ResponseBody)
@@ -6747,7 +6873,7 @@ func TestTextBodyKeepsTextCutMidRune(t *testing.T) {
 // TestRelayLogKeepsWholeBody pins that a relay row keeps each text body in full, as LLM, MCP and
 // A2A rows do, and records a binary body as the LLM placeholder.
 func TestRelayLogKeepsWholeBody(t *testing.T) {
-	plugin := policyTestPlugin(nil, nil, false)
+	plugin := policyTestPlugin(t, nil, nil, false)
 	plugin.writeQueue = make(chan *writeQueueEntry, 1)
 	ctx := policyCtx(false, nil)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-whole-body")
@@ -6783,21 +6909,21 @@ func TestRelayLogStampsContentCaptureSignal(t *testing.T) {
 		return capture
 	}
 	t.Run("on by default", func(t *testing.T) {
-		require.True(t, capture(t, policyTestPlugin(nil, nil, false), policyCtx(false, nil)))
+		require.True(t, capture(t, policyTestPlugin(t, nil, nil, false), policyCtx(false, nil)))
 	})
 	t.Run("off when the plugin disables content logging", func(t *testing.T) {
-		require.False(t, capture(t, policyTestPlugin(boolPtr(true), nil, false), policyCtx(false, nil)))
+		require.False(t, capture(t, policyTestPlugin(t, boolPtr(true), nil, false), policyCtx(false, nil)))
 	})
 	t.Run("provisional while governance has not resolved the presented key", func(t *testing.T) {
 		ctx := policyCtx(false, nil)
 		ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "vk-presented")
-		require.True(t, capture(t, policyTestPlugin(boolPtr(true), nil, false), ctx), "a key may re-enable content after this hook; the post-hook applies the final policy")
+		require.True(t, capture(t, policyTestPlugin(t, boolPtr(true), nil, false), ctx), "a key may re-enable content after this hook; the post-hook applies the final policy")
 	})
 	t.Run("off once governance has decided against it", func(t *testing.T) {
 		ctx := policyCtx(false, map[schemas.BifrostContextKey]bool{schemas.BifrostContextKeyGovernanceDisableContentLogging: true})
 		ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "vk-presented")
 		schemas.MarkCallerContentLoggingResolved(ctx)
-		require.False(t, capture(t, policyTestPlugin(nil, nil, false), ctx))
+		require.False(t, capture(t, policyTestPlugin(t, nil, nil, false), ctx))
 	})
 	for _, tc := range []struct {
 		name                 string
@@ -6810,7 +6936,7 @@ func TestRelayLogStampsContentCaptureSignal(t *testing.T) {
 		{"no retention keeps nothing", nil, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, capture(t, policyTestPlugin(boolPtr(true), tc.retain, tc.objectStorageEnabled), policyCtx(false, nil)))
+			require.Equal(t, tc.want, capture(t, policyTestPlugin(t, boolPtr(true), tc.retain, tc.objectStorageEnabled), policyCtx(false, nil)))
 		})
 	}
 }
@@ -6819,7 +6945,7 @@ func TestRelayLogStampsContentCaptureSignal(t *testing.T) {
 // pre-hook capture and the post-hook that completes and queues the row.
 func BenchmarkRelayLogHooks(b *testing.B) {
 	run := func(b *testing.B, disableContent *bool, reply []byte) {
-		plugin := policyTestPlugin(disableContent, nil, true)
+		plugin := policyTestPlugin(b, disableContent, nil, true)
 		plugin.writeQueue = make(chan *writeQueueEntry, 1024)
 		done := make(chan struct{})
 		go func() {
@@ -6854,7 +6980,9 @@ func BenchmarkRelayLogHooks(b *testing.B) {
 }
 
 func TestRelayLogQueryRedaction(t *testing.T) {
-	got := redactQuery("q=private-search&api_key=sk-123&access_token=tok&page=2&Signature=abc&flag")
+	got := redactQuery("q=private-search&api_key=sk-123&access_token=tok&page=2&Signature=abc&X-Amz-Credential=akid&pwd=hunter2&flag")
+	require.NotContains(t, got, "akid", "the AWS presign parameters job validation refuses are masked too")
+	require.NotContains(t, got, "hunter2")
 	require.NotContains(t, got, "sk-123")
 	require.NotContains(t, got, "tok&")
 	require.NotContains(t, got, "abc")
@@ -6863,14 +6991,49 @@ func TestRelayLogQueryRedaction(t *testing.T) {
 	require.True(t, strings.HasSuffix(got, "&flag"), "a parameter without a value is kept as is")
 }
 
+// The job row is filed under the relay that served the start call, even when the entry found by a
+// shared x-request-id belongs to another relay's call in flight.
+func TestRelayJobRowTakesTheRelayFromTheReply(t *testing.T) {
+	store := &endpointJobStore{jobs: map[string]*cstables.TableProviderJob{}}
+	plugin := policyTestPlugin(t, nil, nil, true)
+	plugin.batchStore = store
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-1", RequestID: "shared", RelayName: "slowrelay"}, "textract", &schemas.RelayJobHandle{ID: "j-77", Params: `{"job":{}}`}, nil)
+	require.Len(t, store.jobs, 1)
+	for _, row := range store.jobs {
+		require.Equal(t, "textract", row.Provider)
+	}
+}
+
+// A job keeps only its start call's x-bf-dim-* values, for the settlement's metrics labels; its
+// names and email come from the start call's own row when it settles, so none are stored with it.
+func TestRelayJobRecordKeepsOnlyTheStartDimensions(t *testing.T) {
+	store := &endpointJobStore{jobs: map[string]*cstables.TableProviderJob{}}
+	plugin := policyTestPlugin(t, nil, nil, true)
+	plugin.batchStore = store
+	start := &logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract", RoutePath: "/v1/textract",
+		App: schemas.Ptr("curl"), UserAgent: schemas.Ptr("curl/8.7.1"), VirtualKeyName: schemas.Ptr("team-key"), UserEmail: schemas.Ptr("a@b.c")}
+	plugin.recordEndpointJob(start, "textract", &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{"status_path":"s"}}`}, map[string]string{"region": "eu-west"})
+	require.Len(t, store.jobs, 1)
+	for _, row := range store.jobs {
+		require.NotNil(t, row.Params)
+		var params map[string]any
+		require.NoError(t, json.Unmarshal([]byte(*row.Params), &params))
+		// The whole stored value: the relay's snapshot as it was and the dimensions, nothing else.
+		require.Equal(t, map[string]any{
+			"job":        map[string]any{"status_path": "s"},
+			"dimensions": map[string]any{"region": "eu-west"},
+		}, params)
+	}
+}
+
 func TestRelayJobRowDedupesIdempotentStarts(t *testing.T) {
 	store := &endpointJobStore{jobs: map[string]*cstables.TableProviderJob{}}
-	plugin := policyTestPlugin(nil, nil, true)
+	plugin := policyTestPlugin(t, nil, nil, true)
 	plugin.batchStore = store
 	job := &schemas.RelayJobHandle{ID: "j-1", IntervalSeconds: 30, Params: `{"job":{}}`}
 
 	first := &logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract", BudgetIDsParsed: []string{"budget-1"}}
-	plugin.recordEndpointJob(first, job)
+	plugin.recordEndpointJob(first, "", job, nil)
 	require.Len(t, store.jobs, 1)
 	var row *cstables.TableProviderJob
 	for _, r := range store.jobs {
@@ -6882,18 +7045,64 @@ func TestRelayJobRowDedupesIdempotentStarts(t *testing.T) {
 	require.Equal(t, `["budget-1"]`, *row.BudgetIDs)
 	require.Equal(t, "req-1", *row.SourceLogID)
 
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-2", RequestID: "req-2", RelayName: "textract"}, job)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-2", RequestID: "req-2", RelayName: "textract"}, "", job, nil)
 	require.Len(t, store.jobs, 1, "a retried start while the job is open records nothing new")
 
 	row.AccountingStatus = cstables.ProviderJobAccountingStatusAccounted
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3", RequestID: "req-3", RelayName: "textract"}, job)
-	require.Len(t, store.jobs, 2, "an id reused after settlement is a new job")
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-4", RequestID: "req-4", RelayName: "textract"}, job)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3", RequestID: "req-3", RelayName: "textract"}, "", job, nil)
+	require.Len(t, store.jobs, 1, "a start retried after its job was charged is not charged again")
+
+	reusing := &schemas.RelayJobHandle{ID: "j-1", IntervalSeconds: 30, Params: `{"job":{}}`, ReusedIDIsNewJob: true}
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3b", RequestID: "req-3b", RelayName: "textract"}, "", reusing, nil)
+	require.Len(t, store.jobs, 2, "with reused_id_is_new_job an id reused after settlement is a new job")
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-4", RequestID: "req-4", RelayName: "textract"}, "", reusing, nil)
 	require.Len(t, store.jobs, 2, "a retried start of the reused job dedupes against its slot")
 
 	store.fail = errors.New("database is down")
-	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-5", RequestID: "req-5", RelayName: "textract"}, &schemas.RelayJobHandle{ID: "j-2", Params: `{"job":{}}`})
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-5", RequestID: "req-5", RelayName: "textract"}, "", &schemas.RelayJobHandle{ID: "j-2", Params: `{"job":{}}`}, nil)
 	require.Len(t, store.jobs, 2, "a lookup error records nothing rather than risk a duplicate row")
+}
+
+// Jobs are filed under their status check, so a start route edited between two starts files the same
+// job in the same place: a retry is still one job, and reused_id_is_new_job still opens the next
+// generation rather than a fresh first one.
+func TestRelayJobRowFollowsTheStatusCheckAcrossStartRouteEdits(t *testing.T) {
+	store := &endpointJobStore{jobs: map[string]*cstables.TableProviderJob{}}
+	plugin := policyTestPlugin(t, nil, nil, true)
+	plugin.batchStore = store
+	key := relay.JobPollKey(schemas.RelayJobPoll{Method: "GET", Path: "/jobs/{{job.id}}"})
+	before := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{}}`, RouteKey: key}
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract"}, "", before, nil)
+	after := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{"usage":{"cost_per_request":0.2}}}`, RouteKey: key}
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-2", RequestID: "req-2", RelayName: "textract"}, "", after, nil)
+	require.Len(t, store.jobs, 1, "a start retried after the start route was edited is the same job")
+
+	for _, row := range store.jobs {
+		row.AccountingStatus = cstables.ProviderJobAccountingStatusAccounted
+	}
+	reusing := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{}}`, RouteKey: key, ReusedIDIsNewJob: true}
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-3", RequestID: "req-3", RelayName: "textract"}, "", reusing, nil)
+	require.Len(t, store.jobs, 2)
+	gen2, _ := jobaccounting.RelayJobRowID("textract", key, "j-1", 2)
+	require.Contains(t, store.jobs, gen2, "a reused id after settlement opens the next generation of the same job")
+}
+
+// An id reused more than 64 times still takes the next generation slot, and a retried start of it
+// (here sharing the caller's x-request-id) dedupes against that slot.
+func TestRelayJobRowPastSixtyFourGenerationsTakesTheNextSlot(t *testing.T) {
+	store := &endpointJobStore{jobs: map[string]*cstables.TableProviderJob{}}
+	plugin := policyTestPlugin(t, nil, nil, true)
+	plugin.batchStore = store
+	for gen := 1; gen <= 64; gen++ {
+		id, scoped := jobaccounting.RelayJobRowID("textract", "", "j-1", gen)
+		store.jobs[id] = &cstables.TableProviderJob{ID: id, JobID: scoped, AccountingStatus: cstables.ProviderJobAccountingStatusAccounted}
+	}
+	reusing := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{}}`, ReusedIDIsNewJob: true}
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "row-a", RequestID: "shared", RelayName: "textract"}, "", reusing, nil)
+	plugin.recordEndpointJob(&logstore.RelayLog{ID: "row-b", RequestID: "shared", RelayName: "textract"}, "", reusing, nil)
+	require.Len(t, store.jobs, 65)
+	gen65, _ := jobaccounting.RelayJobRowID("textract", "", "j-1", 65)
+	require.Contains(t, store.jobs, gen65)
 }
 
 func clientIPTestContext(requestID string) *schemas.BifrostContext {
@@ -6924,7 +7133,7 @@ func requireClientIP(t *testing.T, clientIP *string) {
 // TestLLMLogsPersistClientIP drives PreLLMHook/PostLLMHook and the no-pending error path; both rows carry the caller IP.
 func TestLLMLogsPersistClientIP(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{CaptureClientIP: true}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{CaptureClientIP: true}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	ctx := clientIPTestContext("req-client-ip")
@@ -6954,7 +7163,7 @@ func TestLLMLogsPersistClientIP(t *testing.T) {
 // TestMCPLogsPersistClientIP drives PreMCPHook/PostMCPHook; the row carries the caller IP.
 func TestMCPLogsPersistClientIP(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{CaptureClientIP: true}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{CaptureClientIP: true}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	ctx := clientIPTestContext("req-mcp-client-ip")
@@ -6993,7 +7202,7 @@ func TestClientIPFromContextClampsToColumns(t *testing.T) {
 // TestClientIPCaptureOffByDefault leaves client_ip NULL on LLM, MCP and relay rows unless logs_store.capture_client_ip is set; user email is still recorded.
 func TestClientIPCaptureOffByDefault(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 
 	ctx := clientIPTestContext("req-client-ip-off")
@@ -7036,7 +7245,7 @@ func TestClientIPCaptureOffByDefault(t *testing.T) {
 	require.Nil(t, mcpEntry.ClientIP)
 	require.NotNil(t, mcpEntry.UserEmail)
 
-	relayPlugin := policyTestPlugin(nil, nil, true)
+	relayPlugin := policyTestPlugin(t, nil, nil, true)
 	relayPlugin.writeQueue = make(chan *writeQueueEntry, 4)
 	relayCtx := policyCtx(false, nil)
 	relayCtx.SetValue(schemas.BifrostContextKeyRequestID, "req-relay-client-ip-off")
@@ -7054,7 +7263,7 @@ func TestClientIPCaptureOffByDefault(t *testing.T) {
 // response threshold is marked on its row, as is_large_payload_response marks an LLM row, so the
 // body it keeps reads as the preview it is.
 func TestRelayLogMarksLargePayloadResponse(t *testing.T) {
-	plugin := policyTestPlugin(nil, nil, true)
+	plugin := policyTestPlugin(t, nil, nil, true)
 	plugin.writeQueue = make(chan *writeQueueEntry, 1)
 	ctx := policyCtx(false, nil)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-large")
@@ -7082,7 +7291,7 @@ func TestRelayLogStatusFollowsLLMRule(t *testing.T) {
 		{"transport failure", &schemas.BifrostError{Error: &schemas.ErrorField{Message: "connection refused"}}, logstore.RelayLogStatusError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			plugin := policyTestPlugin(nil, nil, false)
+			plugin := policyTestPlugin(t, nil, nil, false)
 			plugin.writeQueue = make(chan *writeQueueEntry, 1)
 			ctx := policyCtx(false, nil)
 			ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-status")
@@ -7100,7 +7309,7 @@ func TestRelayLogStatusFollowsLLMRule(t *testing.T) {
 // session identity resolved at ingress, and the caller's correlation (baggage parent and
 // x-bf-agent-correlation-id) as an LLM row records it.
 func TestRelayLogStampsAppAndSession(t *testing.T) {
-	plugin := policyTestPlugin(nil, nil, false)
+	plugin := policyTestPlugin(t, nil, nil, false)
 	plugin.writeQueue = make(chan *writeQueueEntry, 1)
 	ctx := policyCtx(false, nil)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-app")
@@ -7129,7 +7338,7 @@ func TestRelayLogStampsAppAndSession(t *testing.T) {
 // request's grant identity, as an LLM row does (applyGrantAttribution): every team and customer the
 // call is attributed to lands in the set columns, not only the first in the scalar ones.
 func TestRelayLogAppliesGrantAttribution(t *testing.T) {
-	plugin := policyTestPlugin(nil, nil, true)
+	plugin := policyTestPlugin(t, nil, nil, true)
 	plugin.writeQueue = make(chan *writeQueueEntry, 1)
 	g := grant.New()
 	g.SetIdentity(grant.NewIdentity(schemas.Credential{}, &schemas.UserRef{ID: "user", Name: "User"},
@@ -7162,7 +7371,7 @@ func TestRelayLogAppliesGrantAttribution(t *testing.T) {
 }
 
 func TestRelayLogPreHookGatesBodyOnPolicy(t *testing.T) {
-	plugin := policyTestPlugin(boolPtr(true), nil, false)
+	plugin := policyTestPlugin(t, boolPtr(true), nil, false)
 	plugin.writeQueue = make(chan *writeQueueEntry, 1)
 	ctx := policyCtx(false, nil)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-gate")
@@ -7188,6 +7397,22 @@ func TestRelayReconcileCarriesRetainedContent(t *testing.T) {
 
 	visible := relayLogUpdateColumns(&logstore.RelayLog{ID: "row", Path: "/search?q=1"}, false)
 	require.NotContains(t, visible, logstore.RelayRetainedPathUpdate, "a visible row carries nothing extra")
+}
+
+// A start call that outlived the stale sweep is reconciled by an update, which carries job_debug so
+// an untracked job keeps its reason, not only its job_status.
+func TestRelayReconcileKeepsTheUntrackedReason(t *testing.T) {
+	entry := &logstore.RelayLog{ID: "row"}
+	applyEndpointUsage(entry, &schemas.RelayUsage{Cost: 0.01, JobUntracked: "the reply has no job id at JobId"})
+	updates := relayLogUpdateColumns(entry, false)
+	require.Equal(t, schemas.Ptr(logstore.RelayJobOutcomeUntracked), updates["job_status"])
+	raw, ok := updates["job_debug"].(string)
+	require.True(t, ok, "job_debug is in the update")
+	require.Contains(t, raw, `"outcome":"untracked"`)
+	require.Contains(t, raw, "the reply has no job id at JobId")
+
+	plain := relayLogUpdateColumns(&logstore.RelayLog{ID: "row"}, false)
+	require.NotContains(t, plain, "job_debug", "a call with no job leaves job_debug alone")
 }
 
 // streamAccount serves one provider whose upstream is a test server.
@@ -7284,7 +7509,7 @@ func newEstimatingClient(t *testing.T, provider schemas.ModelProvider, baseURL s
 	logger := testLogger{}
 	tracer := tracing.NewTracer(tracing.NewTraceStore(time.Minute, logger), nil, logger)
 	t.Cleanup(tracer.Stop)
-	plugin, err := Init(context.Background(), &Config{}, logger, newTestStore(t), nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, logger, newTestStore(t), nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = plugin.Cleanup() })
 	account := &streamAccount{provider: provider, config: schemas.ProviderConfig{
@@ -7483,7 +7708,7 @@ func TestApplyStreamingOutputToEntryKeepsSpeechOutputOnlyWhenThereIsAudio(t *tes
 // row has an object of its own and the logs page can tell the two apart.
 func TestPreLLMHookLogsASpeechSessionUnderItsOwnObject(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	require.NoError(t, err)
 	req := &schemas.BifrostRequest{RequestType: schemas.SpeechStreamRequest, SpeechRequest: &schemas.BifrostSpeechRequest{
 		Provider: schemas.Elevenlabs, Model: "eleven_v4_turbo", Input: &schemas.SpeechInput{},
@@ -7561,4 +7786,148 @@ func (a oneMCPClientAccount) GetConfigForMCPClientByName(name string) (*schemas.
 		return nil, fmt.Errorf("MCP client %s is not configured", name)
 	}
 	return a.client, nil
+}
+
+// Status-check settles are bounded: one per job, and maxRelaySettles at once; the rest wait for the sweeper.
+func TestAdmitRelaySettleIsBounded(t *testing.T) {
+	p := &LoggerPlugin{}
+	release, ok := p.admitRelaySettle("relay\x00j1")
+	require.True(t, ok)
+	_, again := p.admitRelaySettle("relay\x00j1")
+	require.False(t, again, "a second check of the same job is left to the first")
+	release()
+	release, ok = p.admitRelaySettle("relay\x00j1")
+	require.True(t, ok, "admitted again once the first finished")
+	release()
+
+	var releases []func()
+	for i := range maxRelaySettles {
+		r, ok := p.admitRelaySettle(fmt.Sprintf("relay\x00job-%d", i))
+		require.True(t, ok)
+		releases = append(releases, r)
+	}
+	_, full := p.admitRelaySettle("relay\x00one-more")
+	require.False(t, full, "past the cap the check is left to the sweeper")
+	for _, r := range releases {
+		r()
+	}
+	r, ok := p.admitRelaySettle("relay\x00one-more")
+	require.True(t, ok)
+	r()
+}
+
+// A job route whose reply named no usable job id marks its row as an untracked job with the reason,
+// so a fee-only charge is visible rather than silent.
+func TestRelayUntrackedJobMarksTheStartRow(t *testing.T) {
+	entry := &logstore.RelayLog{}
+	applyEndpointUsage(entry, &schemas.RelayUsage{Cost: 0.01, JobUntracked: "the reply has no job id at JobId"})
+	require.NotNil(t, entry.JobStatus)
+	require.Equal(t, logstore.RelayJobOutcomeUntracked, *entry.JobStatus)
+	require.NotNil(t, entry.JobDebugParsed)
+	require.Equal(t, logstore.RelayJobOutcomeUntracked, entry.JobDebugParsed.Outcome)
+	require.Equal(t, "the reply has no job id at JobId", entry.JobDebugParsed.LastError)
+	require.Nil(t, entry.JobID, "no job id was read, so none is stored")
+	require.NotNil(t, entry.Cost)
+	require.Equal(t, 0.01, *entry.Cost, "the fee is still charged")
+
+	tracked := &logstore.RelayLog{}
+	applyEndpointUsage(tracked, &schemas.RelayUsage{Job: &schemas.RelayJobHandle{ID: "j-1"}})
+	require.Equal(t, "started", *tracked.JobStatus)
+	require.Nil(t, tracked.JobDebugParsed)
+}
+
+// TestRealtimeTurnErrorsOnlyKeepsRawOffSuccessfulRows pins that a successful realtime turn on an
+// errors_only provider stores no raw payload, while its transcript is still built from the raw request.
+func TestRealtimeTurnErrorsOnlyKeepsRawOffSuccessfulRows(t *testing.T) {
+	plugin := &LoggerPlugin{}
+	result := &schemas.BifrostResponse{
+		ResponsesResponse: &schemas.BifrostResponsesResponse{
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.RealtimeRequest,
+				RawRequest:  `{"type":"conversation.item.input_audio_transcription.completed","transcript":"Hello."}`,
+				RawResponse: `{"type":"response.done"}`,
+			},
+		},
+	}
+	for _, tt := range []struct {
+		name       string
+		errorsOnly bool
+		status     string
+		wantStored bool
+	}{
+		{"all mode stores the turn", false, logStatusSuccess, true},
+		{"errors_only clears a successful turn", true, logStatusSuccess, false},
+		{"errors_only keeps a failed turn", true, logStatusError, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, true)
+			ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, tt.errorsOnly)
+
+			entry := &logstore.Log{Status: tt.status}
+			plugin.applyRealtimeOutputToEntry(entry, result, true, true)
+			applyLargePayloadPreviewsToEntry(ctx, entry, true)
+
+			if stored := entry.RawRequest != ""; stored != tt.wantStored {
+				t.Fatalf("raw request stored = %v (%q), want %v", stored, entry.RawRequest, tt.wantStored)
+			}
+			if stored := entry.RawResponse != ""; stored != tt.wantStored {
+				t.Fatalf("raw response stored = %v (%q), want %v", stored, entry.RawResponse, tt.wantStored)
+			}
+			if len(entry.InputHistoryParsed) != 1 {
+				t.Fatalf("len(InputHistoryParsed) = %d, want the user transcript in every mode", len(entry.InputHistoryParsed))
+			}
+		})
+	}
+}
+
+// TestApplyLargePayloadPreviewsToEntry_ErrorsOnlyMode pins that a provider in
+// raw_request_response_mode errors_only keeps the raw preview off successful rows.
+func TestApplyLargePayloadPreviewsToEntry_ErrorsOnlyMode(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		errorsOnly bool
+		status     string
+		wantStored bool
+	}{
+		{"all mode stores on success", false, logStatusSuccess, true},
+		{"errors_only skips success", true, logStatusSuccess, false},
+		{"errors_only stores on error", true, logStatusError, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, true)
+			ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, tt.errorsOnly)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadRequestPreview, "request-preview")
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseMode, true)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadResponsePreview, "response-preview")
+
+			entry := &logstore.Log{Status: tt.status}
+			applyLargePayloadPreviewsToEntry(ctx, entry, true)
+
+			if !entry.IsLargePayloadRequest || !entry.IsLargePayloadResponse {
+				t.Fatal("large payload flags must be set in every mode")
+			}
+			if stored := entry.RawRequest != ""; stored != tt.wantStored {
+				t.Fatalf("raw request stored = %v (%q), want %v", stored, entry.RawRequest, tt.wantStored)
+			}
+			if stored := entry.RawResponse != ""; stored != tt.wantStored {
+				t.Fatalf("raw response stored = %v (%q), want %v", stored, entry.RawResponse, tt.wantStored)
+			}
+
+			// Raw payloads already on the row (captured for a request that asked for them back)
+			// follow the same rule.
+			captured := &logstore.Log{Status: tt.status, RawRequest: "captured-request", RawResponse: "captured-response"}
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, false)
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseMode, false)
+			applyLargePayloadPreviewsToEntry(ctx, captured, true)
+			if stored := captured.RawRequest != ""; stored != tt.wantStored {
+				t.Fatalf("captured raw request kept = %v, want %v", stored, tt.wantStored)
+			}
+			if stored := captured.RawResponse != ""; stored != tt.wantStored {
+				t.Fatalf("captured raw response kept = %v, want %v", stored, tt.wantStored)
+			}
+		})
+	}
 }

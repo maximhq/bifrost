@@ -38,8 +38,8 @@ var sseHeartbeatInterval = 15 * time.Second
 // every caller, so it carries no caller's name.
 const mcpServerName = "bifrost"
 
-// MCPToolExecutor interface defines the method needed for executing MCP tools
-type MCPToolManager interface {
+// MCPToolExecutor runs MCP tools for the MCP server endpoint.
+type MCPToolExecutor interface {
 	GetAvailableMCPTools(ctx context.Context) []schemas.ChatTool
 	// GetMCPServerInstructions returns the upstream instructions this request may see,
 	// already aggregated and size-bounded. Scoped by the same context the tool filter reads.
@@ -69,7 +69,7 @@ type MCPGatewayAdmitter interface {
 // MCPServerHandler manages HTTP requests for MCP server operations
 // It implements the MCP protocol over HTTP streaming (SSE) for MCP clients
 type MCPServerHandler struct {
-	toolManager MCPToolManager
+	toolExecutor MCPToolExecutor
 	// admitter answers what the request may reach. Optional: without one nothing resolves access,
 	// and every request is served unrestricted.
 	admitter MCPGatewayAdmitter
@@ -108,9 +108,7 @@ func (h *MCPServerHandler) SetTokenValidator(validator MCPTokenValidator) {
 func (h *MCPServerHandler) VerifyBifrostToken(ctx *fasthttp.RequestCtx, rawToken, audience string) (*MCPTokenClaims, error) {
 	// Never verify against an issuer derived from the request Host header, which
 	// the caller controls: with none pinned, no token is accepted.
-	h.config.Mu.RLock()
-	oauthCfg := h.config.ClientConfig.OAuth2ServerConfig
-	h.config.Mu.RUnlock()
+	oauthCfg := h.config.ClientSettings().OAuth2ServerConfig
 	if oauthCfg == nil || strings.TrimSpace(oauthCfg.IssuerURL.GetValue()) == "" {
 		return nil, fmt.Errorf("issuer_url is not set")
 	}
@@ -132,26 +130,32 @@ func (h *MCPServerHandler) GatewayAudience(ctx *fasthttp.RequestCtx) string {
 	return oauth2GatewayAudience(ctx, h.config)
 }
 
-// NewMCPServerHandler creates a new MCP server handler instance
-func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolManager MCPToolManager, admitter MCPGatewayAdmitter, identityResolver OAuth2IdentityResolver) (*MCPServerHandler, error) {
+// NewMCPServerHandler creates a new MCP server handler instance. config, with its client config and
+// live store, and toolExecutor are required. admitter may be nil, in which case nothing governs the
+// gateway and a request reaches every enabled client; identityResolver may be nil, in which case
+// the user-mode checks on a token are skipped.
+func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolExecutor MCPToolExecutor, admitter MCPGatewayAdmitter, identityResolver OAuth2IdentityResolver) (*MCPServerHandler, error) {
 	if config == nil {
-		return nil, fmt.Errorf("config is required")
+		return nil, MissingDependency("mcp server", "config")
 	}
-	if toolManager == nil {
-		return nil, fmt.Errorf("tool manager is required")
+	if toolExecutor == nil {
+		return nil, MissingDependency("mcp server", "toolExecutor")
+	}
+	if config.LiveStore == nil {
+		return nil, MissingDependency("mcp server", "config.LiveStore")
 	}
 
 	handler := &MCPServerHandler{
-		toolManager:      toolManager,
+		toolExecutor:     toolExecutor,
 		admitter:         admitter,
 		config:           config,
 		identityResolver: identityResolver,
 	}
 
-	handler.served, _ = toolManager.(MCPResourcesAndPromptsServer)
+	handler.served, _ = toolExecutor.(MCPResourcesAndPromptsServer)
 	handler.mcpServer = handler.buildServer()
 	handler.transport = newMCPTransport(handler.mcpServer)
-	handler.UpdateServerMaxProtocolVersion(config.ClientConfig.MCPServerMaxProtocolVersion)
+	handler.UpdateServerMaxProtocolVersion(config.ClientSettings().MCPServerMaxProtocolVersion)
 	if err := handler.SyncMCPServer(ctx); err != nil {
 		return nil, fmt.Errorf("failed to sync all MCP servers: %w", err)
 	}
@@ -161,7 +165,7 @@ func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolManager MC
 	// request need not pay the load. This is the single startup warm path for both
 	// OSS and enterprise. Best-effort — the verify path lazily loads it on a miss —
 	// but a failure is logged since a persistent one means OAuth cannot work.
-	if config.ClientConfig.IsMCPOAuthDiscoveryEnabled() {
+	if config.ClientSettings().IsMCPOAuthDiscoveryEnabled() {
 		if _, err := handler.config.GetOAuth2SigningKey(ctx); err != nil {
 			logger.Warn("mcp: failed to warm oauth2 signing key: %v", err)
 		}
@@ -338,7 +342,14 @@ func runMCPStreamCompleter(completerSlot *atomic.Value) []schemas.PluginLogEntry
 // The lists are read without the trigger's identity: some syncs run on an admin's request,
 // and a client with per_user_discovery on would otherwise publish that admin's own discovery to
 // every caller. Such a client is served through placeholders instead (see mcpserverpercaller.go).
+//
+// A nil handler syncs nothing and returns nil: an MCP client change can be applied before the
+// server builds its handler (while it boots), and building the handler syncs every MCP server,
+// so the change is not lost.
 func (h *MCPServerHandler) SyncMCPServer(_ context.Context) error {
+	if h == nil {
+		return nil
+	}
 	ctx := context.Background()
 	h.syncMu.Lock()
 	defer h.syncMu.Unlock()
@@ -360,7 +371,7 @@ func (h *MCPServerHandler) install(perCaller *perCallerEntries) {
 	h.perCaller.Store(h.perCaller.Load().union(perCaller))
 	// App-only tools are installed too; who may see and call them is decided per request.
 	// Installs every tool /mcp or a client's /mcp/<slug> may serve; code mode is decided per request.
-	availableTools := h.toolManager.GetAvailableMCPTools(coremcp.WithGatewayTools(ctx))
+	availableTools := h.toolExecutor.GetAvailableMCPTools(coremcp.WithGatewayTools(ctx))
 	tools, index := h.serverTools(availableTools)
 	index = h.indexServerTypesOnSlug(ctx, index, availableTools)
 	tools = append(tools, h.perCallerServerTools(perCaller, tools)...)
@@ -404,7 +415,7 @@ func (h *MCPServerHandler) forwardDiscoverInstructions(ctx context.Context, _ an
 // setInstructions applies the request's upstream instructions. Silent when there are none, so no
 // upstream instructions means no field at all rather than an empty one.
 func (h *MCPServerHandler) setInstructions(ctx context.Context, field *string) {
-	if instructions := h.toolManager.GetMCPServerInstructions(ctx); instructions != "" {
+	if instructions := h.toolExecutor.GetMCPServerInstructions(ctx); instructions != "" {
 		*field = instructions
 	}
 }
@@ -489,7 +500,8 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 
 	// Execute the tool via tool executor
 	ctx = withInputResumption(withCallerCapabilities(ctx), request.Params.MultiRoundTripParams)
-	toolMessage, err := h.toolManager.ExecuteChatMCPTool(ctx, &toolCall)
+	ctx = withProgressRelay(ctx, request.Params.Meta)
+	toolMessage, err := h.toolExecutor.ExecuteChatMCPTool(ctx, &toolCall)
 	if err != nil {
 		logger.Debug("[mcp-server] tool handler error tool=%q error=%s", toolName, bifrost.GetErrorMessage(err))
 		if authReq := err.ExtraFields.MCPAuthRequired; authReq != nil {
@@ -505,6 +517,31 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 		result.RequestState = coremcp.WrapRoundTripState(coremcp.CallRoundTripID(ctx), result.RequestState)
 	}
 	return result
+}
+
+// withProgressRelay sends the caller the progress the upstream reports on this call, under the
+// caller's own progressToken. Without a token, ctx is returned unchanged.
+func withProgressRelay(ctx context.Context, meta *mcp.Meta) context.Context {
+	if meta == nil || meta.ProgressToken == nil {
+		return ctx
+	}
+	srv := server.ServerFromContext(ctx)
+	if srv == nil {
+		return ctx
+	}
+	token := meta.ProgressToken
+	return context.WithValue(ctx, schemas.BifrostContextKeyMCPProgressReporter, coremcp.ProgressReporter(func(callCtx context.Context, progress float64, total *float64, message string) {
+		params := map[string]any{"progressToken": token, "progress": progress}
+		if total != nil {
+			params["total"] = *total
+		}
+		if message != "" {
+			params["message"] = message
+		}
+		if err := srv.SendNotificationToClient(callCtx, string(mcp.MethodNotificationProgress), params); err != nil {
+			logger.Debug("[mcp-server] progress not relayed: %v", err)
+		}
+	}))
 }
 
 // gatewayTool is the MCP form of a Bifrost tool, as tools/list sends it.
@@ -650,7 +687,7 @@ func (h *MCPServerHandler) narrowListedTools(ctx context.Context, _ any, _ *mcp.
 	}
 	callerCtx := withCallerCapabilities(ctx)
 	if narrowed || perCaller != nil {
-		available := h.toolManager.GetAvailableMCPTools(callerCtx)
+		available := h.toolExecutor.GetAvailableMCPTools(callerCtx)
 		// By index: a ChatTool is too large for a map to hold inline.
 		callers := make(map[string]int, len(available))
 		for i, tool := range available {
@@ -679,9 +716,6 @@ func (h *MCPServerHandler) narrowListedTools(ctx context.Context, _ any, _ *mcp.
 // indexServerTypesOnSlug records the clients whose own /mcp/<slug> overrides code mode, and whether the
 // code-mode tools were installed only for such a slug.
 func (h *MCPServerHandler) indexServerTypesOnSlug(ctx context.Context, index *gatewayToolIndex, installed []schemas.ChatTool) *gatewayToolIndex {
-	if h.config == nil {
-		return index
-	}
 	modes := h.serverTypesOnSlug()
 	if len(modes) == 0 {
 		return index
@@ -690,7 +724,7 @@ func (h *MCPServerHandler) indexServerTypesOnSlug(ctx context.Context, index *ga
 		index = &gatewayToolIndex{}
 	}
 	index.serverTypesOnSlug = modes
-	index.codeModeOnlyOnSlug = listsCodeModeTools(installed) && !listsCodeModeTools(h.toolManager.GetAvailableMCPTools(coremcp.WithAllTools(ctx)))
+	index.codeModeOnlyOnSlug = listsCodeModeTools(installed) && !listsCodeModeTools(h.toolExecutor.GetAvailableMCPTools(coremcp.WithAllTools(ctx)))
 	return index
 }
 
@@ -704,9 +738,6 @@ type mcpClientCodeModes struct {
 // serverTypesOnSlug returns every enabled MCP client with a server_type_on_slug override, keyed by
 // client name; nil when none has one.
 func (h *MCPServerHandler) serverTypesOnSlug() map[string]mcpClientCodeModes {
-	if h.config == nil {
-		return nil
-	}
 	var result map[string]mcpClientCodeModes
 	h.config.LiveStore.Collections.MCPClients.Range(func(client *registry.MCPClient) bool {
 		if client.Config.Disabled {
@@ -728,7 +759,7 @@ func (h *MCPServerHandler) serverTypesOnSlug() map[string]mcpClientCodeModes {
 // enabledMCPClientBySlug returns the MCP client served at /mcp/<slug>. A disabled client is not
 // found, so its endpoint is not served (admit 403).
 func (h *MCPServerHandler) enabledMCPClientBySlug(slug string) (*registry.MCPClient, bool) {
-	if h.config == nil || slug == "" {
+	if slug == "" {
 		return nil, false
 	}
 	client, ok := h.config.LiveStore.Collections.MCPClients.GetBy(registry.MCPClientBySlug, slug)
@@ -959,20 +990,18 @@ func (h *MCPServerHandler) refuseOrigin(ctx *fasthttp.RequestCtx) bool {
 // originAllowed guards /mcp against DNS rebinding. Without auth, "*" and same-origin do not count
 // (a rebound page is same-origin); with auth, allowed_origins applies as configured.
 func (h *MCPServerHandler) originAllowed(origin string) bool {
-	h.config.Mu.RLock()
-	enforceAuth, allowed := h.config.ClientConfig.EnforceAuthOnInference, h.config.ClientConfig.AllowedOrigins
-	h.config.Mu.RUnlock()
+	cc := h.config.ClientSettings()
+	enforceAuth, allowed := cc.EnforceAuthOnInference, cc.AllowedOrigins
 	if enforceAuth {
 		return IsOriginAllowed(origin, allowed)
 	}
 	return originExplicitlyAllowed(origin, allowed)
 }
 
-// authSettings reads the two settings admission depends on under the config lock.
+// authSettings reads the two settings admission depends on, from one client settings record.
 func (h *MCPServerHandler) authSettings() (enforceAuth bool, authMode tables.MCPServerAuthMode) {
-	h.config.Mu.RLock()
-	defer h.config.Mu.RUnlock()
-	return h.config.ClientConfig.EnforceAuthOnInference, h.config.ClientConfig.MCPServerAuthMode
+	cc := h.config.ClientSettings()
+	return cc.EnforceAuthOnInference, cc.MCPServerAuthMode
 }
 
 // discoveryEnabled reports whether Bifrost-issued OAuth tokens are accepted on /mcp, which is also
@@ -1192,6 +1221,22 @@ func convertToolFunctionParametersToMCPInputSchema(params *schemas.ToolFunctionP
 		inputSchema.Defs = defs
 	}
 
+	// A root-level oneOf/anyOf/allOf (a tagged union) carries the tool's arguments; mcp-go writes
+	// AdditionalFields back out as top-level keywords.
+	for keyword, branches := range map[string][]schemas.OrderedMap{"oneOf": params.OneOf, "anyOf": params.AnyOf, "allOf": params.AllOf} {
+		if len(branches) == 0 {
+			continue
+		}
+		if inputSchema.AdditionalFields == nil {
+			inputSchema.AdditionalFields = make(map[string]any, 1)
+		}
+		members := make([]any, len(branches))
+		for i := range branches {
+			members[i] = &branches[i]
+		}
+		inputSchema.AdditionalFields[keyword] = members
+	}
+
 	return inputSchema
 }
 
@@ -1300,8 +1345,9 @@ func mcpRequestHeader(ctx *fasthttp.RequestCtx) http.Header {
 	return header
 }
 
-// opensMCPStream reports whether the request is one whose answer is an SSE stream: the legacy GET
-// stream, or a 2026-07-28 subscriptions/listen. Everything else is answered inline.
+// opensMCPStream reports whether the request is one whose answer may be an SSE stream: the legacy GET
+// stream, a 2026-07-28 subscriptions/listen, or a tools/call that asks for progress. Everything else
+// is answered inline.
 func opensMCPStream(ctx *fasthttp.RequestCtx) bool {
 	if ctx.IsGet() {
 		return true
@@ -1309,10 +1355,17 @@ func opensMCPStream(ctx *fasthttp.RequestCtx) bool {
 	if !ctx.IsPost() {
 		return false
 	}
-	if method := ctx.Request.Header.Peek(mcp.HeaderMethod); len(method) > 0 {
-		return string(method) == string(mcp.MethodSubscriptionsListen)
+	method := string(ctx.Request.Header.Peek(mcp.HeaderMethod))
+	if method == "" {
+		method = gjson.GetBytes(ctx.PostBody(), "method").Str
 	}
-	return gjson.GetBytes(ctx.PostBody(), "method").Str == string(mcp.MethodSubscriptionsListen)
+	switch method {
+	case string(mcp.MethodSubscriptionsListen):
+		return true
+	case string(mcp.MethodToolsCall):
+		return gjson.GetBytes(ctx.PostBody(), "params._meta.progressToken").Exists()
+	}
+	return false
 }
 
 // mcpBufferedWriter writes an inline answer straight into the fasthttp response. It reports that it

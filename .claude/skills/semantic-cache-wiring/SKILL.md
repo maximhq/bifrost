@@ -15,7 +15,7 @@ Read AGENTS.md "Every semantic cache change ships with semantic cache wiring cas
 |---|---|
 | Semantic cache behaviour a client can observe: whether a request is written, hits or misses, what a hit replays, `cache_debug`, the `x-bifrost-cache-*` headers, the plugin and cache admin API, the cache fields on log rows | this suite, plus Go unit tests |
 | A function's logic, a race, an error path no request can reach | Go unit tests beside the code: `plugins/semanticcache/*_test.go`, written against its fake stores (such as `vectorRequiringStore` and `panickingAddStore` in `plugin_paths_test.go`) so they run with no key and no store (section 5); `transports/bifrost-http/lib/semantic_cache_config_test.go`, `transports/bifrost-http/handlers/cache_test.go` and `plugins_test.go` |
-| A vector store's own behaviour (search, scores, filters, delete, namespaces, dimensions) | `framework/vectorstore/<store>_test.go` against `tests/docker-compose.yml` (AGENTS.md gotcha 19), plus this suite on Redis and Weaviate |
+| A vector store's own behaviour (search, scores, filters, delete, namespaces, dimensions) | `framework/vectorstore/<store>_test.go` against `tests/docker-compose.yml` (AGENTS.md gotcha 19), plus this suite on Redis, Weaviate and pgvector |
 | The suite's assertion library | `tests/e2e/api/runners/lib/semantic-cache-wiring.test.mjs` |
 | The dashboard's caching settings | Playwright (`tests/e2e/features/config/config-caching.spec.ts`) |
 | How a provider converts a request or response the cache does not answer | the provider harness (`.claude/skills/harness-test-writer/SKILL.md`) |
@@ -27,7 +27,7 @@ A change that reaches both a provider's conversion and the cache needs both. `te
 Every semantic cache change sits on some of these axes. Section 3 says which ones a kind of change must cover; cover every value the change can reach, not only the one named in the issue.
 
 - **Cache mode:** direct-only (`dimension: 1` and no `provider`; `DIRECT()`), semantic (an embedding `provider`, `embedding_model` and `dimension` above 1; `SEMANTIC()`), and the per-request `x-bf-cache-type` (`direct`, `semantic`, anything else).
-- **Vector store:** Redis and Weaviate, the two the runner boots (`--store`). Every store gives the same answer, so a row asserts one expectation on both. The plugin also runs on the other stores in `framework/vectorstore`, which the runner cannot boot yet (section 6).
+- **Vector store:** Redis, Weaviate and pgvector, the three the runner boots (`--store`: one by name, `both` for Redis and Weaviate, `all` for all three). Every store gives the same answer, so a row asserts one expectation on all of them. The plugin also runs on the other stores in `framework/vectorstore`, which the runner cannot boot yet (section 6).
 - **Request type:** chat completions, text completions, Responses, embeddings, speech, transcription and image generation, each streamed and not where the type streams (`ROUTES`). A request the plugin leaves alone (`/v1/responses/input_tokens`, an error answer) asserts `outcome: "none"`.
 - **Route:** `/v1/*`, and the SDK routes `/openai`, `/anthropic`, `/genai`, `/cohere` and `/bedrock`. Only `/v1` and `/openai` bodies carry `cache_debug`; on the others the outcome is read from the headers (`source: "headers"`, `noBodyCacheDebug: true`) and from the log row.
 - **Where the outcome shows:** `extra_fields.cache_debug` on a JSON body, the final chunk of a stream (`stream.finalOnly`), the `x-bifrost-cache-*` headers (`headersMatch`), the log row reached through `x-bifrost-request-id` (`saveReq`, `logRow`, `cdEquals`), the `cache_hit_types` logs filter and `/api/logs/stats`.
@@ -71,6 +71,7 @@ Each block lists what the cases must prove and the folders they go in (P precond
 **Semantic matching**: embeddings, the threshold, similarity, conversation handling (S):
 - A paraphrase is a semantic hit carrying `similarity` at or above `threshold`, `provider_used`, `model_used` and `input_tokens`; an unrelated prompt misses; a near-miss pair stays under the plugin's default threshold on every store (S29); the threshold header's bounds (S4 to S6).
 - A follow-up turn matches its earlier turns exactly and only its newest message by meaning, on chat and Responses (S30).
+- A request that offers tools (in `tools`, or through `web_search_options` on chat), or carries a tool call or a tool result, is matched exactly only, on chat and Responses, streamed and not: its write runs no embedding, the same request is a direct hit, a paraphrase misses, and a semantic-only lookup (`x-bf-cache-type: semantic`) is not cached and the same request is a direct miss afterwards (S22, S31). That it writes no entry under any id is a store fact, asserted in the plugin's Go test.
 - An embedding failure (an invalid key, a deleted provider) still answers and writes, and leaves a `semantic_cache` warning in the log row's `plugin_logs` (S26, S27).
 
 **Identity scoping** (G):
@@ -83,7 +84,7 @@ Each block lists what the cases must prove and the folders they go in (P precond
 - Clear by `cache_id` and by key, including a URL-encoded key with spaces and colons; unknown IDs and keys; TTL expiry from the plugin and from the header.
 
 **Vector store behaviour** (M, S, and `framework/vectorstore`):
-- Every row that touches the store passes on Redis and on Weaviate with the same expectation; similarity is cosine on every store (the cosine check in each store's test file, built with `unitVectorAtCosine`).
+- Every row that touches the store passes on Redis, on Weaviate and on pgvector with the same expectation; similarity is cosine on every store (the cosine check in each store's test file, built with `unitVectorAtCosine`).
 - A dimension mismatch answers 400 and keeps the previous config (M18); a namespace switch isolates entries (S24); clearing an entry that is not there succeeds (C3).
 
 **`cache_debug`, the response headers and logs** (K, O):
@@ -147,4 +148,4 @@ A new request type, route, config field, request header, `cache_debug` field or 
 2. **Update this skill.** Add the value to its axis in section 2 and to every block in section 3 that names that axis. A new kind of change gets its own block in section 3. Keep the AGENTS.md rule and the review configs (`.coderabbit.yaml`, `.greptile/`) in step when the rule itself changes.
 3. **Extend the runner when the suite cannot produce the setup.** A new vector store needs an entry in the runner's `vector_store_block`, a `--store` value, its service in `tests/docker-compose.yml`, and the CI job's egress allowlist in `.github/workflows/release-pipeline.yml`. A plugin loaded from `config.json` needs a `plugins` block in the runner's `write_config`.
 
-Not covered today, so a change that reaches one of these either extends the suite for it or says in the PR why it is out of reach: the vector stores other than Redis and Weaviate; the plugin loaded from `config.json`; streamed speech, transcription and image generation; Responses and text completion streams in semantic mode; speech and transcription in semantic mode; Responses over WebSocket; the LiteLLM, LangChain and PydanticAI routes; fallbacks; the vector store going away mid-run.
+Not covered today, so a change that reaches one of these either extends the suite for it or says in the PR why it is out of reach: the vector stores other than Redis, Weaviate and pgvector; the plugin loaded from `config.json`; streamed speech, transcription and image generation; Responses and text completion streams in semantic mode; speech and transcription in semantic mode; Responses over WebSocket; the LiteLLM, LangChain and PydanticAI routes; fallbacks; the vector store going away mid-run.

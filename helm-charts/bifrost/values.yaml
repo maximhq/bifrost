@@ -42,6 +42,13 @@ rbac:
     # - bifrost.cluster.discovery.enabled=true
     # - bifrost.cluster.discovery.type=kubernetes
     enabled: true
+  licenseCheck:
+    # Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster
+    # read the kube-system namespace UID, which needs this ClusterRole and
+    # ClusterRoleBinding. Keep it on. Set false only when the account running
+    # helm cannot create cluster-scoped RBAC: a cluster-bound license then
+    # needs the same rule applied by hand, or it reports a mismatch.
+    create: true
 
 # Annotations to add to the deployment metadata
 # Useful for tools like Keel (keel.sh) for automatic image updates
@@ -392,6 +399,7 @@ bifrost:
   #   provider: "openai"                  # Required when enabled
   #   model: "gpt-4o-mini"                # Required when enabled
   #   apiKeyId: ""                        # Pin to one of the provider's key IDs; omit to load-balance
+  #   virtualKeyId: ""                    # Virtual key for callers with no user identity (local admin, no IdP); "" clears it
   #   additionalModels:                   # Other models the chat panel can switch to (max 20)
   #     - provider: "anthropic"
   #       model: "claude-3-5-haiku"
@@ -426,6 +434,14 @@ bifrost:
     # object storage as hidden (DB row stays metadata-only, payload readable only via the bucket)
     # instead of dropping it. Requires storage.logsStore.objectStorage.enabled: true.
     # retainContentInObjectStorage: false
+    # objectStorageTags -- Tags on log objects in object storage, per table (logs, mcp_logs,
+    # agent_logs, relay_logs). A table left out keeps its default tags. Each tag sets a log
+    # field or a value; values accept env.VAR_NAME. At most 10 per table.
+    # objectStorageTags:
+    #   logs:
+    #     - { key: provider, field: provider }
+    #     - { key: team, value: platform }
+    #     - { key: env, value: env.DEPLOY_ENV }
     disableDbPingsInHealth: false
     dumpErrorsInConsoleLogs: false
     # Global webhook delivery settings; per-endpoint tuning lives on each bifrost.webhooks[] entry.
@@ -478,6 +494,9 @@ bifrost:
     # vkRotationCooldown: "5m"              # Grace period after a virtual key rotation during which the previous value still authenticates ("0" disables; max 30d)
     # mcpExternalClientUrl: ""               # Public base URL used as redirect_uri when Bifrost is an OAuth client to MCP servers
     # mcpClientMetadataUrl: "https://public.example.com/bifrost/client.json" # Where you host Bifrost's Client ID Metadata Document for MCP servers that cannot reach Bifrost; unset serves it under mcpExternalClientUrl. Supports env.VAR_NAME and vault references
+    # mcpOAuthClientName: "Acme AI Gateway" # Name upstream MCP servers show for Bifrost on their consent screens; unset is "Bifrost MCP Gateway". At most 255 bytes
+    # mcpOAuthClientUri: "https://acme.example.com" # HTTPS URL of the website shown with that name; unset, the metadata document uses mcpExternalClientUrl and dynamic registration sends none
+    # mcpOAuthLogoUri: "https://acme.example.com/logo.png" # HTTPS URL of the logo shown with that name; unset sends none
     # bifrostUrl: "https://bifrost.example.com/bifrost" # Gateway's public base URL as clients reach it, including server.basePath. Required for /v1/mcp; unset, /v1/mcp answers 503. Supports env.VAR_NAME and vault references
     # bifrostMcpAllowWrites: true            # Whether /v1/mcp serves non-GET /api operations (configuration changes) as tools; inference, batch and file routes are served either way
     # mcpOpenapiMaxSpecMb: 32                # Size limit in MiB on an openapi MCP client's spec (inline, specFile or fetched from specUrl); 0 = built-in default (32), max 256. Parsing holds several times the spec's size in memory
@@ -554,6 +573,7 @@ bifrost:
   #       enabled: true               # false = keep the key configured but skip it in routing (new keys default to true; omitted keeps the stored value)
   #       models: ["gpt-4o", "gpt-4o-mini"]  # Restrict key to specific models
   #       use_for_batch_api: false    # Whether this key can be used for batch API
+  #       # service_tier: priority          # tier enforced on chat/responses requests over the request's own (also settable per-alias)
   #       # use_anthropic_endpoints: false  # deepseek/fireworks/vllm/sgl keys only: route chat completions
   #                                         # and responses through Anthropic-compatible endpoints (also
   #                                         # settable per-alias alongside use_deployments_endpoint)
@@ -598,6 +618,7 @@ bifrost:
   #     ca_cert_pem: ""               # PEM-encoded CA cert for SSL-intercepting proxies
   #   send_back_raw_response: false      # Include raw response in BifrostResponse
   #   store_raw_request_response: false  # Capture raw payloads for plugins only; not returned to client
+  #   raw_request_response_mode: "all"   # all | errors_only (only requests that reached the provider and failed)
   #   ignore_provider_cost: false        # Ignore provider-reported usage.cost; price from Bifrost's model pricing and overrides
   #
   # anthropic:
@@ -846,6 +867,41 @@ bifrost:
       #     # resourceClientAuthMethod: ""                        # client_secret_basic or client_secret_post; default follows discovery
       #     resourceTokenEndpoint: ""                     # optional; discovered from the audience's metadata when empty
       #     resource: ""                                  # optional; only if the IdP connection defines a resource indicator
+      # - name: "example_client_credentials_mcp"
+      #   connectionType: "http"
+      #   httpConfig:
+      #     url: "https://mcp.example.com/mcp"
+      #   # authType "client_credentials": Bifrost requests one access token with credentials registered
+      #   # at the server's authorization server and shares it across every caller. No user signs in.
+      #   authType: "client_credentials"
+      #   clientCredentials:
+      #     clientId: "env.MCP_CC_CLIENT_ID"            # required (env./vault. prefix)
+      #     clientSecret: "env.MCP_CC_CLIENT_SECRET"    # or privateKey, not both
+      #     # authMethod: ""                            # client_secret_basic or client_secret_post; default follows discovery
+      #     # privateKey: "env.MCP_CC_PRIVATE_KEY"      # private_key_jwt instead of a secret (PEM RSA or EC)
+      #     # keyId: ""                                 # kid of the client assertion
+      #     # signingAlgorithm: ""                      # default chosen from the key
+      #     # assertionAudience: ""                     # default the token endpoint
+      #     # tokenUrl: "https://as.example.com/token"  # optional — discovered from the server when omitted
+      #     scopes: ["mcp:read"]
+      #     # resource: ""                              # omitted = the server URL; "" sends none
+      #     # audience: ""                              # Auth0: the API Identifier; empty sends none
+      #
+      # - name: "example_agentcore_gateway"
+      #   connectionType: "http"
+      #   httpConfig:
+      #     url: "https://my-gateway-id.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"
+      #   # authType "aws_sigv4": Bifrost signs every request with its own AWS identity (EKS Pod Identity,
+      #   # IRSA, environment or instance profile), optionally assuming roleArn first. Also valid for
+      #   # connectionType "sse" and "openapi" (where the upstream API's requests are signed).
+      #   authType: "aws_sigv4"
+      #   awsSigV4:
+      #     region: "us-east-1"                         # required (env./vault. prefix allowed)
+      #     service: "bedrock-agentcore"                # default; aws-mcp, lambda or execute-api
+      #     # roleArn: "arn:aws:iam::123456789012:role/agentcore-invoke"  # optional — assumed before signing
+      #     # externalId: "env.AGENTCORE_EXTERNAL_ID"   # optional, requires roleArn
+      #     # sessionName: "bifrost-session"            # optional, requires roleArn
+      #
       # - name: "example-per-user-headers-mcp"
       #   connectionType: "http"
       #   httpConfig:
@@ -859,7 +915,7 @@ bifrost:
       # - name: "web_search"
       #   # connectionType "openapi": Bifrost builds an in-process MCP server from an OpenAPI/Swagger
       #   # document (Swagger 2.0, OpenAPI 3.0/3.1/3.2); each operation becomes a tool that calls the API.
-      #   # authType may only be none, headers or per_user_headers.
+      #   # authType may only be none, headers, per_user_headers or aws_sigv4.
       #   connectionType: "openapi"
       #   openapiConfig:
       #     # One of spec / specFile / specUrl is required (precedence: spec > specFile > specUrl).
@@ -1305,10 +1361,17 @@ bifrost:
       #   mcp_configs:
       #     - mcp_client_id: 1
       #       tools_to_execute: ["tool1", "tool2"]
-      #   # Relays this key may call (names from bifrost.relays). When the key syncs from this file the
-      #   # list replaces the stored one, so grants made in the dashboard need to be listed here too.
-      #   relay_grants:
+      #   # Relays this key may call (names from bifrost.relays) and which routes: ["*"] all, route IDs
+      #   # only those, [] or omitted none. When the key syncs from this file the list replaces the
+      #   # stored one, so grants made in the dashboard need to be listed here too.
+      #   relay_configs:
       #     - relay_name: "tavily"
+      #       routes: ["*"]
+      #     - relay_name: "textract"
+      #       routes: ["6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"]  # a route id pinned under bifrost.relays
+      #   # DEPRECATED: relay_grants grants whole relays and is ignored when relay_configs is set.
+      #   # relay_grants:
+      #   #   - relay_name: "tavily"
     modelConfigs: []
       # - id: "model-config-1"
       #   model_name: "gpt-4o"       # model name, or "*" for all models
@@ -1323,6 +1386,7 @@ bifrost:
       #   rate_limit_id: "rate-limit-1"
       #   send_back_raw_request: false
       #   send_back_raw_response: false
+      #   raw_request_response_mode: "all"  # all | errors_only (only failed provider requests)
     # Projects: what a project allows, what it may spend, and how that is divided between its
     # members. Members themselves are added from the dashboard or the API, not here.
     # Requests select one with the x-bf-project-name header.
@@ -1363,8 +1427,9 @@ bifrost:
       #       tools_to_execute: ["*"]
       #   virtual_mcps:
       #     - virtual_mcp_name: "Platform Tools"
-      #   relay_grants:  # Relays requests scoped to this project may call; the file's list replaces the stored one
+      #   relay_configs:  # Relays requests scoped to this project may call; the file's list replaces the stored one
       #     - relay_name: "textract"
+      #       routes: ["*"]  # ["*"] all routes, route IDs only those, [] or omitted none
     routingRules: []
       # - id: "route-1"
       #   name: "Route to Azure"
@@ -1420,7 +1485,7 @@ bifrost:
       #                                      #                   and one pod embeds on a config change while the rest adopt what it wrote.
       #                                      #                   Falls back to embedded when no vectorStore is configured (reported as
       #                                      #                   storage_mode on /api/routing/complexity-analyzer-status, and logged).
-      #                                      #                   Qdrant, Weaviate, Redis and Pinecone are all supported here; chromem is
+      #                                      #                   Qdrant, Weaviate, Redis, Pinecone and pgvector are all supported here; chromem is
       #                                      #                   node-local even with a path, so it is private per pod.
       #   fallback: "none"                 # none (default) | llm (requires llm below) | decision (uses the decision block); runs when semantic produces no tier
       # llm:                                # Chat-completion fallback classifier — inert unless semantic.fallback is "llm"
@@ -1588,6 +1653,12 @@ bifrost:
       # # off and directory access granted (Okta apiToken, Auth0 management credentials, Entra/Google
       # # bulk sync).
       # bulkSyncInterval: "24h"
+      #
+      # # Minimum session lifetime (Enterprise). Shared across every provider above: the shortest
+      # # time a sign-in stays trusted before Bifrost re-checks it with the IdP. A session lasts the
+      # # longer of this and the IdP token's expiry. Whole days or h/m/s pairs ("30m", "8h", "1d"),
+      # # 5m-7d; default 30m. Applies with SCIM on or off.
+      # minSessionDuration: "30m"
       #
       # # Token exchange hosts (Enterprise). Shared across every provider above: hosts besides the
       # # issuer's own that an MCP client's token exchange may be sent to through its
@@ -1863,8 +1934,9 @@ bifrost:
     #   mcp_configs:  # Per-client tool allowlists: ["*"] all tools, [] none, named list only those
     #     - mcp_client_id: "github"
     #       tools_to_execute: ["create_pull_request", "list_issues"]
-    #   relay_grants:  # Relays keys governed by this profile may call
+    #   relay_configs:  # Relays keys governed by this profile may call: ["*"] all routes, route IDs only those, [] none
     #     - relay_name: "tavily"
+    #       routes: ["*"]
     #   # DEPRECATED — folded into virtual_mcps / mcp_configs at load time:
     #   # mcp_tool_groups:
     #   #   - tool_group_id: 1
@@ -1967,7 +2039,7 @@ bifrost:
   # relay's credential, prices each counted call and charges it to the caller's budgets. Rendered
   # directly as top-level `relays` in config.json and reconciled by name. With sourceOfTruth
   # "config.json", an explicit list (including []) prunes stored relays it does not name, and their
-  # grants with them; omit the key to leave stored relays alone. Callers need a relay_grants entry
+  # grants with them; omit the key to leave stored relays alone. Callers need a relay_configs entry
   # on their virtual key, project or access profile.
   # relays:
   #   - name: "tavily"                       # served at /relay/tavily; letters, digits, . _ - (max 64); immutable
@@ -1979,9 +2051,13 @@ bifrost:
   #       value: "env.TAVILY_API_KEY"        # literal, env.VAR_NAME, or a vault reference; supply the env var via envFrom/extraEnv
   #     usage:
   #       cost_per_request: 0.001            # USD added to every billable call
+  #     body_overrides:                      # JSON fields forced into every request body on every route (plain text, not for secrets)
+  #       include_usage: true                # dotted paths of object keys; every call must then send a JSON object body
   #     routes:                              # only listed routes are relayed unless skip_route_check: true
   #       - method: "POST"
   #         path: "/search"
+  #         body_overrides:                  # this route only; replaces the relay's value for the same path
+  #           search_depth: "advanced"
   #         usage:
   #           units_path: "usage.credits"
   #           cost_per_unit: 0.008
@@ -1993,9 +2069,31 @@ bifrost:
   #     credential:
   #       aws: { region: "us-east-1" }       # omit access_key/secret_key to use the pod's AWS credentials (IRSA)
   #     routes:
-  #       - method: "POST"
+  #       - id: "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"  # optional; pin it so relay_configs in this file can name the route
+  #         method: "POST"
   #         path: "/"
   #         headers: { X-Amz-Target: "Textract.AnalyzeDocument" }
+  #       - method: "POST"                   # starts an async job, charged once when it finishes
+  #         path: "/"
+  #         headers: { X-Amz-Target: "Textract.StartDocumentAnalysis" }
+  #         usage: { cost_per_request: 0.01 }
+  #         job:
+  #           id_path: "JobId"
+  #           poll:                          # {{job.id}} is replaced with the job id
+  #             path: "/"
+  #             headers: { X-Amz-Target: "Textract.GetDocumentAnalysis" }
+  #             body: '{"JobId":"{{job.id}}","MaxResults":1}'
+  #             content_type: "application/x-amz-json-1.1"
+  #           status_path: "JobStatus"
+  #           succeeded: ["SUCCEEDED", "PARTIAL_SUCCESS"]
+  #           failed: ["FAILED"]
+  #           interval_seconds: 30
+  #           timeout_seconds: 21600
+  #           usage: { units_path: "DocumentMetadata.Pages", cost_per_unit: 0.0015 }
+  #       - method: "POST"                   # callers' own status checks must be free
+  #         path: "/"
+  #         headers: { X-Amz-Target: "Textract.Get*" }
+  #         billable: false
 
   # Model routers: named complexity classifiers that each take the requests their routing matches,
   # after governance.routingRules. Each entry takes id, name and description, the settings of
@@ -2293,6 +2391,7 @@ storage:
     # while the DB keeps only lightweight index data for fast analytics.
     objectStorage:
       enabled: false
+      # id: "us-east-1"  # Names this store on log rows (object_store_id); required with objectStoragePeers
       # type: s3        # Options: s3, gcs, azure
       # bucket: ""      # Bucket name, or Azure Blob container name
       # prefix: bifrost # Key prefix for stored objects
@@ -2318,6 +2417,16 @@ storage:
       # connectionString: "env.AZURE_STORAGE_CONNECTION_STRING" # Alternative; omit endpoint
       # existingSecret: "bifrost-azure-storage" # Alternative to inline connectionString; omit endpoint
       # connectionStringKey: "connection-string" # Secret key (defaults to connection-string)
+
+    # Other regions' object stores sharing this logs database, in config.json form (snake_case, same
+    # fields as object_storage plus a required id). Read and delete only; this node never writes to
+    # them. Needs objectStorage.enabled with an id. existingSecret is not supported; use env.VAR.
+    # objectStoragePeers:
+    #   - id: "eu-west-1"
+    #     type: s3
+    #     bucket: "bifrost-logs-eu"
+    #     region: eu-west-1
+    #     role_arn: "arn:aws:iam::123456789012:role/bifrost-logs-eu-read-delete"
 
 # PostgreSQL configuration (when any store uses postgres)
 postgresql:
@@ -2358,6 +2467,14 @@ postgresql:
     passwordKey: "password"
 
   # PostgreSQL image configuration
+  # The default postgres:16-alpine image does not include pgvector. To use vectorStore.type
+  # pgvector with the bundled PostgreSQL, set repository: pgvector/pgvector and
+  # tag: "0.8.0-pg16" on a NEW install. Switching an existing install changes the C library
+  # (alpine musl -> debian glibc) and with it text collation, which silently corrupts existing
+  # text indexes. Stop Bifrost and every other database client before the switch, run
+  # REINDEX DATABASE, and start them only after it succeeds; a helm upgrade restores
+  # replicaCount, so switch with kubectl first (see "Migration Guide for Existing Bundled
+  # PostgreSQL" in the README). Or use an external PostgreSQL.
   image:
     repository: postgres
     tag: "16-alpine"
@@ -2415,7 +2532,7 @@ postgresql:
 vectorStore:
   # Enable vector store for semantic caching and semantic complexity routing
   enabled: false
-  type: none # Options: none, weaviate, redis, qdrant, pinecone, chromem
+  type: none # Options: none, weaviate, redis, qdrant, pinecone, chromem, pgvector
 
   # Weaviate configuration
   weaviate:
@@ -2647,6 +2764,39 @@ vectorStore:
   chromem:
     path: ""       # Directory for file persistence; empty keeps an in-memory store that re-populates on restart
     compress: false # Gzip-compress persisted documents (only used when path is set)
+
+  # pgvector configuration (type: pgvector). Vectors live in a PostgreSQL database with the
+  # pgvector extension, 0.8.0 or later; Bifrost runs CREATE EXTENSION when its user may.
+  # pgvector opens a connection pool of its own. With external.enabled false it connects to the
+  # chart's PostgreSQL (postgresql.external, or the bundled one when storage.mode is postgres),
+  # the database the config store uses. Managed Postgres (RDS, Cloud SQL, Azure, Supabase, ...)
+  # ships the extension; the bundled postgres:16-alpine image does not, see postgresql.image.
+  pgvector:
+    # Use a separate PostgreSQL database for vectors
+    external:
+      enabled: false
+      host: ""
+      port: 5432
+      user: ""
+      password: ""
+      database: ""
+      sslMode: require # disable, allow, prefer, require, verify-ca, verify-full
+      # Use existing Kubernetes secret for the password (takes precedence over password)
+      existingSecret: ""
+      passwordKey: "password"
+      # Command that prints the password on stdout, for dynamic credentials (e.g. RDS IAM auth).
+      # Mutually exclusive with password and existingSecret.
+      # passwordCommand:
+      #   command: aws
+      #   args: ["rds", "generate-db-auth-token", "--hostname", "db.example.com", "--port", "5432", "--username", "bifrost"]
+      #   cache_ttl: "10m"
+      # connMaxLifetime: "1h"   # Maximum lifetime of a physical connection
+    # Pool tuning for pgvector's own pool (applies with or without external)
+    # maxIdleConns: 5          # default 5
+    # maxOpenConns: 50         # default 50; adds to the config and logs stores' pools
+    # connMaxIdleTime: "5m"    # default 5m
+    # statementTimeout: "120s" # default 120s; "0" leaves the server default
+    # idleInTransactionSessionTimeout: "120s" # default 120s
 
 # Environment variables
 env: []

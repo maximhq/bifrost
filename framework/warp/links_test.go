@@ -196,6 +196,7 @@ func TestWarpLogsViewLinkCarriesEveryFilter(t *testing.T) {
 	notInURL := map[string]string{
 		"roots_only":     "a display mode of the page (grouped), not a filter a tool sets",
 		"group_sessions": "a display mode of the page (sessions collapsed), not a filter a tool sets",
+		"model_group_by": "controls aggregation in model rankings and histograms",
 		"ranking_limit":  "a row cap on ranking queries, not a filter",
 		// Deliberately absent from the Logs page, so a query narrowed by one
 		// gets no link at all (TestWarpResultsFilteredByErrorFieldsCarryNoLogsLink)
@@ -255,6 +256,7 @@ func TestWarpLogsViewLinkCarriesEveryFilter(t *testing.T) {
 	require.Equal(t, "a,b", values.Get("stop_reasons"))
 	require.Equal(t, `{"app":"web","env":["prod","staging"]}`, values.Get("metadata_filters"))
 	require.Equal(t, "true", values.Get("missing_cost_only"))
+	require.Equal(t, "true", values.Get("safeguard_classifier_only"))
 	require.Equal(t, "7", values.Get("min_tokens"))
 
 	// And a link the builder wrote survives the repair byte for byte.
@@ -593,6 +595,8 @@ func TestWarpLogsLinkPerFilterArgument(t *testing.T) {
 		"guardrail_profile_ids": {arg: []any{"7"}, noLink: true},
 		"guardrail_phases":      {arg: []any{"input"}, noLink: true},
 		"model_router_ids":      {arg: []any{"support"}, want: "support"},
+
+		"safeguard_classifier_only": {arg: true, want: "true"},
 		// Widens the question; the page has no parameter for it.
 		"scope": {arg: "all"},
 	}
