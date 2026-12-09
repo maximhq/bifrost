@@ -223,6 +223,8 @@ func (cm *ChatMessage) ToResponsesToolMessage() *ResponsesMessage {
 			// For structured content blocks, convert to ResponsesMessageContentBlock
 			respBlocks := make([]ResponsesMessageContentBlock, len(cm.Content.ContentBlocks))
 			for i, block := range cm.Content.ContentBlocks {
+				// Responses has no video part.
+				block = VideoBlockAsText(block)
 				respBlocks[i] = ResponsesMessageContentBlock{
 					Type:         responsesInputBlockType(block.Type),
 					Text:         block.Text,
@@ -676,6 +678,8 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 				if block.Type == "" && block.CachePoint != nil {
 					continue
 				}
+				// Responses has no video part either.
+				block = VideoBlockAsText(block)
 				blockType := ResponsesMessageContentBlockType(block.Type)
 
 				switch block.Type {
@@ -773,6 +777,8 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 				// For structured content blocks, convert to ResponsesMessageContentBlock
 				respBlocks := make([]ResponsesMessageContentBlock, len(cm.Content.ContentBlocks))
 				for i, block := range cm.Content.ContentBlocks {
+					// Responses has no video part.
+					block = VideoBlockAsText(block)
 					respBlocks[i] = ResponsesMessageContentBlock{
 						Type:         responsesInputBlockType(block.Type),
 						Text:         block.Text,

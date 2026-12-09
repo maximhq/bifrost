@@ -12426,3 +12426,74 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
 	}
 }
+
+// videoChatRequest is a chat turn carrying a video_url part, the shape vLLM and OpenRouter accept.
+func videoChatRequest(provider schemas.ModelProvider) *schemas.BifrostChatRequest {
+	return &schemas.BifrostChatRequest{Provider: provider, Model: "some-model", Input: []schemas.ChatMessage{{
+		Role: schemas.ChatMessageRoleUser,
+		Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("what happens in this clip?")},
+			{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: "data:video/mp4;base64,AAAA"}},
+		}},
+	}}}
+}
+
+// video_url is not in OpenAI's spec: it reaches only the providers that accept it, and a
+// video in the history becomes a placeholder for every other provider instead of failing
+// the request (Bedrock rejects the unknown block, OpenAI rejects the unknown part).
+func TestPrepareChatRequest_VideoURLOnlyReachesSupportingProviders(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	for _, provider := range []schemas.ModelProvider{schemas.OpenRouter, schemas.VLLM, schemas.SGL} {
+		req := videoChatRequest(provider)
+		if out := prepareChatRequest(ctx, nil, provider, req); out.Input[0].Content.ContentBlocks[1].VideoURLStruct == nil {
+			t.Fatalf("%s accepts video_url and must receive it", provider)
+		}
+	}
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic, schemas.Bedrock, schemas.Gemini, schemas.Groq} {
+		req := videoChatRequest(provider)
+		out := prepareChatRequest(ctx, nil, provider, req)
+		block := out.Input[0].Content.ContentBlocks[1]
+		if block.Type != schemas.ChatContentBlockTypeText || block.Text == nil || *block.Text != schemas.UnsupportedVideoPlaceholder {
+			t.Fatalf("%s: want the placeholder, got %+v", provider, block)
+		}
+		if req.Input[0].Content.ContentBlocks[1].VideoURLStruct == nil {
+			t.Fatalf("%s: the caller's request must keep its video for a fallback that accepts it", provider)
+		}
+	}
+
+	// A custom provider resolves to its base: an OpenAI-based one does not get video.
+	custom := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	custom.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
+	out := prepareChatRequest(custom, nil, "my-gateway", videoChatRequest("my-gateway"))
+	if out.Input[0].Content.ContentBlocks[1].VideoURLStruct != nil {
+		t.Fatal("an OpenAI-based custom provider must not receive video_url")
+	}
+}
+
+func BenchmarkPrepareChatRequest(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	imageReq := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "some-model", Input: []schemas.ChatMessage{{
+		Role: schemas.ChatMessageRoleUser,
+		Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("what is in this picture?")},
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.png"}},
+		}},
+	}}}
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		req      *schemas.BifrostChatRequest
+	}{
+		{"openai/text_image", schemas.OpenAI, imageReq},
+		{"openai/text_video", schemas.OpenAI, videoChatRequest(schemas.OpenAI)},
+		{"openrouter/text_video", schemas.OpenRouter, videoChatRequest(schemas.OpenRouter)},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = prepareChatRequest(ctx, nil, tc.provider, tc.req)
+			}
+		})
+	}
+}

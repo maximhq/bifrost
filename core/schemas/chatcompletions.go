@@ -1673,6 +1673,28 @@ type ChatInputVideo struct {
 	URL string `json:"url,omitempty"` // Remote URL, or data: URI with base64-encoded video
 }
 
+// UnsupportedVideoPlaceholder stands in for a video_url content part on a route
+// that cannot carry one, so the turn keeps its place in the history instead of
+// the provider rejecting the request.
+const UnsupportedVideoPlaceholder = "[video omitted: this provider does not accept video input]"
+
+// VideoBlockAsText returns block unchanged unless it is a video_url part, which
+// becomes a text block carrying UnsupportedVideoPlaceholder. Cache markers stay
+// on the replacement so prompt-cache breakpoints do not move.
+func VideoBlockAsText(block ChatContentBlock) ChatContentBlock {
+	if block.Type != ChatContentBlockTypeVideo {
+		return block
+	}
+	placeholder := UnsupportedVideoPlaceholder
+	return ChatContentBlock{
+		Type:                  ChatContentBlockTypeText,
+		Text:                  &placeholder,
+		CacheControl:          block.CacheControl,
+		PromptCacheBreakpoint: block.PromptCacheBreakpoint,
+		CachePoint:            block.CachePoint,
+	}
+}
+
 // ChatInputAudio represents audio data in a message.
 // Data carries the audio payload as a string (e.g., data URL or provider-accepted encoded content).
 // Format is optional (e.g., "wav", "mp3"); when nil, providers may attempt auto-detection.

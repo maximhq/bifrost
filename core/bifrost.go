@@ -9544,7 +9544,25 @@ func applyKeyServiceTierResponses(ctx *schemas.BifrostContext, key *schemas.Key,
 
 // prepareChatRequest is the Chat Completions parallel of prepareResponsesRequest.
 func prepareChatRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.ModelProvider, r *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
-	return normalizeChatToolSchemas(ctx, provider, promptCacheChatRequest(ctx, config, provider, providerUtils.RewriteChatCustomTools(ctx, provider, r)))
+	return normalizeChatToolSchemas(ctx, provider, promptCacheChatRequest(ctx, config, provider, providerUtils.RewriteChatCustomTools(ctx, provider, videoURLChatRequest(ctx, provider, r))))
+}
+
+// videoURLChatRequest replaces video_url parts with a text placeholder when the
+// attempt's provider does not accept them, so a video in the history reaches only
+// the providers that support it. Copy-on-write: the caller's request is untouched,
+// which keeps the video for a fallback that does support it.
+func videoURLChatRequest(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
+	// The scan comes first: most requests carry no video and skip the provider lookup.
+	if r == nil || !providerUtils.ChatHasVideoURL(r.Input) || providerUtils.ChatVideoURLSupported(schemas.ResolveBaseProvider(ctx, provider)) {
+		return r
+	}
+	input, replaced := providerUtils.ReplaceChatVideoURLs(r.Input)
+	if !replaced {
+		return r
+	}
+	cp := *r
+	cp.Input = input
+	return &cp
 }
 
 // promptCacheChatRequest is the Chat Completions parallel of
