@@ -1239,6 +1239,11 @@ func (h *HybridLogStore) enqueueUpload(logID string, timestamp time.Time, payloa
 	}
 	if isPayloadEmpty(payload) {
 		if h.mirror != nil && dbEntry != nil {
+			// A dropped entry still carries the full error and the debug
+			// columns; the content-free DB row is what a route may copy.
+			if contentDropped(entry) {
+				entry = dbEntry
+			}
 			h.mirrorDBRow(entry)
 		}
 		return
@@ -1541,11 +1546,22 @@ func restoreParsedInputs(l *Log) {
 // extractUploadPayload returns the payload map to offload for entry. Hidden
 // entries always upload the complete payload: the exclusion list exists to
 // keep fields DB-resident, and hidden rows must not retain content in the DB.
+// A hidden entry whose content is dropped (retention off) uploads nothing:
+// the empty payload leaves the row without an object.
 func (h *HybridLogStore) extractUploadPayload(entry *Log) map[string]string {
+	if contentDropped(entry) {
+		return map[string]string{}
+	}
 	if entry.ContentHidden {
 		return ExtractPayload(entry)
 	}
 	return ExtractPayloadFiltered(entry, h.excludedPayloadFields)
+}
+
+// contentDropped reports whether entry is hidden with its content dropped
+// rather than retained in object storage.
+func contentDropped(entry *Log) bool {
+	return entry != nil && entry.ContentHidden && entry.ContentDropped
 }
 
 // errorRawBodyPaths are the error_details paths holding provider raw bodies,
@@ -2559,7 +2575,13 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 		// Tags describe the row as the batch leaves it: the selected key, virtual
 		// key, routing rule and stream flag only arrive with the completion.
 		summary := upload.tagRow.ContentSummary
-		overlayNonZeroFields(upload.tagRow, entry)
+		// A dropped entry's content goes nowhere, so the route copy built from
+		// this row must not pick it up either: overlay the DB form instead.
+		tagSource := entry
+		if contentDropped(entry) {
+			tagSource = &dbEntry
+		}
+		overlayNonZeroFields(upload.tagRow, tagSource)
 		ClearParsedPayload(upload.tagRow)
 		// Two columns do not follow "non-zero wins" in the database update.
 		// content_summary is left out of it, so the summary SerializeFields
@@ -4224,15 +4246,15 @@ func (h *HybridLogStore) FindRelayLogsForDeletion(ctx context.Context, ids []str
 func (h *HybridLogStore) UpdateRelayLog(ctx context.Context, id string, updates map[string]any) error {
 	retainedPath, retainedErr, updates := takeRelayRetainedUpdates(updates)
 	retained := retainedPath != nil || retainedErr != nil
-	// A hidden row's error is content too: it goes to the object, as on insert.
-	hiddenError, _ := updates["error_details"].(string)
-	if hiddenUpdate, _ := updates["content_hidden"].(bool); hiddenUpdate && hiddenError != "" {
-		retained = true
-		// The database row keeps the error cut down, as on insert (PrepareRelayLogDBEntry).
-		sanitized := make(map[string]any, len(updates))
-		maps.Copy(sanitized, updates)
-		sanitized["error_details"] = sanitizeHiddenErrorDetails(hiddenError)
-		updates = sanitized
+	// A hidden row keeps its error in the database cut down, as on insert (PrepareRelayLogDBEntry);
+	// the full one goes to the object only when retained (retainedErr).
+	if hiddenUpdate, _ := updates["content_hidden"].(bool); hiddenUpdate {
+		if errorDetails, _ := updates["error_details"].(string); errorDetails != "" {
+			sanitized := make(map[string]any, len(updates))
+			maps.Copy(sanitized, updates)
+			sanitized["error_details"] = sanitizeHiddenErrorDetails(errorDetails)
+			updates = sanitized
+		}
 	}
 	requestBody, hasRequest := relayBodyUpdate(updates, "request_body")
 	responseBody, hasResponse := relayBodyUpdate(updates, "response_body")
@@ -4252,17 +4274,9 @@ func (h *HybridLogStore) UpdateRelayLog(ctx context.Context, id string, updates 
 	}
 	merge := relayMergePayloadV1{SchemaVersion: relayObjectSchemaVersion, RequestBody: requestBody, SetRequestBody: hasRequest, ResponseBody: responseBody, SetResponseBody: hasResponse}
 	if hidden {
-		// Hidden content is kept in the object, as an insert keeps it (MarshalRelayLogPayload): the
-		// full error retained with its raw payloads, else the sanitized one. The database row keeps
-		// the cut-down error.
-		if retainedErr == nil && hiddenError != "" {
-			var sanitized schemas.BifrostError
-			if err := sonic.UnmarshalString(hiddenError, &sanitized); err == nil {
-				retainedErr = &sanitized
-			}
-		}
+		// Hidden content is kept in the object alone, as an insert keeps it (MarshalRelayLogPayload):
+		// the query and the full error with its raw payloads, when retained.
 		merge.Path, merge.ErrorDetails = retainedPath, retainedErr
-		retained = retainedPath != nil || retainedErr != nil
 	} else {
 		retained = false
 	}
