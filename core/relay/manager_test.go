@@ -499,8 +499,9 @@ func (a *relayAccount) GetConfigForRelay(name string) (*schemas.RelayConfig, err
 // that each endpoint keeps the account's value itself and leaves it unchanged (an unset auth type
 // stays unset and reads as bearer); that ReloadRelay rebuilds one relay from the account's new
 // value, keeps the endpoint built before when the new value does not compile, and removes it once
-// the account serves none; that Reload reports a relay that does not compile and keeps the endpoint
-// built before for it, if any; and that a manager with no account serves none.
+// the account serves none; that Reload reports a relay that does not compile, by name in a
+// *SkippedError, and keeps the endpoint built before for it, if any; and that a manager with no
+// account serves none.
 func TestManagerBuildsEndpointsFromTheAccount(t *testing.T) {
 	account := &relayAccount{}
 	first := bearerConfig("search", "https://search.example.com")
@@ -530,7 +531,12 @@ func TestManagerBuildsEndpointsFromTheAccount(t *testing.T) {
 	assert.Equal(t, []string{"docs"}, m.Names(), "a relay the account no longer serves is removed")
 
 	account.set(bad, docs)
-	require.ErrorContains(t, m.Reload(), "search", "a relay that does not compile is reported")
+	err := m.Reload()
+	var skipped *SkippedError
+	require.ErrorAs(t, err, &skipped, "a relay that does not compile is reported by name")
+	require.Len(t, skipped.Relays, 1)
+	require.ErrorIs(t, skipped.Relays["search"], ErrInvalidConfig)
+	require.ErrorContains(t, err, "relays skipped: search: ")
 	assert.Equal(t, []string{"docs"}, m.Names(), "the others go live")
 
 	account.set(second, docs)
