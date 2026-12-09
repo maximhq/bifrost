@@ -992,12 +992,14 @@ func (h *MCPServerHandler) discoveryEnabled() bool {
 // by governance, from the grant it resolves for it, so both paths refuse it the same way.
 //
 // Authentication priority:
-//  1. An identity an upstream auth layer already authenticated (headers or both)
+//  1. An identity an upstream auth layer already authenticated (every mode)
 //  2. JWT Bearer token (when MCPServerAuthMode is both or oauth)
 //  3. Header credentials (headers or both)
 //  4. Anonymous access (when EnforceAuthOnInference is false)
 //
 // When MCPServerAuthMode is oauth (strict), header credentials are rejected.
+// Identities an upstream layer verified are still accepted: they are not virtual keys,
+// which is what strict mode keeps out.
 func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext) error {
 	enforceAuth, authMode := h.authSettings()
 	discoveryEnabled := authMode == tables.MCPServerAuthModeBoth || authMode == tables.MCPServerAuthModeOAuth
@@ -1007,10 +1009,9 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 	// provider stamps the user it names, and converting the request copied that onto
 	// bifrostCtx. Such a bearer is a JWT this server never issued, so the JWT path below
 	// would refuse it on the key id; the stamped user is the settled identity, and
-	// governance resolves what it may reach. Accepted wherever header credentials are:
-	// oauth strict mode admits only tokens this server issued and is excluded.
-	if authMode != tables.MCPServerAuthModeOAuth &&
-		bifrost.GetStringFromContext(bifrostCtx, schemas.BifrostContextKeyUserID) != "" {
+	// governance resolves what it may reach. Accepted in every mode, oauth included: the
+	// layer already verified it, and it is not a virtual key.
+	if bifrost.GetStringFromContext(bifrostCtx, schemas.BifrostContextKeyUserID) != "" {
 		return nil
 	}
 

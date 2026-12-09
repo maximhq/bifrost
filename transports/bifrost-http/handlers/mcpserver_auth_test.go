@@ -295,13 +295,24 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 		assert.Contains(t, err.Error(), "unknown key id")
 	})
 
-	t.Run("oauth strict mode verifies the bearer even when an identity is stamped upstream", func(t *testing.T) {
+	t.Run("oauth strict mode: a bearer an upstream auth layer authenticated is accepted as the stamped user", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
 		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, true))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+idpToken)
 		bifrostCtx.SetValue(schemas.BifrostContextKeyUserID, "user-1")
+
+		require.NoError(t, h.authenticate(ctx, bifrostCtx))
+		assert.Equal(t, "user-1", stringFromCtx(bifrostCtx, schemas.BifrostContextKeyUserID))
+	})
+
+	t.Run("oauth strict mode: a bearer no upstream auth layer authenticated is refused on its key id", func(t *testing.T) {
+		store := &mockOAuth2Store{signingKey: key}
+		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, true))
+
+		ctx, bifrostCtx := newRequestCtx()
+		ctx.Request.Header.Set("Authorization", "Bearer "+idpToken)
 
 		err := h.authenticate(ctx, bifrostCtx)
 		require.Error(t, err)
@@ -391,7 +402,7 @@ func TestAuthenticate_HeaderAndAnonPath(t *testing.T) {
 		require.Error(t, h.authenticate(ctx, bifrostCtx))
 	})
 
-	for _, mode := range []configtables.MCPServerAuthMode{configtables.MCPServerAuthModeHeaders, configtables.MCPServerAuthModeBoth} {
+	for _, mode := range []configtables.MCPServerAuthMode{configtables.MCPServerAuthModeHeaders, configtables.MCPServerAuthModeBoth, configtables.MCPServerAuthModeOAuth} {
 		t.Run(string(mode)+" mode: an identity stamped upstream satisfies enforced auth", func(t *testing.T) {
 			store := &mockOAuth2Store{signingKey: key}
 			h := newTestMCPHandler(newTestOAuth2Config(store, mode, true))
@@ -403,18 +414,6 @@ func TestAuthenticate_HeaderAndAnonPath(t *testing.T) {
 			assert.Equal(t, "user-1", stringFromCtx(bifrostCtx, schemas.BifrostContextKeyUserID))
 		})
 	}
-
-	t.Run("oauth strict mode ignores an identity stamped upstream", func(t *testing.T) {
-		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, true))
-
-		ctx, bifrostCtx := newRequestCtx()
-		bifrostCtx.SetValue(schemas.BifrostContextKeyUserID, "user-1")
-
-		err := h.authenticate(ctx, bifrostCtx)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "OAuth JWT")
-	})
 
 	t.Run("oauth strict mode rejects a header VK with WWW-Authenticate", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}

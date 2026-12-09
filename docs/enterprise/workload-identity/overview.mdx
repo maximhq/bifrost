@@ -468,7 +468,7 @@ Trusted issuers can live in `config.json`, or in Helm values under `bifrost.scim
 
 ## MCP gateway
 
-Workload tokens work on `/mcp` too, governed by the service account's access profile like any other request. When the MCP gateway's auth mode is **OAuth only**, it accepts only tokens Bifrost issued, so workload tokens are refused there.
+Workload tokens work on `/mcp` too, governed by the service account's access profile like any other request. They are accepted in every MCP gateway auth mode, including **OAuth only**, so you can use OAuth only with `disable_vk_identity` to keep virtual keys off `/mcp` while workloads keep connecting with their own tokens.
 
 ## Permissions
 
