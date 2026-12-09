@@ -4490,7 +4490,8 @@ func (s *RDBConfigStore) DeleteVirtualKey(ctx context.Context, id string, tx ...
 		})
 		for _, pc := range virtualKey.ProviderConfigs {
 			// Delete the keys join table entries
-			if err := txDB.WithContext(ctx).Exec("DELETE FROM governance_virtual_key_provider_config_keys WHERE table_virtual_key_provider_config_id = ?", pc.ID).Error; err != nil {
+			if err := txDB.WithContext(ctx).Where("table_virtual_key_provider_config_id = ?", pc.ID).
+				Delete(&tables.TableVirtualKeyProviderConfigKey{}).Error; err != nil {
 				return err
 			}
 			// Delete budgets owned by this provider config
@@ -5018,7 +5019,8 @@ func (s *RDBConfigStore) DeleteVirtualKeyProviderConfig(ctx context.Context, id 
 		}
 		return err
 	}
-	if err := txDB.WithContext(ctx).Exec("DELETE FROM governance_virtual_key_provider_config_keys WHERE table_virtual_key_provider_config_id = ?", id).Error; err != nil {
+	if err := txDB.WithContext(ctx).Where("table_virtual_key_provider_config_id = ?", id).
+		Delete(&tables.TableVirtualKeyProviderConfigKey{}).Error; err != nil {
 		return err
 	}
 	// Store the rate limit ID before deleting
