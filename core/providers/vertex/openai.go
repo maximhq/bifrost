@@ -152,6 +152,9 @@ func (provider *VertexProvider) openAIPublisherResponses(ctx *schemas.BifrostCon
 	if err != nil {
 		return nil, err
 	}
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
+	}
 	response, bifrostErr := openai.HandleOpenAIResponsesRequest(
 		ctx, provider.client, url, request, headers, provider.networkConfig.ExtraHeaders,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
@@ -175,6 +178,9 @@ func (provider *VertexProvider) openAIPublisherResponsesStream(ctx *schemas.Bifr
 	headers, err := provider.openAIEndpointAuth(key)
 	if err != nil {
 		return nil, err
+	}
+	if provider.disableStore {
+		ctx.SetValue(schemas.BifrostContextKeyDisableStore, true)
 	}
 	return openai.HandleOpenAIResponsesStreaming(
 		ctx, provider.streamingClient, url, request, headers, provider.networkConfig.ExtraHeaders,

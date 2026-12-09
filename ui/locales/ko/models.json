@@ -568,7 +568,9 @@
 		"openaiForm": {
 			"disableStore": "스토어 비활성화",
 			"disableStoreHelp": "응답 API의 경우 저장 기본값은 true이며, 활성화된 경우 생성된 응답은 나중에 API를 통해 검색할 수 있도록 저장돼요. OpenAI는 저장된 응답을 검색하고 삭제하기 위해 엔드포인트를 노출하므로 응답 ID는 일회성 ID 대신 내구성 있는 서버 측 개체가 돼요.",
-			"disableStoreHelpFireworks": "Responses API에서는 store 기본값이 true이며, 켜져 있으면 생성된 응답이 저장되어 나중에 API로 조회할 수 있어요. fireworks에서는 store를 끄세요."
+			"disableStoreHelpFireworks": "Responses API에서는 store 기본값이 true이며, 켜져 있으면 생성된 응답이 저장되어 나중에 API로 조회할 수 있어요. fireworks에서는 store를 끄세요.",
+			"disableStoreHelpBedrock": "Bedrock에서는 데이터 보존 모드가 none이 아니면 Responses API가 기본적으로 응답을 저장합니다. 이 옵션을 켜면 OpenAI 호환 엔드포인트(Mantle 또는 use_openai_endpoints를 사용하는 bedrock-runtime)를 거치는 Responses 요청에 store=false를 보냅니다.",
+			"disableStoreHelpVertex": "Vertex AI에서 GPT-6 및 Meta Muse 모델은 퍼블리셔 Responses API로 제공되며, 기본적으로 응답을 저장합니다. 이 옵션을 켜면 해당 Responses 요청에 store=false를 보냅니다."
 		},
 		"governanceForm": {
 			"budgetLimitNumber": "예산 한도는 숫자여야 해요.",

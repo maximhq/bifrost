@@ -568,7 +568,9 @@
 		"openaiForm": {
 			"disableStore": "ストアを無効にする",
 			"disableStoreHelp": "Responses API では、store はデフォルトで true になっており、オンにすると生成されたレスポンスは後で API を通じて取得できるように保存されます。OpenAI は保存されたレスポンスを取得および削除するためのエンドポイントを公開するので、あなたのレスポンス ID は一度きりの ID ではなく、耐久性のあるサーバーサイドオブジェクトになります。",
-			"disableStoreHelpFireworks": "Responses API では store の既定値は true で、オンの場合、生成されたレスポンスは API 経由で後から取得できるよう保存されます。fireworks では store をオフにしてください。"
+			"disableStoreHelpFireworks": "Responses API では store の既定値は true で、オンの場合、生成されたレスポンスは API 経由で後から取得できるよう保存されます。fireworks では store をオフにしてください。",
+			"disableStoreHelpBedrock": "Bedrock では、データ保持モードが none でない限り、Responses API はレスポンスを既定で保存します。オンにすると、OpenAI 互換エンドポイント（Mantle、または use_openai_endpoints を有効にした bedrock-runtime）を通る Responses リクエストに store=false を送信します。",
+			"disableStoreHelpVertex": "Vertex AI では、GPT-6 と Meta Muse のモデルはパブリッシャーの Responses API で提供され、デフォルトでレスポンスが保存されます。オンにすると、これらの Responses リクエストで store=false を送信します。"
 		},
 		"governanceForm": {
 			"budgetLimitNumber": "予算の上限は数字でなければなりません",

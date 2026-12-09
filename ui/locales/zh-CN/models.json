@@ -568,7 +568,9 @@
 		"openaiForm": {
 			"disableStore": "禁用 Store",
 			"disableStoreHelp": "使用 Responses API 时，store 默认为 true；开启后生成的响应会存储以便稍后通过 API 检索。OpenAI 提供检索和删除已存储响应的端点，因此响应 ID 会成为持久的服务端对象，而不是一次性 ID。",
-			"disableStoreHelpFireworks": "使用 Responses API 时，store 默认为 true；开启后，生成的响应会被存储，以便之后通过 API 检索。对于 fireworks，请关闭 store。"
+			"disableStoreHelpFireworks": "使用 Responses API 时，store 默认为 true；开启后，生成的响应会被存储，以便之后通过 API 检索。对于 fireworks，请关闭 store。",
+			"disableStoreHelpBedrock": "在 Bedrock 上，除非数据保留模式为 none，否则 Responses API 默认会存储响应。开启后，经由 OpenAI 兼容端点（Mantle，或启用 use_openai_endpoints 的 bedrock-runtime）发送的 Responses 请求会带上 store=false。",
+			"disableStoreHelpVertex": "在 Vertex AI 上，GPT-6 和 Meta Muse 模型由发布方的 Responses API 提供，该 API 默认会存储响应。开启后，这些 Responses 请求将发送 store=false。"
 		},
 		"governanceForm": {
 			"budgetLimitNumber": "预算上限必须是数字",

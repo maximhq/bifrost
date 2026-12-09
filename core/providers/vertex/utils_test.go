@@ -382,6 +382,77 @@ func TestVertexOpenAIPublisherResponses(t *testing.T) {
 	}
 }
 
+// TestVertexOpenAIPublisherDisableStore pins that openai_config.disable_store forces store=false on the
+// publisher Responses API (GPT-6 and Muse), unary and streaming, and leaves the client's store alone when off.
+func TestVertexOpenAIPublisherDisableStore(t *testing.T) {
+	const completed = `{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"m","output":[]}`
+	for _, model := range []string{"gpt-6.2-sol", "muse-ember-1.1"} {
+		for _, stream := range []bool{false, true} {
+			for _, disable := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s stream=%v disable=%v", model, stream, disable), func(t *testing.T) {
+					var mu sync.Mutex
+					var body string
+					provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						data, _ := io.ReadAll(r.Body)
+						mu.Lock()
+						body = string(data)
+						mu.Unlock()
+						if stream {
+							w.Header().Set("Content-Type", "text/event-stream")
+							_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":0,\"response\":"+completed+"}\n\n")
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, completed)
+					}))
+					provider.disableStore = disable
+					key.VertexKeyConfig.Region = *schemas.NewSecretVar("global")
+					ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+					request := &schemas.BifrostResponsesRequest{
+						Provider: schemas.Vertex, Model: model,
+						Input:  []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+						Params: &schemas.ResponsesParameters{Store: new(true)},
+					}
+					if stream {
+						noHooks := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+							return result, err
+						}
+						ch, bifrostErr := provider.ResponsesStream(ctx, noHooks, nil, key, request)
+						if bifrostErr != nil {
+							t.Fatalf("ResponsesStream: %s", bifrostErr.GetErrorString())
+						}
+						timer := time.NewTimer(5 * time.Second)
+						defer timer.Stop()
+					loop:
+						for {
+							select {
+							case chunk, ok := <-ch:
+								if !ok {
+									break loop
+								}
+								if chunk.BifrostError != nil {
+									t.Fatalf("stream error: %s", chunk.BifrostError.GetErrorString())
+								}
+							case <-timer.C:
+								t.Fatal("stream did not finish")
+							}
+						}
+					} else if _, bifrostErr := provider.Responses(ctx, key, request); bifrostErr != nil {
+						t.Fatalf("Responses: %s", bifrostErr.GetErrorString())
+					}
+					mu.Lock()
+					sent := body
+					mu.Unlock()
+					store := gjson.Get(sent, "store")
+					if !store.Exists() || store.Bool() == disable {
+						t.Fatalf("store = %s, want %v: %s", store.Raw, !disable, sent)
+					}
+				})
+			}
+		}
+	}
+}
+
 // TestVertexOpenAIPublisherDeferredTools pins that Vertex GPT-6 never gets a hosted
 // tool_search: Vertex rejects hosted tools, so deferred tools are left to the gateway's
 // own search and go upstream as plain function tools.

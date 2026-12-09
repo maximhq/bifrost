@@ -43,6 +43,7 @@ type BedrockProvider struct {
 	customProviderConfig  *schemas.CustomProviderConfig // Custom provider config
 	sendBackRawRequest    bool                          // Whether to include raw request in BifrostResponse
 	sendBackRawResponse   bool                          // Whether to include raw response in BifrostResponse
+	disableStore          bool                          // Whether to force store=false on OpenAI-compatible requests
 }
 
 // bedrockChatResponsePool provides a pool for Bedrock response objects.
@@ -155,6 +156,7 @@ func NewBedrockProvider(config *schemas.ProviderConfig, logger schemas.Logger) (
 		customProviderConfig:  config.CustomProviderConfig,
 		sendBackRawRequest:    config.SendBackRawRequest,
 		sendBackRawResponse:   config.SendBackRawResponse,
+		disableStore:          config.OpenAIConfig != nil && config.OpenAIConfig.DisableStore,
 	}, nil
 }
 
