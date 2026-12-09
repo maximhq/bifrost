@@ -3930,7 +3930,7 @@
             },
             "max_batch_bytes": {
               "type": "integer",
-              "description": "Approximate byte-size ceiling for a batch before flushing (default: 314572800)",
+              "description": "Approximate byte-size ceiling for a batch before flushing, and for the log rows waiting in the write queue; rows that would push the queue past it are dropped, except that a single row larger than the limit is accepted on its own when the queue holds nothing else (default: 314572800)",
               "minimum": 1,
               "default": 314572800
             },
