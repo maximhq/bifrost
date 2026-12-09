@@ -215,36 +215,24 @@ func (p *JsonParserPlugin) isValidJSON(s string) bool {
 }
 
 // DEEP COPY METHODS
+//
+// The plugin rewrites only a chat delta's Content and a responses event's Delta. Each copy
+// starts from a struct value, so every other field of the chunk passes through untouched.
 
-// deepCopyBifrostResponse creates a deep copy of BifrostResponse to avoid modifying the original
+// deepCopyBifrostResponse creates a copy of BifrostResponse whose rewritten fields are not shared with the original
 func (p *JsonParserPlugin) deepCopyBifrostResponse(original *schemas.BifrostResponse) *schemas.BifrostResponse {
 	if original == nil {
 		return nil
 	}
 
-	// Create a new BifrostResponse
-	result := &schemas.BifrostResponse{}
-
-	// Copy ChatResponse if it exists (this is what we're interested in for the JSON parser)
+	result := *original
 	if original.ChatResponse != nil {
 		result.ChatResponse = p.deepCopyBifrostChatResponse(original.ChatResponse)
 	}
-
-	// Deep copy ResponsesStreamResponse since we modify its Delta field
 	if original.ResponsesStreamResponse != nil {
 		result.ResponsesStreamResponse = p.deepCopyResponsesStreamResponse(original.ResponsesStreamResponse)
 	}
-
-	// Copy other response types if they exist (shallow copy since we don't modify them)
-	result.TextCompletionResponse = original.TextCompletionResponse
-	result.ResponsesResponse = original.ResponsesResponse
-	result.EmbeddingResponse = original.EmbeddingResponse
-	result.SpeechResponse = original.SpeechResponse
-	result.SpeechStreamResponse = original.SpeechStreamResponse
-	result.TranscriptionResponse = original.TranscriptionResponse
-	result.TranscriptionStreamResponse = original.TranscriptionStreamResponse
-
-	return result
+	return &result
 }
 
 // deepCopyResponsesStreamResponse returns a shallow copy of BifrostResponsesStreamResponse.
@@ -260,88 +248,40 @@ func (p *JsonParserPlugin) deepCopyResponsesStreamResponse(original *schemas.Bif
 	return &result
 }
 
-// deepCopyBifrostChatResponse creates a deep copy of BifrostChatResponse
+// deepCopyBifrostChatResponse copies BifrostChatResponse with its own Choices slice
 func (p *JsonParserPlugin) deepCopyBifrostChatResponse(original *schemas.BifrostChatResponse) *schemas.BifrostChatResponse {
 	if original == nil {
 		return nil
 	}
 
-	result := &schemas.BifrostChatResponse{
-		ID:                original.ID,
-		Created:           original.Created,
-		Model:             original.Model,
-		Object:            original.Object,
-		ServiceTier:       original.ServiceTier,
-		SystemFingerprint: original.SystemFingerprint,
-		Usage:             original.Usage,       // Shallow copy - usage shouldn't be modified
-		ExtraFields:       original.ExtraFields, // Shallow copy
-	}
-
-	// Deep copy Choices slice
+	result := *original
 	if original.Choices != nil {
 		result.Choices = make([]schemas.BifrostResponseChoice, len(original.Choices))
 		for i, choice := range original.Choices {
 			result.Choices[i] = p.deepCopyBifrostResponseChoice(choice)
 		}
 	}
-
-	return result
+	return &result
 }
 
-// deepCopyBifrostResponseChoice creates a deep copy of BifrostResponseChoice
+// deepCopyBifrostResponseChoice copies a choice with its own stream delta
 func (p *JsonParserPlugin) deepCopyBifrostResponseChoice(original schemas.BifrostResponseChoice) schemas.BifrostResponseChoice {
-	result := schemas.BifrostResponseChoice{
-		Index:        original.Index,
-		FinishReason: original.FinishReason,
-		LogProbs:     original.LogProbs,
-	}
-
-	// Deep copy ChatStreamResponseChoice if it exists (this is what we modify)
+	result := original
 	if original.ChatStreamResponseChoice != nil {
 		result.ChatStreamResponseChoice = p.deepCopyChatStreamResponseChoice(original.ChatStreamResponseChoice)
 	}
-
-	// Shallow copy other choice types since we don't modify them
-	result.ChatNonStreamResponseChoice = original.ChatNonStreamResponseChoice
-	result.TextCompletionResponseChoice = original.TextCompletionResponseChoice
-
 	return result
 }
 
-// deepCopyChatStreamResponseChoice creates a deep copy of ChatStreamResponseChoice
+// deepCopyChatStreamResponseChoice copies ChatStreamResponseChoice with its own Delta
 func (p *JsonParserPlugin) deepCopyChatStreamResponseChoice(original *schemas.ChatStreamResponseChoice) *schemas.ChatStreamResponseChoice {
 	if original == nil {
 		return nil
 	}
-
-	result := &schemas.ChatStreamResponseChoice{}
-
-	// Deep copy Delta pointer if it exists
+	result := *original
 	if original.Delta != nil {
-		result.Delta = p.deepCopyChatStreamResponseChoiceDelta(original.Delta)
+		delta := *original.Delta
+		result.Delta = &delta
 	}
-
-	return result
-}
-
-// deepCopyChatStreamResponseChoiceDelta creates a deep copy of ChatStreamResponseChoiceDelta
-func (p *JsonParserPlugin) deepCopyChatStreamResponseChoiceDelta(original *schemas.ChatStreamResponseChoiceDelta) *schemas.ChatStreamResponseChoiceDelta {
-	if original == nil {
-		return nil
-	}
-
-	result := &schemas.ChatStreamResponseChoiceDelta{
-		Role:      original.Role,
-		Reasoning: original.Reasoning, // Shallow copy
-		Refusal:   original.Refusal,   // Shallow copy
-		ToolCalls: original.ToolCalls, // Shallow copy - we don't modify tool calls
-	}
-
-	// Deep copy Content pointer if it exists (this is what we modify)
-	if original.Content != nil {
-		contentCopy := *original.Content
-		result.Content = &contentCopy
-	}
-
-	return result
+	return &result
 }

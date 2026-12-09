@@ -1,1 +1,2 @@
+- fix: chat stream chunks keep their reasoning details, annotations, extra content, content filter results, citations and other fields after passing through the plugin, whose copy of each chunk kept only a few fields [@Manoj7ar](https://github.com/Manoj7ar)
 - chore: upgraded core to v1.19.0 and framework to v1.16.0
