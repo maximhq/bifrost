@@ -37,7 +37,7 @@ func thoughtSignatureFromEncryptedContent(encryptedContent *string) []byte {
 	if encryptedContent == nil || *encryptedContent == "" {
 		return nil
 	}
-	decoded, err := base64.StdEncoding.DecodeString(*encryptedContent)
+	decoded, err := base64.StdEncoding.DecodeString(providerUtils.ReasoningTokenPayload(*encryptedContent))
 	if err != nil || len(decoded) == 0 {
 		return nil
 	}

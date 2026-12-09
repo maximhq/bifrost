@@ -1025,6 +1025,11 @@ func toGeminiInteractionsStep(msg schemas.ResponsesMessage, clientSearchName str
 		step := GeminiInteractionsItem{Type: GeminiInteractionsStepThought}
 		if msg.ResponsesReasoning != nil {
 			step.Signature = msg.ResponsesReasoning.EncryptedContent
+			if enc := step.Signature; enc != nil {
+				if payload := providerUtils.ReasoningTokenPayload(*enc); payload != *enc {
+					step.Signature = &payload // a Bifrost label: Gemini gets the token it carries
+				}
+			}
 			for _, s := range msg.ResponsesReasoning.Summary {
 				text := s.Text
 				step.Summary = append(step.Summary, GeminiInteractionsItem{Type: GeminiContentTypeText, Text: &text})

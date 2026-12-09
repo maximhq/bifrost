@@ -2,6 +2,7 @@ package bifrost
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -125,6 +127,53 @@ func TestInjectedChatStream_TextThenInjectedCallThenAnswer(t *testing.T) {
 		assert.Equal(t, "turn-1", e.resp.ID, "every chunk carries the first turn's id")
 		assert.Equal(t, i, e.resp.ExtraFields.ChunkIndex, "chunk indexes run across turns")
 	}
+}
+
+// An injected call's continuation replays the turn's reasoning, merged from the stream by
+// reasoning_details index. A Bedrock Claude turn of redacted thinking, signed thinking and
+// redacted thinking must reach the continuation as three details, each with only its own data.
+func TestInjectedChatStream_BedrockReasoningBlocksReplayApart(t *testing.T) {
+	blobA := base64.StdEncoding.EncodeToString([]byte("EqQBCkYIBxgCKkCfirstRedactedThinkingPayload+/="))
+	blobB := base64.StdEncoding.EncodeToString([]byte("Eu4CCnwIBRgCKkDsecondRedactedThinkingPayload=="))
+	const sig = "CAQSyQUKEggUEAEYAjgBQgh0aGlua2luZxIMsignature"
+	state := bedrock.NewBedrockStreamState()
+	reasoning := func(block int, delta bedrock.BedrockReasoningContentText) *schemas.BifrostChatResponse {
+		event := &bedrock.BedrockStreamEvent{ContentBlockIndex: new(block), Delta: &bedrock.BedrockContentBlockDelta{ReasoningContent: &delta}}
+		chunk, bErr, _ := event.ToBifrostChatCompletionStream(state)
+		require.Nil(t, bErr)
+		chunk.ID = "turn-1"
+		return chunk
+	}
+
+	s := newInjectedChatStream(testInjectedSet(t))
+	for _, chunk := range []*schemas.BifrostChatResponse{
+		reasoning(0, bedrock.BedrockReasoningContentText{RedactedContent: new(blobA)}),
+		reasoning(1, bedrock.BedrockReasoningContentText{Text: new("plan")}),
+		reasoning(1, bedrock.BedrockReasoningContentText{Signature: new(sig)}),
+		reasoning(2, bedrock.BedrockReasoningContentText{RedactedContent: new(blobB)}),
+	} {
+		s.onChunk(chunk, false)
+	}
+	feed(s, "turn-1",
+		chatDelta{call: callStart(0, "c1", "web_search")},
+		chatDelta{call: callArgs(0, `{"query":"paris"}`)},
+		chatDelta{finish: "tool_calls"},
+		chatDelta{noChoice: true, usage: usage(10)},
+	)
+	require.True(t, s.continues())
+
+	assistant, injected := s.endTurn()
+	require.Len(t, injected, 1)
+	require.Len(t, assistant.ReasoningDetails, 3, "each reasoning block replays as its own detail: %+v", assistant.ReasoningDetails)
+	redactedA, thinking, redactedB := assistant.ReasoningDetails[0], assistant.ReasoningDetails[1], assistant.ReasoningDetails[2]
+	assert.Equal(t, schemas.BifrostReasoningDetailsTypeEncrypted, redactedA.Type)
+	assert.Equal(t, blobA, *redactedA.Data)
+	assert.Equal(t, schemas.BifrostReasoningDetailsTypeText, thinking.Type)
+	assert.Equal(t, "plan", *thinking.Text)
+	assert.Equal(t, sig, *thinking.Signature)
+	assert.Nil(t, thinking.Data, "no redacted data merged into the thinking block")
+	assert.Equal(t, schemas.BifrostReasoningDetailsTypeEncrypted, redactedB.Type)
+	assert.Equal(t, blobB, *redactedB.Data)
 }
 
 func TestInjectedChatStream_ClientCallBeforeInjectedCallIsDropped(t *testing.T) {

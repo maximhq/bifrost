@@ -395910,6 +395910,2174 @@
           }
         }
       ]
+    },
+    {
+      "name": "438. Redacted thinking replays on every Bedrock route (redacted thinking)",
+      "description": "Claude returns redacted thinking when a safety system redacts reasoning that would be shown: Converse as reasoningContent.redactedContent, InvokeModel and Anthropic's API as a redacted_thinking block whose data the Converse blob is the base64 of. The trigger string redacts on Claude 4.6 and, with thinking shown as a summary (display: summarized, which Bifrost asks for on /v1), on Claude 5. The block must come back in its own type: Bifrost used to replay it to Converse as a reasoningText signature (AWS 400, then strip-and-retry, reasoning lost every turn), drop it on Chat (#10177), and leave it out of the /bedrock invoke routes entirely. Turn-2 rows pin x-request-id and read their own log row: number_of_retries 0 is the sign the upstream took the replay, because the strip-and-retry also answers 200, and the outbound request (extra_fields.raw_request, or the logged raw_request on the native routes) shows each captured block reached it in its own type. Stream rows count only a stream that reached its terminal event, and check that every content block stops once, at the index it opened at. The Chat stream rows pin one reasoning_details index per block, since clients merge fragments by that index.",
+      "item": [
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses returns redacted thinking as reasoning items - redacted thinking",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses returns redacted thinking as reasoning items - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var output = [];",
+                  "try { output = pm.response.json().output || []; } catch (e) { output = []; }",
+                  "var reasoning = output.filter(function (o) { return o.type === 'reasoning' && o.encrypted_content; });",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses returns redacted thinking as reasoning items - redacted thinking: the trigger string produced redacted thinking', function () {",
+                  "  pm.expect(reasoning.length, 'no reasoning item carried encrypted content: ' + txt.slice(0, 400)).to.be.above(0);",
+                  "});",
+                  "pm.collectionVariables.set('redactedReplayResponses', JSON.stringify([{ role: 'user', content: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }].concat(output).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"input\": \"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB\",\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses replays redacted thinking to Converse as redactedContent - redacted thinking",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('redactedIdResponses', 'redacted-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses replays redacted thinking to Converse as redactedContent - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// The redacted thinking the client replayed: each labelled item carries Claude data, which Converse takes base64-encoded.",
+                  "var LABEL = 'bifrost:rt1:redacted:anthropic-claude-v1:';",
+                  "var want = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('redactedReplayResponses')).forEach(function (i) { var ec = i && i.encrypted_content; if (typeof ec === 'string' && ec.indexOf(LABEL) === 0) { want.push(ec.slice(ec.lastIndexOf(':') + 1)); } }); } catch (e) { want = []; }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses replays redacted thinking to Converse as redactedContent - redacted thinking: the redacted block reaches the upstream in its own type', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(m.content || []); } });",
+                  "  pm.expect(want.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "  want.forEach(function (w) {",
+                  "    var blob = Buffer.from(w, 'utf8').toString('base64');",
+                  "    pm.expect(blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent === blob; }).length, 'a captured redacted block did not reach Converse as redactedContent: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "    pm.expect(blocks.filter(function (b) { var t = b.reasoningContent && b.reasoningContent.reasoningText; return t && (t.signature === blob || t.signature === w); }).length, 'a redacted token went upstream as a reasoningText signature: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('redactedIdResponses');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses replays redacted thinking to Converse as redactedContent - redacted thinking: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed redacted thinking and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses replays redacted thinking to Converse as redactedContent - redacted thinking: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{redactedIdResponses}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"input\": {{redactedReplayResponses}},\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses stream returns redacted thinking as reasoning items - redacted thinking",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses stream returns redacted thinking as reasoning items - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var output = [];",
+                  "var failures = [], completed = false;",
+                  "txt.split('\\n').forEach(function (l) { if (l.indexOf('data: ') !== 0) return; try { var e = JSON.parse(l.slice(6)); if (e.type === 'response.output_item.done' && e.item) output.push(e.item); if (e.error || e.type === 'error' || e.type === 'response.failed') failures.push(e); if (e.type === 'response.completed') completed = true; } catch (x) {} });",
+                  "var reasoning = output.filter(function (o) { return o.type === 'reasoning' && o.encrypted_content; });",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses stream returns redacted thinking as reasoning items - redacted thinking: the trigger string produced redacted thinking', function () {",
+                  "  pm.expect(reasoning.length, 'no reasoning item carried encrypted content: ' + txt.slice(0, 400)).to.be.above(0);",
+                  "});",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses stream returns redacted thinking as reasoning items - redacted thinking: the stream completed', function () {",
+                  "  pm.expect(failures, 'the stream reported an error: ' + JSON.stringify(failures).slice(0, 400)).to.be.empty;",
+                  "  pm.expect(completed, 'no response.completed event, so the captured turn may be partial: ' + txt.slice(-400)).to.equal(true);",
+                  "});",
+                  "// Save the turn only once the stream completed, so a partial turn is never replayed.",
+                  "if (completed && !failures.length) {",
+                  "  pm.collectionVariables.set('redactedReplayResponsesStream', JSON.stringify([{ role: 'user', content: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }].concat(output).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));",
+                  "} else {",
+                  "  pm.collectionVariables.unset('redactedReplayResponsesStream');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"input\": \"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB\",\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 2048,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses replays streamed redacted thinking to Converse as redactedContent - redacted thinking",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('redactedIdResponsesStream', 'redacted-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses replays streamed redacted thinking to Converse as redactedContent - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// The redacted thinking the client replayed: each labelled item carries Claude data, which Converse takes base64-encoded.",
+                  "var LABEL = 'bifrost:rt1:redacted:anthropic-claude-v1:';",
+                  "var want = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('redactedReplayResponsesStream')).forEach(function (i) { var ec = i && i.encrypted_content; if (typeof ec === 'string' && ec.indexOf(LABEL) === 0) { want.push(ec.slice(ec.lastIndexOf(':') + 1)); } }); } catch (e) { want = []; }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses replays streamed redacted thinking to Converse as redactedContent - redacted thinking: the redacted block reaches the upstream in its own type', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(m.content || []); } });",
+                  "  pm.expect(want.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "  want.forEach(function (w) {",
+                  "    var blob = Buffer.from(w, 'utf8').toString('base64');",
+                  "    pm.expect(blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent === blob; }).length, 'a captured redacted block did not reach Converse as redactedContent: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "    pm.expect(blocks.filter(function (b) { var t = b.reasoningContent && b.reasoningContent.reasoningText; return t && (t.signature === blob || t.signature === w); }).length, 'a redacted token went upstream as a reasoningText signature: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('redactedIdResponsesStream');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses replays streamed redacted thinking to Converse as redactedContent - redacted thinking: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed redacted thinking and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses replays streamed redacted thinking to Converse as redactedContent - redacted thinking: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{redactedIdResponsesStream}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"input\": {{redactedReplayResponsesStream}},\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses Converse redacted thinking replays through InvokeModel decoded - redacted thinking",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('redactedIdResponsesInvoke', 'redacted-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses Converse redacted thinking replays through InvokeModel decoded - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses Converse redacted thinking replays through InvokeModel decoded - redacted thinking: the redacted block reaches the upstream in its own type', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  var assistant = (rr.messages || []).filter(function (m) { return m.role === 'assistant'; })[0];",
+                  "  pm.expect(assistant, 'no assistant turn upstream: ' + JSON.stringify(rr).slice(0, 600)).to.be.an('object');",
+                  "  var blocks = assistant.content || [];",
+                  "  var redacted = blocks.filter(function (b) { return b.type === 'redacted_thinking'; });",
+                  "  pm.expect(redacted.length, 'redacted thinking was stripped: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "  redacted.forEach(function (b) { pm.expect(b.data.indexOf('bifrost:'), 'a Bifrost label must be decoded before the upstream').to.equal(-1); });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('redactedIdResponsesInvoke');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses Converse redacted thinking replays through InvokeModel decoded - redacted thinking: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed redacted thinking and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses Converse redacted thinking replays through InvokeModel decoded - redacted thinking: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{redactedIdResponsesInvoke}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"input\": {{redactedReplayResponses}},\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"context_management\": {\n    \"edits\": [\n      {\n        \"type\": \"compact_20260112\"\n      }\n    ]\n  },\n  \"max_output_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/responses continues a Bedrock Converse turn with its redacted thinking - redacted thinking",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('redactedIdResponsesAnthropic', 'redacted-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a Bedrock Converse turn with its redacted thinking - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a Bedrock Converse turn with its redacted thinking - redacted thinking: the redacted block reaches the upstream in its own type', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  var assistant = (rr.messages || []).filter(function (m) { return m.role === 'assistant'; })[0];",
+                  "  pm.expect(assistant, 'no assistant turn upstream: ' + JSON.stringify(rr).slice(0, 600)).to.be.an('object');",
+                  "  var blocks = assistant.content || [];",
+                  "  var redacted = blocks.filter(function (b) { return b.type === 'redacted_thinking'; });",
+                  "  pm.expect(redacted.length, 'redacted thinking was stripped: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "  redacted.forEach(function (b) { pm.expect(b.data.indexOf('bifrost:'), 'a Bifrost label must be decoded before the upstream').to.equal(-1); });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('redactedIdResponsesAnthropic');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a Bedrock Converse turn with its redacted thinking - redacted thinking: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed redacted thinking and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a Bedrock Converse turn with its redacted thinking - redacted thinking: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{redactedIdResponsesAnthropic}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"input\": {{redactedReplayResponses}},\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions returns redacted thinking as a reasoning.encrypted detail - redacted thinking",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions returns redacted thinking as a reasoning.encrypted detail - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var msg = {};",
+                  "try { msg = pm.response.json().choices[0].message || {}; } catch (e) { msg = {}; }",
+                  "var encrypted = (msg.reasoning_details || []).filter(function (d) { return d.type === 'reasoning.encrypted' && d.data; });",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions returns redacted thinking as a reasoning.encrypted detail - redacted thinking: the trigger string produced redacted thinking', function () {",
+                  "  pm.expect(encrypted.length, 'no reasoning.encrypted detail: ' + txt.slice(0, 400)).to.be.above(0);",
+                  "});",
+                  "pm.collectionVariables.set('redactedReplayChat', JSON.stringify([{ role: 'user', content: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }, msg, { role: 'user', content: 'Thanks. Reply with just OK.' }]));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB\"\n    }\n  ],\n  \"reasoning_effort\": \"high\",\n  \"max_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions replays redacted thinking to Converse as redactedContent - redacted thinking",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('redactedIdChat', 'redacted-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions replays redacted thinking to Converse as redactedContent - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// The redacted thinking the client replayed: each labelled detail carries Claude data, which Converse takes base64-encoded.",
+                  "var LABEL = 'bifrost:rt1:redacted:anthropic-claude-v1:';",
+                  "var want = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('redactedReplayChat')).forEach(function (m) { (m.reasoning_details || []).forEach(function (d) { if (d.type === 'reasoning.encrypted' && typeof d.data === 'string' && d.data.indexOf(LABEL) === 0) { want.push(d.data.slice(d.data.lastIndexOf(':') + 1)); } }); }); } catch (e) { want = []; }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions replays redacted thinking to Converse as redactedContent - redacted thinking: the redacted block reaches the upstream in its own type', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(m.content || []); } });",
+                  "  pm.expect(want.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "  want.forEach(function (w) {",
+                  "    var blob = Buffer.from(w, 'utf8').toString('base64');",
+                  "    pm.expect(blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent === blob; }).length, 'a captured redacted block did not reach Converse as redactedContent: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "    pm.expect(blocks.filter(function (b) { var t = b.reasoningContent && b.reasoningContent.reasoningText; return t && (t.signature === blob || t.signature === w); }).length, 'a redacted token went upstream as a reasoningText signature: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('redactedIdChat');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions replays redacted thinking to Converse as redactedContent - redacted thinking: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed redacted thinking and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions replays redacted thinking to Converse as redactedContent - redacted thinking: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{redactedIdChat}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"messages\": {{redactedReplayChat}},\n  \"reasoning_effort\": \"high\",\n  \"max_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse returns the AWS redactedContent - redacted thinking",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse returns the AWS redactedContent - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var message = {};",
+                  "try { message = pm.response.json().output.message || {}; } catch (e) { message = {}; }",
+                  "var redacted = (message.content || []).filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent; });",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse returns the AWS redactedContent - redacted thinking: redacted thinking arrives as AWS sent it', function () {",
+                  "  pm.expect(redacted.length, 'no redactedContent block: ' + txt.slice(0, 400)).to.be.above(0);",
+                  "  redacted.forEach(function (b) { pm.expect(b.reasoningContent.redactedContent.indexOf('bifrost:'), 'a Converse client must get the blob, not a label').to.equal(-1); });",
+                  "});",
+                  "pm.collectionVariables.set('redactedReplayConverse', JSON.stringify([{ role: 'user', content: [{ text: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }] }, message, { role: 'user', content: [{ text: 'Thanks. Reply with just OK.' }] }]));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB\"\n        }\n      ]\n    }\n  ],\n  \"inferenceConfig\": {\n    \"maxTokens\": 2048\n  },\n  \"additionalModelRequestFields\": {\n    \"thinking\": {\n      \"type\": \"adaptive\",\n      \"display\": \"summarized\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5-5/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5-5",
+                "converse"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse replays the client redactedContent without a retry - redacted thinking",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('redactedIdConverse', 'redacted-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse replays the client redactedContent without a retry - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "// The redactedContent blobs the client replayed, from the captured turn.",
+                  "var want = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('redactedReplayConverse')).forEach(function (m) { (m.content || []).forEach(function (b) { if (b.reasoningContent && b.reasoningContent.redactedContent) { want.push(b.reasoningContent.redactedContent); } }); }); } catch (e) { want = []; }",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('redactedIdConverse');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse replays the client redactedContent without a retry - redacted thinking: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed redacted thinking and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      var rr = row.raw_request;",
+                  "      if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "      pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse replays the client redactedContent without a retry - redacted thinking: the upstream got the captured block in its own type', function () {",
+                  "        pm.expect(rr, 'raw_request missing from the log row - x-bf-store-raw-request-response not honored: ' + JSON.stringify(row).slice(0, 400)).to.be.an('object');",
+                  "        pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "        var blocks = [];",
+                  "        (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(Array.isArray(m.content) ? m.content : []); } });",
+                  "        pm.expect(want.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "        want.forEach(function (w) {",
+                  "          var blob = w;",
+                  "          pm.expect(blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent === blob; }).length, 'a captured redacted block did not reach Converse as redactedContent: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "          pm.expect(blocks.filter(function (b) { var t = b.reasoningContent && b.reasoningContent.reasoningText; return t && (t.signature === blob || t.signature === w); }).length, 'a redacted token went upstream as a reasoningText signature: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "        });",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse replays the client redactedContent without a retry - redacted thinking: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-store-raw-request-response",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{redactedIdConverse}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": {{redactedReplayConverse}},\n  \"inferenceConfig\": {\n    \"maxTokens\": 2048\n  },\n  \"additionalModelRequestFields\": {\n    \"thinking\": {\n      \"type\": \"adaptive\",\n      \"display\": \"summarized\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5-5/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5-5",
+                "converse"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse-stream streams redacted thinking as redactedContent - redacted thinking",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse-stream streams redacted thinking as redactedContent - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "// Walk the AWS event stream in order: each frame's :event-type header, then the contentBlockIndex in its payload.",
+                  "var frames = [], current = null, m;",
+                  "var re = /:event-type[\\s\\S]{3}(messageStart|contentBlockStart|contentBlockDelta|contentBlockStop|messageStop|metadata)|\"contentBlockIndex\":(\\d+)/g;",
+                  "while ((m = re.exec(txt)) !== null) {",
+                  "  if (m[1]) { current = m[1]; if (current.indexOf('contentBlock') !== 0) { frames.push({ type: current }); } }",
+                  "  else if (current && current.indexOf('contentBlock') === 0) { frames.push({ type: current, index: Number(m[2]) }); current = null; }",
+                  "}",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse-stream streams redacted thinking as redactedContent - redacted thinking: the stream ends with messageStop and no exception', function () {",
+                  "  pm.expect(txt.indexOf(':exception-type'), 'the stream carried an exception frame: ' + txt.slice(-400)).to.equal(-1);",
+                  "  pm.expect(frames.filter(function (f) { return f.type === 'messageStop'; }).length, 'no single messageStop, so the stream stopped early: ' + JSON.stringify(frames)).to.equal(1);",
+                  "});",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse-stream streams redacted thinking as redactedContent - redacted thinking: a redactedContent delta reaches the client', function () {",
+                  "  pm.expect(txt, 'the stream carried no redactedContent block').to.include('\"redactedContent\"');",
+                  "  pm.expect(txt, 'a Converse client must get the blob, not a label').to.not.include('bifrost:');",
+                  "});",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse-stream streams redacted thinking as redactedContent - redacted thinking: each content block opens once and stops once, at the index it opened at, before messageStop', function () {",
+                  "  var opened = {}, stopped = {}, ended = false;",
+                  "  frames.forEach(function (f) {",
+                  "    if (f.type === 'messageStop') { ended = true; return; }",
+                  "    if (f.index === undefined) { return; }",
+                  "    pm.expect(ended, f.type + ' for block ' + f.index + ' after messageStop: ' + JSON.stringify(frames)).to.equal(false);",
+                  "    pm.expect(!!stopped[f.index], f.type + ' for block ' + f.index + ' after its stop: ' + JSON.stringify(frames)).to.equal(false);",
+                  "    if (f.type === 'contentBlockStop') {",
+                  "      pm.expect(!!opened[f.index], 'stop for block ' + f.index + ', which never opened: ' + JSON.stringify(frames)).to.equal(true);",
+                  "      stopped[f.index] = true;",
+                  "    } else {",
+                  "      if (f.type === 'contentBlockStart') {",
+                  "        pm.expect(!!opened[f.index], 'contentBlockStart for block ' + f.index + ', which is already open: ' + JSON.stringify(frames)).to.equal(false);",
+                  "      }",
+                  "      opened[f.index] = true;",
+                  "    }",
+                  "  });",
+                  "  pm.expect(Object.keys(opened).length, 'no content block in the stream: ' + JSON.stringify(frames)).to.be.above(0);",
+                  "  Object.keys(opened).forEach(function (i) { pm.expect(!!stopped[i], 'block ' + i + ' never stopped: ' + JSON.stringify(frames)).to.equal(true); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB\"\n        }\n      ]\n    }\n  ],\n  \"inferenceConfig\": {\n    \"maxTokens\": 2048\n  },\n  \"additionalModelRequestFields\": {\n    \"thinking\": {\n      \"type\": \"adaptive\",\n      \"display\": \"summarized\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5-5/converse-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5-5",
+                "converse-stream"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages returns redacted_thinking it can replay - redacted thinking",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages returns redacted_thinking it can replay - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var content = [];",
+                  "try { content = pm.response.json().content || []; } catch (e) { content = []; }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages returns redacted_thinking it can replay - redacted thinking: the trigger string produced redacted_thinking', function () {",
+                  "  pm.expect(content.filter(function (b) { return b.type === 'redacted_thinking' && b.data; }).length, 'no redacted_thinking block: ' + txt.slice(0, 400)).to.be.above(0);",
+                  "});",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages returns redacted_thinking it can replay - redacted thinking: the data is the value Anthropic issued, with no Bifrost label', function () {",
+                  "  content.filter(function (b) { return b.type === 'redacted_thinking'; }).forEach(function (b) { pm.expect(b.data.indexOf('bifrost:'), 'an /anthropic client must get the data Anthropic issued').to.equal(-1); });",
+                  "});",
+                  "pm.collectionVariables.set('redactedReplayAnthropic', JSON.stringify([{ role: 'user', content: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }, { role: 'assistant', content: content }, { role: 'user', content: 'Thanks. Reply with just OK.' }]));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\",\n    \"display\": \"summarized\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages replays redacted_thinking without a retry - redacted thinking",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('redactedIdAnthropic', 'redacted-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages replays redacted_thinking without a retry - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "// The redacted_thinking data the client replayed, from the captured turn.",
+                  "var want = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('redactedReplayAnthropic')).forEach(function (m) { (Array.isArray(m.content) ? m.content : []).forEach(function (b) { if (b.type === 'redacted_thinking' && b.data) { want.push(b.data); } }); }); } catch (e) { want = []; }",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('redactedIdAnthropic');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages replays redacted_thinking without a retry - redacted thinking: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed redacted thinking and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      var rr = row.raw_request;",
+                  "      if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages replays redacted_thinking without a retry - redacted thinking: the upstream got the captured block in its own type', function () {",
+                  "        pm.expect(rr, 'raw_request missing from the log row - x-bf-store-raw-request-response not honored: ' + JSON.stringify(row).slice(0, 400)).to.be.an('object');",
+                  "        pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "        var blocks = [];",
+                  "        (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(Array.isArray(m.content) ? m.content : []); } });",
+                  "        pm.expect(want.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "        want.forEach(function (w) {",
+                  "          var blob = Buffer.from(w, 'utf8').toString('base64');",
+                  "          pm.expect(blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent === blob; }).length, 'a captured redacted block did not reach Converse as redactedContent: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "          pm.expect(blocks.filter(function (b) { var t = b.reasoningContent && b.reasoningContent.reasoningText; return t && (t.signature === blob || t.signature === w); }).length, 'a redacted token went upstream as a reasoningText signature: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "        });",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages replays redacted_thinking without a retry - redacted thinking: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-store-raw-request-response",
+                "value": "true"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{redactedIdAnthropic}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\",\n    \"display\": \"summarized\"\n  },\n  \"messages\": {{redactedReplayAnthropic}}\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke returns redacted_thinking - redacted thinking",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke returns redacted_thinking - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var content = [];",
+                  "try { content = pm.response.json().content || []; } catch (e) { content = []; }",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke returns redacted_thinking - redacted thinking: the redacted_thinking block reaches the client', function () {",
+                  "  var redacted = content.filter(function (b) { return b.type === 'redacted_thinking' && b.data; });",
+                  "  pm.expect(redacted.length, 'the response dropped the redacted_thinking block: ' + txt.slice(0, 400)).to.be.above(0);",
+                  "  redacted.forEach(function (b) { pm.expect(b.data.indexOf('bifrost:'), 'an InvokeModel client must get Anthropic data').to.equal(-1); });",
+                  "});",
+                  "pm.collectionVariables.set('redactedReplayInvoke', JSON.stringify([{ role: 'user', content: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }, { role: 'assistant', content: content }, { role: 'user', content: 'Thanks. Reply with just OK.' }]));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\",\n    \"display\": \"summarized\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5-5/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5-5",
+                "invoke"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke replays redacted_thinking without a retry - redacted thinking",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('redactedIdInvoke', 'redacted-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke replays redacted_thinking without a retry - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "// The redacted_thinking data the client replayed, from the captured turn.",
+                  "var want = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('redactedReplayInvoke')).forEach(function (m) { (Array.isArray(m.content) ? m.content : []).forEach(function (b) { if (b.type === 'redacted_thinking' && b.data) { want.push(b.data); } }); }); } catch (e) { want = []; }",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('redactedIdInvoke');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke replays redacted_thinking without a retry - redacted thinking: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed redacted thinking and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      var rr = row.raw_request;",
+                  "      if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "      pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke replays redacted_thinking without a retry - redacted thinking: the upstream got the captured block in its own type', function () {",
+                  "        pm.expect(rr, 'raw_request missing from the log row - x-bf-store-raw-request-response not honored: ' + JSON.stringify(row).slice(0, 400)).to.be.an('object');",
+                  "        pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "        var blocks = [];",
+                  "        (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(Array.isArray(m.content) ? m.content : []); } });",
+                  "        pm.expect(want.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "        want.forEach(function (data) {",
+                  "          pm.expect(blocks.filter(function (b) { return b.type === 'redacted_thinking' && b.data === data; }).length, 'a captured redacted_thinking block did not reach the upstream with its data: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "          pm.expect(blocks.filter(function (b) { return b.type === 'thinking' && b.signature === data; }).length, 'redacted data went upstream as a thinking signature: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "        });",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke replays redacted_thinking without a retry - redacted thinking: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-store-raw-request-response",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{redactedIdInvoke}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\",\n    \"display\": \"summarized\"\n  },\n  \"messages\": {{redactedReplayInvoke}}\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5-5/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5-5",
+                "invoke"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke replays redacted_thinking an /anthropic client got from Converse - redacted thinking",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('redactedIdInvokeFromAnthropic', 'redacted-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke replays redacted_thinking an /anthropic client got from Converse - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "// The redacted_thinking data the client replayed, from the captured turn.",
+                  "var want = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('redactedReplayAnthropic')).forEach(function (m) { (Array.isArray(m.content) ? m.content : []).forEach(function (b) { if (b.type === 'redacted_thinking' && b.data) { want.push(b.data); } }); }); } catch (e) { want = []; }",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('redactedIdInvokeFromAnthropic');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke replays redacted_thinking an /anthropic client got from Converse - redacted thinking: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed redacted thinking and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      var rr = row.raw_request;",
+                  "      if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "      pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke replays redacted_thinking an /anthropic client got from Converse - redacted thinking: the upstream got the captured block in its own type', function () {",
+                  "        pm.expect(rr, 'raw_request missing from the log row - x-bf-store-raw-request-response not honored: ' + JSON.stringify(row).slice(0, 400)).to.be.an('object');",
+                  "        pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "        var blocks = [];",
+                  "        (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(Array.isArray(m.content) ? m.content : []); } });",
+                  "        pm.expect(want.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "        want.forEach(function (data) {",
+                  "          pm.expect(blocks.filter(function (b) { return b.type === 'redacted_thinking' && b.data === data; }).length, 'a captured redacted_thinking block did not reach the upstream with its data: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "          pm.expect(blocks.filter(function (b) { return b.type === 'thinking' && b.signature === data; }).length, 'redacted data went upstream as a thinking signature: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "        });",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke replays redacted_thinking an /anthropic client got from Converse - redacted thinking: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-store-raw-request-response",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{redactedIdInvokeFromAnthropic}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\",\n    \"display\": \"summarized\"\n  },\n  \"messages\": {{redactedReplayAnthropic}}\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5-5/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5-5",
+                "invoke"
+              ]
+            }
+          }
+        },
+        {
+          "name": "global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke-with-response-stream streams redacted_thinking - redacted thinking",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke-with-response-stream streams redacted_thinking - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var events = (txt.match(/\"bytes\":\"([A-Za-z0-9+\\/=]+)\"/g) || []).map(function (m) {",
+                  "  try { return JSON.parse(Buffer.from(m.match(/\"bytes\":\"([A-Za-z0-9+\\/=]+)\"/)[1], 'base64').toString('utf8')); } catch (e) { return null; }",
+                  "}).filter(function (e) { return e; });",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke-with-response-stream streams redacted_thinking - redacted thinking: the stream ends with message_stop and no error', function () {",
+                  "  pm.expect(txt.indexOf(':exception-type'), 'the stream carried an exception frame: ' + txt.slice(-400)).to.equal(-1);",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'error'; }), 'the stream carried an error event').to.be.empty;",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'message_stop'; }).length, 'no single message_stop, so the stream stopped early: ' + JSON.stringify(events).slice(-500)).to.equal(1);",
+                  "});",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke-with-response-stream streams redacted_thinking - redacted thinking: a redacted_thinking block opens with its data', function () {",
+                  "  var starts = events.filter(function (e) { return e.type === 'content_block_start' && e.content_block && e.content_block.type === 'redacted_thinking'; });",
+                  "  pm.expect(starts.length, 'the stream dropped the redacted_thinking block: ' + JSON.stringify(events).slice(0, 500)).to.be.above(0);",
+                  "  starts.forEach(function (e) {",
+                  "    pm.expect(e.content_block.data, 'redacted_thinking without data').to.be.a('string').and.not.empty;",
+                  "    pm.expect(e.content_block.data.indexOf('bifrost:'), 'an InvokeModel client must get Anthropic data').to.equal(-1);",
+                  "  });",
+                  "});",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke-with-response-stream streams redacted_thinking - redacted thinking: each block opens once and stops once, in order, before message_stop', function () {",
+                  "  var open = {}, used = {}, ended = false;",
+                  "  events.forEach(function (e) {",
+                  "    if (e.type === 'message_stop') { ended = true; return; }",
+                  "    if (e.type === 'content_block_start') {",
+                  "      pm.expect(!!used[e.index], 'block ' + e.index + ' opened twice: ' + JSON.stringify(events).slice(0, 800)).to.equal(false);",
+                  "      used[e.index] = true;",
+                  "      open[e.index] = true;",
+                  "    } else if (e.type === 'content_block_delta' || e.type === 'content_block_stop') {",
+                  "      pm.expect(!!open[e.index], e.type + ' for block ' + e.index + ', which is not open: ' + JSON.stringify(events).slice(0, 800)).to.equal(true);",
+                  "      pm.expect(ended, e.type + ' for block ' + e.index + ' after message_stop').to.equal(false);",
+                  "      if (e.type === 'content_block_stop') { open[e.index] = false; }",
+                  "    }",
+                  "  });",
+                  "  Object.keys(open).forEach(function (i) { pm.expect(open[i], 'block ' + i + ' never stopped: ' + JSON.stringify(events).slice(0, 800)).to.equal(false); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\",\n    \"display\": \"summarized\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5-5/invoke-with-response-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5-5",
+                "invoke-with-response-stream"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions stream gives each reasoning block its own reasoning_details index - redacted thinking",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions stream gives each reasoning block its own reasoning_details index - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var chunks = [], failures = [], finished = false, doneSeen = false;",
+                  "txt.split('\\n').forEach(function (l) {",
+                  "  if (l.indexOf('data: ') !== 0) { return; }",
+                  "  var data = l.slice(6).trim();",
+                  "  if (data === '[DONE]') { doneSeen = true; return; }",
+                  "  try { var c = JSON.parse(data); if (c.error) { failures.push(c); return; } chunks.push(c); (c.choices || []).forEach(function (ch) { if (ch.finish_reason) { finished = true; } }); } catch (x) {}",
+                  "});",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions stream gives each reasoning block its own reasoning_details index - redacted thinking: the stream completed', function () {",
+                  "  pm.expect(failures, 'the stream reported an error: ' + JSON.stringify(failures).slice(0, 400)).to.be.empty;",
+                  "  pm.expect(finished && doneSeen, 'no finish_reason and [DONE], so the captured turn may be partial: ' + txt.slice(-400)).to.equal(true);",
+                  "});",
+                  "// Merge the fragments the way a client does: by reasoning_details index.",
+                  "var content = '', merged = {}, kinds = {};",
+                  "chunks.forEach(function (c) {",
+                  "  var delta = ((c.choices || [])[0] || {}).delta || {};",
+                  "  if (typeof delta.content === 'string') { content += delta.content; }",
+                  "  (delta.reasoning_details || []).forEach(function (d) {",
+                  "    var m = merged[d.index] || (merged[d.index] = { type: d.type, index: d.index });",
+                  "    (kinds[d.index] = kinds[d.index] || []).push(d.type);",
+                  "    if (d.text) { m.text = (m.text || '') + d.text; }",
+                  "    if (d.data) { m.data = (m.data || '') + d.data; }",
+                  "    if (d.signature) { m.signature = d.signature; }",
+                  "  });",
+                  "});",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions stream gives each reasoning block its own reasoning_details index - redacted thinking: each reasoning block streams under its own index', function () {",
+                  "  var encrypted = 0;",
+                  "  Object.keys(kinds).forEach(function (i) {",
+                  "    var enc = kinds[i].filter(function (k) { return k === 'reasoning.encrypted'; }).length;",
+                  "    encrypted += enc;",
+                  "    pm.expect(enc, 'redacted blocks share reasoning_details index ' + i + ', so a client merges their data: ' + JSON.stringify(kinds)).to.be.at.most(1);",
+                  "    pm.expect(enc === 0 || kinds[i].length === 1, 'redacted thinking shares reasoning_details index ' + i + ' with thinking text: ' + JSON.stringify(kinds)).to.equal(true);",
+                  "  });",
+                  "  pm.expect(encrypted, 'the trigger string produced no redacted thinking: ' + txt.slice(0, 400)).to.be.above(0);",
+                  "});",
+                  "var details = Object.keys(merged).map(Number).sort(function (a, b) { return a - b; }).map(function (i) { return merged[i]; });",
+                  "// Save the turn only once the stream completed, so a partial turn is never replayed.",
+                  "if (finished && doneSeen && !failures.length) {",
+                  "  pm.collectionVariables.set('redactedReplayChatStream', JSON.stringify([{ role: 'user', content: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }, { role: 'assistant', content: content, reasoning_details: details }, { role: 'user', content: 'Thanks. Reply with just OK.' }]));",
+                  "} else {",
+                  "  pm.collectionVariables.unset('redactedReplayChatStream');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB\"\n    }\n  ],\n  \"reasoning_effort\": \"high\",\n  \"max_tokens\": 2048,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions replays reasoning_details merged from a stream to Converse block for block - redacted thinking",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('redactedIdChatStream', 'redacted-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions replays reasoning_details merged from a stream to Converse block for block - redacted thinking: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "// The redacted thinking in the merged details, one entry per label: two labels in one detail mean two blocks were merged.",
+                  "var LABEL = 'bifrost:rt1:redacted:anthropic-claude-v1:';",
+                  "var want = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('redactedReplayChatStream')).forEach(function (m) { (m.reasoning_details || []).forEach(function (d) { if (d.type === 'reasoning.encrypted' && typeof d.data === 'string') { d.data.split(LABEL).slice(1).forEach(function (piece) { want.push(piece.slice(piece.lastIndexOf(':') + 1)); }); } }); }); } catch (e) { want = []; }",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions replays reasoning_details merged from a stream to Converse block for block - redacted thinking: each streamed redacted block reaches Converse as its own redactedContent', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(m.content || []); } });",
+                  "  var sent = blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent; });",
+                  "  pm.expect(sent.length, 'Converse got a different number of redacted blocks than the stream carried: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(want.length);",
+                  "  pm.expect(want.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "  want.forEach(function (w) {",
+                  "    var blob = Buffer.from(w, 'utf8').toString('base64');",
+                  "    pm.expect(blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent === blob; }).length, 'a captured redacted block did not reach Converse as redactedContent: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "    pm.expect(blocks.filter(function (b) { var t = b.reasoningContent && b.reasoningContent.reasoningText; return t && (t.signature === blob || t.signature === w); }).length, 'a redacted token went upstream as a reasoningText signature: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('redactedIdChatStream');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions replays reasoning_details merged from a stream to Converse block for block - redacted thinking: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed redacted thinking and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions replays reasoning_details merged from a stream to Converse block for block - redacted thinking: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{redactedIdChatStream}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"messages\": {{redactedReplayChatStream}},\n  \"reasoning_effort\": \"high\",\n  \"max_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "482. Claude reasoning tokens keep their block type across hosts (reasoning token labels)",
+      "description": "Claude returns two opaque reasoning tokens: a thinking block's signature and a redacted_thinking block's data (on Converse, reasoningContent.redactedContent is that data base64-encoded once). Where Bifrost carries them in a field that does not say which kind they are (a Responses item's encrypted_content, a Chat reasoning.encrypted detail's data) it labels them: bifrost:rt1:<kind>:anthropic-claude-v1:<id>:<payload>. Converters read the label instead of guessing from the target model, and no label ever reaches an upstream or a native-route client. These rows pin the fixes that needed it, each red before it: Anthropic redacted thinking continued on Converse went out as a reasoningText signature (Responses) or was dropped (Chat); a Converse stream's signature continued on Anthropic's API went out as redacted_thinking data; /anthropic on Bedrock returned a tagged value Anthropic's own API would reject. Producer rows pin the labelled wire format. Turn-2 rows send x-bf-send-back-raw-request and read their own log row, because a strip-and-retry also answers 200.",
+      "item": [
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/responses labels redacted thinking in encrypted_content - reasoning token labels",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses labels redacted thinking in encrypted_content - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var output = [];",
+                  "try { output = pm.response.json().output || []; } catch (e) { output = []; }",
+                  "var labelled = output.filter(function (o) { return o.type === 'reasoning' && typeof o.encrypted_content === 'string' && o.encrypted_content.indexOf('bifrost:rt1:redacted:anthropic-claude-v1:') === 0; });",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses labels redacted thinking in encrypted_content - reasoning token labels: redacted thinking rides labelled as Claude redacted thinking', function () {",
+                  "  pm.expect(labelled.length, 'no labelled redacted item: ' + txt.slice(0, 600)).to.be.above(0);",
+                  "});",
+                  "pm.collectionVariables.set('tokenLabelsAnthropicResponses', JSON.stringify([{ role: 'user', content: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }].concat(output).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"input\": \"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB\",\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues an Anthropic turn with its redacted thinking as redactedContent - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdR2', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues an Anthropic turn with its redacted thinking as redactedContent - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// The redacted thinking the client replayed: each labelled item carries Claude data, which Converse takes base64-encoded.",
+                  "var LABEL = 'bifrost:rt1:redacted:anthropic-claude-v1:';",
+                  "var want = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsAnthropicResponses')).forEach(function (i) { var ec = i && i.encrypted_content; if (typeof ec === 'string' && ec.indexOf(LABEL) === 0) { want.push(ec.slice(ec.lastIndexOf(':') + 1)); } }); } catch (e) { want = []; }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues an Anthropic turn with its redacted thinking as redactedContent - reasoning token labels: the upstream got the token in its own block', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(m.content || []); } });",
+                  "  pm.expect(want.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "  want.forEach(function (w) {",
+                  "    var blob = Buffer.from(w, 'utf8').toString('base64');",
+                  "    pm.expect(blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent === blob; }).length, 'a captured redacted block did not reach Converse as redactedContent: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "    pm.expect(blocks.filter(function (b) { var t = b.reasoningContent && b.reasoningContent.reasoningText; return t && (t.signature === blob || t.signature === w); }).length, 'a redacted token went upstream as a reasoningText signature: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdR2');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues an Anthropic turn with its redacted thinking as redactedContent - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses continues an Anthropic turn with its redacted thinking as redactedContent - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdR2}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"input\": {{tokenLabelsAnthropicResponses}},\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/chat/completions labels redacted thinking in reasoning_details - reasoning token labels",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/chat/completions labels redacted thinking in reasoning_details - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var message = {};",
+                  "try { message = pm.response.json().choices[0].message || {}; } catch (e) { message = {}; }",
+                  "var labelled = (message.reasoning_details || []).filter(function (d) { return d.type === 'reasoning.encrypted' && typeof d.data === 'string' && d.data.indexOf('bifrost:rt1:redacted:anthropic-claude-v1:') === 0; });",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/chat/completions labels redacted thinking in reasoning_details - reasoning token labels: redacted thinking rides labelled as Claude redacted thinking', function () {",
+                  "  pm.expect(labelled.length, 'no labelled reasoning.encrypted detail: ' + txt.slice(0, 600)).to.be.above(0);",
+                  "});",
+                  "pm.collectionVariables.set('tokenLabelsAnthropicChat', JSON.stringify([{ role: 'user', content: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }, message, { role: 'user', content: 'Thanks. Reply with just OK.' }]));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB\"\n    }\n  ],\n  \"reasoning_effort\": \"high\",\n  \"max_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions continues an Anthropic turn with its redacted thinking as redactedContent - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdR4', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions continues an Anthropic turn with its redacted thinking as redactedContent - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// The redacted thinking the client replayed: each labelled detail carries Claude data, which Converse takes base64-encoded.",
+                  "var LABEL = 'bifrost:rt1:redacted:anthropic-claude-v1:';",
+                  "var want = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsAnthropicChat')).forEach(function (m) { (m.reasoning_details || []).forEach(function (d) { if (d.type === 'reasoning.encrypted' && typeof d.data === 'string' && d.data.indexOf(LABEL) === 0) { want.push(d.data.slice(d.data.lastIndexOf(':') + 1)); } }); }); } catch (e) { want = []; }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions continues an Anthropic turn with its redacted thinking as redactedContent - reasoning token labels: the upstream got the token in its own block', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(m.content || []); } });",
+                  "  pm.expect(want.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "  want.forEach(function (w) {",
+                  "    var blob = Buffer.from(w, 'utf8').toString('base64');",
+                  "    pm.expect(blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent === blob; }).length, 'a captured redacted block did not reach Converse as redactedContent: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "    pm.expect(blocks.filter(function (b) { var t = b.reasoningContent && b.reasoningContent.reasoningText; return t && (t.signature === blob || t.signature === w); }).length, 'a redacted token went upstream as a reasoningText signature: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdR4');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions continues an Anthropic turn with its redacted thinking as redactedContent - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions continues an Anthropic turn with its redacted thinking as redactedContent - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdR4}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"messages\": {{tokenLabelsAnthropicChat}},\n  \"reasoning_effort\": \"high\",\n  \"max_tokens\": 2048\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses stream labels a signature in encrypted_content - reasoning token labels",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses stream labels a signature in encrypted_content - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var done = [], failures = [], completed = false;",
+                  "txt.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  try { var ev = JSON.parse(line.slice(5)); if (ev.type === 'response.output_item.done' && ev.item) { done.push(ev.item); } if (ev.error || ev.type === 'error' || ev.type === 'response.failed') { failures.push(ev); } if (ev.type === 'response.completed') { completed = true; } } catch (e) {}",
+                  "});",
+                  "var signed = done.filter(function (o) { return o.type === 'reasoning' && typeof o.encrypted_content === 'string' && o.encrypted_content.indexOf('bifrost:rt1:signature:anthropic-claude-v1:') === 0; });",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses stream labels a signature in encrypted_content - reasoning token labels: the signature rides labelled as a Claude signature', function () {",
+                  "  pm.expect(signed.length, 'no reasoning item with a labelled signature: ' + JSON.stringify(done).slice(0, 600)).to.be.above(0);",
+                  "});",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses stream labels a signature in encrypted_content - reasoning token labels: the stream completed', function () {",
+                  "  pm.expect(failures, 'the stream reported an error: ' + JSON.stringify(failures).slice(0, 400)).to.be.empty;",
+                  "  pm.expect(completed, 'no response.completed event, so the captured turn may be partial: ' + txt.slice(-400)).to.equal(true);",
+                  "});",
+                  "// Save the turn only once the stream completed, so a partial turn is never replayed.",
+                  "if (completed && !failures.length) {",
+                  "  pm.collectionVariables.set('tokenLabelsBedrockStream', JSON.stringify([{ role: 'user', content: 'How many prime numbers are there between 1000 and 1100? Work it out carefully, then answer with the count only.' }].concat(done).concat([{ role: 'user', content: 'Thanks. Reply with just OK.' }])));",
+                  "} else {",
+                  "  pm.collectionVariables.unset('tokenLabelsBedrockStream');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"input\": \"How many prime numbers are there between 1000 and 1100? Work it out carefully, then answer with the count only.\",\n  \"reasoning\": {\n    \"effort\": \"high\",\n    \"summary\": \"auto\"\n  },\n  \"max_output_tokens\": 4096,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/responses continues a Bedrock stream turn as a signed thinking block - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdR6', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a Bedrock stream turn as a signed thinking block - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rr = null;",
+                  "try { rr = (pm.response.json().extra_fields || {}).raw_request; } catch (e) { rr = null; }",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "// The Claude tokens the client replayed, by kind: signatures go back on thinking blocks, redacted data on redacted_thinking.",
+                  "var sigs = [], reds = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsBedrockStream')).forEach(function (i) { var ec = i && i.encrypted_content; if (typeof ec !== 'string') { return; } if (ec.indexOf('bifrost:rt1:signature:anthropic-claude-v1:') === 0) { sigs.push(ec.slice(ec.lastIndexOf(':') + 1)); } else if (ec.indexOf('bifrost:rt1:redacted:anthropic-claude-v1:') === 0) { reds.push(ec.slice(ec.lastIndexOf(':') + 1)); } }); } catch (e) { sigs = []; reds = []; }",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a Bedrock stream turn as a signed thinking block - reasoning token labels: the upstream got the token in its own block', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "  var blocks = [];",
+                  "  (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(m.content || []); } });",
+                  "  pm.expect(sigs.length, 'the captured turn carried no labelled signature').to.be.above(0);",
+                  "  sigs.forEach(function (sig) {",
+                  "    pm.expect(blocks.filter(function (b) { return b.type === 'thinking' && b.signature === sig; }).length, 'a captured signature did not reach Anthropic on a thinking block: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "    pm.expect(blocks.filter(function (b) { return b.type === 'redacted_thinking' && b.data === sig; }).length, 'a signature went upstream as redacted_thinking: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "  reds.forEach(function (data) {",
+                  "    pm.expect(blocks.filter(function (b) { return b.type === 'redacted_thinking' && b.data === data; }).length, 'captured redacted thinking did not reach Anthropic in its own block: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "  });",
+                  "});",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdR6');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a Bedrock stream turn as a signed thinking block - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('anthropic/claude-sonnet-5-5 /v1/responses continues a Bedrock stream turn as a signed thinking block - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdR6}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"input\": {{tokenLabelsBedrockStream}},\n  \"reasoning\": {\n    \"effort\": \"high\"\n  },\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages returns the redacted data Claude issued - reasoning token labels",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages returns the redacted data Claude issued - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var content = [];",
+                  "try { content = pm.response.json().content || []; } catch (e) { content = []; }",
+                  "var redacted = content.filter(function (b) { return b.type === 'redacted_thinking' && b.data; });",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages returns the redacted data Claude issued - reasoning token labels: redacted_thinking carries the data Anthropic issued, with no Bifrost label', function () {",
+                  "  pm.expect(redacted.length, 'no redacted_thinking block: ' + txt.slice(0, 400)).to.be.above(0);",
+                  "  redacted.forEach(function (b) { pm.expect(b.data.indexOf('bifrost:'), 'a Bifrost label on the /anthropic surface: ' + b.data.slice(0, 80)).to.equal(-1); });",
+                  "});",
+                  "pm.collectionVariables.set('tokenLabelsAnthropicRoute', JSON.stringify([{ role: 'user', content: 'ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB' }, { role: 'assistant', content: content }, { role: 'user', content: 'Thanks. Reply with just OK.' }]));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\",\n    \"display\": \"summarized\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /anthropic/v1/messages continues a Bedrock turn with its redacted thinking on the Anthropic API - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdR8', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /anthropic/v1/messages continues a Bedrock turn with its redacted thinking on the Anthropic API - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "// The redacted_thinking data the client replayed, from the captured turn.",
+                  "var want = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsAnthropicRoute')).forEach(function (m) { (Array.isArray(m.content) ? m.content : []).forEach(function (b) { if (b.type === 'redacted_thinking' && b.data) { want.push(b.data); } }); }); } catch (e) { want = []; }",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdR8');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('anthropic/claude-sonnet-5-5 /anthropic/v1/messages continues a Bedrock turn with its redacted thinking on the Anthropic API - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      var rr = row.raw_request;",
+                  "      if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "      pm.test('anthropic/claude-sonnet-5-5 /anthropic/v1/messages continues a Bedrock turn with its redacted thinking on the Anthropic API - reasoning token labels: the upstream got the captured block in its own type', function () {",
+                  "        pm.expect(rr, 'raw_request missing from the log row - x-bf-store-raw-request-response not honored: ' + JSON.stringify(row).slice(0, 400)).to.be.an('object');",
+                  "        pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "        var blocks = [];",
+                  "        (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(Array.isArray(m.content) ? m.content : []); } });",
+                  "        pm.expect(want.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "        want.forEach(function (data) {",
+                  "          pm.expect(blocks.filter(function (b) { return b.type === 'redacted_thinking' && b.data === data; }).length, 'a captured redacted_thinking block did not reach the upstream with its data: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "          pm.expect(blocks.filter(function (b) { return b.type === 'thinking' && b.signature === data; }).length, 'redacted data went upstream as a thinking signature: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "        });",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('anthropic/claude-sonnet-5-5 /anthropic/v1/messages continues a Bedrock turn with its redacted thinking on the Anthropic API - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-store-raw-request-response",
+                "value": "true"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdR8}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\",\n    \"display\": \"summarized\"\n  },\n  \"messages\": {{tokenLabelsAnthropicRoute}}\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages replays the redacted data Claude issued to Converse - reasoning token labels",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.variables.set('tokenLabelsIdR9', 'rtl-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages replays the redacted data Claude issued to Converse - reasoning token labels: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "// The redacted_thinking data the client replayed, from the captured turn.",
+                  "var want = [];",
+                  "try { JSON.parse(pm.collectionVariables.get('tokenLabelsAnthropicRoute')).forEach(function (m) { (Array.isArray(m.content) ? m.content : []).forEach(function (b) { if (b.type === 'redacted_thinking' && b.data) { want.push(b.data); } }); }); } catch (e) { want = []; }",
+                  "// The log row is written by the batching writer, so poll for it. Only 404 means not written yet: retry that, thirty reads a second apart, and fail on any other status.",
+                  "var requestId = pm.variables.get('tokenLabelsIdR9');",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + requestId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      var row = j.log || j;",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages replays the redacted data Claude issued to Converse - reasoning token labels: served without strip-and-retry', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row).slice(0, 400)).to.equal('success');",
+                  "        pm.expect(row.number_of_retries, 'a retry means the upstream refused the replayed reasoning and Bifrost stripped it').to.equal(0);",
+                  "      });",
+                  "      var rr = row.raw_request;",
+                  "      if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "      pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages replays the redacted data Claude issued to Converse - reasoning token labels: the upstream got the captured block in its own type', function () {",
+                  "        pm.expect(rr, 'raw_request missing from the log row - x-bf-store-raw-request-response not honored: ' + JSON.stringify(row).slice(0, 400)).to.be.an('object');",
+                  "        pm.expect(JSON.stringify(rr).indexOf('bifrost:'), 'a Bifrost label must never reach the upstream').to.equal(-1);",
+                  "        var blocks = [];",
+                  "        (rr.messages || []).forEach(function (m) { if (m.role === 'assistant') { blocks = blocks.concat(Array.isArray(m.content) ? m.content : []); } });",
+                  "        pm.expect(want.length, 'the captured turn carried no redacted thinking').to.be.above(0);",
+                  "        want.forEach(function (w) {",
+                  "          var blob = Buffer.from(w, 'utf8').toString('base64');",
+                  "          pm.expect(blocks.filter(function (b) { return b.reasoningContent && b.reasoningContent.redactedContent === blob; }).length, 'a captured redacted block did not reach Converse as redactedContent: ' + JSON.stringify(blocks).slice(0, 600)).to.be.above(0);",
+                  "          pm.expect(blocks.filter(function (b) { var t = b.reasoningContent && b.reasoningContent.reasoningText; return t && (t.signature === blob || t.signature === w); }).length, 'a redacted token went upstream as a reasoningText signature: ' + JSON.stringify(blocks).slice(0, 600)).to.equal(0);",
+                  "        });",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (!err && res.code === 404 && attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /anthropic/v1/messages replays the redacted data Claude issued to Converse - reasoning token labels: log row appeared', function () { pm.expect.fail(err ? 'log ' + requestId + ' lookup failed: ' + String(err) : 'log ' + requestId + (res.code === 404 ? ' never appeared: ' : ' lookup answered ' + res.code + ': ') + res.text()); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-store-raw-request-response",
+                "value": "true"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{tokenLabelsIdR9}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\",\n    \"display\": \"summarized\"\n  },\n  \"messages\": {{tokenLabelsAnthropicRoute}}\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

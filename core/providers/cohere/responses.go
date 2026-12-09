@@ -1736,7 +1736,7 @@ func convertBifrostReasoningToCohereThinking(msg *schemas.ResponsesMessage) []Co
 	// field, so it travels as a marked thinking block -- imperfect, but strictly
 	// better than silently losing it.
 	if enc := msg.ResponsesReasoning.EncryptedContent; enc != nil && *enc != "" {
-		encryptedText := formatEncryptedReasoning(*enc)
+		encryptedText := formatEncryptedReasoning(providerUtils.ReasoningTokenPayload(*enc))
 		thinkingBlocks = append(thinkingBlocks, CohereContentBlock{
 			Type:     CohereContentBlockTypeThinking,
 			Thinking: &encryptedText,

@@ -2347,6 +2347,27 @@ func convertMessage(ctx context.Context, model string, msg schemas.ChatMessage, 
 	if msg.ChatAssistantMessage != nil && len(msg.ChatAssistantMessage.ReasoningDetails) > 0 {
 		shape := converseReasoningShape(model)
 		for _, detail := range msg.ChatAssistantMessage.ReasoningDetails {
+			// A labelled Claude token says which block it is. Redacted thinking goes back as
+			// the redactedContent block it arrived as, whatever the model's shape (#10177).
+			// A signature (a Bedrock stream's, bridged from Responses) signs an empty
+			// reasoningText for Claude; any other model gets the bare token, as before.
+			if detail.Type == schemas.BifrostReasoningDetailsTypeEncrypted && detail.Data != nil {
+				if kind, payload, ok := providerUtils.ClaudeReasoningToken(*detail.Data); ok {
+					if kind == providerUtils.ReasoningTokenKindRedacted {
+						contentBlocks = append(contentBlocks, BedrockContentBlock{
+							ReasoningContent: &BedrockReasoningContent{RedactedContent: new(providerUtils.ConverseRedactedContentFromClaudeData(payload))},
+						})
+						continue
+					}
+					if shape == schemas.BedrockReasoningShapeText && converseRequiresSignedReasoning(model) {
+						contentBlocks = append(contentBlocks, BedrockContentBlock{
+							ReasoningContent: &BedrockReasoningContent{ReasoningText: &BedrockReasoningContentText{Text: new(""), Signature: new(payload)}},
+						})
+						continue
+					}
+					detail.Data = new(payload)
+				}
+			}
 			if shape == schemas.BedrockReasoningShapeRedacted {
 				// The encrypted blob replays as redactedContent. A model that also
 				// verifies signatures (Grok) answers with signed reasoningText too, which
@@ -3661,6 +3682,62 @@ func converseReasoningShape(model string) schemas.BedrockReasoningShape {
 		fallback = schemas.BedrockReasoningShapeRedacted
 	}
 	return schemas.ResolveModelCaps(schemas.Bedrock, model).BedrockReasoningShape(fallback)
+}
+
+// converseLabelsReasoningTokens reports whether model's Converse reasoning tokens are
+// Claude's, which Bifrost labels (providerUtils.ReasoningTokenLabelPrefix) wherever it
+// carries them in a field with no block type. The reasoningText models are the ones that
+// return Claude's signature and redacted thinking; the redactedContent models (OpenAI, xAI)
+// mint their own tokens, which stay as they are.
+func converseLabelsReasoningTokens(model string) bool {
+	return model != "" && converseReasoningShape(model) == schemas.BedrockReasoningShapeText
+}
+
+// converseRedactedThinkingItemBlob returns the redactedContent blob of a reasoning item
+// that carries labelled Claude redacted thinking.
+func converseRedactedThinkingItemBlob(item *schemas.ResponsesMessage) (string, bool) {
+	if item == nil || item.Type == nil || *item.Type != schemas.ResponsesMessageTypeReasoning ||
+		item.ResponsesReasoning == nil || item.ResponsesReasoning.EncryptedContent == nil {
+		return "", false
+	}
+	kind, payload, ok := providerUtils.ClaudeReasoningToken(*item.ResponsesReasoning.EncryptedContent)
+	if !ok || kind != providerUtils.ReasoningTokenKindRedacted {
+		return "", false
+	}
+	return providerUtils.ConverseRedactedContentFromClaudeData(payload), true
+}
+
+// converseRedactedThinkingToken returns how a redactedContent blob from model is carried:
+// Claude's labelled as the redacted_thinking data it encodes, every other blob as it is.
+func converseRedactedThinkingToken(model string, blob string) string {
+	if converseLabelsReasoningTokens(model) {
+		if data, ok := providerUtils.ClaudeRedactedDataFromConverse(blob); ok {
+			return providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, data)
+		}
+	}
+	return blob
+}
+
+// converseSignatureToken returns how a reasoningText signature from model is carried in
+// a field with no block type: Claude's labelled, every other signature as it is.
+func converseSignatureToken(model string, signature string) string {
+	if converseLabelsReasoningTokens(model) {
+		return providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindSignature, signature)
+	}
+	return signature
+}
+
+// converseWireToken returns a carried token as Converse takes it: labelled Claude redacted
+// thinking as its redactedContent blob (redacted is true), a labelled signature as the bare
+// signature, and any other value as the token it carries.
+func converseWireToken(value string) (token string, redacted bool) {
+	if kind, payload, ok := providerUtils.ClaudeReasoningToken(value); ok {
+		if kind == providerUtils.ReasoningTokenKindRedacted {
+			return providerUtils.ConverseRedactedContentFromClaudeData(payload), true
+		}
+		return payload, false
+	}
+	return providerUtils.ReasoningTokenPayload(value), false
 }
 
 // converseRequiresSignedReasoning reports whether the model verifies reasoning

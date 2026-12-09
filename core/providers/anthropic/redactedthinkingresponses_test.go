@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -91,8 +92,10 @@ func findReasoningItemsWithEncryptedContent(responses []*schemas.BifrostResponse
 func TestToBifrostResponsesStream_RedactedThinkingLifecycle(t *testing.T) {
 	t.Parallel()
 
-	const encrypted = "EmwKAhgBEgy3vaFTgeKrzXhpwEr_TEST_PAYLOAD"
-	responses := driveResponsesStream(t, redactedThinkingLifecycle(encrypted))
+	const data = "EmwKAhgBEgy3vaFTgeKrzXhpwEr_TEST_PAYLOAD"
+	responses := driveResponsesStream(t, redactedThinkingLifecycle(data))
+	// encrypted_content carries Claude's data labelled as redacted thinking.
+	encrypted := providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, data)
 
 	// output_item.added carries the reasoning item with the encrypted payload
 	added := findReasoningItemsWithEncryptedContent(responses, schemas.ResponsesStreamResponseTypeOutputItemAdded)
@@ -300,8 +303,8 @@ func TestToBifrostResponsesStream_MixedRedactedAndVisibleThinking(t *testing.T) 
 	if len(encryptedAdded) != 1 {
 		t.Fatalf("want exactly 1 added reasoning item with encrypted content, got %d", len(encryptedAdded))
 	}
-	if got := *encryptedAdded[0].ResponsesReasoning.EncryptedContent; got != encrypted {
-		t.Errorf("encrypted content = %q, want %q", got, encrypted)
+	if got, want := *encryptedAdded[0].ResponsesReasoning.EncryptedContent, providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, encrypted); got != want {
+		t.Errorf("encrypted content = %q, want %q", got, want)
 	}
 
 	// The visible thinking block still produces its own reasoning item, without the payload.
@@ -671,6 +674,211 @@ func BenchmarkHoldTrailingSignature(b *testing.B) {
 					state.holdTrailingSignature(done)
 				}
 				state.holdTrailingSignature(end)
+			}
+		})
+	}
+}
+
+// Claude tokens travel labelled in encrypted_content (see
+// providerUtils.ReasoningTokenLabelPrefix). A request to Anthropic's API, InvokeModel,
+// Vertex or Azure gets each as the block it came from, with Claude's own value; the
+// /anthropic response gives a client Claude's own value too, and the next turn labels it
+// again. Unlabelled values, from histories older than labels, go out byte for byte.
+func TestClaudeTokenLabelsOnAnthropicRequests(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	data := "EtADCnwIFBgCKkDredactedThinkingPayload+/="
+	signature := "CAQSyQUKEggUEAEYAjgBQgh0aGlua2luZxIMsignature"
+	redacted := providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, data)
+	signed := providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindSignature, signature)
+	user := func(text string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: new(text)}}
+	}
+	reasoning := func(encrypted string, summary ...string) schemas.ResponsesMessage {
+		entries := []schemas.ResponsesReasoningSummary{}
+		for _, text := range summary {
+			entries = append(entries, schemas.ResponsesReasoningSummary{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: text})
+		}
+		return schemas.ResponsesMessage{ID: new("rs_1"), Type: new(schemas.ResponsesMessageTypeReasoning),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: entries, EncryptedContent: &encrypted}}
+	}
+	answer := schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesOutputMessageContentTypeText, Text: new("Hi")},
+		}}}
+
+	for name, tc := range map[string]struct {
+		item schemas.ResponsesMessage
+		want string
+	}{
+		"labelled redacted data":             {reasoning(redacted), `[{"type":"redacted_thinking","data":"` + data + `"},{"type":"text","text":"Hi"}]`},
+		"labelled signature signs a summary": {reasoning(signed, "plan"), `[{"type":"thinking","thinking":"plan","signature":"` + signature + `"},{"type":"text","text":"Hi"}]`},
+		"labelled signature with no summary": {reasoning(signed), `[{"type":"thinking","thinking":"","signature":"` + signature + `"},{"type":"text","text":"Hi"}]`},
+		"unlabelled data is untouched":       {reasoning(data), `[{"type":"redacted_thinking","data":"` + data + `"},{"type":"text","text":"Hi"}]`},
+		"another provider's token untouched": {reasoning("gAAAAABo_openai_token"), `[{"type":"redacted_thinking","data":"gAAAAABo_openai_token"},{"type":"text","text":"Hi"}]`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+				Provider: schemas.Anthropic, Model: "claude-sonnet-4-6",
+				Input:  []schemas.ResponsesMessage{user("hi"), tc.item, answer, user("again")},
+				Params: &schemas.ResponsesParameters{MaxOutputTokens: new(2048), Reasoning: &schemas.ResponsesParametersReasoning{Effort: new("high")}},
+			})
+			if err != nil {
+				t.Fatalf("ToAnthropicResponsesRequest: %v", err)
+			}
+			raw, _ := json.Marshal(out.Messages[1].Content.ContentBlocks)
+			if string(raw) != tc.want {
+				t.Fatalf("assistant turn = %s, want %s", raw, tc.want)
+			}
+		})
+	}
+
+	for _, model := range []string{"bedrock/global.anthropic.claude-sonnet-5-5", "claude-sonnet-5-5"} {
+		t.Run("the /anthropic response gives Claude's data and the next turn labels it again: "+model, func(t *testing.T) {
+			resp := ToAnthropicResponsesResponse(ctx, &schemas.BifrostResponsesResponse{
+				Output: []schemas.ResponsesMessage{reasoning(redacted), answer},
+			})
+			if len(resp.Content) == 0 || resp.Content[0].Type != AnthropicContentBlockTypeRedactedThinking || resp.Content[0].Data == nil || *resp.Content[0].Data != data {
+				raw, _ := json.Marshal(resp.Content)
+				t.Fatalf("content = %s, want redacted_thinking data %q", raw, data)
+			}
+
+			// The client sends the block back unchanged.
+			next := &AnthropicMessageRequest{
+				Model:     model,
+				MaxTokens: 2048,
+				Messages: []AnthropicMessage{
+					{Role: AnthropicMessageRoleUser, Content: AnthropicContent{ContentStr: new("hi")}},
+					{Role: AnthropicMessageRoleAssistant, Content: AnthropicContent{ContentBlocks: resp.Content}},
+					{Role: AnthropicMessageRoleUser, Content: AnthropicContent{ContentStr: new("again")}},
+				},
+			}
+			breq := next.ToBifrostResponsesRequest(ctx)
+			for _, msg := range breq.Input {
+				if msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeReasoning {
+					if msg.ResponsesReasoning == nil || msg.ResponsesReasoning.EncryptedContent == nil || *msg.ResponsesReasoning.EncryptedContent != redacted {
+						raw, _ := json.Marshal(msg)
+						t.Fatalf("replayed reasoning item = %s, want encrypted_content %q", raw, redacted)
+					}
+					return
+				}
+			}
+			t.Fatal("the replayed redacted_thinking block was lost")
+		})
+	}
+}
+
+// BenchmarkClaudeRedactedThinkingRoundTrip measures an Anthropic turn converted for /v1/responses
+// and /v1/chat/completions and built back into the next Anthropic request, and the same turn
+// streamed: one signed thinking block, and the same turn with two redacted thinking blocks.
+// Inputs are wire shapes, so the same benchmark runs on a gateway without labels.
+func BenchmarkClaudeRedactedThinkingRoundTrip(b *testing.B) {
+	const model = "claude-sonnet-5-5"
+	const sig = "CAQSyQUKEggUEAEYAjgBQgh0aGlua2luZxIMsignature"
+	const dataA, dataB = "EqQBCkYIBxgCKkCfirstRedactedThinkingPayload+/=", "Eu4CCnwIBRgCKkDsecondRedactedThinkingPayload=="
+	thinking := `{"type":"thinking","thinking":"plan","signature":"` + sig + `"}`
+	thinkingStream := func(index string) []string {
+		return []string{
+			`{"type":"content_block_start","index":` + index + `,"content_block":{"type":"thinking","thinking":""}}`,
+			`{"type":"content_block_delta","index":` + index + `,"delta":{"type":"thinking_delta","thinking":"plan"}}`,
+			`{"type":"content_block_delta","index":` + index + `,"delta":{"type":"signature_delta","signature":"` + sig + `"}}`,
+			`{"type":"content_block_stop","index":` + index + `}`,
+		}
+	}
+	redactedStream := func(index, data string) []string {
+		return []string{
+			`{"type":"content_block_start","index":` + index + `,"content_block":{"type":"redacted_thinking","data":"` + data + `"}}`,
+			`{"type":"content_block_stop","index":` + index + `}`,
+		}
+	}
+	textStream := func(index string) []string {
+		return []string{
+			`{"type":"content_block_start","index":` + index + `,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":` + index + `,"delta":{"type":"text_delta","text":"Hi"}}`,
+			`{"type":"content_block_stop","index":` + index + `}`,
+		}
+	}
+	start := `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}`
+	end := []string{`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`, `{"type":"message_stop"}`}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	user := func(text string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: new(text)}}
+	}
+	chatUser := func(text string) schemas.ChatMessage {
+		return schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new(text)}}
+	}
+	for _, turn := range []struct {
+		name   string
+		blocks string
+		stream []string
+	}{
+		{"thinking", thinking + `,{"type":"text","text":"Hi"}`,
+			append(append(append([]string{start}, thinkingStream("0")...), textStream("1")...), end...)},
+		{"with redacted", `{"type":"redacted_thinking","data":"` + dataA + `"},` + thinking + `,{"type":"redacted_thinking","data":"` + dataB + `"},{"type":"text","text":"Hi"}`,
+			append(append(append(append(append([]string{start}, redactedStream("0", dataA)...), thinkingStream("1")...), redactedStream("2", dataB)...), textStream("3")...), end...)},
+	} {
+		var reply AnthropicMessageResponse
+		if err := json.Unmarshal([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[`+turn.blocks+`],`+
+			`"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":20}}`), &reply); err != nil {
+			b.Fatal(err)
+		}
+		var stream []*AnthropicStreamEvent
+		for _, line := range turn.stream {
+			var event AnthropicStreamEvent
+			if err := json.Unmarshal([]byte(line), &event); err != nil {
+				b.Fatal(err)
+			}
+			stream = append(stream, &event)
+		}
+		b.Run(turn.name+"/reply to responses and back", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				resp := reply.ToBifrostResponsesResponse(ctx)
+				input := append(append([]schemas.ResponsesMessage{user("q")}, resp.Output...), user("next"))
+				req := &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: model, Input: input,
+					Params: &schemas.ResponsesParameters{MaxOutputTokens: new(1024)}}
+				if _, err := ToAnthropicResponsesRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(turn.name+"/reply to chat and back", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				resp := reply.ToBifrostChatResponse(ctx)
+				req := &schemas.BifrostChatRequest{Provider: schemas.Anthropic, Model: model,
+					Input:  []schemas.ChatMessage{chatUser("q"), *resp.Choices[0].Message, chatUser("next")},
+					Params: &schemas.ChatParameters{MaxCompletionTokens: new(1024)}}
+				if _, err := ToAnthropicChatRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(turn.name+"/stream to responses", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				state := AcquireAnthropicResponsesStreamState()
+				seq := 0
+				for _, event := range stream {
+					events, bErr, _ := event.ToBifrostResponsesStream(ctx, seq, state)
+					if bErr != nil {
+						b.Fatal(bErr.Error.Message)
+					}
+					seq += len(events)
+				}
+				ReleaseAnthropicResponsesStreamState(state)
+			}
+		})
+		b.Run(turn.name+"/stream to chat", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				state := NewAnthropicStreamState()
+				for _, event := range stream {
+					if _, bErr, _ := event.ToBifrostChatCompletionStream(ctx, "", state); bErr != nil {
+						b.Fatal(bErr.Error.Message)
+					}
+				}
 			}
 		})
 	}

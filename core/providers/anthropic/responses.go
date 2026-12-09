@@ -605,6 +605,14 @@ func reasoningPayloadAndSummary(item *schemas.ResponsesMessage) (string, bool) {
 	encrypted := ""
 	if item.ResponsesReasoning.EncryptedContent != nil {
 		encrypted = *item.ResponsesReasoning.EncryptedContent
+		if kind, payload, ok := providerUtils.ClaudeReasoningToken(encrypted); ok {
+			if kind != providerUtils.ReasoningTokenKindRedacted {
+				// A Claude signature (a Bedrock stream carries it here) belongs to the
+				// item's thinking block, whose signature_delta delivers it: no payload.
+				return "", len(item.ResponsesReasoning.Summary) > 0
+			}
+			encrypted = payload
+		}
 	}
 	return encrypted, len(item.ResponsesReasoning.Summary) > 0
 }
@@ -2329,7 +2337,7 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 					Role: &role,
 					ResponsesReasoning: &schemas.ResponsesReasoning{
 						Summary:          []schemas.ResponsesReasoningSummary{},
-						EncryptedContent: chunk.ContentBlock.Data,
+						EncryptedContent: new(providerUtils.LabelClaudeRedactedData(*chunk.ContentBlock.Data)),
 					},
 				}
 
@@ -7414,6 +7422,8 @@ func convertAnthropicContentBlocksToResponsesMessagesGrouped(contentBlocks []Ant
 					id = extractedID
 					recoveredID = extractedID
 					encryptedContent = rest
+				} else {
+					encryptedContent = providerUtils.LabelClaudeRedactedData(encryptedContent)
 				}
 				if recoveredID != nil {
 					if idx, found := reasoningIndexByID[*recoveredID]; found {
@@ -8254,6 +8264,8 @@ func convertAnthropicContentBlocksToResponsesMessagesOrdered(ctx *schemas.Bifros
 				if id, rest, ok := providerUtils.ExtractReasoningItemID(*block.Data); ok {
 					extractedID = id
 					encryptedContent = rest
+				} else {
+					encryptedContent = providerUtils.LabelClaudeRedactedData(encryptedContent)
 				}
 				if extractedID != nil && reasoningItemID != nil && *extractedID == *reasoningItemID {
 					// Same OpenAI reasoning item as the buffered thinking blocks --
@@ -8903,6 +8915,25 @@ func convertBifrostReasoningToAnthropicThinking(ctx *schemas.BifrostContext, msg
 			}
 		}
 	}
+	// A labelled Claude token says which block it belongs to (see
+	// providerUtils.ReasoningTokenLabelPrefix): a signature signs the item's thinking, and
+	// redacted data is a redacted_thinking block of its own. Both go out as Claude's own
+	// value, to an upstream and to an /anthropic client alike.
+	if msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil {
+		if kind, payload, ok := providerUtils.ClaudeReasoningToken(*msg.ResponsesReasoning.EncryptedContent); ok {
+			if kind == providerUtils.ReasoningTokenKindRedacted {
+				return append(thinkingBlocks, AnthropicContentBlock{Type: AnthropicContentBlockTypeRedactedThinking, Data: new(payload)})
+			}
+			if emittedFromContentBlocks {
+				return thinkingBlocks
+			}
+			return append(thinkingBlocks, AnthropicContentBlock{
+				Type:      AnthropicContentBlockTypeThinking,
+				Thinking:  new(joinReasoningSummary(msg.ResponsesReasoning.Summary)),
+				Signature: new(payload),
+			})
+		}
+	}
 	if !emittedFromContentBlocks && msg.ResponsesReasoning != nil {
 		// Redacted-only reasoning items carry an EMPTY (non-nil) summary list next
 		// to encrypted_content, in both the streaming and non-streaming converters,
@@ -8942,6 +8973,26 @@ func convertBifrostReasoningToAnthropicThinking(ctx *schemas.BifrostContext, msg
 	}
 
 	return thinkingBlocks
+}
+
+// joinReasoningSummary is the text of a reasoning item's summary entries, the thinking a
+// signature on that item signs. Claude restores the reasoning from the signature, so this
+// text is what the client was shown, kept for its record.
+func joinReasoningSummary(summary []schemas.ResponsesReasoningSummary) string {
+	switch len(summary) {
+	case 0:
+		return ""
+	case 1:
+		return summary[0].Text
+	}
+	var b strings.Builder
+	for i, entry := range summary {
+		if i > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(entry.Text)
+	}
+	return b.String()
 }
 
 // convertBifrostFunctionCallToAnthropicToolUse converts a Bifrost function call to Anthropic tool use

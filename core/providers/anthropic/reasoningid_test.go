@@ -103,7 +103,8 @@ func TestConvertAnthropicContentBlocks_ThinkingRecoversEmbeddedID(t *testing.T) 
 // TestConvertAnthropicContentBlocks_GenuineSignatureFallsBackToRandomID is the
 // safety-net case: a plain, unmarked signature/data value -- exactly what a
 // genuine Anthropic-native thinking/redacted_thinking block looks like -- must
-// keep falling back to a fresh random id, and must never have its bytes altered.
+// keep falling back to a fresh random id, and must never have its bytes altered: it is
+// carried labelled as Claude's redacted thinking, its payload byte for byte.
 // This must pass both before and after the fix.
 func TestConvertAnthropicContentBlocks_GenuineSignatureFallsBackToRandomID(t *testing.T) {
 	const genuineData = "EqoBCkYIARgCKkCVn3G8_a_real_anthropic_redacted_thinking_payload"
@@ -119,8 +120,8 @@ func TestConvertAnthropicContentBlocks_GenuineSignatureFallsBackToRandomID(t *te
 	if msg.ID == nil || !hasPrefix(*msg.ID, "rs_") {
 		t.Errorf("fallback id = %v, want a fresh rs_-prefixed random id", msg.ID)
 	}
-	if msg.ResponsesReasoning == nil || msg.ResponsesReasoning.EncryptedContent == nil || *msg.ResponsesReasoning.EncryptedContent != genuineData {
-		t.Errorf("genuine data must pass through byte-for-byte unchanged, got %v", msg.ResponsesReasoning)
+	if want := providerUtils.LabelClaudeReasoningToken(providerUtils.ReasoningTokenKindRedacted, genuineData); msg.ResponsesReasoning == nil || msg.ResponsesReasoning.EncryptedContent == nil || *msg.ResponsesReasoning.EncryptedContent != want {
+		t.Errorf("genuine data must pass through byte-for-byte, labelled as Claude's redacted thinking, got %v", msg.ResponsesReasoning)
 	}
 }
 
@@ -437,7 +438,7 @@ func TestToBifrostResponsesRequestBareClaudeKeepsRedactedThinkingOrder(t *testin
 		switch *m.Type {
 		case schemas.ResponsesMessageTypeReasoning:
 			if m.ResponsesReasoning != nil && m.ResponsesReasoning.EncryptedContent != nil {
-				got = append(got, "redacted:"+*m.ResponsesReasoning.EncryptedContent)
+				got = append(got, "redacted:"+providerUtils.ReasoningTokenPayload(*m.ResponsesReasoning.EncryptedContent))
 			} else {
 				got = append(got, "thinking:"+*m.Content.ContentBlocks[0].Signature)
 			}
