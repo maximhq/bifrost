@@ -321136,7 +321136,7 @@
     },
     {
       "name": "448. CloudWise MaaS provider (cloudwise provider)",
-      "description": "CloudWise MaaS is reached through its OpenAI-compatible API for chat completions. Text completions, speech and transcription are not served, so there are no cases for them. Responses requests are served through chat completions, which these cases exercise indirectly. These cases pin that a plain chat call and a chat stream come back in OpenAI shape from the cloudwise provider.",
+      "description": "CloudWise MaaS is reached through its OpenAI-compatible API for chat completions. Text completions, speech and transcription are not served, so there are no cases for them. Responses requests are served through chat completions: the non-streaming path converts the chat answer back to Responses shape, and the streaming path falls back to the chat stream. These cases pin the plain chat call, the chat stream, and both Responses conversions.",
       "item": [
         {
           "name": "/v1/chat/completions - answer through the CloudWise chat API - cloudwise/glm-5.3",
@@ -321221,6 +321221,106 @@
                 "v1",
                 "chat",
                 "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - Responses to chat conversion - cloudwise/glm-5.3",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses served by cloudwise', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.object, 'not a responses object: ' + pm.response.text().slice(0, 500)).to.eql('response');",
+                  "  pm.expect(Array.isArray(j.output), 'output is not an array').to.equal(true);",
+                  "});",
+                  "pm.test('converted chat answer reaches output_text', function () {",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.output_text, 'empty output_text: ' + pm.response.text().slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  var msg = (j.output || []).find(function (o) { return o.type === 'message'; });",
+                  "  pm.expect(msg, 'expected a message item in output').to.exist;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"cloudwise/glm-5.3\",\n  \"input\": \"What is 17 * 23? Answer with just the number.\",\n  \"max_output_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses stream - Responses-to-chat streaming fallback - cloudwise/glm-5.3",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('stream opens', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  pm.expect(pm.response.text(), 'no SSE data lines').to.include('data:');",
+                  "});",
+                  "pm.test('Responses stream emits created and completed', function () {",
+                  "  var types = {};",
+                  "  pm.response.text().split(/\\r?\\n/).forEach(function (line) {",
+                  "    var p = line.trim();",
+                  "    if (p.indexOf('data:') !== 0) { return; }",
+                  "    p = p.slice(5).trim();",
+                  "    if (p === '[DONE]') { return; }",
+                  "    try { var j = JSON.parse(p); if (j.type) { types[j.type] = (types[j.type] || 0) + 1; } } catch (e) {}",
+                  "  });",
+                  "  pm.expect(types['response.created'], 'expected response.created').to.not.be.undefined;",
+                  "  pm.expect(types['response.completed'], 'expected response.completed').to.not.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"cloudwise/glm-5.3\",\n  \"input\": \"Say hello in one short sentence.\",\n  \"max_output_tokens\": 64,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
               ]
             }
           }
