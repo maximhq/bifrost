@@ -391310,6 +391310,212 @@
           }
         }
       ]
+    },
+    {
+      "name": "450. Anthropic nullable arrays keep items inside their anyOf branch (nullable type keywords) (#9712 / PR #10946)",
+      "description": "A JSON Schema type list such as {\"type\": [\"array\", \"null\"], \"items\": {...}} is split into anyOf branches for Anthropic. Before the fix only type and enum moved into the branches, so items (and every other type-specific keyword) stayed beside anyOf and Anthropic returned 400 \"For 'anyOf', 'items' is not supported\". The schema is valid as sent, so the 400 came from the rewrite. Case 1 pins Chat Completions response_format, which goes through NormalizeSchemaForAnthropicRaw. Case 2 pins Responses text.format, which goes through normalizeSchemaForAnthropic. Both assert the outbound output_config.format.schema carries items in the array branch. Case 3 pins the route the issue was reported on: output_config.format on /anthropic/v1/messages. Every case is red before the fix (HTTP 400) and green after.",
+      "item": [
+        {
+          "name": "450.1 anthropic/claude-haiku-4-5 /v1/chat/completions response_format nullable array (nullable type keywords) - #9712",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_tokens\": 128,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Return ids a and b.\"\n    }\n  ],\n  \"response_format\": {\n    \"type\": \"json_schema\",\n    \"json_schema\": {\n      \"name\": \"Ids\",\n      \"strict\": true,\n      \"schema\": {\n        \"type\": \"object\",\n        \"additionalProperties\": false,\n        \"required\": [\n          \"ids\"\n        ],\n        \"properties\": {\n          \"ids\": {\n            \"type\": [\n              \"array\",\n              \"null\"\n            ],\n            \"items\": {\n              \"type\": \"string\"\n            }\n          }\n        }\n      }\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var name = '450.1';",
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(name + ' the nullable array schema is accepted upstream', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.eql(200);",
+                  "  pm.expect(raw, 'Anthropic rejected a keyword beside anyOf: ' + raw.slice(0, 500)).to.not.include('is not supported');",
+                  "});",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
+                  "function checkIds(node, where) {",
+                  "  pm.expect(node, 'ids missing from the outbound schema (' + where + ')').to.be.an('object');",
+                  "  pm.expect(node, 'items left beside anyOf (' + where + '): ' + JSON.stringify(node)).to.not.have.property('items');",
+                  "  var arr = (node.anyOf || []).filter(function (b) { return b && b.type === 'array'; })[0];",
+                  "  pm.expect(arr, 'no array branch in anyOf (' + where + '): ' + JSON.stringify(node)).to.be.an('object');",
+                  "  pm.expect(arr.items, 'items not moved into the array branch (' + where + '): ' + JSON.stringify(node)).to.eql({ type: 'string' });",
+                  "}",
+                  "function checkContent(txt) {",
+                  "  var o; try { o = JSON.parse(txt); } catch (e) { pm.expect.fail(name + ' content was not JSON: ' + String(txt).slice(0, 300)); return; }",
+                  "  pm.expect(o, 'content: ' + txt).to.have.property('ids');",
+                  "  pm.expect(o.ids === null || Array.isArray(o.ids), 'ids is neither an array nor null: ' + txt).to.be.true;",
+                  "}",
+                  "var rr = (j.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test(name + ' items reaches Anthropic inside the array branch of anyOf', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + raw.slice(0, 300)).to.be.an('object');",
+                  "  var s = ((rr.output_config || {}).format || {}).schema || {};",
+                  "  checkIds((s.properties || {}).ids, 'output_config.format.schema');",
+                  "});",
+                  "pm.test(name + ' the reply follows the schema', function () {",
+                  "  checkContent(((((j.choices || [])[0] || {}).message) || {}).content || '');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "450.2 anthropic/claude-haiku-4-5 /v1/responses text.format nullable array (nullable type keywords) - #9712",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_output_tokens\": 128,\n  \"input\": \"Return ids a and b.\",\n  \"text\": {\n    \"format\": {\n      \"type\": \"json_schema\",\n      \"name\": \"Ids\",\n      \"strict\": true,\n      \"schema\": {\n        \"type\": \"object\",\n        \"additionalProperties\": false,\n        \"required\": [\n          \"ids\"\n        ],\n        \"properties\": {\n          \"ids\": {\n            \"type\": [\n              \"array\",\n              \"null\"\n            ],\n            \"items\": {\n              \"type\": \"string\"\n            }\n          }\n        }\n      }\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var name = '450.2';",
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(name + ' the nullable array schema is accepted upstream', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.eql(200);",
+                  "  pm.expect(raw, 'Anthropic rejected a keyword beside anyOf: ' + raw.slice(0, 500)).to.not.include('is not supported');",
+                  "});",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
+                  "function checkIds(node, where) {",
+                  "  pm.expect(node, 'ids missing from the outbound schema (' + where + ')').to.be.an('object');",
+                  "  pm.expect(node, 'items left beside anyOf (' + where + '): ' + JSON.stringify(node)).to.not.have.property('items');",
+                  "  var arr = (node.anyOf || []).filter(function (b) { return b && b.type === 'array'; })[0];",
+                  "  pm.expect(arr, 'no array branch in anyOf (' + where + '): ' + JSON.stringify(node)).to.be.an('object');",
+                  "  pm.expect(arr.items, 'items not moved into the array branch (' + where + '): ' + JSON.stringify(node)).to.eql({ type: 'string' });",
+                  "}",
+                  "function checkContent(txt) {",
+                  "  var o; try { o = JSON.parse(txt); } catch (e) { pm.expect.fail(name + ' content was not JSON: ' + String(txt).slice(0, 300)); return; }",
+                  "  pm.expect(o, 'content: ' + txt).to.have.property('ids');",
+                  "  pm.expect(o.ids === null || Array.isArray(o.ids), 'ids is neither an array nor null: ' + txt).to.be.true;",
+                  "}",
+                  "var rr = (j.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test(name + ' items reaches Anthropic inside the array branch of anyOf', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + raw.slice(0, 300)).to.be.an('object');",
+                  "  var s = ((rr.output_config || {}).format || {}).schema || {};",
+                  "  checkIds((s.properties || {}).ids, 'output_config.format.schema');",
+                  "});",
+                  "var txt = j.output_text || '';",
+                  "if (!txt) { (j.output || []).forEach(function (o) {",
+                  "  if (!o || o.type !== 'message') { return; } (o.content || []).forEach(function (c) { if (c && c.type === 'output_text' && c.text) { txt += c.text; } }); }); }",
+                  "pm.test(name + ' the reply follows the schema', function () { checkContent(txt); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "450.3 anthropic/claude-haiku-4-5 /anthropic/v1/messages output_config.format nullable array (nullable type keywords) - #9712",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_tokens\": 128,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Return ids a and b.\"\n    }\n  ],\n  \"output_config\": {\n    \"format\": {\n      \"type\": \"json_schema\",\n      \"schema\": {\n        \"type\": \"object\",\n        \"additionalProperties\": false,\n        \"required\": [\n          \"ids\"\n        ],\n        \"properties\": {\n          \"ids\": {\n            \"type\": [\n              \"array\",\n              \"null\"\n            ],\n            \"items\": {\n              \"type\": \"string\"\n            }\n          }\n        }\n      }\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var name = '450.3';",
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(name + ' the nullable array schema is accepted upstream', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.eql(200);",
+                  "  pm.expect(raw, 'Anthropic rejected a keyword beside anyOf: ' + raw.slice(0, 500)).to.not.include('is not supported');",
+                  "});",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
+                  "function checkContent(txt) {",
+                  "  var o; try { o = JSON.parse(txt); } catch (e) { pm.expect.fail(name + ' content was not JSON: ' + String(txt).slice(0, 300)); return; }",
+                  "  pm.expect(o, 'content: ' + txt).to.have.property('ids');",
+                  "  pm.expect(o.ids === null || Array.isArray(o.ids), 'ids is neither an array nor null: ' + txt).to.be.true;",
+                  "}",
+                  "var txt = '';",
+                  "(j.content || []).forEach(function (c) { if (c && c.type === 'text' && c.text) { txt += c.text; } });",
+                  "pm.test(name + ' the reply follows the schema', function () { checkContent(txt); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
