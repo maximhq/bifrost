@@ -284,7 +284,7 @@
 		"enableLogsHelp": "将请求和响应（包括中继调用）记录到 SQL 数据库。这可能增加 40-60mb 的系统内存开销。",
 		"requiresStore": "需要在 config.json 中配置并启用日志存储。",
 		"disableContentLogging": "禁用内容日志",
-		"disableContentLoggingHelp": "适用于 LLM、MCP、代理和中继日志。启用后，仅记录用量元数据（延迟、费用、token 数、状态、路由 ID 等）。请求/响应内容（消息、参数、工具调用和任何原始提供商字节）都会从日志记录中丢弃，即使启用了 <code0>store_raw_request_response</code0> 也是如此。通过 <code1>send_back_raw_*</code1> 将原始字节发送回调用方不受影响。代理协议正文遵循此设置；上游原始捕获还需要在代理网关设置中启用“捕获原始请求和响应”。",
+		"disableContentLoggingHelp": "适用于 LLM、MCP、代理和中继日志。启用后，仅记录用量元数据（延迟、费用、token 数、状态、路由 ID 等）。请求/响应内容（消息、参数、工具调用和任何原始提供商字节）都会从日志记录中丢弃，即使启用了 <code0>store_raw_request_response</code0> 也是如此。错误消息仍然可见，并可能包含请求或提供商的内容。失败的请求会保留错误消息（最多 2 KB）、类型、代码和 HTTP 状态。通过 <code1>send_back_raw_*</code1> 将原始字节发送回调用方不受影响。代理协议正文遵循此设置；上游原始捕获还需要在代理网关设置中启用“捕获原始请求和响应”。",
 		"retainContent": "在对象存储中保留内容",
 		"retainContentHelp": "启用后，已禁用内容日志的请求（通过上方全局设置或 x-bf-disable-content-logging 请求头）仍会将完整内容卸载到对象存储，但日志中永不展示：数据库行保持仅元数据，UI/API 也不会取回 payload。此时只能通过直接访问存储桶读取内容。关闭后，这类请求的内容会被完全丢弃（当前行为）。",
 		"requiresObjectStorage": "需要在 config.json 的日志存储上配置对象存储。",
