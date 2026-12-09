@@ -848,7 +848,7 @@ func forwardGCSAudioResponsesBlocks(blocks []schemas.ResponsesMessageContentBloc
 	for bi := range copied {
 		block := &copied[bi]
 		audio := block.Audio
-		if audio == nil || audio.Data != "" || audio.URL == "" || !forwardsAudioURLAsFileURI(audio.URL, isAnthropicFamily) {
+		if block.Type != schemas.ResponsesInputMessageContentBlockTypeAudio || audio == nil || audio.Data != "" || audio.URL == "" || !forwardsAudioURLAsFileURI(audio.URL, isAnthropicFamily) {
 			continue
 		}
 		fileURL := audio.URL
@@ -884,7 +884,7 @@ func vertexInteractionsDropsMessageMedia(msg *schemas.ResponsesMessage) bool {
 func responsesBlocksForwardGCSAudio(blocks []schemas.ResponsesMessageContentBlock, isAnthropicFamily bool) bool {
 	for i := range blocks {
 		audio := blocks[i].Audio
-		if audio != nil && audio.Data == "" && audio.URL != "" && forwardsAudioURLAsFileURI(audio.URL, isAnthropicFamily) {
+		if blocks[i].Type == schemas.ResponsesInputMessageContentBlockTypeAudio && audio != nil && audio.Data == "" && audio.URL != "" && forwardsAudioURLAsFileURI(audio.URL, isAnthropicFamily) {
 			return true
 		}
 	}

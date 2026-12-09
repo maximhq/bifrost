@@ -5406,7 +5406,7 @@ func resolveResponsesRequestAudioURLs(ctx *schemas.BifrostContext, request *sche
 
 func responsesBlocksHaveAudioURL(blocks []schemas.ResponsesMessageContentBlock) bool {
 	for i := range blocks {
-		if audio := blocks[i].Audio; audio != nil && audio.Data == "" && audio.URL != "" {
+		if audio := blocks[i].Audio; blocks[i].Type == schemas.ResponsesInputMessageContentBlockTypeAudio && audio != nil && audio.Data == "" && audio.URL != "" {
 			return true
 		}
 	}
@@ -5452,7 +5452,7 @@ func resolveResponsesAudioBlocks(ctx context.Context, blocks []schemas.Responses
 	resolved := slices.Clone(blocks)
 	for blockIndex := range resolved {
 		block := &resolved[blockIndex]
-		if block.Audio == nil || block.Audio.Data != "" || block.Audio.URL == "" {
+		if block.Type != schemas.ResponsesInputMessageContentBlockTypeAudio || block.Audio == nil || block.Audio.Data != "" || block.Audio.URL == "" {
 			continue
 		}
 		audio := *block.Audio

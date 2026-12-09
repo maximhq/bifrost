@@ -4498,3 +4498,44 @@ func BenchmarkVertexBatchJobLocationsRefusal(b *testing.B) {
 		}
 	})
 }
+
+// A block declared input_text can still carry an audio field. Only input_audio blocks are
+// rewritten or resolved, so the text is sent and the inactive gs:// URL is never touched.
+func TestVertexResponsesInactiveAudioFieldNotForwarded(t *testing.T) {
+	t.Parallel()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	request := &schemas.BifrostResponsesRequest{
+		Model: "gemini-2.5-flash",
+		Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+				Type:  schemas.ResponsesInputMessageContentBlockTypeText,
+				Text:  schemas.Ptr("describe the weather"),
+				Audio: &schemas.ResponsesInputMessageContentBlockAudio{URL: "gs://bucket/audio/clip.wav", Format: "wav"},
+			}}},
+		}},
+	}
+	got, err := forwardGCSAudioResponses(ctx, request, false)
+	if err != nil {
+		t.Fatalf("forwardGCSAudioResponses: %v", err)
+	}
+	if got != request {
+		t.Fatalf("input_text block was rewritten: %#v", got.Input[0].Content.ContentBlocks[0])
+	}
+	resolved, err := gemini.ResolveResponsesAudioURLs(ctx, got)
+	if err != nil {
+		t.Fatalf("ResolveResponsesAudioURLs: %v", err)
+	}
+	if resolved != got {
+		t.Fatal("ResolveResponsesAudioURLs resolved an inactive audio field")
+	}
+	result, err := gemini.ToGeminiResponsesRequestWithImageURLSchemes(ctx, resolved, geminiImageURLSchemes...)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	part := result.Contents[0].Parts[0]
+	if part.Text != "describe the weather" || part.FileData != nil {
+		t.Fatalf("part = %#v, want the text", part)
+	}
+}
