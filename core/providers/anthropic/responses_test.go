@@ -12,6 +12,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/providers/openai"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -1345,12 +1346,26 @@ func TestToAnthropicResponsesRequest_PerMessageEffortSurvivesTextFallbacks(t *te
 
 	t.Run("unsupported surface emits no override on the hoist", func(t *testing.T) {
 		t.Parallel()
-		msgs, wire, _ := convert(t, schemas.Vertex, `[
+		var input []schemas.ResponsesMessage
+		if err := schemas.Unmarshal([]byte(`[
 			{"type":"message","role":"system","content":"Be terse.","output_config":{"effort":"low"}},
 			{"type":"message","role":"user","content":"Say hello."}
-		]`)
+		]`), &input); err != nil {
+			t.Fatalf("decode neutral input: %v", err)
+		}
+		// Bedrock rejects per-message effort on Opus 5 ("Extra inputs are not permitted").
+		out, err := ToAnthropicResponsesRequest(effortTestCtx(t), &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    "global.anthropic.claude-opus-5",
+			Input:    input,
+			Params:   &schemas.ResponsesParameters{MaxOutputTokens: schemas.Ptr(128)},
+		})
+		if err != nil {
+			t.Fatalf("ToAnthropicResponsesRequest: %v", err)
+		}
+		msgs, wire := jsonArrayOfObjects(t, out.Messages)
 		if len(msgs) != 1 || msgs[0]["role"] != "user" {
-			t.Fatalf("Vertex must receive only the user turn: %s", wire)
+			t.Fatalf("Bedrock Opus 5 must receive only the user turn: %s", wire)
 		}
 	})
 }
@@ -1376,6 +1391,67 @@ func TestAnthropicRoundTrip_PerMessageEffortDroppedWhenModelLacksSupport(t *test
 	}
 	if out.OutputConfig == nil || out.OutputConfig.Effort == nil || *out.OutputConfig.Effort != "high" {
 		t.Errorf("top-level output_config.effort = %v, want high (unchanged)", out.OutputConfig)
+	}
+}
+
+// TestBuildAnthropicResponsesRequestBody_PerMessageEffortInEffect drives the typed builder
+// (Anthropic, Vertex, Foundry, Mantle and Bedrock InvokeModel all build through it) with what
+// Pi sends: the top level pinned to "low" for caching and the active level in a trailing
+// effort-only message. A pair that takes per-message effort gets the marker and the pinned top
+// level untouched; any other pair runs the reply at the marker's level, not at "low".
+func TestBuildAnthropicResponsesRequestBody_PerMessageEffortInEffect(t *testing.T) {
+	t.Parallel()
+	pi := func(model, topLevel, thinking string) string {
+		top := ""
+		if topLevel != "" {
+			top = `"output_config":{"effort":"` + topLevel + `"},`
+		}
+		return `{"model":"` + model + `","max_tokens":1024,"thinking":` + thinking + `,` + top +
+			`"messages":[{"role":"user","content":"Review this diff."},{"role":"system","content":[],"output_config":{"effort":"xhigh"}}]}`
+	}
+	const adaptive = `{"type":"adaptive"}`
+	for _, tc := range []struct {
+		name       string
+		provider   schemas.ModelProvider
+		model      string
+		body       string
+		wantTop    string
+		wantMarker bool
+	}{
+		{"anthropic opus 5.5 forwards the marker", schemas.Anthropic, "claude-opus-5-5", pi("claude-opus-5-5", "low", adaptive), "low", true},
+		{"anthropic haiku 5.5 forwards the marker", schemas.Anthropic, "claude-haiku-5-5", pi("claude-haiku-5-5", "low", adaptive), "low", true},
+		{"vertex opus 5.5 forwards the marker", schemas.Vertex, "claude-opus-5-5", pi("claude-opus-5-5", "low", adaptive), "low", true},
+		{"azure sonnet 5.5 forwards the marker", schemas.Azure, "claude-sonnet-5-5", pi("claude-sonnet-5-5", "low", adaptive), "low", true},
+		{"bedrock invoke opus 5.5 forwards the marker", schemas.Bedrock, "global.anthropic.claude-opus-5-5", pi("global.anthropic.claude-opus-5-5", "low", adaptive), "low", true},
+		{"bedrock invoke opus 5 runs at the marker's level", schemas.Bedrock, "global.anthropic.claude-opus-5", pi("global.anthropic.claude-opus-5", "low", adaptive), "xhigh", false},
+		{"mantle opus 5 runs at the marker's level", schemas.BedrockMantle, "anthropic.claude-opus-5", pi("anthropic.claude-opus-5", "low", adaptive), "xhigh", false},
+		{"anthropic fable 5 runs at the marker's level", schemas.Anthropic, "claude-fable-5", pi("claude-fable-5", "low", adaptive), "xhigh", false},
+		// Opus 4.6 has no xhigh: the moved level snaps onto its ladder (ties round up), never past it.
+		{"anthropic opus 4.6 snaps the marker's level onto its ladder", schemas.Anthropic, "claude-opus-4-6", pi("claude-opus-4-6", "low", adaptive), "max", false},
+		// The caller sent no top-level effort, so the native-surface restore clears the
+		// converter's default; the marker's level must survive that.
+		{"no top-level effort still runs at the marker's level", schemas.Anthropic, "claude-fable-5", pi("claude-fable-5", "", adaptive), "xhigh", false},
+		{"thinking disabled keeps the request-level effort", schemas.Bedrock, "global.anthropic.claude-opus-5", pi("global.anthropic.claude-opus-5", "low", `{"type":"disabled"}`), "low", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := effortTestCtx(t)
+			req := decodeAnthropicMessagesBody(t, tc.body).ToBifrostResponsesRequest(ctx)
+			req.Provider = tc.provider
+			req.Model = tc.model
+			out, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{Provider: tc.provider})
+			if bifrostErr != nil {
+				t.Fatalf("BuildAnthropicResponsesRequestBody: %v", bifrostErr.Error)
+			}
+			if got := providerUtils.GetJSONField(out, "output_config.effort").String(); got != tc.wantTop {
+				t.Errorf("top-level output_config.effort = %q, want %q; body=%s", got, tc.wantTop, out)
+			}
+			msgs := providerUtils.GetJSONField(out, "messages").Array()
+			hasMarker := len(msgs) == 2 && msgs[1].Get("output_config.effort").String() == "xhigh"
+			if hasMarker != tc.wantMarker || (!tc.wantMarker && len(msgs) != 1) {
+				t.Errorf("messages = %s, want marker forwarded = %v", providerUtils.GetJSONField(out, "messages").Raw, tc.wantMarker)
+			}
+		})
 	}
 }
 

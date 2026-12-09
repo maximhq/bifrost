@@ -2606,6 +2606,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	if bifrostReq == nil {
 		return nil, fmt.Errorf("bifrost request is nil")
 	}
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
 	// capModel is the canonical model used only for Anthropic capability gating
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
@@ -2746,7 +2747,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						// Preserve a co-present effort — these models support effort,
 						// and the budget is otherwise dropped.
 						if bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none" {
-							setOutputConfigField(bedrockReq.AdditionalModelRequestFields, "effort", anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort))
+							setOutputConfigField(bedrockReq.AdditionalModelRequestFields, "effort", caps.NormalizeReasoningEffort(anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort), anthropic.DefaultEffortControl(caps.Model())))
 						}
 					} else {
 						if tokenBudget < anthropic.MinimumReasoningMaxTokens {
@@ -2834,8 +2835,9 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						bedrockReq.AdditionalModelRequestFields.Set("reasoningConfig", config)
 					} else if schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
 						if caps.SupportsAdaptiveThinking(anthropic.DefaultSupportsAdaptiveThinking(caps.Model())) {
-							// Opus 4.6+: adaptive thinking + output_config.effort
-							effort := anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort)
+							// Opus 4.6+: adaptive thinking + output_config.effort, snapped onto the model's ladder
+							// (Opus 4.6 has no xhigh) as the Anthropic wire does in stripUnsupportedAnthropicFields.
+							effort := caps.NormalizeReasoningEffort(anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort), anthropic.DefaultEffortControl(caps.Model()))
 							thinkingConfig := map[string]any{
 								"type": "adaptive",
 							}

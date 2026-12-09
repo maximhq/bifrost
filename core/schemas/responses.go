@@ -2035,7 +2035,8 @@ func (m ResponsesMessage) MarshalJSON() ([]byte, error) {
 // mid-conversation-output-config-2026-07-01): a role:"system" item with empty content and
 // an effort changes the effort level from that point on without invalidating the cached
 // prefix. Effort uses the same vocabulary as ResponsesParametersReasoning.Effort. Only
-// providers with a native equivalent forward it; the rest drop the item fail-soft.
+// providers with a native equivalent forward it; the rest drop the item and run the reply at
+// the effort in effect (PerMessageEffortInEffect) instead of the request-level one.
 type ResponsesMessageOutputConfig struct {
 	Effort *string `json:"effort,omitempty"` // "low" | "medium" | "high" | "xhigh" | "max"
 }
@@ -2057,6 +2058,107 @@ func (m *ResponsesMessage) IsEffortOnlySystemItem() bool {
 		return false
 	}
 	return len(m.Content.ContentBlocks) == 0
+}
+
+// PerMessageEffort applies Anthropic's per-message effort rules to messages walked in order:
+// a change directly after a user turn with new input sets the level for the reply to that
+// turn, and anywhere else it waits for the next such turn. A turn of only tool results is not
+// new input. The zero value has no per-message effort in effect.
+// https://platform.claude.com/docs/en/build-with-claude/effort-per-message
+type PerMessageEffort struct {
+	inEffect, pending string
+	afterUserInput    bool
+}
+
+// Change records a system message carrying output_config.effort.
+func (p *PerMessageEffort) Change(effort string) {
+	if p.afterUserInput {
+		p.inEffect, p.pending = effort, ""
+		return
+	}
+	p.pending = effort
+}
+
+// UserInput records a user turn with new input.
+func (p *PerMessageEffort) UserInput() {
+	if p.pending != "" {
+		p.inEffect, p.pending = p.pending, ""
+	}
+	p.afterUserInput = true
+}
+
+// OtherTurn records an assistant turn or a user turn of only tool results.
+func (p *PerMessageEffort) OtherTurn() { p.afterUserInput = false }
+
+// InEffect returns the per-message effort that governs the reply, or "" when none does.
+func (p *PerMessageEffort) InEffect() string { return p.inEffect }
+
+// PerMessageEffortInEffect returns the per-message effort (ResponsesMessage.OutputConfig) that
+// governs the reply to input, or "" when the request-level effort applies.
+func PerMessageEffortInEffect(input []ResponsesMessage) string {
+	var p PerMessageEffort
+	for i := range input {
+		m := &input[i]
+		if m.Role == nil || (m.Type != nil && *m.Type != ResponsesMessageTypeMessage) {
+			p.OtherTurn()
+			continue
+		}
+		switch *m.Role {
+		case ResponsesInputMessageRoleSystem, ResponsesInputMessageRoleDeveloper:
+			if m.OutputConfig != nil && m.OutputConfig.Effort != nil && *m.OutputConfig.Effort != "" {
+				p.Change(*m.OutputConfig.Effort)
+			}
+		case ResponsesInputMessageRoleUser:
+			if m.Content != nil && ((m.Content.ContentStr != nil && *m.Content.ContentStr != "") || len(m.Content.ContentBlocks) > 0) {
+				p.UserInput()
+			} else {
+				p.OtherTurn()
+			}
+		default:
+			p.OtherTurn()
+		}
+	}
+	return p.InEffect()
+}
+
+// HoistPerMessageEffort returns r prepared for a wire without per-message effort: effort-only
+// system items are dropped, other items lose OutputConfig, and the effort in effect for the reply
+// replaces Params.Reasoning.Effort, except with reasoning off or between_tools, where Anthropic
+// rejects a per-message change. r is returned as is when no item carries OutputConfig.
+func (r *BifrostResponsesRequest) HoistPerMessageEffort() *BifrostResponsesRequest {
+	if r == nil || !slices.ContainsFunc(r.Input, func(m ResponsesMessage) bool { return m.OutputConfig != nil }) {
+		return r
+	}
+	cp := *r
+	cp.Input = make([]ResponsesMessage, 0, len(r.Input))
+	for _, m := range r.Input {
+		if m.OutputConfig != nil {
+			if m.IsEffortOnlySystemItem() {
+				continue
+			}
+			m.OutputConfig = nil
+		}
+		cp.Input = append(cp.Input, m)
+	}
+	effort := PerMessageEffortInEffect(r.Input)
+	if effort == "" || effort == "none" {
+		return &cp
+	}
+	var params ResponsesParameters
+	if r.Params != nil {
+		params = *r.Params
+	}
+	var reasoning ResponsesParametersReasoning
+	if params.Reasoning != nil {
+		reasoning = *params.Reasoning
+		if (reasoning.Effort != nil && *reasoning.Effort == "none") || (reasoning.Type != nil && *reasoning.Type == "between_tools") {
+			return &cp
+		}
+	}
+	reasoning.Effort = &effort
+	params.Reasoning = &reasoning
+	cp.Params = &params
+	return &cp
 }
 
 type ResponsesMessageRoleType string

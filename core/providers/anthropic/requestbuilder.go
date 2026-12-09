@@ -453,6 +453,7 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 		// body and the headers describing it decided from the same bytes on
 		// both paths.
 		restoreNativeAnthropicRequestSurface(ctx, reqBody, request.Params, cfg.Provider, capModel)
+		hoistPerMessageEffort(reqBody, request.Input, schemas.ResolveBaseProvider(ctx, request.Provider), capModel)
 		if !cfg.IsCountTokens {
 			applyDropBlockRetry(ctx, reqBody, cfg.Provider)
 		}

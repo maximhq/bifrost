@@ -238,9 +238,9 @@ var (
 // supportsPerMessageOutputConfig reports whether output_config on a messages[] entry
 // (per-message effort, beta mid-conversation-output-config-2026-07-01) may be forwarded.
 // The datasheet's supports_mid_conversation_output_config wins when set: the record is
-// keyed per (provider, model), so a surface that ships the feature (e.g. Vertex) can be
-// enabled without a release. Without a record it falls back to the hardcoded gates:
-// ProviderFeatures.MidConvOutputConfig (Anthropic direct only) and the documented models.
+// keyed per (provider, model), so a model a surface starts serving can be enabled without
+// a release. Without a record it falls back to the hardcoded gates:
+// ProviderFeatures.MidConvOutputConfig and the documented models.
 func supportsPerMessageOutputConfig(caps schemas.ModelCaps) bool {
 	return caps.SupportsMidConvOutputConfig(
 		ProviderFeatures[caps.Provider()].MidConvOutputConfig &&
@@ -307,6 +307,41 @@ func isEffortOnlyRawSystemMessage(msg gjson.Result) bool {
 		return content.String() == ""
 	}
 	return false
+}
+
+// isRawUserTurnWithNewInput reports whether a raw role:"user" message holds anything but
+// tool_result blocks: the new input that starts a pending per-message effort change.
+func isRawUserTurnWithNewInput(msg gjson.Result) bool {
+	content := msg.Get("content")
+	if content.Type == gjson.String {
+		return content.String() != ""
+	}
+	newInput := false
+	content.ForEach(func(_, block gjson.Result) bool {
+		newInput = block.Get("type").String() != string(AnthropicContentBlockTypeToolResult)
+		return !newInput
+	})
+	return newInput
+}
+
+// hoistedPerMessageEffort returns the top-level effort that replaces a per-message effort the
+// target cannot carry, or "" when none is in effect, thinking is disabled or between_tools
+// (where Anthropic rejects a per-message change), or the model takes no top-level effort. The
+// level is snapped onto the model's ladder (Opus 4.6 has no xhigh), since the typed path sets
+// it after stripUnsupportedAnthropicFields has normalized the rest of the request.
+func hoistedPerMessageEffort(effort, thinkingType string, caps schemas.ModelCaps) string {
+	if effort == "" || thinkingType == "disabled" || thinkingType == "between_tools" ||
+		!caps.SupportsNativeEffort(DefaultSupportsNativeEffort(caps.Model())) {
+		return ""
+	}
+	switch effort = MapBifrostEffortToAnthropic(effort); effort {
+	case "low", "medium", "high", "xhigh", "max":
+		if schemas.IsAnthropicModel(caps.Model()) {
+			return caps.NormalizeReasoningEffort(effort, DefaultEffortControl(caps.Model()))
+		}
+		return effort
+	}
+	return ""
 }
 
 // stripUnsupportedAnthropicFields removes request-level and tool-level fields
@@ -763,13 +798,13 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 
 	// messages[].output_config — per-message effort (beta mid-conversation-output-config).
 	// Claude Code sends it on a text-bearing role:"system" message next to the top-level
-	// output_config, and Vertex rejects it with "messages.N.output_config: Extra inputs are
-	// not permitted". Where per-message effort is unsupported it is removed; the message text
-	// and the top-level output_config stay. An effort-only system message (no content) exists
-	// solely to carry the override, so it is dropped whole rather than sent empty.
+	// output_config, and a pair without the feature rejects it with "messages.N.output_config:
+	// Extra inputs are not permitted". Where per-message effort is unsupported it is removed; the message text
+	// stays, and an effort-only system message (no content) is dropped whole rather than sent
+	// empty. The effort in effect for the reply moves to the top-level output_config.effort,
+	// or the reply would run at the request-level value the caller pinned for caching.
 	//
-	// The typed path needs no twin: AnthropicMessage.OutputConfig is only ever set by the
-	// conversion (perMessageOutputConfigFor), which applies the same gate.
+	// The typed path's twin is hoistPerMessageEffort.
 	if !supportsPerMessageOutputConfig(caps) && mayCarryPerMessageOutputConfig(jsonBody) {
 		if msgs := providerUtils.GetJSONField(jsonBody, "messages"); msgs.IsArray() {
 			type hit struct {
@@ -777,11 +812,26 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 				dropMessage bool
 			}
 			var hits []hit
+			var effort schemas.PerMessageEffort
 			mi := -1
 			msgs.ForEach(func(_, msg gjson.Result) bool {
 				mi++
 				if msg.Get("output_config").Exists() {
 					hits = append(hits, hit{index: mi, dropMessage: isEffortOnlyRawSystemMessage(msg)})
+				}
+				switch AnthropicMessageRole(msg.Get("role").String()) {
+				case AnthropicMessageRoleSystem:
+					if e := msg.Get("output_config.effort").String(); e != "" {
+						effort.Change(e)
+					}
+				case AnthropicMessageRoleUser:
+					if isRawUserTurnWithNewInput(msg) {
+						effort.UserInput()
+					} else {
+						effort.OtherTurn()
+					}
+				default:
+					effort.OtherTurn()
 				}
 				return true
 			})
@@ -794,6 +844,11 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 				}
 				if jsonBody, err = providerUtils.DeleteJSONField(jsonBody, path); err != nil {
 					return nil, fmt.Errorf("strip raw %s: %w", path, err)
+				}
+			}
+			if hoisted := hoistedPerMessageEffort(effort.InEffect(), providerUtils.GetJSONField(jsonBody, "thinking.type").String(), caps); hoisted != "" {
+				if jsonBody, err = providerUtils.SetJSONField(jsonBody, "output_config.effort", hoisted); err != nil {
+					return nil, fmt.Errorf("hoist raw per-message effort: %w", err)
 				}
 			}
 		}
@@ -2176,20 +2231,32 @@ func midConversationSystemSupported(caps schemas.ModelCaps) bool {
 
 // DefaultSupportsMidConversationOutputConfig reports whether the provider+model pair
 // accepts output_config.effort on a role:"system" message inside messages (per-message
-// effort, beta mid-conversation-output-config-2026-07-01). Claude API direct only: the
-// Bedrock and Vertex converters have no native mid-conversation system role to carry it.
-// Documented on Claude Fable 5.1 / Mythos 5.1, Claude Opus 5 and 5.5, and Claude Sonnet
-// 5.5. Every other model, Claude Fable 5 and Opus 4.8 included, returns 400
-// "output_config.effort requires a model that supports per-turn effort", so callers drop
-// the override fail-soft when this is false instead of forwarding a guaranteed rejection.
+// effort, beta mid-conversation-output-config-2026-07-01), per the docs' availability table:
+// the Claude API, Vertex and Foundry on Claude Fable 5.1 / 5.2, Mythos 5.1 / 5.2, Opus 5 and
+// 5.5, Sonnet 5.5 and Haiku 5.5; Bedrock Mantle on Fable 5.1, Mythos 5.1 and Opus 5.5; Bedrock
+// InvokeModel on Fable 5.1 / 5.2, Mythos 5.2 and Opus 5.5. Other pairs return 400 ("requires a
+// model that supports per-turn effort", or "Extra inputs are not permitted" on Bedrock), so
+// callers drop the override when this is false and run the reply at the effort in effect.
 //
-// Source: https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
+// Source: https://platform.claude.com/docs/en/build-with-claude/effort-per-message
 func DefaultSupportsMidConversationOutputConfig(provider schemas.ModelProvider, model string) bool {
-	if provider != schemas.Anthropic {
-		return false
-	}
 	m := strings.ToLower(model)
-	return schemas.IsFable51(m) || IsOpus5Plus(m) || IsSonnet55Plus(m)
+	switch provider {
+	case schemas.Anthropic, schemas.Vertex, schemas.Azure:
+		return schemas.IsFable51(m) || isFableOrMythos52(m) || IsOpus5Plus(m) || IsSonnet55Plus(m) || IsHaiku5Plus(m)
+	case schemas.BedrockMantle:
+		return schemas.IsFable51(m) || schemas.IsOpus55Plus(m)
+	case schemas.Bedrock:
+		return (schemas.IsFable51(m) && !strings.Contains(m, "mythos")) || isFableOrMythos52(m) || schemas.IsOpus55Plus(m)
+	}
+	return false
+}
+
+// isFableOrMythos52 matches Claude Fable 5.2 and Claude Mythos 5.2.
+func isFableOrMythos52(model string) bool {
+	m := strings.ToLower(model)
+	return (strings.Contains(m, "fable") || strings.Contains(m, "mythos")) &&
+		(strings.Contains(m, "5-2") || strings.Contains(m, "5.2"))
 }
 
 // SupportsFastMode reports fast-mode support for a single (provider, model)
