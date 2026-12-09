@@ -533,6 +533,9 @@ func isResponsesToolCallItem(t schemas.ResponsesMessageType) bool {
 	return false
 }
 
+// videoAttachmentKeyPrefix marks a video_url entry in the cache key's attachment list.
+const videoAttachmentKeyPrefix = "video_url:"
+
 // extractAttachmentsForCaching collects image/video/file URLs referenced by the
 // request input in document order. Attachments are part of the cache key —
 // two messages with identical text but different images or videos must not collide.
@@ -555,7 +558,10 @@ func (plugin *Plugin) extractAttachmentsForCaching(state *cacheState, req *schem
 					attachments = append(attachments, block.ImageURLStruct.URL)
 				}
 				if block.VideoURLStruct != nil && block.VideoURLStruct.URL != "" {
-					attachments = append(attachments, block.VideoURLStruct.URL)
+					// Prefixed so a video never shares a key with an image at the same URL:
+					// semantic search filters on this hash alone. Image entries stay bare so
+					// keys written before video support still match.
+					attachments = append(attachments, videoAttachmentKeyPrefix+block.VideoURLStruct.URL)
 				}
 			}
 		}

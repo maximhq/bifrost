@@ -2,6 +2,7 @@ package semanticcache
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
@@ -741,10 +742,21 @@ func TestVideoURLIsPartOfCacheKey(t *testing.T) {
 		t.Fatalf("buildRequestMetadataForCaching failed: %v", err)
 	}
 	attachments, _ := metadata["attachments"].([]string)
-	if len(attachments) != 1 || attachments[0] != "https://example.com/a.mp4" {
+	if len(attachments) != 1 || !strings.HasSuffix(attachments[0], "https://example.com/a.mp4") {
 		t.Fatalf("video URL missing from cache-key attachments: %v", metadata["attachments"])
 	}
 	if paramsHashFor(t, plugin, first) == paramsHashFor(t, plugin, withVideo("https://example.com/b.mp4")) {
 		t.Fatal("requests with different videos share a cache key")
+	}
+
+	// The same URL sent as an image is another request. Semantic search filters on this hash
+	// and never checks the direct one, so with identical text the two would otherwise share
+	// an entry and an image request could be served the video's answer.
+	asImage := withVideo("https://example.com/a.mp4")
+	asImage.ChatRequest.Input[0].Content.ContentBlocks[1] = schemas.ChatContentBlock{
+		Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.mp4"},
+	}
+	if paramsHashFor(t, plugin, first) == paramsHashFor(t, plugin, asImage) {
+		t.Fatal("a video and an image with the same URL share a cache key")
 	}
 }
