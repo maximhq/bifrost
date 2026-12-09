@@ -503,7 +503,7 @@ helm install bifrost bifrost/bifrost -f bedrock-assumerole-values.yaml
 
 **Batch API - S3 configuration**
 
-`batch_s3_config` also limits the S3 locations a key serves for file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's `prefix` when one is set. A `prefix` names a folder: `batch` and `batch/` both mean objects under `batch/`. This covers file upload, list, retrieve, delete and content, and a batch job's input file and output location. A request for any other location is refused with a `403` before Bifrost signs a request to S3. The input Bifrost writes for an inline batch goes to a `bifrost-batch-input/` folder inside the prefix that covers the output location. A key that lists no buckets accepts whichever bucket the request names.
+`batch_s3_config` also decides which S3 locations a request made with a virtual key may name, because Bifrost signs S3 requests with the key's own AWS credentials. A key that lists buckets accepts only those buckets, inside the `prefix` when one is set. A key that lists no buckets refuses every S3 location a virtual-key request names with a `403`, unless it sets `allow_any_bucket: true`. Requests without a virtual key can still name any bucket on a key that lists none. See [Provider Setup for config.json](/deployment-guides/config-json/providers) for the full rules.
 
 ```yaml
 bedrock_key_config:
@@ -515,6 +515,15 @@ bedrock_key_config:
       - bucket_name: "my-bedrock-batch-bucket"
         prefix: "batch/"
         is_default: true
+```
+
+To let virtual-key requests name any bucket on a key that lists none:
+
+```yaml
+bedrock_key_config:
+  region: "us-east-1"
+  batch_s3_config:
+    allow_any_bucket: true
 ```
 
 </Tab>

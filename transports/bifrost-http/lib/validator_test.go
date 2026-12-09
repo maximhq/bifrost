@@ -4196,6 +4196,29 @@ func TestSchemaBedrockKeyConfigSTSFields(t *testing.T) {
 		}
 	})
 
+	// allow_any_bucket lets a key with no bucket list keep serving the buckets virtual-key callers
+	// name. It sits beside the list, alone or with it, and must be a boolean.
+	t.Run("bedrock batch_s3_config accepts allow_any_bucket", func(t *testing.T) {
+		compiled := compileSchema(t)
+		for name, batch := range map[string]string{
+			"alone":             `{"allow_any_bucket": true}`,
+			"false":             `{"allow_any_bucket": false}`,
+			"beside a list":     `{"buckets": [{"bucket_name": "team-files", "prefix": "uploads/"}], "allow_any_bucket": true}`,
+			"empty bucket list": `{"buckets": [], "allow_any_bucket": true}`,
+		} {
+			config := `{"providers": {"bedrock": {"keys": [{"name": "batch-key", "weight": 1, "models": ["*"],
+				"bedrock_key_config": {"region": "us-east-1", "batch_s3_config": ` + batch + `}}]}}}`
+			if err := validateConfig(t, compiled, config); err != nil {
+				t.Errorf("%s: batch_s3_config %s should be valid, got: %v", name, batch, err)
+			}
+		}
+		config := `{"providers": {"bedrock": {"keys": [{"name": "batch-key", "weight": 1, "models": ["*"],
+			"bedrock_key_config": {"region": "us-east-1", "batch_s3_config": {"allow_any_bucket": "yes"}}}]}}}`
+		if err := validateConfig(t, compiled, config); err == nil {
+			t.Error("a non-boolean allow_any_bucket should fail schema validation")
+		}
+	})
+
 	t.Run("bedrock config with unknown fields is rejected", func(t *testing.T) {
 		compiled := compileSchema(t)
 		config := `{
@@ -5209,8 +5232,10 @@ func TestValidateConfigSchema_InjectedTools(t *testing.T) {
 	if err := json.Unmarshal(schema, &doc); err != nil {
 		t.Fatalf("parse schema: %v", err)
 	}
-	if _, ok := doc.Properties.Governance.Properties.Providers.Items.Properties["injected_tools"]; ok {
-		t.Error("governance.providers must not declare injected_tools: its loader never reads it")
+	for _, field := range []string{"injected_tools", "safeguards_classifier"} {
+		if _, ok := doc.Properties.Governance.Properties.Providers.Items.Properties[field]; ok {
+			t.Errorf("governance.providers must not declare %s: its loader never reads it", field)
+		}
 	}
 
 	openaiBase := `{"providers": {"openai": {"keys": [{"name": "k", "value": "v", "weight": 1.0}]}}}`
