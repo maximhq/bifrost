@@ -321246,8 +321246,8 @@
                   "  var msg = (j.output || []).find(function (o) { return o.type === 'message'; });",
                   "  pm.expect(msg, 'expected a message item in output: ' + pm.response.text().slice(0, 500)).to.exist;",
                   "  var blocks = msg.content || [];",
-                  "  var texts = blocks.filter(function (b) { return b && b.type === 'output_text'; });",
-                  "  pm.expect(texts.length, 'expected an output_text block in the message: ' + JSON.stringify(blocks).slice(0, 500)).to.be.above(0);",
+                  "  var texts = blocks.filter(function (b) { return b && b.type === 'output_text' && typeof b.text === 'string'; });",
+                  "  pm.expect(texts.length, 'expected an output_text block with string text: ' + JSON.stringify(blocks).slice(0, 500)).to.be.above(0);",
                   "  var text = texts.map(function (b) { return b.text; }).join('');",
                   "  pm.expect(text.trim().length, 'empty output_text: ' + pm.response.text().slice(0, 500)).to.be.above(0);",
                   "});"
