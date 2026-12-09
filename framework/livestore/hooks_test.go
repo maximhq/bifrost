@@ -16,11 +16,13 @@ import (
 )
 
 // hookCall is one call a recordingHook heard: the hook, the value BeforeLoad added to its context
-// or AfterLoad read back from its own, and the refs AfterLoad or AfterRemove was given.
+// or AfterLoad or AfterLoadFailed read back from its own, the refs AfterLoad or AfterRemove was
+// given, and the scope BeforeLoad or AfterLoadFailed was given.
 type hookCall struct {
-	hook  string // "BeforeLoad", "AfterLoad" or "AfterRemove"
+	hook  string // "BeforeLoad", "AfterLoad", "AfterLoadFailed" or "AfterRemove"
 	value any
 	refs  []Ref
+	scope LoadScope
 }
 
 // recordingKey is the context key a recordingHook adds its value under. It names the hook, so two
@@ -32,7 +34,7 @@ type recordingKey struct{ hook *recordingHook }
 // which BeforeLoad's values an AfterLoad was given; with addsNothing, BeforeLoad adds nothing and
 // returns nil. inside, when set, runs at the end of every hook with the context the hook was given.
 // noDB counts BeforeLoad calls given no database, and reused those whose context already held the
-// hook's value.
+// hook's value. failedWith is the error the last AfterLoadFailed was given.
 type recordingHook struct {
 	mu          sync.Mutex
 	calls       []hookCall
@@ -41,10 +43,11 @@ type recordingHook struct {
 	inside      func(ctx context.Context, hook string)
 	noDB        atomic.Int32
 	reused      atomic.Int32
+	failedWith  error
 }
 
 // BeforeLoad records the call and returns ctx with the hook's next value added.
-func (h *recordingHook) BeforeLoad(ctx context.Context, db *gorm.DB) context.Context {
+func (h *recordingHook) BeforeLoad(ctx context.Context, db *gorm.DB, scope LoadScope) context.Context {
 	if db == nil {
 		h.noDB.Add(1)
 	}
@@ -54,7 +57,7 @@ func (h *recordingHook) BeforeLoad(ctx context.Context, db *gorm.DB) context.Con
 	h.mu.Lock()
 	h.loads++
 	n := h.loads
-	call := hookCall{hook: "BeforeLoad", value: n}
+	call := hookCall{hook: "BeforeLoad", value: n, scope: scope}
 	if h.addsNothing {
 		call.value = nil
 	}
@@ -73,6 +76,15 @@ func (h *recordingHook) BeforeLoad(ctx context.Context, db *gorm.DB) context.Con
 // AfterLoad records the call with the value it reads back from ctx and its refs.
 func (h *recordingHook) AfterLoad(ctx context.Context, loaded []Ref) {
 	h.record(ctx, hookCall{hook: "AfterLoad", value: ctx.Value(recordingKey{h}), refs: loaded})
+}
+
+// AfterLoadFailed records the call with the value it reads back from ctx and its scope, and keeps
+// err.
+func (h *recordingHook) AfterLoadFailed(ctx context.Context, scope LoadScope, err error) {
+	h.mu.Lock()
+	h.failedWith = err
+	h.mu.Unlock()
+	h.record(ctx, hookCall{hook: "AfterLoadFailed", value: ctx.Value(recordingKey{h}), scope: scope})
 }
 
 // AfterRemove records the call with its refs.
@@ -115,8 +127,21 @@ func readRef(kind, id string) Ref { return Ref{Kind: Kind(kind), ID: id} }
 // goneRef names a record memory does not hold once the change is in.
 func goneRef(kind, id string) Ref { return Ref{Kind: Kind(kind), ID: id, Remove: true} }
 
-// beforeLoadCall is the BeforeLoad call that set value.
-func beforeLoadCall(value int) hookCall { return hookCall{hook: "BeforeLoad", value: value} }
+// beforeLoadCall is the BeforeLoad call that set value, for a load of scope.
+func beforeLoadCall(value int, scope LoadScope) hookCall {
+	return hookCall{hook: "BeforeLoad", value: value, scope: scope}
+}
+
+// afterLoadFailedCall is the AfterLoadFailed call that read value back, for a load of scope.
+func afterLoadFailedCall(value int, scope LoadScope) hookCall {
+	return hookCall{hook: "AfterLoadFailed", value: value, scope: scope}
+}
+
+// scopeOf is the scope of a Refresh asked to read refs.
+func scopeOf(refs ...Ref) LoadScope { return LoadScope{Refs: refs} }
+
+// kindScope is the scope of a RefreshKind of kind.
+func kindScope(kind string) LoadScope { return LoadScope{Kind: Kind(kind)} }
 
 // afterLoadCall is the AfterLoad call that read value back and was given refs.
 func afterLoadCall(value int, refs ...Ref) hookCall {
@@ -171,7 +196,7 @@ func TestRemoveRefsRereadTheirSetNullChildrenAsALoad(t *testing.T) {
 	f.refresh(t, Ref{Kind: "owner", ID: "o1", Remove: true})
 	requireCalls(t, h,
 		afterRemoveCall(goneRef("owner", "o1")),
-		beforeLoadCall(1),
+		beforeLoadCall(1, scopeOf(readRef("item", "i1"))),
 		afterLoadCall(1, readRef("item", "i1")),
 	)
 	if it, _ := f.items.Get("i1"); it.OwnerID != "" {
@@ -193,7 +218,7 @@ func TestRemoveRefsAndPlainRefsCallAfterRemoveThenBeforeLoadThenAfterLoad(t *tes
 	f.refresh(t, Ref{Kind: "group", ID: "g2", Remove: true}, Ref{Kind: "group", ID: "g1"})
 	requireCalls(t, h,
 		afterRemoveCall(goneRef("group", "g2"), goneRef("item", "i3")),
-		beforeLoadCall(1),
+		beforeLoadCall(1, scopeOf(readRef("group", "g1"))),
 		afterLoadCall(1, readRef("group", "g1"), readRef("item", "i1"), readRef("item", "i2")),
 	)
 }
@@ -211,7 +236,7 @@ func TestARowFoundGoneReachesAfterLoadWithItsCascadeChildren(t *testing.T) {
 	f.mustExec(t, f.db.Delete(&groupRow{ID: "g1"}))
 	f.refresh(t, Ref{Kind: "group", ID: "g1"}, Ref{Kind: "group", ID: "g2"})
 	requireCalls(t, h,
-		beforeLoadCall(1),
+		beforeLoadCall(1, scopeOf(readRef("group", "g1"), readRef("group", "g2"))),
 		afterLoadCall(1,
 			goneRef("group", "g1"), readRef("group", "g2"),
 			goneRef("item", "i1"), goneRef("item", "i2"), readRef("item", "i3"),
@@ -219,6 +244,59 @@ func TestARowFoundGoneReachesAfterLoadWithItsCascadeChildren(t *testing.T) {
 	)
 	if _, ok := f.groups.Get("g1"); ok {
 		t.Fatal("g1 must be removed")
+	}
+}
+
+// TestTheSetNullChildrenOfARecordFoundGoneAreReadAgainAsALoadOfTheirOwn checks that when a load
+// finds a record's row gone, the SetNull children it reads again for that removal are a load of their
+// own: a BeforeLoad with that batch as its scope, from the caller's context, before their read, and
+// an AfterLoad with the batch once the load publishes, after the load's own.
+func TestTheSetNullChildrenOfARecordFoundGoneAreReadAgainAsALoadOfTheirOwn(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	h := withHook(f)
+	f.load(t)
+
+	f.mustExec(t, f.db.Model(&itemRow{}).Where("owner_id = ?", "o1").Update("owner_id", nil))
+	f.mustExec(t, f.db.Delete(&ownerRow{ID: "o1"}))
+	f.refresh(t, Ref{Kind: "owner", ID: "o1"})
+	requireCalls(t, h,
+		beforeLoadCall(1, scopeOf(readRef("owner", "o1"))),
+		beforeLoadCall(2, scopeOf(readRef("item", "i1"))),
+		afterLoadCall(1, readRef("item", "i1"), goneRef("owner", "o1")),
+		afterLoadCall(2, readRef("item", "i1")),
+	)
+	if it, _ := f.items.Get("i1"); it.OwnerID != "" {
+		t.Fatalf("i1 = %+v, want the reference cleared", it)
+	}
+}
+
+// TestARereadWhoseReadFailsCallsAfterLoadFailedWithItsBatch checks that a batch a load reads again
+// through a link and cannot read calls AfterLoadFailed with its own scope and values, and that the
+// load it belongs to then fails as a load whose read failed.
+func TestARereadWhoseReadFailsCallsAfterLoadFailedWithItsBatch(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	h := withHook(f)
+	f.load(t)
+
+	f.mustExec(t, f.db.Model(&itemRow{}).Where("owner_id = ?", "o1").Update("owner_id", nil))
+	f.mustExec(t, f.db.Delete(&ownerRow{ID: "o1"}))
+	down := errors.New("SYNTHETIC items unreachable")
+	fail := func() error { return down }
+	f.itemErr.Store(&fail)
+	err := f.s.Refresh(context.Background(), []Ref{{Kind: "owner", ID: "o1"}})
+	if !errors.Is(err, down) {
+		t.Fatalf("Refresh = %v, want the batch's read error", err)
+	}
+	requireCalls(t, h,
+		beforeLoadCall(1, scopeOf(readRef("owner", "o1"))),
+		beforeLoadCall(2, scopeOf(readRef("item", "i1"))),
+		afterLoadFailedCall(2, scopeOf(readRef("item", "i1"))),
+		afterLoadFailedCall(1, scopeOf(readRef("owner", "o1"))),
+	)
+	if _, ok := f.owners.Get("o1"); !ok {
+		t.Fatal("a load that failed publishes nothing: o1 stays")
 	}
 }
 
@@ -233,7 +311,7 @@ func TestAnUnchangedRereadReachesAfterLoad(t *testing.T) {
 	f.groups.Subscribe(func(context.Context, []Change[group]) { notified++ })
 
 	f.refresh(t, Ref{Kind: "group", ID: "g3"})
-	requireCalls(t, h, beforeLoadCall(1), afterLoadCall(1, readRef("group", "g3")))
+	requireCalls(t, h, beforeLoadCall(1, scopeOf(readRef("group", "g3"))), afterLoadCall(1, readRef("group", "g3")))
 	if notified != 0 {
 		t.Fatalf("an unchanged re-read notified %d times", notified)
 	}
@@ -256,7 +334,8 @@ func TestAFailedReadCallsNoAfterLoadAndRetriesKeepTheValuesItsBeforeLoadSet(t *t
 	if n := reads.Load(); n != 2 {
 		t.Fatalf("made %d reads, want the failed one and one retry", n)
 	}
-	requireCalls(t, h, beforeLoadCall(1), afterLoadCall(1, readRef("group", "g3")))
+	g3 := scopeOf(readRef("group", "g3"))
+	requireCalls(t, h, beforeLoadCall(1, g3), afterLoadCall(1, readRef("group", "g3")))
 
 	reads = failReads(f, 100, nil)
 	if err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g3"}}, RetryErrors(2, time.Millisecond)); err == nil {
@@ -265,7 +344,10 @@ func TestAFailedReadCallsNoAfterLoadAndRetriesKeepTheValuesItsBeforeLoadSet(t *t
 	if n := reads.Load(); n != 3 {
 		t.Fatalf("made %d reads, want the first and two retries", n)
 	}
-	requireCalls(t, h, beforeLoadCall(2))
+	requireCalls(t, h, beforeLoadCall(2, g3), afterLoadFailedCall(2, g3))
+	if h.failedWith == nil {
+		t.Fatal("AfterLoadFailed must be given the read's error")
+	}
 }
 
 // TestRefreshKindHandsAfterLoadTheWholeKind checks that RefreshKind calls BeforeLoad and reports
@@ -283,12 +365,58 @@ func TestRefreshKindHandsAfterLoadTheWholeKind(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireCalls(t, h,
-		beforeLoadCall(1),
+		beforeLoadCall(1, kindScope("group")),
 		afterLoadCall(1,
 			readRef("group", "g1"), readRef("group", "g2"), goneRef("group", "g3"), readRef("group", "g5"),
 			readRef("item", "i1"), readRef("item", "i2"), readRef("item", "i3"),
 		),
 	)
+}
+
+// TestARefreshKindThatFailsOrIsRefusedCallsAfterLoadFailed checks that a RefreshKind whose listing
+// fails, or whose rows give two records one unique key, calls AfterLoadFailed with the whole kind
+// and the values its BeforeLoad added, and no AfterLoad.
+func TestARefreshKindThatFailsOrIsRefusedCallsAfterLoadFailed(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	h := withHook(f)
+	f.load(t)
+	ctx := context.Background()
+
+	if err := f.db.Migrator().RenameTable(&groupRow{}, "groups_away"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.RefreshKind(ctx, Kind("group")); err == nil {
+		t.Fatal("RefreshKind must fail while its table is gone")
+	}
+	if err := f.db.Migrator().RenameTable("groups_away", &groupRow{}); err != nil {
+		t.Fatal(err)
+	}
+	requireCalls(t, h, beforeLoadCall(1, kindScope("group")), afterLoadFailedCall(1, kindScope("group")))
+
+	f.mustExec(t, f.db.Create(&groupRow{ID: "g4", Name: "n1"}))
+	if err := f.s.RefreshKind(ctx, Kind("group")); !errors.Is(err, ErrUniqueConflict) {
+		t.Fatalf("RefreshKind = %v, want a UniqueConflictError", err)
+	}
+	requireCalls(t, h, beforeLoadCall(2, kindScope("group")), afterLoadFailedCall(2, kindScope("group")))
+}
+
+// TestAScopeNamesEachRecordTheRefreshWasAskedToReadOnce checks that a Refresh's scope holds its plain
+// refs ordered by kind, then ID, each once, without its Remove refs or the children it follows.
+func TestAScopeNamesEachRecordTheRefreshWasAskedToReadOnce(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	h := withHook(f)
+	f.load(t)
+
+	f.mustExec(t, f.db.Delete(&groupRow{ID: "g3"}))
+	f.refresh(t, Ref{Kind: "group", ID: "g2"}, Ref{Kind: "owner", ID: "o1"}, Ref{Kind: "group", ID: "g1"},
+		Ref{Kind: "group", ID: "g2"}, Ref{Kind: "group", ID: "g3", Remove: true})
+	calls := h.taken()
+	want := scopeOf(readRef("group", "g1"), readRef("group", "g2"), readRef("owner", "o1"))
+	if len(calls) < 2 || !reflect.DeepEqual(calls[1], beforeLoadCall(1, want)) {
+		t.Fatalf("hook calls %+v, want AfterRemove then BeforeLoad with scope %+v", calls, want)
+	}
 }
 
 // TestLoadAllAndLoadRecordsCallNoHook checks that neither boot load calls a hook.
@@ -421,8 +549,8 @@ func TestAfterLoadReadsWhatItsBeforeLoadSet(t *testing.T) {
 	f.refresh(t, Ref{Kind: "group", ID: "g3"})
 	f.refresh(t, Ref{Kind: "owner", ID: "o1"})
 	requireCalls(t, h,
-		beforeLoadCall(1), afterLoadCall(1, readRef("group", "g3")),
-		beforeLoadCall(2), afterLoadCall(2, readRef("item", "i1"), readRef("owner", "o1")),
+		beforeLoadCall(1, scopeOf(readRef("group", "g3"))), afterLoadCall(1, readRef("group", "g3")),
+		beforeLoadCall(2, scopeOf(readRef("owner", "o1"))), afterLoadCall(2, readRef("item", "i1"), readRef("owner", "o1")),
 	)
 }
 
@@ -441,12 +569,16 @@ func TestAUniqueConflictCallsNoAfterLoadAndAFollowedRenameKeepsTheValuesItsBefor
 	if err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g4"}}); !errors.Is(err, ErrUniqueConflict) {
 		t.Fatalf("Refresh = %v, want a UniqueConflictError", err)
 	}
-	requireCalls(t, h, beforeLoadCall(1))
+	g4 := scopeOf(readRef("group", "g4"))
+	requireCalls(t, h, beforeLoadCall(1, g4), afterLoadFailedCall(1, g4))
+	if !errors.Is(h.failedWith, ErrUniqueConflict) {
+		t.Fatalf("AfterLoadFailed was given %v, want the UniqueConflictError", h.failedWith)
+	}
 
 	f.mustExec(t, f.db.Model(&groupRow{}).Where("id = ?", "g1").Update("name", "n9"))
 	f.refresh(t, Ref{Kind: "group", ID: "g4"})
 	requireCalls(t, h,
-		beforeLoadCall(2),
+		beforeLoadCall(2, g4),
 		afterLoadCall(2, readRef("group", "g1"), readRef("group", "g4"), readRef("item", "i1"), readRef("item", "i2")),
 	)
 }
@@ -469,12 +601,12 @@ func TestLoadOnAMissCallsTheHooksAsARefreshDoes(t *testing.T) {
 	if n := f.byID.Load() - reads; n != 2 {
 		t.Fatalf("Load made %d reads, want a read and its repeat under g1's lock", n)
 	}
-	requireCalls(t, h, beforeLoadCall(1), afterLoadCall(1, readRef("item", "i9")))
+	requireCalls(t, h, beforeLoadCall(1, scopeOf(readRef("item", "i9"))), afterLoadCall(1, readRef("item", "i9")))
 
 	if _, ok, err := f.items.Load(ctx, "nope"); err != nil || ok {
 		t.Fatalf("Load nope = %v, %v", ok, err)
 	}
-	requireCalls(t, h, beforeLoadCall(2))
+	requireCalls(t, h, beforeLoadCall(2, scopeOf(readRef("item", "nope"))))
 	if _, _, err := f.items.Load(ctx, "nope"); err != nil {
 		t.Fatal(err)
 	}
@@ -528,8 +660,8 @@ func TestHookCallsForOneRecordComeInTheOrderItsMemoryChanged(t *testing.T) {
 		t.Fatal("the second refresh published or reported while the first one's AfterLoad ran")
 	}
 	requireCalls(t, h,
-		beforeLoadCall(1), afterLoadCall(1, readRef("group", "g3")),
-		beforeLoadCall(2), afterLoadCall(2, readRef("group", "g3")),
+		beforeLoadCall(1, scopeOf(readRef("group", "g3"))), afterLoadCall(1, readRef("group", "g3")),
+		beforeLoadCall(2, scopeOf(readRef("group", "g3"))), afterLoadCall(2, readRef("group", "g3")),
 	)
 	if g, _ := f.groups.Get("g3"); g.Name != "n3b" {
 		t.Fatalf("g3 = %+v, want the second refresh's read", g)
@@ -622,7 +754,7 @@ type orderedHook struct {
 
 // BeforeLoad logs the call with what ctx holds under each name, and returns ctx with the hook's
 // next value added.
-func (h *orderedHook) BeforeLoad(ctx context.Context, _ *gorm.DB) context.Context {
+func (h *orderedHook) BeforeLoad(ctx context.Context, _ *gorm.DB, _ LoadScope) context.Context {
 	h.calls++
 	value := fmt.Sprintf("%s#%d", h.name, h.calls)
 	seen := make([]string, 0, len(h.log.names))
@@ -637,6 +769,11 @@ func (h *orderedHook) BeforeLoad(ctx context.Context, _ *gorm.DB) context.Contex
 func (h *orderedHook) AfterLoad(ctx context.Context, loaded []Ref) {
 	h.log.add(fmt.Sprintf("%s AfterLoad reads %v", h.name, ctx.Value(orderedKey(h.name))))
 	h.log.list("AfterLoad", loaded)
+}
+
+// AfterLoadFailed logs the call with the value it reads back from ctx.
+func (h *orderedHook) AfterLoadFailed(ctx context.Context, _ LoadScope, _ error) {
+	h.log.add(fmt.Sprintf("%s AfterLoadFailed reads %v", h.name, ctx.Value(orderedKey(h.name))))
 }
 
 // AfterRemove logs the call.
@@ -707,9 +844,9 @@ func TestABeforeLoadReturningNilKeepsTheContextAndItsAfterLoadStillRuns(t *testi
 	if err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g3"}}); err != nil {
 		t.Fatal(err)
 	}
-	requireCalls(t, adds, beforeLoadCall(1), afterLoadCall(1, readRef("group", "g3")))
+	requireCalls(t, adds, beforeLoadCall(1, scopeOf(readRef("group", "g3"))), afterLoadCall(1, readRef("group", "g3")))
 	requireCalls(t, keeps,
-		hookCall{hook: "BeforeLoad"},
+		hookCall{hook: "BeforeLoad", scope: scopeOf(readRef("group", "g3"))},
 		hookCall{hook: "AfterLoad", refs: []Ref{readRef("group", "g3")}},
 	)
 	if !slices.Equal(callerSeen, []any{"caller", "caller"}) {

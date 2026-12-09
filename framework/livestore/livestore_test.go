@@ -81,6 +81,8 @@ type fixture struct {
 	childHook atomic.Pointer[func()]
 	// itemHook runs inside the items ByID read, after the query.
 	itemHook atomic.Pointer[func()]
+	// itemErr runs before the items ByID query; an error it returns fails the read.
+	itemErr atomic.Pointer[func() error]
 	// readErr runs before the groups ByID query; an error it returns fails the read.
 	readErr atomic.Pointer[func() error]
 	// pageHook runs inside the groups Page read, after the page's records are built.
@@ -146,6 +148,11 @@ func newFixture(t *testing.T) *fixture {
 	byID := items.ByID
 	items.ByID = func(ctx context.Context, db *gorm.DB, ids []string) ([]*item, error) {
 		f.byID.Add(1)
+		if h := f.itemErr.Load(); h != nil {
+			if err := (*h)(); err != nil {
+				return nil, err
+			}
+		}
 		recs, err := byID(ctx, db, ids)
 		if h := f.itemHook.Load(); h != nil {
 			(*h)()
