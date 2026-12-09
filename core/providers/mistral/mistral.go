@@ -294,16 +294,23 @@ func (provider *MistralProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 // mistralChatResponseHandler normalizes a non-streaming text and thinking content
 // array while keeping the original provider bytes for raw-response diagnostics.
 func mistralChatResponseHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
-	return mistralChatContentArrayHandler(responseBody, response, requestBody, sendBackRawRequest, sendBackRawResponse, "message")
+	return mistralChatContentArrayHandler(responseBody, response, requestBody, sendBackRawRequest, sendBackRawResponse, "message", false)
 }
 
 // mistralChatStreamResponseHandler normalizes a streamed text and thinking content
 // array while keeping the original provider bytes for raw-response diagnostics.
 func mistralChatStreamResponseHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
-	return mistralChatContentArrayHandler(responseBody, response, requestBody, sendBackRawRequest, sendBackRawResponse, "delta")
+	return mistralChatContentArrayHandler(responseBody, response, requestBody, sendBackRawRequest, sendBackRawResponse, "delta", true)
 }
 
-func mistralChatContentArrayHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool, container string) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
+// mistralChatContentArrayHandler normalizes the text and thinking content array of
+// one response container. strict rejects a block type the flattening cannot
+// represent, which is the streaming contract: a stream that cannot be normalized
+// must fail loudly rather than emit a truncated answer. A non-streaming body is
+// tolerant instead, because values like citation reference blocks are valid there
+// and the untransformed array is the same shape the caller got before this handler
+// existed.
+func mistralChatContentArrayHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool, container string, strict bool) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
 	if sendBackRawResponse {
 		var raw bytes.Buffer
 		if err := schemas.Compact(&raw, responseBody); err != nil {
@@ -313,7 +320,7 @@ func mistralChatContentArrayHandler(responseBody []byte, response *schemas.Bifro
 		}
 	}
 
-	normalized, err := normalizeMistralContentArray(responseBody, container)
+	normalized, err := normalizeMistralContentArray(responseBody, container, strict)
 	if err != nil {
 		return nil, rawResponse, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
 	}
@@ -321,7 +328,7 @@ func mistralChatContentArrayHandler(responseBody []byte, response *schemas.Bifro
 	return rawRequest, rawResponse, bifrostErr
 }
 
-func normalizeMistralContentArray(body []byte, container string) ([]byte, error) {
+func normalizeMistralContentArray(body []byte, container string, strict bool) ([]byte, error) {
 	if !sonic.Valid(body) {
 		return nil, errors.New("invalid mistral response JSON")
 	}
@@ -356,6 +363,9 @@ func normalizeMistralContentArray(body []byte, container string) ([]byte, error)
 			for blockIndex, block := range content.Array() {
 				blockType := block.Get("type")
 				if !block.IsObject() || blockType.Type != gjson.String {
+					if !strict {
+						return body, nil
+					}
 					return nil, fmt.Errorf("unsupported mistral content block at choices[%d].%s[%d]: expected text or thinking block", choiceIndex, contentField, blockIndex)
 				}
 				switch blockType.String() {
@@ -384,6 +394,13 @@ func normalizeMistralContentArray(body []byte, container string) ([]byte, error)
 					}
 					hasReasoning = true
 				default:
+					if !strict {
+						// A non-streaming answer can carry block types this flattening does
+						// not model, such as the citation reference block Mistral returns
+						// after a tool supplies source documents. They are valid there, so
+						// leave the body as the provider sent it instead of failing the call.
+						return body, nil
+					}
 					return nil, fmt.Errorf("unsupported mistral content block at choices[%d].%s[%d]: expected text or thinking block", choiceIndex, contentField, blockIndex)
 				}
 			}
