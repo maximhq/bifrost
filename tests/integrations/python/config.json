@@ -20,6 +20,12 @@
         "connection_string": "http://localhost:3012/sse",
         "tools_to_execute": ["slow_echo"],
         "tools_to_auto_execute": ["slow_echo"]
+      },
+      {
+        "name": "bare_mcp",
+        "connection_type": "sse",
+        "connection_string": "http://localhost:3012/sse",
+        "tools_to_execute": ["bare_echo"]
       }
     ]
   },
@@ -44,6 +50,16 @@
           "models": ["bf-nocontent-gpt-4o-mini"],
           "aliases": { "bf-nocontent-gpt-4o-mini": { "model_id": "gpt-4o-mini" } },
           "disable_content_logging": true
+        },
+        {
+          "name": "OpenAI Service Tier Key",
+          "value": "env.OPENAI_API_KEY",
+          "weight": 0,
+          "models": ["gpt-4o-mini", "gpt-4o-mini-tier-auto"],
+          "service_tier": "priority",
+          "aliases": {
+            "gpt-4o-mini-tier-auto": { "model_id": "gpt-4o-mini", "service_tier": "auto" }
+          }
         }
       ],
       "network_config": {
@@ -202,7 +218,10 @@
           "value": "env.ANTHROPIC_API_KEY",
           "weight": 1,
           "models": ["*"],
-          "use_for_batch_api": true
+          "use_for_batch_api": true,
+          "aliases": {
+            "claude-haiku-4-5-tier-default": { "model_id": "claude-haiku-4-5", "service_tier": "default" }
+          }
         }
       ],
       "network_config": {
@@ -222,7 +241,10 @@
           "value": "env.GEMINI_API_KEY",
           "weight": 1,
           "models": ["*"],
-          "use_for_batch_api": true
+          "use_for_batch_api": true,
+          "aliases": {
+            "gemini-3.8-flash-tier-priority": { "model_id": "gemini-3.8-flash", "service_tier": "priority" }
+          }
         }
       ],
       "network_config": {
@@ -251,6 +273,7 @@
             "minimaxai/minimax-m2-maas",
             "gemini-3.6-flash",
             "claude-fable-5-1",
+            "claude-fable-5-2",
             "gemini-3-pro-image",
             "gemini-3.7-flash",
             "gemini-3.1-flash-lite",
@@ -258,8 +281,15 @@
             "gemini-3.1-pro-preview",
             "gemini-3-flash-preview",
             "gemini-4-argon",
+            "gemini-4-carbon",
             "claude-opus-5-5",
-            "claude-sonnet-5-5"
+            "claude-sonnet-5-5",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra"
           ]
         },
         {
@@ -276,6 +306,7 @@
             "moonshotai/kimi-k2-thinking-maas",
             "minimaxai/minimax-m2-maas",
             "claude-fable-5-1",
+            "claude-fable-5-2",
             "claude-opus-5-5",
             "claude-sonnet-5-5"
           ]
@@ -297,7 +328,29 @@
             "gemini-3.1-flash-lite-preview",
             "gemini-3.1-pro-preview",
             "gemini-3-flash-preview",
-            "gemini-4-argon"
+            "gemini-4-argon",
+            "gemini-4-carbon",
+            "gemini-3.7-flash-tier-priority"
+          ],
+          "aliases": {
+            "gemini-3.7-flash-tier-priority": { "model_id": "gemini-3.7-flash", "service_tier": "priority" }
+          }
+        },
+        {
+          "name": "Vertex Global (OpenAI)",
+          "vertex_key_config": {
+            "project_id": "env.VERTEX_PROJECT_ID",
+            "region": "global",
+            "auth_credentials": "env.VERTEX_CREDENTIALS"
+          },
+          "weight": 1,
+          "models": [
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra"
           ]
         }
       ],
@@ -575,6 +628,7 @@
           "value": "env.AZURE_API_KEY",
           "aliases": {
             "Microsoft-Decision-1": "Decision-1",
+            "gpt-4o-mini-tier-auto": { "model_id": "gpt-4o-mini", "service_tier": "auto" },
             "speech-neural": { "model_id": "neural", "use_speech_endpoints": true },
             "speech-mai-voice": { "model_id": "MAI-Voice-2.1-Flash", "use_speech_endpoints": true },
             "speech-fast-transcription": {
@@ -620,6 +674,7 @@
               "gpt-5.6-luna": "gpt-5.6-luna",
               "claude-opus-5": "claude-opus-5",
               "claude-sonnet-5": "claude-sonnet-5",
+              "claude-sonnet-5-5": "claude-sonnet-5-5",
               "claude-opus-4-8": "claude-opus-4-8",
               "claude-opus-4-7": "claude-opus-4-7-1",
               "claude-opus-4-6": "claude-opus-4-6",
@@ -699,6 +754,19 @@
           },
           "weight": 1,
           "models": ["stability.stable-image-core-v1:1"]
+        },
+        {
+          "name": "Bedrock List Models Profile Alias",
+          "bedrock_key_config": {
+            "access_key": "env.AWS_ACCESS_KEY_ID",
+            "secret_key": "env.AWS_SECRET_ACCESS_KEY",
+            "region": "env.AWS_REGION"
+          },
+          "weight": 1,
+          "models": ["bf-listmodels-profile-alias"],
+          "aliases": {
+            "bf-listmodels-profile-alias": { "model_id": "global.anthropic.claude-sonnet-4-6" }
+          }
         }
       ],
       "network_config": {
@@ -834,6 +902,10 @@
           "use_for_batch_api": false,
           "aliases": {
             "deepseek-v4-flash-anthropic": {
+              "model_id": "deepseek-flash",
+              "use_anthropic_endpoints": true
+            },
+            "deepseek-v4-flash-served-anthropic": {
               "model_id": "deepseek-v4-flash",
               "use_anthropic_endpoints": true
             },
@@ -1317,6 +1389,27 @@
             "index": 2
           }
         ]
+      }
+    },
+    "openai_raw_errors": {
+      "send_back_raw_request": true,
+      "send_back_raw_response": true,
+      "store_raw_request_response": true,
+      "raw_request_response_mode": "errors_only",
+      "keys": [
+        {
+          "name": "OpenAI API Key",
+          "value": "env.OPENAI_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ],
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "is_key_less": false
+      },
+      "network_config": {
+        "default_request_timeout_in_seconds": 300
       }
     },
     "anthropic_pc_edge": {
@@ -1849,6 +1942,15 @@
           },
           {
             "relay_name": "harness-relay-beta"
+          },
+          {
+            "relay_name": "harness-relay-forced"
+          },
+          {
+            "relay_name": "harness-relay-jobs"
+          },
+          {
+            "relay_name": "harness-relay-routes"
           }
         ]
       },
@@ -1860,6 +1962,20 @@
         "relay_grants": [
           {
             "relay_name": "harness-relay-alpha"
+          }
+        ]
+      },
+      {
+        "name": "Harness relay key granted one route of harness-relay-routes",
+        "id": "vk-harness-relay-route",
+        "value": "sk-bf-harness-relay-route",
+        "is_active": true,
+        "relay_configs": [
+          {
+            "relay_name": "harness-relay-routes",
+            "routes": [
+              "5e1a7c00-0000-4000-8000-00000000a11d"
+            ]
           }
         ]
       },
@@ -1928,6 +2044,24 @@
         {
           "method": "GET",
           "path": "/v1/status"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/files/**",
+          "billable": true,
+          "usage": {
+            "cost_per_request": 0.003,
+            "cost_per_unit": 0
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/v1/files/**/meta",
+          "billable": true,
+          "usage": {
+            "cost_per_request": 0.007,
+            "cost_per_unit": 0
+          }
         },
         {
           "method": "POST",
@@ -2014,6 +2148,14 @@
         {
           "method": "POST",
           "path": "/v1/echo"
+        },
+        {
+          "method": "POST",
+          "path": "/v1/forced",
+          "body_overrides": {
+            "include_usage": true,
+            "options.depth": "advanced"
+          }
         }
       ]
     },
@@ -2053,6 +2195,169 @@
         "cost_per_request": 0.003
       },
       "skip_route_check": true
+    },
+    {
+      "name": "harness-relay-routes",
+      "description": "Harness relay (relays-e2e): pinned route IDs and skip_route_check, granted per route to vk-harness-relay-route",
+      "base_url": "http://127.0.0.1:8783",
+      "auth": {
+        "type": "none"
+      },
+      "usage": {
+        "cost_per_request": 0.001
+      },
+      "skip_route_check": true,
+      "routes": [
+        {
+          "id": "5e1a7c00-0000-4000-8000-00000000a11d",
+          "method": "POST",
+          "path": "/v1/allowed"
+        },
+        {
+          "id": "5e1a7c00-0000-4000-8000-00000000de1d",
+          "method": "POST",
+          "path": "/v1/denied"
+        }
+      ]
+    },
+    {
+      "name": "harness-relay-forced",
+      "description": "Harness relay (relays-e2e): Tavily-shaped body_overrides. The relay forces include_usage: true on every call, routes add or replace fields, and the fixture's /v1/gated/** reports credits only when include_usage is true",
+      "base_url": "http://127.0.0.1:8783",
+      "auth": {
+        "type": "bearer"
+      },
+      "credential": {
+        "value": "sk-harness-relay-forced"
+      },
+      "usage": {
+        "units_path": "usage.credits",
+        "cost_per_unit": 0.008
+      },
+      "body_overrides": {
+        "include_usage": true
+      },
+      "skip_route_check": true,
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/v1/gated/search"
+        },
+        {
+          "method": "POST",
+          "path": "/v1/gated/deep",
+          "body_overrides": {
+            "options.depth": "advanced"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/gated/off",
+          "body_overrides": {
+            "include_usage": false
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/v1/gated/status"
+        },
+        {
+          "method": "POST",
+          "path": "/v1/gated/stream",
+          "stream": true
+        },
+        {
+          "method": "POST",
+          "path": "/v1/gated/disabled",
+          "enabled": false
+        },
+        {
+          "method": "POST",
+          "path": "/v1/gated/raw",
+          "inherit_body_overrides": false
+        },
+        {
+          "method": "POST",
+          "path": "/v1/gated/own",
+          "inherit_body_overrides": false,
+          "body_overrides": {
+            "options.depth": "advanced"
+          }
+        }
+      ]
+    },
+    {
+      "name": "harness-relay-jobs",
+      "description": "Harness relay (relays-e2e): Textract-shaped async jobs. The start route charges a $0.01 fee and starts a job that settles once at DocumentMetadata.Pages x $0.05; the caller's own status checks are free. /v1/rest/jobs starts a job whose id lands in the poll path",
+      "base_url": "http://127.0.0.1:8783",
+      "auth": {
+        "type": "bearer"
+      },
+      "credential": {
+        "value": "sk-harness-relay-jobs"
+      },
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/v1/textract",
+          "headers": {
+            "X-Amz-Target": "Textract.StartDocumentAnalysis"
+          },
+          "usage": {
+            "cost_per_request": 0.01
+          },
+          "job": {
+            "id_path": "JobId",
+            "poll": {
+              "method": "POST",
+              "path": "/v1/textract",
+              "headers": {
+                "X-Amz-Target": "Textract.GetDocumentAnalysis"
+              },
+              "body": "{\"JobId\":\"{{job.id}}\"}",
+              "content_type": "application/x-amz-json-1.1"
+            },
+            "status_path": "JobStatus",
+            "succeeded": [
+              "SUCCEEDED",
+              "PARTIAL_SUCCESS"
+            ],
+            "failed": [
+              "FAILED"
+            ],
+            "interval_seconds": 2,
+            "timeout_seconds": 300,
+            "usage": {
+              "units_path": "DocumentMetadata.Pages",
+              "cost_per_unit": 0.05
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/rest/jobs",
+          "usage": {
+            "cost_per_request": 0.01
+          },
+          "job": {
+            "id_path": "id",
+            "poll": {
+              "method": "GET",
+              "path": "/v1/rest/jobs/{{job.id}}"
+            },
+            "status_path": "status",
+            "succeeded": [
+              "done"
+            ],
+            "interval_seconds": 2,
+            "timeout_seconds": 60
+          }
+        },
+        {
+          "method": "GET",
+          "path": "/v1/rest/jobs/**"
+        }
+      ]
     }
   ],
   "server": {

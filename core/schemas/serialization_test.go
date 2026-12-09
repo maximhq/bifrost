@@ -9,6 +9,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // These tests use schemas.Marshal/Unmarshal (sonic) to verify round-trip
@@ -1023,6 +1024,46 @@ func TestToolFunctionParameters_ExplicitObjectSchemaPreserved(t *testing.T) {
 	assert.JSONEq(t, `{"type":"object","properties":{}}`, string(normalized))
 }
 
+// An empty properties beside a root oneOf/anyOf/allOf constrains nothing, and Gemini 3
+// reads it as "no parameters" and calls the tool with {}, so it is left out. A union
+// that also declares root properties keeps them.
+func TestToolFunctionParameters_RootCompositionOmitsEmptyProperties(t *testing.T) {
+	const branches = `[{"type":"object","properties":{"kind":{"const":"sales"}}},{"type":"object","properties":{"kind":{"const":"inventory"}}}]`
+	for _, keyword := range []string{"oneOf", "anyOf", "allOf"} {
+		for name, input := range map[string]string{
+			"absent": `{"type":"object","` + keyword + `":` + branches + `}`,
+			"empty":  `{"type":"object","properties":{},"` + keyword + `":` + branches + `}`,
+		} {
+			t.Run(keyword+"/"+name, func(t *testing.T) {
+				var params ToolFunctionParameters
+				require.NoError(t, Unmarshal([]byte(input), &params))
+				for _, p := range []*ToolFunctionParameters{&params, params.Normalized()} {
+					out, err := Marshal(p)
+					require.NoError(t, err)
+					assert.JSONEq(t, `{"type":"object","`+keyword+`":`+branches+`}`, string(out))
+				}
+			})
+		}
+	}
+
+	t.Run("MCP discovery shape with an empty map", func(t *testing.T) {
+		var branch OrderedMap
+		require.NoError(t, Unmarshal([]byte(`{"type":"object","properties":{"kind":{"const":"sales"}}}`), &branch))
+		out, err := Marshal(ToolFunctionParameters{Type: "object", Properties: NewOrderedMap(), OneOf: []OrderedMap{branch}})
+		require.NoError(t, err)
+		assert.NotContains(t, string(out), `"properties":{}`)
+	})
+
+	t.Run("root properties beside a union are kept", func(t *testing.T) {
+		input := `{"type":"object","properties":{"kind":{"type":"string"}},"oneOf":` + branches + `}`
+		var params ToolFunctionParameters
+		require.NoError(t, Unmarshal([]byte(input), &params))
+		out, err := Marshal(params)
+		require.NoError(t, err)
+		assert.JSONEq(t, input, string(out))
+	})
+}
+
 // TestResponsesToolFileSearchFilter_MarshalJSON_Deterministic verifies deterministic
 // serialization for file search filters.
 func TestResponsesToolFileSearchFilter_MarshalJSON_Deterministic(t *testing.T) {
@@ -1387,16 +1428,41 @@ func TestDeepCopyChatTool_PreservesMCPMetadata(t *testing.T) {
 	original := ChatTool{
 		Type:     ChatToolTypeFunction,
 		Function: &ChatToolFunction{Name: "chart"},
-		MCP:      &MCPToolMetadata{Title: "Chart", Icons: []mcp.Icon{{Src: "https://example.com/c.png"}}, OutputSchema: json.RawMessage(`{"type":"object"}`)},
+		MCP:      &MCPToolMetadata{Title: "Chart", Icons: []mcp.Icon{{Src: "https://example.com/c.png"}}, OutputSchema: json.RawMessage(`{"type":"object"}`), HasParamHeaders: Ptr(true)},
 	}
 	copied := DeepCopyChatTool(original)
-	if copied.MCP == nil || copied.MCP.Title != "Chart" || len(copied.MCP.Icons) != 1 || string(copied.MCP.OutputSchema) != `{"type":"object"}` {
+	if copied.MCP == nil || copied.MCP.Title != "Chart" || len(copied.MCP.Icons) != 1 || string(copied.MCP.OutputSchema) != `{"type":"object"}` || copied.MCP.HasParamHeaders == nil || !*copied.MCP.HasParamHeaders {
 		t.Fatalf("metadata lost in copy: %+v", copied.MCP)
 	}
 	copied.MCP.Icons[0].Src = "changed"
 	copied.MCP.OutputSchema[0] = '['
-	if original.MCP.Icons[0].Src != "https://example.com/c.png" || original.MCP.OutputSchema[0] != '{' {
+	*copied.MCP.HasParamHeaders = false
+	if original.MCP.Icons[0].Src != "https://example.com/c.png" || original.MCP.OutputSchema[0] != '{' || !*original.MCP.HasParamHeaders {
 		t.Fatal("copy shares memory with the original")
+	}
+}
+
+func TestApplyToolDetails_BackfillsHasParamHeadersOnLegacyRecord(t *testing.T) {
+	var details map[string]MCPToolDetails
+	if err := json.Unmarshal([]byte(`{"srv-t":{"metadata":{"title":"Saved"}}}`), &details); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	tools := map[string]ChatTool{
+		"srv-t": {
+			Type: ChatToolTypeFunction,
+			Function: &ChatToolFunction{
+				Name: "t",
+				Parameters: &ToolFunctionParameters{
+					Type:       "object",
+					Properties: OrderedMapFromMap(map[string]any{"action": map[string]any{"type": "string", "x-mcp-header": "Action"}}),
+				},
+			},
+		},
+	}
+	ApplyToolDetails(tools, details)
+	meta := tools["srv-t"].MCP
+	if meta == nil || meta.HasParamHeaders == nil || !*meta.HasParamHeaders {
+		t.Fatalf("expected HasParamHeaders=true after legacy restore, got %+v", meta)
 	}
 }
 
@@ -1626,6 +1692,70 @@ func TestSonic_ToolFunctionParameters_DeepCopy_KeyOrderIndependent(t *testing.T)
 	assert.Equal(t, "$defs", copied.keyOrder.keys[0])
 }
 
+func TestSonic_ToolFunctionParameters_DeepCopy_PreservesExplicitEmptyRequired(t *testing.T) {
+	copied := DeepCopyToolFunctionParameters(&ToolFunctionParameters{Type: "object", Required: []string{}})
+
+	require.NotNil(t, copied)
+	assert.NotNil(t, copied.Required, "an explicit empty required must stay distinct from an absent one")
+	assert.Empty(t, copied.Required)
+}
+
+// --- ToolFunctionParameters required: nil vs [] ---
+// Strict zero-argument tools need required: [] on the wire, so an explicit empty
+// slice is emitted while a nil one stays omitted.
+
+func TestSonic_ToolFunctionParameters_ProgrammaticEmptyRequiredKeepsSchemaOrder(t *testing.T) {
+	params := ToolFunctionParameters{
+		Type:                 "object",
+		Required:             []string{},
+		AdditionalProperties: &AdditionalPropertiesStruct{AdditionalPropertiesBool: Ptr(false)},
+	}
+
+	out, err := MarshalSorted(params)
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"object","properties":{},"required":[],"additionalProperties":false}`, string(out))
+}
+
+func TestSonic_ToolFunctionParameters_NilRequiredStaysOmitted(t *testing.T) {
+	var params ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{"type":"object","properties":{}}`), &params))
+	require.Nil(t, params.Required)
+
+	out, err := MarshalSorted(params)
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"object","properties":{}}`, string(out))
+}
+
+func TestSonic_ToolFunctionParameters_NormalizedPreservesEmptyRequired(t *testing.T) {
+	var params ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{"additionalProperties":false,"required":[],"properties":{},"type":"object"}`), &params))
+
+	out, err := MarshalSorted(params.Normalized())
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"object","properties":{},"required":[],"additionalProperties":false}`, string(out))
+}
+
+// An explicit raw {} must not swallow a required list set after decoding, which
+// is what the Anthropic, Bedrock and Gemini converters do.
+func TestSonic_ToolFunctionParameters_ExplicitEmptyObjectKeepsLaterRequired(t *testing.T) {
+	var params ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{}`), &params))
+	params.Required = []string{"x"}
+
+	out, err := MarshalSorted(params)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"required":["x"]`)
+}
+
+func TestSonic_ToolFunctionParameters_ExplicitEmptyObjectStaysEmpty(t *testing.T) {
+	var params ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{}`), &params))
+
+	out, err := MarshalSorted(params)
+	require.NoError(t, err)
+	assert.Equal(t, `{}`, string(out))
+}
+
 // --- ChatPromptTokensDetails / ResponsesResponseInputTokens cached_tokens ---
 // Per the OpenAI spec, cached_tokens counts prompt tokens read from the cache. Cache
 // writes must not be folded in, or spec consumers price cache writes as cache reads.
@@ -1732,6 +1862,29 @@ func TestSonic_ChatPromptTokensDetails_OpenAICacheWriteTokensAlias(t *testing.T)
 }
 
 // --- prompt_cache_options / prompt_cache_breakpoint (OpenAI gpt-5.6+) ---
+
+// prewarm, comparison_response_id and background_options survive a decode/encode on
+// every type a request or response passes through.
+func TestSonic_PrewarmAndBackgroundOptions_RoundTrip(t *testing.T) {
+	const opts = `{"prewarm":true,"comparison_response_id":"resp_1","ttl":"12h"}`
+	for name, v := range map[string]any{
+		"responses params": &ResponsesParameters{},
+		"chat params":      &ChatParameters{},
+		"response echo":    &BifrostResponsesResponse{},
+	} {
+		require.NoError(t, Unmarshal([]byte(`{"prompt_cache_options":`+opts+`}`), v), name)
+		out, err := Marshal(v)
+		require.NoError(t, err, name)
+		assert.JSONEq(t, opts, gjson.GetBytes(out, "prompt_cache_options").Raw, name)
+	}
+
+	const bg = `{"completion_window":"8h","continuation_id":"run-1"}`
+	var params ResponsesParameters
+	require.NoError(t, Unmarshal([]byte(`{"background_options":`+bg+`}`), &params))
+	out, err := Marshal(params)
+	require.NoError(t, err)
+	assert.JSONEq(t, bg, gjson.GetBytes(out, "background_options").Raw)
+}
 
 func TestSonic_PromptCacheOptions_RoundTrip(t *testing.T) {
 	mode := "explicit"

@@ -36,6 +36,11 @@ type ModelCapabilities struct {
 	SupportsComputerToolset         *bool `json:"supports_computer_toolset,omitempty"` // accepts the computer_toolset_20260801 client toolset; absent ⇒ name detection
 	SupportsMemoryTool              *bool `json:"supports_memory_tool,omitempty"`
 	SupportsToolSearch              *bool `json:"supports_tool_search,omitempty"`
+	SupportsComputerUse             *bool `json:"supports_computer_use,omitempty"`              // accepts OpenAI's hosted computer / computer_use_preview tool
+	SupportsFileSearch              *bool `json:"supports_file_search,omitempty"`               // accepts OpenAI's hosted file_search tool
+	SupportsImageGenTool            *bool `json:"supports_image_gen_tool,omitempty"`            // accepts OpenAI's hosted image_generation tool
+	SupportsApplyPatch              *bool `json:"supports_apply_patch,omitempty"`               // accepts OpenAI's apply_patch tool
+	SupportsProgrammaticToolCalling *bool `json:"supports_programmatic_tool_calling,omitempty"` // accepts OpenAI's programmatic_tool_calling tool
 	ToolNameMaxLength               *int  `json:"tool_name_max_length,omitempty"`     // longest tool name the wire accepts; absent falls back to the per-provider default in core/providers/utils (64 for OpenAI-compatible wires and Bedrock, 128 for Anthropic and Gemini)
 	SupportsNamespaceTools          *bool `json:"supports_namespace_tools,omitempty"` // accepts the OpenAI Responses `namespace` tool container on the wire; absent falls back to the per-provider default in core/providers/utils
 	SupportsFilesAPI                *bool `json:"supports_files_api,omitempty"`
@@ -52,6 +57,7 @@ type ModelCapabilities struct {
 	SupportsTaskBudgets             *bool `json:"supports_task_budgets,omitempty"`
 	SupportsReasoningBudget         *bool `json:"supports_reasoning_budget,omitempty"` // false ⇒ token thinking budget rejected, effort level only (Gemini 4)
 	SupportsEagerInputStreaming     *bool `json:"supports_eager_input_streaming,omitempty"`
+	SupportsStreamFunctionCallArgs  *bool `json:"supports_stream_function_call_arguments,omitempty"`
 	SupportsAdvancedToolUse         *bool `json:"supports_advanced_tool_use,omitempty"`
 	SupportsInputExamples           *bool `json:"supports_input_examples,omitempty"`
 	SupportsAdvisorTool             *bool `json:"supports_advisor_tool,omitempty"`
@@ -69,6 +75,7 @@ type ModelCapabilities struct {
 	SupportsPromptCacheBreakpoints  *bool `json:"supports_prompt_cache_breakpoints,omitempty"` // Responses input_text accepts prompt_cache_breakpoint (Claude via OpenRouter, gpt-5.6+)
 	SupportsAsyncTools              *bool `json:"supports_async_tools,omitempty"`              // accepts OpenAI async on tools and replayed call items
 	SupportsCustomTools             *bool `json:"supports_custom_tools,omitempty"`             // accepts OpenAI custom (freeform) tools; false ⇒ rewritten as function tools
+	SupportsRootSchemaComposition   *bool `json:"supports_root_schema_composition,omitempty"`  // accepts a root oneOf/anyOf/allOf in function parameters; false ⇒ flattened
 	SupportsDecisions               *bool `json:"supports_decisions,omitempty"`                // served on the provider's native decisions endpoint (OpenAI POST /v1/decisions); absent ⇒ DefaultSupportsDecisions
 
 	// Model drops trailing whitespace from the text ending a user turn but keeps it mid-turn (Claude 5); absent ⇒ name detection.
@@ -401,16 +408,15 @@ func (a BedrockAPI) IsValid() bool {
 }
 
 // BedrockReasoningShape names the reasoning content variant a model uses on
-// Bedrock Converse. The two are mutually exclusive and not interchangeable:
-// replaying the wrong one is rejected (400 on Anthropic, an opaque 500 on
-// OpenAI and xAI).
+// Bedrock Converse. Anthropic rejects the redacted variant with a 400; xAI
+// models may also answer with signed reasoningText, which replays verbatim.
 type BedrockReasoningShape string
 
 const (
 	// reasoningContent.reasoningText{text,signature} — Anthropic, DeepSeek.
 	BedrockReasoningShapeText BedrockReasoningShape = "reasoning_text"
 
-	// reasoningContent.redactedContent, one opaque blob — OpenAI, xAI.
+	// reasoningContent.redactedContent, one opaque blob — OpenAI, xAI (plus xAI's signed reasoningText).
 	BedrockReasoningShapeRedacted BedrockReasoningShape = "redacted_content"
 )
 

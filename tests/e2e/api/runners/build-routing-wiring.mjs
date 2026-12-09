@@ -13,7 +13,8 @@
 // Verification:
 //   * sync — on success assert extra_fields.routing_info {provider, model, key,
 //     resolved_key_alias}; on rejection assert the error message (routing_info is
-//     empty on errors). Each routing request is sent once and judged once: before a
+//     empty on errors raised before a route is chosen, and names the route on
+//     errors after one is). Each routing request is sent once and judged once: before a
 //     scenario's first inference request, a polling step waits for the model
 //     catalog to list every provider's models (live discovery), and asserts nothing
 //     about routing, so a route that only shows up on a retry fails.
@@ -54,6 +55,18 @@ const NAME_PREFIX = "catwiring-rt-";
 // read from the Bifrost process env at request time — no secret in the collection,
 // nothing injected by the runner). base_url is omitted; the base type's default
 // applies. Models are current, cheap, and asserted only as substrings/membership.
+// A Bedrock model whose Converse backend reads s3:// media, and a chat content naming one image.
+const BEDROCK_S3_MEDIA_MODEL = "us.amazon.nova-lite-v1:0";
+// The bucket the listing key allows under jobs/. The served chat reads jobs/img.png from it, so a
+// live run sets bedrock_s3_media_bucket to a bucket the Bedrock credentials can read holding that
+// PNG. The refused chat names private/img.png in the same bucket, outside every key's list
+// whatever bucket the run sets.
+const BEDROCK_S3_MEDIA_BUCKET = "{{bedrock_s3_media_bucket}}";
+// A bucket no key lists: derived from the listed one, so it never equals it whatever the run sets
+// (bucket names compare exactly).
+const BEDROCK_S3_UNLISTED_BUCKET = `${BEDROCK_S3_MEDIA_BUCKET}-unlisted`;
+const s3Image = (url) => [{ type: "text", text: "describe" }, { type: "image_url", image_url: { url } }];
+
 const PROVIDERS = {
   openai: { base: "openai", env: "OPENAI_API_KEY", model: "gpt-4o-mini", altModel: "gpt-4o" },
   anthropic: { base: "anthropic", env: "ANTHROPIC_API_KEY", model: "claude-haiku-4-5", altModel: "claude-sonnet-4-5" },
@@ -106,8 +119,10 @@ const MODEL_B = PROVIDERS.openai.model; // gpt-4o-mini
 // Spec helpers
 // --------------------------------------------------------------------------- //
 
-function key({ id, models = [], blacklisted = [], enabled = true, aliases = {}, weight, badKey = false } = {}) {
-  return { id, models, blacklisted, enabled, aliases, weight, badKey };
+// batchS3Config is a Bedrock key's batch_s3_config (bucket list, allow_any_bucket), merged into the
+// provider's bedrock_key_config.
+function key({ id, models = [], blacklisted = [], enabled = true, aliases = {}, weight, badKey = false, serviceTier, batchS3Config } = {}) {
+  return { id, models, blacklisted, enabled, aliases, weight, badKey, serviceTier, batchS3Config };
 }
 
 // Key names must be unique across all providers, so namespace by scenario + key
@@ -123,12 +138,18 @@ function keyBody(k, name, prov) {
     out.value = "sk-deadbeef-invalid-000";
   } else if (prov.keyConfig) Object.assign(out, prov.keyConfig);
   else out.value = `env.${prov.env}`;
+  if (k.batchS3Config) {
+    if (!out.bedrock_key_config) throw new Error(`key ${k.id}: batchS3Config needs a bedrock provider`);
+    // A copy, so the shared PROVIDERS entry never carries one key's bucket config into another.
+    out.bedrock_key_config = { ...out.bedrock_key_config, batch_s3_config: k.batchS3Config };
+  }
   if (k.blacklisted.length) out.blacklisted_models = [...k.blacklisted];
   // prov.aliasFor lets a provider expose a common model name (e.g. Bedrock maps
   // claude-sonnet-4-5 → its inference-profile id). Scenario aliases win on conflict.
   const aliases = { ...(prov.aliasFor || {}), ...k.aliases };
   if (Object.keys(aliases).length) out.aliases = aliases;
   if (k.weight != null) out.weight = k.weight;
+  if (k.serviceTier != null) out.service_tier = k.serviceTier;
   return out;
 }
 
@@ -169,6 +190,16 @@ function routeHeaderLines(step, jsNameOf) {
 }
 
 function routeAssertLines(sid, step, jsNameOf) {
+  if (step.expectServedBy != null) {
+    // The request succeeded on this key. Error answers carry routing headers too, so the status
+    // is checked first: any other status (a storage refusal, auth, a missing object, 5xx) fails.
+    return [
+      "if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+      `var expectedKey = ${jsKeyName(sid, step.expectServedBy)};`,
+      "var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+      "if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+    ];
+  }
   if (step.expectStatus === 200 && step.endpoint === "anthropic") {
     // The /anthropic route answers in the Messages shape; routing info rides on the headers.
     const lines = [
@@ -447,7 +478,7 @@ function expandScenario(sc) {
     }
     catalogPending = [];
   };
-  const inferenceSteps = new Set(["route", "keyDistribution", "providerDistribution"]);
+  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution"]);
 
   for (const step of sc.steps) {
     if (inferenceSteps.has(step.type) && catalogPending.length) awaitCatalog();
@@ -510,7 +541,8 @@ function expandScenario(sc) {
           // layer (governance LB) resolves the provider. routeRef targets a
           // specific provider in a multi-provider scenario (default: self).
           model: step.bareModel ? step.model : `${nameOf(step.routeRef)}/${step.model}`,
-          messages: [{ role: "user", content: "Reply with the single word: ok." }],
+          // content replaces the prompt with content parts, for a step whose request names media.
+          messages: [{ role: "user", content: step.content || "Reply with the single word: ok." }],
           max_tokens: 5,
         };
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
@@ -530,6 +562,22 @@ function expandScenario(sc) {
         ] : null;
         items.push(item(nextId("route"), name, request("POST", url(path), body, headers),
           events(pre, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
+        break;
+      }
+      case "storageRoute": {
+        // A file content read naming a caller-chosen storage location (fileId, an s3:// or gs:// URI)
+        // on this scenario's provider: which keys may sign it is the key eligibility under test.
+        const name = uniq(step.label);
+        const headers = step.useVk === false ? [] : [{ key: "x-bf-vk", value: `{{vkval_${sid}}}` }];
+        if (step.pinKey) {
+          headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
+        }
+        const query = [{ key: "provider", value: nameOf(step.routeRef) }];
+        // Run variables ({{name}}) stay unencoded so newman substitutes them; bucket names are URL-safe.
+        const fileId = encodeURIComponent(step.fileId).replace(/%7B%7B(\w+)%7D%7D/g, "{{$1}}");
+        items.push(item(nextId("storage-route"), name,
+          request("GET", url(["v1", "files", fileId, "content"], query), null, headers),
+          events(null, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
         break;
       }
       case "updateKey": {
@@ -944,6 +992,28 @@ const SCENARIOS = [
     ],
   },
   {
+    id: "bedrock-storage-key-eligibility",
+    title: "Bedrock storage locations: a virtual key may name only a bucket a key allows",
+    description: "A virtual-key caller naming an s3:// location is served only by a key that allows it: a key whose batch_s3_config lists the bucket (and prefix), or one that sets allow_any_bucket. A key that lists no buckets and does not opt out is not eligible, so the caller gets 403 naming the bucket, batch_s3_config.buckets and allow_any_bucket before any AWS call. Pinned and unpinned reads both apply the rule; a key that lists other buckets refuses as before. A chat naming an s3:// image is narrowed to the eligible keys before the pick: with none it is refused before AWS, and with one, the unpinned request is served by that key. The key with no bucket list carries all the weight (1 against 0), so without narrowing the pick always draws it and signing refuses the listed bucket with 403; only narrowing leaves the listing key to serve it. Serial-only (global standard provider).",
+    steps: [
+      { type: "addProvider", providerType: "bedrock", keys: [
+        // Weighted so the pick is fixed: without narrowing it always draws kopen; narrowed to klisted
+        // alone, the zero-weight pool falls back to that one key.
+        key({ id: "kopen", models: ["*"], weight: 1 }),
+        key({ id: "klisted", models: ["*"], weight: 0, batchS3Config: { buckets: [{ bucket_name: BEDROCK_S3_MEDIA_BUCKET, prefix: "jobs/" }] } }),
+      ] },
+      { type: "createVK", providerConfigs: [vkProvider()] },
+      { type: "storageRoute", fileId: `s3://${BEDROCK_S3_UNLISTED_BUCKET}/jobs/a.jsonl`, pinKey: "kopen", expectStatus: 403, expectErrorSubstr: "allow_any_bucket", label: "virtual key pinned to the key with no bucket list: unlisted bucket refused (403)" },
+      { type: "storageRoute", fileId: `s3://${BEDROCK_S3_UNLISTED_BUCKET}/jobs/a.jsonl`, expectStatus: 403, expectErrorSubstr: "allow_any_bucket", label: "virtual key, no pin: no key allows the unlisted bucket (403)" },
+      { type: "storageRoute", fileId: `s3://${BEDROCK_S3_UNLISTED_BUCKET}/jobs/a.jsonl`, pinKey: "klisted", expectStatus: 403, expectErrorSubstr: "batch_s3_config", label: "virtual key pinned to the listing key: unlisted bucket refused as before (403)" },
+      { type: "storageRoute", fileId: `s3://${BEDROCK_S3_MEDIA_BUCKET}/private/a.jsonl`, pinKey: "klisted", expectStatus: 403, expectErrorSubstr: "batch_s3_config", label: "virtual key pinned to the listing key: listed bucket outside its prefix refused (403)" },
+      // Nova reads s3:// media (schemas.BedrockModelSupportsS3Location), so these chats reach key selection.
+      { type: "route", model: BEDROCK_S3_MEDIA_MODEL, content: s3Image(`s3://${BEDROCK_S3_MEDIA_BUCKET}/private/img.png`), expectStatus: 403, expectErrorSubstr: "allow_any_bucket", label: "virtual key, no pin: chat naming the listed bucket outside its prefix, no key allows it (403 before AWS)" },
+      { type: "route", model: BEDROCK_S3_MEDIA_MODEL, content: s3Image(`s3://${BEDROCK_S3_MEDIA_BUCKET}/jobs/img.png`), expectServedBy: "klisted", label: "virtual key, no pin: chat naming the listed bucket is served by the listing key, never the heavier key with no bucket list (200)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
     id: "cross-provider-same-model-openai-azure",
     title: "Governance LBs one openai model across OpenAI and Azure",
     description: "OpenAI (custom) and Azure (standard) both serve gpt-4o-mini. A VK over both, routing the bare model, has governance distribute across them. Serial-only (Azure is a global standard provider).",
@@ -1333,6 +1403,51 @@ const SCENARIOS = [
       { type: "cleanup" },
     ],
   },
+  {
+    id: "key-service-tier-auto",
+    title: "Key service_tier enforced on request",
+    description: "A key with service_tier 'auto' is accepted at creation and requests route through it successfully. The tier is enforced: even a caller that sends no tier gets auto applied. Red before fix: key creation accepts the field and routing returns 200; this case was untested.",
+    steps: [
+      { type: "addProvider", providerType: "openai", providerKind: "standard", keys: [key({ id: "k1", models: ["*"], serviceTier: "auto" })] },
+      { type: "createVK", providerConfigs: [vkProvider()] },
+      { type: "route", model: MODEL_B, expectStatus: 200, label: "request routes through key with service_tier=auto" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "alias-service-tier-override",
+    title: "Alias service_tier overrides key tier",
+    description: "A key carries service_tier 'auto'; one of its aliases sets service_tier 'default', which wins for requests using that alias. Both configurations are accepted at key creation and routes succeed. Red before fix: alias service_tier field was untested end-to-end.",
+    steps: [
+      {
+        type: "addProvider",
+        providerType: "openai",
+        providerKind: "standard",
+        keys: [key({
+          id: "k1",
+          models: ["catwiring-alias-{{run_id}}"],
+          serviceTier: "auto",
+          aliases: { "catwiring-alias-{{run_id}}": { model_id: MODEL_B, service_tier: "default" } },
+        })],
+      },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["catwiring-alias-{{run_id}}"] })] },
+      { type: "route", model: "catwiring-alias-{{run_id}}", expectStatus: 200, label: "alias service_tier=default overrides key service_tier=auto, request routes" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "key-service-tier-update-takes-effect",
+    title: "Key service_tier update takes effect on next request",
+    description: "A key created without a service_tier can be updated to add one; the update applies to the very next request with no restart. Red before fix: service_tier update on a live key was untested end-to-end.",
+    steps: [
+      { type: "addProvider", providerType: "openai", providerKind: "standard", keys: [key({ id: "k1", models: ["*"] })] },
+      { type: "createVK", providerConfigs: [vkProvider()] },
+      { type: "route", model: MODEL_B, expectStatus: 200, label: "initial request routes with no tier set" },
+      { type: "updateKey", key: key({ id: "k1", models: ["*"], serviceTier: "auto" }), label: "update key to add service_tier=auto" },
+      { type: "route", model: MODEL_B, expectStatus: 200, label: "next request routes after tier is set" },
+      { type: "cleanup" },
+    ],
+  },
 ];
 
 const collection = buildCollection({
@@ -1344,6 +1459,7 @@ const collection = buildCollection({
     "and asserts the route via extra_fields.routing_info (success), the error message (rejection), and " +
     "the stored log. Machine-generated by runners/build-routing-wiring.mjs — do not hand-edit.",
   expandedScenarios: SCENARIOS.map(expandScenario),
+  extraVariables: [{ key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
 });
