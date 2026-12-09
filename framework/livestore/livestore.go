@@ -161,6 +161,10 @@ func (e *MissingError) Error() string {
 // never reaches AfterLoad drops them. The loaders read with the caller's deadline, cancellation and
 // values plus the hooks' values, and with no hook's mark.
 //
+// BeforeLoad and AfterLoadFailed are given the load's scope (LoadScope): what it was asked to read.
+// The refs AfterLoad is given can reach past it, to the children a load follows and the holders of
+// a contested unique key it re-reads.
+//
 // The refs a hook is given are ordered by kind, then ID. A ref with Remove set names a record memory
 // does not hold once the change is in; one without names a record memory holds as it was read. The
 // store hands the same slice to every hook, so a hook must not change it, and keeps a copy when it
@@ -168,8 +172,8 @@ func (e *MissingError) Error() string {
 // its subscribers have run, while the record locks of that publish are still held, so for any one
 // record the hook calls come in the order its memory changed; calls about different records may
 // run at the same time. LoadAll, LoadRecords, table writes and the background sweep call no hook.
-// Any new path that reads the database and publishes collection records calls BeforeLoad and
-// AfterLoad as Refresh does.
+// Any new path that reads the database and publishes collection records calls BeforeLoad,
+// AfterLoad and AfterLoadFailed as Refresh does.
 type Hook interface {
 	// BeforeLoad runs once per Refresh or RefreshKind that reads the database, after the
 	// refresh's removals and before its first query, outside every record lock, so it may query db.
@@ -178,18 +182,48 @@ type Hook interface {
 	// reads with the returned context, so it keeps ctx's deadline and cancellation. Each hook is
 	// given the context the hook before it returned. A Refresh's retries, lock widenings and
 	// re-reads of the holders of a contested unique key share its one call and its values. A read
-	// that fails, is refused for a unique key or finds no record calls no AfterLoad, and a Refresh
-	// with nothing to read (Remove refs alone) does not call BeforeLoad.
-	BeforeLoad(ctx context.Context, db *gorm.DB) context.Context
+	// that fails or is refused for a unique key calls AfterLoadFailed instead of AfterLoad. A row
+	// the read does not find reaches AfterLoad as a Remove ref, unless KeepMissing is given, when
+	// neither hears of it. A Refresh with nothing to read (Remove refs alone) does not call
+	// BeforeLoad. scope is what the load was asked to read.
+	BeforeLoad(ctx context.Context, db *gorm.DB, scope LoadScope) context.Context
 	// AfterLoad runs once the load's records are in memory, with every record it read: new,
 	// changed, unchanged, or removed because its row (or its Cascade parent's) was gone. A Refresh
 	// hands it the rows it named, the children it followed and the holders it re-read, a
 	// RefreshKind every row of the kind it listed and the records it removed. ctx carries the
 	// values every hook's BeforeLoad added for the load.
 	AfterLoad(ctx context.Context, loaded []Ref)
+	// AfterLoadFailed runs once when a load whose BeforeLoad ran ends without publishing what it
+	// was asked to read: its read failed after its retries, or the database gives two of its records
+	// one unique key. err is what the Refresh or RefreshKind returns. A Refresh that read in batches
+	// may have published the batches before the one that failed, with their AfterLoad, before
+	// AfterLoadFailed runs. A KeepMissing row the load does not find is not a failure here: the
+	// caller's MissingError says whether the row should exist. ctx carries the values every hook's
+	// BeforeLoad added for the load, and scope is the one BeforeLoad was given.
+	AfterLoadFailed(ctx context.Context, scope LoadScope, err error)
 	// AfterRemove runs once a Refresh's Remove refs and the Cascade children under them have
 	// left memory, before anything is read. Records a load finds gone go to AfterLoad instead.
 	AfterRemove(ctx context.Context, removed []Ref)
+}
+
+// LoadScope is what one load was asked to read: the records Refs names, or with Kind set, every
+// record of that kind (RefreshKind). The refs of a Refresh are its plain refs and the SetNull
+// children its removals re-read, ordered by kind, then ID, each once, none with Remove set.
+type LoadScope struct {
+	Refs []Ref
+	Kind Kind
+}
+
+// refsScope is the scope of a Refresh that reads reads and re-reads holders.
+func refsScope(reads, holders []Ref) LoadScope {
+	refs := make([]Ref, 0, len(reads)+len(holders))
+	for _, r := range append(slices.Clone(reads), holders...) {
+		refs = append(refs, Ref{Kind: r.Kind, ID: r.ID})
+	}
+	slices.SortFunc(refs, func(a, b Ref) int {
+		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.ID, b.ID))
+	})
+	return LoadScope{Refs: slices.Compact(refs)}
 }
 
 // RefreshOption changes how Refresh treats the rows it reads.
@@ -765,13 +799,18 @@ func (s *Store) Refresh(ctx context.Context, refs []Ref, opts ...RefreshOption) 
 	}
 	// The hooks' BeforeLoad runs once for the whole read, before any record lock is taken. The values
 	// it adds ride on ctx to the batches, retries, lock widenings and passes below, so each attempt
-	// that publishes hands them to AfterLoad.
-	ctx = s.beforeLoad(ctx)
+	// that publishes hands them to AfterLoad, or to AfterLoadFailed when the read fails.
+	var scope LoadScope
+	if len(s.hooks) > 0 {
+		scope = refsScope(reads, holders)
+	}
+	ctx = s.beforeLoad(ctx, scope)
 	var missing []Ref
 	for len(reads) > 0 || len(holders) > 0 {
 		n := min(len(holders), holderBatch)
 		lost, err := s.refreshContested(ctx, reads, holders[:n:n], cfg)
 		if err != nil {
+			s.afterLoadFailed(ctx, scope, err)
 			return err
 		}
 		missing = append(missing, lost...)
@@ -1200,7 +1239,7 @@ func conflictHolders(conflicts []*UniqueConflictError, refs []Ref) []Ref {
 // the records it read are read with them. If the rows would put two records under one key of a
 // unique index, nothing is published and it returns a UniqueConflictError. With hooks (Hook), each
 // hook's BeforeLoad runs before the listing, before any record lock is taken, and its AfterLoad
-// once the listing is published.
+// once the listing is published, or its AfterLoadFailed when the listing fails or is refused.
 func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 	if err := inSubscriber(ctx); err != nil {
 		return err
@@ -1215,7 +1254,8 @@ func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 	if !ok {
 		return fmt.Errorf("livestore: refresh of unknown kind %q", kind)
 	}
-	ctx = s.beforeLoad(ctx)
+	scope := LoadScope{Kind: kind}
+	ctx = s.beforeLoad(ctx, scope)
 	unlock := s.lockAllRecords()
 	defer unlock()
 
@@ -1225,7 +1265,9 @@ func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 	for {
 		recs, next, err := h.loadPage(ctx, s.db, after, pageSize)
 		if err != nil {
-			return fmt.Errorf("livestore: refresh %s: %w", kind, err)
+			err = fmt.Errorf("livestore: refresh %s: %w", kind, err)
+			s.afterLoadFailed(ctx, scope, err)
+			return err
 		}
 		for _, v := range recs {
 			id := h.idOf(v)
@@ -1243,26 +1285,30 @@ func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 		}
 	}
 	if err := s.expandChildren(ctx, p); err != nil {
-		return fmt.Errorf("livestore: refresh %s: %w", kind, err)
+		err = fmt.Errorf("livestore: refresh %s: %w", kind, err)
+		s.afterLoadFailed(ctx, scope, err)
+		return err
 	}
 	if conflicts := s.publish(ctx, p); len(conflicts) > 0 {
+		s.afterLoadFailed(ctx, scope, conflicts[0])
 		return conflicts[0]
 	}
 	s.afterLoad(ctx, p)
 	return nil
 }
 
-// beforeLoad calls each hook's BeforeLoad, in order, for a load about to read the database, and
-// returns the context the load reads and publishes with: ctx plus the values the hooks added. Each
-// hook gets the context the hook before it returned, marked as a hook's; a nil return keeps it. With
-// no hooks it returns ctx unchanged and allocates nothing. The caller holds no record lock.
-func (s *Store) beforeLoad(ctx context.Context) context.Context {
+// beforeLoad calls each hook's BeforeLoad, in order, for a load about to read scope from the
+// database, and returns the context the load reads and publishes with: ctx plus the values the
+// hooks added. Each hook gets the context the hook before it returned, marked as a hook's; a nil
+// return keeps it. With no hooks it returns ctx unchanged and allocates nothing. The caller holds no
+// record lock.
+func (s *Store) beforeLoad(ctx context.Context, scope LoadScope) context.Context {
 	if len(s.hooks) == 0 {
 		return ctx
 	}
 	hctx := withSubscriber(ctx)
 	for _, h := range s.hooks {
-		if next := h.BeforeLoad(hctx, s.db); next != nil {
+		if next := h.BeforeLoad(hctx, s.db, scope); next != nil {
 			hctx = next
 		}
 	}
@@ -1288,6 +1334,19 @@ func (s *Store) afterLoad(ctx context.Context, p *plan) {
 	hctx := withSubscriber(ctx)
 	for _, h := range s.hooks {
 		h.AfterLoad(hctx, loaded)
+	}
+}
+
+// afterLoadFailed calls each hook's AfterLoadFailed, in order, with ctx, which carries the values
+// the load's BeforeLoad calls added, marked again as a hook's, for a load of scope that ended with
+// err.
+func (s *Store) afterLoadFailed(ctx context.Context, scope LoadScope, err error) {
+	if len(s.hooks) == 0 {
+		return
+	}
+	hctx := withSubscriber(ctx)
+	for _, h := range s.hooks {
+		h.AfterLoadFailed(hctx, scope, err)
 	}
 }
 
