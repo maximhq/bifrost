@@ -429,6 +429,8 @@
 			"emptyResult": "空結果",
 			"noBatchRequestOrResultDetailsWereCapturedFor": "此記錄未捕獲批處理請求或結果詳情。",
 			"contentLoggingHasBeenDisabledForThisRequest": "此請求已停用內容日誌。",
+			"contentWithheldForYourRole": "你的角色可以查看此請求的指標，但無法查看其訊息或原始 JSON。",
+			"mcpContentWithheldForYourRole": "你的角色可以查看此工具呼叫的指標，但無法查看其參數或結果。",
 			"showAllMessages": "顯示所有訊息",
 			"clearAll": "全部清除",
 			"requestBody": "請求體",

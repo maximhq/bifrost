@@ -431,6 +431,8 @@
 			"emptyResult": "Leeres Ergebnis",
 			"noBatchRequestOrResultDetailsWereCapturedFor": "Für diese Zeile wurden keine Details zur Batch-Anfrage oder zum Ergebnis erfasst.",
 			"contentLoggingHasBeenDisabledForThisRequest": "Die Inhaltsprotokollierung wurde für diese Anfrage deaktiviert.",
+			"contentWithheldForYourRole": "Ihre Rolle kann die Metriken dieser Anfrage sehen, aber nicht ihre Nachrichten oder das Roh-JSON.",
+			"mcpContentWithheldForYourRole": "Ihre Rolle kann die Metriken dieses Tool-Aufrufs sehen, aber nicht seine Argumente oder sein Ergebnis.",
 			"showAllMessages": "Alle Nachrichten anzeigen",
 			"clearAll": "Alle löschen",
 			"requestBody": "Request-Body",

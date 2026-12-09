@@ -433,6 +433,8 @@
 			"emptyResult": "Empty result",
 			"noBatchRequestOrResultDetailsWereCapturedFor": "No batch request or result details were captured for this row.",
 			"contentLoggingHasBeenDisabledForThisRequest": "Content logging has been disabled for this request.",
+			"contentWithheldForYourRole": "Your role can see this request's metrics but not its messages or raw JSON.",
+			"mcpContentWithheldForYourRole": "Your role can see this tool call's metrics but not its arguments or result.",
 			"showAllMessages": "Show all messages",
 			"clearAll": "Clear all",
 			"requestBody": "Request Body",

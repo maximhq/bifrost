@@ -431,6 +431,8 @@
 			"emptyResult": "Resultado empobrecido",
 			"noBatchRequestOrResultDetailsWereCapturedFor": "No se captó ninguna solicitud de lote ni los detalles del resultado para esta fila.",
 			"contentLoggingHasBeenDisabledForThisRequest": "El registro de contenidos ha sido desactivado para esta solicitud.",
+			"contentWithheldForYourRole": "Tu rol puede ver las métricas de esta solicitud, pero no sus mensajes ni el JSON sin procesar.",
+			"mcpContentWithheldForYourRole": "Tu rol puede ver las métricas de esta llamada a herramienta, pero no sus argumentos ni su resultado.",
 			"showAllMessages": "Mostrar todos los mensajes",
 			"clearAll": "Despejado todo",
 			"requestBody": "Solicitud",

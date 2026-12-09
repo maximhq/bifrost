@@ -849,6 +849,14 @@ export function MCPLogDetailView({
 					</TabsList>
 
 					<TabsContent value="execution" className="space-y-4">
+						{displayLog.content_withheld && (
+							<div
+								data-testid="mcplogdetails-content-withheld"
+								className="text-muted-foreground rounded-sm border border-dashed p-5 text-center text-sm"
+							>
+								{t("logs.detail.mcpContentWithheldForYourRole")}
+							</div>
+						)}
 						{/* Arguments */}
 						{displayedArguments && (
 							<div className="w-full rounded-sm border">
