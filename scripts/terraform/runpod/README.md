@@ -18,7 +18,23 @@ terraform output -json bifrost_provider_config  # paste under providers.<bifrost
 terraform destroy                               # or let the auto-teardown (60m by default) do it
 ```
 
-Changing any variable and re-applying **replaces** the pod, because the provider's in-place update doesn't work against the RunPod API. Weights are cached on the pod volume, which is destroyed with the pod.
+Changing the pod specification and re-applying **replaces** the pod. Weights are cached on the pod volume, which is destroyed with the pod.
+
+## Upgrading an existing workspace
+
+This module uses the [official RunPod v2 provider](https://registry.terraform.io/providers/runpod/runpod/latest/docs/resources/pod). If the workspace already tracks a pod from `decentralized-infrastructure/runpod`, import the pod by ID so v2 reads its own state format. Run these commands in each affected workspace with its usual variable files and credentials. Keep the state backup private because it contains the server API key.
+
+```bash
+terraform init
+terraform state pull > runpod-before-v2.tfstate
+terraform state list                    # older workspaces may list runpod_pod.vllm
+pod_id=$(terraform output -raw pod_id)
+terraform state rm runpod_pod.server    # use the address shown by state list
+terraform import runpod_pod.server "$pod_id"
+terraform plan
+```
+
+Removing the state entry leaves the running pod in RunPod. If the pod has already terminated, skip the import. Review the plan before applying, especially if it proposes replacing a pod with cached weights.
 
 ## Engines
 
@@ -68,7 +84,7 @@ On Ollama the same presets load `q4_K_M` GGUF builds. These are smaller than the
 | `nemotron-3.5-lightning-30b-a3b` | `nemotron-3.5-lightning:30b-a3b-q4_K_M` | 25.4GB | 1×32GB | 0.72 |
 | `gemma-4-31b-it` | `gemma4:31b-it-q4_K_M` | 20.4GB + vision projector + draft model | 1×48GB | 0.82 |
 
-Prices are RunPod Secure Cloud on-demand for the first GPU in the list; Community Cloud is typically 15–60% lower. With `gpu_type_priority = "custom"` (default), RunPod rents the first type in the list that has stock.
+Prices are RunPod Secure Cloud on-demand for the first GPU in the list; Community Cloud is typically 15–60% lower. The v2 provider requests only the first GPU type in the preset or override list. If it is out of stock, set `gpu_type_ids` to another listed type and retry.
 
 Kimi K2.x/K3 (~1T+) and GLM-4.5-Air/5.x (100B+) have no variant in this size class.
 
@@ -114,8 +130,8 @@ Decision models answer typed questions (`choice`, `noul`, `score`) with probabil
 | `cuda_version` | `13.0` | vLLM/SGLang image CUDA build. `12.9` (vLLM only) uses the `-cu129` tags and accepts CUDA 12.9 or 13.0 hosts, but those images crash on import from v0.30.0 ([vllm#59157](https://github.com/vllm-project/vllm/issues/59157)). SGLang has published no CUDA 12 images since v0.5.19. Ollama always accepts 12.8+ hosts. |
 | `image` | — | Full override: a pinned nightly (`vllm/vllm-openai:nightly-<sha>`, `lmsysorg/sglang:nightly-dev-<date>-<sha>`), a model preview tag (`vllm/vllm-openai:qwen38`), or another release. |
 | `gpu_type_ids`, `gpu_count`, `tensor_parallel_size` | preset / `gpu_count` | RunPod GPU ids, e.g. `NVIDIA RTX A5000`, `NVIDIA A40`, `NVIDIA L40S`, `NVIDIA A100 80GB PCIe`, `NVIDIA H100 PCIe`. |
-| `gpu_type_priority` | `custom` | `custom` tries GPU types in list order; `availability` lets RunPod choose. |
-| `cloud_type`, `data_center_ids`, `interruptible` | `SECURE`, any, `false` | Placement and spot pricing. |
+| `gpu_type_priority`, `interruptible` | `custom`, `false` | Compatibility inputs. The v2 provider accepts one GPU type and provisions on-demand pods. Other values fail validation. |
+| `cloud_type`, `data_center_ids` | `SECURE`, any | Cloud tier and data center placement. |
 | `volume_gb`, `container_disk_gb` | `150`, `50` | Weights go to `/workspace/hf` (vLLM/SGLang) or `/workspace/ollama`. |
 | `expose_tcp` | `false` | Also expose `8000/tcp` (see networking). |
 | `wait_for_ready`, `ready_timeout_minutes` | `true`, `45` | Block `apply` until the served model is listed. Needs `curl` and `jq` on the machine running Terraform. |
@@ -132,7 +148,7 @@ The pod enforces the timeout itself, so it fires even if the machine that ran `a
 - **When the clock starts:** at the first container start, after the image pull. The model download that follows counts. Container restarts don't reset it.
 - **Extend a running pod** from the RunPod web terminal: `echo $(( $(date +%s) + 3600 )) > /workspace/.teardown_at`. Changing `teardown_after_minutes` and re-applying replaces the pod instead.
 - **Terminate falls back to stop.** If the pod-scoped key can't delete, the script stops the pod. That frees the GPU, but the volume keeps billing until `terraform destroy`.
-- **Terraform state after a terminate.** The pod is gone but Terraform still tracks it, and this provider errors on the 404 instead of dropping it. Run `terraform state rm runpod_pod.server` before the next `apply` or `destroy`.
+- **Terraform state after a terminate.** The v2 provider drops a missing pod from state on refresh. The next `apply` creates a new pod.
 
 ## Caveats
 

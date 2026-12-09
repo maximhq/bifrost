@@ -39,12 +39,12 @@ output "teardown" {
 }
 
 output "cost_per_hr" {
-  value = runpod_pod.server.cost_per_hr
+  value = runpod_pod.server.cost
 }
 
 output "public_ip" {
-  description = "Populated after the pod starts; run `terraform apply -refresh-only` if empty. TCP port mapping is in the RunPod console."
-  value       = runpod_pod.server.public_ip
+  description = "TCP address when expose_tcp is enabled and the pod is running; run `terraform apply -refresh-only` if empty. TCP port mapping is in the RunPod console."
+  value       = try([for port in runpod_pod.server.runtime.ports : port.ip if port.private_port == 8000 && port.type == "tcp"][0], null)
 }
 
 output "bifrost_provider_name" {
