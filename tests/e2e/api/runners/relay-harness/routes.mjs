@@ -695,29 +695,26 @@ export const routing = folder("Routing: specificity, globs, encoded and dot-segm
   }),
 ]);
 
-// Sets client_config.header_filter_config through PUT /api/config, keeping the rest of the stored
-// client config, and records the previous value so the next case can put it back.
-const setHeaderFilter = (filterExpr, saveOriginal) => [
-  "var BASE = pm.variables.get('baseUrl');",
-  "pm.variables.set('relayHfSetupError', '');",
-  "pm.sendRequest({ url: BASE + '/api/config?from_db=true', method: 'GET' }, function (err, res) {",
-  "  if (err || res.code !== 200) { return pm.variables.set('relayHfSetupError', 'GET /api/config: ' + (err ? String(err) : res.code + ' ' + res.text())); }",
+// Saves client_config.header_filter_config through PUT /api/config, keeping the rest of the stored
+// client config. Before the first write it records the stored filter so restoreHeaderFilter can put it back.
+const putHeaderFilter = (filterExpr, onDone) => [
+  "pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/config?from_db=true', method: 'GET' }, function (err, res) {",
+  "  if (err || res.code !== 200) { return " + onDone + "('GET /api/config: ' + (err ? String(err) : res.code + ' ' + res.text())); }",
   "  var cc = res.json().client_config || {};",
-  ...(saveOriginal ? ["  pm.collectionVariables.set('relayHfOriginal', JSON.stringify(cc.header_filter_config === undefined ? null : cc.header_filter_config));"] : []),
+  "  if (pm.variables.get('relayHfOriginal') === undefined) { pm.variables.set('relayHfOriginal', JSON.stringify(cc.header_filter_config === undefined ? null : cc.header_filter_config)); }",
   `  cc.header_filter_config = ${filterExpr};`,
-  "  pm.sendRequest({ url: BASE + '/api/config', method: 'PUT', header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: JSON.stringify({ client_config: cc }) } }, function (err2, res2) {",
-  "    if (err2 || res2.code !== 200) { pm.variables.set('relayHfSetupError', 'PUT /api/config: ' + (err2 ? String(err2) : res2.code + ' ' + res2.text())); }",
+  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/config', method: 'PUT', header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: JSON.stringify({ client_config: cc }) } }, function (err2, res2) {",
+  "    " + onDone + "(err2 || res2.code !== 200 ? 'PUT /api/config: ' + (err2 ? String(err2) : res2.code + ' ' + res2.text()) : '');",
   "  });",
   "});",
 ];
-const setupOK = (label) => `pm.test('${label}: header_filter_config was saved', function () { pm.expect(pm.variables.get('relayHfSetupError') || '').to.eql(''); });`;
 const HF_HEADERS = {
   "x-request-id": "{{relayReqId}}", "x-bf-vk": "sk-bf-harness-relay-all", "Content-Type": "application/json",
   "Accept": "application/json", "User-Agent": "relay-harness/1.0", "X-Relay-Allowed": "yes", "X-Relay-Blocked": "no",
 };
 
 export const globalHeaderFilter = folder("Caller headers: the global header filter",
-  "client_config.header_filter_config applies to a relay caller's own headers as it does to x-bf-eh-* headers: a non-empty allowlist forwards only listed headers and the denylist drops its matches. Content-Type, Accept, User-Agent and the other baseline headers are always forwarded. The second case restores the stored filter.", [
+  "client_config.header_filter_config applies to a relay caller's own headers as it does to x-bf-eh-* headers: a non-empty allowlist forwards only listed headers and the denylist drops its matches. Content-Type, Accept, User-Agent and the other baseline headers are always forwarded. The case puts the stored filter back before its assertions, so a failure or --bail never leaves the gateway filtered.", [
   item({
     name: "with an allowlist set, only allowlisted and baseline caller headers reach the upstream",
     method: "POST",
@@ -726,11 +723,13 @@ export const globalHeaderFilter = folder("Caller headers: the global header filt
     body: {},
     pre: [
       ...mint("hf1"),
-      ...setHeaderFilter("{ allowlist: ['x-relay-allowed'] }", true),
+      "pm.variables.set('relayHfSetupError', '');",
+      ...putHeaderFilter("{ allowlist: ['x-relay-allowed'] }", "(function (e) { pm.variables.set('relayHfSetupError', e); })"),
     ],
     helpers: true,
     test: [
-      setupOK("allowlist"),
+      ...putHeaderFilter("JSON.parse(pm.variables.get('relayHfOriginal') || 'null')", "(function (e) { pm.test('allowlist: the stored header_filter_config is restored', function () { pm.expect(e).to.eql(''); }); })"),
+      "pm.test('allowlist: header_filter_config was saved', function () { pm.expect(pm.variables.get('relayHfSetupError') || '').to.eql(''); });",
       "expectStatus(200, 'allowlist');",
       "var h = upHeaders();",
       "pm.test('allowlist: the allowlisted header is forwarded', function () { pm.expect(h['x-relay-allowed'], pm.response.text()).to.eql('yes'); });",
@@ -741,25 +740,6 @@ export const globalHeaderFilter = folder("Caller headers: the global header filt
       "  pm.expect(h['user-agent'], pm.response.text()).to.eql('relay-harness/1.0');",
       "});",
       "pm.test('allowlist: the relay credential is still applied', function () { pm.expect(h['x-upstream-key'], pm.response.text()).to.eql('sk-harness-relay-alpha'); });",
-    ],
-  }),
-  item({
-    name: "with the stored filter restored, every caller header reaches the upstream again",
-    method: "POST",
-    url: "{{baseUrl}}/relay/harness-relay-alpha/v1/echo?tag={{relayReqId}}",
-    headers: HF_HEADERS,
-    body: {},
-    pre: [
-      ...mint("hf2"),
-      ...setHeaderFilter("JSON.parse(pm.collectionVariables.get('relayHfOriginal') || 'null')", false),
-    ],
-    helpers: true,
-    test: [
-      setupOK("restored"),
-      "expectStatus(200, 'restored');",
-      "var h = upHeaders();",
-      "pm.test('restored: the header the allowlist dropped is forwarded again', function () { pm.expect(h['x-relay-blocked'], pm.response.text()).to.eql('no'); });",
-      "pm.test('restored: the other caller headers still pass', function () { pm.expect(h['x-relay-allowed'], pm.response.text()).to.eql('yes'); });",
     ],
   }),
 ]);
