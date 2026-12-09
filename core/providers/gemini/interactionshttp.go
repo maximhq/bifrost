@@ -29,6 +29,7 @@ type GeminiInteractionsTarget struct {
 	Client                     *fasthttp.Client
 	StreamingClient            *fasthttp.Client
 	StreamIdleTimeoutInSeconds int
+	StreamReadBufferSize       int // stream read buffer in bytes, from network config; 0 uses the 64KB default
 	ProviderName               schemas.ModelProvider
 	SendBackRawRequest         bool
 	SendBackRawResponse        bool
@@ -626,7 +627,11 @@ func streamGeminiInteractions(ctx *schemas.BifrostContext, t *GeminiInteractions
 		stopCancellation := providerUtils.SetupStreamCancellation(ctx, resp.BodyStream(), logger)
 		defer stopCancellation()
 
-		sseReader := providerUtils.GetSSEDataReader(ctx, bufio.NewReaderSize(reader, 64*1024))
+		readBufferSize := t.StreamReadBufferSize
+		if readBufferSize <= 0 {
+			readBufferSize = schemas.DefaultStreamReadBufferSizeKB * 1024
+		}
+		sseReader := providerUtils.GetSSEDataReaderSize(ctx, bufio.NewReaderSize(reader, readBufferSize), readBufferSize)
 		state := NewGeminiInteractionsStreamState(model)
 		// recordRun attaches a create's still-open run to its last event, as the unary create does,
 		// so job accounting settles a run the stream left running or at a checkpoint. The usage so

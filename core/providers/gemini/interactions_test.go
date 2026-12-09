@@ -680,6 +680,54 @@ func TestGeminiResponsesStreamViaInteractions(t *testing.T) {
 	assert.Equal(t, schemas.ResponsesStreamResponseTypeCompleted, types[len(types)-1])
 }
 
+// TestGeminiResponsesStreamViaInteractionsReadBufferSize pins that stream_read_buffer_size_kb
+// reaches the Interactions stream reader: an 11 MB event line, above the reader's 10 MB default
+// limit, fails without the setting and arrives whole with 16384 KB set.
+func TestGeminiResponsesStreamViaInteractionsReadBufferSize(t *testing.T) {
+	bigText := strings.Repeat("a", 11*1024*1024)
+	sse := strings.Join([]string{
+		"event: interaction.created", `data: {"event_type":"interaction.created","interaction":{"id":"v1_big","status":"in_progress","model":"gemini-3.8-flash"}}`, "",
+		"event: step.start", `data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}`, "",
+		"event: step.delta", `data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"` + bigText + `"}}`, "",
+		"event: step.stop", `data: {"event_type":"step.stop","index":0}`, "",
+		"event: interaction.completed", `data: {"event_type":"interaction.completed","interaction":{"id":"v1_big","status":"completed","usage":{"total_input_tokens":1,"total_output_tokens":1,"total_tokens":2}}}`, "",
+		"event: done", "data: [DONE]", "",
+	}, "\n")
+	server, _ := newInteractionsTestServer(t, "text/event-stream", func(interactionsCall) string { return sse })
+	key := schemas.Key{Value: schemas.SecretVar{Val: "k"}, Models: []string{"*"}}
+	postHook := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	run := func(bufferKB int) (string, *schemas.BifrostError) {
+		provider := NewGeminiProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL + "/v1beta", StreamReadBufferSizeKB: bufferKB}}, nil)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyInteractionsAPI, true)
+		stream, bifrostErr := provider.ResponsesStream(ctx, postHook, nil, key, &schemas.BifrostResponsesRequest{
+			Model: "gemini-3.8-flash", Input: []schemas.ResponsesMessage{interactionsUserText("hi")},
+		})
+		require.Nil(t, bifrostErr)
+		var text strings.Builder
+		var streamErr *schemas.BifrostError
+		for chunk := range stream {
+			if chunk.BifrostError != nil {
+				streamErr = chunk.BifrostError
+				continue
+			}
+			if resp := chunk.BifrostResponsesStreamResponse; resp != nil && resp.Type == schemas.ResponsesStreamResponseTypeOutputTextDelta && resp.Delta != nil {
+				text.WriteString(*resp.Delta)
+			}
+		}
+		return text.String(), streamErr
+	}
+
+	_, streamErr := run(0)
+	require.NotNil(t, streamErr, "the default reader rejects a line above 10 MB")
+
+	text, streamErr := run(schemas.MaxStreamReadBufferSizeKB)
+	require.Nil(t, streamErr)
+	assert.Equal(t, len(bigText), len(text), "the configured size lets the whole line through")
+}
+
 // BenchmarkToGeminiInteractionsRequest measures converting a multi-turn Responses request with a
 // tool into an Interactions body, the work the /v1/responses -> Gemini Interactions path adds.
 func BenchmarkToGeminiInteractionsRequest(b *testing.B) {
