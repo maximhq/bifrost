@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "Auto mode classifier",
 		"title": "Providers",
 		"configuredProviders": "Configured Providers",
 		"selectProvider": "Select a provider",
@@ -143,7 +144,11 @@
 			"sendBackRawResponseHint": "Override per-request with header: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Store Raw Request/Response",
 			"storeRawHelp": "Persist raw request and response payloads in log records.",
-			"storeRawHint": "Override per-request with header: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Override per-request with header: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Apply To",
+			"rawModeHelp": "Choose whether the raw request/response settings above apply to every request or only to requests that reached the provider and failed.",
+			"rawModeAll": "All requests",
+			"rawModeErrorsOnly": "Failed requests only"
 		},
 		"openaiConfig": "OpenAI Config",
 		"network": {
@@ -918,7 +923,8 @@
 			"modeAllDefault": "All routes (default)",
 			"modeOff": "Off",
 			"modeAllDescription": "Every route is forwarded.",
-			"modeCustomDescription": "Only routes that match a rule are forwarded.",
+			"modeAllDescriptionBuiltIn": "Every route is forwarded to callers without a virtual key. Virtual keys reach only inference routes unless you list routes under Custom. Only the Codex routes sent on a caller's own ChatGPT sign-in token are not restricted.",
+			"modeCustomDescription": "Only routes that match a rule are forwarded. The list applies to every caller, with or without a virtual key, so include the inference routes your clients use. Only the Codex routes sent on a caller's own ChatGPT sign-in token are not checked against the list.",
 			"modeOffDescription": "Passthrough requests to this provider are refused.",
 			"modeOffDescriptionCustom": "Passthrough requests that name this provider are refused.",
 			"anyMethod": "Any method",
@@ -930,7 +936,8 @@
 			"endpointHint": "Clients call <code>{{path}}</code>.",
 			"endpointHintWithHeader": "Clients call <code>{{path}}</code> with the header <code>{{header}}</code>.",
 			"allowedRoutes": "Allowed routes",
-			"allRoutesWarning": "Every provider endpoint, including management APIs such as files, batches and fine-tuning, is reachable with any virtual key.",
+			"allRoutesWarning": "Callers without a virtual key reach every provider endpoint, including management APIs such as files, batches and fine-tuning. Virtual keys reach only inference routes; to give them other routes, choose Custom and list them. Only the Codex routes sent on a caller's own ChatGPT sign-in token are not restricted.",
+			"everyRouteRuleWarning": "A rule for /** with no methods forwards every route to every caller, including virtual keys: files, batches, fine-tuning and other management APIs are reachable on the provider's keys.",
 			"pathsHelp": "Paths match what follows the route prefix. <code>*</code> matches within one segment, and a final <code>/**</code> matches that path and everything below it. No methods means any method.",
 			"pathsHelpVersioned": "Paths match what follows the route prefix, starting with the API version. <code>*</code> matches within one segment, and a final <code>/**</code> matches that path and everything below it. No methods means any method.",
 			"methods": "Methods",
@@ -1667,6 +1674,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "Output / standard speech audio token (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "Input / custom speech audio token (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "Output / custom speech audio token (Voice Live)",
+			"output_cost_per_avatar_second": "Output / avatar second",
+			"output_cost_per_custom_avatar_second": "Output / custom avatar second",
 			"output_cost_per_video_token": "Output / video token",
 			"input_cost_per_image_token": "Input / image token",
 			"input_cost_per_image": "Input / image",

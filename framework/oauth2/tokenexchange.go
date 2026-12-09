@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
 )
@@ -254,13 +255,15 @@ func isExchangeBackedTokenRow(token *tables.TableMCPOauthToken) bool {
 // through verify-exchange, which exchanges their own token again (the same
 // repair contract per-user OAuth's dead refresh tokens have).
 func (p *OAuth2Provider) refreshExchangeAdminToken(ctx context.Context, token *tables.TableMCPOauthToken) error {
-	clientConfig, err := p.configStore.GetMCPClientConfigByID(ctx, token.MCPClientID)
+	row, err := p.configStore.GetMCPClientByID(ctx, token.MCPClientID)
 	if err != nil {
 		return fmt.Errorf("failed to load MCP client for admin exchange refresh: %w", err)
 	}
-	if clientConfig == nil || clientConfig.AuthType != schemas.MCPAuthTypeTokenExchange {
+	if row == nil || schemas.MCPAuthType(row.AuthType) != schemas.MCPAuthTypeTokenExchange {
 		return fmt.Errorf("admin token row %s is not backed by a token_exchange client", token.ID)
 	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	clientConfig := &stored
 	if err := validateExchangeConfig(clientConfig); err != nil {
 		return err
 	}

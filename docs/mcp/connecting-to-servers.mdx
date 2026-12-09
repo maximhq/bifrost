@@ -768,11 +768,24 @@ Environment variables are:
 
 ## Egress Proxies
 
-HTTP and SSE MCP connections honor the standard `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` variables from the Bifrost process environment, the same way every other outbound HTTP client in the process does. This is how a deployment with no direct internet route (a locked-down VPC, or a pod behind a corporate egress proxy) reaches a public MCP server. Set the variables on the container or task definition; a `NO_PROXY` entry keeps an internal MCP server on the direct path.
+HTTP and SSE MCP connections, and the OAuth discovery, registration and token requests Bifrost makes for an OAuth client, pick their proxy per request:
 
-The `network_config.proxy_config` block in `config.json` does not apply to MCP connections. Its `enable_for_*` flags cover inference, SCIM, and API clients only.
+- **The global proxy**, when the top-level `proxy_config` (the dashboard's Proxy page) is enabled with `enable_for_api: true`. Its `no_proxy` entries, `localhost`, loopback addresses and cloud metadata endpoints connect directly. OAuth requests sent through it, and the connections of clients created while dashboard authentication was off, trust its `ca_cert_pem` for their targets as well as the system roots, so a TLS-inspecting proxy works for them; a request that goes direct or through the environment proxy never trusts it. The connections of a client an authenticated admin created do not use the global CA: under TLS inspection, set the proxy's CA as that client's own `tls_config.ca_cert_pem`. The proxy can read the traffic it inspects, OAuth client secrets and tokens included. `skip_tls_verify` covers only the connection to the proxy itself, never a target.
+- **The environment proxy** otherwise: the standard `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` variables from the Bifrost process environment, verified against the system roots. Set them on the container or task definition; a `NO_PROXY` entry keeps an internal MCP server on the direct path.
 
-The link-local and cloud-metadata block still applies when a proxy is in use: a connection string whose host is a link-local or metadata IP literal is refused before the proxy is contacted. A hostname on the proxied path is handed to the proxy unresolved, so Bifrost itself does not need to resolve public DNS in a proxy-only deployment.
+This is how a deployment with no direct internet route (a locked-down VPC, or a pod behind a corporate egress proxy) reaches a public MCP server. A provider's own `network_config.proxy_config` applies to that provider's inference only, never to MCP.
+
+The destination checks still apply when a proxy is in use, both to the MCP connection and to the OAuth requests. Bifrost checks the destination before it contacts the proxy:
+
+- An IP literal is checked as is. A link-local or cloud metadata address is always refused.
+- A hostname is resolved with Bifrost's own DNS, and every address it resolves to must pass the same check as a direct connection. For OAuth requests, a private address must be listed in `mcp_oauth_private_allowlist`, so a token endpoint whose name resolves to an internal address is not forwarded through the proxy. Their lookup waits at most 3 seconds, so a local resolver that never answers delays each proxied OAuth request by that much. A lookup that times out or fails temporarily then counts as one Bifrost cannot resolve for a client an authenticated admin created; for a client created while dashboard authentication was off the request fails with an error to retry later, while a name that does not exist is refused.
+- A hostname Bifrost cannot resolve is handed to the proxy unresolved for a client an authenticated admin created, so a proxy-only deployment with no local DNS keeps working. A client created while dashboard authentication was off may only reach public destinations: there an unresolvable name is refused for the connection and for its OAuth requests alike, since nothing can show it is public.
+
+<Warning>
+Bifrost hands the proxy the hostname, not the address it checked, and the proxy resolves the name again. If the proxy's DNS answers differently from Bifrost's (a different resolver, a split-horizon zone, or a record that changes between the two lookups), the proxy may connect to an address Bifrost would have refused. For names the proxy resolves, the proxy is the boundary: configure its own destination policy to refuse private, loopback, link-local and metadata addresses.
+</Warning>
+
+The proxy itself may sit on a private or loopback address. Bifrost sends a proxied request only to the proxy chosen for it, and a request that goes direct is checked like any other direct connection: sharing an address with the proxy grants it no exception.
 
 ---
 

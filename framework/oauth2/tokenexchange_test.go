@@ -29,6 +29,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"gorm.io/gorm"
 )
@@ -581,17 +582,24 @@ func (s *testConfigStore) CreateOauthToken(_ context.Context, token *tables.Tabl
 	return nil
 }
 
-func (s *testConfigStore) GetMCPClientConfigByID(_ context.Context, id string) (*schemas.MCPClientConfig, error) {
+// GetMCPClientByID answers the row of the seeded client config, with the columns the provider reads.
+func (s *testConfigStore) GetMCPClientByID(_ context.Context, id string) (*tables.TableMCPClient, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.mcpClients == nil {
-		return nil, nil
-	}
 	cfg := s.mcpClients[id]
 	if cfg == nil {
 		return nil, nil
 	}
-	return cfg, nil
+	return &tables.TableMCPClient{
+		ClientID:            cfg.ID,
+		Name:                cfg.Name,
+		AuthType:            string(cfg.AuthType),
+		ConnectionString:    cfg.ConnectionString,
+		OauthConfigID:       cfg.OauthConfigID,
+		RequirePublicTarget: cfg.RequirePublicTarget,
+		TLSConfig:           cfg.TLSConfig,
+		TokenExchange:       cfg.TokenExchange,
+	}, nil
 }
 
 func (s *testConfigStore) GetMCPClientByOauthConfigID(_ context.Context, oauthConfigID string) (*tables.TableMCPClient, error) {
@@ -599,7 +607,13 @@ func (s *testConfigStore) GetMCPClientByOauthConfigID(_ context.Context, oauthCo
 	defer s.mu.Unlock()
 	for _, cfg := range s.mcpClients {
 		if cfg.OauthConfigID != nil && *cfg.OauthConfigID == oauthConfigID {
-			return &tables.TableMCPClient{ClientID: cfg.ID, OauthConfigID: cfg.OauthConfigID, RequirePublicTarget: cfg.RequirePublicTarget}, nil
+			return &tables.TableMCPClient{
+				ClientID:            cfg.ID,
+				ConnectionString:    cfg.ConnectionString,
+				OauthConfigID:       cfg.OauthConfigID,
+				RequirePublicTarget: cfg.RequirePublicTarget,
+				TLSConfig:           cfg.TLSConfig,
+			}, nil
 		}
 	}
 	return nil, configstore.ErrNotFound
@@ -1721,9 +1735,9 @@ func TestIDJAGExchange_ReusesGrantUntilExpiry(t *testing.T) {
 		t.Fatal("client eviction must drop the held grant")
 	}
 	call(4, 5, "after client eviction")
-	p.EvictUserTokensByUser("user-1")
+	p.idjagGrants.cache.EvictByLabel(registry.CallerLabel(schemas.MCPAuthModeUser, "user-1"))
 	if _, ok := p.idjagGrants.load(key); ok {
-		t.Fatal("user eviction must drop the held grant")
+		t.Fatal("the user's caller label must drop the held grant")
 	}
 }
 
@@ -1840,9 +1854,9 @@ func TestIDJAGGrantCache_Expiring(t *testing.T) {
 	if _, ok := c.load(idjagGrantKey{userID: "old", clientID: "c"}); ok {
 		t.Fatal("an expired grant is a miss")
 	}
-	c.evictWhere(func(k idjagGrantKey) bool { return k.userID == "u3" })
+	c.evictByMCPClient("c")
 	if _, ok := c.load(idjagGrantKey{userID: "u3", clientID: "c"}); ok {
-		t.Fatal("evictWhere must drop matching grants")
+		t.Fatal("evictByMCPClient must drop the client's grants")
 	}
 }
 
@@ -2457,7 +2471,7 @@ func TestValidateProfile(t *testing.T) {
 // TestResourceEndpointGoesWithItsMCPClient checks that a discovered upstream token endpoint is
 // state of its MCP client: removing the client from the live store drops the endpoint.
 func TestResourceEndpointGoesWithItsMCPClient(t *testing.T) {
-	live := testLiveStore(t)
+	live := livestoretest.New(t)
 	p, err := NewOAuth2Provider(nil, live, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -15,6 +15,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 )
 
 // Wire values for the Cross App Access (ID-JAG) profile of token exchange.
@@ -71,6 +72,7 @@ type idjagGrantCache struct {
 func newIDJAGGrantCache(live *livestore.Store) (*idjagGrantCache, error) {
 	// Concurrent requests for one grant share one exchange and its result or error, as the cache
 	// this replaced did.
+	// caller-keyed: Cross App Access grants
 	cache, err := live.NewCache[*idjagGrant](context.Background(), idjagGrantsCache,
 		livestore.WithSharedFills[*idjagGrant](),
 		livestore.WithValidator(func(g *idjagGrant) bool { return g != nil && time.Now().Before(g.expiresAt) }),
@@ -82,11 +84,23 @@ func newIDJAGGrantCache(live *livestore.Store) (*idjagGrantCache, error) {
 				return ttl
 			}
 			return -1
-		}))
+		}),
+		livestore.WithCacheLabels(idjagGrantLabels))
 	if err != nil {
 		return nil, err
 	}
 	return &idjagGrantCache{cache: cache}, nil
+}
+
+// idjagGrantLabels files a held grant under its user and its MCP client, read from its key, so the
+// user's removal (Store.DeleteByLabel with registry.CallerLabel) and a client-level change drop it
+// without a sweep.
+func idjagGrantLabels(key string, _ *idjagGrant) []string {
+	parts, ok := livestore.DecodeKey(key, 2)
+	if !ok {
+		return nil
+	}
+	return []string{registry.CallerLabel(schemas.MCPAuthModeUser, parts[0]), mcpClientLabel(parts[1])}
 }
 
 // encode is the cache key for k; EncodeKey keeps a user ID from forging the
@@ -130,12 +144,9 @@ func (c *idjagGrantCache) delete(key idjagGrantKey) {
 	c.cache.Evict(key.encode())
 }
 
-// evictWhere drops every held grant whose key matches.
-func (c *idjagGrantCache) evictWhere(match func(idjagGrantKey) bool) {
-	c.cache.EvictWhere(func(raw string) bool {
-		parts, ok := livestore.DecodeKey(raw, 2)
-		return ok && match(idjagGrantKey{userID: parts[0], clientID: parts[1]})
-	})
+// evictByMCPClient drops every grant held for the MCP client.
+func (c *idjagGrantCache) evictByMCPClient(mcpClientID string) {
+	c.cache.EvictByLabel(mcpClientLabel(mcpClientID))
 }
 
 // cachedIDJAG returns the held grant for key while it is still usable.
@@ -145,11 +156,6 @@ func (p *OAuth2Provider) cachedIDJAG(key idjagGrantKey) *idjagGrant {
 	}
 	grant, _ := p.idjagGrants.load(key)
 	return grant
-}
-
-// evictIDJAGGrants drops every held grant the predicate matches.
-func (p *OAuth2Provider) evictIDJAGGrants(match func(idjagGrantKey) bool) {
-	p.idjagGrants.evictWhere(match)
 }
 
 // idjagExpiry is when a grant stops being re-presented: the earlier of the

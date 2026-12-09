@@ -72,7 +72,7 @@ type OAuth2Provider struct {
 	refreshLocks *configstore.DistributedLockManager
 	bindGroup    singleflight.Group // one authorization server check per oauth config at a time
 
-	// tempTokens, when non-nil and enabled in client config, is used by
+	// tempTokens, when non-nil and enabled by mcpTempTokenAuthEnabled, is used by
 	// InitiateUserOAuthFlow to mint a short-lived mcp_auth temp token and
 	// embed it in the returned auth-page URL as a fragment. Optional — when
 	// nil or disabled, the URL is returned without a fragment and the page
@@ -83,6 +83,8 @@ type OAuth2Provider struct {
 	// RevokeToken's database I/O. Sharing p.mu would stall flow init/cleanup
 	// reads behind unrelated revoke traffic.
 	tempTokens atomic.Pointer[temptoken.Service]
+
+	clientSettings *livestore.Singleton[configstore.ClientConfig]
 
 	clientMetadataPaths  atomic.Pointer[clientMetadataPaths]                           // set once at startup; see SetClientMetadataDocumentPaths
 	hostedClientMetadata atomic.Pointer[func() string]                                 // see SetHostedClientMetadataDocumentURL
@@ -147,7 +149,7 @@ func NewOAuth2Provider(configStore configstore.ConfigStore, live *livestore.Stor
 	if err != nil {
 		return nil, err
 	}
-	p := &OAuth2Provider{configStore: configStore, retryBaseDelay: time.Second, userTokens: tokens, idjagGrants: grants, resourceEndpoints: endpoints}
+	p := &OAuth2Provider{configStore: configStore, clientSettings: live.Singletons.ClientSettings, retryBaseDelay: time.Second, userTokens: tokens, idjagGrants: grants, resourceEndpoints: endpoints}
 	if configStore != nil {
 		p.refreshLocks = configstore.NewDistributedLockManager(
 			configStore,
@@ -177,17 +179,12 @@ func (p *OAuth2Provider) tempTokenService() *temptoken.Service {
 	return p.tempTokens.Load()
 }
 
-// mcpTempTokenAuthEnabled reports whether MCP per-user OAuth links may include temp-token auth.
-func (p *OAuth2Provider) mcpTempTokenAuthEnabled(ctx context.Context) bool {
-	if p.configStore == nil {
-		return false
-	}
-	clientConfig, err := p.configStore.GetClientConfig(ctx)
-	if err != nil {
-		logger.Warn("Failed to read MCP temp-token auth setting: %v", err)
-		return false
-	}
-	return clientConfig != nil && clientConfig.MCPEnableTempTokenAuth
+// mcpTempTokenAuthEnabled reports whether MCP per-user OAuth links may include temp-token auth, read
+// from the client settings on each call. The provider is built before they load, so it checks for them
+// here; without any the links include none.
+func (p *OAuth2Provider) mcpTempTokenAuthEnabled() bool {
+	settings := p.clientSettings.Get()
+	return settings != nil && settings.MCPEnableTempTokenAuth
 }
 
 // cleanupFlow deletes the flow row and any temp tokens minted for it. Called
@@ -811,7 +808,17 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 
 		logger.Debug("Performing OAuth discovery for missing endpoints", "server_url", config.ServerURL)
 
-		metadata, err := DiscoverOAuthMetadata(ctx, config.ServerURL)
+		// A supplied authorize URL overrides the discovered one, so only the token
+		// endpoint has to be usable; the authorization endpoint is checked only when
+		// discovery provides it.
+		discover := DiscoverOAuthMetadata
+		if authorizeURL != "" {
+			discover = DiscoverTokenEndpointMetadata
+		}
+		metadata, err := discover(ctx, config.ServerURL)
+		if errors.Is(err, ErrProxiedLookupUnavailable) { // a retry may succeed: no manual endpoints asked for
+			return nil, fmt.Errorf("OAuth discovery did not start: %w", err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w. Please provide authorize_url, token_url, and registration_url manually", ErrOAuthDiscoveryFailed, err)
 		}
@@ -856,6 +863,9 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 	// Validate required fields after discovery
 	if authorizeURL == "" {
 		return nil, fmt.Errorf("authorize_url is required (provide manually or ensure server supports OAuth discovery)")
+	}
+	if err := ValidateAuthorizeURL(authorizeURL); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidAuthorizeURL, err)
 	}
 	if tokenURL == "" {
 		return nil, fmt.Errorf("token_url is required (provide manually or ensure server supports OAuth discovery)")
@@ -1274,6 +1284,9 @@ func (p *OAuth2Provider) buildUpstreamAuthorizeURLForFlow(ctx context.Context, f
 	if err != nil {
 		return "", fmt.Errorf("failed to parse oauth scopes for flow %s: %w", flow.ID, err)
 	}
+	if err := ValidateAuthorizeURL(templateConfig.AuthorizeURL); err != nil {
+		return "", fmt.Errorf("oauth flow %s: %w: %w", flow.ID, ErrInvalidAuthorizeURL, err)
+	}
 	return p.buildAuthorizeURLWithPKCE(
 		templateConfig.AuthorizeURL,
 		templateConfig.GetResolvedClientID(),
@@ -1536,11 +1549,19 @@ func ensureOAuthClientConnectionString(client *schemas.MCPClientConfig, oauthCon
 	return &copyCfg
 }
 
+func oauthConfigFromTableMCPClient(client *tables.TableMCPClient, oauthConfig *tables.TableOauthConfig) *schemas.MCPClientConfig {
+	return ensureOAuthClientConnectionString(&schemas.MCPClientConfig{
+		ConnectionString:    client.ConnectionString,
+		RequirePublicTarget: client.RequirePublicTarget,
+		TLSConfig:           client.TLSConfig,
+	}, oauthConfig)
+}
+
 func (p *OAuth2Provider) clientForOAuth(ctx context.Context, mcpClientID string, oauthConfig *tables.TableOauthConfig) *schemas.MCPClientConfig {
 	if mcpClientID != "" {
-		client, err := p.configStore.GetMCPClientConfigByID(ctx, mcpClientID)
+		client, err := p.configStore.GetMCPClientByID(ctx, mcpClientID)
 		if client != nil && err == nil {
-			return ensureOAuthClientConnectionString(client, oauthConfig)
+			return oauthConfigFromTableMCPClient(client, oauthConfig)
 		}
 		if err != nil && !errors.Is(err, configstore.ErrNotFound) {
 			return nil
@@ -1551,11 +1572,7 @@ func (p *OAuth2Provider) clientForOAuth(ctx context.Context, mcpClientID string,
 	}
 	client, err := p.configStore.GetMCPClientByOauthConfigID(ctx, oauthConfig.ID)
 	if client != nil && err == nil {
-		return ensureOAuthClientConnectionString(&schemas.MCPClientConfig{
-			ConnectionString:    client.ConnectionString,
-			RequirePublicTarget: client.RequirePublicTarget,
-			TLSConfig:           client.TLSConfig,
-		}, oauthConfig)
+		return oauthConfigFromTableMCPClient(client, oauthConfig)
 	}
 	if err != nil && !errors.Is(err, configstore.ErrNotFound) {
 		return nil
@@ -1835,7 +1852,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 	// from an authenticated dashboard session (the MCP client reauthorize
 	// endpoint), never a shareable magic link, there is no
 	// caller-without-a-session case to support here, unlike vk/session-mode.
-	if svc := p.tempTokenService(); svc != nil && p.mcpTempTokenAuthEnabled(ctx) && flowMode != schemas.MCPAuthModeUser && flowMode != schemas.MCPAuthModeAdmin {
+	if svc := p.tempTokenService(); svc != nil && p.mcpTempTokenAuthEnabled() && flowMode != schemas.MCPAuthModeUser && flowMode != schemas.MCPAuthModeAdmin {
 		ttl := time.Until(expiresAt)
 		if ttl > 0 {
 			plaintext, mintErr := svc.Mint(ctx, temptoken.MCPAuthScopeName, sessionID, ttl)
@@ -1892,6 +1909,10 @@ var (
 	// ErrOAuthDiscoveryFailed means the authorization endpoints could not be discovered from the MCP
 	// server, so the caller has to provide them in the OAuth config.
 	ErrOAuthDiscoveryFailed = errors.New("OAuth discovery failed")
+
+	// ErrInvalidAuthorizeURL means the OAuth config's authorize URL is not an absolute http(s) URL
+	// with a host, so a browser cannot be sent to it.
+	ErrInvalidAuthorizeURL = errors.New("invalid authorize_url")
 )
 
 // ReregisterDynamicClient obtains a fresh client_id (and secret, if the
@@ -2420,40 +2441,6 @@ func (p *OAuth2Provider) EvictUserTokensByMCPClient(mcpClientID string) {
 		return
 	}
 	p.userTokens.EvictByMCPClient(mcpClientID)
-	p.evictIDJAGGrants(func(k idjagGrantKey) bool { return k.clientID == mcpClientID })
+	p.idjagGrants.evictByMCPClient(mcpClientID)
 	p.resourceEndpoints.Delete(mcpClientID)
-}
-
-// EvictUserTokensByVirtualKey drops every cached vk-mode access token bound
-// to the given virtual key, across all MCP clients. Used after virtual key
-// mutations that orphan or delete its token rows as a set. Side-effect only
-// and safe to call when the cache is absent.
-func (p *OAuth2Provider) EvictUserTokensByVirtualKey(virtualKeyID string) {
-	if p == nil {
-		return
-	}
-	p.userTokens.EvictByVirtualKey(virtualKeyID)
-}
-
-// EvictUserTokensByUser drops every cached user-mode access token bound to
-// the given user, across all MCP clients. Used after user-level mutations
-// that orphan or delete the user's token rows as a set. Side-effect only
-// and safe to call when the cache is absent.
-func (p *OAuth2Provider) EvictUserTokensByUser(userID string) {
-	if p == nil {
-		return
-	}
-	p.userTokens.EvictByUser(userID)
-	p.evictIDJAGGrants(func(k idjagGrantKey) bool { return k.userID == userID })
-}
-
-// FlushUserTokenCache drops every cached per-user access token. The coarse
-// fallback for mutations whose blast radius cannot be scoped to one client
-// or virtual key. Side-effect only.
-func (p *OAuth2Provider) FlushUserTokenCache() {
-	if p == nil {
-		return
-	}
-	p.userTokens.Flush()
-	p.evictIDJAGGrants(func(idjagGrantKey) bool { return true })
 }

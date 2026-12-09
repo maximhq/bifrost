@@ -335,6 +335,9 @@ func (s *Server) applyControl(verb string, r *http.Request) error {
 		if body.Faults == nil {
 			return errBadRequest("faults body is required")
 		}
+		if err := body.Faults.validate(); err != nil {
+			return errBadRequest(err.Error())
+		}
 		s.faults.set(*body.Faults)
 	case "faults/identity":
 		switch {
@@ -346,6 +349,8 @@ func (s *Server) applyControl(verb string, r *http.Request) error {
 			}
 		case body.Faults == nil:
 			return errBadRequest("faults/identity takes faults, or clear to remove them")
+		case body.Faults.validate() != nil:
+			return errBadRequest(body.Faults.validate().Error())
 		default:
 			s.faults.setIdentity(body.Identity, *body.Faults)
 		}

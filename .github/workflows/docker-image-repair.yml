@@ -1,0 +1,126 @@
+name: Repair Docker Image Signatures
+
+# Signs, verifies and mirrors an image index that a release already pushed,
+# when signing or the GHCR copy failed during that release. The form selects
+# the version and flavor only. The digest and commit come from the record the
+# release run kept (a run artifact of release-pipeline.yml on main, kept 90
+# days); the script then binds that digest to the release (version tag, both
+# platforms, provenance commit) and refuses anything else, so an index put
+# under the tag after the release is never signed. A build that never pushed
+# is recovered by re-running the failed job of the original release run.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without the leading v (for example 2.9.0)"
+        required: true
+        type: string
+      flavor:
+        description: "Image flavor"
+        required: true
+        type: choice
+        options:
+          - alpine
+          - ubi9
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-image-repair
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    if: github.ref == 'refs/heads/main'
+    runs-on: builder-8-32
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      actions: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            auth.docker.io:443
+            fulcio.sigstore.dev:443
+            ghcr.io:443
+            github.com:443
+            index.docker.io:443
+            pkg-containers.githubusercontent.com:443
+            production.cloudflare.docker.com:443
+            production.cloudfront.docker.com:443
+            registry-1.docker.io:443
+            rekor.sigstore.dev:443
+            release-assets.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Docker Buildx
+        uses: step-security/setup-buildx-action@f931205d68723ad9589fd2a7e2ece238bf9de341 # v4.0.0
+
+      - name: Install cosign
+        run: ./.github/workflows/scripts/install-cosign.sh
+
+      - name: Log in to Docker Hub
+        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Log in to GitHub Container Registry
+        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Find the release record
+        id: record
+        run: ./.github/workflows/scripts/release-record.sh find "image-release-record-${FLAVOR}-v${VERSION}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FLAVOR: ${{ inputs.flavor }}
+          VERSION: ${{ inputs.version }}
+
+      - name: Download the release record
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: image-release-record-${{ inputs.flavor }}-v${{ inputs.version }}
+          run-id: ${{ steps.record.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/release-record
+
+      - name: Read the release record
+        id: release
+        run: ./.github/workflows/scripts/release-record.sh load "$RUNNER_TEMP/release-record/image-release-record.json"
+        env:
+          FLAVOR: ${{ inputs.flavor }}
+          VERSION: ${{ inputs.version }}
+
+      - name: Repair the release index
+        id: sign
+        run: ./.github/workflows/scripts/sign-docker-image.sh
+        env:
+          MODE: repair
+          FLAVOR: ${{ inputs.flavor }}
+          VERSION: ${{ inputs.version }}
+          INDEX_DIGEST: ${{ steps.release.outputs.index-digest }}
+          COMMIT: ${{ steps.release.outputs.commit }}
+          REQUIRE_SIGNATURES: "true"
+
+      - name: Summary
+        if: always()
+        env:
+          SIGNATURE: ${{ steps.sign.outputs.signature }}
+          GHCR: ${{ steps.sign.outputs.ghcr }}
+        run: echo "signature=${SIGNATURE:-none} ghcr=${GHCR:-none}" >> "$GITHUB_STEP_SUMMARY"
