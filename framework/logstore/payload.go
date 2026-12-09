@@ -681,12 +681,18 @@ func MergeRelayLogPayloadFromJSON(l *RelayLog, data []byte) error {
 // object holding them in full.
 func PrepareRelayLogDBEntry(l *RelayLog, objectKey string) {
 	if l.ContentHidden {
-		// A hidden row carries no content in the database, as an LLM row's ClearPayload leaves none:
-		// the error goes to the object with the bodies (relayObjectErrorDetails).
+		// A hidden row carries no bodies in the database, as an LLM row's ClearPayload leaves none.
+		// The error stays, cut down to its message, type, code, status and provider/model, as on a
+		// hidden LLM row (prepareDBEntry); the full one goes to the object
+		// (relayObjectErrorDetails).
 		l.RequestBody = nil
 		l.ResponseBody = nil
-		l.ErrorDetails = ""
-		l.ErrorDetailsParsed = nil
+		if l.ErrorDetailsParsed != nil {
+			l.ErrorDetailsParsed = SanitizeHiddenError(l.ErrorDetailsParsed)
+			l.ErrorDetails = ""
+		} else {
+			l.ErrorDetails = sanitizeHiddenErrorDetails(l.ErrorDetails)
+		}
 	} else {
 		l.RequestBody = truncateStringPointer(l.RequestBody, maxRelayBodyPreviewRunes)
 		l.ResponseBody = truncateStringPointer(l.ResponseBody, maxRelayBodyPreviewRunes)
