@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -583,6 +584,49 @@ func TestFetchURLSafeGoesThroughGlobalProxy(t *testing.T) {
 		t.Fatalf("expected a private target to be refused, got %v", err)
 	}
 	proxytest.AssertRoute(t, set, proxytest.Direct, "", nil)
+}
+
+type skillFetchLogRecorder struct {
+	mockLogger
+	messages []string
+}
+
+func (l *skillFetchLogRecorder) Error(format string, args ...any) {
+	l.messages = append(l.messages, fmt.Sprintf(format, args...))
+}
+
+func TestSkillSourceFailuresKeepURLCredentialsOutOfLogs(t *testing.T) {
+	previousLogger := logger
+	logs := &skillFetchLogRecorder{}
+	SetLogger(logs)
+	t.Cleanup(func() { SetLogger(previousLogger) })
+
+	for _, rawURL := range []string{
+		"https://user:password-secret@127.0.0.1/path-secret?token=query-secret#fragment-secret",
+		"https://user:password-secret@127.0.0.1/%zz/path-secret?token=query-secret#fragment-secret",
+	} {
+		entries := []SkillFileEntry{{Path: "fixture.txt", SourceType: tables.SkillSourceTypeURL, SourceURL: &rawURL}}
+		warning := inferLiveFileMimeTypes(t.Context(), entries, "skills api create")
+		require.Error(t, warning)
+		require.Equal(t, "application/octet-stream", entries[0].MimeType)
+
+		file := fileEntryToTableSkillFile(entries[0])
+		var ctx fasthttp.RequestCtx
+		serveSkillFile(&ctx, &file, nil, "fixture")
+		require.Equal(t, fasthttp.StatusBadGateway, ctx.Response.StatusCode())
+		require.NotEmpty(t, logs.messages)
+		_, archiveErr := fetchFileContentForArchive(t.Context(), &file, nil)
+		require.Error(t, archiveErr)
+
+		audit, err := json.Marshal(auditSkill(&tables.TableSkill{Files: []tables.TableSkillFile{file}}))
+		require.NoError(t, err)
+		for _, secret := range []string{"password-secret", "path-secret", "query-secret", "fragment-secret"} {
+			require.NotContains(t, warning.Error(), secret)
+			require.NotContains(t, logs.messages[len(logs.messages)-1], secret)
+			require.NotContains(t, archiveErr.Error(), secret)
+			require.NotContains(t, string(audit), secret)
+		}
+	}
 }
 
 // TestSkillsMarketplaceRequiresExternalURL pins marketplace gating, header independence, and live configuration changes.

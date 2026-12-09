@@ -23773,6 +23773,26 @@ func (l *bootWarnLogger) Warn(msg string, args ...any) {
 	l.warnings = append(l.warnings, fmt.Sprintf(msg, args...))
 }
 
+func TestSkillsRegistryMIMEWarningDoesNotLogSourceURL(t *testing.T) {
+	recorder := &bootWarnLogger{}
+	SetLogger(recorder)
+	t.Cleanup(initTestLogger)
+	const rawURL = "https://user:password-secret@example.com/%zz/path-secret?token=query-secret"
+	files := configEntryToTableFiles(t.Context(), &SkillsRegistryEntry{
+		Name: "fixture",
+		Files: []SkillsRegistryFile{{
+			Path: "fixture.txt", SourceType: "url", URL: rawURL,
+		}},
+	})
+	require.Equal(t, "application/octet-stream", files[0].MimeType)
+	require.Equal(t, rawURL, *files[0].SourceURL)
+	require.Len(t, recorder.warnings, 1)
+	require.Contains(t, recorder.warnings[0], "<invalid-url>")
+	for _, secret := range []string{"password-secret", "path-secret", "query-secret"} {
+		require.NotContains(t, recorder.warnings[0], secret)
+	}
+}
+
 // Boot from config.json, with no store and with the default SQLite store, logs the warning for a
 // Bedrock key that lists no buckets. Boot keeps keys apart from provider configs, so this checks the
 // keys boot really loaded, not a hand-built ProviderConfig.Keys.
