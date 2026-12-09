@@ -335,8 +335,8 @@ func (a *App) Run(ctx context.Context) error {
 	case result := <-updateCh:
 		if result != nil && result.UpdateAvailable {
 			updateVersion = result.LatestVersion
-			a.state.LastVersionCheck = result.CheckedAt
-			a.state.LastKnownVersion = result.LatestVersion
+		}
+		if update.Record(a.state, result) {
 			_ = config.SaveState(a.statePath, a.state) // best-effort
 		}
 		updateCh = nil
