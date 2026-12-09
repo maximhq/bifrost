@@ -1011,7 +1011,23 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 	// would refuse it on the key id; the stamped user is the settled identity, and
 	// governance resolves what it may reach. Accepted in every mode, oauth included: the
 	// layer already verified it, and it is not a virtual key.
-	if bifrost.GetStringFromContext(bifrostCtx, schemas.BifrostContextKeyUserID) != "" {
+	if userID := bifrost.GetStringFromContext(bifrostCtx, schemas.BifrostContextKeyUserID); userID != "" {
+		if authMode == tables.MCPServerAuthModeOAuth {
+			// A header virtual key would become the request's credential (SettleIdentity
+			// puts it first), so oauth mode refuses it here rather than serve the key.
+			if vk, _ := bifrostCtx.Value(schemas.BifrostContextKeyVirtualKey).(string); vk != "" {
+				ctx.Response.Header.Set("WWW-Authenticate", wwwAuthenticateValue(ctx, h.config))
+				return fmt.Errorf("this server does not accept virtual keys in oauth mode; send only your identity token")
+			}
+			// Same liveness check the user-mode JWT path makes.
+			if h.identityResolver != nil {
+				if active, err := h.identityResolver.IsUserActive(ctx, userID); err != nil {
+					return fmt.Errorf("failed to verify user: %w", err)
+				} else if !active {
+					return fmt.Errorf("user is no longer active")
+				}
+			}
+		}
 		return nil
 	}
 

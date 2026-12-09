@@ -415,6 +415,34 @@ func TestAuthenticate_HeaderAndAnonPath(t *testing.T) {
 		})
 	}
 
+	// Without this, a signed-in user could add any virtual key and be served by the key's grants.
+	t.Run("oauth strict mode refuses a header VK sent with an identity stamped upstream", func(t *testing.T) {
+		store := &mockOAuth2Store{signingKey: key}
+		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, true))
+
+		ctx, bifrostCtx := newRequestCtx()
+		bifrostCtx.SetValue(schemas.BifrostContextKeyUserID, "user-1")
+		bifrostCtx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-other")
+
+		err := h.authenticate(ctx, bifrostCtx)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "virtual keys")
+		assert.NotEmpty(t, ctx.Response.Header.Peek("WWW-Authenticate"))
+	})
+
+	t.Run("oauth strict mode refuses an inactive user stamped upstream", func(t *testing.T) {
+		store := &mockOAuth2Store{signingKey: key}
+		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, true))
+		h.identityResolver = &fakeResolver{userInactive: true}
+
+		ctx, bifrostCtx := newRequestCtx()
+		bifrostCtx.SetValue(schemas.BifrostContextKeyUserID, "user-1")
+
+		err := h.authenticate(ctx, bifrostCtx)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no longer active")
+	})
+
 	t.Run("oauth strict mode rejects a header VK with WWW-Authenticate", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
 		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, false))

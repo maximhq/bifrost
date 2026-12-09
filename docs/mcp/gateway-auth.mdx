@@ -31,7 +31,7 @@ A single setting, `mcp_server_auth_mode`, controls which credential types `/mcp`
 
 - **`headers`** — `/mcp` accepts header credentials only. The OAuth surface is not served: the `.well-known` discovery endpoints and the issuance endpoints (`/oauth2/register`, `/oauth2/authorize`, `/oauth2/token`) all return `404`.
 - **`both`** — `/mcp` accepts header credentials **and** Bifrost-issued JWTs. Discovery is served so OAuth clients can connect.
-- **`oauth`** — `/mcp` accepts Bifrost-issued JWTs; virtual key and API key headers are rejected. On Enterprise, identities Bifrost has already verified are accepted too: a person's identity-provider token, an auth proxy identity, and a [workload identity](/enterprise/workload-identity/overview) token. These skip the consent page, so they don't appear under OAuth Grants, but requests and audit logs still name the user.
+- **`oauth`** — `/mcp` accepts Bifrost-issued JWTs; virtual key and API key headers are rejected. On Enterprise, identities Bifrost has already verified are accepted too: a person's identity-provider token, a Bifrost sign-in session, an auth proxy identity, a desktop agent token, and a [workload identity](/enterprise/workload-identity/overview) token. A request that sends one of these together with a virtual key is refused. These skip the consent page, so they don't appear under OAuth Grants, but requests and audit logs still name the user.
 
 A request must carry **exactly one** credential type. If an OAuth access token and a header credential (`x-bf-vk`, `X-Api-Key`, or a Bearer VK) arrive on the same request, Bifrost rejects it with a `conflicting credentials` error — even in `both` mode. `both` means either credential is accepted, not both at once.
 
