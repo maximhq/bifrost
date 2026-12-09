@@ -12171,7 +12171,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"vllm-served-names-k1-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k1-{{run_id}}\",\"models\":[\"exact-b\",\"case-b\",\"regex-b\",\"blocked-b\",\"wrong-target\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}\",\"model_name\":\"alias-b\"},\"blacklisted_models\":[\"blocked-b\"],\"aliases\":{\"exact-b\":\"alias-b\",\"Case-B\":\"alias-b\",\"regex:^regex-(b)$\":\"alias-$1\",\"blocked-b\":\"alias-b\",\"wrong-target\":\"alias-a\"}}"
+              "raw": "{\"id\":\"vllm-served-names-k1-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k1-{{run_id}}\",\"models\":[\"exact-b\",\"case-b\",\"regex-b\",\"regex:^unlisted-b$\",\"blocked-b\",\"wrong-target\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}\",\"model_name\":\"alias-b\"},\"blacklisted_models\":[\"blocked-b\"],\"aliases\":{\"exact-b\":\"alias-b\",\"Case-B\":\"alias-b\",\"regex:^(?:regex|unlisted)-(b)$\":\"alias-$1\",\"blocked-b\":\"alias-b\",\"wrong-target\":\"alias-a\"}}"
             }
           }
         },
@@ -12323,6 +12323,58 @@
           }
         },
         {
+          "id": "catwiring-vllm-served-names-route-unlisted-regex-alias",
+          "name": "route-unlisted-regex-alias [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+                  "  var used = body.model || '';",
+                  "  if (used.indexOf(\"alias-b\") < 0) { throw new Error('expected resolved model alias-b in response.model=' + used); }",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  if (routing.provider !== 'vllm' || (routing.resolved_key_alias || {}).model_id !== 'alias-b') { throw new Error('unexpected route: ' + JSON.stringify(routing)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"route-unlisted-regex-alias [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"unlisted-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
           "id": "catwiring-vllm-served-names-disable-key",
           "name": "disable-key [vllm-served-names]",
           "event": [
@@ -12364,7 +12416,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"vllm-served-names-k1-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k1-{{run_id}}\",\"models\":[\"exact-b\",\"case-b\",\"regex-b\",\"blocked-b\",\"wrong-target\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}\",\"model_name\":\"alias-b\"},\"blacklisted_models\":[\"blocked-b\"],\"aliases\":{\"exact-b\":\"alias-b\",\"Case-B\":\"alias-b\",\"regex:^regex-(b)$\":\"alias-$1\",\"blocked-b\":\"alias-b\",\"wrong-target\":\"alias-a\"},\"enabled\":false}"
+              "raw": "{\"id\":\"vllm-served-names-k1-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k1-{{run_id}}\",\"models\":[\"exact-b\",\"case-b\",\"regex-b\",\"regex:^unlisted-b$\",\"blocked-b\",\"wrong-target\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}\",\"model_name\":\"alias-b\"},\"blacklisted_models\":[\"blocked-b\"],\"aliases\":{\"exact-b\":\"alias-b\",\"Case-B\":\"alias-b\",\"regex:^(?:regex|unlisted)-(b)$\":\"alias-$1\",\"blocked-b\":\"alias-b\",\"wrong-target\":\"alias-a\"},\"enabled\":false}"
             }
           }
         },
@@ -12516,6 +12568,54 @@
           }
         },
         {
+          "id": "catwiring-vllm-served-names-reject-bare-alias-while-disabled",
+          "name": "reject-bare-alias-while-disabled [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
+                  "  var error = pm.response.json().error || {};",
+                  "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"reject-bare-alias-while-disabled [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"regex-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
           "id": "catwiring-vllm-served-names-reenable-key",
           "name": "reenable-key [vllm-served-names]",
           "event": [
@@ -12557,7 +12657,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"vllm-served-names-k1-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k1-{{run_id}}\",\"models\":[\"exact-b\",\"case-b\",\"regex-b\",\"blocked-b\",\"wrong-target\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}\",\"model_name\":\"alias-b\"},\"blacklisted_models\":[\"blocked-b\"],\"aliases\":{\"exact-b\":\"alias-b\",\"Case-B\":\"alias-b\",\"regex:^regex-(b)$\":\"alias-$1\",\"blocked-b\":\"alias-b\",\"wrong-target\":\"alias-a\"},\"enabled\":true}"
+              "raw": "{\"id\":\"vllm-served-names-k1-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k1-{{run_id}}\",\"models\":[\"exact-b\",\"case-b\",\"regex-b\",\"regex:^unlisted-b$\",\"blocked-b\",\"wrong-target\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}\",\"model_name\":\"alias-b\"},\"blacklisted_models\":[\"blocked-b\"],\"aliases\":{\"exact-b\":\"alias-b\",\"Case-B\":\"alias-b\",\"regex:^(?:regex|unlisted)-(b)$\":\"alias-$1\",\"blocked-b\":\"alias-b\",\"wrong-target\":\"alias-a\"},\"enabled\":true}"
             }
           }
         },
@@ -12724,6 +12824,8 @@
                   "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
                   "  var used = body.model || '';",
                   "  if (used.indexOf(\"alias-b\") < 0) { throw new Error('expected resolved model alias-b in response.model=' + used); }",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  if (routing.provider !== 'vllm' || (routing.resolved_key_alias || {}).model_id !== 'alias-b') { throw new Error('unexpected route: ' + JSON.stringify(routing)); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -12939,6 +13041,54 @@
                   "value": "1000"
                 }
               ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-reject-bare-alias-after-delete",
+          "name": "reject-bare-alias-after-delete [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
+                  "  var error = pm.response.json().error || {};",
+                  "  if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"reject-bare-alias-after-delete [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"regex-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
             }
           }
         },

@@ -540,12 +540,12 @@ function vllmServedNamesScenario() {
   assertNames("updated-name-in-catalog", ["api", "models"], "models", ["alias-b"]);
   assertNames("updated-name-in-details", ["api", "models", "details"], "models", ["alias-b"]);
   const aliasKey = key("alias-b", {
-    models: ["exact-b", "case-b", "regex-b", "blocked-b", "wrong-target"],
+    models: ["exact-b", "case-b", "regex-b", "regex:^unlisted-b$", "blocked-b", "wrong-target"],
     blacklisted_models: ["blocked-b"],
     aliases: {
       "exact-b": "alias-b",
       "Case-B": "alias-b",
-      "regex:^regex-(b)$": "alias-$1",
+      "regex:^(?:regex|unlisted)-(b)$": "alias-$1",
       "blocked-b": "alias-b",
       "wrong-target": "alias-a",
     },
@@ -556,23 +556,39 @@ function vllmServedNamesScenario() {
   const allowedAliases = ["exact-b", "Case-B", "case-b", "regex-b"];
   assertNames("key-aliases-in-catalog", ["api", "models"], "models", allowedAliases);
   assertNames("key-aliases-in-details", ["api", "models", "details"], "models", allowedAliases);
+  const route = (tag, model, assertions) => add(tag, "POST", ["v1", "chat", "completions"], {
+    model,
+    messages: [{ role: "user", content: "hello" }],
+    max_tokens: 5,
+  }, (name) => singleTest(name, assertions, cleanupName));
+  const resolved = [
+    ...inferenceAssertLines("alias-b"),
+    "var routing = (body.extra_fields || {}).routing_info || {};",
+    "if (routing.provider !== 'vllm' || (routing.resolved_key_alias || {}).model_id !== 'alias-b') { throw new Error('unexpected route: ' + JSON.stringify(routing)); }",
+  ];
+  const unresolved = [
+    "if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
+    "var error = pm.response.json().error || {};",
+    "if (error.message !== 'could not auto resolve a provider for the request, please specify a provider explicitly') { throw new Error('unexpected refusal: ' + pm.response.text()); }",
+  ];
+  // The exact catalog assertions above exclude unlisted-b. Only the regex
+  // allowlist and regex alias can admit this concrete name during routing.
+  route("route-unlisted-regex-alias", "unlisted-b", resolved);
   add("disable-key", "PUT", keyPath, { ...aliasKey, enabled: false },
     (name) => mutationTest(name, [200], cleanupName));
   assertNames("disabled-key-in-catalog", ["api", "models"], "models", []);
   assertNames("disabled-key-in-details", ["api", "models", "details"], "models", []);
+  route("reject-bare-alias-while-disabled", "regex-b", unresolved);
   add("reenable-key", "PUT", keyPath, { ...aliasKey, enabled: true },
     (name) => mutationTest(name, [200], cleanupName));
   assertNames("reenabled-key-in-catalog", ["api", "models"], "models", allowedAliases);
   assertNames("reenabled-key-in-details", ["api", "models", "details"], "models", allowedAliases);
-  add("route-bare-alias", "POST", ["v1", "chat", "completions"], {
-    model: "regex-b",
-    messages: [{ role: "user", content: "hello" }],
-    max_tokens: 5,
-  }, (name) => singleTest(name, inferenceAssertLines("alias-b"), cleanupName));
+  route("route-bare-alias", "regex-b", resolved);
   add("delete-key", "DELETE", keyPath, null,
     (name) => mutationTest(name, [200, 204], cleanupName));
   assertNames("deleted-key-in-catalog", ["api", "models"], "models", []);
   assertNames("deleted-key-in-details", ["api", "models", "details"], "models", []);
+  route("reject-bare-alias-after-delete", "regex-b", unresolved);
   return {
     name: "vLLM configured served model names (#10831)",
     description: "The local upstream lists alias-a and alias-b. Filtered discovery follows the configured model_name and alias allow/block lists after key updates. Unfiltered discovery exposes both upstream names.",
