@@ -2,6 +2,7 @@ package otel
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -583,4 +585,38 @@ func TestExportStatsPreservesProfilesSharingCollectorURL(t *testing.T) {
 	require.EqualValues(t, 0, stats[1].Suppressed)
 	require.EqualValues(t, 5, stats[1].RejectedSpans)
 	require.EqualValues(t, 1, stats[1].PartialExports)
+}
+
+func TestHTTPPartialSuccessDiagnosticRedactsEndpointCredentials(t *testing.T) {
+	oldLogger := logger
+	logger = bifrost.NewDefaultLogger(schemas.LogLevelError)
+	t.Cleanup(func() { logger = oldLogger })
+	password := "fixture-password/x"
+	values := []string{"fixture-query-one", "fixture/query+two"}
+	header := "fixture-header"
+	basic := base64.StdEncoding.EncodeToString([]byte("fixture-user:" + password))
+	raw := strings.Join([]string{password, values[0], values[1], header, url.QueryEscape(values[1]), basic}, " ")
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		require.Equal(t, values, req.URL.Query()["credential"])
+		body, err := proto.Marshal(&collectorpb.ExportTraceServiceResponse{PartialSuccess: &collectorpb.ExportTracePartialSuccess{RejectedSpans: 1, ErrorMessage: raw}})
+		require.NoError(t, err)
+		_, _ = w.Write(body)
+	}))
+	defer collector.Close()
+	endpoint, err := url.Parse(collector.URL)
+	require.NoError(t, err)
+	endpoint.User = url.UserPassword("fixture-user", password)
+	query := url.Values{"credential": values, "empty": {""}}
+	endpoint.RawQuery = query.Encode()
+	client, err := NewOtelClientHTTP(endpoint.String(), map[string]string{"X-Fixture": header}, "", false, time.Second)
+	require.NoError(t, err)
+	defer client.Close()
+	result, err := client.emit(context.Background(), nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), result.partialSuccess.GetRejectedSpans())
+	got := result.diagnostic()
+	for _, secret := range []string{password, values[0], values[1], header, url.QueryEscape(values[1]), basic} {
+		require.NotContains(t, got, secret)
+	}
+	require.Equal(t, strings.TrimSpace(strings.Repeat("[redacted] ", 6)), got)
 }

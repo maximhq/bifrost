@@ -2,6 +2,8 @@ package otel
 
 import (
 	"context"
+	"encoding/base64"
+	"net/url"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -23,6 +25,7 @@ type traceExporter interface {
 type traceExportResult struct {
 	partialSuccess *collectorpb.ExportTracePartialSuccess
 	headers        map[string]string
+	endpoint       string
 	ackWarning     string
 }
 
@@ -51,6 +54,28 @@ func (r traceExportResult) diagnostic() string {
 		if strings.EqualFold(name, "Authorization") {
 			if _, credential, ok := strings.Cut(value, " "); ok {
 				recordSecret(strings.TrimSpace(credential))
+			}
+		}
+	}
+
+	if strings.ContainsAny(r.endpoint, "?@") {
+		if endpoint, err := url.Parse(r.endpoint); err == nil {
+			if endpoint.User != nil {
+				password, hasPassword := endpoint.User.Password()
+				recordSecret(password)
+				recordSecret(url.QueryEscape(password))
+				if _, encodedPassword, ok := strings.Cut(endpoint.User.String(), ":"); ok {
+					recordSecret(encodedPassword)
+				}
+				if hasPassword {
+					recordSecret(base64.StdEncoding.EncodeToString([]byte(endpoint.User.Username() + ":" + password)))
+				}
+			}
+			for _, values := range endpoint.Query() {
+				for _, value := range values {
+					recordSecret(value)
+					recordSecret(url.QueryEscape(value))
+				}
 			}
 		}
 	}

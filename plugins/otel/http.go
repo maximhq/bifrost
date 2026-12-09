@@ -132,7 +132,7 @@ func (c *OtelClientHTTP) emit(ctx context.Context, rs []*ResourceSpan) (traceExp
 	if err := proto.Unmarshal(bodyBytes, &reply); err != nil {
 		return traceExportResult{ackWarning: "non-protobuf OTLP trace acknowledgement"}, nil
 	}
-	return traceExportResult{partialSuccess: reply.GetPartialSuccess(), headers: c.headers}, nil
+	return traceExportResult{partialSuccess: reply.GetPartialSuccess(), headers: c.headers, endpoint: c.endpoint}, nil
 }
 
 // Close closes the HTTP client
