@@ -167,14 +167,17 @@ func (m *Manager) remove(name string) {
 func (m *Manager) replace(cfgs []*schemas.RelayConfig) error {
 	live := *m.endpoints.Load()
 	next := make(map[string]*endpoint, len(cfgs))
-	var skipped []string
+	var skipped *SkippedError
 	for _, cfg := range cfgs {
 		if cfg == nil {
 			continue
 		}
 		e, err := m.compile(cfg)
 		if err != nil {
-			skipped = append(skipped, fmt.Sprintf("%s: %v", cfg.Name, err))
+			if skipped == nil {
+				skipped = &SkippedError{Relays: map[string]error{}}
+			}
+			skipped.Relays[cfg.Name] = err
 			if previous, ok := live[cfg.Name]; ok {
 				next[cfg.Name] = previous
 			}
@@ -183,17 +186,38 @@ func (m *Manager) replace(cfgs []*schemas.RelayConfig) error {
 		next[cfg.Name] = e
 	}
 	m.endpoints.Store(&next)
-	if len(skipped) > 0 {
-		return fmt.Errorf("relays skipped: %s", strings.Join(skipped, "; "))
+	if skipped != nil {
+		return skipped
 	}
 	return nil
+}
+
+// SkippedError is a rebuild of every relay in which some did not compile: each keeps the endpoint
+// built before, if any. Relays holds each one's failure, by name, so a caller can tell which relays
+// run on settings older than their configuration.
+type SkippedError struct {
+	Relays map[string]error
+}
+
+// Error lists the relays skipped, by name, with their failures.
+func (e *SkippedError) Error() string {
+	names := make([]string, 0, len(e.Relays))
+	for name := range e.Relays {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, len(names))
+	for i, name := range names {
+		parts[i] = fmt.Sprintf("%s: %v", name, e.Relays[name])
+	}
+	return "relays skipped: " + strings.Join(parts, "; ")
 }
 
 // Reload rebuilds every endpoint from the relays the account serves, replacing the whole set. It
 // runs when the manager is built and after the global proxy changes, since an endpoint without its
 // own proxy resolved the inherited one when it was built. A relay that does not compile is reported
-// and keeps the endpoint built before, if any; one the account lists but no longer serves is left
-// out; the rest go live.
+// in a *SkippedError and keeps the endpoint built before, if any; one the account lists but no
+// longer serves is left out; the rest go live.
 func (m *Manager) Reload() error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
