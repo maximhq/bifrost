@@ -3756,6 +3756,59 @@ func ResponsesStreamRawIndex(responses []*schemas.BifrostResponsesStreamResponse
 	return fallback
 }
 
+// HeldStreamRaw keeps the raw payloads of upstream stream events that produced no chunk of their
+// own (Converse messageStop and metadata, Anthropic message_delta off the /anthropic route), so each
+// rides on a later chunk instead of being dropped from the raw record. It lives in the stream
+// goroutine, is used only when raw responses are captured, and holds a few small events at most.
+//
+// A chunk that carries its own event takes held ones only as the stream's last chunk, ahead of its
+// own: raw text plugins edit a single-event payload in place, and a second event in it would leave
+// the chunk's text unsynced. A held event that meets no chunk without a payload before the stream
+// ends goes out on the stream's last chunk, so it can land after events that arrived later.
+type HeldStreamRaw struct {
+	Format   schemas.RawResponseFormat // Format of one held event riding alone on a chunk
+	payloads []string
+}
+
+// Hold keeps payload for a later chunk.
+func (h *HeldStreamRaw) Hold(payload string) {
+	if h.payloads == nil {
+		h.payloads = make([]string, 0, 4) // a stream's end holds about three
+	}
+	h.payloads = append(h.payloads, payload)
+}
+
+// Attach gives extra the oldest held payload; with last set it gives it every remaining one, a
+// blank line apart and ahead of any payload extra already carries. Several events in one chunk are
+// not a single stream event, so the chunk then declares no raw format and raw text plugins leave it
+// alone.
+func (h *HeldStreamRaw) Attach(extra *schemas.BifrostResponseExtraFields, last bool) {
+	if len(h.payloads) == 0 {
+		return
+	}
+	if extra.RawResponse != nil {
+		own, ok := extra.RawResponse.(string)
+		if !last || !ok {
+			return
+		}
+		extra.RawResponse = strings.Join(append(h.payloads, own), "\n\n")
+		extra.RawResponseFormat = ""
+		h.payloads = nil
+		return
+	}
+	n := 1
+	if last {
+		n = len(h.payloads)
+	}
+	if n == 1 {
+		extra.RawResponse = h.payloads[0]
+		extra.RawResponseFormat = h.Format
+	} else {
+		extra.RawResponse = strings.Join(h.payloads[:n], "\n\n")
+	}
+	h.payloads = h.payloads[n:]
+}
+
 // SendCreatedEventResponsesChunk sends a ResponsesStreamResponseTypeCreated event.
 func SendCreatedEventResponsesChunk(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, startTime time.Time, responseChan chan *schemas.BifrostStreamChunk, postHookSpanFinalizer func(context.Context)) {
 	firstChunk := &schemas.BifrostResponsesStreamResponse{

@@ -4936,3 +4936,85 @@ func BenchmarkProcessAndSendResponseFinalChunk(b *testing.B) {
 		<-ch
 	}
 }
+
+// TestHeldStreamRaw pins how held raw payloads ride on later chunks: the oldest goes to the next
+// chunk without a payload, a chunk with its own payload takes held ones only as the stream's last
+// chunk (ahead of its own), and a chunk carrying several events declares no raw format.
+func TestHeldStreamRaw(t *testing.T) {
+	const format = schemas.RawResponseFormatAnthropicMessagesStreamEvent
+	attach := func(h *HeldStreamRaw, own string, last bool) schemas.BifrostResponseExtraFields {
+		var extra schemas.BifrostResponseExtraFields
+		if own != "" {
+			extra.RawResponse = own
+			extra.RawResponseFormat = format
+		}
+		h.Attach(&extra, last)
+		return extra
+	}
+	check := func(t *testing.T, extra schemas.BifrostResponseExtraFields, wantRaw string, wantFormat schemas.RawResponseFormat) {
+		t.Helper()
+		if wantRaw == "" {
+			if extra.RawResponse != nil {
+				t.Fatalf("raw = %v, want none", extra.RawResponse)
+			}
+			return
+		}
+		if extra.RawResponse != wantRaw || extra.RawResponseFormat != wantFormat {
+			t.Fatalf("raw = %q format %q, want %q format %q", extra.RawResponse, extra.RawResponseFormat, wantRaw, wantFormat)
+		}
+	}
+
+	t.Run("oldest held payload goes to the next chunk without one", func(t *testing.T) {
+		h := HeldStreamRaw{Format: format}
+		h.Hold("a")
+		h.Hold("b")
+		check(t, attach(&h, "", false), "a", format)
+		check(t, attach(&h, "", false), "b", format)
+		check(t, attach(&h, "", false), "", "")
+	})
+	t.Run("a chunk with its own payload takes none before the last chunk", func(t *testing.T) {
+		h := HeldStreamRaw{Format: format}
+		h.Hold("a")
+		check(t, attach(&h, "own", false), "own", format)
+		check(t, attach(&h, "", true), "a", format)
+	})
+	t.Run("last chunk without a payload takes every held one", func(t *testing.T) {
+		h := HeldStreamRaw{Format: format}
+		h.Hold("a")
+		h.Hold("b")
+		check(t, attach(&h, "", true), "a\n\nb", "")
+	})
+	t.Run("last chunk with its own payload takes held ones ahead of it", func(t *testing.T) {
+		h := HeldStreamRaw{Format: format}
+		h.Hold(`{"type":"message_delta"}`)
+		check(t, attach(&h, `{"type":"message_stop"}`, true), "{\"type\":\"message_delta\"}\n\n{\"type\":\"message_stop\"}", "")
+		check(t, attach(&h, "", true), "", "")
+	})
+	t.Run("nothing held leaves a chunk alone", func(t *testing.T) {
+		var h HeldStreamRaw
+		check(t, attach(&h, "own", true), "own", format)
+		check(t, attach(&h, "", true), "", "")
+	})
+}
+
+// BenchmarkHeldStreamRawStreamEnd measures what a converse stream with raw responses on now does
+// at its end: hold the three payload-free events (contentBlockStop, messageStop, metadata) and hand
+// them to the four closing chunks. With raw responses off none of this runs.
+func BenchmarkHeldStreamRawStreamEnd(b *testing.B) {
+	events := [][]byte{
+		[]byte(`{"contentBlockIndex":0,"p":"abcdefghij"}`),
+		[]byte(`{"additionalModelResponseFields":{"stop_sequence":"three"},"p":"abcdefghijklmnop","stopReason":"stop_sequence"}`),
+		[]byte(`{"metrics":{"latencyMs":760},"p":"abcdefghijklmnopqrstuvwxyzABCDEF","usage":{"inputTokens":32,"outputTokens":5,"totalTokens":37}}`),
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		held := HeldStreamRaw{Format: schemas.RawResponseFormatBedrockConverseStreamEvent}
+		for _, e := range events {
+			held.Hold(string(e))
+		}
+		for i := 0; i < 4; i++ {
+			var extra schemas.BifrostResponseExtraFields
+			held.Attach(&extra, i == 3)
+		}
+	}
+}
