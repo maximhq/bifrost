@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -49,7 +51,7 @@ func TestSkillsServingGenericFileDownloadDecodesEncodedPathParams(t *testing.T) 
 		t.Fatalf("create skill: %v", err)
 	}
 
-	handler, err := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	handler, err := NewSkillsServingHandler(store, nil, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}}))
 	require.NoError(t, err)
 	r := router.New()
 	handler.RegisterRoutes(r)
@@ -103,7 +105,7 @@ func TestClaudeMarketplaceGitRepoContainsMarketplaceAndCloneablePlugin(t *testin
 		t.Fatalf("create skill: %v", err)
 	}
 
-	handler, err := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	handler, err := NewSkillsServingHandler(store, nil, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}}))
 	require.NoError(t, err)
 	r := router.New()
 	handler.RegisterRoutes(r)
@@ -120,7 +122,7 @@ func TestClaudeMarketplaceGitRepoContainsMarketplaceAndCloneablePlugin(t *testin
 	baseURL := "http://" + ln.Addr().String()
 	// The server is already serving, so the write must take Mu like any live config update.
 	handler.config.Mu.Lock()
-	handler.config.ClientConfig.SkillsExternalClientURL = schemas.NewSecretVar(baseURL)
+	libtest.SaveClientSettings(t, handler.config, func(s *configstore.ClientConfig) { s.SkillsExternalClientURL = schemas.NewSecretVar(baseURL) })
 	handler.config.Mu.Unlock()
 	marketplaceURL := baseURL + "/api/skills/serve/claude-code.git"
 	cloneDir := filepath.Join(t.TempDir(), "marketplace")
@@ -251,7 +253,7 @@ func TestSkillsServingAllSkillsGitRepoReusedUntilCorpusChanges(t *testing.T) {
 	}
 
 	exports := countingBareRepoExport(t)
-	handler, err := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	handler, err := NewSkillsServingHandler(store, nil, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}}))
 	require.NoError(t, err)
 	t.Cleanup(handler.Close)
 	r := router.New()
@@ -308,7 +310,7 @@ func TestSkillsServingPluginGitRepoUnknownSkillIsNotFound(t *testing.T) {
 	}
 	store := newTestConfigStore(t)
 	exports := countingBareRepoExport(t)
-	handler, err := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	handler, err := NewSkillsServingHandler(store, nil, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}}))
 	require.NoError(t, err)
 	t.Cleanup(handler.Close)
 	r := router.New()
@@ -327,7 +329,7 @@ func TestSkillsServingPluginGitRepoUnknownSkillIsNotFound(t *testing.T) {
 func TestSkillsServingCorpusGateRejectsWhenSaturated(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newTestConfigStore(t)
-	handler, err := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	handler, err := NewSkillsServingHandler(store, nil, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}}))
 	require.NoError(t, err)
 	t.Cleanup(handler.Close)
 	r := router.New()
@@ -584,12 +586,55 @@ func TestFetchURLSafeGoesThroughGlobalProxy(t *testing.T) {
 	proxytest.AssertRoute(t, set, proxytest.Direct, "", nil)
 }
 
+type skillFetchLogRecorder struct {
+	mockLogger
+	messages []string
+}
+
+func (l *skillFetchLogRecorder) Error(format string, args ...any) {
+	l.messages = append(l.messages, fmt.Sprintf(format, args...))
+}
+
+func TestSkillSourceFailuresKeepURLCredentialsOutOfLogs(t *testing.T) {
+	previousLogger := logger
+	logs := &skillFetchLogRecorder{}
+	SetLogger(logs)
+	t.Cleanup(func() { SetLogger(previousLogger) })
+
+	for _, rawURL := range []string{
+		"https://user:password-secret@127.0.0.1/path-secret?token=query-secret#fragment-secret",
+		"https://user:password-secret@127.0.0.1/%zz/path-secret?token=query-secret#fragment-secret",
+	} {
+		entries := []SkillFileEntry{{Path: "fixture.txt", SourceType: tables.SkillSourceTypeURL, SourceURL: &rawURL}}
+		warning := inferLiveFileMimeTypes(t.Context(), entries, "skills api create")
+		require.Error(t, warning)
+		require.Equal(t, "application/octet-stream", entries[0].MimeType)
+
+		file := fileEntryToTableSkillFile(entries[0])
+		var ctx fasthttp.RequestCtx
+		serveSkillFile(&ctx, &file, nil, "fixture")
+		require.Equal(t, fasthttp.StatusBadGateway, ctx.Response.StatusCode())
+		require.NotEmpty(t, logs.messages)
+		_, archiveErr := fetchFileContentForArchive(t.Context(), &file, nil)
+		require.Error(t, archiveErr)
+
+		audit, err := json.Marshal(auditSkill(&tables.TableSkill{Files: []tables.TableSkillFile{file}}))
+		require.NoError(t, err)
+		for _, secret := range []string{"password-secret", "path-secret", "query-secret", "fragment-secret"} {
+			require.NotContains(t, warning.Error(), secret)
+			require.NotContains(t, logs.messages[len(logs.messages)-1], secret)
+			require.NotContains(t, archiveErr.Error(), secret)
+			require.NotContains(t, string(audit), secret)
+		}
+	}
+}
+
 // TestSkillsMarketplaceRequiresExternalURL pins marketplace gating, header independence, and live configuration changes.
 func TestSkillsMarketplaceRequiresExternalURL(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newTestConfigStore(t)
 	require.NoError(t, store.CreateSkill(context.Background(), &tables.TableSkill{Name: "url-skill", Description: "fixture", SkillMDBody: "body"}, "1.0.0", nil))
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	h, err := NewSkillsServingHandler(store, nil, config)
 	require.NoError(t, err)
 	h.gitAvailable = true
@@ -617,7 +662,7 @@ func TestSkillsMarketplaceRequiresExternalURL(t *testing.T) {
 	code, _, _ := getSkillsServing(t, client, "/api/skills/serve/url-skill/download.zip")
 	require.Equal(t, fasthttp.StatusOK, code)
 	for _, baseURL := range []string{"https://public.example/prefix/", "https://changed.example"} {
-		config.ClientConfig.SkillsExternalClientURL = schemas.NewSecretVar(baseURL)
+		libtest.SaveClientSettings(t, config, func(s *configstore.ClientConfig) { s.SkillsExternalClientURL = schemas.NewSecretVar(baseURL) })
 		for _, route := range paths[:2] {
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetRequestURI("http://spoofed.example" + route.path)
@@ -630,7 +675,7 @@ func TestSkillsMarketplaceRequiresExternalURL(t *testing.T) {
 			require.NotContains(t, string(ctx.Response.Body()), "attacker.example")
 		}
 	}
-	config.ClientConfig.SkillsExternalClientURL = nil
+	libtest.SaveClientSettings(t, config, func(s *configstore.ClientConfig) { s.SkillsExternalClientURL = nil })
 	disabled := &fasthttp.RequestCtx{}
 	disabled.Request.SetRequestURI("http://spoofed.example" + paths[0].path)
 	r.Handler(disabled)
@@ -639,7 +684,7 @@ func TestSkillsMarketplaceRequiresExternalURL(t *testing.T) {
 
 // BenchmarkSkillsMarketplaceURLGate measures the enabled marketplace middleware without catalog or Git work.
 func BenchmarkSkillsMarketplaceURLGate(b *testing.B) {
-	h := &SkillsServingHandler{config: &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("https://skills.example")}}}
+	h := &SkillsServingHandler{config: libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("https://skills.example")}})}
 	handler := h.requireMarketplaceURL(func(*fasthttp.RequestCtx) {})
 	ctx := &fasthttp.RequestCtx{}
 	b.ReportAllocs()

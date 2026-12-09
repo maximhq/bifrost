@@ -119,3 +119,114 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           VERSION: ${{ needs.check-version.outputs.version }}
         run: ./.github/workflows/scripts/release-bifrost-migration-cli.sh "$VERSION"
+
+      # Best effort: a failure shows up as a missing signature, not a failed release.
+      - name: Collect checksums for the release manifest
+        continue-on-error: true
+        run: mkdir -p release-checksums && (cd dist && find . -name '*.sha256' -exec cp --parents {} ../release-checksums/ \;)
+
+      - name: Hand checksums to the signing job
+        continue-on-error: true
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: migration-cli-checksums
+          path: release-checksums/
+          if-no-files-found: error
+          retention-days: 90
+
+  # Signs the migration CLI binaries: a manifest of every binary's SHA-256, checked
+  # against the bytes on R2, signed with cosign and uploaded next to the
+  # binaries, and to latest/ only while latest/ still serves this version, so
+  # a late re-run never puts an older manifest next to newer binaries. No
+  # release job waits on it; a failure is a failed job with a
+  # missing-signature annotation, and re-running this job is the repair.
+  # vars.REQUIRE_SIGNATURES makes a missing signature fail the script;
+  # vars.SKIP_SIGNING (a reason) skips signing.
+  sign-migration-cli-binaries:
+    needs: [check-version, release-bifrost-migration-cli]
+    if: "always() && needs.release-bifrost-migration-cli.result == 'success'"
+    runs-on: builder-8-32
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            7defe2860d5ee49a1e667e1eeea34b25.r2.cloudflarestorage.com:443
+            files.pythonhosted.org:443
+            fulcio.sigstore.dev:443
+            github.com:443
+            pypi.org:443
+            rekor.sigstore.dev:443
+            release-assets.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Download the build checksums
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: migration-cli-checksums
+          path: release-dist
+
+      - name: Install cosign
+        run: ./.github/workflows/scripts/install-cosign.sh
+
+      # Pinned and hash-checked, installed before any credential is present.
+      - name: Install the AWS CLI
+        run: ./.github/workflows/scripts/install-awscli.sh
+
+      - name: Configure R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SKIP_AWSCLI_INSTALL: "true"
+        run: bash ./.github/workflows/scripts/configure-r2.sh
+
+      - name: Build the release manifest from the binaries on R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          timeout 600 aws s3 cp "s3://$R2_BUCKET/bifrost-migration-cli/v$VERSION/" release-dist/ --recursive \
+            --exclude '*.sha256' --exclude 'release-manifest.json*' \
+            --endpoint-url "$(echo "$R2_ENDPOINT" | tr -d '[:space:]')" --profile R2 --no-progress
+          ./.github/workflows/scripts/release-manifest.sh build --product bifrost-migration-cli --version "$VERSION" \
+            --out release-manifest.json --verify-binaries release-dist
+
+      - name: Sign the release manifest
+        env:
+          REQUIRE_SIGNATURES: ${{ vars.REQUIRE_SIGNATURES }}
+          SKIP_SIGNING: ${{ vars.SKIP_SIGNING }}
+        run: ./.github/workflows/scripts/release-manifest.sh sign release-manifest.json
+
+      - name: Upload the manifest next to the binaries
+        id: upload
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+          REQUIRE_SIGNATURES: ${{ vars.REQUIRE_SIGNATURES }}
+          SKIP_SIGNING: ${{ vars.SKIP_SIGNING }}
+        run: |
+          latest=()
+          [[ "$VERSION" == *-* ]] || latest=(--latest "s3://$R2_BUCKET/bifrost-migration-cli/latest/")
+          ./.github/workflows/scripts/release-manifest.sh upload --manifest release-manifest.json \
+            --dest "s3://$R2_BUCKET/bifrost-migration-cli/v$VERSION/" "${latest[@]}"
+
+      - name: Report a missing signature
+        if: always() && steps.upload.outputs.signature != 'signed' && steps.upload.outputs.signature != 'skipped'
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          echo "::error title=Binaries unsigned::bifrost-migration-cli v$VERSION is published without a signed manifest. Re-run this job to sign the same binaries; if its checksum download failed because the release job never uploaded the checksums, a re-run cannot help and the release stays unsigned."
+          exit 1

@@ -862,6 +862,8 @@ append_dynamic_mcp_clients_insert() {
     append_v240_fixtures "$db_type" "$faker_sql" "$now"
     append_v250_fixtures "$db_type" "$faker_sql" "$now"
     append_v260_fixtures "$db_type" "$faker_sql" "$now"
+    append_v270_fixtures "$db_type" "$faker_sql"
+    append_v280_fixtures "$db_type" "$faker_sql"
   else
     now="datetime('now')"
     future="datetime('now', '+1 hour')"
@@ -892,6 +894,8 @@ append_dynamic_mcp_clients_insert() {
     append_v240_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
     append_v250_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
     append_v260_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
+    append_v270_fixtures "$db_type" "$faker_sql" "$config_db"
+    append_v280_fixtures "$db_type" "$faker_sql" "$config_db"
   fi
 }
 
@@ -1013,6 +1017,7 @@ V200_ROW
 
   v200_insert mcp_oauth_flows <<V200_ROW
 id|'mcp-flow-migration-001'
+origin|'home'
 mcp_client_id|'mcp-migration-test-001'
 oauth_config_id|'oauth-config-migration-test-001'
 state|'migration-v200-state'
@@ -1059,6 +1064,10 @@ title|'Migration test'
 message|'Preserve this notification during migration'
 action_label|'View logs'
 action_path|'/workspace/logs'
+subject_type|'mcp_client'
+subject_id|'mcp-migration-test-001'
+resolved_at|$now
+resolution|'Configuration updated'
 created_at|$now
 expires_at|$future
 V200_ROW
@@ -1588,6 +1597,7 @@ V240_ROW
 
   v200_insert relay_logs <<V240_ROW
 id|'relay-log-migration-001'
+job_debug|'{"outcome":"succeeded","polls":2,"last_http_status":200}'
 timestamp|$now
 created_at|$now
 relay_name|'migration-test-relay'
@@ -1755,6 +1765,38 @@ discovered_at|$now
 created_at|$now
 updated_at|$now
 V250_ROW
+}
+
+# Seed v2.7.0 fields on the existing key and MCP client fixtures.
+append_v270_fixtures() {
+  local fixture_db_type="$1" fixture_output="$2"
+  local fixture_config_db="${3:-}"
+  if v200_column_exists config_keys service_tier; then
+    echo "UPDATE config_keys SET service_tier = 'priority' WHERE name = 'migration-test-key-openai';" >> "$fixture_output"
+  fi
+  if v200_column_exists config_mcp_clients client_credentials_json; then
+    echo "UPDATE config_mcp_clients SET client_credentials_json = '{\"token_url\":\"https://example.com/token\",\"client_id\":\"migration-client\",\"client_secret\":\"env.MIGRATION_TEST_SECRET\"}' WHERE client_id = 'mcp-migration-test-001';" >> "$fixture_output"
+  fi
+  if v200_column_exists config_mcp_clients aws_sigv4_json; then
+    echo "UPDATE config_mcp_clients SET aws_sigv4_json = '{\"region\":\"us-east-1\",\"service\":\"bedrock-agentcore\"}' WHERE client_id = 'mcp-migration-test-001';" >> "$fixture_output"
+  fi
+}
+
+# v2.8.0 added the MCP OAuth client identity columns and the Warp virtual key.
+append_v280_fixtures() {
+  local fixture_db_type="$1" fixture_output="$2"
+  local fixture_config_db="${3:-}"
+  local table column value predicate
+  while IFS='|' read -r table column value predicate; do
+    if v200_column_exists "$table" "$column"; then
+      echo "UPDATE $table SET $column = $value WHERE $predicate;" >> "$fixture_output"
+    fi
+  done <<'V280_COLUMNS'
+config_client|mcp_oauth_client_name|'Migration Test MCP Client'|id = 1
+config_client|mcp_oauth_client_uri|'https://example.com/mcp-client'|id = 1
+config_client|mcp_oauth_logo_uri|'https://example.com/mcp-client/logo.png'|id = 1
+warp_config|virtual_key_id|'vk-migration-test-1'|id = 1
+V280_COLUMNS
 }
 
 # v2.6.0 introduced these columns and the model router, routing suggestion and
@@ -6997,6 +7039,44 @@ validate_postgres_data() {
   compare_postgres_snapshots "$before_snapshot" "$after_snapshot"
 }
 
+# Compare only columns present in the source schema. A missing row, NULL, or
+# empty fixture value must fail even if it is missing on both sides.
+check_sqlite_v270_fixtures() {
+  local phase="$1" version="$2" config_db="$3" logs_db="$4"
+  local table column predicate db snapshot value
+  while IFS='|' read -r table column predicate; do
+    db="$config_db"
+    if [ "$table" = "relay_logs" ]; then db="$logs_db"; fi
+    snapshot="$TEMP_DIR/$version-$table-$column.before"
+    if [ "$phase" = "before" ]; then
+      column_exists_sqlite "$db" "$table" "$column" || continue
+    elif [ ! -f "$snapshot" ]; then
+      continue
+    fi
+
+    if ! value=$(sqlite3 -readonly "$db" "SELECT hex($column) FROM $table WHERE $predicate;") || [ -z "$value" ]; then
+      log_error "Missing $table.$column fixture $phase SQLite migration from $version"
+      return 1
+    fi
+    if [ "$phase" = "before" ]; then
+      printf '%s' "$value" > "$snapshot" || return 1
+    elif [ "$value" != "$(cat "$snapshot")" ]; then
+      log_error "$table.$column changed during SQLite migration from $version"
+      return 1
+    fi
+  done <<'V270_SQLITE_FIXTURES'
+config_keys|service_tier|name = 'migration-test-key-openai'
+config_mcp_clients|client_credentials_json|client_id = 'mcp-migration-test-001' AND length(json_extract(client_credentials_json, '$.client_id')) > 0
+config_mcp_clients|aws_sigv4_json|client_id = 'mcp-migration-test-001' AND length(json_extract(aws_sigv4_json, '$.region')) > 0
+mcp_oauth_flows|origin|id = 'mcp-flow-migration-001'
+notifications|subject_type|id = 'notification-migration-001'
+notifications|subject_id|id = 'notification-migration-001'
+notifications|resolved_at|id = 'notification-migration-001'
+notifications|resolution|id = 'notification-migration-001'
+relay_logs|job_debug|id = 'relay-log-migration-001'
+V270_SQLITE_FIXTURES
+}
+
 validate_sqlite_data() {
   local config_db="$1"
   local logs_db="$2"
@@ -7421,6 +7501,8 @@ EOF
       return 1
     fi
 
+    check_sqlite_v270_fixtures before "$version" "$config_db" "$logs_db" || return 1
+
     # Now run current version to test migration
     log_info "Running current version to test migration..."
 
@@ -7441,6 +7523,8 @@ EOF
     # Stop server before reading SQLite databases to avoid locks
     stop_bifrost
     sleep 2
+
+    check_sqlite_v270_fixtures after "$version" "$config_db" "$logs_db" || return 1
 
     # Validate data
     if ! validate_sqlite_data "$config_db" "$logs_db"; then

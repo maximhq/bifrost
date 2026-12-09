@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 )
 
 // TestMergeLoadBalancerMetadata covers the pure merge rules: nothing on the context leaves the map
@@ -47,7 +49,7 @@ func TestMergeLoadBalancerMetadata(t *testing.T) {
 func TestPostLLMHookMergesLoadBalancerMetadata(t *testing.T) {
 	prefix := schemas.LoadBalancerMetadataPrefix
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -118,7 +120,7 @@ func TestPostLLMHookMergesLoadBalancerMetadata(t *testing.T) {
 func TestPostLLMHookNoPendingMergesLoadBalancerMetadata(t *testing.T) {
 	prefix := schemas.LoadBalancerMetadataPrefix
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -173,8 +175,7 @@ func TestPostLLMHookNoPendingMergesLoadBalancerMetadata(t *testing.T) {
 // a key under the load balancer's prefix, since routing history reads those keys as decisions.
 func TestCaptureLoggingHeadersDropsLoadBalancerKeys(t *testing.T) {
 	prefix := schemas.LoadBalancerMetadataPrefix
-	loggingHeaders := []string{prefix + "*"}
-	plugin := &LoggerPlugin{loggingHeaders: &loggingHeaders}
+	plugin := &LoggerPlugin{live: livestoretest.WithClientSettings(t, configstore.ClientConfig{LoggingHeaders: []string{prefix + "*"}})}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
@@ -209,7 +210,7 @@ func TestCaptureLoggingHeadersDropsLoadBalancerKeys(t *testing.T) {
 func TestPostLLMHookDropsCallerLoadBalancerMetadataWithoutAnAttempt(t *testing.T) {
 	prefix := schemas.LoadBalancerMetadataPrefix
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -305,7 +306,7 @@ func TestPostLLMHookSnapshotsVirtualKeyMetadata(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTestStore(t)
-			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 			if err != nil {
 				t.Fatalf("Init() error = %v", err)
 			}
