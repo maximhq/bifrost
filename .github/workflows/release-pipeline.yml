@@ -2386,6 +2386,9 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
           AWS_ARN: ${{ secrets.AWS_ARN }}
+          # routing-wiring's bedrock-storage-key-eligibility case reads s3://<bucket>/jobs/img.png
+          # through Nova; unset, newman sends the literal {{bedrock_s3_media_bucket}} and AWS 400s.
+          bedrock_s3_media_bucket: ${{ secrets.AWS_S3_BUCKET }}
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}
@@ -4930,6 +4933,9 @@ jobs:
       - name: Pin deploy templates and examples to this release
         run: |
           ./.github/workflows/scripts/bump-deploy-image-tags.sh "${{ needs.detect-changes.outputs.transport-version }}" main
+        env:
+          # The released index digest, for pins that name a digest (deploy/heroku/Dockerfile).
+          BUMP_IMAGE_DIGEST: ${{ needs.docker-manifest.outputs.index-digest }}
 
   # The same pin for strict mode: with vars.REQUIRE_SIGNATURES "true" the pins
   # move only once the Alpine index is signed. It waits on docker-sign, which
@@ -4965,6 +4971,9 @@ jobs:
       - name: Pin deploy templates and examples to this release
         run: |
           ./.github/workflows/scripts/bump-deploy-image-tags.sh "${{ needs.detect-changes.outputs.transport-version }}" main
+        env:
+          # The released index digest, for pins that name a digest (deploy/heroku/Dockerfile).
+          BUMP_IMAGE_DIGEST: ${{ needs.docker-manifest.outputs.index-digest }}
 
   # dev is the branch a clone checks out, so its deploy pins follow the release
   # too: the same script and rules, with dev as the destination. A job of its
@@ -4973,7 +4982,7 @@ jobs:
   # to fail, the script cuts each fetch and push off and stops the whole run
   # well inside this job's limit, and any failure is reported as a warning.
   pin-deploy-templates-dev:
-    needs: [check-skip, detect-changes, pin-deploy-templates]
+    needs: [check-skip, detect-changes, docker-manifest, pin-deploy-templates]
     if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.pin-deploy-templates.result == 'success'"
     runs-on: builder-8-32
     timeout-minutes: 10
@@ -4998,13 +5007,16 @@ jobs:
         id: bump
         run: |
           ./.github/workflows/scripts/bump-deploy-image-tags-optional.sh "${{ needs.detect-changes.outputs.transport-version }}" dev
+        env:
+          # The released index digest, for pins that name a digest (deploy/heroku/Dockerfile).
+          BUMP_IMAGE_DIGEST: ${{ needs.docker-manifest.outputs.index-digest }}
 
   # The dev pin bump for strict mode: the same job, after the strict pin job
   # instead of the default one, so dev's pins follow a release whose pins
   # waited on its signature. Nothing waits on it, so a slow or stuck signer
   # cannot delay the release notification in either mode.
   pin-deploy-templates-dev-signed:
-    needs: [check-skip, detect-changes, pin-deploy-templates-signed]
+    needs: [check-skip, detect-changes, docker-manifest, pin-deploy-templates-signed]
     if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.pin-deploy-templates-signed.result == 'success'"
     runs-on: builder-8-32
     timeout-minutes: 10
@@ -5029,6 +5041,9 @@ jobs:
         id: bump
         run: |
           ./.github/workflows/scripts/bump-deploy-image-tags-optional.sh "${{ needs.detect-changes.outputs.transport-version }}" dev
+        env:
+          # The released index digest, for pins that name a digest (deploy/heroku/Dockerfile).
+          BUMP_IMAGE_DIGEST: ${{ needs.docker-manifest.outputs.index-digest }}
 
   # Notification
   notify:

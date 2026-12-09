@@ -539,6 +539,10 @@ func materializeBedrockDocument(
 		if ctx == nil {
 			ctx = context.Background()
 		}
+		if ctx.Value(remoteMediaSkipKey{}) != nil {
+			document.Source.Bytes = new(string)
+			return document, nil
+		}
 		fetchedMediaType, fetchedBase64, err := providerUtils.FetchAndEncodeURL(ctx, *fileURL)
 		if err != nil {
 			return nil, err
@@ -2844,6 +2848,8 @@ func convertImageToBedrockSource(ctx context.Context, model, imageURL string) (*
 
 	if urlTypeInfo.Type == schemas.ImageContentTypeBase64 && urlTypeInfo.DataURLWithoutPrefix != nil {
 		encoded = urlTypeInfo.DataURLWithoutPrefix
+	} else if ctx.Value(remoteMediaSkipKey{}) != nil {
+		encoded = new(string)
 	} else {
 		fetchedMediaType, fetchedB64, fetchErr := providerUtils.FetchAndEncodeURL(ctx, sanitizedURL)
 		if fetchErr != nil {
