@@ -2155,7 +2155,7 @@ func TestVertexGeminiGCSAudioURLForwardedAsFileURI(t *testing.T) {
 			t.Fatalf("inlineDocumentURLsResponses: %v", err)
 		}
 		original := request
-		request, err := forwardGCSAudioResponses(ctx, request)
+		request, err := forwardGCSAudioResponses(ctx, request, false)
 		if err != nil {
 			t.Fatalf("forwardGCSAudioResponses: %v", err)
 		}
@@ -2216,7 +2216,7 @@ func TestVertexGeminiGCSAudioURLForwardedAsFileURI(t *testing.T) {
 
 		for _, model := range []string{"gemini-3-pro-preview", "gemini-2.5-flash"} {
 			original := toolOutputRequest(model)
-			request, err := forwardGCSAudioResponses(ctx, original)
+			request, err := forwardGCSAudioResponses(ctx, original, false)
 			if err != nil {
 				t.Fatalf("%s: forwardGCSAudioResponses: %v", model, err)
 			}
@@ -2287,7 +2287,7 @@ func TestVertexGeminiGCSAudioURLForwardedAsFileURI(t *testing.T) {
 					}}},
 				}},
 			}
-			_, err = forwardGCSAudioResponses(ctx, responses)
+			_, err = forwardGCSAudioResponses(ctx, responses, false)
 			if err == nil || !providerUtils.IsInvalidRequestError(err) || !strings.Contains(err.Error(), "input[0].content[0]") {
 				t.Fatalf("responses %s: err = %v, want a 400 naming input[0].content[0]", objectURL, err)
 			}
@@ -2324,7 +2324,7 @@ func TestVertexGeminiGCSAudioURLForwardedAsFileURI(t *testing.T) {
 			if role == schemas.ResponsesInputMessageRoleDeveloper {
 				req.Input[0].Type = schemas.Ptr(schemas.ResponsesMessageTypeMessage)
 			}
-			got, err := forwardGCSAudioResponses(routed, req)
+			got, err := forwardGCSAudioResponses(routed, req, true)
 			if err != nil || got != req {
 				t.Fatalf("%s: want unchanged request, got %p, err %v", role, got, err)
 			}
@@ -2334,7 +2334,7 @@ func TestVertexGeminiGCSAudioURLForwardedAsFileURI(t *testing.T) {
 			}
 		}
 		req.Input[1].Content = &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{audio}}
-		_, err := forwardGCSAudioResponses(routed, req)
+		_, err := forwardGCSAudioResponses(routed, req, true)
 		if err == nil || !strings.Contains(err.Error(), "input[1].content[0]") {
 			t.Fatalf("want error naming user audio, got %v", err)
 		}
@@ -2343,8 +2343,13 @@ func TestVertexGeminiGCSAudioURLForwardedAsFileURI(t *testing.T) {
 		}
 		req.Input = req.Input[:1]
 		req.Input[0].Role = schemas.Ptr(schemas.ResponsesInputMessageRoleSystem)
+		// CountTokens uses GenerateContent even for a background request.
+		req.Params = &schemas.ResponsesParameters{Background: schemas.Ptr(true)}
+		if !useVertexInteractions(ctx, req) {
+			t.Fatal("expected Responses to select Interactions")
+		}
 		audio.Audio.URL = gcsURI
-		got, err := forwardGCSAudioResponses(ctx, req)
+		got, err := forwardGCSAudioResponses(ctx, req, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2454,7 +2459,7 @@ func TestVertexGeminiGCSAudioURLForwardedAsFileURI(t *testing.T) {
 			if err := provider.inlineDocumentURLsResponses(ctx, schemas.Key{}, responses); err != nil {
 				t.Fatalf("responses %s %s: %v", tc.model, tc.url, err)
 			}
-			if got, err := forwardGCSAudioResponses(ctx, responses); err != nil || got != responses {
+			if got, err := forwardGCSAudioResponses(ctx, responses, false); err != nil || got != responses {
 				t.Fatalf("responses %s %s: got a copy, want the same request", tc.model, tc.url)
 			}
 			rblock := responses.Input[0].Content.ContentBlocks[0]
@@ -3905,7 +3910,7 @@ func TestVertexBatchLocationsFollowTheKeyBucketList(t *testing.T) {
 			manifestFile string
 			wantStatus   int // 0: created
 		}{
-			"a replacement manifest inside the list is checked and nothing is uploaded": {manifestFile: "gs://team-files/uploads/doc.pdf"},
+			"a replacement manifest inside the list is checked and nothing is uploaded":              {manifestFile: "gs://team-files/uploads/doc.pdf"},
 			"a replacement manifest that names a file outside the list is refused before any upload": {manifestFile: "gs://other-bucket/doc.pdf", wantStatus: http.StatusForbidden},
 		} {
 			t.Run(name, func(t *testing.T) {

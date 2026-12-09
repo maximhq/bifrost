@@ -801,14 +801,13 @@ func chatBlocksForwardGCSAudio(blocks []schemas.ChatContentBlock, isAnthropicFam
 // forwardGCSAudioResponses is the Responses-API analogue of forwardGCSAudioChat.
 // Function tool output is left as it is: Gemini does not take audio in
 // functionResponse.parts, so the converter sends a text placeholder for it.
-func forwardGCSAudioResponses(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, error) {
+func forwardGCSAudioResponses(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, interactions bool) (*schemas.BifrostResponsesRequest, error) {
 	if request == nil || request.Input == nil {
 		return request, nil
 	}
 	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
 		return request, nil
 	}
-	interactions := useVertexInteractions(ctx, request)
 	if !vertexUsesGenerateContent(ctx, request.Model) && !interactions {
 		return request, nil
 	}
@@ -1652,7 +1651,7 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 	if err := provider.inlineDocumentURLsResponses(ctx, key, request); err != nil {
 		return nil, inlineURLSourcesError("failed to inline document URLs for vertex", err)
 	}
-	forwardedRequest, forwardErr := forwardGCSAudioResponses(ctx, request)
+	forwardedRequest, forwardErr := forwardGCSAudioResponses(ctx, request, useVertexInteractions(ctx, request))
 	if forwardErr != nil {
 		return nil, gcsAudioForwardError(forwardErr)
 	}
@@ -1977,7 +1976,7 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 	if err := provider.inlineDocumentURLsResponses(ctx, key, request); err != nil {
 		return nil, inlineURLSourcesError("failed to inline document URLs for vertex", err)
 	}
-	forwardedRequest, forwardErr := forwardGCSAudioResponses(ctx, request)
+	forwardedRequest, forwardErr := forwardGCSAudioResponses(ctx, request, useVertexInteractions(ctx, request))
 	if forwardErr != nil {
 		return nil, gcsAudioForwardError(forwardErr)
 	}
@@ -5714,7 +5713,7 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 	if err := provider.inlineDocumentURLsResponses(ctx, key, request); err != nil {
 		return nil, inlineURLSourcesError("failed to inline document URLs for vertex", err)
 	}
-	forwardedRequest, forwardErr := forwardGCSAudioResponses(ctx, request)
+	forwardedRequest, forwardErr := forwardGCSAudioResponses(ctx, request, false)
 	if forwardErr != nil {
 		return nil, gcsAudioForwardError(forwardErr)
 	}
