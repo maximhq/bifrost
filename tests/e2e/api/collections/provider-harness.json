@@ -302350,7 +302350,10 @@
                   "    if (billed.length === 0 && attempt < 10) { setTimeout(function () { checkSettlement(attempt + 1); }, 1000); return; }",
                   "    pm.test('gemini interactions create: the run is billed once, as a settlement row under the create', function () {",
                   "      pm.expect(billed.length, 'children of ' + reqId + ': ' + JSON.stringify(logs).slice(0, 800)).to.eql(1);",
-                  "      pm.expect(billed[0].model, JSON.stringify(billed[0]).slice(0, 600)).to.eql(pm.variables.get('genaiModel'));",
+                  "      // The settlement names the model the run reports (agent, else model), which Google may change from the one requested.",
+                  "      var reported = j.agent || j.model;",
+                  "      pm.expect(reported, 'the create response names no agent or model: ' + txt.slice(0, 600)).to.be.a('string').and.not.empty;",
+                  "      pm.expect(billed[0].model, 'the settlement row should name the model the run reports (' + reported + '): ' + JSON.stringify(billed[0]).slice(0, 600)).to.eql(reported);",
                   "    });",
                   "  });",
                   "}",
@@ -302434,7 +302437,9 @@
                   "    if (row && row.status && row.status !== 'processing') {",
                   "      // Before: the row had an empty model and no way to be priced.",
                   "      pm.test('gemini interactions poll: the log row names the model the run reports', function () {",
-                  "        pm.expect(row.model, JSON.stringify(row).slice(0, 600)).to.eql(pm.variables.get('genaiModel'));",
+                  "        var reported = j.agent || j.model;",
+                  "        pm.expect(reported, 'the poll response names no agent or model: ' + txt.slice(0, 600)).to.be.a('string').and.not.empty;",
+                  "        pm.expect(row.model, 'the poll row should name the model the run reports (' + reported + '): ' + JSON.stringify(row).slice(0, 600)).to.eql(reported);",
                   "      });",
                   "      // Before: every read of the finished run reported its full usage and was billed again.",
                   "      pm.test('gemini interactions poll: the re-read of a finished run is not billed', function () {",
@@ -340751,7 +340756,7 @@
     },
     {
       "name": "334. Key aliases carry the limits of the model they stand for; batch items and restricted keys (deepseek alias-limit) (#6620 / PR #8528) [SERIAL]",
-      "description": "A key alias (deepseek-v4-flash-anthropic stands for deepseek-v4-flash) is resolved only at key selection, after governance has run. These cases pin what follows from that, for #6620 / PR #8528: a model-scoped rate limit set on deepseek-v4-flash for a virtual key must also count a request that names the alias; an inline batch item reaches the provider exactly as written, so an item that names an alias is refused instead of being admitted as the model it stands for; and a provider key that only serves other models never vetoes the alias. Every object the folder creates (virtual key, restricted provider key, model limit) is deleted again, and a retained virtual key from an aborted run is deleted before the next run starts. The folder makes two small live DeepSeek calls.",
+      "description": "A key alias (deepseek-v4-flash-served-anthropic stands for deepseek-v4-flash) is resolved only at key selection, after governance has run. These cases pin what follows from that, for #6620 / PR #8528: a model-scoped rate limit set on deepseek-v4-flash for a virtual key must also count a request that names the alias; an inline batch item reaches the provider exactly as written, so an item that names an alias is refused instead of being admitted as the model it stands for; and a provider key that only serves other models never vetoes the alias. Every object the folder creates (virtual key, restricted provider key, model limit) is deleted again, and a retained virtual key from an aborted run is deleted before the next run starts. The folder makes two small live DeepSeek calls.",
       "item": [
         {
           "name": "deepseek alias-limit setup: create a virtual key that allows only deepseek-v4-flash - alias-limit - #6620",
@@ -340868,7 +340873,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash\",\n  \"requests\": [\n    {\n      \"custom_id\": \"harness-alias-limit-1\",\n      \"params\": {\n        \"model\": \"deepseek-v4-flash-anthropic\",\n        \"max_tokens\": 16,\n        \"messages\": [\n          {\n            \"role\": \"user\",\n            \"content\": \"Say hello in exactly one word.\"\n          }\n        ]\n      }\n    }\n  ]\n}",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash\",\n  \"requests\": [\n    {\n      \"custom_id\": \"harness-alias-limit-1\",\n      \"params\": {\n        \"model\": \"deepseek-v4-flash-served-anthropic\",\n        \"max_tokens\": 16,\n        \"messages\": [\n          {\n            \"role\": \"user\",\n            \"content\": \"Say hello in exactly one word.\"\n          }\n        ]\n      }\n    }\n  ]\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -340959,7 +340964,7 @@
           }
         },
         {
-          "name": "deepseek/deepseek-v4-flash-anthropic is admitted next to a key that only serves other models - alias-limit - #6620",
+          "name": "deepseek/deepseek-v4-flash-served-anthropic is admitted next to a key that only serves other models - alias-limit - #6620",
           "event": [
             {
               "listen": "prerequest",
@@ -341000,7 +341005,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 16\n}",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-served-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 16\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -341127,7 +341132,7 @@
           }
         },
         {
-          "name": "deepseek/deepseek-v4-flash-anthropic uses the one request the model limit allows - alias-limit - #6620",
+          "name": "deepseek/deepseek-v4-flash-served-anthropic uses the one request the model limit allows - alias-limit - #6620",
           "event": [
             {
               "listen": "prerequest",
@@ -341168,7 +341173,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 16\n}",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-served-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 16\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -341179,7 +341184,7 @@
           }
         },
         {
-          "name": "[EXPECT-429] deepseek/deepseek-v4-flash-anthropic is held to the limit set on the model it stands for - alias-limit - #6620",
+          "name": "[EXPECT-429] deepseek/deepseek-v4-flash-served-anthropic is held to the limit set on the model it stands for - alias-limit - #6620",
           "event": [
             {
               "listen": "prerequest",
@@ -341218,7 +341223,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 16\n}",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-served-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 16\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -341304,7 +341309,7 @@
     },
     {
       "name": "335. Key aliases follow the keys that can serve the request (deepseek alias-keys) (#6620 / PR #8528) [SERIAL]",
-      "description": "A key alias is resolved at key selection, after governance has checked the request, so governance has to judge an alias by the keys that can serve it: key selection may pick any enabled key the virtual key's key_ids allow, or the one key the request pins, and each key resolves the name through its own aliases. The profile's deepseek key maps deepseek-v4-flash-anthropic to deepseek-v4-flash; the setup adds a second deepseek key, with a fake credential that is never called, mapping the same alias to deepseek-v4-pro. A virtual key over every key that allows only deepseek-v4-flash must refuse the alias with 403 model_blocked, since key selection could pick the conflicting key and run deepseek-v4-pro. Pinning the profile key with x-bf-api-key admits it, since only that key can serve the request. A virtual key whose key_ids name only the profile key admits it as well: a key the virtual key cannot use does not veto the alias. The two admitted cases make one small live DeepSeek call each. The cleanup deletes both virtual keys and the added key.",
+      "description": "A key alias is resolved at key selection, after governance has checked the request, so governance has to judge an alias by the keys that can serve it: key selection may pick any enabled key the virtual key's key_ids allow, or the one key the request pins, and each key resolves the name through its own aliases. The profile's deepseek key maps deepseek-v4-flash-served-anthropic to deepseek-v4-flash; the setup adds a second deepseek key, with a fake credential that is never called, mapping the same alias to deepseek-v4-pro. A virtual key over every key that allows only deepseek-v4-flash must refuse the alias with 403 model_blocked, since key selection could pick the conflicting key and run deepseek-v4-pro. Pinning the profile key with x-bf-api-key admits it, since only that key can serve the request. A virtual key whose key_ids name only the profile key admits it as well: a key the virtual key cannot use does not veto the alias. The two admitted cases make one small live DeepSeek call each. The cleanup deletes both virtual keys and the added key.",
       "item": [
         {
           "name": "deepseek alias-keys setup: create a virtual key over every key that allows only deepseek-v4-flash - alias-keys - #6620",
@@ -341383,7 +341388,7 @@
           }
         },
         {
-          "name": "deepseek alias-keys setup: add a key that maps deepseek-v4-flash-anthropic to deepseek-v4-pro - alias-keys - #6620",
+          "name": "deepseek alias-keys setup: add a key that maps deepseek-v4-flash-served-anthropic to deepseek-v4-pro - alias-keys - #6620",
           "event": [
             {
               "listen": "prerequest",
@@ -341452,7 +341457,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"{{aliasKeysConflictKeyName}}\",\"value\":\"sk-harness-unused-key\",\"models\":[\"deepseek-v4-flash-anthropic\"],\"weight\":1,\"aliases\":{\"deepseek-v4-flash-anthropic\":{\"model_id\":\"deepseek-v4-pro\"}}}",
+              "raw": "{\"name\":\"{{aliasKeysConflictKeyName}}\",\"value\":\"sk-harness-unused-key\",\"models\":[\"deepseek-v4-flash-served-anthropic\"],\"weight\":1,\"aliases\":{\"deepseek-v4-flash-served-anthropic\":{\"model_id\":\"deepseek-v4-pro\"}}}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -341463,7 +341468,7 @@
           }
         },
         {
-          "name": "[EXPECT-403] deepseek/deepseek-v4-flash-anthropic is refused while a selectable key maps it to deepseek-v4-pro - alias-keys - #6620",
+          "name": "[EXPECT-403] deepseek/deepseek-v4-flash-served-anthropic is refused while a selectable key maps it to deepseek-v4-pro - alias-keys - #6620",
           "event": [
             {
               "listen": "prerequest",
@@ -341501,7 +341506,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 16\n}",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-served-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 16\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -341512,7 +341517,7 @@
           }
         },
         {
-          "name": "deepseek/deepseek-v4-flash-anthropic is admitted when the request pins the key that maps it to deepseek-v4-flash - alias-keys - #6620",
+          "name": "deepseek/deepseek-v4-flash-served-anthropic is admitted when the request pins the key that maps it to deepseek-v4-flash - alias-keys - #6620",
           "event": [
             {
               "listen": "prerequest",
@@ -341557,7 +341562,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 16\n}",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-served-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 16\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -341660,7 +341665,7 @@
           }
         },
         {
-          "name": "deepseek/deepseek-v4-flash-anthropic is admitted through a virtual key whose key_ids exclude the conflicting key - alias-keys - #6620",
+          "name": "deepseek/deepseek-v4-flash-served-anthropic is admitted through a virtual key whose key_ids exclude the conflicting key - alias-keys - #6620",
           "event": [
             {
               "listen": "prerequest",
@@ -341701,7 +341706,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 16\n}",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-served-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 16\n}",
               "options": {
                 "raw": {
                   "language": "json"
