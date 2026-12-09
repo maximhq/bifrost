@@ -287,10 +287,14 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 			SendBackRawRequest:       true, SendBackRawResponse: true, StoreRawRequestResponse: true, IgnoreProviderCost: true,
 			RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly,
 			OpenAIConfig:           &schemas.OpenAIConfig{DisableStore: true},
-			PromptCache:            &schemas.PromptCacheConfig{AutoInject: true},
-			InjectedTools:          []schemas.InjectedTool{{Name: "search", MCPClientName: "wiki", ToolName: "search"}},
-			Passthrough:            &schemas.PassthroughPolicy{AllowedRoutes: []schemas.PassthroughRouteRule{{Methods: []string{"GET"}, Path: "/v1/models"}}},
-			ConfigHash:             "provider-hash", Status: "active", Description: "primary",
+			SafeguardsClassifier: &schemas.SafeguardsClassifier{
+				Classifier: schemas.ProviderModel{Provider: schemas.Anthropic, Model: "claude-haiku-4-5"},
+				Reviewer:   schemas.ProviderModel{Provider: schemas.Anthropic, Model: "claude-sonnet-4-5"},
+			},
+			PromptCache:   &schemas.PromptCacheConfig{AutoInject: true},
+			InjectedTools: []schemas.InjectedTool{{Name: "search", MCPClientName: "wiki", ToolName: "search"}},
+			Passthrough:   &schemas.PassthroughPolicy{AllowedRoutes: []schemas.PassthroughRouteRule{{Methods: []string{"GET"}, Path: "/v1/models"}}},
+			ConfigHash:    "provider-hash", Status: "active", Description: "primary",
 		},
 		custom: {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}},
 	}
@@ -384,6 +388,7 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		r := rateLimitRow(id, 5)
 		r.TokenMaxLimit, r.TokenResetDuration, r.TokenCurrentUsage, r.TokenLastReset, r.TokenUsageResetEpoch = ptr(int64(1000)), ptr("1h"), 10, now, 1
 		r.RequestCurrentUsage, r.RequestLastReset, r.RequestUsageResetEpoch, r.ConfigHash = 2, now, 1, "rate-limit-hash"
+		r.ExcludeCachedReadTokens = true
 		return r
 	}
 	insert(t, db,
@@ -409,12 +414,16 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	insert(t, db, vkBudget, pcBudget, teamBudget, custBudget, mcBudget, unitBudget)
 
 	limitInput := map[string]string{"CalendarAlignedInput": "a request's calendar setting, which the write moves onto its holder; no column holds it"}
+	rateLimitInput := map[string]string{
+		"CalendarAlignedInput":              limitInput["CalendarAlignedInput"],
+		"KeepStoredExcludeCachedReadTokens": "an update's ask to keep the stored flag under its row lock; no column holds it",
+	}
 	budgets, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-vk", "b-pc", "b-team", "b-cust", "b-mc", "b-unit", "b-provider"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "budget", budgets, limitInput)
 	rateLimits, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-vk", "rl-pc", "rl-team", "rl-cust", "rl-mc", "rl-provider"})
 	require.NoError(t, err)
-	requireLoaderFillsEveryField(t, "rate limit", rateLimits, limitInput)
+	requireLoaderFillsEveryField(t, "rate limit", rateLimits, rateLimitInput)
 
 	insert(t, db, &tables.TableAgentRegistration{Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true, AllowByDefault: true})
 	agents, err := AgentsByName(ctx, db, []string{"planner"})

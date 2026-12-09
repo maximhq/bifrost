@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "自動モードの分類器",
 		"title": "プロバイダー",
 		"configuredProviders": "構成済みプロバイダー",
 		"selectProvider": "プロバイダーを選択",
