@@ -685,6 +685,52 @@ func TestMistralChatCompletionContentArray(t *testing.T) {
 	require.Equal(t, schemas.ResponsesMessageTypeMessage, *responses.Output[1].Type)
 }
 
+// A non-streaming citation answer interleaves text and reference blocks. Only the
+// thinking plus text array is flattened, so a valid reference block must leave the
+// body untouched instead of failing the whole call.
+func TestMistralChatCompletionCitationContentArray(t *testing.T) {
+	t.Parallel()
+
+	const responseBody = `{"id":"mistral-citation-array","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"The filings are"},{"type":"reference","reference_ids":[0]},{"type":"text","text":" in the annual report."}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13}}`
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("unexpected local request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(responseBody))
+	}))
+	defer server.Close()
+
+	provider := mistral.NewMistralProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 30},
+	}, bifrost.NewNoOpLogger())
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	response, bifrostErr := provider.ChatCompletion(ctx, schemas.Key{Value: *schemas.NewSecretVar("offline-mistral-key")}, &schemas.BifrostChatRequest{
+		Provider: schemas.Mistral,
+		Model:    "mistral-small-latest",
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Where are the filings?")}}},
+	})
+	require.Nil(t, bifrostErr)
+	require.Len(t, response.Choices, 1)
+
+	message := response.Choices[0].Message
+	require.NotNil(t, message)
+	require.NotNil(t, message.Content)
+	require.Nil(t, message.Content.ContentStr)
+	require.Len(t, message.Content.ContentBlocks, 3)
+	require.Equal(t, schemas.ChatContentBlockType("text"), message.Content.ContentBlocks[0].Type)
+	require.NotNil(t, message.Content.ContentBlocks[0].Text)
+	require.Equal(t, "The filings are", *message.Content.ContentBlocks[0].Text)
+	require.Equal(t, schemas.ChatContentBlockType("reference"), message.Content.ContentBlocks[1].Type)
+	require.Equal(t, schemas.ChatContentBlockType("text"), message.Content.ContentBlocks[2].Type)
+	require.NotNil(t, message.Content.ContentBlocks[2].Text)
+	require.Equal(t, " in the annual report.", *message.Content.ContentBlocks[2].Text)
+}
+
 // A retrieve must land on /v1/models/{model} with the key's bearer token, map Mistral's
 // model card onto the Bifrost shape, surface an upstream 404, and refuse a path-shaping id.
 func TestMistralModelRetrieve(t *testing.T) {
