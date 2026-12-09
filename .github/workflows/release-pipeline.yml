@@ -2386,6 +2386,9 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
           AWS_ARN: ${{ secrets.AWS_ARN }}
+          # routing-wiring's bedrock-storage-key-eligibility case reads s3://<bucket>/jobs/img.png
+          # through Nova; unset, newman sends the literal {{bedrock_s3_media_bucket}} and AWS 400s.
+          bedrock_s3_media_bucket: ${{ secrets.AWS_S3_BUCKET }}
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}

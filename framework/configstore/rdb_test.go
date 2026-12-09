@@ -883,6 +883,35 @@ func TestUpdateProvidersConfig_UpdateExistingByName_FallbackFix(t *testing.T) {
 	assert.Equal(t, "original-uuid", openaiKeys[0].ID, "Original KeyID should be preserved")
 }
 
+// TestUpdateProvidersConfig_NameFallbackKeepsTheRowsProvider holds a key row reused through the
+// name fallback to the provider that owns it. Key names are unique across providers, so when a
+// second provider's key carries a name already stored (config.json files reuse "OpenAI API Key"
+// across custom providers), the fallback updates the stored row; the row's provider column must
+// stay the provider its provider_id names, since the live store loads keys by that column.
+func TestUpdateProvidersConfig_NameFallbackKeepsTheRowsProvider(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	providers := map[schemas.ModelProvider]ProviderConfig{
+		"openai":           {},
+		"openai_websearch": {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}},
+	}
+	keys := map[schemas.ModelProvider][]schemas.Key{
+		"openai":           {{ID: "k-openai", Name: "OpenAI API Key", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}},
+		"openai_websearch": {{ID: "k-websearch", Name: "OpenAI API Key", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}},
+	}
+	require.NoError(t, store.UpdateProvidersConfig(ctx, providers, keys))
+
+	var rows []struct {
+		Provider string
+		Owner    string
+	}
+	require.NoError(t, store.DB().Raw(`SELECT k.provider AS provider, p.name AS owner FROM config_keys k
+		JOIN config_providers p ON p.id = k.provider_id WHERE k.name = ?`, "OpenAI API Key").Scan(&rows).Error)
+	require.Len(t, rows, 1, "key names are unique, so the second key reuses the stored row")
+	assert.Equal(t, rows[0].Owner, rows[0].Provider, "the reused row keeps the provider its provider_id names")
+}
+
 // storedProviderKey returns provider's stored key keyID as GetProviderKeys reads it, failing the
 // test when the read fails or the key is not stored.
 func storedProviderKey(t *testing.T, store *RDBConfigStore, provider schemas.ModelProvider, keyID string) *schemas.Key {

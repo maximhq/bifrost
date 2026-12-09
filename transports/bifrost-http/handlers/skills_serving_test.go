@@ -105,25 +105,23 @@ func TestClaudeMarketplaceGitRepoContainsMarketplaceAndCloneablePlugin(t *testin
 		t.Fatalf("create skill: %v", err)
 	}
 
-	handler, err := NewSkillsServingHandler(store, nil, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}}))
+	// Listen first so the external client URL is known before the handler is built: changing the
+	// settings once the server serves would replace the live store its requests read.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	baseURL := "http://" + ln.Addr().String()
+	handler, err := NewSkillsServingHandler(store, nil, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar(baseURL)}}))
 	require.NoError(t, err)
 	r := router.New()
 	handler.RegisterRoutes(r)
 
 	server := &fasthttp.Server{Handler: r.Handler}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	go server.Serve(ln) //nolint:errcheck
 	defer server.Shutdown()
 	defer ln.Close()
 
-	baseURL := "http://" + ln.Addr().String()
-	// The server is already serving, so the write must take Mu like any live config update.
-	handler.config.Mu.Lock()
-	libtest.SaveClientSettings(t, handler.config, func(s *configstore.ClientConfig) { s.SkillsExternalClientURL = schemas.NewSecretVar(baseURL) })
-	handler.config.Mu.Unlock()
 	marketplaceURL := baseURL + "/api/skills/serve/claude-code.git"
 	cloneDir := filepath.Join(t.TempDir(), "marketplace")
 	cloneGitRepo(t, marketplaceURL, cloneDir)
