@@ -8,11 +8,17 @@ import (
 
 // ChatVideoURLSupported reports whether this attempt's chat wire accepts video_url
 // content parts. video_url is not in OpenAI's Chat Completions spec; it is the
-// extension vLLM, SGLang and OpenRouter accept, so only those carry it.
-func ChatVideoURLSupported(provider schemas.ModelProvider) bool {
+// extension vLLM, SGLang and OpenRouter accept, so only those carry it. vLLM and SGLang
+// take it on their OpenAI-compatible endpoint only: anthropicEndpoints (the key's or
+// alias's UseAnthropicEndpoints, resolved by the caller) switches them to their
+// Anthropic-compatible one, and the Messages API has no video block. provider must
+// already be resolved through schemas.ResolveBaseProvider.
+func ChatVideoURLSupported(provider schemas.ModelProvider, anthropicEndpoints bool) bool {
 	switch provider {
-	case schemas.OpenRouter, schemas.VLLM, schemas.SGL:
+	case schemas.OpenRouter:
 		return true
+	case schemas.VLLM, schemas.SGL:
+		return !anthropicEndpoints
 	}
 	return false
 }

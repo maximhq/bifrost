@@ -9544,22 +9544,27 @@ func applyKeyServiceTierResponses(ctx *schemas.BifrostContext, key *schemas.Key,
 
 // prepareChatRequest is the Chat Completions parallel of prepareResponsesRequest.
 func prepareChatRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.ModelProvider, r *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
-	return normalizeChatToolSchemas(ctx, provider, promptCacheChatRequest(ctx, config, provider, providerUtils.RewriteChatCustomTools(ctx, provider, videoURLChatRequest(ctx, provider, r))))
+	return normalizeChatToolSchemas(ctx, provider, promptCacheChatRequest(ctx, config, provider, providerUtils.RewriteChatCustomTools(ctx, provider, r)))
 }
 
-// videoURLChatRequest replaces video_url parts with a text placeholder when the
-// attempt's provider does not accept them, so a video in the history reaches only
-// the providers that support it. Copy-on-write: the caller's request is untouched,
-// which keeps the video for a fallback that does support it.
-func videoURLChatRequest(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
+// chatVideoURLRequest replaces video_url parts with a text placeholder when the
+// attempt's wire does not accept them, so a video in the history reaches only the
+// providers that support it. The key matters as well as the provider: a key or alias
+// with UseAnthropicEndpoints sends vLLM and SGLang to their Messages endpoint, which
+// has no video block. It runs ahead of the Responses conversion branch, whose
+// converter replaces any video it is still handed, since Responses has no video part.
+// Copy-on-write: the caller's request is untouched, which keeps the video for a
+// fallback that does accept it.
+func chatVideoURLRequest(ctx *schemas.BifrostContext, provider schemas.Provider, key schemas.Key, r *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
 	// The scan comes first: most requests carry no video and skip the provider lookup.
-	if r == nil || !providerUtils.ChatHasVideoURL(r.Input) || providerUtils.ChatVideoURLSupported(schemas.ResolveBaseProvider(ctx, provider)) {
+	if r == nil || !providerUtils.ChatHasVideoURL(r.Input) {
 		return r
 	}
-	input, replaced := providerUtils.ReplaceChatVideoURLs(r.Input)
-	if !replaced {
+	base := schemas.ResolveBaseProvider(ctx, provider.GetProviderKey())
+	if providerUtils.ChatVideoURLSupported(base, anthropic.ResolveUseAnthropicEndpoints(ctx, key)) {
 		return r
 	}
+	input, _ := providerUtils.ReplaceChatVideoURLs(r.Input)
 	cp := *r
 	cp.Input = input
 	return &cp
@@ -9651,6 +9656,7 @@ func injectedMCPInstructions(ctx *schemas.BifrostContext) *string {
 // caller sent.
 func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, chatRequest, original *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 	chatRequest = applyKeyServiceTierChat(ctx, &key, chatRequest)
+	chatRequest = chatVideoURLRequest(ctx, provider, key, chatRequest)
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
 	}
@@ -9721,6 +9727,7 @@ func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider 
 // Responses API when the request is marked for it.
 func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, chatRequest *schemas.BifrostChatRequest, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	chatRequest = applyKeyServiceTierChat(ctx, &key, chatRequest)
+	chatRequest = chatVideoURLRequest(ctx, provider, key, chatRequest)
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
 	}

@@ -7,14 +7,28 @@ import (
 )
 
 func TestChatVideoURLSupported(t *testing.T) {
-	for _, provider := range []schemas.ModelProvider{schemas.OpenRouter, schemas.VLLM, schemas.SGL} {
-		if !ChatVideoURLSupported(provider) {
-			t.Errorf("%s accepts video_url and must keep it", provider)
-		}
+	cases := []struct {
+		provider           schemas.ModelProvider
+		anthropicEndpoints bool
+		want               bool
+	}{
+		{schemas.OpenRouter, false, true},
+		// OpenRouter has no Anthropic-endpoint mode, so the flag changes nothing there.
+		{schemas.OpenRouter, true, true},
+		{schemas.VLLM, false, true},
+		{schemas.VLLM, true, false},
+		{schemas.SGL, false, true},
+		{schemas.SGL, true, false},
+		{schemas.OpenAI, false, false},
+		{schemas.Azure, false, false},
+		{schemas.Anthropic, false, false},
+		{schemas.Bedrock, false, false},
+		{schemas.Gemini, false, false},
+		{schemas.Groq, false, false},
 	}
-	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure, schemas.Anthropic, schemas.Bedrock, schemas.Gemini, schemas.Groq} {
-		if ChatVideoURLSupported(provider) {
-			t.Errorf("%s does not accept video_url", provider)
+	for _, tc := range cases {
+		if got := ChatVideoURLSupported(tc.provider, tc.anthropicEndpoints); got != tc.want {
+			t.Errorf("ChatVideoURLSupported(%s, anthropicEndpoints=%v) = %v, want %v", tc.provider, tc.anthropicEndpoints, got, tc.want)
 		}
 	}
 }
