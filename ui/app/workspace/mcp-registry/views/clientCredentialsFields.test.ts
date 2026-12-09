@@ -32,6 +32,7 @@ describe("clientCredentialsPayload", () => {
 			assertion_audience: undefined,
 			scopes: ["mcp:read", "mcp:write"],
 			resource: undefined,
+			audience: undefined,
 		});
 
 		const keyed = clientCredentialsPayload({
@@ -53,6 +54,14 @@ describe("clientCredentialsPayload", () => {
 		expect(clientCredentialsPayload({ resource: " " }).resource).toBeUndefined();
 		expect(clientCredentialsPayload({ resource: "https://api.example.com" }).resource).toBe("https://api.example.com");
 		expect(clientCredentialsPayload({ resource: "https://api.example.com", omit_resource: true }).resource).toBe("");
+	});
+
+	it("sends a trimmed audience with either credential, and none when blank", () => {
+		expect(clientCredentialsPayload({ audience: " https://api.example.com " }).audience).toBe("https://api.example.com");
+		expect(clientCredentialsPayload({ private_key: { ref: "env.KEY" }, audience: "https://api.example.com" }).audience).toBe(
+			"https://api.example.com",
+		);
+		expect(clientCredentialsPayload({ audience: "  " }).audience).toBeUndefined();
 	});
 });
 

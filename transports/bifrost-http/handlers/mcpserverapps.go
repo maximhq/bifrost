@@ -275,7 +275,7 @@ func (h *MCPServerHandler) resolveToolAlias(ctx context.Context, bare string) (g
 	// caller can reach is refused as app-only, as on /mcp, rather than as unknown.
 	var callers map[string]bool // reachable tool name -> app-only
 	if requestNarrowed(ctx) || slices.ContainsFunc(candidates, func(c gatewayToolAlias) bool { return c.perCaller }) {
-		tools := h.toolManager.GetAvailableMCPTools(coremcp.WithAllTools(withCallerCapabilities(ctx)))
+		tools := h.toolExecutor.GetAvailableMCPTools(coremcp.WithAllTools(withCallerCapabilities(ctx)))
 		callers = make(map[string]bool, len(tools))
 		for _, tool := range tools {
 			if tool.Function != nil {

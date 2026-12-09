@@ -44,7 +44,8 @@ func TestAgentGatewayReplacementCredentialOrigins(t *testing.T) {
 				require.NoError(t, err)
 				defer manager.Close()
 				recorder := &recordingAgentRegistrationManager{}
-				h := NewAgentGatewayHandler(manager, recorder, libtest.Config(t, nil, nil), nil)
+				h, err := NewAgentGatewayHandler(manager, recorder, libtest.Config(t, nil, nil), pricingOverrideTestGovernanceManager{})
+				require.NoError(t, err)
 				ctx := &fasthttp.RequestCtx{}
 				ctx.SetUserValue("name", "fixture")
 				ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, bypassed)
@@ -77,7 +78,8 @@ func TestAgentGatewayPublicPolicyComesFromAuthentication(t *testing.T) {
 			manager, err := agent.NewManager(context.Background(), store, nil, "", http.DefaultClient)
 			require.NoError(t, err)
 			defer manager.Close()
-			h := NewAgentGatewayHandler(manager, nil, libtest.Config(t, nil, nil), nil)
+			h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, libtest.Config(t, nil, nil), pricingOverrideTestGovernanceManager{})
+			require.NoError(t, err)
 			ctx := &fasthttp.RequestCtx{}
 			ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, bypassed)
 			ctx.Request.SetBodyString(fmt.Sprintf(`{"name":"fixture","agent_card_url":"https://agent.example.com/card","enabled":false,"require_public_target":%t}`, !bypassed))

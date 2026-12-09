@@ -80,9 +80,15 @@ variable "existing_vpc_id" {
 }
 
 variable "existing_subnet_ids" {
-  description = "Existing subnet IDs. If null, new subnets will be created."
+  description = "Existing subnet IDs. If null, new subnets will be created. Must be provided together with existing_vpc_id."
   type        = list(string)
   default     = null
+
+  validation {
+    # Terraform evaluates both operands of ||, so length(null) must never run.
+    condition     = var.existing_subnet_ids == null ? true : length(var.existing_subnet_ids) > 0
+    error_message = "existing_subnet_ids must be null or a non-empty list."
+  }
 }
 
 # --- Optional features ---
@@ -154,4 +160,93 @@ variable "resource_group_name" {
   description = "Existing Azure resource group name. If null, a new one will be created."
   type        = string
   default     = null
+}
+
+# --- Managed database and generated secrets (ACI only) ---
+variable "create_database" {
+  description = "Provision an Azure Database for PostgreSQL Flexible Server (PostgreSQL 16) and wire PG_* into the container group."
+  type        = bool
+  default     = false
+}
+
+variable "database_name" {
+  description = "Database name created on the Flexible Server."
+  type        = string
+  default     = "bifrost"
+}
+
+variable "database_user" {
+  description = "Administrator login created on the Flexible Server."
+  type        = string
+  default     = "bifrost"
+}
+
+variable "database_instance_class" {
+  description = "Flexible Server SKU. Defaults to B_Standard_B1ms."
+  type        = string
+  default     = null
+}
+
+variable "database_storage_gb" {
+  description = "Flexible Server storage in GB. Azure only offers fixed tiers (32, 64, 128, 256, 512, 1024, 2048, 4095, 4096, 8192, 16384, 32767); the value is rounded up to the next tier, so smaller values are raised to 32."
+  type        = number
+  default     = 32
+  validation {
+    condition     = var.database_storage_gb > 0 && var.database_storage_gb <= 32767
+    error_message = "database_storage_gb must be between 1 and 32767 (the largest Flexible Server tier)."
+  }
+}
+
+variable "database_deletion_protection" {
+  description = "Place a CanNotDelete management lock on the Flexible Server. This prevents accidental deletion through the Azure portal or the Azure CLI/API. It does not prevent `terraform destroy`, which removes the Terraform-managed lock before deleting the server. To prevent destruction via Terraform, add `lifecycle { prevent_destroy = true }` to the server resource in a local override."
+  type        = bool
+  default     = false
+}
+
+variable "generate_secrets" {
+  description = "Generate BIFROST_ENCRYPTION_KEY and BIFROST_SETUP_TOKEN and inject them into the container group as secure environment variables."
+  type        = bool
+  default     = false
+}
+
+variable "key_vault_network_default_action" {
+  description = "Key Vault network ACL default. Deny limits data-plane access to the service subnet and trusted Azure services; Allow lets the Terraform runner (for example Azure Cloud Shell) write the config secret from any network, authenticated by access policy."
+  type        = string
+  default     = "Deny"
+  validation {
+    condition     = contains(["Allow", "Deny"], var.key_vault_network_default_action)
+    error_message = "key_vault_network_default_action must be Allow or Deny"
+  }
+}
+
+variable "image_registry_credentials" {
+  description = "Registry credentials for a private image (Bifrost Enterprise). Each entry becomes an image_registry_credential block on the ACI container group. AKS pulls with the kubelet identity of an attached registry instead; see the AKS guide."
+  type = list(object({
+    server   = string
+    username = string
+    password = string
+  }))
+  default   = []
+  sensitive = true
+
+  validation {
+    condition     = alltrue([for c in var.image_registry_credentials : c.server != null && c.server != "" && c.username != null && c.username != "" && c.password != null && c.password != ""])
+    error_message = "Each image_registry_credentials entry needs a non-empty server, username and password; a partial credential would only fail when the container group pulls the image."
+  }
+}
+
+variable "service_type" {
+  description = "Kubernetes Service type for AKS (ClusterIP, LoadBalancer, NodePort)."
+  type        = string
+  default     = "ClusterIP"
+}
+
+variable "network_policy" {
+  description = "AKS only. Kubernetes network policy engine for a cluster the module creates: azure or calico. null (the default) sends none. Turning it on for a cluster that has none updates the cluster in place; changing or removing a policy the cluster already has replaces the cluster, with its nodes and workloads, so check the plan before applying."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.network_policy == null ? true : contains(["azure", "calico"], var.network_policy)
+    error_message = "network_policy must be null, \"azure\" or \"calico\"."
+  }
 }

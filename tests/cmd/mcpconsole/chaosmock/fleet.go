@@ -125,9 +125,17 @@ func (sd Seed) Validate() error {
 			return err
 		}
 	}
-	for identity := range sd.IdentityFaults {
+	if sd.Faults != nil {
+		if err := sd.Faults.validate(); err != nil {
+			return fmt.Errorf("faults: %w", err)
+		}
+	}
+	for identity, own := range sd.IdentityFaults {
 		if identity == "" {
 			return fmt.Errorf("identity_faults needs an identity for every set")
+		}
+		if err := own.validate(); err != nil {
+			return fmt.Errorf("identity_faults[%q]: %w", identity, err)
 		}
 	}
 	for identity, text := range sd.IdentityInstructions {

@@ -89,9 +89,10 @@ type MCPManager struct {
 	stateChangeCallback func(clientID, name string, oldState, newState schemas.MCPConnectionState)
 
 	// discoveryChangeCallback, if set, runs when a fresh discovery of a client differs from the installed one:
-	// connect/reconnect, SetClientDiscovery and the connection checker. Not on a restore from config
-	// (nothing changed). It lets the transport react (it re-syncs its hosted /mcp); persisting the
-	// discovery is the discovery store's job. Fired outside m.mu since it may do I/O.
+	// connect/reconnect, SetClientDiscovery and the connection checker. Not when a client is added
+	// with a discovery the store already holds (nothing changed). It lets the transport react (it
+	// re-syncs its hosted /mcp); persisting the discovery is the discovery store's job. Fired
+	// outside m.mu since it may do I/O.
 	discoveryChangeCallback func(clientID, name string, discovery *schemas.MCPDiscovery)
 }
 
@@ -175,7 +176,7 @@ type clientConn struct {
 	CancelFunc        context.CancelFunc               // Cancel function for SSE connections
 	State             schemas.MCPConnectionState       // Connection state (healthy, unstable, needs_reauth, ...)
 	LastFailure       *schemas.MCPConnectionFailure    // Why State is not Healthy; nil while Healthy
-	ConnGeneration    uint64                           // Counts connection swaps; late writers bound to an older Conn compare against it
+	ConnGeneration    uint64                           // Counts connection and per-call credential swaps; late writers compare against it
 	LastDiscoveryHash string                           // Content hash of the last discovery the change callback fired for
 
 	dialed              *schemas.MCPClientConfig // the Account's record the connection was built from; see clientConn
