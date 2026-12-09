@@ -153,6 +153,8 @@ Controls which `x-bf-eh-*` extra headers are forwarded to upstream LLM providers
 
 When both `allowlist` and `denylist` are empty, all `x-bf-eh-*` headers pass through. Specifying an `allowlist` enables strict whitelist mode - only listed headers are forwarded.
 
+The same lists apply to a caller's own headers on [relays](/relays/configuration#authentication) (`/relay/*`). Baseline headers such as `Content-Type`, `Accept` and `User-Agent` are always forwarded there.
+
 ```json
 {
   "client": {
