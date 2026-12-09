@@ -116,7 +116,7 @@ func (p *reloadVirtualKeyPlugin) GetGovernanceStore() governance.GovernanceStore
 
 // governedServer returns a server over a new SQLite config store with a governance plugin whose
 // store reads the server's live store, as a running gateway's does, and that store.
-func governedServer(t *testing.T) (*BifrostHTTPServer, *governance.LocalGovernanceStore) {
+func governedServer(t testing.TB) (*BifrostHTTPServer, *governance.LocalGovernanceStore) {
 	t.Helper()
 	handlers.SetLogger(noopTestLogger{})
 	previousLogger := logger
@@ -143,7 +143,7 @@ func assignedVirtualMCPs(t *testing.T, server *BifrostHTTPServer, gs *governance
 
 // storeTestVirtualKey writes an active key with this ID, name and value to the server's config
 // store.
-func storeTestVirtualKey(t *testing.T, server *BifrostHTTPServer, id, name, value string) {
+func storeTestVirtualKey(t testing.TB, server *BifrostHTTPServer, id, name, value string) {
 	t.Helper()
 	require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(context.Background(), &configstoreTables.TableVirtualKey{
 		ID: id, Name: name, Value: *schemas.NewSecretVar(value), IsActive: schemas.Ptr(true),
@@ -222,20 +222,19 @@ func TestVirtualKeyReloadAndRemoveFollowTheDatabase(t *testing.T) {
 	require.Nil(t, gs.LoadBudget(ctx, "budget-1"), "and its budget went with it")
 }
 
-// TestGetVirtualKeyAnswersAsyncJobKeyLookups checks the async job executor's key lookup: a key's
-// value resolves to a row carrying only its ID and name, a rotated key's previous value still
-// resolves during its grace period, an unknown value does not, and nothing resolves once the
-// governance plugin is not loaded.
-func TestGetVirtualKeyAnswersAsyncJobKeyLookups(t *testing.T) {
+// TestVirtualKeyIDAnswersAsyncJobKeyLookups checks the async job executor's key lookup: a key's
+// value resolves to the key's ID, a rotated key's previous value still resolves during its grace
+// period, an unknown value does not, and nothing resolves once the governance plugin is not loaded.
+func TestVirtualKeyIDAnswersAsyncJobKeyLookups(t *testing.T) {
 	server, _ := governedServer(t)
 	ctx := context.Background()
 
 	storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
 	_, err := server.ReloadVirtualKey(ctx, "vk-1")
 	require.NoError(t, err)
-	row, ok := server.GetVirtualKey(ctx, "sk-bf-app")
+	id, ok := server.VirtualKeyID(ctx, "sk-bf-app")
 	require.True(t, ok, "a loaded key resolves by its value")
-	require.Equal(t, &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "app"}, row, "the row carries only the key's ID and name")
+	require.Equal(t, "vk-1", id)
 
 	now := time.Now().UTC()
 	graceEnds := now.Add(5 * time.Minute)
@@ -245,24 +244,300 @@ func TestGetVirtualKeyAnswersAsyncJobKeyLookups(t *testing.T) {
 	}))
 	_, err = server.ReloadVirtualKey(ctx, "vk-2")
 	require.NoError(t, err)
-	row, ok = server.GetVirtualKey(ctx, "sk-bf-old")
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-old")
 	require.True(t, ok, "a rotated key's previous value resolves during its grace period")
-	require.Equal(t, &configstoreTables.TableVirtualKey{ID: "vk-2", Name: "rotated"}, row)
+	require.Equal(t, "vk-2", id)
 
-	row, ok = server.GetVirtualKey(ctx, "sk-bf-unknown")
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-unknown")
 	require.False(t, ok, "an unknown value does not resolve")
-	require.Nil(t, row)
+	require.Empty(t, id)
+
+	require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-3", Name: "inactive", Value: *schemas.NewSecretVar("sk-bf-inactive"), IsActive: schemas.Ptr(false),
+	}))
+	_, err = server.ReloadVirtualKey(ctx, "vk-3")
+	require.NoError(t, err)
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-inactive")
+	require.False(t, ok, "an inactive key does not resolve, so it can neither submit nor read async jobs")
+	require.Empty(t, id)
+
+	expiredAt := now.Add(-time.Minute)
+	require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-4", Name: "expired", Value: *schemas.NewSecretVar("sk-bf-expired"), IsActive: schemas.Ptr(true), ExpiresAt: &expiredAt,
+	}))
+	_, err = server.ReloadVirtualKey(ctx, "vk-4")
+	require.NoError(t, err)
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-expired")
+	require.False(t, ok, "an expired key does not resolve, so it can neither submit nor read async jobs")
+	require.Empty(t, id)
 
 	server.Config.BasePlugins.Store(&[]schemas.BasePlugin{})
-	row, ok = server.GetVirtualKey(ctx, "sk-bf-app")
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-app")
 	require.False(t, ok, "nothing resolves once the governance plugin is not loaded")
-	require.Nil(t, row)
+	require.Empty(t, id)
+}
+
+// BenchmarkVirtualKeyID measures the async job executor's key lookup, for a key's current value
+// and for a rotated key's previous value during its grace period.
+func BenchmarkVirtualKeyID(b *testing.B) {
+	server, _ := governedServer(b)
+	ctx := context.Background()
+	storeTestVirtualKey(b, server, "vk-1", "app", "sk-bf-app")
+	now := time.Now().UTC()
+	graceEnds := now.Add(time.Hour)
+	require.NoError(b, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-2", Name: "rotated", Value: *schemas.NewSecretVar("sk-bf-new"), IsActive: schemas.Ptr(true),
+		PreviousValue: *schemas.NewSecretVar("sk-bf-old"), PreviousValueExpiresAt: &graceEnds, RotatedAt: &now,
+	}))
+	for _, id := range []string{"vk-1", "vk-2"} {
+		_, err := server.ReloadVirtualKey(ctx, id)
+		require.NoError(b, err)
+	}
+	for _, c := range []struct{ name, value, id string }{
+		{"current value", "sk-bf-app", "vk-1"},
+		{"previous value in grace", "sk-bf-old", "vk-2"},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if id, ok := server.VirtualKeyID(ctx, c.value); !ok || id != c.id {
+					b.Fatalf("VirtualKeyID(%q) = %q, %v; want %q", c.value, id, ok, c.id)
+				}
+			}
+		})
+	}
+}
+
+// errGovernanceRead is the error a failingGovernanceReadStore read returns.
+var errGovernanceRead = errors.New("governance read failed")
+
+// failingGovernanceReadStore fails the one listing read failing names ("virtual keys", "teams",
+// "customers", "model configs" or "providers") and passes every other call to the store it wraps.
+type failingGovernanceReadStore struct {
+	configstore.ConfigStore
+	failing string
+}
+
+// GetVirtualKeys fails when failing names virtual keys.
+func (s *failingGovernanceReadStore) GetVirtualKeys(ctx context.Context) ([]configstoreTables.TableVirtualKey, error) {
+	if s.failing == "virtual keys" {
+		return nil, errGovernanceRead
+	}
+	return s.ConfigStore.GetVirtualKeys(ctx)
+}
+
+// GetTeams fails when failing names teams.
+func (s *failingGovernanceReadStore) GetTeams(ctx context.Context, customerID string) ([]configstoreTables.TableTeam, error) {
+	if s.failing == "teams" {
+		return nil, errGovernanceRead
+	}
+	return s.ConfigStore.GetTeams(ctx, customerID)
+}
+
+// GetCustomers fails when failing names customers.
+func (s *failingGovernanceReadStore) GetCustomers(ctx context.Context) ([]configstoreTables.TableCustomer, error) {
+	if s.failing == "customers" {
+		return nil, errGovernanceRead
+	}
+	return s.ConfigStore.GetCustomers(ctx)
+}
+
+// GetModelConfigs fails when failing names model configs.
+func (s *failingGovernanceReadStore) GetModelConfigs(ctx context.Context) ([]configstoreTables.TableModelConfig, error) {
+	if s.failing == "model configs" {
+		return nil, errGovernanceRead
+	}
+	return s.ConfigStore.GetModelConfigs(ctx)
+}
+
+// GetProviders fails when failing names providers.
+func (s *failingGovernanceReadStore) GetProviders(ctx context.Context) ([]configstoreTables.TableProvider, error) {
+	if s.failing == "providers" {
+		return nil, errGovernanceRead
+	}
+	return s.ConfigStore.GetProviders(ctx)
+}
+
+// storeGovernanceListingFixture writes a customer, its team, two of the team's keys (vk-1 with a
+// description, vk-2 in its rotation grace period) and a global model config to the server's config
+// store, and loads each into memory.
+func storeGovernanceListingFixture(t *testing.T, server *BifrostHTTPServer) {
+	t.Helper()
+	ctx := context.Background()
+	store := server.Config.ConfigStore
+	customerID, teamID := "cust-1", "team-1"
+	require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: customerID, Name: "Acme"}))
+	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: teamID, Name: "Platform", CustomerID: &customerID}))
+	require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-1", Name: "app", Description: "kept in the row only", Value: *schemas.NewSecretVar("sk-bf-app"),
+		IsActive: schemas.Ptr(true), TeamID: &teamID,
+	}))
+	now := time.Now().UTC()
+	graceEnds := now.Add(time.Hour)
+	require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-2", Name: "rotated", Value: *schemas.NewSecretVar("sk-bf-new"), IsActive: schemas.Ptr(true), TeamID: &teamID,
+		PreviousValue: *schemas.NewSecretVar("sk-bf-old"), PreviousValueExpiresAt: &graceEnds, RotatedAt: &now,
+	}))
+	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{
+		ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal,
+	}))
+	_, err := server.ReloadCustomer(ctx, customerID)
+	require.NoError(t, err)
+	_, err = server.ReloadTeam(ctx, teamID)
+	require.NoError(t, err)
+	for _, id := range []string{"vk-1", "vk-2"} {
+		_, err = server.ReloadVirtualKey(ctx, id)
+		require.NoError(t, err)
+	}
+	_, err = server.ReloadModelConfig(ctx, "mc-1")
+	require.NoError(t, err)
+}
+
+// TestGetGovernanceDataServesRowsOrNothing checks the snapshot the from_memory governance routes
+// serve. With the config store's rows readable it is those rows with live usage: a key carries its
+// description and creation time, and a key in its rotation grace period is listed once, as the
+// database listing shows it, and counted once by its team. Without a config store, or when the
+// key, team, customer or model config read fails, it is nil, which the routes answer with 500,
+// never the governance store's partial records. Provider rows are not part of it, so a failing
+// provider read changes nothing.
+func TestGetGovernanceDataServesRowsOrNothing(t *testing.T) {
+	server, _ := governedServer(t)
+	ctx := context.Background()
+	storeGovernanceListingFixture(t, server)
+	store := server.Config.ConfigStore
+	withStore := func(t *testing.T, s configstore.ConfigStore) {
+		t.Helper()
+		server.Config.ConfigStore = s
+		t.Cleanup(func() { server.Config.ConfigStore = store })
+	}
+	listings := func(data *governance.GovernanceData, id string) []*configstoreTables.TableVirtualKey {
+		var found []*configstoreTables.TableVirtualKey
+		for _, vk := range data.VirtualKeys {
+			if vk != nil && vk.ID == id {
+				found = append(found, vk)
+			}
+		}
+		return found
+	}
+	servesRows := func(t *testing.T) {
+		t.Helper()
+		data := server.GetGovernanceData(ctx)
+		require.NotNil(t, data, "readable rows are served")
+		keys := listings(data, "vk-1")
+		require.Len(t, keys, 1)
+		assert.Equal(t, "kept in the row only", keys[0].Description, "the row's columns are served")
+		assert.False(t, keys[0].CreatedAt.IsZero(), "the row's creation time is served")
+		require.Len(t, data.ModelConfigs, 1)
+		assert.False(t, data.ModelConfigs[0].CreatedAt.IsZero(), "a model config's creation time is served")
+	}
+
+	t.Run("readable rows are served with every column", servesRows)
+
+	t.Run("a key in its rotation grace period is listed once", func(t *testing.T) {
+		data := server.GetGovernanceData(ctx)
+		require.NotNil(t, data)
+		assert.Len(t, listings(data, "vk-2"), 1, "the database lists the key once")
+		require.Contains(t, data.Teams, "team-1")
+		assert.Equal(t, int64(2), data.Teams["team-1"].VirtualKeyCount, "the team counts each of its keys once")
+	})
+
+	t.Run("a failing provider read changes nothing", func(t *testing.T) {
+		withStore(t, &failingGovernanceReadStore{ConfigStore: store, failing: "providers"})
+		servesRows(t)
+	})
+
+	t.Run("no config store serves nothing", func(t *testing.T) {
+		withStore(t, nil)
+		assert.Nil(t, server.GetGovernanceData(ctx))
+	})
+
+	for _, read := range []string{"virtual keys", "teams", "customers", "model configs"} {
+		t.Run("a failing "+read+" read serves nothing", func(t *testing.T) {
+			withStore(t, &failingGovernanceReadStore{ConfigStore: store, failing: read})
+			assert.Nil(t, server.GetGovernanceData(ctx))
+		})
+	}
+}
+
+// TestFromMemoryGovernanceRoutesMatchTheDatabaseOrRefuse sends the from_memory governance reads
+// through their routes on a server over a config store. The key list names the same keys as the
+// database listing, each once, a key in its rotation grace period included, with the same counts;
+// once a row read fails, the key list, key, model config and provider governance reads answer 500
+// instead of a partial view. Each key the database lists is read from memory by its ID, and an ID
+// memory does not hold answers 404.
+func TestFromMemoryGovernanceRoutesMatchTheDatabaseOrRefuse(t *testing.T) {
+	server, _ := governedServer(t)
+	storeGovernanceListingFixture(t, server)
+	store := server.Config.ConfigStore
+	h, err := handlers.NewGovernanceHandler(server, store, server.Config.LiveStore, nil, nil, nil, nil)
+	require.NoError(t, err)
+	r := router.New()
+	h.RegisterRoutes(r)
+	get := func(path string) (int, []byte) {
+		var req fasthttp.Request
+		req.Header.SetMethod(fasthttp.MethodGet)
+		req.SetRequestURI(path)
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Init(&req, nil, nil)
+		r.Handler(ctx)
+		return ctx.Response.StatusCode(), append([]byte(nil), ctx.Response.Body()...)
+	}
+	type keyList struct {
+		VirtualKeys []struct {
+			ID string `json:"id"`
+		} `json:"virtual_keys"`
+		Count      int `json:"count"`
+		TotalCount int `json:"total_count"`
+	}
+	list := func(path string) (keyList, []string) {
+		t.Helper()
+		status, body := get(path)
+		require.Equal(t, fasthttp.StatusOK, status, string(body))
+		var out keyList
+		require.NoError(t, json.Unmarshal(body, &out))
+		ids := make([]string, 0, len(out.VirtualKeys))
+		for _, vk := range out.VirtualKeys {
+			ids = append(ids, vk.ID)
+		}
+		return out, ids
+	}
+
+	database, databaseIDs := list("/api/governance/virtual-keys")
+	fromMemory, fromMemoryIDs := list("/api/governance/virtual-keys?from_memory=true")
+	assert.ElementsMatch(t, databaseIDs, fromMemoryIDs, "the from_memory list names the database's keys, each once")
+	assert.Equal(t, database.Count, fromMemory.Count)
+	assert.Equal(t, database.TotalCount, fromMemory.TotalCount)
+	for _, id := range databaseIDs {
+		status, body := get("/api/governance/virtual-keys/" + id + "?from_memory=true")
+		require.Equal(t, fasthttp.StatusOK, status, "key %s: %s", id, body)
+		var one struct {
+			VirtualKey struct {
+				ID string `json:"id"`
+			} `json:"virtual_key"`
+		}
+		require.NoError(t, json.Unmarshal(body, &one))
+		assert.Equal(t, id, one.VirtualKey.ID, "the from_memory key read answers the key named by its ID")
+	}
+	status, body := get("/api/governance/virtual-keys/vk-missing?from_memory=true")
+	assert.Equal(t, fasthttp.StatusNotFound, status, "a key memory does not hold answers 404: %s", body)
+
+	server.Config.ConfigStore = &failingGovernanceReadStore{ConfigStore: store, failing: "teams"}
+	t.Cleanup(func() { server.Config.ConfigStore = store })
+	for _, path := range []string{
+		"/api/governance/virtual-keys?from_memory=true",
+		"/api/governance/virtual-keys/vk-1?from_memory=true",
+		"/api/governance/model-configs?from_memory=true",
+		"/api/governance/providers?from_memory=true",
+	} {
+		status, body := get(path)
+		assert.Equal(t, fasthttp.StatusInternalServerError, status, "%s answered %s", path, body)
+	}
 }
 
 // TestReloadVirtualKeysMatchesPerKeyReload checks that a batched reload leaves every key as
 // ReloadVirtualKey would: each key's row replaces its record, with its key-scoped model configs,
-// duplicates are read once, and an id with no row is skipped without an error and without waiting
-// for the row to appear.
+// duplicates are read once, and an id with no row is read again as the options say, then skipped
+// without an error.
 func TestReloadVirtualKeysMatchesPerKeyReload(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
@@ -277,9 +552,7 @@ func TestReloadVirtualKeysMatchesPerKeyReload(t *testing.T) {
 	scopeB := "vk-b"
 	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-b", ModelName: "gpt-4o", Scope: vkScope, ScopeID: &scopeB}))
 
-	started := time.Now()
-	require.NoError(t, server.ReloadVirtualKeys(ctx, []string{"vk-a", "vk-b", "vk-missing", "vk-a"}))
-	require.Less(t, time.Since(started), lib.DBLookupDelay, "a key with no row is not waited for")
+	require.NoError(t, server.ReloadVirtualKeys(ctx, []string{"vk-a", "vk-b", "vk-missing", "vk-a"}, livestore.RetryMissing(1, time.Millisecond)))
 
 	vk, ok := gs.GetVirtualKeyByID(ctx, "vk-a")
 	require.True(t, ok)
@@ -307,7 +580,7 @@ func TestReloadVirtualKeysDropsAKeyDeletedMeanwhile(t *testing.T) {
 
 // TestReloadModelConfigKeepsLiveUsage checks that a model config reload installs the row's new
 // budget settings, keeps the usage and reset evidence governance counted since its budget and
-// rate limit were loaded, answers with them and writes nothing back to the database.
+// rate limit were loaded, and writes nothing back to the database.
 func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
@@ -333,17 +606,18 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	reloaded, err := server.ReloadModelConfig(ctx, mcID)
 	require.NoError(t, err)
 	require.Len(t, reloaded.Budgets, 1)
-	require.Equal(t, 20.0, reloaded.Budgets[0].MaxLimit, "the response carries the new setting")
-	require.Equal(t, 4.0, reloaded.Budgets[0].CurrentUsage, "and the usage governance counted")
-	require.Equal(t, resetAt.UnixNano(), reloaded.Budgets[0].UsageResetEpoch, "and the reset evidence")
-	require.NotNil(t, reloaded.RateLimit)
-	require.Equal(t, int64(7), reloaded.RateLimit.TokenCurrentUsage, "and the rate limit's usage")
-	require.Equal(t, int64(1), reloaded.RateLimit.RequestCurrentUsage)
+	require.Equal(t, 20.0, reloaded.Budgets[0].MaxLimit, "the row returned carries the new setting")
+	require.Zero(t, reloaded.Budgets[0].CurrentUsage, "as the database holds it; a response overlays memory's usage")
 
 	live := gs.LoadBudget(ctx, "budget-mc")
 	require.NotNil(t, live)
 	require.Equal(t, 20.0, live.MaxLimit, "governance enforces the new setting")
 	require.Equal(t, 4.0, live.CurrentUsage, "without losing the usage")
+	require.Equal(t, resetAt.UnixNano(), live.UsageResetEpoch, "or the reset evidence")
+	liveRate := gs.LoadRateLimit(ctx, rateLimitID)
+	require.NotNil(t, liveRate)
+	require.Equal(t, int64(7), liveRate.TokenCurrentUsage, "the rate limit keeps its usage too")
+	require.Equal(t, int64(1), liveRate.RequestCurrentUsage)
 	row, err := store.GetBudget(ctx, "budget-mc")
 	require.NoError(t, err)
 	require.Zero(t, row.CurrentUsage, "a reload writes nothing back; usage reaches the database through the tracker")
@@ -3647,10 +3921,10 @@ func TestGatewayServerOversizedBodyAnswered413BeforeBody(t *testing.T) {
 	}
 }
 
-// TestReloadTeamAnswersWithLiveUsageAndWritesNothing checks a team reload's response: its budget
-// carries the usage and last reset counted in memory and its rate limit the token and request usage
-// and last resets, while the rows keep what the database holds.
-func TestReloadTeamAnswersWithLiveUsageAndWritesNothing(t *testing.T) {
+// TestReloadTeamReturnsTheStoredRowAndWritesNothing checks that a team reload returns the team's
+// row as the database holds it, for a response to overlay memory's usage on, while memory keeps the
+// usage and last resets it counts and nothing is written back to the rows.
+func TestReloadTeamReturnsTheStoredRowAndWritesNothing(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
 	store := server.Config.ConfigStore
@@ -3679,13 +3953,19 @@ func TestReloadTeamAnswersWithLiveUsageAndWritesNothing(t *testing.T) {
 	team, err := server.ReloadTeam(ctx, "team-1")
 	require.NoError(t, err)
 	require.Len(t, team.Budgets, 1)
-	require.Equal(t, 3.0, team.Budgets[0].CurrentUsage, "the budget carries the usage counted in memory")
-	require.True(t, team.Budgets[0].LastReset.Equal(budgetReset), "and memory's last reset")
+	require.Zero(t, team.Budgets[0].CurrentUsage, "the budget is the row as stored")
+	require.True(t, team.Budgets[0].LastReset.Equal(movedAt), "with the row's last reset")
 	require.NotNil(t, team.RateLimit)
-	require.Equal(t, int64(40), team.RateLimit.TokenCurrentUsage)
-	require.Equal(t, int64(1), team.RateLimit.RequestCurrentUsage)
-	require.True(t, team.RateLimit.TokenLastReset.Equal(tokenReset), "the rate limit carries memory's last resets")
-	require.True(t, team.RateLimit.RequestLastReset.Equal(requestReset))
+	require.Zero(t, team.RateLimit.TokenCurrentUsage, "the rate limit is the row as stored")
+	require.True(t, team.RateLimit.TokenLastReset.Equal(movedAt))
+
+	liveBudget, liveRateLimit := gs.LoadBudget(ctx, "budget-team"), gs.LoadRateLimit(ctx, "rl-team")
+	require.Equal(t, 3.0, liveBudget.CurrentUsage, "memory keeps the usage it counted")
+	require.True(t, liveBudget.LastReset.Equal(budgetReset), "and its last reset")
+	require.Equal(t, int64(40), liveRateLimit.TokenCurrentUsage)
+	require.Equal(t, int64(1), liveRateLimit.RequestCurrentUsage)
+	require.True(t, liveRateLimit.TokenLastReset.Equal(tokenReset), "and its rate limit's last resets")
+	require.True(t, liveRateLimit.RequestLastReset.Equal(requestReset))
 
 	budgetRow, err := store.GetBudget(ctx, "budget-team")
 	require.NoError(t, err)
@@ -3699,56 +3979,13 @@ func TestReloadTeamAnswersWithLiveUsageAndWritesNothing(t *testing.T) {
 	require.True(t, rateLimitRow.RequestLastReset.Equal(movedAt))
 }
 
-// TestOverlayUsageCarriesMemoryState checks what a reload answers with for a limit: the usage and
-// last resets memory counts it from, with a budget's override cycles re-derived from the result, and
-// the row's own values for a limit memory does not hold.
-func TestOverlayUsageCarriesMemoryState(t *testing.T) {
-	server, gs := governedServer(t)
-	ctx := context.Background()
-	memoryReset := time.Now().Add(-time.Hour).Truncate(time.Second)
-	rowReset := memoryReset.Add(-24 * time.Hour)
-	store := server.Config.ConfigStore
-	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "b", MaxLimit: 10, ResetDuration: "1d", LastReset: memoryReset, CreatedAt: memoryReset}))
-	require.NoError(t, store.CreateRateLimit(ctx, &configstoreTables.TableRateLimit{ID: "rl", TokenMaxLimit: schemas.Ptr(int64(10)), TokenResetDuration: schemas.Ptr("1d"), TokenLastReset: memoryReset, RequestLastReset: memoryReset}))
-	require.NoError(t, server.Config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindBudget, ID: "b"}, {Kind: livestore.KindRateLimit, ID: "rl"}}))
-	require.NoError(t, gs.BumpBudgetUsage(ctx, "b", 2))
-	require.NoError(t, gs.BumpRateLimitUsage(ctx, "rl", 5, true, true))
-	// The resets memory counts from, which a write of the row may have stamped.
-	memoryBudget, memoryRateLimit := gs.LoadBudget(ctx, "b"), gs.LoadRateLimit(ctx, "rl")
-	require.NotNil(t, memoryBudget)
-	require.NotNil(t, memoryRateLimit)
-
-	// A two-cycle override anchored at the row's reset: memory's reset is one window later, so one
-	// cycle has closed and one remains.
-	budget := configstoreTables.TableBudget{ID: "b", MaxLimit: 10, ResetDuration: "1d", LastReset: rowReset,
-		OverrideMode: configstoreTables.BudgetOverrideModeCycles, OverrideAmount: 5, OverrideCyclesTotal: 2,
-		OverrideCyclesRemaining: 2, OverrideAnchorReset: &rowReset}
-	overlayBudgetUsage(ctx, gs, &budget)
-	require.Equal(t, 2.0, budget.CurrentUsage)
-	require.True(t, budget.LastReset.Equal(memoryBudget.LastReset), "memory's last reset, not the row's")
-	require.Equal(t, 1, budget.OverrideCyclesRemaining, "override cycles are re-derived from memory's last reset")
-
-	rateLimit := configstoreTables.TableRateLimit{ID: "rl", TokenLastReset: rowReset, RequestLastReset: rowReset}
-	overlayRateLimitUsage(ctx, gs, &rateLimit)
-	require.Equal(t, int64(5), rateLimit.TokenCurrentUsage)
-	require.Equal(t, int64(1), rateLimit.RequestCurrentUsage)
-	require.True(t, rateLimit.TokenLastReset.Equal(memoryRateLimit.TokenLastReset), "memory's last resets, not the row's")
-	require.True(t, rateLimit.RequestLastReset.Equal(memoryRateLimit.RequestLastReset))
-
-	unknown := configstoreTables.TableBudget{ID: "not-in-memory", CurrentUsage: 7, LastReset: rowReset}
-	overlayBudgetUsage(ctx, gs, &unknown)
-	require.Equal(t, 7.0, unknown.CurrentUsage, "a budget memory does not hold keeps the row's usage")
-	require.True(t, unknown.LastReset.Equal(rowReset))
-}
-
-// TestReloadTeamOfMissingRowFailsFast checks that reloading a team with no row returns not found
-// at once, without waiting for the row as a key reload does.
-func TestReloadTeamOfMissingRowFailsFast(t *testing.T) {
+// TestReloadTeamOfMissingRowReportsNotFound checks that reloading a team with no row reads it again
+// as its options say, as a key reload does, then returns not found as a saved but not applied error.
+func TestReloadTeamOfMissingRowReportsNotFound(t *testing.T) {
 	server, _ := governedServer(t)
-	started := time.Now()
-	_, err := server.ReloadTeam(context.Background(), "no-such-team")
+	_, err := server.ReloadTeam(context.Background(), "no-such-team", livestore.RetryMissing(1, time.Millisecond))
 	require.ErrorIs(t, err, configstore.ErrNotFound)
-	require.Less(t, time.Since(started), lib.DBLookupDelay, "no retry")
+	require.True(t, lib.IsSavedNotApplied(err), "the error says the write is saved: %v", err)
 }
 
 // TestGovernanceWritesWithoutPluginReportItAndKeepLiveStore checks that without the governance

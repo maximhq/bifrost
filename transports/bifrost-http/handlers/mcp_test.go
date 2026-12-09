@@ -20,6 +20,7 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	bifrost "github.com/maximhq/bifrost/core"
 	coremcp "github.com/maximhq/bifrost/core/mcp"
+	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -242,7 +243,7 @@ func newReregisterFixture(t *testing.T) *reregisterFixture {
 		ConnectionString: schemas.NewSecretVar(as.server.URL + "/mcp"),
 		AuthType:         schemas.MCPAuthTypeOauth,
 		OauthConfigID:    bifrost.Ptr(initiation.OauthConfigID),
-	}))
+	}, nil))
 
 	cache := &recordingCredentialCache{}
 	manager := &recordingMCPManager{}
@@ -678,7 +679,7 @@ func TestDeleteMCPClient_UnknownIDIsNotFound(t *testing.T) {
 		Name:             "delete_known",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	status, body = del("mcp-delete-known")
 	assert.Equal(t, fasthttp.StatusOK, status, body)
 	assert.Equal(t, []string{"mcp-delete-known"}, manager.removed)
@@ -700,7 +701,7 @@ func TestDeleteMCPClient_MakesOneRemovalAndNoKeyReloadOfItsOwn(t *testing.T) {
 		Name:             "delete_granted",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	row, err := store.GetMCPClientByID(ctx, "mcp-delete-granted")
 	require.NoError(t, err)
 	active := true
@@ -1103,6 +1104,42 @@ func TestUseClientMetadataDocument_ReachesTheProvider(t *testing.T) {
 	assert.True(t, req.UseClientMetadataDocument, "a config.json client's toggle survives to initiate-verification")
 }
 
+// A proxied OAuth bootstrap held back before the proxy answers by what the caller can do: a
+// destination refused by policy is a 400, while a local lookup that runs out of time is a 500
+// carrying the retry guidance, also when a layer wraps it in a discovery failure.
+func TestOAuthBootstrapErrorStatusForAProxiedDestination(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("no bootstrap request may reach the proxy, got %s %s", r.Method, r.URL)
+	}))
+	defer proxy.Close()
+	network.SetDefaultHTTPClientFactory(network.NewHTTPClientFactory(&network.GlobalProxyConfig{
+		Enabled: true, Type: network.GlobalProxyTypeHTTP, URL: proxy.URL, EnableForAPI: true,
+	}, nil))
+	t.Cleanup(func() { network.SetDefaultHTTPClientFactory(nil) })
+	handler := newMCPOAuthHandler(t, newTestOAuthProvider(t, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), &lib.Config{})
+	initiate := func(ctx context.Context, serverURL string) error {
+		t.Helper()
+		_, err := handler.InitiateOAuthFlow(ctx, OAuthInitiationRequest{ServerURL: serverURL, RedirectURI: "https://bifrost.example.com/api/oauth/callback", RequirePublicTarget: true})
+		require.Error(t, err)
+		return err
+	}
+
+	refused := initiate(context.Background(), "http://10.0.0.5/mcp")
+	require.ErrorIs(t, refused, oauth2.ErrProxiedDestinationBlocked)
+	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(refused), refused.Error())
+
+	// A deadline that has already passed makes the local lookup run out of time.
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	outage := initiate(expired, "http://auth.example.com/mcp")
+	require.ErrorIs(t, outage, oauth2.ErrProxiedLookupUnavailable)
+	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(outage), outage.Error())
+	assert.Contains(t, fmt.Sprintf("Failed to initiate OAuth flow: %v", outage), "try again later")
+	assert.NotContains(t, outage.Error(), "manually")
+	wrapped := fmt.Errorf("%w: %w", oauth2.ErrOAuthDiscoveryFailed, oauth2.ErrProxiedLookupUnavailable)
+	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(wrapped), "the outage wins over a discovery failure wrapping it")
+}
+
 // A toggle the caller set wrongly is a 400, not a server error.
 func TestOAuthBootstrapErrorStatus(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrClientMetadataDocumentWithClientID)))
@@ -1110,6 +1147,8 @@ func TestOAuthBootstrapErrorStatus(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", &network.PrivateTargetNotAllowedError{Host: "127.0.0.1", IP: net.ParseIP("127.0.0.1")})))
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrOAuthDiscoveryFailed)), "endpoints the caller has to provide")
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrInvalidAuthorizeURL)), "an authorize_url the caller typed that is not a web address")
+	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrProxiedDestinationBlocked)), "a destination refused before the proxy")
+	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrProxiedLookupUnavailable)), "a lookup outage the caller cannot fix by editing the request")
 	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(errors.New("discovery failed")))
 }
 
@@ -1241,7 +1280,7 @@ func TestUpdateMCPClient_SettingsEditKeepsSavedSnapshot(t *testing.T) {
 		ID: "client-1", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
 	}
-	require.NoError(t, store.CreateMCPClientConfig(ctx, existing))
+	require.NoError(t, store.CreateMCPClientConfig(ctx, existing, nil))
 	require.NoError(t, store.UpdateMCPClientDiscovery(ctx, existing.ID, &schemas.MCPDiscovery{
 		Tools:        map[string]schemas.ChatTool{"docs-search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "docs-search"}}},
 		Instructions: "Use the handbook first.",
@@ -1403,7 +1442,7 @@ func TestUpdateMCPClient_TokenExchangeSettingsRefused(t *testing.T) {
 		AuthType:         schemas.MCPAuthTypeTokenExchange,
 		TokenExchange:    &schemas.MCPTokenExchangeConfig{Audience: "api://exchange", UseIdPCredentials: true},
 	}
-	require.NoError(t, store.CreateMCPClientConfig(context.Background(), existing))
+	require.NoError(t, store.CreateMCPClientConfig(context.Background(), existing, nil))
 	manager := &capturingUpdateMCPManager{}
 	cfg := libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}, ConfigStore: store, OAuthProvider: newRefusingExchangeProvider(t, store)}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	libtest.MCPClients(t, cfg, existing)
@@ -1420,7 +1459,7 @@ func TestUpdateMCPClient_TokenExchangeSettingsRefused(t *testing.T) {
 	assert.Contains(t, string(ctx.Response.Body()), "synthetic refusal of these token_exchange settings")
 	assert.Nil(t, manager.got, "nothing applied")
 	assert.Equal(t, "api://exchange", existing.TokenExchange.Audience, "the live client keeps its settings")
-	stored, err := store.GetMCPClientConfigByID(context.Background(), existing.ID)
+	stored, err := storedMCPClient(context.Background(), store, existing.ID)
 	require.NoError(t, err)
 	require.NotNil(t, stored.TokenExchange)
 	assert.Equal(t, "api://exchange", stored.TokenExchange.Audience, "the stored client keeps its settings")
@@ -1463,7 +1502,7 @@ func TestUpdateMCPClient_EndpointChangeNeedsStoredSecretResent(t *testing.T) {
 				AuthType:         schemas.MCPAuthTypeOauth,
 				OauthConfigID:    bifrost.Ptr(oauthRow.ID),
 			}
-			require.NoError(t, store.CreateMCPClientConfig(bg, existing))
+			require.NoError(t, store.CreateMCPClientConfig(bg, existing, nil))
 			cfg := libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}, ConfigStore: store, OAuthProvider: newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))}, libtest.Settings{Client: &configstore.ClientConfig{}})
 			libtest.MCPClients(t, cfg, existing)
 			h := &MCPHandler{store: cfg, manager: withEvictions(&capturingUpdateMCPManager{}, &recordingCredentialCache{}), governanceManager: pricingOverrideTestGovernanceManager{}}
@@ -1520,7 +1559,7 @@ func TestUpdateMCPClient_RefusesNonWebAuthorizeURL(t *testing.T) {
 				AuthType:         schemas.MCPAuthTypeOauth,
 				OauthConfigID:    new(oauthRow.ID),
 			}
-			require.NoError(t, store.CreateMCPClientConfig(bg, existing))
+			require.NoError(t, store.CreateMCPClientConfig(bg, existing, nil))
 			cfg := &lib.Config{
 				MCPConfig:     &schemas.MCPConfig{},
 				ConfigStore:   store,
@@ -2030,6 +2069,34 @@ func TestAddMCPClient_UnknownAuthTypeIs400(t *testing.T) {
 	assert.ErrorIs(t, err, configstore.ErrNotFound, "no row is stored")
 }
 
+// TestAddMCPClient_SignerRefusalIs400 pins the status of a create whose client could not
+// connect: a request the aws_sigv4 signer refused for its origin or a redirect is the
+// client's own configuration and answers 400, any other connect failure 500; either way no
+// row stays.
+func TestAddMCPClient_SignerRefusalIs400(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"origin mismatch", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", &url.Error{Op: "Post", URL: "http://127.0.0.1:9/mcp", Err: mcputils.ErrAWSSigV4OriginMismatch}), fasthttp.StatusBadRequest},
+		{"redirect refusal", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", mcputils.ErrAWSSigV4Redirect), fasthttp.StatusBadRequest},
+		{"other failure", errors.New("failed to initialize MCP client: transport error: connection refused"), fasthttp.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, mgr := newOpenAPITestHandler(t)
+			mgr.addErr = tc.err
+			name := "signer_" + strings.ReplaceAll(tc.name, " ", "_")
+			body := `{"name":"` + name + `","connection_type":"http","connection_string":"http://127.0.0.1:9/mcp","auth_type":"aws_sigv4","aws_sigv4":{"region":"us-east-1"}}`
+			status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, body, "", false)
+			require.Equal(t, tc.want, status, respBody)
+			assert.Contains(t, respBody, "Failed to connect MCP client: ")
+			_, err := h.store.ConfigStore.GetMCPClientByName(context.Background(), name)
+			assert.ErrorIs(t, err, configstore.ErrNotFound, "the row is removed")
+		})
+	}
+}
+
 // clientCredentialsUpstream is an MCP server whose authorization server issues
 // client_credentials tokens to client "bifrost" with secret "good".
 func clientCredentialsUpstream(t *testing.T) *httptest.Server {
@@ -2436,6 +2503,67 @@ func TestGetMCPClients_ReturnsMaxInstructionsLength(t *testing.T) {
 	assert.Equal(t, 50, list.Clients[0].Config.MaxInstructionsLength)
 }
 
+// TestMCPClientDescription pins the description on create and update, in both the runtime config and
+// the stored row: create trims it; an update that omits it keeps it, one that sends it replaces it,
+// and "" clears it; and a description longer than schemas.MaxMCPClientDescriptionLength characters
+// or not on one line is answered 400 before anything is stored or applied.
+func TestMCPClientDescription(t *testing.T) {
+	invalid := []struct{ name, description, wantErr string }{
+		{"too long", strings.Repeat("é", schemas.MaxMCPClientDescriptionLength+1), "description must be at most 200 characters"},
+		{"control character", "Dashboards\nalerts", "description must be a single line without control characters"},
+		{"line separator", "Dashboards\u2028alerts", "description must be a single line without control characters"},
+	}
+	h, mgr := newOpenAPITestHandler(t)
+	create := func(description string) (int, string) {
+		body, _ := json.Marshal(map[string]any{
+			"name": "petstore", "connection_type": "openapi", "auth_type": "none",
+			"description":      description,
+			"tools_to_execute": []string{"listPets"},
+			"openapi_config":   map[string]any{"spec": petstoreSpecJSON, "base_url": "https://petstore.example.com/v1/"},
+		})
+		return doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(body), "", false)
+	}
+
+	for _, tc := range invalid {
+		status, respBody := create(tc.description)
+		require.Equal(t, fasthttp.StatusBadRequest, status, "create %s: %s", tc.name, respBody)
+		assert.Contains(t, respBody, tc.wantErr, "create %s", tc.name)
+	}
+	require.Empty(t, mgr.added, "a refused create applies nothing")
+
+	status, respBody := create("  Pets: list, adopt and return  ")
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	require.Len(t, mgr.added, 1)
+	id := mgr.added[0].ID
+	stored := func() string {
+		row, err := h.store.ConfigStore.GetMCPClientByID(context.Background(), id)
+		require.NoError(t, err)
+		return row.Description
+	}
+	assert.Equal(t, "Pets: list, adopt and return", mgr.added[0].Description, "create trims the description")
+	assert.Equal(t, "Pets: list, adopt and return", stored(), "create stores the trimmed description")
+
+	for _, tc := range invalid {
+		body, _ := json.Marshal(map[string]any{"description": tc.description})
+		status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, string(body), id, false)
+		require.Equal(t, fasthttp.StatusBadRequest, status, "update %s: %s", tc.name, respBody)
+		assert.Contains(t, respBody, tc.wantErr, "update %s", tc.name)
+	}
+	require.Empty(t, mgr.updated, "a refused update applies nothing")
+	assert.Equal(t, "Pets: list, adopt and return", stored(), "a refused update stores nothing")
+
+	for _, tc := range []struct{ name, body, want string }{
+		{"omitted keeps it", `{"name":"petstore_renamed"}`, "Pets: list, adopt and return"},
+		{"sent replaces it", `{"description":" Pet adoption "}`, "Pet adoption"},
+		{"empty clears it", `{"description":""}`, ""},
+	} {
+		status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, tc.body, id, false)
+		require.Equal(t, fasthttp.StatusOK, status, "%s: %s", tc.name, respBody)
+		assert.Equal(t, tc.want, mgr.updated[len(mgr.updated)-1].Description, "%s: runtime config", tc.name)
+		assert.Equal(t, tc.want, stored(), "%s: stored row", tc.name)
+	}
+}
+
 // dialFailingUpdateManager applies every update and then reports the dial that
 // followed as failed, as the runtime does for an enable whose upstream is down.
 type dialFailingUpdateManager struct {
@@ -2540,7 +2668,7 @@ func TestAddMCPClient_OAuthRefusesATakenNameOrSlugBeforeAuthorizing(t *testing.T
 			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(context.Background(), &schemas.MCPClientConfig{
 				ID: "taken-id", Name: "taken", ConnectionType: schemas.MCPConnectionTypeHTTP,
 				ConnectionString: schemas.NewSecretVar("https://taken.example.com/mcp"), AuthType: schemas.MCPAuthTypeNone,
-			}))
+			}, nil))
 			body := `{` + tc.body + `,"connection_type":"http","connection_string":"` + server.URL + `/mcp","auth_type":"` + tc.authType + `","oauth_config":{}}`
 			status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, body, "", false)
 			require.Equal(t, fasthttp.StatusConflict, status, respBody)
@@ -2832,7 +2960,7 @@ func TestUpdateMCPClient_ConnectionEditIsAppliedWhenTheRunningClientDiffers(t *t
 			client := tc.client
 			client.ID, client.Name = "behind", "behind"
 			client.ConnectionType, client.ConnectionString = schemas.MCPConnectionTypeHTTP, schemas.NewSecretVar("https://upstream.example/mcp")
-			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, &client))
+			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, &client, nil))
 			loadMCPClient(t, h, client.ID)
 			status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"allowed_extra_headers":["x-team"]}`, client.ID, false)
 			require.Equal(t, fasthttp.StatusOK, status, respBody)
@@ -2920,10 +3048,12 @@ func TestUpdateMCPClient_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 		status, body := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"per_user_discovery":true}`, client.ID, false)
 		require.Equal(t, fasthttp.StatusOK, status, body)
 
-		stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
+		stored, err := storedMCPClient(ctx, h.store.ConfigStore, client.ID)
 		require.NoError(t, err)
 		assert.Equal(t, schemas.Ptr(true), stored.PerUserDiscovery)
-		assert.Nil(t, stored.DiscoveredTools, "the admin's tools are not kept")
+		row, err := h.store.ConfigStore.GetMCPClientByID(ctx, client.ID)
+		require.NoError(t, err)
+		assert.Nil(t, row.DiscoveredTools, "the admin's tools are not kept")
 		admin, err := h.store.ConfigStore.GetAdminMCPPerUserHeaderCredentialsByClientIDs(ctx, []string{client.ID})
 		require.NoError(t, err)
 		assert.Empty(t, admin, "nor is the admin's credential")
@@ -2958,7 +3088,7 @@ func TestUpdateMCPClient_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 		status, body := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"per_user_discovery":true}`, client.ID, false)
 		assert.Equal(t, fasthttp.StatusBadRequest, status, body)
 		assert.Contains(t, body, "per_user_discovery is only valid for per-user auth types")
-		stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
+		stored, err := storedMCPClient(ctx, h.store.ConfigStore, client.ID)
 		require.NoError(t, err)
 		assert.Equal(t, schemas.Ptr(false), stored.PerUserDiscovery)
 		assert.Empty(t, mgr.updated)
@@ -2992,7 +3122,7 @@ func TestUpdateMCPClient_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 		status, body := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"per_user_discovery":true}`, client.ID, false)
 		require.Equal(t, fasthttp.StatusInternalServerError, status, body)
 		repair()
-		stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
+		stored, err := storedMCPClient(ctx, h.store.ConfigStore, client.ID)
 		require.NoError(t, err)
 		assert.Equal(t, schemas.Ptr(true), stored.PerUserDiscovery, "the flip that deleted the admin's credential stands")
 		return client, h, mgr, log
@@ -3027,7 +3157,7 @@ func TestUpdateMCPClient_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 
 				status, body := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"per_user_discovery":false}`, client.ID, false)
 				require.Equal(t, fasthttp.StatusOK, status, body)
-				stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
+				stored, err := storedMCPClient(ctx, h.store.ConfigStore, client.ID)
 				require.NoError(t, err)
 				assert.Equal(t, schemas.Ptr(false), stored.PerUserDiscovery)
 				assert.True(t, stored.PendingVerification, "the reverse flip reset the admin step")
@@ -3064,7 +3194,7 @@ func TestUpdateMCPClient_AnUpdateWithoutTheFlagLeavesAStoredFlipAlone(t *testing
 	status, body := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"tools_to_execute":["*"]}`, client.ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, body)
 
-	stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
+	stored, err := storedMCPClient(ctx, h.store.ConfigStore, client.ID)
 	require.NoError(t, err)
 	assert.Equal(t, schemas.Ptr(true), stored.PerUserDiscovery, "the stored flip stands")
 	assert.NotNil(t, storedDiscovery(h.store.ConfigStore, schemas.MCPAuthModeUser, "alice", client.ID), "and the caller keeps their discovery")
@@ -3085,11 +3215,12 @@ func (s *readBackFailingStore) UpdateMCPClientConfig(ctx context.Context, id str
 	return nil
 }
 
-func (s *readBackFailingStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
+// GetMCPClientByID fails every read of a client once the client has been written.
+func (s *readBackFailingStore) GetMCPClientByID(ctx context.Context, id string) (*configtables.TableMCPClient, error) {
 	if s.written {
 		return nil, errors.New("connection reset by peer")
 	}
-	return s.ConfigStore.GetMCPClientConfigByID(ctx, id)
+	return s.ConfigStore.GetMCPClientByID(ctx, id)
 }
 
 // TestGetMCPClients_APerUserDiscoveryClientListsTheToolNamesItsCallersSee: a
@@ -3105,7 +3236,7 @@ func TestGetMCPClients_APerUserDiscoveryClientListsTheToolNamesItsCallersSee(t *
 	wiki.ID, wiki.Name, wiki.PerUserDiscovery = "client-wiki", "wiki", schemas.Ptr(true)
 	h, _ := newVerificationHandler(t, newVerificationRuntime(t, notes, wiki))
 	for _, client := range []*schemas.MCPClientConfig{notes, wiki} {
-		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 	}
 	tool := func(names ...string) map[string]schemas.ChatTool {
 		tools := make(map[string]schemas.ChatTool, len(names))
@@ -3156,6 +3287,8 @@ type verificationRecorder struct {
 	verified  []string
 	activated []*schemas.MCPClientConfig // configs handed over as recording the verification
 	added     []*schemas.MCPClientConfig
+	updated   []*schemas.MCPClientConfig // configs handed to the runtime as an update
+	onVerify  func()                     // runs while a per-user OAuth verification is in flight
 }
 
 // verifiedDiscovery is what verification finds: a tool, the server's instructions, a resource and
@@ -3175,10 +3308,16 @@ func (r *verificationRecorder) VerifyHeadersConnection(_ context.Context, config
 }
 
 func (r *verificationRecorder) VerifyPerUserOAuthConnection(_ context.Context, config *schemas.MCPClientConfig, _ string) (*schemas.MCPDiscovery, error) {
+	if r.onVerify != nil {
+		r.onVerify()
+	}
 	return r.verifiedDiscovery(config)
 }
 
-func (r *verificationRecorder) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
+func (r *verificationRecorder) UpdateMCPClient(_ context.Context, _ string, config *schemas.MCPClientConfig, _ ...livestore.RefreshOption) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.updated = append(r.updated, config)
 	return nil
 }
 
@@ -3330,30 +3469,29 @@ func TestAdminVerification_RecordsTheStepAndKeepsOnlyWhatTheClientUses(t *testin
 				PerUserHeaderKeys: []string{"x-api-key"}, ToolsToExecute: []string{"*"}, PendingVerification: true, PerUserDiscovery: schemas.Ptr(perUser),
 			}
 			h, recorder := newVerificationHandler(t, newVerificationRuntime(t, client))
-			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 
 			status, body := doMCPRequest(t, h.verifyMCPClientHeaders, fasthttp.MethodPost, `{"user_headers":{"x-api-key":"sample"}}`, client.ID, false)
 			require.Equal(t, fasthttp.StatusOK, status, body)
 
-			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
+			stored, err := storedMCPClient(ctx, h.store.ConfigStore, client.ID)
+			require.NoError(t, err)
+			row, err := h.store.ConfigStore.GetMCPClientByID(ctx, client.ID)
 			require.NoError(t, err)
 			assert.False(t, stored.PendingVerification, "the step is recorded")
 			admin, err := h.store.ConfigStore.GetAdminMCPPerUserHeaderCredentialsByClientIDs(ctx, []string{client.ID})
 			require.NoError(t, err)
 			if perUser {
-				assert.Nil(t, stored.DiscoveredTools)
-				assert.Nil(t, stored.DiscoveredResources, "nor the resources and prompts the admin's credential found")
-				assert.Nil(t, stored.DiscoveredPrompts)
-				assert.Empty(t, stored.DiscoveredInstructions)
-				require.Len(t, recorder.activated, 1)
-				assert.Nil(t, recorder.activated[0].DiscoveredResources, "the runtime is not handed them either")
-				assert.Nil(t, recorder.activated[0].DiscoveredPrompts)
-				assert.Empty(t, recorder.activated[0].DiscoveredInstructions)
+				assert.Nil(t, row.DiscoveredTools)
+				assert.Nil(t, row.DiscoveredResources, "nor the resources and prompts the admin's credential found")
+				assert.Nil(t, row.DiscoveredPrompts)
+				assert.Empty(t, row.DiscoveredInstructions)
+				require.Len(t, recorder.activated, 1, "the runtime is handed the config recording the step")
 				assert.Empty(t, admin, "the admin's sample headers are not kept")
 				assert.Equal(t, []string{client.ID}, recorder.verified)
 				assert.Empty(t, recorder.toolsSet)
 			} else {
-				assert.Contains(t, stored.DiscoveredTools, "notes-search")
+				assert.Contains(t, row.DiscoveredTools, "notes-search")
 				assert.Len(t, admin, 1)
 				assert.Equal(t, []string{client.ID}, recorder.toolsSet)
 				assert.Empty(t, recorder.verified)
@@ -3368,7 +3506,7 @@ func TestAdminVerification_RecordsTheStepAndKeepsOnlyWhatTheClientUses(t *testin
 				TokenExchange:  &schemas.MCPTokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
 				ToolsToExecute: []string{"*"}, PendingVerification: true, PerUserDiscovery: schemas.Ptr(perUser),
 			}
-			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 
 			var req fasthttp.Request
 			req.Header.SetMethod(fasthttp.MethodPost)
@@ -3378,25 +3516,24 @@ func TestAdminVerification_RecordsTheStepAndKeepsOnlyWhatTheClientUses(t *testin
 			h.verifyMCPClientExchange(rctx)
 			require.Equal(t, fasthttp.StatusOK, rctx.Response.StatusCode(), string(rctx.Response.Body()))
 
-			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
+			stored, err := storedMCPClient(ctx, h.store.ConfigStore, client.ID)
+			require.NoError(t, err)
+			row, err := h.store.ConfigStore.GetMCPClientByID(ctx, client.ID)
 			require.NoError(t, err)
 			assert.False(t, stored.PendingVerification, "the step is recorded")
 			admin, err := h.store.ConfigStore.GetAdminOauthTokenByMCPClientID(ctx, client.ID)
 			require.NoError(t, err)
 			if perUser {
-				assert.Nil(t, stored.DiscoveredTools)
-				assert.Nil(t, stored.DiscoveredResources, "nor the resources and prompts the admin's credential found")
-				assert.Nil(t, stored.DiscoveredPrompts)
-				assert.Empty(t, stored.DiscoveredInstructions)
-				require.Len(t, recorder.activated, 1)
-				assert.Nil(t, recorder.activated[0].DiscoveredResources, "the runtime is not handed them either")
-				assert.Nil(t, recorder.activated[0].DiscoveredPrompts)
-				assert.Empty(t, recorder.activated[0].DiscoveredInstructions)
+				assert.Nil(t, row.DiscoveredTools)
+				assert.Nil(t, row.DiscoveredResources, "nor the resources and prompts the admin's credential found")
+				assert.Nil(t, row.DiscoveredPrompts)
+				assert.Empty(t, row.DiscoveredInstructions)
+				require.Len(t, recorder.activated, 1, "the runtime is handed the config recording the step")
 				assert.Nil(t, admin, "the admin's exchanged token is not kept")
 				assert.Equal(t, []string{client.ID}, recorder.verified)
 				assert.Empty(t, recorder.toolsSet)
 			} else {
-				assert.Contains(t, stored.DiscoveredTools, "jira-search")
+				assert.Contains(t, row.DiscoveredTools, "jira-search")
 				assert.NotNil(t, admin)
 				assert.Equal(t, []string{client.ID}, recorder.toolsSet)
 				assert.Empty(t, recorder.verified)
@@ -3417,7 +3554,7 @@ func TestAdminVerification_RecordsTheStepAndKeepsOnlyWhatTheClientUses(t *testin
 				// created by a node from before the record would be.
 				PendingVerification: perUser, PerUserDiscovery: schemas.Ptr(perUser),
 			}
-			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 			// The admin's sign-in, as the OAuth callback stores it.
 			require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
 				ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
@@ -3426,7 +3563,9 @@ func TestAdminVerification_RecordsTheStepAndKeepsOnlyWhatTheClientUses(t *testin
 			status, body := doMCPRequest(t, h.completeMCPClientOAuth, fasthttp.MethodPost, "", "oauth-wiki", false)
 			require.Equal(t, fasthttp.StatusOK, status, body)
 
-			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
+			stored, err := storedMCPClient(ctx, h.store.ConfigStore, client.ID)
+			require.NoError(t, err)
+			row, err := h.store.ConfigStore.GetMCPClientByID(ctx, client.ID)
 			require.NoError(t, err)
 			assert.False(t, stored.PendingVerification, "the step is recorded")
 			assert.Nil(t, stored.PendingOAuthConfig)
@@ -3436,19 +3575,16 @@ func TestAdminVerification_RecordsTheStepAndKeepsOnlyWhatTheClientUses(t *testin
 			require.NoError(t, err)
 			assert.Nil(t, staging, "the sign-in is promoted or deleted, never left behind")
 			if perUser {
-				assert.Nil(t, stored.DiscoveredTools)
-				assert.Nil(t, stored.DiscoveredResources, "nor the resources and prompts the admin's credential found")
-				assert.Nil(t, stored.DiscoveredPrompts)
-				assert.Empty(t, stored.DiscoveredInstructions)
-				require.Len(t, recorder.activated, 1)
-				assert.Nil(t, recorder.activated[0].DiscoveredResources, "the runtime is not handed them either")
-				assert.Nil(t, recorder.activated[0].DiscoveredPrompts)
-				assert.Empty(t, recorder.activated[0].DiscoveredInstructions)
+				assert.Nil(t, row.DiscoveredTools)
+				assert.Nil(t, row.DiscoveredResources, "nor the resources and prompts the admin's credential found")
+				assert.Nil(t, row.DiscoveredPrompts)
+				assert.Empty(t, row.DiscoveredInstructions)
+				require.Len(t, recorder.activated, 1, "the runtime is handed the config recording the step")
 				assert.Nil(t, admin, "the admin's sign-in is not kept")
 				assert.Equal(t, []string{client.ID}, recorder.verified)
 				assert.Empty(t, recorder.toolsSet)
 			} else {
-				assert.Contains(t, stored.DiscoveredTools, "wiki-search")
+				assert.Contains(t, row.DiscoveredTools, "wiki-search")
 				assert.NotNil(t, admin)
 				assert.Equal(t, []string{client.ID}, recorder.toolsSet)
 				assert.Empty(t, recorder.verified)
@@ -3477,21 +3613,21 @@ func TestVerifyMCPClient_PrivateTargetNeedsAnAuthenticatedCaller(t *testing.T) {
 
 	t.Run("verify-headers without a credential check is refused", func(t *testing.T) {
 		h, recorder := newVerificationHandler(t, newVerificationRuntime(t, headersClient))
-		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, headersClient))
+		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, headersClient, nil))
 
 		status, body := doMCPRequest(t, h.verifyMCPClientHeaders, fasthttp.MethodPost, `{"user_headers":{"x-api-key":"sample"}}`, headersClient.ID, true)
 		require.Equal(t, fasthttp.StatusForbidden, status, body)
 		assert.Equal(t, privateMCPTargetRefusal, errorMessageOf(t, body))
 
-		stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, headersClient.ID)
+		row, err := h.store.ConfigStore.GetMCPClientByID(ctx, headersClient.ID)
 		require.NoError(t, err)
-		assert.True(t, stored.PendingVerification, "nothing was verified")
+		assert.True(t, configstore.MCPClientConfigFromTable(row).PendingVerification, "nothing was verified")
 		assert.Empty(t, recorder.activated)
 	})
 
 	t.Run("verify-headers from an authenticated admin still works", func(t *testing.T) {
 		h, _ := newVerificationHandler(t, newVerificationRuntime(t, headersClient))
-		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, headersClient))
+		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, headersClient, nil))
 
 		status, body := doMCPRequest(t, h.verifyMCPClientHeaders, fasthttp.MethodPost, `{"user_headers":{"x-api-key":"sample"}}`, headersClient.ID, false)
 		require.Equal(t, fasthttp.StatusOK, status, body)
@@ -3499,7 +3635,7 @@ func TestVerifyMCPClient_PrivateTargetNeedsAnAuthenticatedCaller(t *testing.T) {
 
 	t.Run("verify-exchange without a credential check is refused", func(t *testing.T) {
 		h, recorder := newVerificationHandler(t, newVerificationRuntime(t))
-		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, exchangeClient))
+		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, exchangeClient, nil))
 
 		status, body := doMCPRequest(t, h.verifyMCPClientExchange, fasthttp.MethodPost, ``, exchangeClient.ID, true)
 		require.Equal(t, fasthttp.StatusForbidden, status, body)
@@ -3592,7 +3728,7 @@ func (f *reregisterFixture) turnPerUserDiscoveryOff(t *testing.T) {
 	require.NoError(t, err)
 	row.PerUserDiscovery = schemas.Ptr(false)
 	require.NoError(t, f.store.UpdateMCPClientConfig(ctx, reregisterMCPClientID, row))
-	stored, err := f.store.GetMCPClientConfigByID(ctx, reregisterMCPClientID)
+	stored, err := storedMCPClient(ctx, f.store, reregisterMCPClientID)
 	require.NoError(t, err)
 	require.True(t, stored.PendingVerification, "fixture check: turning per_user_discovery off leaves it pending")
 	require.Nil(t, stored.PendingOAuthConfig, "fixture check: no bootstrap stash")
@@ -3610,7 +3746,7 @@ func requireAdminSignInOnTheRegistration(t *testing.T, f *reregisterFixture, bod
 	require.NotEmpty(t, flowID, raw)
 	assert.Contains(t, fmt.Sprint(body["status_url"]), "flow_id="+url.QueryEscape(flowID))
 	assert.NotEmpty(t, body["authorize_url"], raw)
-	after, err := f.store.GetMCPClientConfigByID(context.Background(), reregisterMCPClientID)
+	after, err := storedMCPClient(context.Background(), f.store, reregisterMCPClientID)
 	require.NoError(t, err)
 	require.NotNil(t, after.OauthConfigID)
 	assert.Equal(t, f.oauthConfigID, *after.OauthConfigID, "the client stays linked to its OAuth config")
@@ -3680,7 +3816,7 @@ func TestInitiateMCPClientVerification_LeavesAPerUserOauthClientWithNoRecordAlon
 	row, err := f.store.GetMCPClientByID(ctx, reregisterMCPClientID)
 	require.NoError(t, err)
 	require.NoError(t, f.store.DB().Model(row).Updates(map[string]any{"auth_type": string(schemas.MCPAuthTypePerUserOauth), "pending_verification": false, "discovered_tools_json": ""}).Error)
-	stored, err := f.store.GetMCPClientConfigByID(ctx, reregisterMCPClientID)
+	stored, err := storedMCPClient(ctx, f.store, reregisterMCPClientID)
 	require.NoError(t, err)
 	require.False(t, stored.PendingVerification, "no record, no stash: not pending")
 
@@ -3716,7 +3852,7 @@ func TestCompleteMCPClientOAuth_WaitsForTheAdminSignInOnAKeptRegistration(t *tes
 
 	assert.Equal(t, fasthttp.StatusConflict, rctx.Response.StatusCode(), string(rctx.Response.Body()))
 	assert.Contains(t, string(rctx.Response.Body()), "the admin has not finished signing in")
-	stored, err := f.store.GetMCPClientConfigByID(ctx, reregisterMCPClientID)
+	stored, err := storedMCPClient(ctx, f.store, reregisterMCPClientID)
 	require.NoError(t, err)
 	assert.True(t, stored.PendingVerification, "still pending its admin step")
 }
@@ -3745,7 +3881,7 @@ func TestAddMCPClient_TokenExchangeWithoutTheAdminsTokenIsStoredPending(t *testi
 
 	require.Len(t, recorder.added, 1)
 	assert.True(t, recorder.added[0].PendingVerification, "the runtime parks it")
-	stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, recorder.added[0].ID)
+	stored, err := storedMCPClient(ctx, h.store.ConfigStore, recorder.added[0].ID)
 	require.NoError(t, err)
 	assert.True(t, stored.PendingVerification, "and the row records it")
 }
@@ -3790,12 +3926,12 @@ func TestVerifyMCPClientHeaders_AFailedRecordFailsOnlyAClientReadFromIt(t *testi
 				PerUserHeaderKeys: []string{"x-api-key"}, ToolsToExecute: []string{"*"}, PendingVerification: true, PerUserDiscovery: schemas.Ptr(perUser),
 			}
 			h, recorder := newVerificationHandler(t, newVerificationRuntime(t, client))
-			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 			h.store.ConfigStore = recordFailingStore{h.store.ConfigStore}
 
 			status, body := doMCPRequest(t, h.verifyMCPClientHeaders, fasthttp.MethodPost, `{"user_headers":{"x-api-key":"sample"}}`, client.ID, false)
 
-			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
+			stored, err := storedMCPClient(ctx, h.store.ConfigStore, client.ID)
 			require.NoError(t, err)
 			if perUser {
 				assert.Equal(t, fasthttp.StatusInternalServerError, status, body)
@@ -3866,7 +4002,7 @@ func TestAdminVerification_ARecordNotReloadedStillActivatesTheClient(t *testing.
 					}
 					h, recorder = newVerificationHandler(t, newVerificationRuntime(t))
 				}
-				require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+				require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 				readsFail := &atomic.Bool{}
 				failReadsWhile(t, h.store.ConfigStore.DB(), readsFail)
 				h.store.ConfigStore = reloadFailingRecordStore{ConfigStore: h.store.ConfigStore, readsFail: readsFail}
@@ -3891,7 +4027,7 @@ func TestAdminVerification_ARecordNotReloadedStillActivatesTheClient(t *testing.
 				assert.Equal(t, fasthttp.StatusInternalServerError, status, body)
 				assert.Contains(t, body, "failed to reload in-memory state", "the failed reload is reported, not a retry that can no longer run")
 				requireSingleAuditChange(t, rctx, map[string]string{"verify-headers": "mcp_client.headers_verified", "verify-exchange": "mcp_client.exchange_verified"}[route])
-				stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
+				stored, err := storedMCPClient(ctx, h.store.ConfigStore, client.ID)
 				require.NoError(t, err)
 				assert.False(t, stored.PendingVerification, "the step is recorded")
 				if perUser {
@@ -3915,7 +4051,7 @@ func TestAdminVerification_AFailedRecordStillAuditsTheStoredTools(t *testing.T) 
 		PerUserHeaderKeys: []string{"x-api-key"}, ToolsToExecute: []string{"*"}, PendingVerification: true, PerUserDiscovery: schemas.Ptr(true),
 	}
 	h, _ := newVerificationHandler(t, newVerificationRuntime(t, client))
-	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 	h.store.ConfigStore = recordFailingStore{ConfigStore: h.store.ConfigStore}
 
 	var req fasthttp.Request
@@ -3988,7 +4124,7 @@ func TestAdminVerification_ToolsNotReloadedStillActivatesTheClient(t *testing.T)
 				}
 				h, recorder = newVerificationHandler(t, newVerificationRuntime(t))
 			}
-			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 			readsFail := &atomic.Bool{}
 			failMCPClientReadsWhile(t, h.store.ConfigStore.DB(), readsFail)
 			h.store.ConfigStore = toolsReloadFailingStore{ConfigStore: h.store.ConfigStore, readsFail: readsFail}
@@ -4013,7 +4149,7 @@ func TestAdminVerification_ToolsNotReloadedStillActivatesTheClient(t *testing.T)
 			assert.Equal(t, fasthttp.StatusInternalServerError, status, body)
 			assert.Contains(t, body, "failed to reload in-memory state", "the failed reload is reported, not a retry that can no longer run")
 			requireSingleAuditChange(t, rctx, map[string]string{"verify-headers": "mcp_client.headers_verified", "verify-exchange": "mcp_client.exchange_verified"}[route])
-			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
+			stored, err := storedMCPClient(ctx, h.store.ConfigStore, client.ID)
 			require.NoError(t, err)
 			assert.False(t, stored.PendingVerification, "the stored tools record the step")
 			assert.Equal(t, []string{client.ID}, recorder.toolsSet, "the runtime is handed the tools found, so it leaves pending_verification")
@@ -4070,7 +4206,7 @@ func TestAdminCredentialRoutes_RefuseAVerifiedPerUserDiscoveryClient(t *testing.
 			TokenExchange:  &schemas.MCPTokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
 			ToolsToExecute: []string{"*"}, PerUserDiscovery: schemas.Ptr(true),
 		}
-		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 
 		var req fasthttp.Request
 		req.Header.SetMethod(fasthttp.MethodPost)
@@ -4099,7 +4235,7 @@ func TestCompleteMCPClientOAuth_ARepairSignInOfAPerUserDiscoveryClientKeepsNothi
 		ID: "client-wiki", Name: "wiki", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: schemas.MCPAuthTypePerUserOauth,
 		OauthConfigID: schemas.Ptr("oauth-wiki"), ToolsToExecute: []string{"*"}, PerUserDiscovery: schemas.Ptr(true),
-	}))
+	}, nil))
 	require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
 		ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
 	}))
@@ -4113,10 +4249,46 @@ func TestCompleteMCPClientOAuth_ARepairSignInOfAPerUserDiscoveryClientKeepsNothi
 	admin, err := h.store.ConfigStore.GetAdminOauthTokenByMCPClientID(ctx, "client-wiki")
 	require.NoError(t, err)
 	assert.Nil(t, admin, "and not kept as the admin credential")
-	stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, "client-wiki")
+	stored, err := h.store.ConfigStore.GetMCPClientByID(ctx, "client-wiki")
 	require.NoError(t, err)
 	assert.Nil(t, stored.DiscoveredTools)
 	assert.Empty(t, recorder.toolsSet)
+}
+
+// TestCompleteMCPClientOAuth_KeepsADescriptionEditedDuringVerification: verification is a call to
+// the upstream and can take a while. A description edited meanwhile is the latest one, so
+// completing the sign-in must not write the description it read before verifying back over it, in
+// the database or in the runtime.
+func TestCompleteMCPClientOAuth_KeepsADescriptionEditedDuringVerification(t *testing.T) {
+	ctx := context.Background()
+	h, recorder := newVerificationHandler(t, newVerificationRuntime(t))
+	require.NoError(t, h.store.ConfigStore.CreateOauthConfig(ctx, &configtables.TableOauthConfig{
+		ID: "oauth-wiki", ClientID: schemas.NewSecretVar("bifrost"), TokenURL: "https://idp.invalid/token",
+		AuthorizeURL: "https://idp.invalid/authorize", RedirectURI: "http://localhost/api/oauth/callback", Status: "authorized",
+	}))
+	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID: "client-wiki", Name: "wiki", Description: "Wiki search", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: schemas.MCPAuthTypePerUserOauth,
+		OauthConfigID: schemas.Ptr("oauth-wiki"), PendingOAuthConfig: &schemas.OAuth2Config{}, ToolsToExecute: []string{"*"},
+	}, nil))
+	require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
+		ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
+	}))
+	recorder.onVerify = func() {
+		row, err := h.store.ConfigStore.GetMCPClientByID(ctx, "client-wiki")
+		require.NoError(t, err)
+		row.Description = "Edited while verifying"
+		require.NoError(t, h.store.ConfigStore.UpdateMCPClientConfig(ctx, "client-wiki", row))
+	}
+
+	status, body := doMCPRequest(t, h.completeMCPClientOAuth, fasthttp.MethodPost, "", "oauth-wiki", false)
+	require.Equal(t, fasthttp.StatusOK, status, body)
+
+	stored, err := h.store.ConfigStore.GetMCPClientByID(ctx, "client-wiki")
+	require.NoError(t, err)
+	assert.Equal(t, "Edited while verifying", stored.Description)
+	require.Len(t, recorder.updated, 1)
+	assert.Equal(t, "Edited while verifying", recorder.updated[0].Description, "the runtime follows the database")
 }
 
 // reloadFailingToolListStore is the real store whose reads start failing once an MCP client's
@@ -4160,7 +4332,7 @@ func TestCompleteMCPClientOAuth_AnAdminRepairNotReloadedStillHandsTheRuntimeItsD
 				ID: "client-wiki", Name: "wiki", ConnectionType: schemas.MCPConnectionTypeHTTP,
 				ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: schemas.MCPAuthTypePerUserOauth,
 				OauthConfigID: schemas.Ptr("oauth-wiki"), ToolsToExecute: []string{"*"},
-			}))
+			}, nil))
 			require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
 				ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
 			}))
@@ -4200,7 +4372,7 @@ func TestCompleteMCPClientOAuth_AnAdminRepairNotReloadedStillHandsTheRuntimeItsD
 			admin, err := h.store.ConfigStore.GetAdminOauthTokenByMCPClientID(ctx, "client-wiki")
 			require.NoError(t, err)
 			require.NotNil(t, admin, "the sign-in is promoted to the admin credential")
-			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, "client-wiki")
+			stored, err := h.store.ConfigStore.GetMCPClientByID(ctx, "client-wiki")
 			require.NoError(t, err)
 			assert.Contains(t, stored.DiscoveredTools, "wiki-search", "the tool list is written")
 			assert.Equal(t, "Search before you write.", stored.DiscoveredInstructions, "the rest of the discovery is persisted")
@@ -4209,15 +4381,17 @@ func TestCompleteMCPClientOAuth_AnAdminRepairNotReloadedStillHandsTheRuntimeItsD
 	}
 }
 
-// assertKeepsNoDiscovery checks config keeps nothing the admin's verification found: no tools,
-// instructions, resources or prompts.
-func assertKeepsNoDiscovery(t *testing.T, config *schemas.MCPClientConfig) {
+// assertKeepsNoDiscovery checks the client's stored row keeps nothing the admin's verification
+// found: no tools, instructions, resources or prompts.
+func assertKeepsNoDiscovery(t *testing.T, h *MCPHandler, clientID string) {
 	t.Helper()
-	assert.Nil(t, config.DiscoveredTools)
-	assert.Empty(t, config.DiscoveredInstructions)
-	assert.Nil(t, config.DiscoveredResources)
-	assert.Nil(t, config.DiscoveredResourceTemplates)
-	assert.Nil(t, config.DiscoveredPrompts)
+	row, err := h.store.ConfigStore.GetMCPClientByID(context.Background(), clientID)
+	require.NoError(t, err)
+	assert.Nil(t, row.DiscoveredTools)
+	assert.Empty(t, row.DiscoveredInstructions)
+	assert.Nil(t, row.DiscoveredResources)
+	assert.Nil(t, row.DiscoveredResourceTemplates)
+	assert.Nil(t, row.DiscoveredPrompts)
 }
 
 // TestAddMCPClient_WithPerUserDiscoveryKeepsNothingFromVerification: a client
@@ -4251,11 +4425,10 @@ func TestAddMCPClient_WithPerUserDiscoveryKeepsNothingFromVerification(t *testin
 
 		require.Len(t, recorder.added, 1)
 		assert.Equal(t, schemas.Ptr(true), recorder.added[0].PerUserDiscovery)
-		assertKeepsNoDiscovery(t, recorder.added[0])
-		stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, recorder.added[0].ID)
+		stored, err := storedMCPClient(ctx, h.store.ConfigStore, recorder.added[0].ID)
 		require.NoError(t, err)
 		assert.Equal(t, schemas.Ptr(true), stored.PerUserDiscovery)
-		assertKeepsNoDiscovery(t, stored)
+		assertKeepsNoDiscovery(t, h, recorder.added[0].ID)
 		assert.False(t, stored.PendingVerification, "verified")
 		_, err = h.store.MCPHeadersProvider.GetCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", recorder.added[0].ID)
 		assert.Error(t, err, "the admin's sample headers are not kept as a credential")
@@ -4269,11 +4442,10 @@ func TestAddMCPClient_WithPerUserDiscoveryKeepsNothingFromVerification(t *testin
 		require.Equal(t, fasthttp.StatusOK, status, body)
 
 		require.Len(t, recorder.added, 1)
-		assertKeepsNoDiscovery(t, recorder.added[0])
-		stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, recorder.added[0].ID)
+		stored, err := storedMCPClient(ctx, h.store.ConfigStore, recorder.added[0].ID)
 		require.NoError(t, err)
 		assert.Equal(t, schemas.Ptr(true), stored.PerUserDiscovery)
-		assertKeepsNoDiscovery(t, stored)
+		assertKeepsNoDiscovery(t, h, recorder.added[0].ID)
 		assert.False(t, stored.PendingVerification, "verified")
 		admin, err := h.store.ConfigStore.GetAdminOauthTokenByMCPClientID(ctx, recorder.added[0].ID)
 		require.NoError(t, err)
@@ -4380,7 +4552,7 @@ func TestCompleteMCPClientOAuth_BootstrapCompletionRecordedWhenALaterStepFails(t
 					ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: authType,
 					OauthConfigID: schemas.Ptr("oauth-wiki"), PendingOAuthConfig: &schemas.OAuth2Config{}, ToolsToExecute: []string{"*"},
 					PendingVerification: true, PerUserDiscovery: schemas.Ptr(false),
-				}))
+				}, nil))
 				require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
 					ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
 				}))
@@ -4462,7 +4634,7 @@ func TestCompleteMCPClientOAuth_BootstrapRollbackFailureIsNotRecordedAsBootstrap
 				ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: authType,
 				OauthConfigID: schemas.Ptr("oauth-wiki"), PendingOAuthConfig: &schemas.OAuth2Config{}, ToolsToExecute: []string{"*"},
 				PendingVerification: true, PerUserDiscovery: schemas.Ptr(false),
-			}))
+			}, nil))
 			require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
 				ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
 			}))
@@ -4540,7 +4712,7 @@ func TestCompleteMCPClientOAuth_SavedButNotLoadedStillSettlesTheSignIn(t *testin
 			if tc.bootstrap {
 				client.PendingOAuthConfig, client.PendingVerification = &schemas.OAuth2Config{}, true
 			}
-			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 			if !tc.bootstrap && !tc.reauth {
 				require.NoError(t, h.oauthHandler.StorePendingMCPClient("oauth-wiki", *client))
 			}
@@ -4555,7 +4727,7 @@ func TestCompleteMCPClientOAuth_SavedButNotLoadedStillSettlesTheSignIn(t *testin
 			rctx.SetUserValue("id", "oauth-wiki")
 			h.completeMCPClientOAuth(rctx)
 
-			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, "client-wiki")
+			stored, err := h.store.ConfigStore.GetMCPClientByID(ctx, "client-wiki")
 			require.NoError(t, err)
 			assert.False(t, stored.PendingVerification, "the client is no longer pending its admin step")
 			pending, err := h.oauthHandler.GetPendingMCPClient("oauth-wiki")
@@ -4580,4 +4752,15 @@ func TestCompleteMCPClientOAuth_SavedButNotLoadedStillSettlesTheSignIn(t *testin
 			assert.Equal(t, tc.outcome, after["outcome"], string(change.After))
 		})
 	}
+}
+
+// storedMCPClient reads one MCP client's row and converts it with configstore.MCPClientConfigFromTable,
+// as the handlers do.
+func storedMCPClient(ctx context.Context, store configstore.ConfigStore, id string) (*schemas.MCPClientConfig, error) {
+	row, err := store.GetMCPClientByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	config := configstore.MCPClientConfigFromTable(row)
+	return &config, nil
 }

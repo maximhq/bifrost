@@ -6,6 +6,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 )
 
 // Names of the token and grant caches in the live store.
@@ -79,6 +80,7 @@ func splitUserTokenCacheKey(key string) (mode, identity, clientID, subjectDiscri
 // exchange the identity provider refuses, is an error, and errors are not cached. So the cache
 // holds at most the live tokens, whatever identities callers present.
 func newUserTokenCache(live *livestore.Store) (*userTokenCache, error) {
+	// caller-keyed: OAuth tokens
 	cache, err := live.NewCache[cachedUserToken](context.Background(), userTokensCache,
 		// Concurrent requests for one identity cause one exchange and share its result or error.
 		livestore.WithSharedFills[cachedUserToken](),
@@ -93,11 +95,33 @@ func newUserTokenCache(live *livestore.Store) (*userTokenCache, error) {
 				return ttl
 			}
 			return -1
-		}))
+		}),
+		livestore.WithCacheLabels(userTokenLabels))
 	if err != nil {
 		return nil, err
 	}
 	return &userTokenCache{cache: cache}, nil
+}
+
+// userTokenLabels files a cached token under its MCP client and, when the key names one, its caller,
+// read from its key, so the caller's removal (Store.DeleteByLabel with registry.CallerLabel) and a
+// client-level change (EvictByMCPClient) drop it without a sweep.
+func userTokenLabels(key string, _ cachedUserToken) []string {
+	mode, identity, clientID, _, ok := splitUserTokenCacheKey(key)
+	if !ok {
+		return nil
+	}
+	labels := []string{mcpClientLabel(clientID)}
+	if identity != "" {
+		labels = append(labels, registry.CallerLabel(schemas.MCPAuthMode(mode), identity))
+	}
+	return labels
+}
+
+// mcpClientLabel is the label of the tokens and Cross App Access grants held for one MCP client,
+// which a client-level change drops together.
+func mcpClientLabel(mcpClientID string) string {
+	return livestore.EncodeKey("oauth_mcp_client", mcpClientID)
 }
 
 // Get returns the cached value for key. A hit whose expiry has passed is
@@ -132,16 +156,12 @@ func (c *userTokenCache) EvictByTokenID(tokenID string) {
 // EvictByMCPClient removes every cached entry bound to the given MCP client,
 // across all auth modes and identities. Used when a client-level change
 // invalidates its tokens as a set, such as credential rotation or client
-// deletion. A linear sweep is fine here: these are rare admin operations and
-// the cache is bounded.
+// deletion.
 func (c *userTokenCache) EvictByMCPClient(mcpClientID string) {
 	if mcpClientID == "" {
 		return
 	}
-	c.cache.EvictWhere(func(key string) bool {
-		_, _, clientID, _, ok := splitUserTokenCacheKey(key)
-		return ok && clientID == mcpClientID
-	})
+	c.cache.EvictByLabel(mcpClientLabel(mcpClientID))
 }
 
 // EvictByBinding removes every cached entry for a (mode, identity,
@@ -158,37 +178,6 @@ func (c *userTokenCache) EvictByBinding(mode schemas.MCPAuthMode, identity, mcpC
 		keyMode, keyIdentity, keyClientID, _, ok := splitUserTokenCacheKey(key)
 		return ok && keyMode == string(mode) && keyIdentity == identity && keyClientID == mcpClientID
 	})
-}
-
-// EvictByVirtualKey removes every cached vk-mode entry bound to the given
-// virtual key, across all MCP clients. Used when a virtual key change
-// orphans or deletes its token rows as a set.
-func (c *userTokenCache) EvictByVirtualKey(virtualKeyID string) {
-	if virtualKeyID == "" {
-		return
-	}
-	c.cache.EvictWhere(func(key string) bool {
-		mode, identity, _, _, ok := splitUserTokenCacheKey(key)
-		return ok && mode == string(schemas.MCPAuthModeVK) && identity == virtualKeyID
-	})
-}
-
-// EvictByUser removes every cached user-mode entry bound to the given user,
-// across all MCP clients. Used when a user-level change orphans or deletes
-// the user's token rows as a set.
-func (c *userTokenCache) EvictByUser(userID string) {
-	if userID == "" {
-		return
-	}
-	c.cache.EvictWhere(func(key string) bool {
-		mode, identity, _, _, ok := splitUserTokenCacheKey(key)
-		return ok && mode == string(schemas.MCPAuthModeUser) && identity == userID
-	})
-}
-
-// Flush drops every cached entry.
-func (c *userTokenCache) Flush() {
-	c.cache.Flush()
 }
 
 // Len reports the number of cached entries.

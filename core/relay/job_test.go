@@ -22,6 +22,7 @@ func TestJobHandleRefusesUnsafeIDs(t *testing.T) {
 		"8f14e45fceea167a5a36dedd4bea2543",
 		"arn:aws:bedrock:us-east-1:123456789012:async-invoke/abc123",
 		"job_01-ABC.v2",
+		strings.Repeat("a", 600), // no length cap: the job row stores any id the database can index
 	} {
 		h, err := handle(id)
 		require.NoError(t, err, id)
@@ -41,7 +42,6 @@ func TestJobHandleRefusesUnsafeIDs(t *testing.T) {
 		"query":                         "a?b=1",
 		"fragment":                      "a#b",
 		"non-ASCII":                     "jöb",
-		"too long":                      strings.Repeat("a", maxRelayJobIDLength+1),
 	} {
 		h, err := handle(id)
 		assert.Error(t, err, name)

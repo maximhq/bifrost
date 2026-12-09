@@ -2,6 +2,16 @@
 # ACI Service Module - Azure Container Instances for Bifrost
 # =============================================================================
 
+# Versions come from the parent module; this block only names each provider's
+# source, so it adds no constraint of its own.
+terraform {
+  required_providers {
+    azurerm = {
+      source = "hashicorp/azurerm"
+    }
+  }
+}
+
 locals {
   # Convert CPU millicores to ACI decimal cores (e.g. 500 -> 0.5, 1000 -> 1.0)
   cpu_cores = var.cpu >= 100 ? var.cpu / 1000 : var.cpu

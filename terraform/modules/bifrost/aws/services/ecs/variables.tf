@@ -151,3 +151,28 @@ variable "config_hash" {
   type        = string
   default     = null
 }
+
+variable "enable_https" {
+  description = "Add an HTTPS listener on 443 with certificate_arn and redirect port 80 to it."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "https_hostname" {
+  description = "Hostname the HTTPS service URLs are built from when enable_https is true."
+  type        = string
+  default     = null
+}
+
+variable "certificate_arn" {
+  description = "ACM certificate ARN for the HTTPS listener; used only when enable_https is true."
+  type        = string
+  default     = null
+}
+
+variable "https_ingress_rule_ids" {
+  description = "IDs of the 443 ingress rules the caller created for the load balancer security group; the HTTPS listener is created after them. Empty when the caller manages no such rule."
+  type        = list(string)
+  default     = []
+}
