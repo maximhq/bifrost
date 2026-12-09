@@ -361,6 +361,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
 	{IDs: []string{"logs_add_object_store_id_column"}, run: migrationAddObjectStoreIDColumn},
 	{IDs: []string{"relay_logs_widen_job_id"}, run: migrationRelayLogWidenJobID},
+	{IDs: []string{"logs_add_safeguards_column"}, run: migrationAddSafeguardsColumn},
 	{IDs: []string{"logs_add_provider_response_id_column"}, run: migrationAddProviderResponseIDColumn},
 }
 
@@ -6756,6 +6757,37 @@ func objectStoreIDColumnMigration(ctx context.Context, logger schemas.Logger) *m
 				return err
 			}
 			return eachTable(tx, dropColumnIfExists)
+		},
+	}
+}
+
+// migrationAddSafeguardsColumn adds the safeguards column to logs.
+func migrationAddSafeguardsColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	return migrator.New(db, &opts, []*migrator.Migration{safeguardsColumnMigration(ctx, logger)}).Migrate()
+}
+
+func safeguardsColumnMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: "logs_add_safeguards_column",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &Log{}, "safeguards")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			// Recorded verdicts cannot be regenerated, so the column is only dropped while empty.
+			if err := refuseRollbackWhileRecorded(tx, "logs_add_safeguards_column", []any{&Log{}}, "safeguards"); err != nil {
+				return err
+			}
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			return dropColumnIfExists(tx, logger, &Log{}, "safeguards")
 		},
 	}
 }

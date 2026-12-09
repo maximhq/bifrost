@@ -15,6 +15,7 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/migrator"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -880,6 +881,35 @@ func TestUpdateProvidersConfig_UpdateExistingByName_FallbackFix(t *testing.T) {
 	assert.Len(t, openaiKeys, 1, "Should have exactly one key, not duplicated")
 	assert.Equal(t, "sk-test-key-v2", openaiKeys[0].Value.Val, "Value should be updated")
 	assert.Equal(t, "original-uuid", openaiKeys[0].ID, "Original KeyID should be preserved")
+}
+
+// TestUpdateProvidersConfig_NameFallbackKeepsTheRowsProvider holds a key row reused through the
+// name fallback to the provider that owns it. Key names are unique across providers, so when a
+// second provider's key carries a name already stored (config.json files reuse "OpenAI API Key"
+// across custom providers), the fallback updates the stored row; the row's provider column must
+// stay the provider its provider_id names, since the live store loads keys by that column.
+func TestUpdateProvidersConfig_NameFallbackKeepsTheRowsProvider(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	providers := map[schemas.ModelProvider]ProviderConfig{
+		"openai":           {},
+		"openai_websearch": {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}},
+	}
+	keys := map[schemas.ModelProvider][]schemas.Key{
+		"openai":           {{ID: "k-openai", Name: "OpenAI API Key", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}},
+		"openai_websearch": {{ID: "k-websearch", Name: "OpenAI API Key", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1}},
+	}
+	require.NoError(t, store.UpdateProvidersConfig(ctx, providers, keys))
+
+	var rows []struct {
+		Provider string
+		Owner    string
+	}
+	require.NoError(t, store.DB().Raw(`SELECT k.provider AS provider, p.name AS owner FROM config_keys k
+		JOIN config_providers p ON p.id = k.provider_id WHERE k.name = ?`, "OpenAI API Key").Scan(&rows).Error)
+	require.Len(t, rows, 1, "key names are unique, so the second key reuses the stored row")
+	assert.Equal(t, rows[0].Owner, rows[0].Provider, "the reused row keeps the provider its provider_id names")
 }
 
 // storedProviderKey returns provider's stored key keyID as GetProviderKeys reads it, failing the
@@ -7770,6 +7800,40 @@ func TestCreateMCPClientConfigStoresToolPricing(t *testing.T) {
 	assert.Equal(t, map[string]float64{"search": 0.25}, row.ToolPricing)
 }
 
+// TestMCPClientConfig_PerUserHeaderKeysAreLowercased: per-user header keys are
+// lowercased on create and update, and a row stored with mixed case reads back
+// lowercase, so a submitted credential always matches the key it was asked for.
+func TestMCPClientConfig_PerUserHeaderKeysAreLowercased(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:                "case-client",
+		Name:              "case_client",
+		ConnectionType:    schemas.MCPConnectionTypeHTTP,
+		ConnectionString:  schemas.NewSecretVar("https://example.invalid/mcp"),
+		AuthType:          schemas.MCPAuthTypePerUserHeaders,
+		PerUserHeaderKeys: []string{"Authorization", " X-Api-Key "},
+	}, nil))
+	storedColumn := func() string {
+		var raw string
+		require.NoError(t, store.DB().Table("config_mcp_clients").Where("client_id = ?", "case-client").Select("per_user_header_keys_json").Scan(&raw).Error)
+		return raw
+	}
+	assert.JSONEq(t, `["authorization","x-api-key"]`, storedColumn(), "create")
+
+	row, err := store.GetMCPClientByID(ctx, "case-client")
+	require.NoError(t, err)
+	row.PerUserHeaderKeys = []string{"Authorization"}
+	require.NoError(t, store.UpdateMCPClientConfig(ctx, "case-client", row))
+	assert.JSONEq(t, `["authorization"]`, storedColumn(), "update")
+
+	require.NoError(t, store.DB().Table("config_mcp_clients").Where("client_id = ?", "case-client").Update("per_user_header_keys_json", `["Authorization"]`).Error)
+	stored, err := store.GetMCPClientByID(ctx, "case-client")
+	require.NoError(t, err)
+	config := MCPClientConfigFromTable(stored)
+	assert.Equal(t, []string{"authorization"}, config.PerUserHeaderKeys, "a row stored with mixed case")
+}
+
 // TestUpdateMCPClientConfigHash pins that the hash upgrade writes config_hash alone, and only from the
 // expected old value, so a concurrent edit or an earlier upgrade by another node is never overwritten.
 func TestUpdateMCPClientConfigHash(t *testing.T) {
@@ -7845,6 +7909,37 @@ func TestMCPClientServerTypeOnSlugRoundTrip(t *testing.T) {
 	row.ServerTypeOnSlug = schemas.MCPServerTypeOnSlugInherit
 	require.NoError(t, store.UpdateMCPClientConfig(ctx, "scm-client", row))
 	assert.Equal(t, schemas.MCPServerTypeOnSlugInherit, stored(), "an update can clear the override back to inherit")
+}
+
+// TestMCPClientDescriptionRoundTrip pins that the description is stored and read back by id and by the
+// boot-time GetMCPClients load. Changing and clearing it through an update is pinned by the handler test.
+func TestMCPClientDescriptionRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:               "desc-client",
+		Name:             "desc_client",
+		Description:      "Dashboards, alerts, Prometheus and Loki queries",
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
+		AuthType:         schemas.MCPAuthTypeHeaders,
+	}, nil))
+	row, err := store.GetMCPClientByID(ctx, "desc-client")
+	require.NoError(t, err)
+	byID := MCPClientConfigFromTable(row)
+	assert.Equal(t, "Dashboards, alerts, Prometheus and Loki queries", byID.Description, "the client config read by id carries the description")
+
+	rows, err := store.GetMCPClients(ctx)
+	require.NoError(t, err)
+	var loaded *schemas.MCPClientConfig
+	for i := range rows {
+		if rows[i].ClientID == "desc-client" {
+			config := MCPClientConfigFromTable(&rows[i])
+			loaded = &config
+		}
+	}
+	require.NotNil(t, loaded)
+	assert.Equal(t, "Dashboards, alerts, Prometheus and Loki queries", loaded.Description, "the loaded client config carries the description")
 }
 
 // Saving by target updates the existing row in place: same ID and created_at,
@@ -8003,4 +8098,71 @@ func TestUsageResetEpochConfigUpdatesPreserveRuntime(t *testing.T) {
 	require.Equal(t, epoch, loadedRate.TokenUsageResetEpoch)
 	require.Equal(t, epoch-1, loadedRate.RequestUsageResetEpoch)
 	require.Equal(t, 7.0, loadedBudget.CurrentUsage)
+}
+
+func TestProviderSafeguardsClassifierRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	pair := &schemas.SafeguardsClassifier{Classifier: schemas.ProviderModel{Provider: "openai", Model: "quick"}, Reviewer: schemas.ProviderModel{Provider: "anthropic", Model: "deep"}}
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{schemas.OpenAI: {SafeguardsClassifier: pair}}, nil))
+	all, err := store.GetProvidersConfig(ctx)
+	require.NoError(t, err)
+	require.Equal(t, pair, all[schemas.OpenAI].SafeguardsClassifier)
+	require.NoError(t, store.AddProvider(ctx, schemas.Anthropic, ProviderConfig{SafeguardsClassifier: pair}))
+	got, err := store.GetProviderConfig(ctx, schemas.Anthropic)
+	require.NoError(t, err)
+	require.Equal(t, pair, got.SafeguardsClassifier)
+	require.NoError(t, store.UpdateProvider(ctx, schemas.Anthropic, ProviderConfig{}))
+	got, err = store.GetProviderConfig(ctx, schemas.Anthropic)
+	require.NoError(t, err)
+	require.Nil(t, got.SafeguardsClassifier)
+}
+
+func TestSafeguardsClassifierHashBoundary(t *testing.T) {
+	pair := func(reviewer string) *schemas.SafeguardsClassifier {
+		return &schemas.SafeguardsClassifier{
+			Classifier: schemas.ProviderModel{Provider: schemas.OpenAI, Model: "quick"},
+			Reviewer:   schemas.ProviderModel{Provider: schemas.OpenAI, Model: reviewer},
+		}
+	}
+	t.Run("client", func(t *testing.T) {
+		a := ClientConfig{SafeguardsClassifier: pair("reviewcompatConvertTextToChat:true")}
+		b := ClientConfig{SafeguardsClassifier: pair("review"), Compat: CompatConfig{ConvertTextToChat: true}}
+		left, err := a.GenerateClientConfigHash()
+		require.NoError(t, err)
+		right, err := b.GenerateClientConfigHash()
+		require.NoError(t, err)
+		require.NotEqual(t, left, right)
+	})
+	t.Run("provider", func(t *testing.T) {
+		a := ProviderConfig{SafeguardsClassifier: pair("reviewsendBackRawRequest")}
+		b := ProviderConfig{SafeguardsClassifier: pair("review"), SendBackRawRequest: true}
+		left, err := a.GenerateConfigHash("openai")
+		require.NoError(t, err)
+		right, err := b.GenerateConfigHash("openai")
+		require.NoError(t, err)
+		require.NotEqual(t, left, right)
+	})
+}
+
+func TestSafeguardsClassifierRollback(t *testing.T) {
+	db := setupRDBTestStore(t).db.Load()
+	models := []any{&tables.TableClientConfig{}, &tables.TableProvider{}}
+	for _, model := range models {
+		require.NoError(t, db.Migrator().DropColumn(model, "safeguards_classifier"))
+	}
+	migration := safeguardsClassifierColumnsMigration(testMigrationLogger)
+	runner := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{migration})
+	require.NoError(t, runner.Migrate())
+	for _, model := range models {
+		require.True(t, db.Migrator().HasColumn(model, "safeguards_classifier"))
+	}
+	require.NoError(t, runner.RollbackLast())
+	for _, model := range models {
+		require.False(t, db.Migrator().HasColumn(model, "safeguards_classifier"))
+	}
+	require.NoError(t, runner.Migrate())
+	for _, model := range models {
+		require.True(t, db.Migrator().HasColumn(model, "safeguards_classifier"))
+	}
 }

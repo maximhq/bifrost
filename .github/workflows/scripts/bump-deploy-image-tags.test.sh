@@ -1203,6 +1203,48 @@ cancelled||without reporting a result
 failure|skipped|the bump did not complete
 CASES
 
+# BUMP-DIGEST: a pin that names the image digest (deploy/heroku/Dockerfile)
+# moves its digest with its tag, to BUMP_IMAGE_DIGEST; pins without a digest
+# never get one; a missing or malformed digest stops the run before any push;
+# a pin that stays keeps its digest.
+OLD_DIGEST="sha256:$(printf 'a%.0s' {1..64})"
+NEW_DIGEST="sha256:$(printf 'b%.0s' {1..64})"
+seed_digest_pin() { # <tag>
+  (cd "$WORK/repo" && printf 'FROM maximhq/bifrost:%s@%s\n' "$1" "$OLD_DIGEST" > deploy/heroku/Dockerfile \
+    && git commit -q -am "digest pin" && git push -q origin main)
+}
+heroku_from() { sed -n 's/^FROM //p' "$WORK/view/deploy/heroku/Dockerfile"; }
+
+fresh_repo v2.5.0; seed_digest_pin v2.5.0
+BUMP_IMAGE_DIGEST="$NEW_DIGEST" run_bump 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-DIGEST: script exited non-zero"; }
+[[ "$(heroku_from)" == "maximhq/bifrost:v2.6.0@$NEW_DIGEST" ]] || fail "BUMP-DIGEST: expected the tag and digest to move together, got: $(heroku_from)"
+grep -q '@sha256' "$WORK/view/render.yaml" && fail "BUMP-DIGEST: a pin without a digest was given one"
+grep -q 'maximhq/bifrost:v2.6.0$' "$WORK/view/render.yaml" || fail "BUMP-DIGEST: render.yaml did not move to v2.6.0"
+
+fresh_repo v2.5.0; seed_digest_pin v2.5.0
+before="$(git --git-dir="$WORK/origin.git" rev-parse main)"
+BUMP_IMAGE_DIGEST="" run_bump 2.6.0 && fail "BUMP-DIGEST-MISSING: a digest pin without BUMP_IMAGE_DIGEST must exit non-zero"
+grep -q 'BUMP_IMAGE_DIGEST is empty' "$WORK/log" || fail "BUMP-DIGEST-MISSING: the failure must name BUMP_IMAGE_DIGEST: $(cat "$WORK/log")"
+[[ "$(git --git-dir="$WORK/origin.git" rev-parse main)" == "$before" ]] || fail "BUMP-DIGEST-MISSING: origin moved"
+
+BUMP_IMAGE_DIGEST="sha256:abc" run_bump 2.6.0 && fail "BUMP-DIGEST-BAD: a malformed BUMP_IMAGE_DIGEST must exit non-zero"
+grep -q 'is not a sha256 digest' "$WORK/log" || fail "BUMP-DIGEST-BAD: the failure must name the bad digest: $(cat "$WORK/log")"
+[[ "$(git --git-dir="$WORK/origin.git" rev-parse main)" == "$before" ]] || fail "BUMP-DIGEST-BAD: origin moved"
+
+fresh_repo v2.6.0; seed_digest_pin v2.6.0
+BUMP_IMAGE_DIGEST="$NEW_DIGEST" run_bump 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-DIGEST-SAME: script exited non-zero"; }
+[[ "$(heroku_from)" == "maximhq/bifrost:v2.6.0@$OLD_DIGEST" ]] || fail "BUMP-DIGEST-SAME: a pin that stays must keep its digest, got: $(heroku_from)"
+BUMP_IMAGE_DIGEST="" run_bump 2.5.1 || { cat "$WORK/log" >&2; fail "BUMP-DIGEST-OLDER: an older release must exit 0 without a digest"; }
+[[ "$(heroku_from)" == "maximhq/bifrost:v2.6.0@$OLD_DIGEST" ]] || fail "BUMP-DIGEST-OLDER: an older release changed the pin: $(heroku_from)"
+
+# The release pipeline hands the released index digest to every bump step.
+[[ "$(grep -c 'BUMP_IMAGE_DIGEST: \${{ needs.docker-manifest.outputs.index-digest }}' "$PIPELINE")" == 4 ]] \
+  || fail "BUMP-DIGEST-PIPELINE: all four bump steps must set BUMP_IMAGE_DIGEST from docker-manifest"
+for job in pin-deploy-templates pin-deploy-templates-signed pin-deploy-templates-dev pin-deploy-templates-dev-signed; do
+  grep -A1 "^  $job:\$" "$PIPELINE" | grep -q 'needs: \[.*docker-manifest' \
+    || fail "BUMP-DIGEST-PIPELINE: $job must need docker-manifest to read its digest"
+done
+
 if [[ $FAILED -ne 0 ]]; then
   exit 1
 fi

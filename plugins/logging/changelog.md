@@ -1,1 +1,4 @@
 - feat: logs record the provider's response ID as `provider_response_id`, including for a stream that fails or is cancelled after the provider named the response
+- feat: logs record safeguard requests, per-tool outcomes and classifier stages, and hold the parent row until the verdicts arrive
+- feat: honor the provider's `raw_request_response_mode` when storing raw payloads
+- chore: upgraded core to v1.19.0 and framework to v1.16.0

@@ -3707,7 +3707,10 @@ func runHeldStreamWith(t *testing.T, plugin schemas.LLMPlugin, hold time.Duratio
 // client gets heartbeats during the hold and then every held chunk in order, with no trace of
 // the internal commit marker.
 func TestAnthropicHeldStreamDeliversHeartbeatsThenContent(t *testing.T) {
-	const hold = 2500 * time.Millisecond
+	// The first output is sent at once, so the commit normally lands in milliseconds. The
+	// bound only has to tell "committed on output" from "committed when the hold ended";
+	// a loaded CI runner took 1.35s against the old 1.25s bound.
+	const hold = 4 * time.Second
 	res := runHeldStream(t, &holdUntilFinalPlugin{}, hold, "/anthropic/v1/messages",
 		`{"model":"anthropic/claude-test","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 
@@ -3727,7 +3730,7 @@ func TestAnthropicHeldStreamDeliversHeartbeatsThenContent(t *testing.T) {
 // The neutral OpenAI-shaped route reaches Anthropic through the same core path and must
 // commit a held stream just as early.
 func TestOpenAIChatHeldStreamCommitsEarly(t *testing.T) {
-	const hold = 2500 * time.Millisecond
+	const hold = 4 * time.Second
 	res := runHeldStream(t, &holdUntilFinalPlugin{}, hold, "/openai/v1/chat/completions",
 		`{"model":"anthropic/claude-test","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 

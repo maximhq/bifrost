@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "自動模式分類器",
 		"title": "供應商",
 		"configuredProviders": "已配置的供應商",
 		"selectProvider": "選擇供應商",

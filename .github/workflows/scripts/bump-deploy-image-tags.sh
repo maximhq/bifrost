@@ -41,6 +41,13 @@
 # the run with an error. The new content is written to a private temporary
 # file and moved over the destination, keeping its mode.
 #
+# A pin that also names the image digest (maximhq/bifrost:vX.Y.Z@sha256:...,
+# as deploy/heroku/Dockerfile does) gets the digest of the released index along
+# with the tag: BUMP_IMAGE_DIGEST, the docker-manifest job's index-digest
+# output. When such a pin has to move and BUMP_IMAGE_DIGEST is empty, the run
+# stops before any push, so a tag never lands beside the previous release's
+# digest. A pin that stays keeps its digest, and pins without one never get one.
+#
 # Usage: bump-deploy-image-tags.sh <version> <destination-branch>
 # With BUMP_ON_FAILURE=warn a failure is annotated as a warning instead of an
 # error; the exit status is non-zero either way. Each fetch and push is cut off after BUMP_NETWORK_TIMEOUT seconds
@@ -137,7 +144,7 @@ check_destinations() {
 # per file, and leaves the files it rewrote in CHANGED and the count of pins it
 # left on a newer tag in KEPT_NEWER.
 apply_pins() {
-  local version="$1" tag="v$1" wt="$2" private="$3" file out mode stats seen changed kept kept_pins
+  local version="$1" tag="v$1" wt="$2" private="$3" file out mode stats seen changed kept nodigest kept_pins
   CHANGED=()
   KEPT_NEWER=0
   check_destinations "$wt"
@@ -154,7 +161,9 @@ apply_pins() {
     # suffix may hold (underscore included), so a pinned prerelease such as
     # v2.5.0-rc1 or v2.5.0-rc_1 does not count as v2.5.0 being pinned and is
     # replaced whole.
-    stats="$(awk -v ver="$version" -v out="$out" '
+    # A digest after the image tag (@sha256:<hex>) is split off before the tag
+    # is read, and replaced by BUMP_IMAGE_DIGEST when the tag moves.
+    stats="$(awk -v ver="$version" -v dig="${BUMP_IMAGE_DIGEST:-}" -v out="$out" '
       # newer(cur): 1 when the release replaces the pinned version cur: cur is
       # a prerelease, or an older stable version.
       function newer(cur,   a, b, i) {
@@ -168,33 +177,42 @@ apply_pins() {
       }
       # bump(re, once): decides every pin of the current line that matches re
       # (only the first when the pattern is anchored to the line).
-      function bump(re, once,   done, rest, s, l, whole, p, cur) {
+      function bump(re, once,   done, rest, s, l, whole, at, d, p, cur) {
         done = ""; rest = line
         while (match(rest, re)) {
           s = RSTART; l = RLENGTH; whole = substr(rest, s, l)
+          d = ""; at = index(whole, "@")
+          if (at) { d = substr(whole, at); whole = substr(whole, 1, at - 1) }
           p = match(whole, /v[0-9][0-9A-Za-z.+_-]*$/)
           cur = substr(whole, p + 1)
           seen++
           if (cur != ver) {
-            if (newer(cur)) { whole = substr(whole, 1, p - 1) "v" ver; changed++ }
+            if (newer(cur)) {
+              whole = substr(whole, 1, p - 1) "v" ver; changed++
+              if (d != "") { if (dig == "") nodigest++; else d = "@" dig }
+            }
             else { kept++; kept_pins = kept_pins " v" cur }
           }
-          done = done substr(rest, 1, s - 1) whole; rest = substr(rest, s + l)
+          done = done substr(rest, 1, s - 1) whole d; rest = substr(rest, s + l)
           if (once) break
         }
         line = done rest
       }
       {
         line = $0
-        bump("maximhq/bifrost:v[0-9][0-9A-Za-z.+_-]*", 0)
+        bump("maximhq/bifrost:v[0-9][0-9A-Za-z.+_-]*(@sha256:[0-9a-f]+)?", 0)
         bump("^ *tag: v[0-9][0-9A-Za-z.+_-]*", 1)
         bump("^v[0-9][0-9A-Za-z.+_-]*$", 1)
         bump("^# *image_tag *= *\"v[0-9][0-9A-Za-z.+_-]*", 1)
         print line > out
       }
-      END { print seen + 0, changed + 0, kept + 0, kept_pins }
+      END { print seen + 0, changed + 0, kept + 0, nodigest + 0, kept_pins }
     ' "$wt/$file")"
-    read -r seen changed kept kept_pins <<< "$stats"
+    read -r seen changed kept nodigest kept_pins <<< "$stats"
+    if [ "$nodigest" -gt 0 ]; then
+      rm -f "$out"
+      fail "$file pins maximhq/bifrost by digest and BUMP_IMAGE_DIGEST is empty, so its digest cannot follow the tag to $tag"
+    fi
     if [ "$changed" -gt 0 ]; then
       # The move replaces the file in one step; its mode is the tree's.
       mode="$(tree_mode "$wt" "$file")" \
@@ -273,9 +291,14 @@ main() {
   fi
   tag="v$version"
   PUSH_TRIED=0
+  if [ -n "${BUMP_IMAGE_DIGEST:-}" ] && ! [[ "$BUMP_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    fail "BUMP_IMAGE_DIGEST '$BUMP_IMAGE_DIGEST' is not a sha256 digest"
+  fi
 
   DEST="$branch"
-  BUMP_TMP="$(mktemp -d)"
+  # An explicit template under TMPDIR: macOS mktemp -d without one ignores
+  # TMPDIR and uses the per-user Darwin temporary directory.
+  BUMP_TMP="$(mktemp -d "${TMPDIR:-/tmp}/bump-deploy.XXXXXX")"
   # The destination tip is fetched into a ref only this run uses, so a fetch
   # made by anything else in the same repository cannot change what is read.
   BUMP_REF="refs/bump/$$-$RANDOM$RANDOM"
