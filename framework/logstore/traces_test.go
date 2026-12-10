@@ -1837,6 +1837,26 @@ func TestCreateTraceUploadRefreshesAPendingUpload(t *testing.T) {
 	assert.Equal(t, "mine", pending.Token)
 }
 
+// Two issues of one stale pending upload renew it once: the later issue finds a fresh window and
+// is handed the token the first stored, so the URL the first caller returned keeps working.
+func TestCreateTraceUploadRenewsAStaleUploadOnce(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	stale := time.Now().UTC().Add(-2 * TraceUploadWindow).Truncate(time.Second)
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "lf-p1-media", ProjectID: "p1", Source: TraceSourceLangfuse, Token: "expired", CreatedAt: stale}))
+
+	first := &TraceUpload{ID: "lf-p1-media", ProjectID: "p1", Source: TraceSourceLangfuse, Token: "first"}
+	second := &TraceUpload{ID: "lf-p1-media", ProjectID: "p1", Source: TraceSourceLangfuse, Token: "second"}
+	require.NoError(t, store.CreateTraceUpload(ctx, first))
+	require.NoError(t, store.CreateTraceUpload(ctx, second))
+	assert.Equal(t, "first", first.Token)
+	assert.Equal(t, "first", second.Token, "the later issue gets the token that holds")
+	stored, err := store.FindTraceUpload(ctx, "lf-p1-media")
+	require.NoError(t, err)
+	assert.Equal(t, "first", stored.Token)
+	assert.True(t, stored.CreatedAt.After(stale), "the window was renewed")
+}
+
 // TestTraceExperimentsAreRegisteredOnce pins experiments: registering one again keeps the first
 // row, and experiments are listed newest first for the projects asked for.
 func TestTraceExperimentsAreRegisteredOnce(t *testing.T) {

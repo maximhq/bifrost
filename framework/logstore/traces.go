@@ -1405,10 +1405,10 @@ func (s *RDBLogStore) DeleteTraceComment(ctx context.Context, projectID, id stri
 }
 
 // CreateTraceUpload records an upload an SDK is about to send. An upload issued again after its
-// window closed while it is still pending, for the same project, gets a fresh window and token, so
-// the new URL works. Any other stored upload with the id is kept as it is (one whose window is still
-// open, so the URL handed out first keeps working; a finished one; another project's), and upload is
-// filled with it, so the caller sees the project, status and token that hold.
+// window closed while still pending, for the same project, gets a fresh window and token, so the new
+// URL works. Any other stored upload with the id is kept as it is (finished, another project's, or
+// pending with its window still open, as after a concurrent renewal), and upload is filled with it, so
+// every caller sees the project, status and token that hold.
 func (s *RDBLogStore) CreateTraceUpload(ctx context.Context, upload *TraceUpload) error {
 	if upload.ID == "" {
 		return fmt.Errorf("trace upload has no id")
@@ -1420,6 +1420,7 @@ func (s *RDBLogStore) CreateTraceUpload(ctx context.Context, upload *TraceUpload
 		upload.Status = TraceUploadStatusPending
 	}
 	upload.SizeBytes = max(upload.SizeBytes, int64(len(upload.Data)))
+	staleBefore := upload.CreatedAt.Add(-TraceUploadWindow)
 	if s.replacesOnInsert() {
 		// ClickHouse has no conditional upsert: an insert replaces the row. The stored row is read
 		// first so a finished upload, or another project's, is not replaced. Two concurrent issues of
@@ -1428,8 +1429,7 @@ func (s *RDBLogStore) CreateTraceUpload(ctx context.Context, upload *TraceUpload
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
-		if stored != nil && (stored.Status != TraceUploadStatusPending || stored.ProjectID != upload.ProjectID ||
-			time.Since(stored.CreatedAt) < TraceUploadWindow) {
+		if stored != nil && (stored.Status != TraceUploadStatusPending || stored.ProjectID != upload.ProjectID || stored.CreatedAt.After(staleBefore)) {
 			*upload = *stored
 			return nil
 		}
@@ -1441,7 +1441,7 @@ func (s *RDBLogStore) CreateTraceUpload(ctx context.Context, upload *TraceUpload
 		Where: clause.Where{Exprs: []clause.Expression{
 			clause.Eq{Column: clause.Column{Table: "trace_uploads", Name: "status"}, Value: TraceUploadStatusPending},
 			clause.Eq{Column: clause.Column{Table: "trace_uploads", Name: "project_id"}, Value: upload.ProjectID},
-			clause.Lte{Column: clause.Column{Table: "trace_uploads", Name: "created_at"}, Value: time.Now().UTC().Add(-TraceUploadWindow)},
+			clause.Lte{Column: clause.Column{Table: "trace_uploads", Name: "created_at"}, Value: staleBefore},
 		}},
 	}).Create(upload)
 	if result.Error != nil {
