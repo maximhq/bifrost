@@ -5,6 +5,7 @@ package logging
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -96,6 +97,14 @@ func applyLargePayloadPreviewsToEntry(ctx *schemas.BifrostContext, entry *logsto
 	updateData := &UpdateLogData{}
 	applyLargePayloadPreviews(ctx, updateData)
 	shouldStoreRaw, _ := ctx.Value(schemas.BifrostContextKeyShouldStoreRawInLogs).(bool)
+	// raw_request_response_mode errors_only: a successful request stores no raw payload,
+	// including one captured because the request asked for it back.
+	if shouldStoreRaw && entry.Status == logStatusSuccess {
+		if errorsOnly, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawErrorsOnly).(bool); errorsOnly {
+			entry.RawRequest, entry.RawResponse = "", ""
+			shouldStoreRaw = false
+		}
+	}
 
 	if updateData.IsLargePayloadRequest {
 		entry.IsLargePayloadRequest = true
@@ -1307,6 +1316,7 @@ type InitialLogData struct {
 	UserAgent              string // Raw HTTP User-Agent of the calling client; mapped to a client app in the UI
 	App                    string // Backend-detected client app derived from UserAgent
 	ClientIP               string // Caller IP: leftmost X-Forwarded-For, else X-Real-IP, else the TCP peer
+	Safeguards             *logstore.LogSafeguards
 }
 
 // LogCallback is a function that gets called when a new log entry is created
@@ -1420,7 +1430,7 @@ type LoggerPlugin struct {
 	closed                    atomic.Bool                    // Set during cleanup to prevent sends on closed writeQueue
 	deferredUsageSem          chan struct{}                  // Limits concurrent deferred usage DB updates
 	deferredUsageWatchSem     chan struct{}                  // Caps goroutines parked on a deferred-usage channel (see scheduleDeferredUsageUpdate)
-	heldGuardrailRows         sync.Map                       // Maps log ID -> *writeQueueEntry held until its output-monitor guardrail result lands (see holdForDeferredGuardrail)
+	heldGuardrailRows         sync.Map                       // Maps log ID -> *writeQueueEntry held until its output-monitor guardrail result or safeguard verdicts land
 	droppedDeferredUsage      atomic.Int64                   // Deferred usage updates dropped because a semaphore was full
 	clusterNodeID             atomic.Value                   // Cluster node ID (string) for log attribution in clustered deployments
 	batchCtx                  context.Context                // Cancelled by Cleanup to stop the batchWriter goroutine before any further DB work
@@ -1428,6 +1438,7 @@ type LoggerPlugin struct {
 	batchSweeperCancel        context.CancelFunc             // Cancels the batch accounting sweeper, when enabled
 	videoSweeperCancel        context.CancelFunc             // Cancels the video accounting sweeper, when enabled
 	interactionSweeperCancel  context.CancelFunc             // Cancels the interaction accounting sweeper, when enabled
+	responseSweeperCancel     context.CancelFunc             // Cancels the background response accounting sweeper, when enabled
 	batchWriterDone           chan struct{}                  // Closed by batchWriter on exit; receiving from it transfers writeQueue ownership to Cleanup
 	recoveredBatch            []*writeQueueEntry             // batchWriter parks its in-memory batch here before exiting; safe to read after batchWriterDone closes (happens-before)
 	userAgentMappings         atomic.Value                   // []compiledUserAgentMapping, read from request hot paths
@@ -1805,6 +1816,9 @@ func (p *LoggerPlugin) StartBatchAccountingSweeper(fetcher jobaccounting.BatchRe
 	}
 	p.batchSweeperCancel = cancel
 	usageReporter := p.batchUsageReporter
+	// Counted under the lock: Cleanup sets closed and reaches wg.Wait() under the same
+	// lock, so the Add can never land behind the Wait.
+	p.wg.Add(1)
 	p.mu.Unlock()
 	claimedBy := p.batchRunnerID("batch-sweeper")
 	sweeper := jobaccounting.NewBatchSweeper(p.batchStore, p.store, p.pricingManager, fetcher, p, usageReporter, jobaccounting.SweeperConfig{
@@ -1813,7 +1827,6 @@ func (p *LoggerPlugin) StartBatchAccountingSweeper(fetcher jobaccounting.BatchRe
 		Leases:    leases,
 		Logger:    p.logger,
 	})
-	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
 		sweeper.Run(ctx)
@@ -1849,6 +1862,9 @@ func (p *LoggerPlugin) StartVideoAccountingSweeper(retriever jobaccounting.Video
 	}
 	p.videoSweeperCancel = cancel
 	usageReporter := p.batchUsageReporter
+	// Counted under the lock: Cleanup sets closed and reaches wg.Wait() under the same
+	// lock, so the Add can never land behind the Wait.
+	p.wg.Add(1)
 	p.mu.Unlock()
 	sweeper := jobaccounting.NewVideoSweeper(p.batchStore, p.store, p.pricingManager, retriever, p, usageReporter, jobaccounting.SweeperConfig{
 		Interval:  interval,
@@ -1856,7 +1872,6 @@ func (p *LoggerPlugin) StartVideoAccountingSweeper(retriever jobaccounting.Video
 		Leases:    leases,
 		Logger:    p.logger,
 	})
-	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
 		sweeper.Run(ctx)
@@ -1891,6 +1906,9 @@ func (p *LoggerPlugin) StartInteractionAccountingSweeper(poller jobaccounting.In
 	}
 	p.interactionSweeperCancel = cancel
 	usageReporter := p.batchUsageReporter
+	// Counted under the lock: Cleanup sets closed and reaches wg.Wait() under the same
+	// lock, so the Add can never land behind the Wait.
+	p.wg.Add(1)
 	p.mu.Unlock()
 	sweeper := jobaccounting.NewInteractionSweeper(p.batchStore, p.store, p.pricingManager, poller, p, usageReporter, jobaccounting.SweeperConfig{
 		Interval:  interval,
@@ -1898,7 +1916,50 @@ func (p *LoggerPlugin) StartInteractionAccountingSweeper(poller jobaccounting.In
 		Leases:    leases,
 		Logger:    p.logger,
 	})
+	go func() {
+		defer p.wg.Done()
+		sweeper.Run(ctx)
+	}()
+	return cancel
+}
+
+// StartResponseAccountingSweeper runs the background response sweeper, which settles the responses
+// no client polled to the end. It is its own sweeper for the same reason the other kinds are: it
+// reads through its own client, and each kind's rows are only ever handed to its own settler.
+func (p *LoggerPlugin) StartResponseAccountingSweeper(poller jobaccounting.ResponsePoller, interval time.Duration, leases *livestore.Table[string, jobaccounting.PollLease]) context.CancelFunc {
+	if poller == nil || p.store == nil || p.batchStore == nil || p.pricingManager == nil {
+		if p.logger != nil {
+			p.logger.Warn("response accounting sweeper not started: missing poller, store, job store, or pricing manager")
+		}
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(p.ctx)
+	p.mu.Lock()
+	// Same shutdown race as the batch sweeper: Cleanup sets closed and cancels under
+	// this lock before reaching wg.Wait().
+	if p.closed.Load() {
+		p.mu.Unlock()
+		cancel()
+		if p.logger != nil {
+			p.logger.Warn("response accounting sweeper not started: logging plugin is shutting down")
+		}
+		return func() {}
+	}
+	if p.responseSweeperCancel != nil {
+		p.responseSweeperCancel()
+	}
+	p.responseSweeperCancel = cancel
+	usageReporter := p.batchUsageReporter
+	// Counted under the lock: Cleanup sets closed and reaches wg.Wait() under the same
+	// lock, so the Add can never land behind the Wait.
 	p.wg.Add(1)
+	p.mu.Unlock()
+	sweeper := jobaccounting.NewResponseSweeper(p.batchStore, p.store, p.pricingManager, poller, p, usageReporter, jobaccounting.SweeperConfig{
+		Interval:  interval,
+		ClaimedBy: p.batchRunnerID("response-sweeper"),
+		Leases:    leases,
+		Logger:    p.logger,
+	})
 	go func() {
 		defer p.wg.Done()
 		sweeper.Run(ctx)
@@ -2150,6 +2211,12 @@ func (p *LoggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	// Capture configured logging headers and x-bf-lh-* headers into metadata first
 	initialData.Metadata = mergeVirtualKeyMetadata(mergeRealtimeMetadata(p.captureLoggingHeaders(ctx), ctx), ctx)
 
+	if req.ResponsesRequest != nil && req.ResponsesRequest.GatewaySafeguardReview {
+		initialData.Safeguards = &logstore.LogSafeguards{Requested: true, Await: req.ResponsesRequest.GatewaySafeguardLog}
+	}
+	if stage := req.SafeguardStage(); stage != 0 {
+		initialData.Safeguards = &logstore.LogSafeguards{Stage: stage}
+	}
 	// System entries are set after so they take precedence over dynamic header values
 	if isAsync, ok := ctx.Value(schemas.BifrostIsAsyncRequest).(bool); ok && isAsync {
 		if initialData.Metadata == nil {
@@ -2584,6 +2651,19 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	}
 	applyGrantAttribution(ctx, entry)
 	entry.MetadataParsed = pending.InitialData.Metadata
+	if pending.InitialData.Safeguards != nil {
+		safeguards := *pending.InitialData.Safeguards
+		if bifrostErr != nil {
+			safeguards.Await = nil // A failed response has no tool calls to wait on.
+		}
+		entry.SafeguardsParsed = &safeguards
+	}
+	if outcomes, available := nativeSafeguardOutcomes(result); outcomes != nil {
+		entry.SafeguardsParsed = addSafeguardOutcomes(entry.SafeguardsParsed, outcomes)
+		if !available {
+			entry.SafeguardsParsed.Outcome = "unavailable"
+		}
+	}
 	entry.MetadataParsed = mergeRealtimeMetadata(entry.MetadataParsed, ctx)
 	entry.MetadataParsed = mergeLoadBalancerMetadata(entry.MetadataParsed, ctx)
 	// Merged again here, not only in PreLLMHook: on the passthrough path governance stamps the key
@@ -2748,6 +2828,13 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			result.ResponsesStreamResponse.Response != nil && result.ResponsesStreamResponse.Response.ProviderJob != nil {
 			p.handleInteractionJob(ctx, entry, result)
 		}
+		// A streamed retrieve ends on the event that carries the stored response as it now stands.
+		// A response that carries a ProviderJob is an Interactions run, settled above.
+		if bifrostErr == nil && isFinalChunk && requestType == schemas.ResponsesRetrieveStreamRequest &&
+			result != nil && result.ResponsesStreamResponse != nil &&
+			(result.ResponsesStreamResponse.Response == nil || result.ResponsesStreamResponse.Response.ProviderJob == nil) {
+			p.handleResponseJob(ctx, entry, requestType, result.ResponsesStreamResponse.Response)
+		}
 		applyLargePayloadPreviewsToEntry(ctx, entry, contentLoggingEnabled)
 		if tracer != nil && traceID != "" {
 			tracer.CleanupStreamAccumulator(traceID)
@@ -2843,6 +2930,11 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		(result.PassthroughResponse != nil && result.PassthroughResponse.ProviderJob != nil ||
 			result.ResponsesResponse != nil && result.ResponsesResponse.ProviderJob != nil) {
 		p.handleInteractionJob(ctx, entry, result)
+	}
+	// A response that carries a ProviderJob is an Interactions run, settled as an interaction above.
+	if bifrostErr == nil && result != nil && result.ResponsesResponse != nil && result.ResponsesResponse.ProviderJob == nil &&
+		isResponseJobRequestType(requestType) {
+		p.handleResponseJob(ctx, entry, requestType, result.ResponsesResponse)
 	}
 
 	// Pre-apply denormalized fields for WebSocket callback enrichment
@@ -2946,6 +3038,10 @@ func (p *LoggerPlugin) Cleanup() error {
 		if p.interactionSweeperCancel != nil {
 			p.interactionSweeperCancel()
 			p.interactionSweeperCancel = nil
+		}
+		if p.responseSweeperCancel != nil {
+			p.responseSweeperCancel()
+			p.responseSweeperCancel = nil
 		}
 		p.mu.Unlock()
 		// After closed is set, so no new row can be held behind this pass, and
@@ -4217,4 +4313,74 @@ func largePayloadRequestThreshold(ctx *schemas.BifrostContext) int64 {
 	}
 	reqThreshold, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadRequestThreshold).(int64)
 	return reqThreshold
+}
+
+// nativeSafeguardOutcome records only the verdict category, including when content logging is disabled.
+func nativeSafeguardOutcomes(result *schemas.BifrostResponse) (map[string]string, bool) {
+	if result == nil {
+		return nil, false
+	}
+	var raw json.RawMessage
+	if r := result.ResponsesResponse; r != nil {
+		raw = r.SafeguardResults
+	}
+	if r := result.ResponsesStreamResponse; r != nil {
+		raw = r.SafeguardResults
+		if len(raw) == 0 && r.Response != nil {
+			raw = r.Response.SafeguardResults
+		}
+	}
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var checks []struct {
+		Type   string
+		Status struct {
+			Type     string
+			ToolUses map[string]struct{ Type, Outcome string } `json:"tool_uses"`
+		}
+	}
+	if json.Unmarshal(raw, &checks) != nil {
+		return nil, false
+	}
+	for _, check := range checks {
+		if check.Type == "dangerous_tool_use" {
+			out := make(map[string]string, len(check.Status.ToolUses))
+			for id, v := range check.Status.ToolUses {
+				category := v.Outcome
+				if category == "" {
+					category = v.Type
+				}
+				switch category {
+				case "flagged", "not_flagged":
+					out[id] = category
+				default:
+					out[id] = "unavailable"
+				}
+			}
+			return out, check.Status.Type == "available"
+		}
+	}
+	return nil, false
+}
+func addSafeguardOutcomes(safeguards *logstore.LogSafeguards, outcomes map[string]string) *logstore.LogSafeguards {
+	if safeguards == nil {
+		safeguards = &logstore.LogSafeguards{}
+	}
+	safeguards.ToolUses = outcomes
+	if len(outcomes) == 0 {
+		return safeguards
+	}
+	overall := "not_flagged"
+	for _, v := range outcomes {
+		if v == "flagged" {
+			overall = v
+			break
+		}
+		if v != "not_flagged" {
+			overall = "unavailable"
+		}
+	}
+	safeguards.Outcome = overall
+	return safeguards
 }

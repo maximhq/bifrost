@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -75,7 +76,11 @@ func (s *Server) ServeSSE(w http.ResponseWriter, r *http.Request) {
 	// routes to it. A bare relative reference would not do: it replaces the
 	// last path segment rather than extending it, so "message" against
 	// /s/alpha/sse resolves to /s/alpha/message.
-	fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", r.URL.Path+"/message?session="+sess.ID)
+	endpoint := r.URL.Path + "/message?session=" + sess.ID
+	if a := s.auth.get(); a.SigV4 != nil && a.SigV4.SSEEndpointBase != "" {
+		endpoint = strings.TrimSuffix(a.SigV4.SSEEndpointBase, "/") + endpoint
+	}
+	fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", endpoint)
 	flusher.Flush()
 
 	keepAlive := time.NewTicker(sseKeepAlive)
