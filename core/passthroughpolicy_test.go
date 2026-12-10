@@ -968,7 +968,7 @@ func TestPassthroughVirtualKeyDefaultCoversEveryProviderFamily(t *testing.T) {
 			{provider: schemas.Bedrock, method: http.MethodPost, path: "/agents/AGENT1/agentAliases/ALIAS1/sessions/s1/text", wantProviderError: "bedrock InvokeAgent cannot be called with a Bedrock API key"},
 			{provider: schemas.Bedrock, method: http.MethodPost, path: "/knowledgebases/KB1/retrieve", wantProviderError: "bedrock Retrieve cannot be called with a Bedrock API key"},
 			{provider: schemas.Bedrock, method: http.MethodPost, path: "/guardrail/GR1/version/1/apply", wantHit: "POST /guardrail/GR1/version/1/apply"},
-			{provider: schemas.Bedrock, method: http.MethodGet, path: "/agents", wantProviderError: "bedrock passthrough only forwards POST InvokeAgent, Retrieve and ApplyGuardrail requests"},
+			{provider: schemas.Bedrock, method: http.MethodGet, path: "/agents", wantProviderError: "bedrock passthrough only forwards POST InvokeAgent, Retrieve and ApplyGuardrail, and GET ListInferenceProfiles, GetInferenceProfile, ListFoundationModels and GetFoundationModel requests"},
 			{provider: schemas.SageMaker, method: http.MethodPost, path: "/endpoints/ep1/invocations", wantProviderError: "sagemaker passthrough needs AWS credentials"},
 			{provider: schemas.SageMaker, method: http.MethodPost, path: "/endpoints/ep1/invocations-response-stream", wantProviderError: "sagemaker passthrough needs AWS credentials"},
 		} {
