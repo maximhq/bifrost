@@ -4,8 +4,9 @@ Bifrost has been installed!
 
 {{- $route := .Values.httpRoute | default dict }}
 {{- $isLegacy := true }}
+{{- $anyNamedEnabled := false }}
 {{- range $k, $v := .Values.ingress }}
-{{- if and (kindIs "map" $v) (hasKey $v "enabled") }}{{- $isLegacy = false }}{{- end }}
+{{- if and (kindIs "map" $v) (hasKey $v "enabled") }}{{- $isLegacy = false }}{{- if $v.enabled }}{{- $anyNamedEnabled = true }}{{- end }}{{- end }}
 {{- end }}
 {{- if and .Values.ingress $isLegacy .Values.ingress.enabled }}
 
@@ -14,7 +15,7 @@ Bifrost has been installed!
    http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}{{ $basePath }}
 {{- end }}
 
-{{- else if and .Values.ingress (not $isLegacy) }}
+{{- else if and .Values.ingress (not $isLegacy) $anyNamedEnabled }}
 
 1. Access Bifrost at:
 {{- range (keys .Values.ingress | sortAlpha) }}

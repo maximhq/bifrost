@@ -1905,16 +1905,16 @@ assert rule["filters"][0]["type"] == "RequestRedirect", rule
 assert "backendRefs" not in rule, rule' \
   -f "$VALUES_DIR/httproute-redirect.yaml"
 
-expect_render_failure "httpRoute: parentRefs need a name" "httpRoute.parentRefs.0: name is required" \
+expect_render_failure "httpRoute: parentRefs need a name" "at '/httpRoute/parentRefs/0': missing property 'name'" \
   --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].namespace=gateway-system'
 
-expect_render_failure "httpRoute: enabled needs a parentRef" "httpRoute: parentRefs is required" \
+expect_render_failure "httpRoute: enabled needs a parentRef" "at '/httpRoute': missing property 'parentRefs'" \
   --set httpRoute.enabled=true --set 'httpRoute.hostnames[0]=bifrost.example.com'
 
-expect_render_failure "httpRoute: enabled refuses an empty parentRefs list" "httpRoute.parentRefs: Array must have at least 1 items" \
+expect_render_failure "httpRoute: enabled refuses an empty parentRefs list" "at '/httpRoute/parentRefs': minItems: got 0, want 1" \
   --set httpRoute.enabled=true --set-json 'httpRoute.parentRefs=[]'
 
-expect_render_failure "httpRoute: unsupported rule keys are refused, not dropped" "Additional property backendRefs is not allowed" \
+expect_render_failure "httpRoute: unsupported rule keys are refused, not dropped" "additional properties 'backendRefs' not allowed" \
   --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' --set 'httpRoute.rules[0].backendRefs[0].name=other'
 
 check_httproute "httpRoute: user labels override chart labels without duplicates; rule name kept" \
@@ -1976,6 +1976,13 @@ check_notes "httpRoute: NOTES list wildcard hostnames with how to reach them" \
 check_notes "httpRoute: NOTES point to the Gateway address without hostnames" \
   "No hostname is set: use the Gateway's address." \
   --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw'
+
+check_notes "httpRoute: NOTES show the HTTPRoute when every named ingress is disabled" \
+  'Bifrost is exposed by an HTTPRoute
+bifrost.example.com' \
+  --set-json 'ingress={"public":{"enabled":false,"hosts":[{"host":"public.example.com"}]}}' \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' \
+  --set 'httpRoute.hostnames[0]=bifrost.example.com'
 
 # Cleanup
 rm -f /tmp/helm-template-output.yaml
