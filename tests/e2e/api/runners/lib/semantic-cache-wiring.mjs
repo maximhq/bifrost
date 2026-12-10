@@ -334,6 +334,15 @@ export function scwLib(pm) {
     } else {
       check(matching.length > 0, "expected a " + spec.plugin + " " + (spec.level || "") + " entry containing " + show(spec.includes) + ", plugin_logs " + show(raw));
     }
+    // excludes: no entry of the plugin at the level carries any of these texts.
+    var excludes = spec.excludes || [];
+    for (var j = 0; j < entries.length; j++) {
+      var entry = entries[j] || {};
+      if (spec.level && entry.level !== spec.level) continue;
+      for (var k = 0; k < excludes.length; k++) {
+        check(String(entry.message || "").indexOf(excludes[k]) < 0, "expected no " + spec.plugin + " " + (spec.level || "") + " entry containing " + show(excludes[k]) + ", got " + show(entry.message));
+      }
+    }
   }
 
   function checkIds(json, spec) {

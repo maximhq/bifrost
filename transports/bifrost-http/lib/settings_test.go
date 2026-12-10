@@ -203,3 +203,22 @@ func BenchmarkSettingsRead(b *testing.B) {
 		})
 	}
 }
+
+// TestFrameworkSettingsCarryThePublicOnlyMarks checks that the framework settings carry each
+// catalog URL's public-only mark from the record, so the sync fetches an API-saved URL under the
+// public-address rule it was accepted under. A mark holds only while its URL comes from the
+// record: a source the record leaves unset reads the built-in default, which is never public-only.
+func TestFrameworkSettingsCarryThePublicOnlyMarks(t *testing.T) {
+	saved := "https://catalog.example.com/datasheet.json"
+	c := settingsStore(t, &bootConfig{framework: &configstoreTables.TableFrameworkConfig{
+		PricingURL: &saved, PricingURLPublicOnly: true,
+		ModelParametersURL: &saved, ModelParametersURLPublicOnly: false,
+		MCPLibraryURLPublicOnly: true,
+	}})
+
+	pricing := c.FrameworkSettings().Pricing
+	assert.True(t, pricing.PricingURLPublicOnly, "an API-saved URL keeps its mark")
+	assert.False(t, pricing.ModelParametersURLPublicOnly, "an unmarked URL stays unmarked")
+	assert.Equal(t, modelcatalog.DefaultMCPLibraryURL, *pricing.MCPLibraryURL)
+	assert.False(t, pricing.MCPLibraryURLPublicOnly, "the built-in default is never public-only")
+}

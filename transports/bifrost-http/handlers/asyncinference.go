@@ -565,12 +565,9 @@ func AsyncJobAdmission(config *lib.Config) logstore.AsyncJobAdmission {
 		if config == nil {
 			return nil
 		}
-		// A config save replaces ClientConfig under this lock. It is released before
-		// the credential check, which reads only the request context.
-		config.Mu.RLock()
-		enforceAuth := config.ClientConfig != nil && config.ClientConfig.EnforceAuthOnInference
-		config.Mu.RUnlock()
-		if !enforceAuth {
+		// The client settings record is read on every submit, so a saved change
+		// applies to the next job without a restart.
+		if !config.ClientSettings().EnforceAuthOnInference {
 			return nil
 		}
 		if governance.PresentedAnyCredential(ctx) {
