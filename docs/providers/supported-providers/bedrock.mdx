@@ -1735,7 +1735,7 @@ Supported image variation models: **Titan Image Generator v1**, **Titan Image Ge
 | `Stopped` | `Cancelled` |
 | `Expired` | `Expired` |
 
-A `PartiallyCompleted` job has output for the records it ran. Its records the job never reached are counted in `request_counts.failed`, so `completed + failed` equals `total`.
+A `PartiallyCompleted` job has output for the records it ran. When you retrieve a batch, `request_counts` is read from the job's output manifest; for a `PartiallyCompleted` job the records it never reached are counted in `request_counts.failed`, so `completed + failed` equals `total`. If the manifest cannot be read, the counts are left at zero. Listing batches does not return request counts.
 
 **Note**: RFC3339Nano timestamps converted to Unix timestamps, multi-key retry supported
 
