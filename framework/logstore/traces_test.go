@@ -1407,6 +1407,13 @@ func TestSearchTracesFiltersSortsAndPages(t *testing.T) {
 		"like escape": {TraceFilters{Search: "%"}, nil},
 		"time range":  {TraceFilters{StartTime: new(base.Add(30 * time.Minute)), EndTime: new(base.Add(90 * time.Minute))}, []string{"t2"}},
 		"min tokens":  {TraceFilters{MinTokens: new(200)}, []string{"t2"}},
+		"span model":  {TraceFilters{Models: []string{"house-model"}}, []string{"t3"}},
+		"span kind":   {TraceFilters{Kinds: []string{TraceSpanKindLLM}, ProjectIDs: []string{"p2"}}, []string{"t3"}},
+		"absent kind": {TraceFilters{Kinds: []string{TraceSpanKindRetriever}, ProjectIDs: []string{"p2"}}, nil},
+		// Kind and model are matched on the same span, as the spans view matches them: no task
+		// span runs house-model, so t3 is not a match although it has both on different spans.
+		"kind and model on different spans": {TraceFilters{Kinds: []string{TraceSpanKindTask}, Models: []string{"house-model"}}, nil},
+		"kind and model on one span":        {TraceFilters{Kinds: []string{TraceSpanKindLLM}, Models: []string{"house-model"}}, []string{"t3"}},
 	} {
 		result, err := store.SearchTraces(ctx, tc.filters, PaginationOptions{})
 		require.NoError(t, err, name)

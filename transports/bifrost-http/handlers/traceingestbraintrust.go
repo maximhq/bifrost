@@ -65,7 +65,7 @@ func init() {
 }
 
 func (h *TraceIngestHandler) braintrustPrincipal(ctx *fasthttp.RequestCtx) (*traceingest.Principal, bool) {
-	return h.authenticate(ctx, bearerCredential(string(ctx.Request.Header.Peek("Authorization"))))
+	return h.authenticate(ctx)
 }
 
 // braintrustLogin answers the SDK's login. org_info.api_url is where the SDK sends everything
@@ -279,7 +279,7 @@ func (h *TraceIngestHandler) braintrustLogs3(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	// Dataset records go to their evals dataset. The rest of the flush is spans.
-	if _, err := h.addBraintrustDatasetRows(storeCtx, principal, rows); err != nil {
+	if _, err := h.addBraintrustDatasetRows(storeCtx, ctx, principal, rows); err != nil {
 		h.fail(ctx, err)
 		return
 	}

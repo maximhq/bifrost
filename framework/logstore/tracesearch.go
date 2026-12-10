@@ -275,6 +275,27 @@ func (s *RDBLogStore) applyTraceFilters(query *gorm.DB, filters TraceFilters) *g
 	if len(filters.Environments) > 0 {
 		query = query.Where("environment IN ?", filters.Environments)
 	}
+	// Kind and model live on spans: a trace matches when one of its spans matches both, as the
+	// spans view matches them. A row-value IN works the same on Postgres, SQLite and ClickHouse,
+	// which has no correlated subqueries. The subquery repeats the project filter so it reads only
+	// the selected projects' spans.
+	if len(filters.Kinds) > 0 || len(filters.Models) > 0 {
+		var conditions []string
+		var args []any
+		if len(filters.ProjectIDs) > 0 {
+			conditions = append(conditions, "project_id IN ?")
+			args = append(args, filters.ProjectIDs)
+		}
+		if len(filters.Kinds) > 0 {
+			conditions = append(conditions, "kind IN ?")
+			args = append(args, filters.Kinds)
+		}
+		if len(filters.Models) > 0 {
+			conditions = append(conditions, "model IN ?")
+			args = append(args, filters.Models)
+		}
+		query = query.Where("(project_id, trace_id) IN (SELECT project_id, trace_id FROM trace_spans WHERE "+strings.Join(conditions, " AND ")+")", args...)
+	}
 	for _, tag := range filters.Tags {
 		query = s.traceTagMatch(query, tag)
 	}
