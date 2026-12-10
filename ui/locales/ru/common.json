@@ -308,6 +308,31 @@
 		"stopJob": "Остановить задачу",
 		"keep": "Оставить"
 	},
+	"listSort": {
+		"sortBy": "Сортировать по",
+		"usedDesc": "% использования, по убыванию",
+		"usedAsc": "% использования, по возрастанию",
+		"usedTag": "% использования",
+		"spentDesc": "Потрачено, по убыванию",
+		"spentAsc": "Потрачено, по возрастанию",
+		"spentTag": "потрачено",
+		"limitDesc": "Лимит бюджета, по убыванию",
+		"limitAsc": "Лимит бюджета, по возрастанию",
+		"limitTag": "лимит",
+		"tokensDesc": "Использовано токенов, по убыванию",
+		"tokensAsc": "Использовано токенов, по возрастанию",
+		"tokensTag": "токены",
+		"requestsDesc": "Использовано запросов, по убыванию",
+		"requestsAsc": "Использовано запросов, по возрастанию",
+		"requestsTag": "запросы",
+		"tokenLimitDesc": "Лимит токенов, по убыванию",
+		"tokenLimitAsc": "Лимит токенов, по возрастанию",
+		"tokenLimitTag": "лимит токенов",
+		"requestLimitDesc": "Лимит запросов, по убыванию",
+		"requestLimitAsc": "Лимит запросов, по возрастанию",
+		"requestLimitTag": "лимит запросов",
+		"clear": "Сбросить сортировку"
+	},
 	"tableColumns": {
 		"configAria": "Настройка столбцов",
 		"toggle": "Показать или скрыть столбцы",
@@ -518,6 +543,8 @@
 		"enterTheSetupTokenConfiguredForThisBifrostInstance": "Введите токен настройки, заданный для этого экземпляра Bifrost",
 		"giveTheFeedAName": "Укажите название ленты",
 		"nameMustBe120CharactersOrFewer": "Название должно содержать не более 120 символов",
+		"descriptionMustBe200CharactersOrFewer": "Описание должно содержать не более 200 символов",
+		"descriptionMustBeASingleLine": "Описание должно быть одной строкой без табуляций и других управляющих символов",
 		"enterTheFeedUrl": "Введите URL ленты",
 		"urlIsTooLong": "URL слишком длинный",
 		"urlMustStartWithHttpOrHttps": "URL должен начинаться с http:// или https://",
@@ -702,6 +729,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "Ошибка сети: не удаётся подключиться к серверу",
+		"savedNotApplied": "Изменение сохранено, но этот сервер ещё не загрузил его. Оно вступит в силу, когда сервер его загрузит, или после перезапуска сервера.",
 		"unexpected": "Произошла непредвиденная ошибка",
 		"requestTimeout": "Время ожидания запроса истекло",
 		"network": "Ошибка сети"

@@ -761,7 +761,11 @@ func newBifrostMCPTestEndpoint(t *testing.T, root fasthttp.RequestHandler) *Bifr
 	if _, err := m.Server(context.Background()); err != nil {
 		t.Fatalf("loading spec: %v", err)
 	}
-	return NewBifrostMCPHandler(m)
+	h, err := NewBifrostMCPHandler(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
 }
 
 // postBifrostMCP sends one JSON-RPC message to /v1/mcp and returns the
@@ -929,7 +933,10 @@ func TestBifrostMCPEndpoint_Routes(t *testing.T) {
 
 func TestBifrostMCPEndpoint_UnavailableUntilLoaded(t *testing.T) {
 	SetLogger(&mockLogger{})
-	h := NewBifrostMCPHandler(NewBifrostMCP(BifrostMCPOptions{}))
+	h, err := NewBifrostMCPHandler(NewBifrostMCP(BifrostMCPOptions{}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	status, resp := postBifrostMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, nil)
 	if status != fasthttp.StatusServiceUnavailable {
 		t.Errorf("status %d, %v; want 503", status, resp)
@@ -1007,7 +1014,11 @@ func TestBifrostMCPRequiresBifrostURL(t *testing.T) {
 		t.Errorf("the spec was fetched with no base URL to serve it: %v", fetched)
 	}
 	r := router.New()
-	NewBifrostMCPHandler(m).RegisterRoutes(r)
+	h, err := NewBifrostMCPHandler(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.RegisterRoutes(r)
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodPost)
 	req.SetRequestURI("/v1/mcp")
@@ -1041,7 +1052,11 @@ func TestBifrostMCPEndpoint_BifrostURLSetsHostAndScheme(t *testing.T) {
 	if _, err := m.Server(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	status, resp := postBifrostMCP(t, NewBifrostMCPHandler(m), callBifrostMCPTool("getVersion"), func(ctx *fasthttp.RequestCtx) {
+	h, err := NewBifrostMCPHandler(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, resp := postBifrostMCP(t, h, callBifrostMCPTool("getVersion"), func(ctx *fasthttp.RequestCtx) {
 		ctx.Request.Header.Set("Authorization", "Bearer bfst-test")
 		ctx.Request.Header.SetHost("spoofed.example")
 		ctx.Request.Header.Set("X-Forwarded-Proto", "http")
@@ -1262,7 +1277,10 @@ func BenchmarkBifrostMCPToolCall(b *testing.B) {
 	if _, err := m.Server(context.Background()); err != nil {
 		b.Fatal(err)
 	}
-	h := NewBifrostMCPHandler(m)
+	h, err := NewBifrostMCPHandler(m)
+	if err != nil {
+		b.Fatal(err)
+	}
 	body := []byte(callBifrostMCPTool("getVersion"))
 	b.ReportAllocs()
 	for b.Loop() {
@@ -1490,7 +1508,10 @@ func TestBifrostMCPToolsListAsksToolAccess(t *testing.T) {
 	if _, err := m.Server(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	h := NewBifrostMCPHandler(m)
+	h, err := NewBifrostMCPHandler(m)
+	if err != nil {
+		t.Fatal(err)
+	}
 	viewer := func(ctx *fasthttp.RequestCtx) { ctx.SetUserValue("test-role", "viewer") }
 
 	names := toolsListNames(t, h, viewer)

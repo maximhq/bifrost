@@ -720,3 +720,251 @@ func TestTableWritesReadTheClockOnlyWhenTheyNeedIt(t *testing.T) {
 	plain.OnDelete(func(string, int64) {})
 	count("Delete with a delete observer", 1, func() { plain.Delete("b") })
 }
+
+// labelsOfValue files an entry under each comma-separated label its value names.
+func labelsOfValue(_ string, v string) []string {
+	if v == "" {
+		return nil
+	}
+	return strings.Split(v, ",")
+}
+
+// labeledKeys lists the keys tb's label index files under label, sorted.
+func labeledKeys[V any](tb *Table[string, V], label string) []string {
+	var keys []string
+	for i := range tb.shards {
+		sh := &tb.shards[i]
+		sh.mu.RLock()
+		for k := range sh.labeled[label] {
+			keys = append(keys, k)
+		}
+		sh.mu.RUnlock()
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// indexedLabels counts the labels tb's label index files anything under.
+func indexedLabels(tb *Table[string, string]) int {
+	n := 0
+	for i := range tb.shards {
+		sh := &tb.shards[i]
+		sh.mu.RLock()
+		n += len(sh.labeled)
+		sh.mu.RUnlock()
+	}
+	return n
+}
+
+// TestDeleteByLabelDropsTheEntriesFiledUnderOneLabel checks that DeleteByLabel removes every entry
+// filed under the label, expired ones included, and nothing else; that the delete observer hears each
+// removed key; that an entry rewritten with another label leaves the old one; and that every other
+// way out of the table (Delete, GetAndDelete, DeleteIfNewer, the sweep, Flush) leaves the index.
+func TestDeleteByLabelDropsTheEntriesFiledUnderOneLabel(t *testing.T) {
+	clock := setClock(t, time.Unix(1_000_000, 0))
+	s := newStore()
+	defer s.Close()
+	tb, err := s.NewTable[string, string](context.Background(), "labeled", WithLabels(labelsOfValue), WithWriteTimes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deleted []string
+	tb.OnDelete(func(k string, _ int64) { deleted = append(deleted, k) })
+
+	tb.Put("tok-1", "alice")
+	tb.PutWithTTL("tok-2", "alice,team", time.Second)
+	tb.Put("tok-3", "bob")
+	tb.Put("tok-4", "bob")
+	tb.Put("tok-4", "alice") // rewritten with another label
+	*clock = clock.Add(time.Minute)
+
+	if got := labeledKeys(tb, "bob"); !slices.Equal(got, []string{"tok-3"}) {
+		t.Fatalf("bob holds %v, want only tok-3: a rewrite moves the key to its new labels", got)
+	}
+	if n := tb.DeleteByLabel("alice"); n != 3 {
+		t.Fatalf("DeleteByLabel(alice) removed %d entries, want 3 (tok-2 expired, still removed)", n)
+	}
+	slices.Sort(deleted)
+	if !slices.Equal(deleted, []string{"tok-1", "tok-2", "tok-4"}) {
+		t.Fatalf("the delete observer heard %v", deleted)
+	}
+	if _, ok := tb.Get("tok-3"); !ok {
+		t.Fatal("an entry under another label must stay")
+	}
+	if got := labeledKeys(tb, "team"); len(got) != 0 {
+		t.Fatalf("a removed entry stays filed under its other label: %v", got)
+	}
+	if n := tb.DeleteByLabel("alice"); n != 0 {
+		t.Fatalf("a second DeleteByLabel removed %d entries", n)
+	}
+
+	tb.Put("tok-5", "carol")
+	tb.Put("tok-6", "carol")
+	tb.Put("tok-7", "carol")
+	tb.PutWithTTL("tok-8", "carol", time.Second)
+	tb.Delete("tok-3")
+	tb.Delete("tok-5")
+	tb.GetAndDelete("tok-6")
+	tb.DeleteIfNewer("tok-7", clock.UnixNano())
+	*clock = clock.Add(time.Minute)
+	tb.sweep(now().UnixNano())
+	if n := indexedLabels(tb); n != 0 {
+		t.Fatalf("the index holds %d labels after every entry left the table", n)
+	}
+	tb.Put("tok-9", "dave")
+	tb.Flush()
+	if n := indexedLabels(tb); n != 0 {
+		t.Fatalf("the index holds %d labels after Flush", n)
+	}
+}
+
+// TestStoreDeleteByLabelReachesEveryLabeledTable checks that Store.DeleteByLabel clears the entries
+// filed under the label from every table created WithLabels, whatever their key and value types, and
+// from every cache created WithCacheLabels, counting a cache's entry once; and that a table without
+// TestDeleteByLabelStampsEachShardsDeletesAfterItsWrites checks that a label delete reports each
+// shard's deletes at a time taken under that shard's lock, so a write the delete observer makes into a
+// shard not yet visited is removed at a time after it, and a follower applying writes and deletes
+// by time drops it too.
+func TestDeleteByLabelStampsEachShardsDeletesAfterItsWrites(t *testing.T) {
+	clock := setClock(t, time.Unix(1_000_000, 0))
+	s := newStore()
+	defer s.Close()
+	tb, err := s.NewTable[string, string](context.Background(), "labeled", WithLabels(labelsOfValue), WithWriteTimes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	shardOf := func(k string) int {
+		for i := range tb.shards {
+			if &tb.shards[i] == tb.shard(k) {
+				return i
+			}
+		}
+		return -1
+	}
+	first, later := "", ""
+	for i := 0; first == "" || later == ""; i++ {
+		switch k := fmt.Sprintf("k%d", i); {
+		case first == "" && shardOf(k) == 0:
+			first = k
+		case later == "" && shardOf(k) > 0:
+			later = k
+		}
+	}
+	written := map[string]int64{}
+	tb.OnSet(func(k string, _ string, writtenAt, _ int64) { written[k] = writtenAt })
+	deletedAt := map[string]int64{}
+	tb.OnDelete(func(k string, at int64) {
+		deletedAt[k] = at
+		if k == first {
+			*clock = clock.Add(time.Second)
+			tb.Put(later, "alice")
+		}
+	})
+	tb.Put(first, "alice")
+
+	if n := tb.DeleteByLabel("alice"); n != 2 {
+		t.Fatalf("DeleteByLabel removed %d entries, want 2: the one written during it included", n)
+	}
+	if deletedAt[later] < written[later] {
+		t.Fatalf("%s was deleted at %d, before its write at %d: a follower would keep it", later, deletedAt[later], written[later])
+	}
+}
+
+// WithLabels keeps its entries.
+func TestStoreDeleteByLabelReachesEveryLabeledTable(t *testing.T) {
+	s := newStore()
+	defer s.Close()
+	ctx := context.Background()
+	tokens, err := s.NewTable[string, string](ctx, "tokens", WithLabels(labelsOfValue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type grant struct{ user string }
+	grants, err := s.NewTable[int, grant](ctx, "grants", WithLabels(func(_ int, g grant) []string { return []string{g.user} }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := s.NewTable[string, string](ctx, "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := s.NewCache[string](ctx, "sessions", WithCacheLabels(labelsOfValue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	memo, err := s.NewCache[string](ctx, "memo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens.Put("tok-1", "alice")
+	grants.Put(7, grant{user: "alice"})
+	grants.Put(8, grant{user: "bob"})
+	plain.Put("alice", "alice")
+	if _, err := sessions.Fill(ctx, "sess-1", func() (string, string, error) { return "alice", "", nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	memoGeneration := memo.generation
+	if n := s.DeleteByLabel("alice"); n != 3 {
+		t.Fatalf("Store.DeleteByLabel removed %d entries, want 3", n)
+	}
+	if memo.generation != memoGeneration {
+		t.Fatal("a cache without WithCacheLabels must keep its generation, so its running fills still install")
+	}
+	if _, ok := sessions.Get("sess-1"); ok {
+		t.Fatal("the cache entry filed under the label must go")
+	}
+	if _, ok := tokens.Get("tok-1"); ok {
+		t.Fatal("the token filed under the label must go")
+	}
+	if _, ok := grants.Get(7); ok {
+		t.Fatal("the grant filed under the label must go")
+	}
+	if _, ok := grants.Get(8); !ok {
+		t.Fatal("a grant under another label must stay")
+	}
+	if _, ok := plain.Get("alice"); !ok {
+		t.Fatal("a table without WithLabels files no labels and keeps its entries")
+	}
+}
+
+// TestWithLabelsNeedsTheTablesTypes checks that a table refuses a WithLabels function of other key or
+// value types at creation, naming the table.
+func TestWithLabelsNeedsTheTablesTypes(t *testing.T) {
+	s := newStore()
+	defer s.Close()
+	_, err := s.NewTable[string, int](context.Background(), "mismatched", WithLabels(labelsOfValue))
+	if err == nil || !strings.Contains(err.Error(), `"mismatched"`) {
+		t.Fatalf("NewTable = %v, want a refusal naming the table", err)
+	}
+}
+
+// TestALabeledTableFilesEntriesUnderTheLabelsOfTheValueItStores checks that a table that interns a
+// part of its values files each entry under the labels of the value it stores, the shared copy, not
+// of the copy the writer passed: a label read from the part's identity reaches the entry, and a
+// delete leaves no label holding its key.
+func TestALabeledTableFilesEntriesUnderTheLabelsOfTheValueItStores(t *testing.T) {
+	s, blobs := newBlobStore(t)
+	byBlob := func(_ string, r *refRec) []string { return []string{fmt.Sprintf("blob=%p", r.B)} }
+	tbl := newRefTable(t, s, blobs, "labeled_refs", WithLabels(byBlob))
+
+	tbl.Put("first", refOf("one"))
+	tbl.Put("second", refOf("one"))
+	stored, _ := tbl.Get("second")
+	label := byBlob("second", stored)[0]
+	if got := labeledKeys(tbl, label); !slices.Equal(got, []string{"first", "second"}) {
+		t.Fatalf("keys under the stored copy's label = %v, want [first second]", got)
+	}
+
+	tbl.Delete("second")
+	for i := range tbl.shards {
+		for l, keys := range tbl.shards[i].labeled {
+			if _, ok := keys["second"]; ok {
+				t.Fatalf("label %q still holds the deleted key", l)
+			}
+		}
+	}
+	if n := tbl.DeleteByLabel(label); n != 1 {
+		t.Fatalf("DeleteByLabel removed %d entries, want 1", n)
+	}
+}
