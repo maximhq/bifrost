@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/providers/elevenlabs"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -157,8 +158,8 @@ func TestElevenlabsSpeechRequestDoesNotMutateCallerExtraParams(t *testing.T) {
 	if second.Seed == nil || *second.Seed != 1 {
 		t.Error("the retry lost the seed")
 	}
-	firstBody, _ := json.Marshal(first)
-	secondBody, _ := json.Marshal(second)
+	firstBody, _ := providerUtils.MarshalSorted(first)
+	secondBody, _ := providerUtils.MarshalSorted(second)
 	if string(firstBody) != string(secondBody) {
 		t.Errorf("attempts differ:\nfirst  %s\nsecond %s", firstBody, secondBody)
 	}
@@ -178,7 +179,7 @@ func speechRequestWithExtra(extra map[string]interface{}) *schemas.BifrostSpeech
 
 func marshalBody(t *testing.T, req *elevenlabs.ElevenlabsSpeechRequest) map[string]interface{} {
 	t.Helper()
-	raw, err := json.Marshal(req)
+	raw, err := providerUtils.MarshalSorted(req)
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
 	}
