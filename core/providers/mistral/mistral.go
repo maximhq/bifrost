@@ -308,8 +308,7 @@ func mistralChatStreamResponseHandler(responseBody []byte, response *schemas.Bif
 // represent, which is the streaming contract: a stream that cannot be normalized
 // must fail loudly rather than emit a truncated answer. A non-streaming body is
 // tolerant instead, because values like citation reference blocks are valid there
-// and the untransformed array is the same shape the caller got before this handler
-// existed.
+// and the raw array is the correct representation for them.
 func mistralChatContentArrayHandler(responseBody []byte, response *schemas.BifrostChatResponse, requestBody []byte, sendBackRawRequest bool, sendBackRawResponse bool, container string, strict bool) (rawRequest interface{}, rawResponse interface{}, bifrostErr *schemas.BifrostError) {
 	if sendBackRawResponse {
 		var raw bytes.Buffer
@@ -348,7 +347,7 @@ func normalizeMistralContentArray(body []byte, container string, strict bool) ([
 	// returns before the choices are touched at all. The search has to accept the
 	// whitespace JSON allows around the colon, or a provider that spaces its
 	// response would skip normalization entirely.
-	if !hasMistralContentArray(body) {
+	if !hasMistralContentArray(body) && !hasEscapedMistralContentArray(body, container) {
 		return body, nil
 	}
 	choices := providerUtils.GetJSONField(body, "choices")
@@ -425,6 +424,31 @@ func hasMistralContentArray(body []byte) bool {
 		offset += index + len(key)
 	}
 	return false
+}
+
+// hasEscapedMistralContentArray reports whether the body carries a content array
+// under a member name the byte search above cannot match, such as the escaped
+// spelling "cont\u0065nt" that JSON decodes to "content". The parsed lookup runs
+// only when the body holds an escape at all, so the common string answer keeps
+// its single pass and no parse.
+func hasEscapedMistralContentArray(body []byte, container string) bool {
+	if !bytes.Contains(body, []byte(`\u`)) {
+		return false
+	}
+	choices := providerUtils.GetJSONField(body, "choices")
+	if !choices.IsArray() {
+		return false
+	}
+	contentField := container + ".content"
+	found := false
+	choices.ForEach(func(_, choice gjson.Result) bool {
+		if choice.Get(contentField).IsArray() {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 // skipJSONSpace returns the index of the first byte at or after cursor that JSON

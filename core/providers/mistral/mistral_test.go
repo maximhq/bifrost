@@ -141,6 +141,15 @@ func TestMistralContentArray(t *testing.T) {
 			chatOnly: true,
 		},
 		{
+			// A provider may spell a member name with JSON unicode escapes. The
+			// escaped key decodes to content, so the frame still carries an array
+			// that has to be flattened.
+			name:          "EscapedContentKey",
+			deltas:        []string{`{"role":"assistant","cont\u0065nt":[{"type":"thinking","thinking":[{"type":"text","text":"Compute 17 times 23."}]},{"type":"text","text":"391"}]}`},
+			wantText:      "391",
+			wantReasoning: "Compute 17 times 23.",
+		},
+		{
 			// zai-glm-5-3 shape: empty string deltas around closed thinking bursts, first answer text shares the last thinking frame.
 			name: "ClosedThinkingWithEmptyDeltas",
 			deltas: []string{
@@ -767,7 +776,7 @@ func TestMistralChatCompletionCitationContentArray(t *testing.T) {
 
 // A non-streaming answer can interleave text and thinking in an order the flattening
 // cannot express. The remaining blocks must survive untouched instead of failing the
-// whole call, which is what the body did before this handler existed.
+// whole call.
 func TestMistralChatCompletionTextThenThinkingContentArray(t *testing.T) {
 	t.Parallel()
 
@@ -816,7 +825,7 @@ func TestMistralChatCompletionMixedChoicesContentArray(t *testing.T) {
 	require.Equal(t, []int{0}, untouched.Content.ContentBlocks[1].ReferenceIDs)
 }
 
-// An HTTP 200 whose body is not JSON has to reach the caller as
+// An HTTP 200 whose body is an HTML error page has to reach the caller as
 // ErrProviderResponseHTML, not as a normalization unmarshal failure.
 func TestMistralChatCompletionNonJSONBody(t *testing.T) {
 	t.Parallel()
