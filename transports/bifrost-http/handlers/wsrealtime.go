@@ -239,6 +239,14 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	if routedModel != "" {
 		model = routedModel
 	}
+	// Third admission question, on the routed target: a key not granted this provider or model is
+	// refused on the HTTP request, before the upgrade and before an upstream session opens on the
+	// operator's key that every turn would then refuse.
+	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, providerKey, model); modelErr != nil {
+		preReqCancel()
+		SendBifrostError(ctx, modelErr)
+		return
+	}
 	preReqCancel()
 
 	provider := h.client.GetProviderByKey(providerKey)
@@ -380,6 +388,13 @@ func (h *WSRealtimeHandler) runBootstrappedRealtimeSession(
 	providerKey, model, _ = preReq.GetRequestFields()
 	if providerKey == "" || strings.TrimSpace(model) == "" {
 		clientConn.writeRealtimeError(newRealtimeWireBifrostError(400, "invalid_request_error", fmt.Sprintf("no provider could be resolved for model %q (set as provider/model or configure the model catalog)", model)))
+		preReqCancel()
+		return
+	}
+	// Third admission question, on the routed target, still before the session slot and the
+	// upstream connection: a key not granted this provider or model spends nothing beyond the socket.
+	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, providerKey, model); modelErr != nil {
+		clientConn.writeRealtimeError(modelErr)
 		preReqCancel()
 		return
 	}
@@ -570,6 +585,7 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 	// for realtime WebSocket connections. Setting it on the session context ensures
 	// turn-level hooks can read it via shouldStoreRealtimeRawPayloads().
 	applyRealtimeRawStorageContext(bifrostCtx, h.client.ComputeRawStorageForProvider(bifrostCtx, providerKey))
+	applyRealtimeRawModeContext(bifrostCtx, h.client.RawErrorsOnlyForProvider(providerKey))
 
 	// Tag the session context with transport type for downstream logging/metadata.
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRealtimeTransport, "websocket")
@@ -615,6 +631,8 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 		}
 	}
 
+	relaysEnd := &realtimeRelaysEnd{now: time.Now}
+	defer endRealtimeAvatar(bifrostCtx, session, providerKey, model, &key, relaysEnd.time)
 	logErr := runRealtimeRelays(clientConn.conn,
 		func() error {
 			return h.relayClientToRealtimeProvider(clientConn, session, upstream, protocol, bifrostCtx, providerKey, model, key, intent == "transcription", buffered)
@@ -623,6 +641,7 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 			return h.relayRealtimeProviderToClient(clientConn, session, upstream, protocol, bifrostCtx, providerKey, model, key, intent == "transcription")
 		},
 		func() {
+			relaysEnd.mark()
 			// close client side first, it marks the teardown, so the upstream read this close ends is
 			// not reported to the client as a provider failure.
 			_ = clientConn.Close()
@@ -1126,6 +1145,12 @@ func (h *WSRealtimeHandler) forwardRealtimeProviderFrame(
 			}
 			// Track session tool definitions from session.created/session.updated.
 			updateRealtimeSessionFromEvent(session, event)
+			if h.client != nil {
+				if bifrostErr := observeRealtimeAvatar(h.client, bifrostCtx, session, providerKey, model, &key, event, time.Now); bifrostErr != nil {
+					clientConn.writeRealtimeError(bifrostErr)
+					return true, nil
+				}
+			}
 			if event.Delta != nil && provider.ShouldAccumulateRealtimeOutput(event.Type) {
 				session.AppendRealtimeOutputText(event.Delta.Text)
 				session.AppendRealtimeOutputText(event.Delta.Transcript)

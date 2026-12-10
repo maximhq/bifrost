@@ -1568,6 +1568,56 @@ func readsStoredRun(requestType schemas.RequestType, result *schemas.BifrostResp
 	return false
 }
 
+// settledUsageTokens returns the gross token count of the usage a result carries and
+// the part of it the provider served from its prompt cache. Both are zero when the
+// result carries no usage; the read count is zero when the usage has no read detail.
+// The gross includes the cached reads: every provider converter counts them in the
+// prompt or input tokens that make up the total, which is what lets a rate limit
+// charge the gross minus the reads. O(1), no allocation.
+func settledUsageTokens(result *schemas.BifrostResponse) (gross, cachedRead int) {
+	switch {
+	case result.TextCompletionResponse != nil && result.TextCompletionResponse.Usage != nil:
+		return llmUsageTokens(result.TextCompletionResponse.Usage)
+	case result.ChatResponse != nil && result.ChatResponse.Usage != nil:
+		return llmUsageTokens(result.ChatResponse.Usage)
+	case result.ResponsesResponse != nil && result.ResponsesResponse.Usage != nil:
+		return responsesUsageTokens(result.ResponsesResponse.Usage)
+	case result.ResponsesStreamResponse != nil && result.ResponsesStreamResponse.Response != nil && result.ResponsesStreamResponse.Response.Usage != nil:
+		return responsesUsageTokens(result.ResponsesStreamResponse.Response.Usage)
+	case result.EmbeddingResponse != nil && result.EmbeddingResponse.Usage != nil:
+		return llmUsageTokens(result.EmbeddingResponse.Usage)
+	case result.SpeechResponse != nil && result.SpeechResponse.Usage != nil:
+		return result.SpeechResponse.Usage.TotalTokens, 0
+	case result.SpeechStreamResponse != nil && result.SpeechStreamResponse.Usage != nil:
+		return result.SpeechStreamResponse.Usage.TotalTokens, 0
+	case result.TranscriptionResponse != nil && result.TranscriptionResponse.Usage != nil && result.TranscriptionResponse.Usage.TotalTokens != nil:
+		return *result.TranscriptionResponse.Usage.TotalTokens, 0
+	case result.TranscriptionStreamResponse != nil && result.TranscriptionStreamResponse.Usage != nil && result.TranscriptionStreamResponse.Usage.TotalTokens != nil:
+		return *result.TranscriptionStreamResponse.Usage.TotalTokens, 0
+	case result.PassthroughResponse != nil:
+		if su := result.PassthroughResponse.PassthroughUsage; su != nil && su.LLMUsage != nil {
+			return llmUsageTokens(su.LLMUsage)
+		}
+	}
+	return 0, 0
+}
+
+// llmUsageTokens returns usage's total tokens and its prompt cache read tokens.
+func llmUsageTokens(usage *schemas.BifrostLLMUsage) (gross, cachedRead int) {
+	if usage.PromptTokensDetails != nil {
+		cachedRead = usage.PromptTokensDetails.CachedReadTokens
+	}
+	return usage.TotalTokens, cachedRead
+}
+
+// responsesUsageTokens returns usage's total tokens and its input cache read tokens.
+func responsesUsageTokens(usage *schemas.ResponsesResponseUsage) (gross, cachedRead int) {
+	if usage.InputTokensDetails != nil {
+		cachedRead = usage.InputTokensDetails.CachedReadTokens
+	}
+	return usage.TotalTokens, cachedRead
+}
+
 // postHookWorker is a worker function that processes the response and updates usage tracking
 // It is used to avoid blocking the main thread when updating usage tracking
 // Handles both cases: with virtual key and without virtual key (empty string)
@@ -1597,45 +1647,22 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 		if p.modelCatalog != nil && result != nil {
 			cost = p.modelCatalog.CalculateCost(result, pricingScopes)
 		}
-		tokensUsed := 0
+		tokensUsed, cachedReadTokens := 0, 0
 		// The request failed/was cancelled but the provider still
 		// processed tokens (carried on BifrostError.ExtraFields.BilledUsage).
 		// Bill those tokens — Anthropic charges us for them regardless.
 		if result == nil && bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil {
 			billedUsage := bifrostErr.ExtraFields.BilledUsage
-			tokensUsed = billedUsage.TotalTokens
+			tokensUsed, cachedReadTokens = llmUsageTokens(billedUsage)
 			billedReason = "partial_usage_on_error"
 			if p.modelCatalog != nil {
 				cost = p.modelCatalog.CalculateCostForUsage(billedUsage, provider, model, requestType, pricingScopes)
 			}
 		}
 		if result != nil {
-			switch {
-			case result.TextCompletionResponse != nil && result.TextCompletionResponse.Usage != nil:
-				tokensUsed = result.TextCompletionResponse.Usage.TotalTokens
-			case result.ChatResponse != nil && result.ChatResponse.Usage != nil:
-				tokensUsed = result.ChatResponse.Usage.TotalTokens
-			case result.ResponsesResponse != nil && result.ResponsesResponse.Usage != nil:
-				tokensUsed = result.ResponsesResponse.Usage.TotalTokens
-			case result.ResponsesStreamResponse != nil && result.ResponsesStreamResponse.Response != nil && result.ResponsesStreamResponse.Response.Usage != nil:
-				tokensUsed = result.ResponsesStreamResponse.Response.Usage.TotalTokens
-			case result.EmbeddingResponse != nil && result.EmbeddingResponse.Usage != nil:
-				tokensUsed = result.EmbeddingResponse.Usage.TotalTokens
-			case result.SpeechResponse != nil && result.SpeechResponse.Usage != nil:
-				tokensUsed = result.SpeechResponse.Usage.TotalTokens
-			case result.SpeechStreamResponse != nil && result.SpeechStreamResponse.Usage != nil:
-				tokensUsed = result.SpeechStreamResponse.Usage.TotalTokens
-			case result.TranscriptionResponse != nil && result.TranscriptionResponse.Usage != nil && result.TranscriptionResponse.Usage.TotalTokens != nil:
-				tokensUsed = *result.TranscriptionResponse.Usage.TotalTokens
-			case result.TranscriptionStreamResponse != nil && result.TranscriptionStreamResponse.Usage != nil && result.TranscriptionStreamResponse.Usage.TotalTokens != nil:
-				tokensUsed = *result.TranscriptionStreamResponse.Usage.TotalTokens
-			case result.PassthroughResponse != nil:
-				if su := result.PassthroughResponse.PassthroughUsage; su != nil && su.LLMUsage != nil {
-					tokensUsed = su.LLMUsage.TotalTokens
-				}
-			}
+			tokensUsed, cachedReadTokens = settledUsageTokens(result)
 			if readsStoredRun(requestType, result) {
-				tokensUsed = 0
+				tokensUsed, cachedReadTokens = 0, 0
 			}
 		}
 		// A successful response normally carries routing metadata and CalculateCost
@@ -1659,6 +1686,7 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 			RequestStartedAt: requestStartedAt,
 			Success:          success,
 			TokensUsed:       int64(tokensUsed),
+			CachedReadTokens: int64(cachedReadTokens),
 			Cost:             cost,
 			RequestID:        requestID,
 			BillingNonce:     billingNonce,
@@ -1684,6 +1712,9 @@ func (p *GovernancePlugin) GetGovernanceStore() GovernanceStore {
 	return p.store
 }
 
+// ReportUsage charges a settled job to the budgets and rate limits its request named, then
+// to the model-scoped ones of each model it ran. Each rate limit charge carries its own
+// cached read count, so limits that leave cached reads out take their own net.
 func (p *GovernancePlugin) ReportUsage(ctx context.Context, usage jobaccounting.UsageReport) error {
 	var errs []error
 
@@ -1700,6 +1731,9 @@ func (p *GovernancePlugin) ReportUsage(ctx context.Context, usage jobaccounting.
 		}
 	}
 
+	// The job's own cached reads go only to the limits it names; each model's
+	// charge below derives its own count from ctx, never from this one.
+	rateLimitCtx := withCachedReadTokens(ctx, usage.CachedReadTokens)
 	for _, rateLimitID := range usage.RateLimitIDs {
 		billingKey := fmt.Sprintf("%s:rate-limit:%s", usage.RequestID, rateLimitID)
 		if usage.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
@@ -1712,7 +1746,7 @@ func (p *GovernancePlugin) ReportUsage(ctx context.Context, usage jobaccounting.
 		// then wiped by the reset worker. It adds tokensUsed and one request,
 		// which is exactly what a settled batch contributes. A job whose create
 		// already counted as a request (an interaction run) adds tokens only.
-		if err := p.store.BumpRateLimitUsage(ctx, rateLimitID, usage.TokensUsed, true, !usage.SkipRequestCount); err != nil {
+		if err := p.store.BumpRateLimitUsage(rateLimitCtx, rateLimitID, usage.TokensUsed, true, !usage.SkipRequestCount); err != nil {
 			p.tracker.releaseBatchBilling(billingKey)
 			errs = append(errs, err)
 		}
@@ -1774,6 +1808,7 @@ func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage joba
 				}
 			}
 		}
+		modelCtx := withCachedReadTokens(ctx, modelUsage.CachedReadTokens)
 		for _, rateLimitID := range rateLimitIDs {
 			if alreadyCharged["rate-limit:"+rateLimitID] {
 				continue
@@ -1782,7 +1817,7 @@ func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage joba
 			if usage.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
 				continue
 			}
-			if err := p.store.BumpRateLimitUsage(ctx, rateLimitID, modelUsage.TokensUsed, true, !usage.SkipRequestCount); err != nil {
+			if err := p.store.BumpRateLimitUsage(modelCtx, rateLimitID, modelUsage.TokensUsed, true, !usage.SkipRequestCount); err != nil {
 				p.tracker.releaseBatchBilling(billingKey)
 				errs = append(errs, err)
 			}

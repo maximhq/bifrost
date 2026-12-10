@@ -660,6 +660,7 @@ func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalo
 
 // datasheetForTest returns a datasheet over a new live store closed when the test ends.
 var datasheetForTest = datasheettest.New
+
 // TestResponsesRetrieveForwardsLastEventID pins that GET /v1/responses/{id}?stream=true resumes a
 // Gemini Interactions stream at the caller's last_event_id rather than replaying it from the start.
 func TestResponsesRetrieveForwardsLastEventID(t *testing.T) {
