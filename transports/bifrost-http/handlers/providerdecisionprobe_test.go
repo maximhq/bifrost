@@ -142,7 +142,7 @@ func newDecisionProbeHandlerWithConfig(t *testing.T, configure func(map[schemas.
 	if configure != nil {
 		configure(providers, keys)
 	}
-	store := libtest.WithProviders(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, providers, keys)
+	store := libtest.WithProviders(t, &lib.Config{}, providers, keys)
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
 		Account: lib.NewBaseAccount(store),
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
@@ -153,7 +153,7 @@ func newDecisionProbeHandlerWithConfig(t *testing.T, configure func(map[schemas.
 	t.Cleanup(client.Shutdown)
 	store.SetBifrostClient(client)
 	// No configStore on the handler: the probe reads the live store the client serves.
-	return &ProviderHandler{config: store, client: client, modelsManager: &mockModelsManager{}}, upstream
+	return &ProviderHandler{config: store, client: client, manager: &mockProviderManager{}}, upstream
 }
 
 // probeDecisionForTest posts body to the probe route of provider and returns
@@ -425,7 +425,9 @@ func TestProbeDecision_DeadlineCoversQueueWait(t *testing.T) {
 	// The one queue slot is taken once a request is dropped for a full queue:
 	// of two senders with dropping on, one takes the slot and the other is
 	// dropped, and nothing dequeues while the worker is held.
-	h.client.UpdateDropExcessRequests(true)
+	if err := h.client.ReloadConfig(schemas.BifrostConfig{DropExcessRequests: true}); err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
 	queued := make(chan *schemas.BifrostError, 2)
 	for range 2 {
 		go func() { queued <- hold() }()
@@ -438,7 +440,9 @@ func TestProbeDecision_DeadlineCoversQueueWait(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no sender was dropped; the queue slot never filled")
 	}
-	h.client.UpdateDropExcessRequests(false)
+	if err := h.client.ReloadConfig(schemas.BifrostConfig{}); err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
 
 	// Written to the store and refreshed into the live store only: the running
 	// client keeps the queue and timeout it started with.
