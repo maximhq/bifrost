@@ -168,6 +168,36 @@ func TestMapOTelSpanNeverDropsASpan(t *testing.T) {
 	assert.Equal(t, logstore.TraceSpanKindHTTP, http.Kind)
 }
 
+// A cost or token attribute that is not a finite number is treated as absent, so the part can be
+// stored.
+func TestMapOTelSpanIgnoresNonFiniteNumbers(t *testing.T) {
+	part := MapOTelSpan(otelSpan(map[string]any{"gen_ai.usage.cost": "NaN", "llm.cost.total": "-Infinity", "gen_ai.usage.input_tokens": "Inf"}))
+	assert.Nil(t, part.Cost)
+	assert.Zero(t, part.PromptTokens)
+	_, err := part.toStoredPart("p1", logstore.TraceSourceOTel, time.Now(), nil)
+	assert.NoError(t, err)
+}
+
+// A span attribute that shares a name with the resource, the events or the links is kept: the
+// structured value is stored beside it under an otel.-prefixed name instead of replacing it.
+func TestMapOTelSpanKeepsAttributesNamedLikeItsStructuredFields(t *testing.T) {
+	span := otelSpan(map[string]any{"links": "from the span", "events": "also kept", "resource": "mine"})
+	span.Resource = map[string]any{"service.name": "api"}
+	span.Events = []OTelEvent{{Name: "retry", Time: time.Unix(1, 0)}}
+	span.Links = []OTelLink{{TraceID: "t2", SpanID: "s2"}}
+	part := MapOTelSpan(span)
+	assert.Equal(t, "from the span", part.Attributes["links"])
+	assert.Equal(t, "also kept", part.Attributes["events"])
+	assert.Equal(t, "mine", part.Attributes["resource"])
+	assert.Len(t, part.Attributes["otel.links"], 1)
+	assert.Len(t, part.Attributes["otel.events"], 1)
+	assert.Equal(t, span.Resource, part.Attributes["otel.resource"])
+
+	plain := otelSpan(map[string]any{"db.system": "postgresql"})
+	plain.Links = []OTelLink{{TraceID: "t2", SpanID: "s2"}}
+	assert.Len(t, MapOTelSpan(plain).Attributes["links"], 1, "without a clash the links keep their name")
+}
+
 // TestMapOTelSpanKeepsAnUnusedContentFallback pins that a content attribute is consumed only when
 // it fills a field: a fallback the span does not need stays in Attributes as received.
 func TestMapOTelSpanKeepsAnUnusedContentFallback(t *testing.T) {

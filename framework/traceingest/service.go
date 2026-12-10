@@ -553,6 +553,31 @@ func (s *Service) Ingest(ctx context.Context, principal *Principal, project *tab
 	if err := s.allowRate(principal.KeyID, len(spans)); err != nil {
 		return err
 	}
+	return s.ingest(ctx, principal, project, source, spans)
+}
+
+// Admit charges spans against the principal's rate limit once, for a request that then stores them
+// in several groups with IngestAdmitted. Charging each group would let a retried request store the
+// first group again and be refused on the next, every time.
+func (s *Service) Admit(principal *Principal, spans int) error {
+	if spans <= 0 {
+		return nil
+	}
+	return s.allowRate(principal.KeyID, spans)
+}
+
+// IngestAdmitted is Ingest for spans already charged with Admit.
+func (s *Service) IngestAdmitted(ctx context.Context, principal *Principal, project *tables.TableTraceProject, source string, spans []*SpanPart) error {
+	if len(spans) == 0 {
+		return nil
+	}
+	if !principal.allows(project.ID) {
+		return ErrForbidden
+	}
+	return s.ingest(ctx, principal, project, source, spans)
+}
+
+func (s *Service) ingest(ctx context.Context, principal *Principal, project *tables.TableTraceProject, source string, spans []*SpanPart) error {
 	settings := s.clientSettings()
 	hidden := !principal.LogContent || (settings != nil && settings.DisableContentLogging)
 	rules := s.masksFor(project)

@@ -2,6 +2,7 @@ package traceingest
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +27,14 @@ type OTelSpan struct {
 	Resource      map[string]any
 	Scope         string
 	Events        []OTelEvent
+	Links         []OTelLink
+}
+
+// OTelLink is a span link: a pointer from a span to a span of another trace.
+type OTelLink struct {
+	TraceID    string
+	SpanID     string
+	Attributes map[string]any
 }
 
 // OTelEvent is one span event.
@@ -83,16 +92,45 @@ func MapOTelSpan(span *OTelSpan) *SpanPart {
 		part.Attributes["otel.scope.name"] = span.Scope
 	}
 	if len(span.Resource) > 0 {
-		part.Attributes["resource"] = span.Resource
+		part.Attributes[structuredKey(part.Attributes, "resource")] = span.Resource
 	}
 	if len(span.Events) > 0 {
 		events := make([]any, len(span.Events))
 		for i, event := range span.Events {
 			events[i] = map[string]any{"name": event.Name, "time": event.Time.UTC().Format(time.RFC3339Nano), "attributes": event.Attributes}
 		}
-		part.Attributes["events"] = events
+		part.eventsKey = structuredKey(part.Attributes, "events")
+		part.Attributes[part.eventsKey] = events
+	}
+	if len(span.Links) > 0 {
+		links := make([]any, len(span.Links))
+		for i, link := range span.Links {
+			links[i] = map[string]any{"trace_id": link.TraceID, "span_id": link.SpanID, "attributes": link.Attributes}
+		}
+		part.linksKey = structuredKey(part.Attributes, "links")
+		part.Attributes[part.linksKey] = links
+		// A link's attributes follow the span's rule: a key the mapping reads as content is content.
+		for _, link := range span.Links {
+			for key := range link.Attributes {
+				if attrs.isSpare(key) && !slices.Contains(part.linkContentKeys, key) {
+					part.linkContentKeys = append(part.linkContentKeys, key)
+				}
+			}
+		}
 	}
 	return part
+}
+
+// structuredKey is the attribute name a structured part of the span (its resource, events or links)
+// is stored under: its own name, or that name prefixed with "otel." when the span already has an
+// attribute of that name, so neither value replaces the other.
+func structuredKey(attributes map[string]any, name string) string {
+	for {
+		if _, taken := attributes[name]; !taken {
+			return name
+		}
+		name = "otel." + name
+	}
 }
 
 // attrs reads typed values out of a flat attribute map and records which content keys were folded
@@ -200,13 +238,16 @@ func (a *attrs) num(keys ...string) (float64, bool) {
 	for _, key := range keys {
 		switch v := a.values[key].(type) {
 		case float64:
-			return v, true
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				return v, true
+			}
 		case int64:
 			return float64(v), true
 		case int:
 			return float64(v), true
 		case string:
-			if f, err := strconv.ParseFloat(v, 64); err == nil {
+			// NaN and the infinities parse but are not numbers a span can store.
+			if f, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 				return f, true
 			}
 		}
