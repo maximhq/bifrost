@@ -41,7 +41,7 @@ curl -sf -u admin:your-password http://localhost:8080/api/config \
 
 A request can turn it on or off for itself with `x-bf-send-back-cost: true` or `false`, which wins over the setting in either direction. The header needs no other permission: the cost carries no request or response content. See [Request Options](/providers/request-options#send-back-cost).
 
-In the Go SDK, set `SendBackCost` on `schemas.BifrostConfig`, call `client.UpdateSendBackCost(true)`, or set `schemas.BifrostContextKeySendBackCost` on a request's context. The cost is in `ExtraFields.Cost` of the returned response or error.
+In the Go SDK, set `SendBackCost` on `schemas.BifrostConfig` (to change it at runtime, set it on your existing config and pass that to `client.ReloadConfig(config)`), or set `schemas.BifrostContextKeySendBackCost` on a request's context. The cost is in `ExtraFields.Cost` of the returned response or error.
 
 ## What each route returns
 
