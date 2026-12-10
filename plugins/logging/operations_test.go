@@ -2138,7 +2138,7 @@ func TestPostMCPHookDropsArgumentsWhenContentIsDisabledLate(t *testing.T) {
 // pipeline, are each written as their own decision row with the model, tokens
 // and cost, while the code mode tool itself stays unlogged.
 func TestPostMCPHookLogsDiscoveryRankerCalls(t *testing.T) {
-	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 6), pricingManager: newTestPricingManager(t)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 6), pricingManager: newTestPricingManager(t)}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-list-tool-files")
 	ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-caller")
