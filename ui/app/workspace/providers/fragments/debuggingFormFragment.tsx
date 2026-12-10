@@ -1,10 +1,11 @@
 import { Button } from "@/components/ui/button";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { getErrorMessage, setProviderFormDirtyState, useAppDispatch } from "@/lib/store";
 import { useUpdateProviderMutation } from "@/lib/store/apis/providersApi";
-import { ModelProvider } from "@/lib/types/config";
+import { ModelProvider, type RawRequestResponseMode } from "@/lib/types/config";
 import { debuggingFormSchema, type DebuggingFormSchema } from "@/lib/types/schemas";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -14,6 +15,14 @@ import { useForm, type Resolver } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { buildProviderUpdatePayload } from "../views/utils";
+
+const RAW_MODE_OPTIONS: {
+	value: RawRequestResponseMode;
+	labelKey: "providers.debugging.rawModeAll" | "providers.debugging.rawModeErrorsOnly";
+}[] = [
+	{ value: "all", labelKey: "providers.debugging.rawModeAll" },
+	{ value: "errors_only", labelKey: "providers.debugging.rawModeErrorsOnly" },
+];
 
 interface DebuggingFormFragmentProps {
 	provider: ModelProvider;
@@ -32,11 +41,13 @@ export function DebuggingFormFragment({ provider }: DebuggingFormFragmentProps) 
 			send_back_raw_request: provider.send_back_raw_request ?? false,
 			send_back_raw_response: provider.send_back_raw_response ?? false,
 			store_raw_request_response: provider.store_raw_request_response ?? false,
+			raw_request_response_mode: provider.raw_request_response_mode ?? "all",
 		},
 	});
 	const sendBackRawRequest = form.watch("send_back_raw_request");
 	const sendBackRawResponse = form.watch("send_back_raw_response");
 	const storeRawRequestResponse = form.watch("store_raw_request_response");
+	const anyRawToggleOn = sendBackRawRequest || sendBackRawResponse || storeRawRequestResponse;
 
 	useEffect(() => {
 		dispatch(setProviderFormDirtyState(form.formState.isDirty));
@@ -47,15 +58,23 @@ export function DebuggingFormFragment({ provider }: DebuggingFormFragmentProps) 
 			send_back_raw_request: provider.send_back_raw_request ?? false,
 			send_back_raw_response: provider.send_back_raw_response ?? false,
 			store_raw_request_response: provider.store_raw_request_response ?? false,
+			raw_request_response_mode: provider.raw_request_response_mode ?? "all",
 		});
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [provider.name, provider.send_back_raw_request, provider.send_back_raw_response, provider.store_raw_request_response]);
+	}, [
+		provider.name,
+		provider.send_back_raw_request,
+		provider.send_back_raw_response,
+		provider.store_raw_request_response,
+		provider.raw_request_response_mode,
+	]);
 
 	const onSubmit = (data: DebuggingFormSchema) => {
 		const updatedProvider = buildProviderUpdatePayload(provider, {
 			send_back_raw_request: data.send_back_raw_request,
 			send_back_raw_response: data.send_back_raw_response,
 			store_raw_request_response: data.store_raw_request_response,
+			raw_request_response_mode: data.raw_request_response_mode,
 		});
 		updateProvider(updatedProvider)
 			.unwrap()
@@ -209,6 +228,43 @@ export function DebuggingFormFragment({ provider }: DebuggingFormFragmentProps) 
 							</FormItem>
 						)}
 					/>
+
+					{/* Raw Request/Response Mode */}
+					{anyRawToggleOn && (
+						<FormField
+							control={form.control}
+							name="raw_request_response_mode"
+							render={({ field }) => (
+								<FormItem>
+									<div className="flex items-center justify-between space-x-2">
+										<div className="space-y-0.5">
+											<FormLabel>{t("providers.debugging.rawMode")}</FormLabel>
+											<p className="text-muted-foreground text-xs">{t("providers.debugging.rawModeHelp")}</p>
+										</div>
+										<Select value={field.value} onValueChange={field.onChange} disabled={!hasUpdateProviderAccess}>
+											<FormControl>
+												<SelectTrigger className="w-56" data-testid="provider-debugging-raw-mode-select">
+													<SelectValue />
+												</SelectTrigger>
+											</FormControl>
+											<SelectContent>
+												{RAW_MODE_OPTIONS.map((option) => (
+													<SelectItem
+														key={option.value}
+														value={option.value}
+														data-testid={`provider-debugging-raw-mode-option-${option.value}`}
+													>
+														{t(option.labelKey)}
+													</SelectItem>
+												))}
+											</SelectContent>
+										</Select>
+									</div>
+									<FormMessage />
+								</FormItem>
+							)}
+						/>
+					)}
 				</div>
 
 				<div className="flex justify-end space-x-2">

@@ -121,7 +121,7 @@ curl -X POST http://localhost:8080/api/mcp/sessions/connect \
   -d '{"mcp_client_id": "<client-id>", "origin": "home"}'
 ```
 
-- **Per-user OAuth** answers `{"kind": "oauth", "flow_id": "...", "authorize_url": "..."}`. Open `authorize_url` in the browser. With `origin` set to `home`, the OAuth callback returns the browser to Home instead of the standalone success page, adding `sign_in=connected` or `sign_in=failed`, `mcp_client_id` and, on failure, `error`. A pending sign-in for the same user and server is reused rather than duplicated.
+- **Per-user OAuth** answers `{"kind": "oauth", "flow_id": "...", "authorize_url": "..."}`. `authorize_url` is Bifrost's authentication page for the flow. Open it in the browser that will finish the sign-in: the page sends that browser on to the provider and marks it as the one the callback accepts, so a sign-in started there and finished in another browser is refused. With `origin` set to `home`, the OAuth callback returns the browser to Home instead of the standalone success page, adding `sign_in=connected` or `sign_in=failed`, `mcp_client_id` and, on failure, `error`. A pending sign-in for the same user and server is reused rather than duplicated.
 - **Per-user headers** answers `{"kind": "headers", "flow_id": "...", "required_header_keys": [...], "missing_header_keys": [...]}`. Send the values to `PUT /api/mcp/per-user-headers/flows/{flow_id}`. `missing_header_keys` names the required keys the user's saved credential lacks, such as keys an admin added since they last submitted. It is empty on a first connect, so build the form from `required_header_keys`.
 
 | Status | When |

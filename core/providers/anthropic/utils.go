@@ -1498,6 +1498,13 @@ func isFable52(model string) bool {
 	return strings.Contains(m, "fable") && (strings.Contains(m, "5-2") || strings.Contains(m, "5.2"))
 }
 
+// SupportsNativeSafeguards checks the serving surface and its model capability.
+func SupportsNativeSafeguards(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) bool {
+	model = schemas.ResolveCanonicalModel(ctx, model)
+	base := schemas.ResolveBaseProvider(ctx, provider)
+	return ProviderFeatures[base].Safeguards && schemas.ResolveModelCaps(provider, model).SupportsSafeguards(DefaultSupportsSafeguards(base, model))
+}
+
 // DefaultSupportsSafeguards is the name-detection fallback for the Claude Code
 // auto-mode server-side classifier (`safeguards` request field), gated on the
 // (provider, model) pair. It answers "would this pair accept the field on the
@@ -1733,6 +1740,65 @@ func SupportsThinkingDisplayUpdates(caps schemas.ModelCaps) bool {
 // ("disabled", "between_tools") and meaningless without a type.
 func thinkingTypeTakesBlockBinding(thinkingType string) bool {
 	return thinkingType == "adaptive" || thinkingType == "enabled"
+}
+
+// AnthropicPrefixMismatchDropBlock is the thinking.block_binding.prefix_mismatch_behavior
+// value that drops a thinking block whose prefix changed instead of rejecting the request.
+const AnthropicPrefixMismatchDropBlock = "drop_block"
+
+// ThinkingDropBlockRetry reports whether core is resending this request after a thinking
+// block was refused as "bound to a different conversation".
+func ThinkingDropBlockRetry(ctx *schemas.BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	retry, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockRetry).(bool)
+	return retry
+}
+
+// applyDropBlockRetry gives the retry after a "bound to a different conversation" 400 the
+// "drop_block" binding, so the host drops only the bad block and the turn answers. It applies
+// on a thinking mode that takes the binding and a host that takes its beta, and never replaces
+// a caller's own setting. A model that thinks with no thinking object (Fable, Mythos) gets the
+// adaptive default it already ran, since the binding is refused without thinking.type. The
+// first attempt is left as the caller sent it.
+func applyDropBlockRetry(ctx *schemas.BifrostContext, req *AnthropicMessageRequest, provider schemas.ModelProvider) {
+	if req == nil || (req.Thinking != nil && (req.Thinking.BlockBinding != nil || !thinkingTypeTakesBlockBinding(req.Thinking.Type))) ||
+		!ProviderFeatures[provider].ThinkingBinding || !ThinkingDropBlockRetry(ctx) {
+		return
+	}
+	if req.Thinking == nil {
+		req.Thinking = &AnthropicThinking{Type: "adaptive"}
+	}
+	req.Thinking.BlockBinding = &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new(AnthropicPrefixMismatchDropBlock)}
+}
+
+// applyRawDropBlockRetry is applyDropBlockRetry for a raw request body.
+func applyRawDropBlockRetry(ctx *schemas.BifrostContext, jsonBody []byte, provider schemas.ModelProvider) ([]byte, error) {
+	if !ThinkingDropBlockRetry(ctx) || !ProviderFeatures[provider].ThinkingBinding {
+		return jsonBody, nil
+	}
+	if !providerUtils.JSONFieldExists(jsonBody, "thinking") {
+		return providerUtils.SetRawJSONField(jsonBody, "thinking", []byte(`{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"`+AnthropicPrefixMismatchDropBlock+`"}}`))
+	}
+	if providerUtils.JSONFieldExists(jsonBody, "thinking.block_binding") ||
+		!thinkingTypeTakesBlockBinding(providerUtils.GetJSONField(jsonBody, "thinking.type").String()) {
+		return jsonBody, nil
+	}
+	return providerUtils.SetJSONField(jsonBody, "thinking.block_binding.prefix_mismatch_behavior", AnthropicPrefixMismatchDropBlock)
+}
+
+// CallerSetThinkingBlockBinding reports whether the caller set thinking.block_binding itself:
+// on a native Anthropic Messages body, in a raw passthrough body, or in a "thinking" extra param.
+func CallerSetThinkingBlockBinding(ctx *schemas.BifrostContext, rawBody []byte, extraThinking interface{}) bool {
+	if NativeThinkingBlockBinding(ctx) != nil {
+		return true
+	}
+	if len(rawBody) > 0 && providerUtils.JSONFieldExists(rawBody, "thinking.block_binding") {
+		return true
+	}
+	thinking, ok := decodeThinkingExtraParam(extraThinking)
+	return ok && thinking.BlockBinding != nil
 }
 
 // DefaultSupportsBetweenToolsThinking: Sonnet 5.5 accepts thinking:{type:"between_tools"}

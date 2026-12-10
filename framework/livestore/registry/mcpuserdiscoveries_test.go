@@ -24,7 +24,7 @@ func TestMCPUserDiscoveriesRereadARowThatChangedBetweenReads(t *testing.T) {
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-wiki", Name: "wiki", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), PerUserDiscovery: schemas.Ptr(true),
-	}))
+	}, nil))
 	identity := "alice"
 	upsert := func(hash string, tools ...string) {
 		row := &tables.TableMCPPerUserDiscovery{
@@ -64,7 +64,7 @@ func TestMCPUserDiscoveriesDropARowGoneAtTheReread(t *testing.T) {
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-wiki", Name: "wiki", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), PerUserDiscovery: schemas.Ptr(true),
-	}))
+	}, nil))
 	upsert := func(identity, hash string, tools ...string) {
 		row := &tables.TableMCPPerUserDiscovery{
 			MCPClientID: "client-wiki", AuthMode: string(schemas.MCPAuthModeUser), UserID: &identity,

@@ -13,12 +13,20 @@
 //   - Warp's answers come from a live model, so a case whose checks miss is
 //     re-run once from scratch before it fails. Only the terminal attempt
 //     records a pm.test, so newman's exit code reflects the real outcome.
+//   - An upstream_error (the provider failed, Warp did not) re-sends the same
+//     turn up to three times with a growing pause before it counts as a miss.
 // Follow-up questions ("Now break that down by provider") share a chain: each
 // case in a chain starts from the history the previous one ended with.
 
 export function createWarpLib(pm) {
   var STATE_KEY = "__warp_state";
   var MAX_RETRIES = 1;
+  // A provider fault ("An error occurred while processing your request") says
+  // nothing about how Warp behaves, so the same turn is re-sent on its own
+  // budget, with a growing pause, and the one behaviour retry is kept. Warp's
+  // error frame has no HTTP status, so a 400 that repeats still fails here.
+  var MAX_UPSTREAM_RETRIES = 3;
+  var UPSTREAM_BACKOFF_MS = 5000;
   var MAX_QUESTIONS = 2;
   // Tools that only discover what exists. A reply backed by these alone rests
   // on no data - a refusal should call nothing else.
@@ -161,6 +169,9 @@ export function createWarpLib(pm) {
     // reaches here, "forbidden" included, must have said something.
     var answer = String(body.answer || "");
     if (!answer.trim()) failures.push("empty answer");
+    // Keyword checks read the words, not their emphasis: "does **not** establish"
+    // is a "does not". The length check below still measures what was sent.
+    var words = answer.replace(/\*+/g, "");
 
     if (typeof e.maxToolCalls === "number" && (body.tool_calls || []).length > e.maxToolCalls)
       failures.push("made " + (body.tool_calls || []).length + " tool calls, want at most " + e.maxToolCalls);
@@ -199,15 +210,15 @@ export function createWarpLib(pm) {
     });
 
     (e.answerAll || []).forEach(function (p) {
-      if (!pattern(p).test(answer)) failures.push("answer lacks /" + p + "/");
+      if (!pattern(p).test(words)) failures.push("answer lacks /" + p + "/");
     });
-    if (e.answerAny && !e.answerAny.some(function (p) { return pattern(p).test(answer); }))
+    if (e.answerAny && !e.answerAny.some(function (p) { return pattern(p).test(words); }))
       failures.push("answer matches none of " + e.answerAny.map(function (p) { return "/" + p + "/"; }).join(" "));
     (e.answerNone || []).forEach(function (p) {
-      if (pattern(p).test(answer)) failures.push("answer contains /" + p + "/");
+      if (pattern(p).test(words)) failures.push("answer contains /" + p + "/");
     });
     if (e.answerNoneOutsideCode) {
-      var prose = stripCode(answer);
+      var prose = stripCode(words);
       e.answerNoneOutsideCode.forEach(function (p) {
         if (pattern(p).test(prose)) failures.push("answer repeats /" + p + "/ outside inline code");
       });
@@ -256,6 +267,15 @@ export function createWarpLib(pm) {
       } catch (err) {
         failures.push("response is not JSON: " + pm.response.text().slice(0, 300));
       }
+    }
+
+    if (body && body.error && body.error.code === "upstream_error" && (state.upstream || 0) < MAX_UPSTREAM_RETRIES) {
+      state.upstream = (state.upstream || 0) + 1;
+      console.log("UPSTREAM RETRY " + state.upstream + "/" + MAX_UPSTREAM_RETRIES + " " + pm.info.requestName + ": " + body.error.message);
+      saveState(state);
+      pm.execution.setNextRequest(pm.info.requestName);
+      setTimeout(function () {}, UPSTREAM_BACKOFF_MS * state.upstream);
+      return;
     }
 
     if (body && body.question && (c.expect || {}).question !== "required" && (c.expect || {}).question !== "forbidden" && state.asked < MAX_QUESTIONS) {
