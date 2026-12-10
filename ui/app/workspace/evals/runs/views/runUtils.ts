@@ -1,4 +1,5 @@
-import type { Run, RunEntry, RunResult, RunScore, RunStatus } from "@/lib/types/evalRuns";
+import type { Run, RunCheck, RunEntry, RunEvaluatorSummary, RunInput, RunResult, RunScore, RunStatus } from "@/lib/types/evalRuns";
+import type { GradingStyle } from "@/lib/types/evals";
 import { getApiBaseUrl } from "@/lib/utils/port";
 
 // The most runs a comparison takes, as the API allows.
@@ -15,10 +16,58 @@ export function runHasWork(run: Pick<Run, "status" | "ended_at">): boolean {
 	return isRunActive(run.status) || (run.status === "stopped" && !run.ended_at);
 }
 
+// A server check of a run's settings, with the settings it was made for.
+export interface CheckedRun {
+	input: RunInput;
+	result: RunCheck;
+}
+
+// canStartRun reports whether a run may be started from the form as it is now: the server
+// approved these exact settings. An approval of earlier settings, or no answer yet, does not count.
+export function canStartRun(checked: CheckedRun | null, input: RunInput): boolean {
+	return checked !== null && checked.input === input && checked.result.valid;
+}
+
 // runProgress counts the entries that are finished, whatever way they ended.
 export function runProgress(run: Pick<Run, "total" | "counts">): { done: number; total: number; percent: number } {
 	const done = (run.counts.completed ?? 0) + (run.counts.failed ?? 0) + (run.counts.stopped ?? 0);
 	return { done, total: run.total, percent: run.total > 0 ? Math.round((done / run.total) * 100) : 0 };
+}
+
+// EntriesFooter is what the entries figure says under it.
+export type EntriesFooter =
+	| { kind: "failed"; count: number }
+	| { kind: "progress" }
+	| { kind: "unfinished"; count: number }
+	| { kind: "pending"; count: number }
+	| { kind: "allRan" };
+
+// entriesFooter picks the line under the entries figure: failed entries first, then progress while
+// the run is active, then entries that did not finish (a stopped run: the totals cannot tell the
+// ones that never started from those cut short), then results still pending. It says every row ran
+// only when every entry completed. pending counts the run's pending results.
+export function entriesFooter(run: Pick<Run, "status" | "total" | "counts">, pending: number): EntriesFooter {
+	const completed = run.counts.completed ?? 0;
+	const failed = run.counts.failed ?? 0;
+	if (failed > 0) return { kind: "failed", count: failed };
+	if (isRunActive(run.status)) return { kind: "progress" };
+	const unfinished = run.total - completed - failed;
+	if (unfinished > 0) return { kind: "unfinished", count: unfinished };
+	if (pending > 0) return { kind: "pending", count: pending };
+	return { kind: "allRan" };
+}
+
+// scoredOutOf is an evaluator's scored results out of all of its results. The summary's total
+// leaves out results still pending, which the denominator counts.
+export function scoredOutOf(item: Pick<RunEvaluatorSummary, "scored" | "total" | "pending">): { scored: number; outOf: number } {
+	return { scored: item.scored, outOf: item.total + item.pending };
+}
+
+// readsLinkedEntry reports whether the entry a link opens is read on its own: once the entries list
+// came back without it, or failed (the entry route does not depend on the list's filters).
+export function readsLinkedEntry(state: { openEntry: string; listLoaded: boolean; listFailed: boolean; inList: boolean }): boolean {
+	if (!state.openEntry || state.inList) return false;
+	return state.listLoaded || state.listFailed;
 }
 
 // runPassRate is the percent of completed entries that passed. Null until one completed.
@@ -34,19 +83,52 @@ export function runDurationMs(run: Pick<Run, "started_at" | "ended_at">, now: nu
 	return Math.max(0, end - Date.parse(run.started_at));
 }
 
-export function formatDuration(ms: number | null): string {
+// formatDuration writes a duration in ms, s or m s. With a locale the seconds follow the UI language
+// (a decimal comma in German); the precision is the same without one.
+export function formatDuration(ms: number | null, locale?: string): string {
 	if (ms === null) return "";
 	if (ms < 1000) return `${Math.round(ms)}ms`;
-	if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+	if (ms < 60000) {
+		const seconds = ms / 1000;
+		const text = locale ? seconds.toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : seconds.toFixed(1);
+		return `${text}s`;
+	}
 	const seconds = Math.floor(ms / 1000);
 	return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
-// formatScore renders a score: numbers to two decimals at most, booleans and labels as they are.
-export function formatScore(score: RunScore | undefined): string {
+// perRowMs is how long a run took per finished row. Null without a duration or a finished row, and
+// for a stopped run: its stopped rows include ones that never started, so the rows that ran are unknown.
+export function perRowMs(run: Pick<Run, "counts">, durationMs: number | null): number | null {
+	if (durationMs === null || (run.counts.stopped ?? 0) > 0) return null;
+	const finished = (run.counts.completed ?? 0) + (run.counts.failed ?? 0);
+	return finished > 0 ? durationMs / finished : null;
+}
+
+// boolAnswerDiffers reports whether a yes or no result's answer is not what its verdict says: the
+// pass rule can be "= No", so a "No" can pass.
+export function boolAnswerDiffers(result: Pick<RunResult, "pass" | "score">): boolean {
+	return result.score?.bool !== undefined && result.pass !== undefined && result.score.bool !== result.pass;
+}
+
+// roundsToZero reports whether a change is written as zero at the two places the report shows.
+export function roundsToZero(value: number): boolean {
+	return Math.round(value * 100) === 0;
+}
+
+// roundedFigure is a figure rounded to two decimals without a sign on zero. A value too large to
+// scale by 100 is returned as it is, so a finite figure never becomes infinite.
+function roundedFigure(value: number): number {
+	const rounded = Number.isFinite(value * 100) ? Math.round(value * 100) / 100 : value;
+	return rounded === 0 ? 0 : rounded;
+}
+
+// formatScore renders a score: numbers to two decimals at most (as the locale writes them, when
+// one is given), booleans as the given words (true and false without them) and labels as they are.
+export function formatScore(score: RunScore | undefined, locale?: string, words?: { yes: string; no: string }): string {
 	if (!score) return "";
-	if (score.number !== undefined) return String(Math.round(score.number * 100) / 100);
-	if (score.bool !== undefined) return String(score.bool);
+	if (score.number !== undefined) return locale ? formatFigure(score.number, locale) : String(roundedFigure(score.number));
+	if (score.bool !== undefined) return words ? (score.bool ? words.yes : words.no) : String(score.bool);
 	return score.string ?? "";
 }
 
@@ -177,8 +259,62 @@ export function scoreDelta(entry: RunEntry | null | undefined, baseline: RunEntr
 	return now === null || before === null ? null : now - before;
 }
 
-// signed writes a change with its sign, rounded to two places.
-export function signed(delta: number): string {
+// signed writes a change with its sign, rounded to two places, as the UI language writes numbers.
+export function signed(delta: number, locale: string): string {
 	const rounded = Math.round(delta * 100) / 100;
-	return rounded > 0 ? `+${rounded}` : String(rounded);
+	const text = formatFigure(rounded, locale);
+	return rounded > 0 ? `+${text}` : text;
+}
+
+// The variable a dataset's expected output arrives in.
+export const EXPECTED = "expected_output";
+// Variable names that usually hold the row's question, tried in order for the input column.
+const INPUT_NAMES = ["input", "question", "query", "prompt", "user_input", "message"];
+
+// pickInputColumn chooses the variable that best reads as the row's input.
+export function pickInputColumn(names: string[]): string | undefined {
+	const candidates = names.filter((name) => name !== "output" && name !== EXPECTED);
+	return INPUT_NAMES.find((name) => candidates.includes(name)) ?? candidates[0];
+}
+
+// orderVariables puts the input first and the expected output last, the rest by name.
+export function orderVariables(names: string[]): string[] {
+	const input = pickInputColumn(names);
+	const rest = names.filter((name) => name !== "output" && name !== input && name !== EXPECTED).sort();
+	return [...(input ? [input] : []), ...rest, ...(names.includes(EXPECTED) ? [EXPECTED] : [])];
+}
+
+// formatFigure is a score or mean rounded to two decimals, written as the UI language writes numbers.
+export function formatFigure(value: number, locale: string): string {
+	return roundedFigure(value).toLocaleString(locale, { maximumFractionDigits: 2 });
+}
+
+// formatMoney is a cost in US dollars, up to six decimals under a dollar (a short call on a cheap
+// model costs millionths) and two from a dollar up, written as the UI language writes currency.
+export function formatMoney(value: number, locale: string): string {
+	return new Intl.NumberFormat(locale, {
+		style: "currency",
+		currency: "USD",
+		minimumFractionDigits: value === 0 ? 0 : 2,
+		maximumFractionDigits: value === 0 ? 0 : value < 1 ? 6 : 2,
+	}).format(value);
+}
+
+// formatPercent is a share out of 100, rounded to a whole percent, written as the UI language writes it.
+export function formatPercent(value: number, locale: string): string {
+	return new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 0 }).format(value / 100);
+}
+
+// entryFilterCounts is the count each entry filter shows where the run's totals decide it. "Not
+// passed" has none: entries whose evaluators have no pass rule have no verdict, so completed minus
+// passed would count rows the filter, which asks for an explicit fail, does not return.
+export function entryFilterCounts(run: Pick<Run, "total" | "counts">): { all: number; failed: number; notPassed?: number } {
+	return { all: run.total, failed: run.counts.failed ?? 0 };
+}
+// reviewScore turns what a reviewer typed into the score to send. Text that reads as a number is
+// sent as one, except for a choice evaluator, whose choices are labels and may look like numbers.
+export function reviewScore(text: string, style?: GradingStyle): number | string {
+	const trimmed = text.trim();
+	if (style === "multiselect" || trimmed === "" || Number.isNaN(Number(trimmed))) return trimmed;
+	return Number(trimmed);
 }

@@ -80,6 +80,8 @@
 		"relays": "relés",
 		"dataset": "conjunto de datos",
 		"datasets": "conjuntos de datos",
+		"evaluator": "evaluador",
+		"evaluators": "evaluadores",
 		"modelRouters": "enrutadores"
 	},
 	"aboutField": "Acerca de {{field}}",

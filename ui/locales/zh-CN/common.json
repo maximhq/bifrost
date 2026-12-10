@@ -80,6 +80,8 @@
 		"relays": "中继",
 		"dataset": "数据集",
 		"datasets": "数据集",
+		"evaluator": "评估器",
+		"evaluators": "评估器",
 		"modelRouters": "路由器"
 	},
 	"aboutField": "关于{{field}}",

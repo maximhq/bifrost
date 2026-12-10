@@ -201,6 +201,8 @@ export interface ListRunEntriesParams {
 	baseline?: string;
 	// With a baseline: only rows that scored lower, or higher, than it.
 	change?: "worse" | "better";
+	// With a change: only rows this evaluator moved.
+	evaluator?: string;
 	offset?: number;
 	limit?: number;
 }

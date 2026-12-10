@@ -80,6 +80,8 @@
 		"relays": "릴레이",
 		"dataset": "데이터셋",
 		"datasets": "데이터셋",
+		"evaluator": "평가자",
+		"evaluators": "평가자",
 		"modelRouters": "라우터"
 	},
 	"aboutField": "{{field}} 정보",

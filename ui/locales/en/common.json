@@ -80,6 +80,8 @@
 		"relays": "relays",
 		"dataset": "dataset",
 		"datasets": "datasets",
+		"evaluator": "evaluator",
+		"evaluators": "evaluators",
 		"modelRouters": "routers"
 	},
 	"aboutField": "About {{field}}",

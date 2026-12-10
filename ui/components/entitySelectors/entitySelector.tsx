@@ -1,5 +1,5 @@
 // Shared shell behind every async entity selector (virtual keys, users,
-// teams, customers, business units).
+// teams, customers, business units, datasets, evaluators).
 //
 // Owns everything that is identical across entities: the three selection
 // modes, the label cache that keeps an already-selected id from rendering as
@@ -40,6 +40,8 @@ const ENTITY_NOUN_KEYS: Partial<Record<string, ParseKeys<"common">>> = {
 	relays: "entities.relays",
 	dataset: "entities.dataset",
 	datasets: "entities.datasets",
+	evaluator: "entities.evaluator",
+	evaluators: "entities.evaluators",
 };
 
 import { Button } from "@/components/ui/button";

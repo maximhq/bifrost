@@ -1,6 +1,8 @@
-// Unified async evals dataset selector — the way to pick a dataset to copy rows into.
+// Unified async dataset selector, the single way to pick an evals dataset (test runs,
+// log curation, evaluator tests).
 //
-// Lives in OSS because /evals/datasets is an OSS endpoint.
+// Lives in OSS because /evals/datasets is an OSS endpoint. Search and paging are
+// server-side, so a workspace with more datasets than one page still reaches every one.
 
 import {
 	EntitySelector,
@@ -40,7 +42,11 @@ export function DatasetSelector({ limit = ENTITY_SELECTOR_PAGE_SIZE, ...props }:
 
 	// Memoized so EntitySelector's effects don't re-run every render.
 	const entries = useMemo(
-		() => currentData?.datasets?.map((dataset) => ({ value: dataset.id, label: dataset.name || dataset.id })),
+		() =>
+			currentData?.datasets?.map((dataset) => ({
+				value: dataset.id,
+				label: dataset.name || dataset.id,
+			})),
 		[currentData],
 	);
 

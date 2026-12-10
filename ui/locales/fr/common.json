@@ -80,6 +80,8 @@
 		"relays": "relais",
 		"dataset": "jeu de données",
 		"datasets": "jeux de données",
+		"evaluator": "évaluateur",
+		"evaluators": "évaluateurs",
 		"modelRouters": "routeurs"
 	},
 	"aboutField": "À propos de {{field}}",
