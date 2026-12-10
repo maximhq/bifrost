@@ -792,38 +792,44 @@ func TestVideoURLIsPartOfCacheKey(t *testing.T) {
 }
 
 // TestExtraParamsCannotReplaceAttachments keeps a request body field named like the
-// derived attachment keys from overwriting them: with it, every image or video
-// request would share one key.
+// derived attachment keys from overwriting them, which would make every image or video
+// request carrying it share one key. The field is still forwarded to providers that
+// pass extra params through, so its value stays part of the key, apart from the
+// derived attachments.
 func TestExtraParamsCannotReplaceAttachments(t *testing.T) {
 	plugin := &Plugin{config: &Config{ExcludeSystemPrompt: bifrost.Ptr(true)}}
-	withPart := func(part schemas.ChatContentBlock) *schemas.BifrostRequest {
+	request := func(extra map[string]interface{}, parts ...schemas.ChatContentBlock) *schemas.BifrostRequest {
+		blocks := append([]schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: bifrost.Ptr("What is in this?")}}, parts...)
 		return &schemas.BifrostRequest{
 			RequestType: schemas.ChatCompletionRequest,
 			ChatRequest: &schemas.BifrostChatRequest{
 				Provider: schemas.OpenRouter, Model: "google/gemini-2.5-flash",
-				Params: &schemas.ChatParameters{ExtraParams: map[string]interface{}{"attachments": "same", "typed_attachments": "same"}},
-				Input: []schemas.ChatMessage{{
-					Role: schemas.ChatMessageRoleUser,
-					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
-						{Type: schemas.ChatContentBlockTypeText, Text: bifrost.Ptr("What is in this?")}, part,
-					}},
-				}},
+				Params: &schemas.ChatParameters{ExtraParams: extra},
+				Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: blocks}}},
 			},
 		}
 	}
-	for name, pair := range map[string][2]schemas.ChatContentBlock{
-		"videos": {
-			{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: "https://example.com/a.mp4"}},
-			{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: "https://example.com/b.mp4"}},
-		},
-		"images": {
-			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.png"}},
-			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/b.png"}},
+	videoA := schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: "https://example.com/a.mp4"}}
+	videoB := schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: "https://example.com/b.mp4"}}
+	imageA := schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.png"}}
+	imageB := schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/b.png"}}
+	same := map[string]interface{}{"attachments": "same", "typed_attachments": "same"}
+
+	for name, pair := range map[string][2]*schemas.BifrostRequest{
+		"different videos, same forwarded fields":     {request(same, videoA), request(same, videoB)},
+		"different images, same forwarded fields":     {request(same, imageA), request(same, imageB)},
+		"same text, different forwarded field":        {request(map[string]interface{}{"attachments": "a"}), request(map[string]interface{}{"attachments": "b"})},
+		"same video, different forwarded field":       {request(map[string]interface{}{"typed_attachments": "a"}, videoA), request(map[string]interface{}{"typed_attachments": "b"}, videoA)},
+		"same image, different forwarded field":       {request(map[string]interface{}{"attachments": "a"}, imageA), request(map[string]interface{}{"attachments": "b"}, imageA)},
+		"an image, and a forwarded field spelling it": {request(nil, imageA), request(map[string]interface{}{"attachments": []string{"https://example.com/a.png"}})},
+		"a forwarded field, and one spelling where it is kept": {
+			request(map[string]interface{}{"attachments": "a"}),
+			request(map[string]interface{}{"forwarded_reserved_params": map[string]interface{}{"attachments": "a"}}),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if paramsHashFor(t, plugin, withPart(pair[0])) == paramsHashFor(t, plugin, withPart(pair[1])) {
-				t.Fatal("an extra param replaced the derived attachments, so different attachments share a cache key")
+			if paramsHashFor(t, plugin, pair[0]) == paramsHashFor(t, plugin, pair[1]) {
+				t.Fatal("the two requests share a cache key")
 			}
 		})
 	}

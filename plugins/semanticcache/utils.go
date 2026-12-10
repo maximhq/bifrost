@@ -358,11 +358,11 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 		return nil, fmt.Errorf("unsupported request type for semantic caching")
 	}
 
-	// The attachment keys come from the request's messages. Like identity_scope they
-	// are set after the params, and a request body field of either name is dropped
-	// rather than hashed, so it can neither replace the attachments nor imitate them.
-	delete(metadata, attachmentsMetadataKey)
-	delete(metadata, typedAttachmentsMetadataKey)
+	// The attachment keys come from the request's messages and are set after the
+	// params. A request body field of the same name is still forwarded to providers
+	// that pass extra params through, so it stays in the key, moved under
+	// forwardedReservedParamsKey where it can neither replace nor imitate them.
+	moveForwardedReservedParams(metadata)
 	if key, attachments := plugin.extractAttachmentsForCaching(state, req); attachments != nil {
 		metadata[key] = attachments
 	}
@@ -547,6 +547,30 @@ const (
 	attachmentsMetadataKey      = "attachments"
 	typedAttachmentsMetadataKey = "typed_attachments"
 )
+
+// forwardedReservedParamsKey holds request body fields named like a key the plugin
+// derives itself (see moveForwardedReservedParams).
+const forwardedReservedParamsKey = "forwarded_reserved_params"
+
+// moveForwardedReservedParams moves extra params named like a plugin-derived key,
+// including forwardedReservedParamsKey itself, into one map under
+// forwardedReservedParamsKey. Their values stay in the hash, and the derived keys
+// and that map can only be written by the plugin.
+func moveForwardedReservedParams(metadata map[string]interface{}) {
+	var forwarded map[string]interface{}
+	for _, name := range [...]string{attachmentsMetadataKey, typedAttachmentsMetadataKey, forwardedReservedParamsKey} {
+		if value, ok := metadata[name]; ok {
+			if forwarded == nil {
+				forwarded = make(map[string]interface{}, 1)
+			}
+			forwarded[name] = value
+			delete(metadata, name)
+		}
+	}
+	if forwarded != nil {
+		metadata[forwardedReservedParamsKey] = forwarded
+	}
+}
 
 // cacheAttachment is one entry of the typed attachment key.
 type cacheAttachment struct {
