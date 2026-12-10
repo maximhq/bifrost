@@ -1852,3 +1852,49 @@ func TestTraceTablesMigrationIsIdempotent(t *testing.T) {
 	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_trace_tables").Error)
 	require.NoError(t, migrationAddTraceTables(ctx, db, testLogger{}), "a rerun over existing tables and indexes succeeds")
 }
+
+// TestTraceSpanTotalReportedMigration pins trace_spans_add_total_reported: a database that created
+// trace_spans before the column existed gains it, and a rerun is a no-op.
+func TestTraceSpanTotalReportedMigration(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	db := store.db
+	require.True(t, db.Migrator().HasColumn(&TraceSpan{}, "total_reported"))
+	require.NoError(t, db.Migrator().DropColumn(&TraceSpan{}, "total_reported"))
+	// A span stored before the column existed.
+	now := time.Now().UTC()
+	require.NoError(t, db.Exec("INSERT INTO trace_spans (project_id, trace_id, span_id, source, start_time, total_tokens, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		"p1", "t1", "s1", TraceSourceOTel, now, 10, now, now).Error)
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "trace_spans_add_total_reported").Error)
+	require.NoError(t, migrationAddTraceSpanTotalReported(ctx, db, testLogger{}))
+	assert.True(t, db.Migrator().HasColumn(&TraceSpan{}, "total_reported"))
+	spans, err := store.ListTraceSpans(ctx, "p1", "t1")
+	require.NoError(t, err, "a span stored before the column reads back")
+	require.Len(t, spans, 1)
+	assert.False(t, spans[0].TotalReported)
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "trace_spans_add_total_reported").Error)
+	require.NoError(t, migrationAddTraceSpanTotalReported(ctx, db, testLogger{}), "a rerun over the existing column succeeds")
+}
+
+// TestTraceSpanTotalReportedMigration_NonRollbackable pins that rolling the column back is refused
+// while any span records an explicit total, since the part rows that would restate it may be gone.
+func TestTraceSpanTotalReportedMigration_NonRollbackable(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	db := store.db
+	rollback := func() error {
+		tx := db.Begin()
+		require.NoError(t, tx.Error)
+		defer tx.Rollback()
+		return traceSpanTotalReportedRollback(ctx, tx, testLogger{})
+	}
+	now := time.Now().UTC()
+	require.NoError(t, db.Exec("INSERT INTO trace_spans (project_id, trace_id, span_id, source, start_time, total_tokens, total_reported, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		"p1", "t1", "s1", TraceSourceOTel, now, 10, false, now, now).Error)
+	require.NoError(t, rollback(), "a column holding only derived totals can be dropped")
+	require.NoError(t, db.Exec("UPDATE trace_spans SET total_reported = ?", true).Error)
+	err := rollback()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	assert.True(t, db.Migrator().HasColumn(&TraceSpan{}, "total_reported"), "the refused rollback leaves the column")
+}

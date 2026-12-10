@@ -143,6 +143,7 @@ type TraceSpan struct {
 	PromptTokens       int        `json:"prompt_tokens,omitempty"`
 	CompletionTokens   int        `json:"completion_tokens,omitempty"`
 	TotalTokens        int        `json:"total_tokens,omitempty"`
+	TotalReported      bool       `gorm:"not null;default:false" json:"-"` // the total was sent, not derived
 	CachedReadTokens   int        `json:"cached_read_tokens,omitempty"`
 	CachedWriteTokens  int        `json:"cached_write_tokens,omitempty"`
 	ReasoningTokens    int        `json:"reasoning_tokens,omitempty"`
@@ -456,6 +457,7 @@ type DirtyTrace struct {
 type TraceStore interface {
 	BatchCreateTraceSpanParts(ctx context.Context, parts []*TraceSpanPart) (int, error)
 	ListTraceSpanParts(ctx context.Context, projectID, traceID, spanID string) ([]*TraceSpanPart, error)
+	ListTraceSpanPartsForSpans(ctx context.Context, projectID, traceID string, spanIDs []string) ([]*TraceSpanPart, error)
 	UpsertTraceSpans(ctx context.Context, spans []*TraceSpan) error
 	ListTraceSpans(ctx context.Context, projectID, traceID string) ([]*TraceSpan, error)
 	FindTraceSpans(ctx context.Context, projectID string, keys []TraceSpanKey) ([]*TraceSpan, error)
@@ -476,6 +478,12 @@ type TraceStore interface {
 	CreateTraceUpload(ctx context.Context, upload *TraceUpload) error
 	FindTraceUpload(ctx context.Context, id string) (*TraceUpload, error)
 	CompleteTraceUpload(ctx context.Context, id, status, objectKey string, data []byte) error
+	// TraceUploadsAvailable reports whether the store has somewhere to keep upload bytes.
+	TraceUploadsAvailable() bool
+	SaveTraceUploadBytes(ctx context.Context, id string, data []byte) error
+	// CompleteTraceUploadRow rewrites an upload row whole.
+	CompleteTraceUploadRow(ctx context.Context, upload *TraceUpload) error
+	ReadTraceUploadBytes(ctx context.Context, id string) (*TraceUpload, []byte, error)
 	DeleteTraces(ctx context.Context, keys []TraceKey) error
 	MarkOverdueTraces(ctx context.Context, now time.Time, batchSize int) error
 	DeleteExpiredTraceRowsBatch(ctx context.Context, now time.Time, batchSize int) (int64, error)
@@ -565,6 +573,22 @@ func (s *RDBLogStore) ListTraceSpanParts(ctx context.Context, projectID, traceID
 	var parts []*TraceSpanPart
 	err := s.db.WithContext(ctx).
 		Where("project_id = ? AND trace_id = ? AND span_id = ?", projectID, traceID, spanID).
+		Order("received_at ASC, id ASC").
+		Find(&parts).Error
+	if err != nil {
+		return nil, err
+	}
+	return parts, nil
+}
+
+// ListTraceSpanPartsForSpans returns the parts of several spans of one trace in receive order.
+func (s *RDBLogStore) ListTraceSpanPartsForSpans(ctx context.Context, projectID, traceID string, spanIDs []string) ([]*TraceSpanPart, error) {
+	if len(spanIDs) == 0 {
+		return nil, nil
+	}
+	var parts []*TraceSpanPart
+	err := s.db.WithContext(ctx).
+		Where("project_id = ? AND trace_id = ? AND span_id IN ?", projectID, traceID, spanIDs).
 		Order("received_at ASC, id ASC").
 		Find(&parts).Error
 	if err != nil {
@@ -1203,22 +1227,77 @@ func (s *RDBLogStore) CompleteTraceUpload(ctx context.Context, id, status, objec
 	if len(data) > 0 {
 		upload.SizeBytes = int64(len(data))
 	}
+	return s.saveTraceUpload(ctx, upload)
+}
+
+// CompleteTraceUploadRow rewrites an upload row whole.
+func (s *RDBLogStore) CompleteTraceUploadRow(ctx context.Context, upload *TraceUpload) error {
+	return s.saveTraceUpload(ctx, upload)
+}
+
+// saveTraceUpload completes a pending upload. An upload takes one file: a completion of an upload
+// that is no longer pending is refused with ErrTraceUploadClosed and changes nothing.
+func (s *RDBLogStore) saveTraceUpload(ctx context.Context, upload *TraceUpload) error {
 	if s.replacesOnInsert() {
-		// On ClickHouse an insert is the update, and the row's own expires_at TTL still applies.
+		// ClickHouse has no conditional update, so the pending check is a read before the insert,
+		// which two completions racing each other can both pass. On ClickHouse an insert is the
+		// update, and the row's own expires_at TTL still applies.
+		stored, err := s.FindTraceUpload(ctx, upload.ID)
+		if err != nil {
+			return err
+		}
+		if stored.Status != TraceUploadStatusPending {
+			return ErrTraceUploadClosed
+		}
 		return s.db.WithContext(ctx).Create(upload).Error
 	}
 	// An update, never Save: Save inserts when the update matches no row, so a completion that
 	// races the retention sweep would recreate the expired upload with its bytes. Select writes
-	// zero values too, such as an empty object key or no data.
-	result := s.db.WithContext(ctx).Model(&TraceUpload{}).Where("id = ?", upload.ID).
+	// zero values too, such as an empty object key or no data. The status condition makes the
+	// completion the one step that claims the upload, so of two racing completions one wins.
+	result := s.db.WithContext(ctx).Model(&TraceUpload{}).Where("id = ? AND status = ?", upload.ID, TraceUploadStatusPending).
 		Select("status", "object_key", "data", "size_bytes").Updates(upload)
 	if result.Error != nil {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
-		return ErrNotFound
+		if _, err := s.FindTraceUpload(ctx, upload.ID); err != nil {
+			return err
+		}
+		return ErrTraceUploadClosed
 	}
 	return nil
+}
+
+// ErrTraceUploadClosed is returned when an upload is completed after it was already completed: an
+// upload URL takes one file.
+var ErrTraceUploadClosed = errors.New("trace upload is no longer open")
+
+// ErrTraceUploadsUnavailable is returned when the store has nowhere to keep upload bytes: ClickHouse
+// with no object store configured.
+var ErrTraceUploadsUnavailable = fmt.Errorf("trace uploads need an object store on this log store")
+
+// TraceUploadsAvailable reports whether upload bytes can be kept on the row. ClickHouse is a poor
+// home for blobs, so there uploads need an object store.
+func (s *RDBLogStore) TraceUploadsAvailable() bool {
+	return !s.replacesOnInsert()
+}
+
+// SaveTraceUploadBytes stores an upload's bytes on its row and marks it done.
+func (s *RDBLogStore) SaveTraceUploadBytes(ctx context.Context, id string, data []byte) error {
+	if !s.TraceUploadsAvailable() {
+		return ErrTraceUploadsUnavailable
+	}
+	return s.CompleteTraceUpload(ctx, id, TraceUploadStatusDone, "", data)
+}
+
+// ReadTraceUploadBytes loads an upload and its bytes.
+func (s *RDBLogStore) ReadTraceUploadBytes(ctx context.Context, id string) (*TraceUpload, []byte, error) {
+	upload, err := s.FindTraceUpload(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	return upload, upload.Data, nil
 }
 
 // traceChildTables are the tables that hold a trace's rows, the rollup row last so a trace stays

@@ -39,6 +39,7 @@ import (
 	"github.com/maximhq/bifrost/framework/rssfeed"
 	"github.com/maximhq/bifrost/framework/sidekiq"
 	"github.com/maximhq/bifrost/framework/temptoken"
+	"github.com/maximhq/bifrost/framework/traceingest"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/framework/warp"
@@ -245,6 +246,10 @@ type BifrostHTTPServer struct {
 	// agentGatewayManager backs the gRPC binding, which needs the manager
 	// directly rather than through the HTTP handler.
 	agentGatewayManager *agent.Manager
+	// TraceIngest receives traces pushed by observability SDKs. Nil without a logs store and a config store.
+	TraceIngest        *traceingest.Service
+	TraceIngestHandler *handlers.TraceIngestHandler
+
 	// relays serves /relay/{name}/{path}; built by InitializeRelays together with RelaysHandler,
 	// the management handler a clustered server replays relay changes through.
 	relays                 *relay.Manager
@@ -2836,6 +2841,28 @@ func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, managers
 	return nil
 }
 
+// RegisterTraceIngestRoutes starts the trace ingest service and mounts the /tracing routes. It is a
+// no-op without a logs store and a config store: there is nowhere to keep traces or tracing keys.
+func (s *BifrostHTTPServer) RegisterTraceIngestRoutes(middlewares ...schemas.BifrostHTTPMiddleware) {
+	if s.Config.LogsStore == nil || s.Config.ConfigStore == nil {
+		return
+	}
+	if s.Config.LiveStore == nil || s.Config.LiveStore.Singletons.ClientSettings.Get() == nil {
+		logger.Error("trace ingest not started: %v", livestore.ErrNoClientSettings)
+		return
+	}
+	s.TraceIngest = traceingest.NewService(s.Config.LogsStore, s.Config.ConfigStore, traceingest.Config{Live: s.Config.LiveStore}, logger)
+	h, ok := CreateHandler(handlers.NewTraceIngestHandler(s.TraceIngest, s.Config, logger))
+	if !ok {
+		// No route reaches the service, so its workers are stopped.
+		s.TraceIngest.Close()
+		s.TraceIngest = nil
+		return
+	}
+	s.TraceIngestHandler = h
+	h.RegisterRoutes(s.Router, middlewares...)
+}
+
 // RegisterAgentGatewayRoutes registers every route of the Agent Gateway handler InitializeAgentGateway
 // built and starts the shared gRPC binding. Its management routes take the /api chain and its
 // protocol and push routes the inference chain, so it runs once both chains exist. Without the
@@ -3963,6 +3990,9 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	s.Client.SetTracer(tracer)
 	s.setSettlementTracer()
 
+	// Tracing ingest sits outside the LLM pipeline: SDKs authenticate with a tracing key, which the
+	// handler checks itself, so neither dashboard auth nor virtual-key auth applies to these routes.
+	s.RegisterTraceIngestRoutes(commonMiddlewares...)
 	// Registering inference routes
 	// The pre-auth plugin phase runs immediately before the auth middlewares so a plugin can
 	// supply or translate the credentials they read (see schemas.HTTPTransportPreAuthHook).
@@ -4220,6 +4250,10 @@ func (s *BifrostHTTPServer) Start() error {
 			s.shutdownEvals()
 			logger.Info("closing agent gateway...")
 			s.CloseAgentGateway()
+			if s.TraceIngest != nil {
+				// Queued trace batches are written before the stores close.
+				s.TraceIngest.Close()
+			}
 			logger.Info("shutting down bifrost client...")
 			s.Client.Shutdown()
 			logger.Info("bifrost client shutdown completed")

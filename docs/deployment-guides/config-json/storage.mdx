@@ -635,6 +635,10 @@ Restart after changing storage configuration or credentials; identity tokens ref
 }
 ```
 
+#### Trace attachment objects
+
+When tracing is on, files that SDKs upload beside their spans (attachments and overflow bodies) are stored under `<prefix>/trace-uploads/<project>/<upload>/<attempt>`. Bifrost deletes the database row of an upload when its retention expires but does not delete the object. Add a lifecycle rule that expires the `<prefix>/trace-uploads/` prefix after your longest trace retention period, or the objects stay in the bucket.
+
 #### Object tags
 
 Every log object Bifrost uploads carries tags. On S3 they are object tags, so lifecycle rules, replication filters, IAM conditions and S3 Metadata Tables can select objects by them without listing keys. GCS stores the same pairs as object metadata and Azure as blob metadata. Neither service filters lifecycle rules on custom metadata, so there the pairs describe an object you already hold rather than select objects for a rule.

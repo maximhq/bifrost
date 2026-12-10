@@ -2,11 +2,16 @@ package configstore
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"gorm.io/gorm"
 
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -214,3 +219,43 @@ func TestTraceProjectNameRaceReturnsErrTraceProjectExists(t *testing.T) {
 }
 
 type rivalKey struct{}
+
+// Grants for one key that run at the same time all stay: each adds its project to the key's
+// current projects. A repeated grant adds nothing, and a missing key is ErrNotFound.
+func TestGrantTracingKeyProjectKeepsEveryGrant(t *testing.T) {
+	ctx := context.Background()
+	// A file store, so each grant runs on its own connection.
+	opened, err := newSqliteConfigStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	store := opened.(*RDBConfigStore)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+	value, err := tables.NewTracingKeyValue()
+	require.NoError(t, err)
+	key := &tables.TableTracingKey{Name: "maker", ProjectIDs: []string{"p0"}, CanCreateProjects: true, Enabled: true}
+	key.SetValue(value)
+	require.NoError(t, store.CreateTracingKey(ctx, key))
+
+	const grants = 8
+	var wg sync.WaitGroup
+	errs := make([]error, grants)
+	for i := range grants {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = store.GrantTracingKeyProject(ctx, key.ID, fmt.Sprintf("p%d", i+1))
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	require.NoError(t, store.GrantTracingKeyProject(ctx, key.ID, "p1"))
+	stored, err := store.GetTracingKey(ctx, key.ID)
+	require.NoError(t, err)
+	want := []string{"p0"}
+	for i := range grants {
+		want = append(want, fmt.Sprintf("p%d", i+1))
+	}
+	assert.ElementsMatch(t, want, stored.ProjectIDs)
+	assert.ErrorIs(t, store.GrantTracingKeyProject(ctx, "missing", "p1"), ErrNotFound)
+}

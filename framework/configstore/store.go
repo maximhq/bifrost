@@ -449,6 +449,7 @@ type ConfigStore interface {
 	CreateTracingKey(ctx context.Context, key *tables.TableTracingKey) error
 	UpdateTracingKey(ctx context.Context, key *tables.TableTracingKey) error
 	TouchTracingKey(ctx context.Context, id string, at time.Time) error
+	GrantTracingKeyProject(ctx context.Context, keyID, projectID string) error
 	DeleteTracingKey(ctx context.Context, id string) error
 
 	// Relay CRUD.

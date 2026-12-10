@@ -1,0 +1,901 @@
+package traceingest
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/logstore"
+)
+
+var (
+	// ErrUnauthorized is returned when a request carries no tracing key or an unknown one.
+	ErrUnauthorized = errors.New("tracing key is missing or not valid")
+	// ErrForbidden is returned when a key names a project it is not bound to.
+	ErrForbidden = errors.New("tracing key cannot write to this project")
+	// ErrRateLimited is returned when a key sends spans faster than its cap.
+	ErrRateLimited = errors.New("tracing key is over its span rate limit")
+	// ErrBatchOverRateLimit is returned when one request holds more spans than the per-second cap
+	// allows at all. Retrying it cannot succeed: the SDK must send smaller batches.
+	ErrBatchOverRateLimit = errors.New("request holds more spans than the per-second span cap")
+	// ErrClosed is returned once the service has been closed.
+	ErrClosed = errors.New("trace ingest is closed")
+)
+
+// ConfigStore is the part of the config store the ingest path reads and writes.
+type ConfigStore interface {
+	GetTraceProject(ctx context.Context, id string) (*tables.TableTraceProject, error)
+	GetTraceProjectByName(ctx context.Context, name string) (*tables.TableTraceProject, error)
+	CreateTraceProject(ctx context.Context, project *tables.TableTraceProject) error
+	GetTracingKeyByHash(ctx context.Context, hash string) (*tables.TableTracingKey, error)
+	TouchTracingKey(ctx context.Context, id string, at time.Time) error
+	GrantTracingKeyProject(ctx context.Context, keyID, projectID string) error
+}
+
+// Config tunes the ingest path. The zero value is usable.
+type Config struct {
+	// CommitWindow is how long the committer waits for more requests before it writes a batch.
+	CommitWindow time.Duration
+	// MaxBatchParts caps one commit. A request is never split across commits.
+	MaxBatchParts int
+	// RollupInterval is how often traces marked dirty get their rollup rebuilt.
+	RollupInterval time.Duration
+	// PartRetention is how long a received part is kept for refolds. A span outlives its parts.
+	PartRetention time.Duration
+	// MaxSpansPerSecond caps each key. Zero means no cap.
+	MaxSpansPerSecond int
+	// Live is the live store the service keeps its caches in and reads the client settings from on
+	// each use: the log retention default, for projects that set none (zero keeps forever), and the
+	// global content switch, which stores no span content when on. Without one the service keeps its
+	// caches in a store of its own and reads no settings.
+	Live *livestore.Store
+}
+
+func (c Config) withDefaults() Config {
+	if c.CommitWindow <= 0 {
+		c.CommitWindow = 5 * time.Millisecond
+	}
+	if c.MaxBatchParts <= 0 {
+		c.MaxBatchParts = 2000
+	}
+	if c.RollupInterval <= 0 {
+		c.RollupInterval = 250 * time.Millisecond
+	}
+	if c.PartRetention <= 0 {
+		c.PartRetention = 7 * 24 * time.Hour
+	}
+	return c
+}
+
+// Principal is who an ingest request acts as: a tracing key, or in enterprise a scoped API key.
+type Principal struct {
+	KeyID             string
+	ProjectIDs        []string
+	DefaultProjectID  string
+	VirtualKeyIDs     []string
+	LogContent        bool
+	CanCreateProjects bool
+	// AllProjects lets the principal write to any project. Tracing keys never have it.
+	AllProjects bool
+}
+
+func (p *Principal) allows(projectID string) bool {
+	if p.AllProjects {
+		return true
+	}
+	for _, id := range p.ProjectIDs {
+		if id == projectID {
+			return true
+		}
+	}
+	return false
+}
+
+// SpanHook runs on every folded span before it is stored. The gateway matcher and the cost
+// resolver are hooks.
+type SpanHook func(ctx context.Context, span *logstore.TraceSpan)
+
+// Service is the ingest path shared by every vendor adapter.
+type Service struct {
+	store  logstore.TraceStore
+	config ConfigStore
+	cfg    Config
+	logger schemas.Logger
+	hooks  []SpanHook
+
+	requests chan *commitRequest
+	done     chan struct{}
+	wg       sync.WaitGroup
+	closing  sync.Once
+	// queueMu orders queueing with Close: a request is queued under the read lock, and Close sets
+	// closed under the write lock before it stops the committer, so the drain sees every queued one.
+	queueMu sync.RWMutex
+	closed  bool
+
+	live     *livestore.Store
+	ownsLive bool
+	keys     *livestore.Cache[*Principal]                // by key hash; nil caches a key that does not exist
+	projects *livestore.Cache[*tables.TableTraceProject] // by project id or name
+	masks    *livestore.Table[string, cachedMask]        // by project id
+	rates    *livestore.Table[string, *rateWindow]       // by key id; a window lives two seconds
+	touched  *livestore.Table[string, time.Time]         // by key id; present while the key was used within keyTouchEvery
+	rateMu   sync.Mutex                                  // orders the count of one rate window
+}
+
+type cachedMask struct {
+	updatedAt time.Time
+	rules     []compiledMask
+}
+
+type compiledMask struct {
+	pattern     *regexp.Regexp
+	replacement string
+}
+
+type rateWindow struct {
+	second int64
+	count  int
+}
+
+type commitRequest struct {
+	parts   []*logstore.TraceSpanPart
+	spans   []*SpanPart // same order as parts
+	keyID   string
+	project *tables.TableTraceProject // the project the request was resolved against
+	hidden  bool
+	result  chan error
+}
+
+const (
+	keyCacheTTL     = 30 * time.Second
+	missCacheTTL    = 5 * time.Second
+	projectCacheTTL = 30 * time.Second
+	keyTouchEvery   = time.Minute
+	// projectReadAttempts and projectReadWait bound how long a new project's read-back is retried.
+	projectReadAttempts = 3
+	projectReadWait     = 25 * time.Millisecond
+)
+
+// NewService builds the ingest service and starts its committer and rollup worker.
+func NewService(store logstore.TraceStore, config ConfigStore, cfg Config, logger schemas.Logger) *Service {
+	s := &Service{
+		store: store, config: config, cfg: cfg.withDefaults(), logger: logger,
+		requests: make(chan *commitRequest, 1024), done: make(chan struct{}),
+		live: cfg.Live,
+	}
+	s.initLive()
+	s.wg.Add(2)
+	go s.commitLoop()
+	go s.rollupLoop()
+	return s
+}
+
+// initLive builds the service's caches and tables in the live store. A store of its own is made
+// when the config names none; the names are the service's, so a second service needs a store of
+// its own.
+func (s *Service) initLive() {
+	if s.live == nil {
+		live, err := livestore.New()
+		if err != nil {
+			panic(fmt.Sprintf("traceingest: live store: %v", err))
+		}
+		s.live, s.ownsLive = live, true
+	}
+	ctx := context.Background()
+	var err error
+	s.keys, err = s.live.NewCache[*Principal](ctx, "traceingest_keys",
+		livestore.WithCacheTTL(func(*Principal) time.Duration { return keyCacheTTL }),
+		livestore.WithCacheNegativeTTL(func(p *Principal) bool { return p == nil }, missCacheTTL))
+	s.must(err)
+	s.projects, err = s.live.NewCache[*tables.TableTraceProject](ctx, "traceingest_projects",
+		livestore.WithCacheTTL(func(*tables.TableTraceProject) time.Duration { return projectCacheTTL }))
+	s.must(err)
+	s.masks, err = s.live.NewTable[string, cachedMask](ctx, "traceingest_masks")
+	s.must(err)
+	s.rates, err = s.live.NewTable[string, *rateWindow](ctx, "traceingest_rates", livestore.WithTTL(2*time.Second))
+	s.must(err)
+	s.touched, err = s.live.NewTable[string, time.Time](ctx, "traceingest_touched", livestore.WithTTL(keyTouchEvery))
+	s.must(err)
+}
+
+func (s *Service) must(err error) {
+	if err != nil {
+		panic(fmt.Sprintf("traceingest: live store table: %v", err))
+	}
+}
+
+// clientSettings returns the client settings the live store holds, nil when it holds none.
+func (s *Service) clientSettings() *configstore.ClientConfig {
+	if s.live == nil {
+		return nil
+	}
+	return s.live.Singletons.ClientSettings.Get()
+}
+
+// AddSpanHook registers a hook. Call it before the first request.
+func (s *Service) AddSpanHook(hook SpanHook) {
+	s.hooks = append(s.hooks, hook)
+}
+
+// Store returns the trace store the service writes to.
+func (s *Service) Store() logstore.TraceStore { return s.store }
+
+// Close stops the workers after the queued requests are written.
+func (s *Service) Close() {
+	s.queueMu.Lock()
+	s.closed = true
+	s.queueMu.Unlock()
+	s.closing.Do(func() { close(s.done) })
+	s.wg.Wait()
+	if s.ownsLive {
+		s.live.Close()
+	}
+}
+
+// Authenticate resolves a tracing key value to its principal.
+func (s *Service) Authenticate(ctx context.Context, value string) (*Principal, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, ErrUnauthorized
+	}
+	hash := tables.HashTracingKey(value)
+	if cached, ok := s.keys.Get(hash); ok {
+		if cached == nil {
+			return nil, ErrUnauthorized
+		}
+		s.touch(cached.KeyID, time.Now())
+		return cached, nil
+	}
+	principal, err := s.keys.Fill(ctx, hash, func() (*Principal, string, error) {
+		key, err := s.config.GetTracingKeyByHash(ctx, hash)
+		if err != nil && !errors.Is(err, configstore.ErrNotFound) {
+			return nil, "", fmt.Errorf("failed to look up tracing key: %w", err)
+		}
+		if err != nil || !key.Enabled {
+			return nil, "", nil
+		}
+		return principalFromKey(key), "", nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if principal == nil {
+		return nil, ErrUnauthorized
+	}
+	s.touch(principal.KeyID, time.Now())
+	return principal, nil
+}
+
+func principalFromKey(key *tables.TableTracingKey) *Principal {
+	return &Principal{
+		KeyID: key.ID, ProjectIDs: key.ProjectIDs, DefaultProjectID: key.DefaultProjectID, VirtualKeyIDs: key.VirtualKeyIDs,
+		LogContent: key.LogContent, CanCreateProjects: key.CanCreateProjects,
+	}
+}
+
+// InvalidateKeys drops every cached key, so a key edited or deleted in the dashboard takes effect now.
+func (s *Service) InvalidateKeys() {
+	s.keys.Flush()
+	s.projects.Flush()
+}
+
+// touch records key use, at most once a minute per key, off the request path.
+func (s *Service) touch(keyID string, now time.Time) {
+	if !s.touched.PutIfAbsent(keyID, now, keyTouchEvery) {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.config.TouchTracingKey(ctx, keyID, now.UTC()); err != nil && s.logger != nil {
+			s.logger.Debug("traceingest: failed to record tracing key use: %v", err)
+		}
+	}()
+}
+
+// ResolveProject finds the project a request names, by id or by name. An empty ref means the
+// principal's default project. A name that does not exist is created when the principal may create
+// projects, which is how the Braintrust and Langfuse SDKs register a project on first use.
+func (s *Service) ResolveProject(ctx context.Context, principal *Principal, ref string) (*tables.TableTraceProject, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		ref = principal.DefaultProjectID
+	}
+	if ref == "" && len(principal.ProjectIDs) == 1 {
+		ref = principal.ProjectIDs[0]
+	}
+	if ref == "" {
+		return nil, fmt.Errorf("%w: the request names no project and the key has no default", ErrForbidden)
+	}
+	project, ok := s.projects.Get(ref)
+	if !ok {
+		var err error
+		project, err = s.projects.Fill(ctx, ref, func() (*tables.TableTraceProject, string, error) {
+			found, err := s.config.GetTraceProject(ctx, ref)
+			if errors.Is(err, configstore.ErrNotFound) {
+				found, err = s.config.GetTraceProjectByName(ctx, ref)
+			}
+			return found, "", err
+		})
+		if errors.Is(err, configstore.ErrNotFound) {
+			return s.createProject(ctx, principal, ref)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to look up trace project: %w", err)
+		}
+	}
+	if !principal.allows(project.ID) {
+		return nil, ErrForbidden
+	}
+	return project, nil
+}
+
+// createProject makes the project a key named and binds the key to it.
+func (s *Service) createProject(ctx context.Context, principal *Principal, name string) (*tables.TableTraceProject, error) {
+	if !principal.CanCreateProjects {
+		return nil, fmt.Errorf("%w: project %q does not exist and the key may not create projects", ErrForbidden, name)
+	}
+	project := &tables.TableTraceProject{Name: name}
+	if err := s.config.CreateTraceProject(ctx, project); err != nil {
+		if !errors.Is(err, configstore.ErrTraceProjectExists) {
+			return nil, fmt.Errorf("failed to create trace project: %w", err)
+		}
+		// Another request created it first.
+		existing, findErr := s.config.GetTraceProjectByName(ctx, name)
+		if findErr != nil {
+			return nil, fmt.Errorf("failed to look up trace project: %w", findErr)
+		}
+		project = existing
+	}
+	project, err := s.readBackProject(ctx, project.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !principal.AllProjects && !principal.allows(project.ID) {
+		if err := s.config.GrantTracingKeyProject(ctx, principal.KeyID, project.ID); err != nil {
+			return nil, fmt.Errorf("failed to bind tracing key to its new project: %w", err)
+		}
+		// The cached principal is shared by every request of this key, so it is replaced, not edited.
+		s.keys.Flush()
+		principal.ProjectIDs = append(append([]string{}, principal.ProjectIDs...), project.ID)
+	}
+	return project, nil
+}
+
+// ErrProjectNotLoaded is returned when a project was saved but could not be read back, so the
+// service holds no record of it. The project exists; the request can be retried.
+var ErrProjectNotLoaded = errors.New("trace project was saved but not loaded")
+
+// readBackProject reads the saved project by id, retrying a failed or missing read a few times,
+// and files it in the project cache under its id and name. When every read fails the cache keeps
+// what it held.
+func (s *Service) readBackProject(ctx context.Context, id string) (*tables.TableTraceProject, error) {
+	var lastErr error
+	for attempt := 0; attempt < projectReadAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(projectReadWait):
+			case <-ctx.Done():
+				return nil, fmt.Errorf("%w: %w", ErrProjectNotLoaded, ctx.Err())
+			}
+		}
+		project, err := s.projects.Fill(ctx, id, func() (*tables.TableTraceProject, string, error) {
+			read, err := s.config.GetTraceProject(ctx, id)
+			return read, "", err
+		})
+		if err == nil {
+			_, err = s.projects.Fill(ctx, project.Name, func() (*tables.TableTraceProject, string, error) { return project, "", nil })
+		}
+		if err == nil {
+			return project, nil
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("%w: %w", ErrProjectNotLoaded, lastErr)
+}
+
+// allowRate counts spans against the key's per-second cap. A batch larger than the cap is refused
+// outright, even in an empty window, since no wait would let it through.
+func (s *Service) allowRate(keyID string, spans int) error {
+	if s.cfg.MaxSpansPerSecond <= 0 || keyID == "" {
+		return nil
+	}
+	if spans > s.cfg.MaxSpansPerSecond {
+		return ErrBatchOverRateLimit
+	}
+	second := time.Now().Unix()
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	window, _ := s.rates.Get(keyID)
+	if window == nil || window.second != second {
+		window = &rateWindow{second: second}
+		s.rates.Put(keyID, window)
+	}
+	if window.count+spans > s.cfg.MaxSpansPerSecond {
+		return ErrRateLimited
+	}
+	window.count += spans
+	return nil
+}
+
+// masksFor returns the project's compiled masking rules. A rule whose pattern does not compile is
+// skipped: a bad rule must not stop ingest.
+func (s *Service) masksFor(project *tables.TableTraceProject) []compiledMask {
+	if len(project.MaskingRules) == 0 {
+		return nil
+	}
+	cached, ok := s.masks.Get(project.ID)
+	if ok && cached.updatedAt.Equal(project.UpdatedAt) {
+		return cached.rules
+	}
+	rules := make([]compiledMask, 0, len(project.MaskingRules))
+	for _, rule := range project.MaskingRules {
+		pattern, err := regexp.Compile(rule.Pattern)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("traceingest: masking rule %q of project %s does not compile: %v", rule.Name, project.Name, err)
+			}
+			continue
+		}
+		rules = append(rules, compiledMask{pattern: pattern, replacement: rule.Replacement})
+	}
+	s.masks.Put(project.ID, cachedMask{updatedAt: project.UpdatedAt, rules: rules})
+	return rules
+}
+
+// maskValue applies the rules to every string inside value.
+func maskValue(value any, rules []compiledMask) any {
+	switch v := value.(type) {
+	case string:
+		for _, rule := range rules {
+			v = rule.pattern.ReplaceAllString(v, rule.replacement)
+		}
+		return v
+	case map[string]any:
+		masked := make(map[string]any, len(v))
+		for key, child := range v {
+			masked[key] = maskValue(child, rules)
+		}
+		return masked
+	case []any:
+		masked := make([]any, len(v))
+		for i, child := range v {
+			masked[i] = maskValue(child, rules)
+		}
+		return masked
+	}
+	return value
+}
+
+// Ingest stores span parts for one project and returns once they are committed. A nil error means
+// the caller may acknowledge the SDK's request: the parts survive a restart.
+func (s *Service) Ingest(ctx context.Context, principal *Principal, project *tables.TableTraceProject, source string, spans []*SpanPart) error {
+	if len(spans) == 0 {
+		return nil
+	}
+	if !principal.allows(project.ID) {
+		return ErrForbidden
+	}
+	if err := s.allowRate(principal.KeyID, len(spans)); err != nil {
+		return err
+	}
+	settings := s.clientSettings()
+	hidden := !principal.LogContent || (settings != nil && settings.DisableContentLogging)
+	rules := s.masksFor(project)
+	now := time.Now().UTC()
+	partExpiry := now.Add(s.cfg.PartRetention)
+	request := &commitRequest{keyID: principal.KeyID, project: project, hidden: hidden, result: make(chan error, 1)}
+	// Parts of one span in one request are a microsecond apart, in request order: the fold orders
+	// a span's parts by receive time, and the request's own order is the order the SDK meant.
+	perSpan := make(map[spanRef]int, len(spans))
+	occurrences := make(map[string]int, len(spans))
+	for _, span := range spans {
+		if err := span.Validate(); err != nil {
+			return err
+		}
+		ref := spanRef{project.ID, span.TraceID, span.SpanID}
+		received := now.Add(time.Duration(perSpan[ref]) * time.Microsecond)
+		perSpan[ref]++
+		if hidden {
+			span.hideContent()
+		} else if len(rules) > 0 {
+			span.MaskContent(func(value any) any { return maskValue(value, rules) })
+		}
+		stored, err := span.toStoredPart(project.ID, source, received, &partExpiry)
+		if err != nil {
+			return err
+		}
+		// The same content twice in one request is two updates in order, so the repeat gets an
+		// identity of its own, derived from the request's order and stable across a retry.
+		contentID := stored.ID
+		if repeat := occurrences[contentID]; repeat > 0 {
+			stored.ID = repeatedPartID(contentID, repeat)
+		}
+		occurrences[contentID]++
+		span.ReceivedAt, span.ID = received, stored.ID
+		request.parts = append(request.parts, stored)
+		request.spans = append(request.spans, span)
+	}
+	s.queueMu.RLock()
+	if s.closed {
+		s.queueMu.RUnlock()
+		return ErrClosed
+	}
+	select {
+	case s.requests <- request:
+	case <-ctx.Done():
+		s.queueMu.RUnlock()
+		return ctx.Err()
+	}
+	s.queueMu.RUnlock()
+	select {
+	case err := <-request.result:
+		return err
+	case <-ctx.Done():
+		// The commit may still land. The SDK retries, and a resent part is stored once.
+		return ctx.Err()
+	}
+}
+
+// repeatedPartID is the identity of the repeat-th occurrence (from 1) of a part's content within one request.
+func repeatedPartID(contentID string, repeat int) string {
+	sum := sha256.Sum256([]byte(contentID + ":" + strconv.Itoa(repeat)))
+	return hex.EncodeToString(sum[:])
+}
+
+// Expiry is when a row of the project written at from stops being kept, nil for never: the
+// project's own retention, or the global one when it sets none. Spans and uploads both use it.
+func (s *Service) Expiry(project *tables.TableTraceProject, from time.Time) *time.Time {
+	return s.spanExpiry(project, from)
+}
+
+// spanExpiry is when a span of the project stops being kept, nil for never.
+func (s *Service) spanExpiry(project *tables.TableTraceProject, from time.Time) *time.Time {
+	days := 0
+	if project != nil && project.RetentionDays != nil {
+		days = *project.RetentionDays
+	} else if settings := s.clientSettings(); settings != nil {
+		days = settings.LogRetentionDays
+	}
+	if days <= 0 {
+		return nil
+	}
+	return new(from.AddDate(0, 0, days))
+}
+
+// commitLoop is the group commit: requests that arrive within one commit window share one write.
+func (s *Service) commitLoop() {
+	defer s.wg.Done()
+	for {
+		var batch []*commitRequest
+		select {
+		case request := <-s.requests:
+			batch = append(batch, request)
+		case <-s.done:
+			s.drain()
+			return
+		}
+		parts := len(batch[0].parts)
+		timer := time.NewTimer(s.cfg.CommitWindow)
+	collect:
+		for parts < s.cfg.MaxBatchParts {
+			select {
+			case request := <-s.requests:
+				batch = append(batch, request)
+				parts += len(request.parts)
+			case <-timer.C:
+				break collect
+			}
+		}
+		timer.Stop()
+		s.commit(batch)
+	}
+}
+
+// drain writes whatever was queued when the service closed.
+func (s *Service) drain() {
+	for {
+		select {
+		case request := <-s.requests:
+			s.commit([]*commitRequest{request})
+		default:
+			return
+		}
+	}
+}
+
+func (s *Service) commit(batch []*commitRequest) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := s.write(ctx, batch)
+	if err != nil && s.logger != nil {
+		s.logger.Error("traceingest: failed to commit %d requests: %v", len(batch), err)
+	}
+	for _, request := range batch {
+		request.result <- err
+	}
+}
+
+// liveProjects drops the requests whose project row is gone. A project delete removes its row
+// before it waits for the queue, so a request that resolved the project earlier and reaches the
+// committer afterwards is dropped here instead of recreating rows the delete cleared. A failed
+// lookup keeps the request: a config store outage does not stop ingest, and only a project known
+// to be gone is dropped.
+func (s *Service) liveProjects(ctx context.Context, batch []*commitRequest) []*commitRequest {
+	alive := make(map[string]bool)
+	kept := batch[:0:0]
+	for _, request := range batch {
+		if len(request.parts) == 0 || request.project == nil {
+			kept = append(kept, request)
+			continue
+		}
+		id := request.project.ID
+		ok, seen := alive[id]
+		if !seen {
+			_, err := s.config.GetTraceProject(ctx, id)
+			switch {
+			case err == nil:
+				ok = true
+			case errors.Is(err, configstore.ErrNotFound):
+				ok = false
+			default:
+				ok = true
+			}
+			alive[id] = ok
+		}
+		if ok {
+			kept = append(kept, request)
+		}
+	}
+	return kept
+}
+
+type spanRef struct {
+	projectID, traceID, spanID string
+}
+
+// write stores a batch: the parts first, then every span they touch, refolded.
+func (s *Service) write(ctx context.Context, batch []*commitRequest) error {
+	batch = s.liveProjects(ctx, batch)
+	var parts []*logstore.TraceSpanPart
+	fresh := make(map[spanRef][]*SpanPart)
+	meta := make(map[spanRef]*commitRequest)
+	source := make(map[spanRef]string)
+	for _, request := range batch {
+		parts = append(parts, request.parts...)
+		for i, span := range request.spans {
+			ref := spanRef{request.parts[i].ProjectID, span.TraceID, span.SpanID}
+			fresh[ref] = append(fresh[ref], span)
+			meta[ref] = request
+			if source[ref] == "" {
+				source[ref] = request.parts[i].Source
+			}
+		}
+	}
+	if _, err := s.store.BatchCreateTraceSpanParts(ctx, parts); err != nil {
+		return fmt.Errorf("failed to store span parts: %w", err)
+	}
+
+	byTrace := make(map[logstore.TraceKey][]string)
+	for ref := range fresh {
+		key := logstore.TraceKey{ProjectID: ref.projectID, TraceID: ref.traceID}
+		byTrace[key] = append(byTrace[key], ref.spanID)
+	}
+	dirty := make([]logstore.TraceKey, 0, len(byTrace))
+	for key := range byTrace {
+		dirty = append(dirty, key)
+	}
+	// Another server sharing the log store may store parts of the same spans while this one folds, so
+	// a fold is checked against the parts stored after it was written. A fold that missed a part is
+	// folded and written again, which converges: the last writer of a span has read every part
+	// stored before its own read, and a part stored later belongs to a writer that folds after it.
+	pending := byTrace
+	for attempt := 0; len(pending) > 0; attempt++ {
+		if attempt == maxFoldAttempts {
+			return fmt.Errorf("failed to store spans: parts of the same spans kept arriving from another writer")
+		}
+		var folded []*logstore.TraceSpan
+		var scores []*logstore.TraceScore
+		var comments []*logstore.TraceComment
+		seen := make(map[logstore.TraceKey]string, len(pending))
+		for key, spanIDs := range pending {
+			result, err := s.foldTrace(ctx, key, spanIDs, fresh, meta, source)
+			if err != nil {
+				return err
+			}
+			folded = append(folded, result.spans...)
+			scores = append(scores, result.scores...)
+			comments = append(comments, result.comments...)
+			seen[key] = result.partIDs
+		}
+		if err := s.store.UpsertTraceSpans(ctx, folded); err != nil {
+			return fmt.Errorf("failed to store spans: %w", err)
+		}
+		if err := s.store.UpsertTraceScores(ctx, scores); err != nil {
+			return fmt.Errorf("failed to store span scores: %w", err)
+		}
+		for _, comment := range comments {
+			if err := s.store.CreateTraceComment(ctx, comment); err != nil {
+				return fmt.Errorf("failed to store span comment: %w", err)
+			}
+		}
+		next := make(map[logstore.TraceKey][]string)
+		for key, spanIDs := range pending {
+			now, err := s.partIDs(ctx, key, spanIDs)
+			if err != nil {
+				return err
+			}
+			if now != seen[key] {
+				next[key] = spanIDs
+			}
+		}
+		pending = next
+	}
+	if err := s.store.MarkTracesDirty(ctx, dirty); err != nil {
+		return fmt.Errorf("failed to queue trace rollups: %w", err)
+	}
+	return nil
+}
+
+// maxFoldAttempts bounds how often a batch's spans are folded again because another writer stored
+// parts of them meanwhile.
+const maxFoldAttempts = 5
+
+// partIDs names the parts stored for the spans, in a form two reads compare equal only when they
+// saw the same parts.
+func (s *Service) partIDs(ctx context.Context, key logstore.TraceKey, spanIDs []string) (string, error) {
+	stored, err := s.store.ListTraceSpanPartsForSpans(ctx, key.ProjectID, key.TraceID, spanIDs)
+	if err != nil {
+		return "", fmt.Errorf("failed to load span parts: %w", err)
+	}
+	ids := make([]string, len(stored))
+	for i, part := range stored {
+		ids[i] = part.ID
+	}
+	slices.Sort(ids)
+	return strings.Join(ids, ","), nil
+}
+
+// foldResult is what folding one trace's touched spans produced.
+type foldResult struct {
+	spans    []*logstore.TraceSpan
+	scores   []*logstore.TraceScore
+	comments []*logstore.TraceComment
+	partIDs  string // the parts the fold read, as partIDs names them
+}
+
+// foldTrace folds the touched spans of one trace from their stored parts.
+func (s *Service) foldTrace(ctx context.Context, key logstore.TraceKey, spanIDs []string, fresh map[spanRef][]*SpanPart, meta map[spanRef]*commitRequest, source map[spanRef]string) (*foldResult, error) {
+	result := &foldResult{}
+	storedParts, err := s.store.ListTraceSpanPartsForSpans(ctx, key.ProjectID, key.TraceID, spanIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load span parts: %w", err)
+	}
+	ids := make([]string, len(storedParts))
+	for i, stored := range storedParts {
+		ids[i] = stored.ID
+	}
+	slices.Sort(ids)
+	result.partIDs = strings.Join(ids, ",")
+	all := make(map[string][]*SpanPart, len(spanIDs))
+	for _, stored := range storedParts {
+		part, err := partFromStored(stored)
+		if err != nil {
+			// A part that no longer decodes is skipped, never a reason to fail the batch.
+			continue
+		}
+		all[stored.SpanID] = append(all[stored.SpanID], part)
+	}
+	spanKeys := make([]logstore.TraceSpanKey, len(spanIDs))
+	for i, id := range spanIDs {
+		spanKeys[i] = logstore.TraceSpanKey{TraceID: key.TraceID, SpanID: id}
+	}
+	existing, err := s.store.FindTraceSpans(ctx, key.ProjectID, spanKeys)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load stored spans: %w", err)
+	}
+	storedSpans := make(map[string]*logstore.TraceSpan, len(existing))
+	for _, span := range existing {
+		storedSpans[span.SpanID] = span
+	}
+	for _, spanID := range spanIDs {
+		ref := spanRef{key.ProjectID, key.TraceID, spanID}
+		stored := storedSpans[spanID]
+		inputs := all[spanID]
+		// Without the base among the stored parts, the stored span already holds the parts that
+		// expired. The parts still stored, this batch's among them, are laid over it again in
+		// receive order: laying a part twice changes nothing, and a retried part that was already
+		// stored keeps its first receive time, so it cannot undo a newer part.
+		if len(inputs) == 0 {
+			inputs = fresh[ref]
+		}
+		part := Fold(stored, inputs)
+		span := part.Span(key.ProjectID, source[ref], stored)
+		request := meta[ref]
+		if stored == nil {
+			span.TracingKeyID = request.keyID
+			span.ExpiresAt = s.spanExpiry(request.project, time.Now().UTC())
+		} else if stored.Source != "" {
+			span.Source = stored.Source
+		}
+		span.ContentHidden = span.ContentHidden || request.hidden
+		for _, hook := range s.hooks {
+			hook(ctx, span)
+		}
+		result.spans = append(result.spans, span)
+		for name, value := range part.Scores {
+			result.scores = append(result.scores, &logstore.TraceScore{
+				ID: rowID("score", key.ProjectID, key.TraceID, spanID, name), ProjectID: key.ProjectID, TraceID: key.TraceID, SpanID: spanID,
+				Name: name, Value: new(value), DataType: "numeric", Source: logstore.TraceAuthorSDK, ExpiresAt: span.ExpiresAt,
+			})
+		}
+		for _, text := range part.Comments {
+			result.comments = append(result.comments, &logstore.TraceComment{
+				ID: rowID("comment", key.ProjectID, key.TraceID, spanID, text), ProjectID: key.ProjectID, TraceID: key.TraceID, SpanID: spanID,
+				Text: text, Source: logstore.TraceAuthorSDK, ExpiresAt: span.ExpiresAt,
+			})
+		}
+	}
+	return result, nil
+}
+
+// rowID derives a stable id, so a score or comment sent again replaces its first copy.
+func rowID(fields ...string) string {
+	h := sha256.New()
+	for _, field := range fields {
+		fmt.Fprintf(h, "%d:%s", len(field), field)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:40]
+}
+
+// rollupLoop rebuilds the rollup row of every trace marked dirty.
+func (s *Service) rollupLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(s.cfg.RollupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			if err := s.FlushRollups(ctx); err != nil && s.logger != nil {
+				s.logger.Warn("traceingest: failed to rebuild trace rollups: %v", err)
+			}
+			cancel()
+		case <-s.done:
+			return
+		}
+	}
+}
+
+// FlushRollups rebuilds the rollup of every trace waiting for one.
+func (s *Service) FlushRollups(ctx context.Context) error {
+	for {
+		dirty, err := s.store.ListDirtyTraces(ctx, 200)
+		if err != nil {
+			return err
+		}
+		for _, trace := range dirty {
+			if _, err := s.store.RecomputeTraceRollup(ctx, trace.ProjectID, trace.TraceID); err != nil {
+				return err
+			}
+			if err := s.store.ClearTraceDirty(ctx, trace); err != nil {
+				return err
+			}
+		}
+		if len(dirty) < 200 {
+			return nil
+		}
+	}
+}
