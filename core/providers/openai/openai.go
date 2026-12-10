@@ -1885,7 +1885,8 @@ func HandleOpenAIChatCompletionStreaming(
 					serviceTier = response.ServiceTier
 				}
 				if response.Provider != nil {
-					servingProvider = response.Provider
+					p := *response.Provider
+					servingProvider = &p
 				}
 
 				// Only usage observed once every choice has finished ends a wait_for_usage wait.
@@ -2084,7 +2085,8 @@ func HandleOpenAIChatCompletionStreaming(
 				response.ServiceTier = serviceTier
 			}
 			if servingProvider != nil {
-				response.Provider = servingProvider
+				p := *servingProvider
+				response.Provider = &p
 			}
 			// Set raw request if enabled
 			if sendBackRawRequest {
