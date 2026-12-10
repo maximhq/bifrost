@@ -1,0 +1,4 @@
+- feat: MCP clients accept a description, stored in a new config_mcp_clients.description column (migration add_mcp_client_description_column)
+- fix: log rows are serialized when queued and drop their parsed payloads, so the logging write queue holds only serialized bytes
+- fix: passthrough log parsing reads Vertex meta and openai publisher Responses bodies as OpenAI Responses
+- chore: upgraded core to v1.20.0
