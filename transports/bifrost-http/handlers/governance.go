@@ -282,6 +282,9 @@ type ExternalQuotaBudgetResult struct {
 	// Budgets/RateLimit so the flag reaches the response even when the profile has
 	// neither — it drives the managed-key UI (lock + notice).
 	Managed bool
+	// CalendarAligned is the reset mode of the governance that replaces the key's own. It
+	// replaces the key's calendar_aligned in responses so reset labels match the budgets shown.
+	CalendarAligned bool
 	// UsageUserID, when non-empty, scopes the per_model_usage query to this user id
 	// instead of the VK id.
 	UsageUserID string
@@ -1721,6 +1724,8 @@ func applyExternalQuotaBudgets(ctx context.Context, resolver ExternalQuotaBudget
 	// none — we must NOT fall back to the misleading VK rows. This mirrors the UI's
 	// managing-profile branch and getVirtualKeyQuota, so all read paths agree.
 	vk.IsAccessProfileManaged = ext.Managed
+	// The key's own flag described its own rows, which are no longer the ones shown.
+	vk.CalendarAligned = ext.CalendarAligned
 	budgets := make([]configstoreTables.TableBudget, len(ext.Budgets))
 	for i := range ext.Budgets {
 		budgets[i] = ext.Budgets[i].TableBudget
