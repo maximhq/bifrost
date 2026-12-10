@@ -4575,6 +4575,25 @@ func TestDeleteFolder(t *testing.T) {
 	})
 }
 
+// ListPromptVersionSummaries binds the prompt IDs as one parameter, so a list longer than SQLite's
+// variable limit still reads the versions of the prompts in it.
+func TestListPromptVersionSummariesTakesMorePromptIDsThanTheBindLimit(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	tree := createTestPromptTree(t, store, ctx)
+	ids := make([]string, 0, 40001)
+	for i := range 40000 {
+		ids = append(ids, fmt.Sprintf("absent-%d", i))
+	}
+	ids = append(ids, tree.PromptIDs[0])
+	versions, err := store.ListPromptVersionSummaries(ctx, ids)
+	require.NoError(t, err)
+	require.NotEmpty(t, versions)
+	for _, version := range versions {
+		assert.Equal(t, tree.PromptIDs[0], version.PromptID)
+	}
+}
+
 func TestDeletePrompt(t *testing.T) {
 	t.Run("NotFound", func(t *testing.T) {
 		store := setupRDBTestStore(t)
