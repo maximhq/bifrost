@@ -194,6 +194,8 @@ function routeHeaderLines(step, jsNameOf) {
 
 // The decision routes take one predicate question and answer with one typed answer.
 const DECISION_ENDPOINTS = new Set(["decisions", "openai-decisions", "typesafe-systemone"]);
+// The path each decision route answers on, for step labels.
+const DECISION_ROUTE_PATHS = { decisions: "/v1/decisions", "openai-decisions": "/openai/v1/decisions", "typesafe-systemone": "/typesafe/v1/systemone" };
 const DECISION_BODY = {
   input: "Customer message: I was double charged last month and want a refund.",
   questions: [{ type: "predicate", name: "is_frustrated", instructions: "Is the customer frustrated?" }],
@@ -914,9 +916,13 @@ function expandScenario(sc) {
 
   const cleanupItems = [];
   if (hasCompatScenario) {
+    // The restore must apply the saved config: unlike a resource delete, a 204 or 404 here would
+    // leave the scenario's compat change in place for the scenarios after it.
     cleanupItems.push(item(`rt-${sid}-cleanup-config`, cleanupConfig,
       request("PUT", url(["api", "config"]), {}),
-      events(compatConfigPrerequest(sid, null), cleanupTest(cleanupConfig))));
+      events(compatConfigPrerequest(sid, null), [
+        `pm.test(${JSON.stringify(cleanupConfig)}, function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); });`,
+      ])));
   }
   if (hasRuleScenario) {
     cleanupItems.push(item(`rt-${sid}-cleanup-rule`, cleanupRule,
@@ -1570,15 +1576,30 @@ const SCENARIOS = [
   {
     id: "decisions-emulation-config-responses-only-candidate",
     title: "With decision emulation configured a responses-only provider counts as a bare decision model's candidate",
-    description: "A serves a run-scoped alias as gpt-6-luna and may serve decisions; B maps it to gpt-4o-mini and its allowed_requests allow responses but not decisions. With the compat setting convert_decision_to_responses off, A serves the bare alias. Turned on through PUT /api/config, with no x-bf-compat header, B can answer through Responses, so the bare alias is refused with a 400 naming both. Turned off again, the next request leaves B out and A serves. The cleanup puts the original client config back (#10009).",
+    description: "A serves a run-scoped alias as gpt-6-luna and may serve decisions; B maps it to gpt-4o-mini and its allowed_requests allow responses but not decisions. With the compat setting convert_decision_to_responses off, A serves the bare alias on /v1/decisions, /openai/v1/decisions and /typesafe/v1/systemone. Turned on through PUT /api/config, with no x-bf-compat header, B can answer through Responses, so the bare alias is refused with a 400 naming both on every decision route. Turned off again, the next request leaves B out and A serves on each route. The cleanup puts the original client config back (#10009).",
     steps: [
       { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-demc-{{run_id}}"], aliases: { "catwiring-demc-{{run_id}}": "gpt-6-luna" } })] },
       { type: "addProvider", ref: "b", allowedRequests: { list_models: true, decisions: false, responses: true }, keys: [key({ id: "kb", models: ["catwiring-demc-{{run_id}}"], aliases: { "catwiring-demc-{{run_id}}": "gpt-4o-mini" } })] },
-      { type: "route", endpoint: "decisions", model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions with emulation off in config: B cannot answer, A serves" },
+      ...["decisions", "openai-decisions", "typesafe-systemone"].map((endpoint) => (
+        { type: "route", endpoint, model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: `${DECISION_ROUTE_PATHS[endpoint]} with emulation off in config: B cannot answer, A serves` })),
       { type: "setCompat", compat: { convert_decision_to_responses: true }, label: "turn convert_decision_to_responses on through PUT /api/config" },
-      { type: "route", endpoint: "decisions", model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-demc-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with emulation on in config and no header: B can answer through Responses, so the bare alias is ambiguous" },
+      ...["decisions", "openai-decisions", "typesafe-systemone"].map((endpoint) => (
+        { type: "route", endpoint, model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-demc-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: `${DECISION_ROUTE_PATHS[endpoint]} with emulation on in config and no header: B can answer through Responses, so the bare alias is ambiguous` })),
       { type: "setCompat", compat: { convert_decision_to_responses: false }, label: "turn convert_decision_to_responses off through PUT /api/config" },
-      { type: "route", endpoint: "decisions", model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions with emulation off in config again: B is left out, A serves" },
+      ...["decisions", "openai-decisions", "typesafe-systemone"].map((endpoint) => (
+        { type: "route", endpoint, model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: `${DECISION_ROUTE_PATHS[endpoint]} with emulation off in config again: B is left out, A serves` })),
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "decisions-no-endpoint-candidate",
+    title: "A provider with no decisions endpoint is not a bare decision model's candidate",
+    description: "A serves a run-scoped alias as gpt-6-luna; B, an Anthropic-backed provider that allows every request type, maps the same alias to a Claude model, and Anthropic has no decisions endpoint. Without decision emulation B cannot answer, so A serves the bare alias. With the x-bf-compat convert_decision_to_responses override core could answer it through B's Responses API, so B is a candidate too and the bare alias is refused with a 400 naming both (#10009).",
+    steps: [
+      { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-dne-{{run_id}}"], aliases: { "catwiring-dne-{{run_id}}": "gpt-6-luna" } })] },
+      { type: "addProvider", ref: "b", providerType: "anthropic", keys: [key({ id: "kb", models: ["catwiring-dne-{{run_id}}"], aliases: { "catwiring-dne-{{run_id}}": PROVIDERS.anthropic.model } })] },
+      { type: "route", endpoint: "decisions", model: "catwiring-dne-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions without emulation: B has no decisions endpoint, A serves" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dne-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 400, expectErrorSubstr: "decision model catwiring-dne-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with the emulation override: B can answer through Responses, so the bare alias is ambiguous" },
       { type: "cleanup" },
     ],
   },

@@ -296,7 +296,9 @@ func TestPreRequestHook(t *testing.T) {
 // and the reason core returns names every candidate. One candidate, or an integration route whose
 // own provider is a candidate, resolves as for any other request; a chat request with the same
 // candidates keeps the alphabetical pick (TestPreRequestHook). A custom provider whose
-// allowed_requests forbid decisions cannot serve the request, so it is not a candidate.
+// allowed_requests forbid decisions, or a built-in provider with no decisions endpoint, cannot
+// serve the request, so it is not a candidate unless decision emulation answers it through
+// Responses, which the provider must then allow.
 func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -355,7 +357,7 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			name:       "a gated custom provider is left out of the named candidates",
 			model:      "shared-model",
 			custom:     map[schemas.ModelProvider]bool{"aaa_gated": false, "openai_custom": true},
-			wantReason: "decision model shared-model is served by more than one provider (anthropic, azure, openai, openai_custom); send it as provider/model, for example anthropic/shared-model, or add a routing rule that sets the provider",
+			wantReason: "decision model shared-model is served by more than one provider (azure, openai, openai_custom); send it as provider/model, for example azure/shared-model, or add a routing rule that sets the provider",
 		},
 		{
 			name:         "a responses-only custom provider is not a candidate without decision emulation",
@@ -396,7 +398,35 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			model:      "shared-model",
 			custom:     map[schemas.ModelProvider]bool{"aaa_gated": false, "bbb_gated": false},
 			allowed:    []schemas.ModelProvider{"aaa_gated", "bbb_gated"},
-			wantReason: "decision model shared-model is served only by providers whose allowed_requests forbid decisions (aaa_gated, bbb_gated); allow decisions on one of them or send the model as provider/model for a provider that serves decisions",
+			wantReason: "decision model shared-model is served only by providers that cannot serve decisions (aaa_gated, bbb_gated): their allowed_requests forbid decisions or they have no decisions endpoint; allow decisions on one of them or send the model as provider/model for a provider that serves decisions",
+		},
+		{
+			name:         "a built-in provider with no decisions endpoint is not a second candidate",
+			model:        "shared-model",
+			allowed:      []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic},
+			wantProvider: schemas.OpenAI,
+		},
+		{
+			name:       "under decision emulation a built-in provider with no decisions endpoint stays a candidate",
+			model:      "shared-model",
+			emulated:   true,
+			allowed:    []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic},
+			wantReason: "decision model shared-model is served by more than one provider (anthropic, openai); send it as provider/model, for example anthropic/shared-model, or add a routing rule that sets the provider",
+		},
+		{
+			name:         "under decision emulation a custom provider that allows decisions but not responses is no candidate for a model compat emulates",
+			model:        "shared-model",
+			custom:       map[schemas.ModelProvider]bool{"aaa_decisions": true},
+			emulated:     true,
+			allowed:      []schemas.ModelProvider{schemas.Azure, "aaa_decisions"},
+			wantProvider: schemas.Azure,
+		},
+		{
+			name:       "candidates with no decisions endpoint and gated off decisions recommend none",
+			model:      "shared-model",
+			custom:     map[schemas.ModelProvider]bool{"aaa_gated": false},
+			allowed:    []schemas.ModelProvider{schemas.Anthropic, "aaa_gated"},
+			wantReason: "decision model shared-model is served only by providers that cannot serve decisions (aaa_gated, anthropic): their allowed_requests forbid decisions or they have no decisions endpoint; allow decisions on one of them or send the model as provider/model for a provider that serves decisions",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

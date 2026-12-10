@@ -93,12 +93,14 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		return nil
 	}
 
-	// A custom provider whose allowed_requests forbid decisions is refused by core on every
-	// attempt, so it is not a candidate: it neither makes the model ambiguous nor becomes the pick.
-	// With decision emulation on (compat convert_decision_to_responses), core may answer the
-	// decision through the provider's Responses API instead, so one that allows responses stays.
-	// When every candidate is gated none can serve the request, so none is recommended or picked,
-	// not even by the route's own provider: the 400 says why instead.
+	// A provider that cannot serve the decision is refused by core on every attempt, so it is not a
+	// candidate: it neither makes the model ambiguous nor becomes the pick. That is a custom provider
+	// whose allowed_requests forbid decisions, or a provider with no decisions endpoint (Anthropic,
+	// Vertex, ...). With decision emulation on (compat convert_decision_to_responses), core answers
+	// a model the provider does not serve natively through its Responses API instead, so such a
+	// provider counts when it may serve responses (see allowedForDecision).
+	// When no candidate can serve the request none is recommended or picked, not even by the
+	// route's own provider: the 400 says why instead.
 	if req.RequestType == schemas.DecisionRequest && len(candidates) > 1 {
 		allowed := p.allowedForDecision(ctx, candidates, model)
 		if len(allowed) == 0 {
@@ -107,11 +109,11 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 				gated[i] = string(prov)
 			}
 			req.ProviderResolutionError = fmt.Sprintf(
-				"decision model %s is served only by providers whose allowed_requests forbid decisions (%s); allow decisions on one of them or send the model as provider/model for a provider that serves decisions",
+				"decision model %s is served only by providers that cannot serve decisions (%s): their allowed_requests forbid decisions or they have no decisions endpoint; allow decisions on one of them or send the model as provider/model for a provider that serves decisions",
 				model, strings.Join(gated, ", "),
 			)
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelCatalog, schemas.LogLevelWarn, fmt.Sprintf(
-				"No provider specified for decision model %s and every catalog option forbids decisions: [%s]; leaving req.Provider empty",
+				"No provider specified for decision model %s and no catalog option can serve decisions: [%s]; leaving req.Provider empty",
 				model, strings.Join(gated, ", "),
 			))
 			return nil
@@ -232,41 +234,44 @@ func ResolveProviderFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatal
 	return selected, candidates
 }
 
-// allowedForDecision returns the providers whose configuration lets them serve a decision: every
-// provider except a custom provider whose allowed_requests leave decisions out, the gate core
-// applies on each attempt. When the request may be emulated through the Responses API (the
-// caller's override BifrostContextKeyCompatConvertDecisionToResponses, or the compat plugin's
-// convert_decision_to_responses setting, which it writes for each decision request to
-// BifrostContextKeyCompatConfiguredDecisionEmulation), a custom provider that
-// allows responses can serve it too, but only for a model compat would emulate on it: one it
-// treats as native (a supports_decisions row, or a typesafe/ name) stays a decision request,
-// which the gate refuses. providers is not changed.
+// allowedForDecision returns the providers that can serve the decision: the gate core applies on
+// each attempt, and the provider's own Decision support. Without decision emulation a provider
+// must serve decisions natively: a custom provider whose allowed_requests leave decisions out, or a
+// built-in provider (or custom provider base) whose Decision always returns unsupported_operation
+// (schemas.ProviderServesDecisions), is left out. When the request may be emulated through the
+// Responses API (the caller's override BifrostContextKeyCompatConvertDecisionToResponses, or the
+// compat plugin's convert_decision_to_responses setting, which it writes for each decision request
+// to BifrostContextKeyCompatConfiguredDecisionEmulation), compat sends a Responses request for a
+// model it does not treat as native on that provider, so that provider is checked for responses
+// instead; a model compat treats as native stays a decision request and is checked as above.
+// providers is not changed.
 func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []schemas.ModelProvider, model string) []schemas.ModelProvider {
-	if p.live == nil {
-		return providers
-	}
 	override, _ := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool)
 	configured, _ := ctx.Value(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation).(bool)
 	emulated := override || configured
 	allowed := make([]schemas.ModelProvider, 0, len(providers))
 	for _, prov := range providers {
-		if stored, ok := p.live.Collections.Providers.Get(string(prov)); ok {
-			custom := stored.Config.CustomProviderConfig
-			if !custom.IsOperationAllowed(schemas.DecisionRequest) && !(emulated && custom.IsOperationAllowed(schemas.ResponsesRequest) && emulatedOnCustomProvider(prov, model)) {
-				continue
+		base := prov
+		var custom *schemas.CustomProviderConfig
+		if p.live != nil {
+			if stored, ok := p.live.Collections.Providers.Get(string(prov)); ok {
+				custom = stored.Config.CustomProviderConfig
+				if custom != nil {
+					base = custom.BaseProviderType
+				}
 			}
 		}
-		allowed = append(allowed, prov)
+		var servable bool
+		if emulated && schemas.DecisionEmulated(prov, model) {
+			servable = custom.IsOperationAllowed(schemas.ResponsesRequest)
+		} else {
+			servable = schemas.ProviderServesDecisions(base) && custom.IsOperationAllowed(schemas.DecisionRequest)
+		}
+		if servable {
+			allowed = append(allowed, prov)
+		}
 	}
 	return allowed
-}
-
-// emulatedOnCustomProvider reports whether compat's decision emulation answers model on the custom
-// provider prov through the Responses API: the rule markDecisionForEmulation applies to a custom
-// provider, whose name matches none of the built-in decision families, so only a supports_decisions
-// row or a typesafe/ model name makes the model native there.
-func emulatedOnCustomProvider(prov schemas.ModelProvider, model string) bool {
-	return !schemas.ResolveModelCaps(prov, model).SupportsDecisions(schemas.IsTypesafeModel(model))
 }
 
 // resolveProvider is ResolveProviderFromCatalog plus whether the selection was pinned by the

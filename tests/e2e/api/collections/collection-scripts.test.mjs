@@ -1145,13 +1145,25 @@ test("routing-wiring: a virtual key update builds its provider configs as litera
 
 // A compat config change sends the client_config read at the scenario's start with only its compat
 // fields changed, the cleanup sends that original back as it was, and both are skipped when no
-// original was read, so a failed read never replaces the global config.
+// original was read, so a failed read never replaces the global config. Each change is checked
+// against an original holding the opposite convert_decision_to_responses value, so a request that
+// sends the original unchanged fails; the restore must answer 200, since a 204 or 404 would leave
+// the change in place for later scenarios.
 test("routing-wiring: a compat config change keeps the stored client config and skips without one", () => {
   const puts = routingWiringRequests().filter((item) => item.request.method === "PUT" && listenScript(item, "prerequest").includes("ccorig_"));
-  assert.ok(puts.some((item) => item.name.startsWith("cleanup: restore client config")), "no client config restore found");
-  assert.ok(puts.some((item) => !item.name.startsWith("cleanup:")), "no compat config change found");
-  const original = { compat: { convert_text_to_chat: true, convert_decision_to_responses: false }, max_request_body_size_mb: 100 };
-  for (const item of puts) {
+  const restores = puts.filter((item) => item.name.startsWith("cleanup: restore client config"));
+  assert.ok(restores.length > 0, "no client config restore found");
+  const enables = puts.filter((item) => item.name.includes("turn convert_decision_to_responses on"));
+  const disables = puts.filter((item) => item.name.includes("turn convert_decision_to_responses off"));
+  assert.ok(enables.length > 0 && disables.length > 0, "no compat config change in each direction found");
+  assert.strictEqual(enables.length + disables.length + restores.length, puts.length, "a compat config change sets neither direction");
+  const originalWith = (flag) => ({ compat: { convert_text_to_chat: true, convert_decision_to_responses: flag }, max_request_body_size_mb: 100 });
+  const cases = [
+    ...enables.map((item) => ({ item, original: originalWith(false), want: true })),
+    ...disables.map((item) => ({ item, original: originalWith(true), want: false })),
+    ...restores.flatMap((item) => [false, true].map((flag) => ({ item, original: originalWith(flag), want: flag }))),
+  ];
+  for (const { item, original, want } of cases) {
     const src = listenScript(item, "prerequest");
     for (const stored of [JSON.stringify(original), undefined]) {
       let body = null;
@@ -1170,9 +1182,26 @@ test("routing-wiring: a compat config change keeps the stored client config and 
       const cc = JSON.parse(body).client_config;
       assert.strictEqual(cc.max_request_body_size_mb, 100, `${item.name} dropped a stored field: ${body}`);
       assert.strictEqual(cc.compat.convert_text_to_chat, true, `${item.name} dropped a stored compat field: ${body}`);
+      assert.strictEqual(cc.compat.convert_decision_to_responses, want, `${item.name} sends convert_decision_to_responses=${cc.compat.convert_decision_to_responses}, want ${want}: ${body}`);
       if (item.name.startsWith("cleanup:")) {
         assert.deepStrictEqual(cc, original, `${item.name} does not restore the original: ${body}`);
       }
+    }
+  }
+  for (const item of restores) {
+    const src = listenScript(item, "test");
+    for (const [code, ok] of [[200, true], [204, false], [404, false]]) {
+      const results = [];
+      const pm = {
+        response: { code, text: () => "" },
+        test: (name, fn) => { try { fn(); results.push(true); } catch { results.push(false); } },
+        expect: (actual) => ({ to: {
+          equal: (expected) => { if (actual !== expected) throw new Error(`${actual} !== ${expected}`); },
+          include: (member) => { if (!actual.includes(member)) throw new Error(`${member} not in ${actual}`); },
+        } }),
+      };
+      new Function("pm", src)(pm);
+      assert.ok(results.length > 0 && results.every((r) => r === ok), `${item.name} with status ${code}: tests passed ${JSON.stringify(results)}, want ${ok}`);
     }
   }
 });

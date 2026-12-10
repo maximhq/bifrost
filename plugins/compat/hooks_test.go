@@ -719,3 +719,47 @@ func TestPreRequestHookReusedContextFollowsConfig(t *testing.T) {
 		t.Fatal("disabled config: the caller's explicit override was lost")
 	}
 }
+
+// TestPreLLMHookDecisionEmulationUsesRecordedSetting pins that PreLLMHook emulates a decision by
+// the convert_decision_to_responses value PreRequestHook recorded for the request, the one the
+// model-catalog resolver chose the provider under, so a config update between the two hooks does
+// not convert the request for a provider picked under the other setting. With nothing recorded
+// (a request that skipped PreRequestHook) the live config applies.
+func TestPreLLMHookDecisionEmulationUsesRecordedSetting(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		atPreRequest  *bool // nil skips PreRequestHook
+		atPreLLM      bool
+		wantConverted bool
+	}{
+		{name: "enabled after PreRequestHook recorded off", atPreRequest: schemas.Ptr(false), atPreLLM: true},
+		{name: "disabled after PreRequestHook recorded on", atPreRequest: schemas.Ptr(true), atPreLLM: false, wantConverted: true},
+		{name: "nothing recorded follows the live config", atPreLLM: true, wantConverted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Init(Config{}, bifrost.NewNoOpLogger(), nil)
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			ctx := newTestContext()
+			req := &schemas.BifrostRequest{
+				RequestType:     schemas.DecisionRequest,
+				DecisionRequest: &schemas.BifrostDecisionRequest{Provider: schemas.OpenAI, Model: "gpt-4o"},
+			}
+			if tc.atPreRequest != nil {
+				p.UpdateConfig(Config{ConvertDecisionToResponses: *tc.atPreRequest})
+				if err := p.PreRequestHook(ctx, req); err != nil {
+					t.Fatalf("PreRequestHook: %v", err)
+				}
+			}
+			p.UpdateConfig(Config{ConvertDecisionToResponses: tc.atPreLLM})
+			if _, _, err := p.PreLLMHook(ctx, req); err != nil {
+				t.Fatalf("PreLLMHook: %v", err)
+			}
+			changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType)
+			if converted := ok && changeType == schemas.ResponsesRequest; converted != tc.wantConverted {
+				t.Fatalf("converted to responses = %v, want %v", converted, tc.wantConverted)
+			}
+		})
+	}
+}

@@ -699,6 +699,47 @@ func TestCreateBaseProvider_CustomTypesafeBase(t *testing.T) {
 	}
 }
 
+// TestProviderServesDecisionsMatchesProviders pins schemas.ProviderServesDecisions, which the
+// model-catalog resolver uses to leave a provider with no decisions endpoint out of a bare
+// decision model's candidates, against each built-in provider's Decision: a provider outside
+// the set answers unsupported_operation for any model, and one inside it does not for a model it
+// serves natively (the call then fails on the unreachable upstream or the request instead).
+func TestProviderServesDecisionsMatchesProviders(t *testing.T) {
+	native := map[schemas.ModelProvider]string{
+		schemas.OpenAI: "gpt-6-luna", schemas.Azure: "microsoft-decision-1", schemas.Gemini: "gemini-decision-1",
+		schemas.Ollama: "nimble", schemas.Perplexity: "pplx-decider", schemas.Fireworks: "rune",
+		schemas.Databricks: "ai_decide", schemas.Cloudflare: "clef", schemas.Typesafe: "jev-1.13.0",
+		schemas.Baseten: "decision-models/x", schemas.OpenRouter: "typesafe/jev-1.13.0",
+	}
+	bifrost := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+	for _, prov := range schemas.StandardProviders {
+		t.Run(string(prov), func(t *testing.T) {
+			provider, err := bifrost.createBaseProvider(prov, &schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{BaseURL: "http://127.0.0.1:1", DefaultRequestTimeoutInSeconds: 1},
+			})
+			if err != nil {
+				t.Fatalf("createBaseProvider: %v", err)
+			}
+			model, ok := native[prov]
+			if !ok {
+				model = "any-model"
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(2*time.Second))
+			defer ctx.Cancel()
+			_, bifrostErr := provider.Decision(ctx, schemas.Key{ID: "k", Value: *schemas.NewSecretVar("sk-test")}, &schemas.BifrostDecisionRequest{
+				Provider:  prov,
+				Model:     model,
+				Input:     schemas.DecisionInput{Text: schemas.Ptr("state")},
+				Questions: []schemas.DecisionQuestion{{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("q"), Instructions: schemas.NewDecisionText("Is it?")}},
+			})
+			unsupported := bifrostErr != nil && bifrostErr.Error != nil && bifrostErr.Error.Code != nil && *bifrostErr.Error.Code == "unsupported_operation"
+			if schemas.ProviderServesDecisions(prov) == unsupported {
+				t.Fatalf("ProviderServesDecisions(%s) = %v, but Decision(%q) unsupported_operation = %v", prov, schemas.ProviderServesDecisions(prov), model, unsupported)
+			}
+		})
+	}
+}
+
 func TestHandleProviderRequest_OCROperationNotAllowed(t *testing.T) {
 	providerConfig := &schemas.ProviderConfig{
 		NetworkConfig: schemas.NetworkConfig{
