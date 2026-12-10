@@ -1,6 +1,6 @@
 import type { TraceSpan } from "@/lib/types/traces";
 import { describe, expect, it } from "vitest";
-import { buildThread, buildTraceTree, spanUsage } from "./traceTree";
+import { buildThread, buildTraceTree, pageOffsets, paginationForSort, spanUsage, storedPageSize } from "./traceTree";
 
 function span(
 	id: string,
@@ -106,6 +106,42 @@ describe("buildThread", () => {
 	});
 });
 
+describe("buildTraceTree subtree usage", () => {
+	it("counts a call once when a wrapper and its child report the same response id", () => {
+		const tree = buildTraceTree([
+			span("root", undefined, 0, 100),
+			span("wrapper", "root", 10, 90, {
+				provider_response_id: "r1",
+				link_snapshot: { total_tokens: 100, cost: 0.01, response_ids: ["r1", "r2"] },
+			}),
+			span("child", "wrapper", 20, 80, { kind: "llm", provider_response_id: "r1", total_tokens: 100, cost: 0.02 }),
+			span("fallback", "wrapper", 20, 40, { kind: "llm", provider_response_id: "r2", total_tokens: 30, cost: 0.003 }),
+			span("other", "root", 50, 60, { kind: "llm", provider_response_id: "r3", total_tokens: 7, cost: 0.001 }),
+		]);
+		const root = tree.rows[0];
+		expect(root.subtreeTokens).toBe(107);
+		expect(root.subtreeCost).toBeCloseTo(0.011);
+		const child = tree.rows.find((node) => node.span.span_id === "child")!;
+		expect(child.subtreeTokens).toBe(0);
+		const fallback = tree.rows.find((node) => node.span.span_id === "fallback")!;
+		expect(fallback.subtreeTokens).toBe(0);
+	});
+
+	it("takes a call's tokens and cost from the spans that report them, in either order", () => {
+		const tokensOnly = { kind: "llm", provider_response_id: "r1", total_tokens: 40 } as const;
+		const costOnly = { kind: "llm", provider_response_id: "r1", cost: 0.02 } as const;
+		for (const [first, second] of [
+			[tokensOnly, costOnly],
+			[costOnly, tokensOnly],
+		]) {
+			const tree = buildTraceTree([span("root", undefined, 0, 100), span("a", "root", 10, 90, first), span("b", "root", 20, 80, second)]);
+			const root = tree.rows[0];
+			expect(root.subtreeTokens).toBe(40);
+			expect(root.subtreeCost).toBeCloseTo(0.02);
+		}
+	});
+});
+
 describe("spanUsage", () => {
 	it("counts a linked span with the gateway's figures, not the SDK's", () => {
 		const usage = spanUsage(
@@ -122,5 +158,40 @@ describe("spanUsage", () => {
 		const usage = spanUsage(span("llm", undefined, 0, 10, { total_tokens: 50, cost: 0.01, cost_estimated: true }));
 		expect(usage.estimated).toBe(true);
 		expect(usage.linked).toBe(false);
+	});
+});
+describe("list paging", () => {
+	const page = { limit: 100, offset: 200, sort_by: "timestamp", order: "desc" as const };
+
+	it("keeps a page size the URL names over the stored preference", () => {
+		expect(storedPageSize({ hydrated: true, limitInUrl: true, preference: 25, limit: 100 })).toBeNull();
+	});
+
+	it("applies the stored preference once storage loads, when the URL names no page size", () => {
+		expect(storedPageSize({ hydrated: false, limitInUrl: false, preference: 25, limit: 50 })).toBeNull();
+		expect(storedPageSize({ hydrated: true, limitInUrl: false, preference: 25, limit: 50 })).toBe(25);
+		expect(storedPageSize({ hydrated: true, limitInUrl: false, preference: 50, limit: 50 })).toBeNull();
+	});
+
+	it("starts a new sort from the first row", () => {
+		expect(paginationForSort(page, "cost", false)).toEqual({ limit: 100, offset: 0, sort_by: "cost", order: "asc" });
+	});
+});
+describe("pageOffsets", () => {
+	it("steps by a page from an aligned offset", () => {
+		expect(pageOffsets({ offset: 0, limit: 50, total: 120 })).toEqual({ previous: null, next: 50 });
+		expect(pageOffsets({ offset: 50, limit: 50, total: 120 })).toEqual({ previous: 0, next: 100 });
+		expect(pageOffsets({ offset: 100, limit: 50, total: 120 })).toEqual({ previous: 50, next: null });
+	});
+
+	it("steps from the offset a link names, not from a rounded page number", () => {
+		// offset 50 with a page size of 100 shows rows 51-150: Next starts at 150, Previous at 0.
+		expect(pageOffsets({ offset: 50, limit: 100, total: 300 })).toEqual({ previous: 0, next: 150 });
+		// With 120 rows nothing follows row 150, so there is no Next.
+		expect(pageOffsets({ offset: 50, limit: 100, total: 120 })).toEqual({ previous: 0, next: null });
+	});
+
+	it("has neither direction for an empty list", () => {
+		expect(pageOffsets({ offset: 0, limit: 50, total: 0 })).toEqual({ previous: null, next: null });
 	});
 });
