@@ -808,7 +808,17 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 
 		logger.Debug("Performing OAuth discovery for missing endpoints", "server_url", config.ServerURL)
 
-		metadata, err := DiscoverOAuthMetadata(ctx, config.ServerURL)
+		// A supplied authorize URL overrides the discovered one, so only the token
+		// endpoint has to be usable; the authorization endpoint is checked only when
+		// discovery provides it.
+		discover := DiscoverOAuthMetadata
+		if authorizeURL != "" {
+			discover = DiscoverTokenEndpointMetadata
+		}
+		metadata, err := discover(ctx, config.ServerURL)
+		if errors.Is(err, ErrProxiedLookupUnavailable) { // a retry may succeed: no manual endpoints asked for
+			return nil, fmt.Errorf("OAuth discovery did not start: %w", err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w. Please provide authorize_url, token_url, and registration_url manually", ErrOAuthDiscoveryFailed, err)
 		}
@@ -853,6 +863,9 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 	// Validate required fields after discovery
 	if authorizeURL == "" {
 		return nil, fmt.Errorf("authorize_url is required (provide manually or ensure server supports OAuth discovery)")
+	}
+	if err := ValidateAuthorizeURL(authorizeURL); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidAuthorizeURL, err)
 	}
 	if tokenURL == "" {
 		return nil, fmt.Errorf("token_url is required (provide manually or ensure server supports OAuth discovery)")
@@ -1271,6 +1284,9 @@ func (p *OAuth2Provider) buildUpstreamAuthorizeURLForFlow(ctx context.Context, f
 	if err != nil {
 		return "", fmt.Errorf("failed to parse oauth scopes for flow %s: %w", flow.ID, err)
 	}
+	if err := ValidateAuthorizeURL(templateConfig.AuthorizeURL); err != nil {
+		return "", fmt.Errorf("oauth flow %s: %w: %w", flow.ID, ErrInvalidAuthorizeURL, err)
+	}
 	return p.buildAuthorizeURLWithPKCE(
 		templateConfig.AuthorizeURL,
 		templateConfig.GetResolvedClientID(),
@@ -1525,7 +1541,7 @@ func sleepIfNotLastAttempt(ctx context.Context, attempt int, baseDelay time.Dura
 // Anything unresolvable is public-only.
 func (p *OAuth2Provider) requirePublicTargetFor(ctx context.Context, mcpClientID string, oauthConfig *tables.TableOauthConfig) bool {
 	if mcpClientID != "" {
-		client, err := p.configStore.GetMCPClientConfigByID(ctx, mcpClientID)
+		client, err := p.configStore.GetMCPClientByID(ctx, mcpClientID)
 		if client != nil && err == nil {
 			return client.RequirePublicTarget
 		}
@@ -1875,6 +1891,10 @@ var (
 	// ErrOAuthDiscoveryFailed means the authorization endpoints could not be discovered from the MCP
 	// server, so the caller has to provide them in the OAuth config.
 	ErrOAuthDiscoveryFailed = errors.New("OAuth discovery failed")
+
+	// ErrInvalidAuthorizeURL means the OAuth config's authorize URL is not an absolute http(s) URL
+	// with a host, so a browser cannot be sent to it.
+	ErrInvalidAuthorizeURL = errors.New("invalid authorize_url")
 )
 
 // ReregisterDynamicClient obtains a fresh client_id (and secret, if the
@@ -2403,40 +2423,6 @@ func (p *OAuth2Provider) EvictUserTokensByMCPClient(mcpClientID string) {
 		return
 	}
 	p.userTokens.EvictByMCPClient(mcpClientID)
-	p.evictIDJAGGrants(func(k idjagGrantKey) bool { return k.clientID == mcpClientID })
+	p.idjagGrants.evictByMCPClient(mcpClientID)
 	p.resourceEndpoints.Delete(mcpClientID)
-}
-
-// EvictUserTokensByVirtualKey drops every cached vk-mode access token bound
-// to the given virtual key, across all MCP clients. Used after virtual key
-// mutations that orphan or delete its token rows as a set. Side-effect only
-// and safe to call when the cache is absent.
-func (p *OAuth2Provider) EvictUserTokensByVirtualKey(virtualKeyID string) {
-	if p == nil {
-		return
-	}
-	p.userTokens.EvictByVirtualKey(virtualKeyID)
-}
-
-// EvictUserTokensByUser drops every cached user-mode access token bound to
-// the given user, across all MCP clients. Used after user-level mutations
-// that orphan or delete the user's token rows as a set. Side-effect only
-// and safe to call when the cache is absent.
-func (p *OAuth2Provider) EvictUserTokensByUser(userID string) {
-	if p == nil {
-		return
-	}
-	p.userTokens.EvictByUser(userID)
-	p.evictIDJAGGrants(func(k idjagGrantKey) bool { return k.userID == userID })
-}
-
-// FlushUserTokenCache drops every cached per-user access token. The coarse
-// fallback for mutations whose blast radius cannot be scoped to one client
-// or virtual key. Side-effect only.
-func (p *OAuth2Provider) FlushUserTokenCache() {
-	if p == nil {
-		return
-	}
-	p.userTokens.Flush()
-	p.evictIDJAGGrants(func(idjagGrantKey) bool { return true })
 }

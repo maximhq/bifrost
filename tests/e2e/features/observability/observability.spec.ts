@@ -114,6 +114,44 @@ test.describe('Observability', () => {
       const value = await endpointInput.inputValue()
       expect(value).toBe(testEndpoint)
     })
+
+    test('should persist OTel custom labels across reload', async ({ observabilityPage }) => {
+      const page = observabilityPage.page
+      await observabilityPage.selectConnector('otel')
+      await observabilityPage.expandOtelProfile(0)
+
+      // A traces-enabled profile needs a collector URL before it can be saved; a
+      // metrics-only profile hides the input.
+      const collectorInput = page.getByPlaceholder(/otel-collector/i).first()
+      if ((await collectorInput.isVisible().catch(() => false)) && (await collectorInput.inputValue()) === '') {
+        await collectorInput.fill('http://test-otel-collector:4318/v1/traces')
+      }
+
+      await observabilityPage.enableMetricsExport()
+      const metricsInput = page.getByPlaceholder(/v1\/metrics|otel-collector.*metrics/i).first()
+      if ((await metricsInput.inputValue()) === '') {
+        await metricsInput.fill('http://test-otel-collector:4318/v1/metrics')
+      }
+
+      const labelsInput = page.getByTestId('otel-custom-labels-textarea-0')
+      const originalLabels = await labelsInput.inputValue()
+      try {
+        await labelsInput.fill('app_id, environment')
+        await observabilityPage.saveConfiguration()
+
+        await page.reload()
+        await observabilityPage.enableMetricsExport()
+        await expect(page.getByTestId('otel-custom-labels-textarea-0')).toHaveValue('app_id, environment')
+      } finally {
+        // Put the profile's labels back even when the assertion fails.
+        await observabilityPage.enableMetricsExport()
+        const restoreInput = page.getByTestId('otel-custom-labels-textarea-0')
+        if ((await restoreInput.inputValue()) !== originalLabels) {
+          await restoreInput.fill(originalLabels)
+          await observabilityPage.saveConfiguration()
+        }
+      }
+    })
   })
 
   test.describe('Maxim Connector', () => {

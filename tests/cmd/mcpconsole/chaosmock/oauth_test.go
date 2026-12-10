@@ -687,6 +687,79 @@ func TestOAuthVerbsNeedOAuthAndAValidConfig(t *testing.T) {
 	}
 }
 
+// TestAuthorizationServerPublishesConfiguredAuthorizationEndpoint: authorization_endpoint
+// replaces the published authorization endpoint verbatim, even a value that is not a web
+// address, so a client's check of a discovered endpoint can be exercised. Empty keeps the
+// server's own /authorize.
+func TestAuthorizationServerPublishesConfiguredAuthorizationEndpoint(t *testing.T) {
+	published := func(fleet *chaosmock.Fleet) any {
+		t.Helper()
+		resp, err := http.Get(fleet.URL() + "/.well-known/oauth-authorization-server/s/alpha/as")
+		if err != nil {
+			t.Fatalf("metadata request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		var meta map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
+			t.Fatalf("metadata is not JSON: %v", err)
+		}
+		if meta["token_endpoint"] != fleet.URL()+"/s/alpha/as/token" {
+			t.Errorf("the token endpoint must stay the server's own, got %v", meta["token_endpoint"])
+		}
+		return meta["authorization_endpoint"]
+	}
+
+	fleet, _ := oauthFleet(t, map[string]any{"authorization_endpoint": "javascript:alert(1)"})
+	if got := published(fleet); got != "javascript:alert(1)" {
+		t.Errorf("expected the configured authorization_endpoint, got %v", got)
+	}
+	post(t, fleet.URL()+"/control/alpha/auth", map[string]any{"auth": map[string]any{"oauth": map[string]any{}}})
+	if got := published(fleet); got != fleet.URL()+"/s/alpha/as/authorize" {
+		t.Errorf("expected the server's own authorize endpoint once the override is cleared, got %v", got)
+	}
+}
+
+// TestAuthorizationServerPublishesConfiguredRegistrationEndpoint: registration_endpoint
+// replaces the published registration endpoint verbatim, so a client's handling of a
+// discovered endpoint on another host can be exercised. Empty keeps the server's own
+// /register, and registration false still publishes none.
+func TestAuthorizationServerPublishesConfiguredRegistrationEndpoint(t *testing.T) {
+	published := func(fleet *chaosmock.Fleet) (any, bool) {
+		t.Helper()
+		resp, err := http.Get(fleet.URL() + "/.well-known/oauth-authorization-server/s/alpha/as")
+		if err != nil {
+			t.Fatalf("metadata request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("metadata read failed: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("metadata answered %d, want 200: %s", resp.StatusCode, body)
+		}
+		var meta map[string]any
+		if err := json.Unmarshal(body, &meta); err != nil {
+			t.Fatalf("metadata is not JSON: %v: %s", err, body)
+		}
+		got, ok := meta["registration_endpoint"]
+		return got, ok
+	}
+
+	fleet, _ := oauthFleet(t, map[string]any{"registration_endpoint": "http://private.proxy.test:9/s/alpha/as/register"})
+	if got, _ := published(fleet); got != "http://private.proxy.test:9/s/alpha/as/register" {
+		t.Errorf("expected the configured registration_endpoint, got %v", got)
+	}
+	post(t, fleet.URL()+"/control/alpha/auth", map[string]any{"auth": map[string]any{"oauth": map[string]any{}}})
+	if got, _ := published(fleet); got != fleet.URL()+"/s/alpha/as/register" {
+		t.Errorf("expected the server's own registration endpoint once the override is cleared, got %v", got)
+	}
+	post(t, fleet.URL()+"/control/alpha/auth", map[string]any{"auth": map[string]any{"oauth": map[string]any{"registration": false, "registration_endpoint": "http://localhost:9/register"}}})
+	if got, ok := published(fleet); ok {
+		t.Errorf("expected no registration endpoint with registration off, got %v", got)
+	}
+}
+
 // TestAuthorizationServerTakesClientMetadataDocuments: an https client_id is fetched as a Client
 // ID Metadata Document through metadata_documents_via, with the document's own host and scheme in
 // Host and X-Forwarded-Proto, once per client, and the client then redeems its code with no

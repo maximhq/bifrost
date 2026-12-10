@@ -1340,31 +1340,51 @@ func geminiInteractionsArgumentObjects(frame []byte) []string {
 	return paths
 }
 
-// geminiInteractionsStreamedText collects each step's streamed text, keyed by step index and kind. The text and
-// call arguments a completion repeats whole are values of their own.
+// geminiInteractionsStreamedText collects what the passthrough reader reads of an Interactions stream: each model
+// output step's text, from the text parts its start event carries and its text deltas, and each function call step's
+// arguments, from its start event and its argument deltas (see interactionsArgumentsDelta). The answer text and call
+// arguments a completion repeats whole are values of their own. Thought summaries are not collected.
 func geminiInteractionsStreamedText(frame gjson.Result, pieces rawStreamedPieces) {
-	if path := geminiInteractionsDeltaTextPath(frame); path != "" {
-		pieces.add(rawStreamedValue{kind: frame.Get("delta.type").String(), index: rawStreamIndex(frame, "index")}, frame.Get(path))
-		return
+	index := rawStreamIndex(frame, "index")
+	switch frame.Get("event_type").String() {
+	case "step.start":
+		switch frame.Get("step.type").String() {
+		case "model_output":
+			for _, path := range geminiInteractionsStepTextPaths(frame.Get("step"), "step") {
+				pieces.add(rawStreamedValue{kind: "text", index: index}, frame.Get(path))
+			}
+		case "function_call":
+			// A function call can start with its arguments whole; each of their strings is a value of its own.
+			addWholeStrings(frame.Get("step.arguments"), pieces)
+		}
+	case "step.delta":
+		switch delta := frame.Get("delta"); delta.Get("type").String() {
+		case "text":
+			pieces.add(rawStreamedValue{kind: "text", index: index}, delta.Get("text"))
+		case "arguments_delta":
+			pieces.add(rawStreamedValue{kind: "arguments", index: index}, interactionsArgumentsDelta(delta))
+		}
+	default:
+		geminiInteractionsCompletedSteps(frame, func(step gjson.Result, path string) {
+			switch step.Get("type").String() {
+			case "model_output":
+				for _, text := range geminiInteractionsStepTextPaths(step, path) {
+					addWholeStrings(frame.Get(text), pieces)
+				}
+			case "function_call":
+				addWholeStrings(frame.Get(path+".arguments"), pieces)
+			}
+		})
 	}
-	if frame.Get("event_type").String() == "step.start" {
-		kind := "text"
-		if frame.Get("step.type").String() == "thought" {
-			kind = "thought_summary"
-		}
-		for _, path := range geminiInteractionsStepTextPaths(frame.Get("step"), "step") {
-			pieces.add(rawStreamedValue{kind: kind, index: rawStreamIndex(frame, "index")}, frame.Get(path))
-		}
-		return
+}
+
+// interactionsArgumentsDelta returns the argument fragment an Interactions arguments_delta carries: arguments on the
+// Gemini API, partial_arguments on Vertex.
+func interactionsArgumentsDelta(delta gjson.Result) gjson.Result {
+	if arguments := delta.Get("arguments"); arguments.Exists() {
+		return arguments
 	}
-	geminiInteractionsCompletedSteps(frame, func(step gjson.Result, path string) {
-		for _, text := range geminiInteractionsStepTextPaths(step, path) {
-			addWholeStrings(frame.Get(text), pieces)
-		}
-		if step.Get("type").String() == "function_call" {
-			addWholeStrings(frame.Get(path+".arguments"), pieces)
-		}
-	})
+	return delta.Get("partial_arguments")
 }
 
 // replicateStreamedText collects the Data of each output event.

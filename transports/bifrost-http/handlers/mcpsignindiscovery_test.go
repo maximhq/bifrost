@@ -120,7 +120,7 @@ func failDiscoveryWrites(t testing.TB, cfg *lib.Config, store configstore.Config
 func createSignInClient(t *testing.T, store configstore.ConfigStore, client *schemas.MCPClientConfig, perUser bool) {
 	t.Helper()
 	client.PerUserDiscovery = schemas.Ptr(perUser)
-	require.NoError(t, store.CreateMCPClientConfig(context.Background(), client))
+	require.NoError(t, store.CreateMCPClientConfig(context.Background(), client, nil))
 }
 
 // createOAuthConfig stores the OAuth config "oauth-notes", whose token endpoint
@@ -204,6 +204,15 @@ func callOAuthCallback(t *testing.T, h *OAuthHandler, state string) string {
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodGet)
 	req.SetRequestURI("/api/oauth/callback?state=" + state + "&code=code-1")
+	// The callback comes back to the browser that started the flow, cookie included.
+	flow, err := h.store.ConfigStore.GetOauthUserSessionByState(context.Background(), state)
+	require.NoError(t, err)
+	require.NotNil(t, flow)
+	const browserValue = "test-browser-value"
+	recorded, err := h.store.ConfigStore.RecordOAuthFlowBrowserBinding(context.Background(), flow.ID, state, oauthFlowBindingHash([]byte(browserValue)))
+	require.NoError(t, err)
+	require.True(t, recorded)
+	req.Header.SetCookie(oauthFlowCookieName(state), browserValue)
 	var ctx fasthttp.RequestCtx
 	ctx.Init(&req, nil, nil)
 	h.handleOAuthCallback(&ctx)
