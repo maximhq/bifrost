@@ -1,4 +1,4 @@
-import type { TraceSpan } from "@/lib/types/traces";
+import type { TraceBreakdownRow, TraceSpan } from "@/lib/types/traces";
 
 /** One row of the span tree: a span, its depth, and where it sits on the trace's timeline. */
 export interface TraceTreeNode {
@@ -843,4 +843,31 @@ export function navigationIndex(rows: NavigationRow[], current: NavigationRow & 
 			(!current.project || row.project === current.project) &&
 			(!current.bySpan || row.span === current.span),
 	);
+}
+
+/** How many projects the trace breakdown lists at most, the busiest first: see GetTraceBreakdown. */
+export const TRACE_BREAKDOWN_LIMIT = 100;
+
+/** A project's traffic as the projects list shows it. */
+export type ProjectTraffic =
+	| { state: "loading" }
+	| { state: "unavailable" }
+	| { state: "known"; traces: number; tokens: number; cost: number };
+
+/**
+ * A project's traffic from the stats breakdown. A project missing from a successful breakdown has no
+ * traffic, unless the breakdown is full: it lists only the busiest projects, so the project's totals
+ * are unknown. A failed request is unavailable, never zero.
+ */
+export function projectTraffic(
+	projectId: string,
+	stats: { by_project: TraceBreakdownRow[] | null } | undefined,
+	status: { isLoading: boolean; isError: boolean },
+): ProjectTraffic {
+	if (!stats) return status.isError && !status.isLoading ? { state: "unavailable" } : { state: "loading" };
+	const rows = stats.by_project ?? [];
+	const row = rows.find((candidate) => candidate.key === projectId);
+	if (row) return { state: "known", traces: row.trace_count, tokens: row.total_tokens, cost: row.total_cost };
+	if (rows.length >= TRACE_BREAKDOWN_LIMIT) return { state: "unavailable" };
+	return { state: "known", traces: 0, tokens: 0, cost: 0 };
 }
