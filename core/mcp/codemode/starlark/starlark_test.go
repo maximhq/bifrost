@@ -2824,7 +2824,7 @@ func TestCodeMode_SendsParamHeadersAtModernProtocol(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal code args: %v", err)
 	}
-	msg, err := mode.ExecuteTool(
+	msg, _, err := mode.ExecuteTool(
 		schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
 		schemas.ChatAssistantMessageToolCall{
 			Function: schemas.ChatAssistantMessageToolCallFunction{
@@ -2899,11 +2899,11 @@ func TestCodeModeExecuteToolCodeAddsUpNestedCosts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		msg, cost, err := mode.ExecuteToolWithCost(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.ChatAssistantMessageToolCall{
+		msg, cost, err := mode.ExecuteTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.ChatAssistantMessageToolCall{
 			Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(codemcp.ToolTypeExecuteToolCode), Arguments: string(args)},
 		})
 		if err != nil {
-			t.Fatalf("ExecuteToolWithCost failed: %v", err)
+			t.Fatalf("ExecuteTool failed: %v", err)
 		}
 		return msg, cost
 	}
@@ -2926,7 +2926,7 @@ func TestCodeModeExecuteToolCodeAddsUpNestedCosts(t *testing.T) {
 	})
 
 	t.Run("the other code mode tools have no cost", func(t *testing.T) {
-		_, cost, err := mode.ExecuteToolWithCost(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.ChatAssistantMessageToolCall{
+		_, cost, err := mode.ExecuteTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.ChatAssistantMessageToolCall{
 			Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(codemcp.ToolTypeListToolFiles), Arguments: "{}"},
 		})
 		if err != nil || cost != nil {

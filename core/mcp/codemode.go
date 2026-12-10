@@ -29,8 +29,10 @@ type CodeMode interface {
 	GetTools() []schemas.ChatTool
 
 	// ExecuteTool handles a code mode tool call by name.
-	// Returns the response message and any error that occurred.
-	ExecuteTool(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error)
+	// Returns the response message, the send-back cost the plugin gate returned for the tool
+	// calls an executeToolCode run made (nil for the other tools, or when none was priced),
+	// and any error that occurred.
+	ExecuteTool(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost, error)
 
 	// IsCodeModeTool returns true if the given tool name is a code mode tool.
 	IsCodeModeTool(toolName string) bool
@@ -45,15 +47,6 @@ type CodeMode interface {
 	// This is called by MCPManager after construction to inject the dependencies
 	// (ClientManager, plugin pipeline, etc.) that weren't available at CodeMode creation time.
 	SetDependencies(deps *CodeModeDependencies)
-}
-
-// CostReportingCodeMode is an optional interface for a CodeMode that adds up the send-back
-// costs the plugin gate returned for the tool calls an executeToolCode run made. Checked via
-// type assertion in place of ExecuteTool; the executeToolCode result then carries the total.
-// A CodeMode that does not implement it still works: its nested calls carry their own cost,
-// and executeToolCode carries none.
-type CostReportingCodeMode interface {
-	ExecuteToolWithCost(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost, error)
 }
 
 // CodeModeConfig holds the configuration for a CodeMode implementation.

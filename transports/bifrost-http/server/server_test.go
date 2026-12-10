@@ -151,11 +151,6 @@ func (reloadVirtualKeyToolManager) ExecuteResponsesMCPTool(context.Context, *sch
 	return nil, nil
 }
 
-// SendBackCostEnabled is unused by these tests.
-func (reloadVirtualKeyToolManager) SendBackCostEnabled(context.Context) bool {
-	return false
-}
-
 // TestReloadVirtualKeyAvoidsGovernanceSnapshot pins that reloading one key reads and replaces it
 // directly rather than through a full governance snapshot, which is what keeps a key edit cheap on
 // a deployment holding many keys.

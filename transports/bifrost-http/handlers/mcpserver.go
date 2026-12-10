@@ -46,8 +46,6 @@ type MCPToolManager interface {
 	GetMCPServerInstructions(ctx context.Context) string
 	ExecuteChatMCPTool(ctx context.Context, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError)
 	ExecuteResponsesMCPTool(ctx context.Context, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError)
-	// SendBackCostEnabled reports whether a tool call made with ctx returns its send-back cost.
-	SendBackCostEnabled(ctx context.Context) bool
 }
 
 // MCPGatewayAdmitter decides whether a /mcp request may be served, and what it may reach. It runs
@@ -562,10 +560,15 @@ func withProgressRelay(ctx context.Context, meta *mcp.Meta) context.Context {
 }
 
 // toolCostCapture returns ctx carrying a capture for the call's send-back cost, found through the
-// child context the executor creates for the call, and the capture. A call that will carry no cost
-// gets ctx unchanged and a nil capture.
+// child context the executor creates for the call, and the capture. The cost is on when the
+// request's x-bf-send-back-cost override says so, else when client.send_back_cost is set; a call
+// with it off gets ctx unchanged and a nil capture.
 func (h *MCPServerHandler) toolCostCapture(ctx context.Context) (context.Context, *schemas.MCPToolCostCapture) {
-	if !h.toolManager.SendBackCostEnabled(ctx) {
+	enabled, overridden := ctx.Value(schemas.BifrostContextKeySendBackCost).(bool)
+	if !overridden {
+		enabled = h.config.ClientConfig != nil && h.config.ClientConfig.SendBackCost
+	}
+	if !enabled {
 		return ctx, nil
 	}
 	return schemas.WithMCPToolCostCapture(ctx)

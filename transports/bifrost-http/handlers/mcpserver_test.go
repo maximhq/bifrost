@@ -130,8 +130,6 @@ func (f *fakeInstructionsToolManager) ExecuteResponsesMCPTool(context.Context, *
 	return nil, nil
 }
 
-func (f *fakeInstructionsToolManager) SendBackCostEnabled(context.Context) bool { return false }
-
 // fakeResultToolManager serves one tool and answers every call with the configured message.
 type fakeResultToolManager struct {
 	fakeInstructionsToolManager
@@ -147,9 +145,15 @@ func (f *fakeResultToolManager) ExecuteChatMCPTool(context.Context, *schemas.Cha
 // tool and returns the decoded result.
 func callToolResult(t *testing.T, tm MCPToolManager) map[string]any {
 	t.Helper()
+	return callToolResultWith(t, tm, &configstore.ClientConfig{})
+}
+
+// callToolResultWith is callToolResult on a gateway with clientConfig.
+func callToolResultWith(t *testing.T, tm MCPToolManager, clientConfig *configstore.ClientConfig) map[string]any {
+	t.Helper()
 	h := &MCPServerHandler{
 		toolManager: tm,
-		config:      &lib.Config{ClientConfig: &configstore.ClientConfig{}},
+		config:      &lib.Config{ClientConfig: clientConfig},
 	}
 	h.mcpServer = h.buildServer()
 	tools, _ := h.serverTools([]schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "alpha-echo"}}})
@@ -2206,7 +2210,6 @@ func (c coreGatewayManager) ExecuteChatMCPTool(ctx context.Context, call *schema
 func (c coreGatewayManager) ExecuteResponsesMCPTool(context.Context, *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
 	return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "not used"}}
 }
-func (c coreGatewayManager) SendBackCostEnabled(context.Context) bool { return false }
 func (c coreGatewayManager) GetAvailableMCPPrompts(ctx context.Context) []mcp.Prompt {
 	return c.m.GetAvailablePrompts(ctx)
 }
@@ -2902,16 +2905,13 @@ func TestMCPGateway_CallsAnOpenAPIServersTool(t *testing.T) {
 
 // pricedToolManager answers every call like fakeResultToolManager and, as core does with send-back
 // cost on, fills the cost capture it finds on the call's context. It reads it through a child
-// context, the way BifrostHTTPServer.ExecuteChatMCPTool wraps every /mcp call. off reports the
-// cost as off, and sawCapture records whether the last call carried a capture.
+// context, the way BifrostHTTPServer.ExecuteChatMCPTool wraps every /mcp call. sawCapture records
+// whether the last call carried a capture.
 type pricedToolManager struct {
 	fakeResultToolManager
 	cost       *schemas.BifrostCost
-	off        bool
 	sawCapture bool
 }
-
-func (p *pricedToolManager) SendBackCostEnabled(context.Context) bool { return !p.off }
 
 func (p *pricedToolManager) ExecuteChatMCPTool(ctx context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
 	callCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
@@ -2930,7 +2930,8 @@ func TestToolsCallCarriesSendBackCostInMeta(t *testing.T) {
 	message := &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: &ok}, ChatToolMessage: &schemas.ChatToolMessage{}}
 	cost := &schemas.BifrostCost{AdditionalCost: 0.002, AdditionalCostDetails: &schemas.AdditionalCostDetails{MCPCost: 0.002}, TotalCost: 0.002}
 
-	priced := callToolResult(t, &pricedToolManager{fakeResultToolManager: fakeResultToolManager{result: message}, cost: cost})
+	on := &configstore.ClientConfig{SendBackCost: true}
+	priced := callToolResultWith(t, &pricedToolManager{fakeResultToolManager: fakeResultToolManager{result: message}, cost: cost}, on)
 	meta, _ := priced["_meta"].(map[string]any)
 	require.NotNil(t, meta, "a priced call carries _meta: %v", priced)
 	assert.Equal(t, map[string]any{
@@ -2939,18 +2940,43 @@ func TestToolsCallCarriesSendBackCostInMeta(t *testing.T) {
 		"total_cost":              0.002,
 	}, meta["bifrost/cost"])
 
-	unpriced := callToolResult(t, &pricedToolManager{fakeResultToolManager: fakeResultToolManager{result: message}})
+	unpriced := callToolResultWith(t, &pricedToolManager{fakeResultToolManager: fakeResultToolManager{result: message}}, on)
 	assert.NotContains(t, unpriced, "_meta")
 
-	// With the cost off for the call, no capture is set up and no _meta is sent.
-	off := &pricedToolManager{fakeResultToolManager: fakeResultToolManager{result: message}, cost: cost, off: true}
+	// With client.send_back_cost off, no capture is set up and no _meta is sent.
+	off := &pricedToolManager{fakeResultToolManager: fakeResultToolManager{result: message}, cost: cost}
 	assert.NotContains(t, callToolResult(t, off), "_meta")
 	assert.False(t, off.sawCapture, "a call with the cost off carries no capture")
 }
 
+// The request's x-bf-send-back-cost override wins over client.send_back_cost in either direction.
+func TestToolCostCaptureFollowsTheRequestOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		setting     bool
+		override    any
+		wantCapture bool
+	}{
+		{"setting on", true, nil, true},
+		{"setting off", false, nil, false},
+		{"override on, setting off", false, true, true},
+		{"override off, setting on", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &MCPServerHandler{config: &lib.Config{ClientConfig: &configstore.ClientConfig{SendBackCost: tc.setting}}}
+			ctx := context.Background()
+			if tc.override != nil {
+				ctx = context.WithValue(ctx, schemas.BifrostContextKeySendBackCost, tc.override)
+			}
+			_, capture := h.toolCostCapture(ctx)
+			assert.Equal(t, tc.wantCapture, capture != nil)
+		})
+	}
+}
+
 // With the cost off, setting up a call adds nothing.
 func BenchmarkToolCostCaptureOff(b *testing.B) {
-	h := &MCPServerHandler{toolManager: &pricedToolManager{off: true}}
+	h := &MCPServerHandler{config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
 	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {

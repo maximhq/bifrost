@@ -15,8 +15,6 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-var _ mcp.CostReportingCodeMode = (*StarlarkCodeMode)(nil)
-
 // StarlarkCodeMode implements the CodeMode interface using a Starlark interpreter.
 // It provides a sandboxed Python-like execution environment with access to MCP tools.
 type StarlarkCodeMode struct {
@@ -111,37 +109,30 @@ func (s *StarlarkCodeMode) GetTools() []schemas.ChatTool {
 //
 // Returns:
 //   - *schemas.ChatMessage: The tool response message
+//   - *schemas.BifrostCost: The send-back cost of the tool calls an executeToolCode run made
+//     (nil for the other tools, or when the gate priced none)
 //   - error: Any error that occurred during execution
-func (s *StarlarkCodeMode) ExecuteTool(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
+func (s *StarlarkCodeMode) ExecuteTool(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost, error) {
 	if toolCall.Function.Name == nil {
-		return nil, fmt.Errorf("tool call missing function name")
+		return nil, nil, fmt.Errorf("tool call missing function name")
 	}
 
 	toolName := *toolCall.Function.Name
 
+	var msg *schemas.ChatMessage
+	var err error
 	switch toolName {
 	case mcp.ToolTypeListToolFiles:
-		return s.handleListToolFiles(ctx, toolCall)
+		msg, err = s.handleListToolFiles(ctx, toolCall)
 	case mcp.ToolTypeReadToolFile:
-		return s.handleReadToolFile(ctx, toolCall)
+		msg, err = s.handleReadToolFile(ctx, toolCall)
 	case mcp.ToolTypeGetToolDocs:
-		return s.handleGetToolDocs(ctx, toolCall)
+		msg, err = s.handleGetToolDocs(ctx, toolCall)
 	case mcp.ToolTypeExecuteToolCode:
-		msg, _, err := s.handleExecuteToolCode(ctx, toolCall)
-		return msg, err
-	default:
-		return nil, fmt.Errorf("unknown code mode tool: %s", toolName)
-	}
-}
-
-// ExecuteToolWithCost implements mcp.CostReportingCodeMode: it is ExecuteTool, plus the
-// send-back cost of the tool calls an executeToolCode run made (nil for the other code
-// mode tools, or when the gate priced none).
-func (s *StarlarkCodeMode) ExecuteToolWithCost(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost, error) {
-	if toolCall.Function.Name != nil && *toolCall.Function.Name == mcp.ToolTypeExecuteToolCode {
 		return s.handleExecuteToolCode(ctx, toolCall)
+	default:
+		return nil, nil, fmt.Errorf("unknown code mode tool: %s", toolName)
 	}
-	msg, err := s.ExecuteTool(ctx, toolCall)
 	return msg, nil, err
 }
 

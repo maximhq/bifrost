@@ -203,7 +203,7 @@ func TestRunWithPluginPipeline_LeavesUnpricedCallsUnpriced(t *testing.T) {
 }
 
 // costCodeMode is a CodeMode whose executeToolCode reports total as the send-back cost of
-// the tool calls its code made, as Starlark's ExecuteToolWithCost does.
+// the tool calls its code made, as Starlark's does.
 type costCodeMode struct {
 	CodeMode
 	total *schemas.BifrostCost
@@ -211,17 +211,9 @@ type costCodeMode struct {
 
 func (*costCodeMode) IsCodeModeTool(name string) bool { return name == ToolTypeExecuteToolCode }
 
-func (*costCodeMode) ExecuteTool(*schemas.BifrostContext, schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
-	return &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("ran")}}, nil
+func (c *costCodeMode) ExecuteTool(*schemas.BifrostContext, schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost, error) {
+	return &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("ran")}}, c.total, nil
 }
-
-func (c *costCodeMode) ExecuteToolWithCost(ctx *schemas.BifrostContext, call schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost, error) {
-	msg, err := c.ExecuteTool(ctx, call)
-	return msg, c.total, err
-}
-
-// plainCodeMode is a CodeMode without ExecuteToolWithCost, as a third-party one may be.
-type plainCodeMode struct{ CodeMode }
 
 // mcpCost is a tool cost of price.
 func mcpCost(price float64) *schemas.BifrostCost {
@@ -264,7 +256,7 @@ func TestExecuteToolWithHooks_CarriesTheCodeModeTotal(t *testing.T) {
 }
 
 // executeToolCode carries no cost when nothing its code called was priced (so also when the
-// setting is off), or when its CodeMode does not add costs up.
+// setting is off).
 func TestExecuteToolWithHooks_CodeModeWithoutATotal(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -272,7 +264,6 @@ func TestExecuteToolWithHooks_CodeModeWithoutATotal(t *testing.T) {
 	}{
 		{"no priced nested call", &costCodeMode{}},
 		{"a total of zero", &costCodeMode{total: mcpCost(0)}},
-		{"a CodeMode without ExecuteToolWithCost", plainCodeMode{&costCodeMode{total: mcpCost(0.004)}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := pricedToolManager(&responseRecordingPipeline{}, true)

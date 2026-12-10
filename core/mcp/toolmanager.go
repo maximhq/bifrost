@@ -887,12 +887,10 @@ func (m *ToolsManager) executeToolInternal(
 
 	// Check if this is a code mode tool and delegate to CodeMode implementation
 	if m.codeMode != nil && m.codeMode.IsCodeModeTool(toolName) {
-		if costExecutor, ok := m.codeMode.(CostReportingCodeMode); ok && onCodeModeCost != nil {
-			msg, cost, err := costExecutor.ExecuteToolWithCost(ctx, *toolCall)
+		msg, cost, err := m.codeMode.ExecuteTool(ctx, *toolCall)
+		if onCodeModeCost != nil {
 			onCodeModeCost(cost)
-			return msg, "", toolName, err
 		}
-		msg, err := m.codeMode.ExecuteTool(ctx, *toolCall)
 		return msg, "", toolName, err
 	}
 
