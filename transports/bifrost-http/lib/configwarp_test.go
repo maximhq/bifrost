@@ -228,7 +228,7 @@ func TestLoadConfig_IgnoresAMalformedWarpSection(t *testing.T) {
 	config, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err, "a malformed warp section does not stop the rest of config.json loading")
 	defer config.Close(ctx)
-	assert.Equal(t, 10, config.ClientConfig.InitialPoolSize, "the other sections still load")
+	assert.Equal(t, 10, config.ClientSettings().InitialPoolSize, "the other sections still load")
 
 	service, err := warp.NewService(config.ConfigStore, config.LiveStore)
 	require.NoError(t, err)

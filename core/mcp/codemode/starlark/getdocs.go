@@ -19,11 +19,11 @@ func (s *StarlarkCodeMode) createGetToolDocsTool() schemas.ChatTool {
 	getToolDocsProps := schemas.NewOrderedMapFromPairs(
 		schemas.KV("server", map[string]interface{}{
 			"type":        "string",
-			"description": "The server name (e.g., 'calculator'). Use listToolFiles to see available servers.",
+			"description": "Server name as listToolFiles lists it, e.g. github.",
 		}),
 		schemas.KV("tool", map[string]interface{}{
 			"type":        "string",
-			"description": "The tool name (e.g., 'add'). Use readToolFile to see available tools for a server.",
+			"description": "Tool name as readToolFile shows it, e.g. create_issue.",
 		}),
 	)
 	return schemas.ChatTool{
@@ -31,10 +31,9 @@ func (s *StarlarkCodeMode) createGetToolDocsTool() schemas.ChatTool {
 		Function: &schemas.ChatToolFunction{
 			Name: codemcp.ToolTypeGetToolDocs,
 			Description: schemas.Ptr(
-				"Get detailed documentation for a specific tool including full parameter descriptions, " +
-					"types, and usage examples. Use this when the compact signature from readToolFile " +
-					"is not sufficient to understand how to use a tool. " +
-					"Requires both server name and tool name as parameters.",
+				"Code mode, optional step 3 of 4. Returns the full documentation of one tool: its whole description, " +
+					"every parameter with its type, whether it is required and what it means, and how to read its result. " +
+					"Use it only when the readToolFile signature is not enough to call the tool correctly. Next: executeToolCode.",
 			),
 			Parameters: &schemas.ToolFunctionParameters{
 				Type:       "object",
@@ -66,38 +65,60 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	// Get available tools per client
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 
-	// Find matching client
+	// Find matching client. A discovered tool may itself be named like a path ("report.py")
+	// or carry its server's name ("codey.add"), so the supplied name is tried before the
+	// server prefix and the ".py" suffix are stripped from it. The names are parsed against
+	// every server the caller sees, and code mode is checked only for the server they name.
+	var matchedClientName string
 	var matchedTool *schemas.ChatTool
-	matchedClientName, candidates := s.matchCodeModeServer(ctx, availableToolsPerClient, serverName)
-	if len(candidates) > 1 {
-		errorMsg := fmt.Sprintf("Multiple servers match '%s':\n", serverName)
-		for _, name := range candidates {
-			errorMsg += fmt.Sprintf("  - %s\n", name)
+	requestedServer := serverName
+	match := func(servers []string) *schemas.ChatMessage {
+		var toolCandidates []string
+		serverName, toolCandidates = normalizeDocsArgs(requestedServer, toolName, servers)
+		clientName, candidates := s.matchCodeModeServer(ctx, availableToolsPerClient, serverName)
+		if len(candidates) > 1 {
+			errorMsg := fmt.Sprintf("Multiple servers match '%s':\n", serverName)
+			for _, name := range candidates {
+				errorMsg += fmt.Sprintf("  - %s\n", name)
+			}
+			errorMsg += "\nUse the exact server name from listToolFiles."
+			return createToolResponseMessage(toolCall, errorMsg, true)
 		}
-		errorMsg += "\nUse the exact server name from listToolFiles."
-		return createToolResponseMessage(toolCall, errorMsg, true), nil
+		if clientName == "" {
+			return nil
+		}
+		matchedClientName = clientName
+		tools := availableToolsPerClient[clientName]
+		for _, candidate := range toolCandidates {
+			if i := findToolReference(tools, candidate, clientName); i >= 0 {
+				matchedTool = &tools[i]
+				break
+			}
+		}
+		return nil
 	}
-	if matchedClientName != "" {
-		tools := availableToolsPerClient[matchedClientName]
-		if i := findToolReference(tools, toolName, matchedClientName); i >= 0 {
-			matchedTool = &tools[i]
-		}
+	servers := serverNames(availableToolsPerClient)
+	if resp := match(servers); resp != nil {
+		return resp, nil
 	}
 
 	// Handle server not found
 	if matchedClientName == "" {
-		var availableServers []string
-		for name := range availableToolsPerClient {
-			client := s.clientManager.GetClientByName(name)
-			if client != nil && client.ExecutionConfig.CodeModeFor(ctx) {
-				availableServers = append(availableServers, name)
+		// A server outside code mode may have claimed part of a dotted name, so parse the
+		// names again against the code mode servers alone before reporting the miss.
+		codeModeServers := s.codeModeServers(ctx, availableToolsPerClient)
+		if len(codeModeServers) < len(servers) {
+			if resp := match(codeModeServers); resp != nil {
+				return resp, nil
 			}
 		}
-		errorMsg := fmt.Sprintf("Server '%s' not found. Available servers are:\n", serverName)
-		for _, sn := range availableServers {
-			errorMsg += fmt.Sprintf("  - %s\n", sn)
+		if matchedClientName == "" {
+			errorMsg := fmt.Sprintf("Server '%s' not found. Available servers are:\n", serverName)
+			for _, sn := range codeModeServers {
+				errorMsg += fmt.Sprintf("  - %s\n", sn)
+			}
+			return createToolResponseMessage(toolCall, errorMsg, true), nil
 		}
-		return createToolResponseMessage(toolCall, errorMsg, true), nil
 	}
 
 	// Handle tool not found
@@ -121,6 +142,51 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	docContent := generateTypeDefinitions(matchedClientName, []schemas.ChatTool{*matchedTool}, callableChatToolNames(matchedClientName, availableToolsPerClient[matchedClientName]), true, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
 
 	return createToolResponseMessage(toolCall, docContent, false), nil
+}
+
+// normalizeDocsArgs lets getToolDocs accept the spellings readToolFile does: server as
+// "servers/<server>", "<server>.pyi" or a full tool path, and tool as "<tool>.pyi",
+// "servers/<server>/<tool>.pyi" or "<server>.<tool>". servers lists the connected server names.
+// toolCandidates lists the tool names to try in order: a bare name as supplied, with only
+// "()" dropped, so a tool named "report.pyi" keeps its suffix, then the name with its
+// directory and ".pyi" extension dropped, then without a "<server>." prefix, then without
+// a ".py" suffix too. A name with a directory is a stub path, so its ".pyi" is an extension,
+// and its directory must name parsedServer: a path into another server yields no candidates.
+func normalizeDocsArgs(server, tool string, servers []string) (parsedServer string, toolCandidates []string) {
+	parsedServer, _, _ = parseVFSFilePath(server, servers)
+	if parsedServer == "" {
+		parsedServer = strings.TrimSpace(server)
+	}
+	exactTool, _ := trimVFSPath(tool, nil)
+	if i := strings.LastIndexByte(exactTool, '/'); i >= 0 && !strings.EqualFold(exactTool[:i], parsedServer) {
+		return parsedServer, nil
+	}
+	exactTool = dropVFSDir(exactTool)
+	toolCandidates = []string{
+		exactTool,
+		stripServerPrefix(exactTool, parsedServer),
+		stripServerPrefix(dropVFSDir(normalizeVFSPath(tool, nil)), parsedServer),
+	}
+	if literal := strings.TrimSuffix(strings.TrimSpace(tool), "()"); !strings.Contains(literal, "/") {
+		toolCandidates = append([]string{literal, stripServerPrefix(literal, parsedServer)}, toolCandidates...)
+	}
+	return parsedServer, toolCandidates
+}
+
+// dropVFSDir drops a directory from a normalized tool path.
+func dropVFSDir(tool string) string {
+	if i := strings.LastIndexByte(tool, '/'); i >= 0 {
+		return tool[i+1:]
+	}
+	return tool
+}
+
+// stripServerPrefix drops a "<server>." prefix from a tool name.
+func stripServerPrefix(tool, server string) string {
+	if len(tool) > len(server)+1 && tool[len(server)] == '.' && strings.EqualFold(tool[:len(server)], server) {
+		return tool[len(server)+1:]
+	}
+	return tool
 }
 
 // generateTypeDefinitions generates Python documentation with docstrings from ChatTool schemas.
