@@ -192,14 +192,14 @@ export default function EvaluatorsTable({
 
 			<div className="flex grow flex-col overflow-hidden">
 				<div className="mb-2 grow overflow-hidden rounded-sm border">
-					<Table data-testid="evaluators-table" containerClassName="h-full overflow-auto">
+					<Table data-testid="evaluators-table" className="min-w-[1200px] table-fixed" containerClassName="h-full overflow-auto">
 						<TableHeader className="bg-muted sticky top-0 z-20">
 							<TableRow>
-								<TableHead className="min-w-[260px] font-semibold">{t("evals.list.columns.name")}</TableHead>
-								<TableHead className="w-[130px] font-semibold">{t("evals.list.columns.type")}</TableHead>
-								<TableHead className="w-[200px] font-semibold">{t("evals.list.columns.reads")}</TableHead>
+								<TableHead className="font-semibold">{t("evals.list.columns.name")}</TableHead>
+								<TableHead className="w-[120px] font-semibold">{t("evals.list.columns.type")}</TableHead>
+								<TableHead className="w-[180px] font-semibold">{t("evals.list.columns.reads")}</TableHead>
 								<TableHead className="w-[150px] font-semibold">{t("evals.list.columns.passesWhen")}</TableHead>
-								<TableHead className="w-[230px] font-semibold">{t("evals.list.columns.runsOn")}</TableHead>
+								<TableHead className="w-[220px] font-semibold">{t("evals.list.columns.runsOn")}</TableHead>
 								<TableHead className="w-[80px] font-semibold">{t("evals.list.columns.version")}</TableHead>
 								<TableHead className="w-[140px] font-semibold">{t("evals.list.columns.updated")}</TableHead>
 								<TableHead className="w-[60px] text-right font-semibold">
@@ -224,13 +224,13 @@ export default function EvaluatorsTable({
 										onClick={() => openEditor(evaluator.id)}
 										data-testid={`evaluators-row-${evaluator.id}`}
 									>
-										<TableCell className="max-w-[360px]">
+										<TableCell className="overflow-hidden">
 											<div className="flex items-center gap-2">
 												<span className="truncate font-medium" data-testid={`evaluators-name-${evaluator.id}`}>
 													{evaluator.name}
 												</span>
 												{evaluator.builtin_key && (
-													<Badge variant="secondary" className="shrink-0 font-normal">
+													<Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px] leading-4 font-normal">
 														{t("evals.sources.builtin")}
 													</Badge>
 												)}
@@ -240,23 +240,27 @@ export default function EvaluatorsTable({
 										<TableCell>
 											<EvaluatorTypeBadge type={evaluator.type} />
 										</TableCell>
-										<TableCell className="text-muted-foreground max-w-[200px] truncate font-mono text-xs">
+										<TableCell className="text-muted-foreground truncate text-xs" title={evaluator.variables.join(", ")}>
 											{evaluator.variables.length > 0 ? evaluator.variables.join(", ") : "-"}
 										</TableCell>
-										<TableCell>
-											<PassCriterionText criterion={evaluator.pass_criterion} />
+										<TableCell className="overflow-hidden">
+											<PassCriterionText criterion={evaluator.pass_criterion} truncate />
 										</TableCell>
 										<TableCell>
-											<div className="flex flex-wrap items-center gap-1.5">
+											<div className="flex min-w-0 flex-wrap items-center gap-1.5">
 												<RunsOn evaluator={evaluator} />
 												{noKey && (
-													<Badge variant="warning" className="shrink-0 font-normal" data-testid={`evaluators-no-eval-key-${evaluator.id}`}>
+													<Badge
+														variant="warning"
+														className="shrink-0 px-1.5 py-0 text-[10px] leading-4 font-normal"
+														data-testid={`evaluators-no-eval-key-${evaluator.id}`}
+													>
 														{t("evals.list.noEvalKey")}
 													</Badge>
 												)}
 											</div>
 										</TableCell>
-										<TableCell className="text-muted-foreground font-mono text-xs">
+										<TableCell className="text-muted-foreground text-xs">
 											{t("evals.list.versionShort", { version: evaluator.current_version })}
 										</TableCell>
 										<TableCell className="text-muted-foreground text-xs whitespace-nowrap">
@@ -378,15 +382,14 @@ export default function EvaluatorsTable({
 /** Where an evaluator runs: a model, an HTTP endpoint, the sandbox or the gateway itself. */
 function RunsOn({ evaluator }: { evaluator: EvaluatorSummary }) {
 	const { t } = useTranslation("config");
-	if (evaluator.provider) {
+	const target = evaluator.provider ? [evaluator.provider, evaluator.model].filter(Boolean).join(" / ") : evaluator.endpoint;
+	if (target) {
 		return (
-			<span className="truncate font-mono text-xs">
-				{evaluator.provider}
-				{evaluator.model ? ` / ${evaluator.model}` : ""}
+			<span className="max-w-full truncate text-xs" title={target}>
+				{target}
 			</span>
 		);
 	}
-	if (evaluator.endpoint) return <span className="truncate font-mono text-xs">{evaluator.endpoint}</span>;
 	const where =
 		evaluator.type === "programmatic"
 			? t("evals.list.runsOnSandbox")

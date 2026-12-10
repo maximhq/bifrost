@@ -20,8 +20,7 @@ export function EvaluatorTypeIcon({ type, className }: { type: EvaluatorType; cl
 export function EvaluatorTypeBadge({ type, className }: { type: EvaluatorType; className?: string }) {
 	const { t } = useTranslation("config");
 	return (
-		<Badge variant="outline" className={cn("gap-1 font-normal whitespace-nowrap", className)}>
-			<EvaluatorTypeIcon type={type} className="size-3" />
+		<Badge variant="outline" className={cn("text-muted-foreground px-1.5 py-0 text-[10px] leading-4 font-normal", className)}>
 			{t(`evals.types.${type}`)}
 		</Badge>
 	);

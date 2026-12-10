@@ -1993,6 +1993,7 @@
 			"embeddingModel": "임베딩 모델",
 			"runsOnKey": "{{provider}} 키 \"{{name}}\"에서 실행됩니다. 평가는 한 번에 최대 {{limit}}개까지 실행됩니다.",
 			"noEvalKey": "평가용으로 지정된 {{provider}} 키가 없어 실행할 수 없습니다.",
+			"evalKeysFailed": "평가 키를 불러올 수 없습니다.",
 			"onlyEvalKeys": "평가용으로 지정한 키가 있는 프로바이더만 실행할 수 있습니다."
 		},
 		"catalog": {
@@ -2049,6 +2050,7 @@
 			"embedding": "임베딩 모델",
 			"passCriteria": "통과 기준",
 			"passCriteriaHint": "항목 하나가 통과하는 조건과 실행 전체가 통과하는 조건입니다.",
+			"details": "세부 정보",
 			"code": "코드",
 			"codeHint": "Python 방언인 Starlark로 작성합니다. validate를 정의하세요. 인자 이름이 곧 읽는 변수입니다.",
 			"request": "요청",

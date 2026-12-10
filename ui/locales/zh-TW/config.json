@@ -1993,6 +1993,7 @@
 			"embeddingModel": "嵌入模型",
 			"runsOnKey": "在 {{provider}} 金鑰「{{name}}」上執行，最多同時執行 {{limit}} 個評估。",
 			"noEvalKey": "沒有標記為用於評估的 {{provider}} 金鑰，因此無法執行。",
+			"evalKeysFailed": "無法載入評估金鑰。",
 			"onlyEvalKeys": "只有擁有評估金鑰的供應商才能執行。"
 		},
 		"catalog": {
@@ -2049,6 +2050,7 @@
 			"embedding": "嵌入模型",
 			"passCriteria": "通過標準",
 			"passCriteriaHint": "單一項目何時通過，以及整次執行何時通過。",
+			"details": "詳細資訊",
 			"code": "程式碼",
 			"codeHint": "使用 Starlark（一種 Python 方言）。請定義 validate。它的參數名稱就是它讀取的變數。",
 			"request": "請求",

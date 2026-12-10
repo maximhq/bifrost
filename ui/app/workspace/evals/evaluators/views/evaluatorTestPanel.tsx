@@ -198,9 +198,8 @@ export function EvaluatorTestPanel({
 	return (
 		<aside className="flex min-h-0 grow flex-col" data-testid="evaluator-test-panel">
 			{!hideHeader && (
-				<div className="flex shrink-0 flex-col gap-0.5 border-b px-4 py-3">
+				<div className="flex min-h-12 shrink-0 items-center border-b px-4 py-2">
 					<h2 className="text-base font-semibold">{t("evals.test.title")}</h2>
-					<p className="text-muted-foreground text-xs">{t("evals.test.description")}</p>
 				</div>
 			)}
 			<div className={cn("relative flex min-h-0 grow flex-col gap-4 overflow-y-auto", hideHeader ? "px-4 py-4 md:px-8" : "p-4")}>
