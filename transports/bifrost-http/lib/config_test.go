@@ -29856,50 +29856,63 @@ func TestProcessProvider_RawRequestResponseMode(t *testing.T) {
 // governance creates those keys.
 func TestLoadConfig_AttachesFileVirtualMCPsToFileVirtualKeysOnFirstBoot(t *testing.T) {
 	initTestLogger()
-	tempDir := createTempDir(t)
-	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
-	configData.SourceOfTruth = SourceOfTruthConfigJSON
-	configData.MCP = &MCPFileConfig{
-		MCPConfig: schemas.MCPConfig{
-			VirtualMCPs: []schemas.VirtualMCPConfig{
-				{
-					Name:          "Docs",
-					Tools:         []schemas.MCPToolSpecConfig{{MCPClientID: "client-1", ToolNames: []string{"*"}}},
-					VirtualKeyIDs: []string{"vk-docs"},
+	// forceFileSync only decides whether config.json also prunes the subsection. The
+	// ordering that links the attachment matters in the default split mode too, so
+	// both sources of truth stay pinned.
+	for _, testCase := range []struct {
+		name          string
+		sourceOfTruth string
+	}{
+		{name: "config-json", sourceOfTruth: SourceOfTruthConfigJSON},
+		{name: "split", sourceOfTruth: SourceOfTruthSplit},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			tempDir := createTempDir(t)
+			configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+			configData.SourceOfTruth = testCase.sourceOfTruth
+			configData.MCP = &MCPFileConfig{
+				MCPConfig: schemas.MCPConfig{
+					VirtualMCPs: []schemas.VirtualMCPConfig{
+						{
+							Name:          "Docs",
+							Tools:         []schemas.MCPToolSpecConfig{{MCPClientID: "client-1", ToolNames: []string{"*"}}},
+							VirtualKeyIDs: []string{"vk-docs"},
+						},
+					},
 				},
-			},
-		},
-		ClientConfigs: []*schemas.MCPClientConfig{
-			{
-				ID:               "client-1",
-				Name:             "docs-source",
-				ConnectionType:   schemas.MCPConnectionTypeHTTP,
-				ConnectionString: schemas.NewSecretVar("http://localhost:3003/mcp"),
-				ToolsToExecute:   schemas.WhiteList{"*"},
-			},
-		},
-	}
-	configData.Governance = &configstore.GovernanceConfig{
-		VirtualKeys: []tables.TableVirtualKey{{
-			ID:       "vk-docs",
-			Name:     "docs-key",
-			Value:    *schemas.NewSecretVar("vk_docs123"),
-			IsActive: schemas.Ptr(true),
-		}},
-	}
-	createConfigFile(t, tempDir, configData)
+				ClientConfigs: []*schemas.MCPClientConfig{
+					{
+						ID:               "client-1",
+						Name:             "docs-source",
+						ConnectionType:   schemas.MCPConnectionTypeHTTP,
+						ConnectionString: schemas.NewSecretVar("http://localhost:3003/mcp"),
+						ToolsToExecute:   schemas.WhiteList{"*"},
+					},
+				},
+			}
+			configData.Governance = &configstore.GovernanceConfig{
+				VirtualKeys: []tables.TableVirtualKey{{
+					ID:       "vk-docs",
+					Name:     "docs-key",
+					Value:    *schemas.NewSecretVar("vk_docs123"),
+					IsActive: schemas.Ptr(true),
+				}},
+			}
+			createConfigFile(t, tempDir, configData)
 
-	ctx := context.Background()
-	config, err := LoadConfig(ctx, tempDir)
-	require.NoError(t, err)
-	defer config.Close(ctx)
+			ctx := context.Background()
+			config, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			defer config.Close(ctx)
 
-	vmcps, _, err := config.ConfigStore.GetVirtualMCPsPaginated(ctx, configstore.VirtualMCPsQueryParams{Limit: 100})
-	require.NoError(t, err)
-	require.Len(t, vmcps, 1)
-	ids, err := config.ConfigStore.GetVirtualKeyIDsForVirtualMCP(ctx, vmcps[0].ID)
-	require.NoError(t, err)
-	require.Equal(t, []string{"vk-docs"}, ids, "the Virtual MCP must be linked to the file-declared key on the first boot")
+			vmcps, _, err := config.ConfigStore.GetVirtualMCPsPaginated(ctx, configstore.VirtualMCPsQueryParams{Limit: 100})
+			require.NoError(t, err)
+			require.Len(t, vmcps, 1)
+			ids, err := config.ConfigStore.GetVirtualKeyIDsForVirtualMCP(ctx, vmcps[0].ID)
+			require.NoError(t, err)
+			require.Equal(t, []string{"vk-docs"}, ids, "the Virtual MCP must be linked to the file-declared key on the first boot")
+		})
+	}
 }
 
 // storedMCPClients reads every MCP client row and converts each with
