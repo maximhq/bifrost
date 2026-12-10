@@ -197572,7 +197572,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var j = pm.response.json();",
+                  "pm.test('status 200 (body on failure)', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) {}",
                   "pm.test('gemini accepted the gateway credential, not the query key', function () { pm.expect(j.candidates && j.candidates.length, pm.response.text()).to.be.above(0); });",
                   "pm.test('no credential material is echoed back', function () { pm.expect(pm.response.text().indexOf('bogus-q146'), 'bogus credential leaked in response').to.equal(-1); });"
                 ]
@@ -197623,6 +197624,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "pm.test('status 200 (body on failure)', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
                   "var t = pm.response.text();",
                   "pm.test('gemini streamed with the gateway credential, alt=sse kept', function () { pm.expect(t.indexOf('data:'), t).to.not.equal(-1); pm.expect(t.indexOf('\"candidates\"'), t).to.not.equal(-1); });",
                   "pm.test('no credential material is echoed back', function () { pm.expect(pm.response.text().indexOf('bogus-q146'), 'bogus credential leaked in response').to.equal(-1); });"
