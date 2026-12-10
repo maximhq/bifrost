@@ -15,7 +15,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/temptoken"
 )
 
@@ -25,10 +25,9 @@ import (
 type testConfigStore struct {
 	configstore.ConfigStore
 
-	mu           sync.Mutex
-	clientConfig *configstore.ClientConfig
-	headerFlows  map[string]*tables.TableMCPPerUserHeaderFlow
-	tempTokens   map[string]*tables.TempToken
+	mu          sync.Mutex
+	headerFlows map[string]*tables.TableMCPPerUserHeaderFlow
+	tempTokens  map[string]*tables.TempToken
 
 	// credentials backs GetMCPPerUserHeaderCredentialByMode, keyed by
 	// mcp_client_id alone (deliberately ignoring mode/identity matching) so
@@ -62,15 +61,6 @@ func (s *testConfigStore) GetMCPPerUserHeaderCredentialByMode(_ context.Context,
 		return nil, nil
 	}
 	return bifrost.Ptr(*row), nil
-}
-
-func (s *testConfigStore) GetClientConfig(_ context.Context) (*configstore.ClientConfig, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.clientConfig == nil {
-		return nil, nil
-	}
-	return bifrost.Ptr(*s.clientConfig), nil
 }
 
 func (s *testConfigStore) GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient(_ context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPPerUserHeaderFlow, error) {
@@ -119,15 +109,25 @@ func (s *testConfigStore) CreateTempToken(_ context.Context, token *tables.TempT
 	return nil
 }
 
-// newTestProvider returns a provider over store with its credential cache in a live store of its own.
+// newTestProvider returns a provider over store with its credential cache in a live store of its own
+// and the temp-token setting off.
 func newTestProvider(t *testing.T, store *testConfigStore) *Provider {
 	t.Helper()
-	live, err := livestore.New()
-	require.NoError(t, err)
-	t.Cleanup(live.Close)
-	p, err := NewProvider(store, live, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	return newTestProviderWith(t, store, configstore.ClientConfig{})
+}
+
+// newTestProviderWith is newTestProvider with settings as its client settings.
+func newTestProviderWith(t *testing.T, store *testConfigStore, settings configstore.ClientConfig) *Provider {
+	t.Helper()
+	p, err := NewProvider(store, livestoretest.WithClientSettings(t, settings), bifrost.NewDefaultLogger(schemas.LogLevelError))
 	require.NoError(t, err)
 	return p
+}
+
+// newTempTokenProvider is newTestProvider with the temp-token setting on.
+func newTempTokenProvider(t *testing.T, store *testConfigStore) *Provider {
+	t.Helper()
+	return newTestProviderWith(t, store, configstore.ClientConfig{MCPEnableTempTokenAuth: true})
 }
 
 // newTempTokenService wires a temptoken.Service with the mcp_headers_auth scope
@@ -149,17 +149,18 @@ func newTempTokenService(t *testing.T, store *testConfigStore) *temptoken.Servic
 	return svc
 }
 
-func TestMCPTempTokenAuthEnabled(t *testing.T) {
-	store := newTestConfigStore()
-	provider := newTestProvider(t, store)
-
-	assert.False(t, provider.mcpTempTokenAuthEnabled(context.Background()))
-
-	store.clientConfig = &configstore.ClientConfig{}
-	assert.False(t, provider.mcpTempTokenAuthEnabled(context.Background()))
-
-	store.clientConfig.MCPEnableTempTokenAuth = true
-	assert.True(t, provider.mcpTempTokenAuthEnabled(context.Background()))
+// TestMCPTempTokenAuthEnabledReadsTheClientSettings checks that the temp-token setting is the live
+// store's client setting, never read from the config store, whose test double has none to read.
+func TestMCPTempTokenAuthEnabledReadsTheClientSettings(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		live := livestoretest.WithClientSettings(t, configstore.ClientConfig{MCPEnableTempTokenAuth: enabled})
+		provider, err := NewProvider(newTestConfigStore(), live, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		require.NoError(t, err)
+		assert.Equal(t, enabled, provider.mcpTempTokenAuthEnabled())
+	}
+	notLoaded, err := NewProvider(newTestConfigStore(), livestoretest.New(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	assert.False(t, notLoaded.mcpTempTokenAuthEnabled(), "off until the client settings load")
 }
 
 func TestInitiateUserSubmissionFlow_TempTokenGatedByClientConfig(t *testing.T) {
@@ -175,7 +176,6 @@ func TestInitiateUserSubmissionFlow_TempTokenGatedByClientConfig(t *testing.T) {
 
 	t.Run("toggle disabled: URL has no fragment", func(t *testing.T) {
 		store := newTestConfigStore()
-		store.clientConfig = &configstore.ClientConfig{MCPEnableTempTokenAuth: false}
 		provider := newTestProvider(t, store)
 		provider.SetTempTokenService(newTempTokenService(t, store))
 
@@ -189,8 +189,7 @@ func TestInitiateUserSubmissionFlow_TempTokenGatedByClientConfig(t *testing.T) {
 		// VK/session-mode flows are intentionally shareable and continue to mint
 		// when the toggle is on; user-mode is gated separately (see subtest below).
 		store := newTestConfigStore()
-		store.clientConfig = &configstore.ClientConfig{MCPEnableTempTokenAuth: true}
-		provider := newTestProvider(t, store)
+		provider := newTempTokenProvider(t, store)
 		provider.SetTempTokenService(newTempTokenService(t, store))
 
 		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeVK, identity, mcpClientID, baseURL)
@@ -209,8 +208,7 @@ func TestInitiateUserSubmissionFlow_TempTokenGatedByClientConfig(t *testing.T) {
 		// flow.UserID, and the temp-token middleware bypasses cookie resolution,
 		// which would 403 even legitimate users.
 		store := newTestConfigStore()
-		store.clientConfig = &configstore.ClientConfig{MCPEnableTempTokenAuth: true}
-		provider := newTestProvider(t, store)
+		provider := newTempTokenProvider(t, store)
 		provider.SetTempTokenService(newTempTokenService(t, store))
 
 		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, identity, mcpClientID, baseURL)
@@ -221,42 +219,13 @@ func TestInitiateUserSubmissionFlow_TempTokenGatedByClientConfig(t *testing.T) {
 
 	t.Run("no temp-token service installed: URL has no fragment", func(t *testing.T) {
 		store := newTestConfigStore()
-		store.clientConfig = &configstore.ClientConfig{MCPEnableTempTokenAuth: true}
-		provider := newTestProvider(t, store) // SetTempTokenService not called
+		provider := newTempTokenProvider(t, store) // SetTempTokenService not called
 
 		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, identity, mcpClientID, baseURL)
 		require.NoError(t, err)
 		assert.NotContains(t, initiation.FrontendURL, "#t=", "no fragment when temp-token service is unavailable")
 	})
-
-	t.Run("toggle enabled but client-config read fails: URL has no fragment", func(t *testing.T) {
-		// Same shape as oauth2.mcpTempTokenAuthEnabled: a configstore error is
-		// treated as 'disabled' (fail-closed) rather than panicking the flow.
-		store := &errClientConfigStore{testConfigStore: newTestConfigStore()}
-		provider := newTestProvider(t, store.testConfigStore)
-		provider.configStore = store // swap in the wrapper so GetClientConfig errors
-		provider.SetTempTokenService(newTempTokenService(t, store.testConfigStore))
-
-		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, identity, mcpClientID, baseURL)
-		require.NoError(t, err, "flow init must still succeed even when client-config read fails")
-		assert.NotContains(t, initiation.FrontendURL, "#t=", "no fragment when client-config read errors")
-	})
 }
-
-// errClientConfigStore returns an error from GetClientConfig but otherwise
-// delegates to the embedded testConfigStore. Used to verify mcpTempTokenAuthEnabled
-// fails closed on read errors.
-type errClientConfigStore struct {
-	*testConfigStore
-}
-
-func (s *errClientConfigStore) GetClientConfig(_ context.Context) (*configstore.ClientConfig, error) {
-	return nil, assertErr("synthetic client-config read failure")
-}
-
-type assertErr string
-
-func (e assertErr) Error() string { return string(e) }
 
 // sanity: the auth-page URL always carries the flow ID + kind=headers query
 // param, regardless of the temp-token toggle. Guards against URL-shape
