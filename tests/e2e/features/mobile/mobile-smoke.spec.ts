@@ -103,7 +103,7 @@ test.describe('Mobile reachability', () => {
   })
 
   test('routing tree shows the mobile fallback', async ({ page }) => {
-    await page.goto('/workspace/routing-rules/tree')
+    await page.goto('/workspace/model-routers/tree')
     await expect(page.getByTestId('routing-tree-mobile-list-btn')).toBeVisible()
   })
 

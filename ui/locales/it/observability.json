@@ -28,7 +28,6 @@
 		"toolName": "Nome strumento",
 		"serviceTier": "Livello di servizio",
 		"virtualKey": "Chiave virtuale",
-		"routingRule": "Regola di routing",
 		"team": "Team",
 		"customer": "Cliente",
 		"user": "User",
@@ -1271,7 +1270,6 @@
 		"searchVirtualKeys": "Cerca chiavi virtuali",
 		"routingEngines": "Motori di routing",
 		"searchEngines": "Cerca motori",
-		"searchRules": "Cerca regole",
 		"exactSessionID": "ID sessione esatto",
 		"searchOrAddAUser": "Cerca o aggiungi un utente",
 		"searchOrAddATeam": "Cerca o aggiungi un team",
@@ -1289,7 +1287,6 @@
 		"status": "Stato",
 		"models": "Modelli",
 		"virtualKeys": "Chiavi virtuali",
-		"routingRules": "Regole di routing",
 		"sessionID": "ID sessione",
 		"useValue": "Usa \"{{value}}\"",
 		"search": "Cerca...",
@@ -1303,8 +1300,7 @@
 		"topics": "Argomenti",
 		"searchTopics": "Cerca argomenti",
 		"modelRouters": "Router",
-		"searchModelRouters": "Cerca router",
-		"loadFailed": "Impossibile caricare questo elenco."
+		"searchModelRouters": "Cerca router"
 	},
 	"requestTypes": {
 		"chat_completion": "Chat",
@@ -1413,6 +1409,7 @@
 	},
 	"routingEngineLabels": {
 		"routing_rule": "Regola di routing",
+		"model_router": "Router di modelli",
 		"governance": "Governance",
 		"loadbalancing": "Bilanciamento del carico",
 		"model_catalog": "Catalogo modelli",

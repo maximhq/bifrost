@@ -1,16 +1,17 @@
-import type { DimensionRankingEntry } from "@/lib/types/logs";
+import type { DimensionRankingEntry, ModelRankingEntry } from "@/lib/types/logs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
-	customRangeLabel,
 	routerRequests,
+	targetSplit,
 	tierSplit,
 	toRouterTraffic,
 	trafficLogsSearch,
 	trafficSelection,
 	type TrafficWindow,
 	trafficWindow,
+	useRouterTargetSplit,
 	useRouterTierSplit,
 	useRouterTraffic,
 } from "./useRouterTraffic";
@@ -18,11 +19,14 @@ import {
 const mocks = vi.hoisted(() => ({
 	// Stands in for the rankings read: called with the query argument, answers with the query's state.
 	rankings: vi.fn(),
+	// Stands in for the model rankings read, the same way.
+	modelRankings: vi.fn(),
 }));
 
 vi.mock("@/lib/store/apis/logsApi", async (importOriginal) => ({
 	...(await importOriginal<typeof import("@/lib/store/apis/logsApi")>()),
 	useGetDimensionRankingsQuery: (arg: unknown) => mocks.rankings(arg),
+	useGetModelRankingsQuery: (arg: unknown, options: unknown) => mocks.modelRankings(arg, options),
 }));
 
 // readHook runs a hook through one render and returns what it gave.
@@ -187,24 +191,6 @@ describe("trafficLogsSearch", () => {
 	});
 });
 
-describe("customRangeLabel", () => {
-	// The formatter sets its dash between thin spaces; the label is compared with plain ones.
-	const plain = (label: string) => label.replace(/\s+/g, " ");
-
-	test("names a range by its two dates", () => {
-		const label = customRangeLabel(Date.UTC(2026, 2, 3, 12) / 1000, Date.UTC(2026, 2, 10, 12) / 1000, "en", "UTC");
-		expect(plain(label)).toBe("Mar 3 – 10, 2026");
-	});
-
-	test("reads the dates in the picker's timezone, so a range across its midnight names both days", () => {
-		// 23:30 on March 3 to 00:30 on March 4 in Los Angeles, which is all March 4 in UTC.
-		const start = Date.UTC(2026, 2, 4, 7, 30) / 1000;
-		const end = Date.UTC(2026, 2, 4, 8, 30) / 1000;
-		expect(plain(customRangeLabel(start, end, "en", "America/Los_Angeles"))).toBe("Mar 3 – 4, 2026");
-		expect(plain(customRangeLabel(start, end, "en", "UTC"))).toBe("Mar 4, 2026");
-	});
-});
-
 describe("useRouterTraffic", () => {
 	const window: TrafficWindow = { start_time: "2026-03-03T12:30:00.000Z", end_time: "2026-03-10T12:30:00.000Z" };
 	const answered = (rankings: DimensionRankingEntry[] | null) => ({ data: { rankings, dimension: "model_router" }, isLoading: false });
@@ -312,5 +298,42 @@ describe("useRouterTierSplit", () => {
 	test("shows every tier at zero when the router took nothing", () => {
 		mocks.rankings.mockReturnValue({ data: { rankings: null, dimension: "complexity_tier" } });
 		expect(readHook(() => useRouterTierSplit("support", window))?.map((count) => count.requests)).toEqual([0, 0, 0]);
+	});
+});
+
+describe("a router's requests by provider and model", () => {
+	const window: TrafficWindow = { start_time: "2026-03-03T12:30:00.000Z", end_time: "2026-03-10T12:30:00.000Z" };
+	const model = (provider: string, name: string, requests: number) =>
+		({ provider, model: name, total_requests: requests }) as unknown as ModelRankingEntry;
+
+	beforeEach(() => {
+		mocks.modelRankings.mockReset();
+	});
+
+	test("lists the pairs busiest first and leaves out those that took nothing", () => {
+		expect(targetSplit([model("openai", "gpt-4o-mini", 30), model("openai", "gpt-4o", 70), model("anthropic", "claude", 0)])).toEqual([
+			{ provider: "openai", model: "gpt-4o", requests: 70 },
+			{ provider: "openai", model: "gpt-4o-mini", requests: 30 },
+		]);
+	});
+
+	test("asks the model rankings for this router alone, over the same window, every pair, so each share is of all its requests", () => {
+		mocks.modelRankings.mockReturnValue({ data: undefined });
+		expect(readHook(() => useRouterTargetSplit("eu-azure", window))).toBeUndefined();
+		expect(mocks.modelRankings).toHaveBeenCalledWith(
+			{ filters: { ...window, model_router_ids: ["eu-azure"] }, all: true },
+			{ skip: false },
+		);
+	});
+
+	test("is not read for a router that does not need it", () => {
+		mocks.modelRankings.mockReturnValue({ data: undefined });
+		readHook(() => useRouterTargetSplit("support", window, true));
+		expect(mocks.modelRankings).toHaveBeenCalledWith(expect.anything(), { skip: true });
+	});
+
+	test("reads an answer that lists no rankings as no split", () => {
+		mocks.modelRankings.mockReturnValue({ data: { rankings: null } });
+		expect(readHook(() => useRouterTargetSplit("eu-azure", window))).toEqual([]);
 	});
 });
