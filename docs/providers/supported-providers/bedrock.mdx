@@ -1729,11 +1729,13 @@ Supported image variation models: **Titan Image Generator v1**, **Titan Image Ge
 |---|---|
 | `Submitted`, `Validating` | `Validating` |
 | `InProgress` | `InProgress` |
-| `Completed` | `Completed` |
-| `Failed`, `PartiallyCompleted` | `Failed` |
+| `Completed`, `PartiallyCompleted` | `Completed` |
+| `Failed` | `Failed` |
 | `Stopping` | `Cancelling` |
 | `Stopped` | `Cancelled` |
 | `Expired` | `Expired` |
+
+A `PartiallyCompleted` job has output for the records it ran. Its records the job never reached are counted in `request_counts.failed`, so `completed + failed` equals `total`.
 
 **Note**: RFC3339Nano timestamps converted to Unix timestamps, multi-key retry supported
 
