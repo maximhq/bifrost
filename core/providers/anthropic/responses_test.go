@@ -317,8 +317,8 @@ func TestAnthropicContainerRoundTrip(t *testing.T) {
 // TestToAnthropicResponsesRequest_StructuredOutput_ToolConversion verifies that,
 // mirroring the Chat Completions path, providers whose native Anthropic endpoint
 // rejects output_config.format get structured output converted into a synthetic
-// bf_so_*/json_response tool instead. Any provider added to toolConversionProviders
-// in the future must also be added to the branch under test in responses.go.
+// bf_so_*/json_response tool instead. toolConversionProviders mirrors
+// ProviderRequiresSyntheticStructuredOutput, which gates the branch under test in responses.go.
 func TestToAnthropicResponsesRequest_StructuredOutput_ToolConversion(t *testing.T) {
 	for _, provider := range toolConversionProviders {
 		t.Run(string(provider), func(t *testing.T) {
@@ -411,40 +411,54 @@ func TestToAnthropicResponsesRequest_StructuredOutput_Fable51_NoForcedToolChoice
 	}
 }
 
-// TestToAnthropicResponsesRequest_StructuredOutput_NativeOutputConfig_Anthropic is the
-// negative-case control: Anthropic itself supports output_config.format natively, so no
-// synthetic tool should be added. This is the branch that Azure incorrectly took before
-// being added to toolConversionProviders.
-func TestToAnthropicResponsesRequest_StructuredOutput_NativeOutputConfig_Anthropic(t *testing.T) {
-	req := &schemas.BifrostResponsesRequest{
-		Provider: schemas.Anthropic,
-		Model:    "claude-opus-4-6",
-		Input: []schemas.ResponsesMessage{
-			{
-				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
-				Content: &schemas.ResponsesMessageContent{
-					ContentStr: schemas.Ptr("Hello"),
-				},
-			},
-		},
-		Params: &schemas.ResponsesParameters{
-			Text: makeResponsesTextFormat("my_schema"),
-		},
-	}
+// TestToAnthropicResponsesRequest_StructuredOutput_NativeOutputConfig is the negative-case
+// control: Anthropic and Azure (Microsoft Foundry) support output_config.format natively, so
+// no synthetic tool or forced tool_choice should be added, with thinking on or off and on
+// models that reject forced tool_choice (Opus 5.5).
+func TestToAnthropicResponsesRequest_StructuredOutput_NativeOutputConfig(t *testing.T) {
+	for _, provider := range nativeOutputConfigProviders {
+		for _, model := range []string{"claude-opus-4-6", "claude-opus-5-5"} {
+			for _, effort := range []string{"", "medium"} {
+				t.Run(fmt.Sprintf("%s/%s/effort=%q", provider, model, effort), func(t *testing.T) {
+					params := &schemas.ResponsesParameters{
+						Text: makeResponsesTextFormat("my_schema"),
+					}
+					if effort != "" {
+						params.Reasoning = &schemas.ResponsesParametersReasoning{Effort: &effort}
+					}
+					req := &schemas.BifrostResponsesRequest{
+						Provider: provider,
+						Model:    model,
+						Input: []schemas.ResponsesMessage{
+							{
+								Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+								Content: &schemas.ResponsesMessageContent{
+									ContentStr: schemas.Ptr("Hello"),
+								},
+							},
+						},
+						Params: params,
+					}
 
-	ctx := schemas.NewBifrostContext(nil, time.Time{})
-	result, err := ToAnthropicResponsesRequest(ctx, req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+					ctx := schemas.NewBifrostContext(nil, time.Time{})
+					result, err := ToAnthropicResponsesRequest(ctx, req)
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
 
-	if result.OutputConfig == nil || result.OutputConfig.Format == nil {
-		t.Fatal("expected OutputConfig.Format to be set natively for Anthropic")
-	}
-
-	for _, tool := range result.Tools {
-		if tool.Name == "bf_so_my_schema" {
-			t.Errorf("did not expect a synthetic tool for Anthropic, got %q", tool.Name)
+					if result.OutputConfig == nil || result.OutputConfig.Format == nil {
+						t.Fatalf("expected OutputConfig.Format to be set natively for %s", provider)
+					}
+					for _, tool := range result.Tools {
+						if strings.HasPrefix(tool.Name, "bf_so_") {
+							t.Errorf("did not expect a synthetic tool for %s, got %q", provider, tool.Name)
+						}
+					}
+					if result.ToolChoice != nil {
+						t.Errorf("did not expect a tool_choice for %s, got %+v", provider, result.ToolChoice)
+					}
+				})
+			}
 		}
 	}
 }

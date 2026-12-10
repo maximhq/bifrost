@@ -139,8 +139,13 @@ func ValidateChatToolsForProvider(tools []schemas.ChatTool, caps schemas.ModelCa
 // the synthetic bf_so_* tool instead. Single source of truth for the typed converters and for the
 // raw-body passthrough guards, which have to agree: a body the converter would have rewritten must
 // never reach the provider verbatim ("output_config.format: Extra inputs are not permitted").
+//
+// Azure (Claude in Microsoft Foundry) is deliberately not listed: Foundry documents
+// output_config.format for Claude and accepts it, matching ProviderFeatures[schemas.Azure].StructuredOutputs.
+// The native path matters there because the synthetic tool cannot be forced when thinking is on or
+// on models that reject forced tool_choice (Opus 5.5, Sonnet 5.5), so the schema would not be enforced.
 func ProviderRequiresSyntheticStructuredOutput(provider schemas.ModelProvider) bool {
-	return provider == schemas.Vertex || provider == schemas.BedrockMantle || provider == schemas.Azure
+	return provider == schemas.Vertex || provider == schemas.BedrockMantle
 }
 
 // ValidateResponsesToolsForProvider is the Responses-path mirror of
