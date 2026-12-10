@@ -1218,13 +1218,17 @@ func (c *Config) ConfigDir() string {
 	return filepath.Dir(c.configPath)
 }
 
-// refuseRemovedRoutingConfig fails the load of a config file that still declares routing rules or
-// the Complexity Router settings. Both became model routers: a request is no longer routed by a
-// rule, so a file that declares one would configure nothing, and starting anyway would leave an
-// operator believing it does. An empty routing_rules list declares no rule and is accepted.
-func refuseRemovedRoutingConfig(configData *ConfigData) error {
+// ignoreRemovedRoutingConfig clears governance.routing_rules and governance.complexity_analyzer_config,
+// with one warning naming the keys it found. Both became model routers, and the file's entries
+// configure none: with a config store, the rules an earlier release saved there are turned into
+// model routers when the store migrates, and without one no request is routed by them, since model
+// routers need a store. The warning says the file's rules are not applied, which of the two
+// applies, and the command that writes the file (configPath), or a Helm values file, with its rules
+// as model routers. An empty routing_rules list
+// declares no rule and is cleared without a warning.
+func ignoreRemovedRoutingConfig(configData *ConfigData, configPath string, warn func(string, ...any)) {
 	if configData == nil || configData.Governance == nil {
-		return nil
+		return
 	}
 	var removed []string
 	if len(configData.Governance.RoutingRules) > 0 {
@@ -1233,14 +1237,27 @@ func refuseRemovedRoutingConfig(configData *ConfigData) error {
 	if configData.Governance.ComplexityAnalyzerConfig != nil {
 		removed = append(removed, "governance.complexity_analyzer_config")
 	}
+	configData.Governance.RoutingRules = nil
+	configData.Governance.ComplexityAnalyzerConfig = nil
 	if len(removed) == 0 {
-		return nil
+		return
 	}
-	return fmt.Errorf("config.json declares %s, which is no longer read: routing rules and the Complexity Router became model routers. "+
-		"Rules already saved in the database are turned into model routers when the gateway starts. "+
-		"Remove %s from the file, and declare routers under model_routers if the file is where you keep them. "+
-		"See the v3.0.0 migration guide",
-		strings.Join(removed, " and "), strings.Join(removed, " and "))
+	effect := "Rules an earlier release saved in the config store are turned into model routers when the gateway starts; rules only in this file are not"
+	if configData.ConfigStoreConfig != nil && !configData.ConfigStoreConfig.Enabled {
+		effect = "This gateway has no config store, so no request is routed by them: model routers need a config store"
+	}
+	warn("config.json declares %s, which is not read: the file's routing rules are not applied, as routing rules and the Complexity Router became model routers. %s. "+
+		"To move them into model_routers, run: npx @maximhq/bifrost-migration-cli routers --config %s (for Helm values: routers --values <values.yaml> --config-db <config store>)",
+		strings.Join(removed, " and "), effect, shellArg(configPath))
+}
+
+// shellArg is s as one POSIX shell argument: as it is when the shell would read it unchanged, and
+// single-quoted otherwise, so a printed command still runs when it is copied.
+func shellArg(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:@%+=,-") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
@@ -1329,9 +1346,7 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 			logger.Info("config version 1 detected, applying v1.4.x compatibility semantics (empty arrays = allow all)")
 			applyV1Compat(&configData)
 		}
-		if err := refuseRemovedRoutingConfig(&configData); err != nil {
-			return nil, err
-		}
+		ignoreRemovedRoutingConfig(&configData, absConfigFilePath, logger.Warn)
 	}
 
 	// 1. Encryption (before stores so BeforeSave hooks work correctly)

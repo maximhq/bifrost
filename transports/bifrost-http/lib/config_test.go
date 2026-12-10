@@ -13593,12 +13593,11 @@ func TestSQLite_Budget_NewFromFile(t *testing.T) {
 	t.Log("✓ New budget from file added to DB with hash")
 }
 
-// TestLoadConfig_RefusesRoutingRulesAndComplexityRouterSettings pins that a gateway does not start
-// on a config.json that still declares routing rules or the Complexity Router settings. Both
-// became model routers and nothing reads those keys, so loading the file would leave an operator
-// with routing that is declared and does nothing. The error names each key and what to do. An
-// empty routing_rules list declares no rule and loads.
-func TestLoadConfig_RefusesRoutingRulesAndComplexityRouterSettings(t *testing.T) {
+// TestLoadConfig_IgnoresRoutingRulesAndComplexityRouterSettings pins that a gateway starts on a
+// config.json that still declares routing rules or the Complexity Router settings, with or without
+// a config store. Both became model routers, so the file's entries are dropped: no rule in the file
+// becomes a model router. An empty routing_rules list loads the same way.
+func TestLoadConfig_IgnoresRoutingRulesAndComplexityRouterSettings(t *testing.T) {
 	initTestLogger()
 	rules := []tables.TableRoutingRule{{
 		ID: "rr-1", Name: "alias", Scope: "global", CelExpression: `model == "assistant"`, Enabled: schemas.Ptr(true),
@@ -13607,34 +13606,35 @@ func TestLoadConfig_RefusesRoutingRulesAndComplexityRouterSettings(t *testing.T)
 	cases := []struct {
 		name       string
 		governance *configstore.GovernanceConfig
-		refused    []string
+		noStore    bool
 	}{
-		{"routing rules", &configstore.GovernanceConfig{RoutingRules: rules}, []string{"governance.routing_rules"}},
-		{"the Complexity Router settings", &configstore.GovernanceConfig{ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig()}, []string{"governance.complexity_analyzer_config"}},
-		{"both", &configstore.GovernanceConfig{RoutingRules: rules, ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig()},
-			[]string{"governance.routing_rules", "governance.complexity_analyzer_config"}},
-		{"an empty routing rules list", &configstore.GovernanceConfig{RoutingRules: []tables.TableRoutingRule{}}, nil},
-		{"neither", &configstore.GovernanceConfig{}, nil},
+		{name: "routing rules", governance: &configstore.GovernanceConfig{RoutingRules: rules}},
+		{name: "the Complexity Router settings", governance: &configstore.GovernanceConfig{ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig()}},
+		{name: "both", governance: &configstore.GovernanceConfig{RoutingRules: rules, ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig()}},
+		{name: "both, without a config store", governance: &configstore.GovernanceConfig{RoutingRules: rules, ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig()}, noStore: true},
+		{name: "an empty routing rules list", governance: &configstore.GovernanceConfig{RoutingRules: []tables.TableRoutingRule{}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tempDir := createTempDir(t)
 			configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
 			configData.Governance = tc.governance
+			if tc.noStore {
+				configData.ConfigStoreConfig = &configstore.Config{Enabled: false}
+			}
 			createConfigFile(t, tempDir, configData)
 
 			ctx := context.Background()
 			config, err := LoadConfig(ctx, tempDir)
-			if len(tc.refused) == 0 {
-				require.NoError(t, err)
-				config.Close(ctx)
+			require.NoError(t, err, "the gateway starts and drops the keys")
+			defer config.Close(ctx)
+			if config.ConfigStore == nil {
+				require.True(t, tc.noStore, "only the case without a config store has none")
 				return
 			}
-			require.Error(t, err)
-			for _, key := range tc.refused {
-				require.ErrorContains(t, err, key)
-			}
-			require.ErrorContains(t, err, "model_routers", "the error says where routing is declared now")
+			routers, err := config.ConfigStore.GetModelRouters(ctx)
+			require.NoError(t, err)
+			require.Empty(t, routers, "a rule declared in the file becomes no model router")
 		})
 	}
 }
@@ -20643,8 +20643,9 @@ var excludedGoFields = map[string]map[string]bool{
 	"configstore.GovernanceConfig": {
 		"model_configs": true, // Internal
 		"providers":     true, // Internal
-		// Read only so the loader can refuse them at start-up: routing rules and the Complexity
-		// Router settings became model routers, and the schema no longer declares either key.
+		// Read only so the loader can drop them with a warning: routing rules and the Complexity
+		// Router settings became model routers, and the schema accepts both as deprecated and
+		// ignored without describing their fields.
 		"routing_rules":              true,
 		"complexity_analyzer_config": true,
 	},
@@ -28914,6 +28915,59 @@ func TestIgnoreBudgetBusinessUnitIDs(t *testing.T) {
 
 	ignoreBudgetBusinessUnitIDs(nil, func(string, ...any) { t.Fatal("no warning for a nil config") })
 	ignoreBudgetBusinessUnitIDs(&ConfigData{}, func(string, ...any) { t.Fatal("no warning without governance") })
+}
+
+// TestIgnoreRemovedRoutingConfig pins that governance.routing_rules and
+// governance.complexity_analyzer_config are cleared with one warning, which names the keys found,
+// says whether rules saved in the config store still become model routers, and gives the migration
+// command for the file. An empty routing_rules list is cleared without a warning, and the rest of
+// governance is kept.
+func TestIgnoreRemovedRoutingConfig(t *testing.T) {
+	rules := []configstoreTables.TableRoutingRule{{ID: "rr-1", Name: "alias", CelExpression: "true"}}
+	budgets := []configstoreTables.TableBudget{{ID: "b-1", MaxLimit: 10, ResetDuration: "1M"}}
+	capture := func(data *ConfigData) []string {
+		var warned []string
+		ignoreRemovedRoutingConfig(data, "/srv/bifrost/config.json", func(format string, args ...any) {
+			warned = append(warned, fmt.Sprintf(format, args...))
+		})
+		return warned
+	}
+
+	data := &ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: rules, ComplexityAnalyzerConfig: &configstore.ComplexityAnalyzerConfig{}, Budgets: budgets}}
+	warned := capture(data)
+	require.Len(t, warned, 1)
+	assert.Contains(t, warned[0], "governance.routing_rules and governance.complexity_analyzer_config")
+	assert.Contains(t, warned[0], "saved in the config store are turned into model routers")
+	assert.Contains(t, warned[0], "the file's routing rules are not applied")
+	assert.Contains(t, warned[0], "routers --values <values.yaml> --config-db")
+	assert.Contains(t, warned[0], "npx @maximhq/bifrost-migration-cli routers --config /srv/bifrost/config.json")
+	assert.Nil(t, data.Governance.RoutingRules)
+	assert.Nil(t, data.Governance.ComplexityAnalyzerConfig)
+	assert.Equal(t, budgets, data.Governance.Budgets, "the rest of governance is kept")
+
+	data = &ConfigData{
+		ConfigStoreConfig: &configstore.Config{Enabled: false},
+		Governance:        &configstore.GovernanceConfig{ComplexityAnalyzerConfig: &configstore.ComplexityAnalyzerConfig{}},
+	}
+	warned = capture(data)
+	require.Len(t, warned, 1)
+	assert.Contains(t, warned[0], "declares governance.complexity_analyzer_config, which")
+	assert.Contains(t, warned[0], "no config store")
+
+	data = &ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: []configstoreTables.TableRoutingRule{}}}
+	assert.Empty(t, capture(data), "an empty list declares no rule")
+	assert.Nil(t, data.Governance.RoutingRules)
+
+	assert.Empty(t, capture(nil))
+	assert.Empty(t, capture(&ConfigData{}))
+
+	// A path the shell would split is quoted, so the printed command runs as copied; a plain path
+	// is printed as it is, as the first case above checks.
+	var spaced []string
+	ignoreRemovedRoutingConfig(&ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: rules}}, "/srv/bifrost data/it's/config.json",
+		func(format string, args ...any) { spaced = append(spaced, fmt.Sprintf(format, args...)) })
+	require.Len(t, spaced, 1)
+	assert.Contains(t, spaced[0], `routers --config '/srv/bifrost data/it'\''s/config.json'`)
 }
 
 // TestReconcileFileVirtualMCPsForClient_KeepsFirstDuplicate verifies that registering a client

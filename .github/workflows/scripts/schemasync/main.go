@@ -136,10 +136,11 @@ var ignoreGoFields = map[string]string{
 	"/properties/governance/properties/providers/items|safeguards_classifier": "never read from governance.providers (the loader writes only budget_id and rate_limit_id); configured under providers.<name>.safeguards_classifier",
 
 	// Removed with routing rules and the global Complexity Router: config.json still parses them only
-	// so a file that declares them is refused at boot (refuseRemovedRoutingConfig), so the schema
-	// leaves them out. Mirrors excludedGoFields in transports/bifrost-http/lib/config_test.go.
-	"/properties/governance|routing_rules":              "removed; read from config.json only to refuse a file that declares it",
-	"/properties/governance|complexity_analyzer_config": "removed; read from config.json only to refuse a file that declares it",
+	// so the loader can drop them with a warning (ignoreRemovedRoutingConfig). The schema accepts both
+	// as deprecated and ignored without describing their fields, so their Go fields are not walked.
+	// Mirrors excludedGoFields in transports/bifrost-http/lib/config_test.go.
+	"/properties/governance|routing_rules":              "deprecated and ignored; parsed only so the loader can drop it with a warning",
+	"/properties/governance|complexity_analyzer_config": "deprecated and ignored; parsed only so the loader can drop it with a warning",
 	// oauth_client_id / oauth_client_secret are response-only fields on MCPClientConfig:
 	// populated on GET from the oauth_configs table, never accepted as config.json input.
 	"/properties/mcp/properties/client_configs/items|oauth_client_id":     "response-only; populated on GET from oauth_configs, not user-configurable via config.json",
