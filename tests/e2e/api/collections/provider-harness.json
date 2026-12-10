@@ -391314,7 +391314,7 @@
       ]
     },
     {
-      "name": "450. OpenRouter chat completions preserve top-level provider (PR #10883)",
+      "name": "450. Chat completions preserve top-level provider (PR #10883)",
       "description": "Regression for PR #10883: OpenRouter chat completions return a top-level provider string identifying the serving upstream provider. Bifrost preserves provider on both unary and streamed /openai/v1/chat/completions responses for openrouter/* models and omits it for non-OpenRouter providers.",
       "item": [
         {
