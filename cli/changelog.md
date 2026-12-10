@@ -1,3 +1,4 @@
+[fix]: the update check result is cached for 24 hours whether or not it finds an update, and a cached result no longer restarts that window on each launch [@Manoj7ar](https://github.com/Manoj7ar)
 [feat]: Enterprise SSO sign-in over SSH and in dev containers: fixed callback port via --callback-port / BIFROST_CALLBACK_PORT, and pasting the redirected callback address into auth login [@R-droid101](https://github.com/R-droid101)
 [feat]: CLI project ID/name selection for inference and coding harnesses, reversible native configuration, and Claude Desktop credential-helper JSON [@R-droid101](https://github.com/R-droid101)
 [feat]: add optional browser login to auth print-token [@CallumWayve](https://github.com/CallumWayve)

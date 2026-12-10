@@ -59,7 +59,10 @@ func doCheck(currentVersion, statePath string) *CheckResult {
 	state, err := config.LoadState(statePath)
 	if err == nil && state.LastKnownVersion != "" {
 		if time.Since(time.Unix(state.LastVersionCheck, 0)) < checkInterval {
-			return compareVersions(currentVersion, state.LastKnownVersion)
+			// Keep the cached check time, so the interval runs from the last fetch.
+			result := compareVersions(currentVersion, state.LastKnownVersion)
+			result.CheckedAt = state.LastVersionCheck
+			return result
 		}
 	}
 
@@ -160,4 +163,18 @@ func parseVersion(v string) *parsedVersion {
 func envSet(key string) bool {
 	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
 	return v == "1" || v == "true"
+}
+
+// Record stores result in state so later launches reuse it for checkInterval,
+// whether or not it found an update, and reports whether state changed.
+func Record(state *config.State, result *CheckResult) bool {
+	if state == nil || result == nil {
+		return false
+	}
+	if state.LastVersionCheck == result.CheckedAt && state.LastKnownVersion == result.LatestVersion {
+		return false
+	}
+	state.LastVersionCheck = result.CheckedAt
+	state.LastKnownVersion = result.LatestVersion
+	return true
 }
