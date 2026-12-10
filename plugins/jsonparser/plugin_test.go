@@ -2,7 +2,9 @@ package jsonparser
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -396,6 +398,79 @@ func TestPostLLMHookResponsesStreamDoesNotMutateOriginal(t *testing.T) {
 	}
 	if result == original {
 		t.Error("PostLLMHook returned the original pointer, expected a copy")
+	}
+}
+
+// TestPostLLMHookChatStreamKeepsChunkFields verifies that a chat chunk keeps the fields the
+// plugin does not rewrite, such as reasoning and thought signatures, citations and content
+// filter results, whether or not its content needed repairing.
+func TestPostLLMHookChatStreamKeepsChunkFields(t *testing.T) {
+	plugin, err := Init(PluginConfig{Usage: AllRequests})
+	if err != nil {
+		t.Fatalf("failed to init plugin: %v", err)
+	}
+	defer plugin.Cleanup()
+
+	newChunk := func(content string) *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{
+				ID:                  "chatcmpl-keep-fields",
+				Object:              "chat.completion.chunk",
+				Model:               "test-model",
+				Speed:               schemas.Ptr("fast"),
+				PromptFilterResults: json.RawMessage(`[{"prompt_index":0}]`),
+				SearchResults:       []schemas.SearchResult{{Title: "Paris", URL: "https://example.com/paris"}},
+				Citations:           []string{"https://example.com/paris"},
+				Choices: []schemas.BifrostResponseChoice{{
+					Index:                0,
+					ContentFilterResults: json.RawMessage(`{"hate":{"filtered":false}}`),
+					ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
+						Delta: &schemas.ChatStreamResponseChoiceDelta{
+							Content: schemas.Ptr(content),
+							ReasoningDetails: []schemas.ChatReasoningDetails{{
+								Type:      schemas.BifrostReasoningDetailsTypeText,
+								Text:      schemas.Ptr("thinking"),
+								Signature: schemas.Ptr("sig-1"),
+							}},
+							Annotations:  []schemas.ChatAssistantMessageAnnotation{{Type: "url_citation"}},
+							ExtraContent: json.RawMessage(`{"google":{"thought_signature":"c2ln"}}`),
+						},
+					},
+				}},
+				ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ChatCompletionStreamRequest},
+			},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{name: "partial content", content: `{"city": "Par`, want: `{"city": "Par"}`},
+		{name: "empty content", content: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			original := newChunk(tt.content)
+			result, bifrostErr, hookErr := plugin.PostLLMHook(ctx, original, nil)
+			if hookErr != nil {
+				t.Fatalf("unexpected error: %v", hookErr)
+			}
+			if bifrostErr != nil {
+				t.Fatalf("unexpected bifrost error: %v", bifrostErr)
+			}
+
+			if want := newChunk(tt.want); !reflect.DeepEqual(result, want) {
+				got, _ := json.Marshal(result.ChatResponse)
+				exp, _ := json.Marshal(want.ChatResponse)
+				t.Errorf("chunk changed beyond its content:\n got: %s\nwant: %s", got, exp)
+			}
+			if !reflect.DeepEqual(original, newChunk(tt.content)) {
+				t.Error("original chunk was mutated")
+			}
+		})
 	}
 }
 
