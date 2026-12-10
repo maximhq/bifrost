@@ -412,3 +412,25 @@ func TestSafeguardModelWhitespace(t *testing.T) {
 	}
 	assert.True(t, ProviderModel{Provider: "openrouter", Model: "anthropic/claude/deep"}.Valid())
 }
+
+// TestDefaultSupportsForcedToolChoice pins the name-based fallback for models that reject
+// tool_choice "any"/"tool": Fable 5.1, Opus 5.5 and Sonnet 5.5, in their Bedrock, Vertex and
+// dated forms. Earlier Sonnet and Opus models keep forced tool use.
+func TestDefaultSupportsForcedToolChoice(t *testing.T) {
+	cases := map[string]bool{
+		"claude-sonnet-5-5":                  false,
+		"claude-sonnet-5.5":                  false,
+		"global.anthropic.claude-sonnet-5-5": false,
+		"claude-sonnet-5-5@20261001":         false,
+		"claude-opus-5-5":                    false,
+		"claude-fable-5-1":                   false,
+		"claude-sonnet-5":                    true,
+		"claude-sonnet-4-6":                  true,
+		"claude-sonnet-4-5-20250929":         true,
+		"claude-opus-4-8":                    true,
+		"claude-haiku-4-5":                   true,
+	}
+	for model, want := range cases {
+		assert.Equal(t, want, DefaultSupportsForcedToolChoice(model), model)
+	}
+}

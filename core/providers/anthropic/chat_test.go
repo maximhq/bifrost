@@ -9,6 +9,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/providers/openai"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1756,6 +1757,100 @@ func TestToAnthropicChatRequest_StructuredOutput_ToolConversion_ThinkingMaxToken
 				t.Errorf("expected ToolChoice to be nil when thinking (MaxTokens) is enabled for %s, got %+v", provider, result.ToolChoice)
 			}
 		})
+	}
+}
+
+// TestToAnthropicChatRequest_StructuredOutput_KeepsTaskBudget checks that attaching the native
+// output_config.format keeps a task budget already placed on output_config, for a model whose
+// datasheet allows task budgets on that provider.
+func TestToAnthropicChatRequest_StructuredOutput_KeepsTaskBudget(t *testing.T) {
+	yes := true
+	providerUtils.SetCapabilityResolver(func(_ schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if model == "claude-opus-4-8" {
+			return &schemas.ModelCapabilities{SupportsTaskBudgets: &yes}
+		}
+		return nil
+	})
+	t.Cleanup(func() { providerUtils.SetCapabilityResolver(nil) })
+
+	for _, provider := range nativeOutputConfigProviders {
+		t.Run(string(provider), func(t *testing.T) {
+			rf := makeSOResponseFormat("my_schema")
+			bifrostReq := &schemas.BifrostChatRequest{
+				Provider: provider,
+				Model:    "claude-opus-4-8",
+				Input: []schemas.ChatMessage{
+					{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hello")}},
+				},
+				Params: &schemas.ChatParameters{
+					ResponseFormat: &rf,
+					TaskBudget:     &schemas.ChatTaskBudget{Type: "tokens", Total: 50000},
+				},
+			}
+
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			result, err := ToAnthropicChatRequest(ctx, bifrostReq)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.OutputConfig == nil || result.OutputConfig.Format == nil {
+				t.Fatalf("expected OutputConfig.Format to be set natively for %s", provider)
+			}
+			if result.OutputConfig.TaskBudget == nil || result.OutputConfig.TaskBudget.Total != 50000 {
+				t.Errorf("expected the task budget to be kept next to the format, got %+v", result.OutputConfig.TaskBudget)
+			}
+		})
+	}
+}
+
+// TestToAnthropicChatRequest_StructuredOutput_NullableTypeKeepsClientAnyOf checks that a property
+// combining a nullable type array with its own anyOf keeps the client's anyOf, so its enum still
+// constrains the output.
+func TestToAnthropicChatRequest_StructuredOutput_NullableTypeKeepsClientAnyOf(t *testing.T) {
+	var rf interface{}
+	if err := json.Unmarshal([]byte(`{"type":"json_schema","json_schema":{"name":"result","schema":{
+		"type":"object","properties":{"status":{"type":["string","null"],"anyOf":[{"type":"string","enum":["ok"]},{"type":"null"}]}},
+		"required":["status"],"additionalProperties":false}}}`), &rf); err != nil {
+		t.Fatal(err)
+	}
+	bifrostReq := &schemas.BifrostChatRequest{
+		Provider: schemas.Azure,
+		Model:    "claude-opus-4-8",
+		Input: []schemas.ChatMessage{
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hello")}},
+		},
+		Params: &schemas.ChatParameters{ResponseFormat: &rf},
+	}
+
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	result, err := ToAnthropicChatRequest(ctx, bifrostReq)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.OutputConfig == nil || result.OutputConfig.Format == nil {
+		t.Fatal("expected OutputConfig.Format to be set natively")
+	}
+	var format struct {
+		Schema struct {
+			Properties map[string]map[string]interface{} `json:"properties"`
+		} `json:"schema"`
+	}
+	if err := json.Unmarshal(result.OutputConfig.Format, &format); err != nil {
+		t.Fatal(err)
+	}
+	status := format.Schema.Properties["status"]
+	branches, _ := status["anyOf"].([]interface{})
+	kept := false
+	for _, branch := range branches {
+		b, _ := branch.(map[string]interface{})
+		if enum, _ := b["enum"].([]interface{}); len(enum) == 1 && enum[0] == "ok" {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Errorf("expected the client's anyOf with enum [ok] to be kept, got %v", status)
 	}
 }
 

@@ -3850,6 +3850,14 @@ func convertResponsesTextFormatToTool(ctx *schemas.BifrostContext, textConfig *s
 		schemaParams = convertJSONSchemaToToolParameters(format.JSONSchema)
 	}
 
+	// Anthropic requires an object root on a custom tool's input_schema: flatten a
+	// root oneOf/anyOf/allOf and type a typeless root, as the chat path does.
+	schemaParams, err = NormalizeAnthropicToolInputSchema(schemaParams)
+	if err != nil {
+		return nil, err
+	}
+	schemaParams = withAnthropicObjectRootType(schemaParams).Normalized()
+
 	toolName := "json_response"
 	if format.Name != nil && strings.TrimSpace(*format.Name) != "" {
 		toolName = strings.TrimSpace(*format.Name)
@@ -4716,6 +4724,11 @@ func NormalizeSchemaForAnthropicRaw(schema json.RawMessage) json.RawMessage {
 			body, _ = sjson.SetBytes(body, "type", "null")
 		case len(nonNullTypes) == 1 && len(types) == 1:
 			body, _ = sjson.SetBytes(body, "type", nonNullTypes[0])
+		case gjson.GetBytes(body, "anyOf").IsArray():
+			// The client already constrains this value with its own anyOf, whose
+			// branches carry their own types. An anyOf built from the type array would
+			// replace it and lose its constraints, so only the type array goes.
+			body, _ = sjson.DeleteBytes(body, "type")
 		default:
 			body, _ = sjson.DeleteBytes(body, "type")
 

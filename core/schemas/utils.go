@@ -2737,6 +2737,20 @@ func IsOpus55Plus(model string) bool {
 	return strings.Contains(m, "5-5") || strings.Contains(m, "5.5")
 }
 
+// IsSonnet55 checks if the model is Claude Sonnet 5.5, which dropped forced tool
+// use: tool_choice "any" and "tool" return a 400. Matches the Bedrock/Vertex/
+// date-suffixed forms.
+//
+// Only the versions known to have dropped it are matched here; a later model
+// that also drops it is carried by the datasheet's supports_forced_tool_choice
+// rather than this fallback.
+//
+// Source: https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools
+func IsSonnet55(model string) bool {
+	m := strings.ToLower(model)
+	return strings.Contains(m, "sonnet-5-5") || strings.Contains(m, "sonnet-5.5")
+}
+
 // openAIDecisionModelPrefixes are the model families OpenAI serves on its
 // POST /v1/decisions endpoint. They back DefaultSupportsDecisions for
 // deployments without the datasheet; with it, the supports_decisions row
@@ -2760,7 +2774,7 @@ func DefaultSupportsDecisions(model string) bool {
 // DefaultSupportsForcedToolChoice is the name-based fallback for
 // ModelCaps.SupportsForcedToolChoice, used when the datasheet says nothing.
 func DefaultSupportsForcedToolChoice(model string) bool {
-	return !IsFable51(model) && !IsOpus55Plus(model)
+	return !IsFable51(model) && !IsOpus55Plus(model) && !IsSonnet55(model)
 }
 
 // IsLlamaModel checks if the model is a Meta Llama model.

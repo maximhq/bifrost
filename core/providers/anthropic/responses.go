@@ -5110,12 +5110,21 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 					}
 				}
 			} else {
+				// The boolean schema false accepts nothing: refuse it, as the tool path
+				// does, rather than send an unconstrained schema.
+				if format := bifrostReq.Params.Text.Format; format != nil {
+					if _, _, err := format.JSONSchema.CompositeSchema(); err != nil {
+						return nil, err
+					}
+				}
 				// Use GA structured outputs (output_config.format) instead of beta (output_format)
 				outputFormat := convertResponsesTextConfigToAnthropicOutputFormat(bifrostReq.Params.Text)
 				if outputFormat != nil {
-					anthropicReq.OutputConfig = &AnthropicOutputConfig{
-						Format: outputFormat,
+					// Keep what is already on output_config, such as the task budget.
+					if anthropicReq.OutputConfig == nil {
+						anthropicReq.OutputConfig = &AnthropicOutputConfig{}
 					}
+					anthropicReq.OutputConfig.Format = outputFormat
 				}
 			}
 		}
