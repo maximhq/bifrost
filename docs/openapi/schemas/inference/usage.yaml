@@ -128,6 +128,9 @@ BifrostCost:
         search_queries_cost:
           type: number
           description: Cost for web search queries
+        avatar_cost:
+          type: number
+          description: Realtime avatar time
     additional_cost:
       type: number
       description: Side calls with no token category
