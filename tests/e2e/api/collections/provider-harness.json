@@ -391312,6 +391312,202 @@
           }
         }
       ]
+    },
+    {
+      "name": "450. Responses web_search_call replay keeps its status (web-search-call-status)",
+      "description": "Covers web_search_call replay with no id, as used by Codex. The converter keeps a valid status (in_progress, searching, completed, failed, or incomplete) on these items. Each case reads extra_fields.raw_request and checks that the replayed item reaches the upstream request without an id and with status \"completed\". The streaming case reads the captured request from the response stream.",
+      "item": [
+        {
+          "name": "450.1 openai/gpt-4o-mini /openai/v1/responses replayed web_search_call keeps status on the wire - web-search-call-status",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('openai id-less web_search_call replay: 200 and no missing-status rejection - web-search-call-status', function () {",
+                  "  pm.expect(txt, 'provider rejected the replayed web_search_call: ' + txt.slice(0, 400)).to.not.match(/input\\[\\d+\\]\\.status/);",
+                  "  pm.expect(pm.response.code, 'status ' + pm.response.code + ': ' + txt.slice(0, 400)).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('openai id-less web_search_call replay: status completed reaches the OpenAI wire - web-search-call-status', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var items = ((rr && rr.input) || []).filter(function (it) { return it && it.type === 'web_search_call'; });",
+                  "  pm.expect(items, 'the replayed web_search_call must reach the wire: ' + wire.slice(0, 400)).to.have.length(1);",
+                  "  pm.expect(items[0], wire).to.not.have.property('id');",
+                  "  pm.expect(items[0].status, 'pre-fix signature: the converter stripped status: ' + wire.slice(0, 400)).to.equal('completed');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-send-back-raw-response",
+                "value": "false"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"store\":false,\"max_output_tokens\":16,\"input\":[{\"role\":\"user\",\"content\":\"Search the web for example.com.\"},{\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"example.com\"}},{\"role\":\"user\",\"content\":\"Reply with OK only.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "450.2 openai/gpt-4o-mini /v1/responses replayed web_search_call keeps status on the wire - web-search-call-status",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('openai web_search_call replay: 200 and no missing-status rejection - web-search-call-status', function () {",
+                  "  pm.expect(txt, 'provider rejected the replayed web_search_call: ' + txt.slice(0, 400)).to.not.match(/input\\[\\d+\\]\\.status/);",
+                  "  pm.expect(pm.response.code, 'status ' + pm.response.code + ': ' + txt.slice(0, 400)).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('openai web_search_call replay: status completed reaches the OpenAI wire - web-search-call-status', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var items = ((rr && rr.input) || []).filter(function (it) { return it && it.type === 'web_search_call'; });",
+                  "  pm.expect(items, 'the replayed web_search_call must reach the wire: ' + wire.slice(0, 400)).to.have.length(1);",
+                  "  pm.expect(items[0], wire).to.not.have.property('id');",
+                  "  pm.expect(items[0].status, 'pre-fix signature: the converter stripped status: ' + wire.slice(0, 400)).to.equal('completed');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-send-back-raw-response",
+                "value": "false"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"store\":false,\"max_output_tokens\":16,\"input\":[{\"role\":\"user\",\"content\":\"Search the web for example.com.\"},{\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"example.com\"}},{\"role\":\"user\",\"content\":\"Reply with OK only.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "450.3 openai/gpt-4o-mini /v1/responses streaming replayed web_search_call keeps status on the wire - web-search-call-status",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('openai stream web_search_call replay: 200 SSE that reaches response.completed - web-search-call-status', function () {",
+                  "  pm.expect(pm.response.code, 'status ' + pm.response.code + ': ' + txt.slice(0, 400)).to.equal(200);",
+                  "  pm.expect(pm.response.headers.get('content-type') || '').to.include('event-stream');",
+                  "  pm.expect(txt, 'provider rejected the replayed web_search_call: ' + txt.slice(0, 400)).to.not.match(/input\\[\\d+\\]\\.status/);",
+                  "  pm.expect(txt, txt.slice(-800)).to.include('response.completed');",
+                  "});",
+                  "var terminal = null;",
+                  "txt.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var ev; try { ev = JSON.parse(line.slice(5)); } catch (e) { return; }",
+                  "  if (ev && ev.type === 'response.completed') { terminal = ev; }",
+                  "});",
+                  "var rr = terminal && terminal.extra_fields && terminal.extra_fields.raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('openai stream web_search_call replay: status completed reaches the OpenAI wire - web-search-call-status', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var items = ((rr && rr.input) || []).filter(function (it) { return it && it.type === 'web_search_call'; });",
+                  "  pm.expect(items, 'the replayed web_search_call must reach the wire: ' + wire.slice(0, 400)).to.have.length(1);",
+                  "  pm.expect(items[0], wire).to.not.have.property('id');",
+                  "  pm.expect(items[0].status, 'pre-fix signature: the converter stripped status: ' + wire.slice(0, 400)).to.equal('completed');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-send-back-raw-response",
+                "value": "false"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"store\":false,\"max_output_tokens\":16,\"input\":[{\"role\":\"user\",\"content\":\"Search the web for example.com.\"},{\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"example.com\"}},{\"role\":\"user\",\"content\":\"Reply with OK only.\"}],\"stream\":true}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
