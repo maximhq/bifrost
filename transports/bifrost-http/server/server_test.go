@@ -244,6 +244,8 @@ func TestVirtualKeyMetricRemovedWithGovernanceKey(t *testing.T) {
 
 	require.NoError(t, server.Config.ConfigStore.DeleteVirtualKey(ctx, keyID))
 	require.NoError(t, server.RemoveVirtualKey(ctx, keyID))
+	// Cleanup stops the plugin's delete worker after a final drain.
+	require.NoError(t, metrics.Cleanup())
 	families, err := metrics.GetRegistry().Gather()
 	require.NoError(t, err)
 	for _, family := range families {

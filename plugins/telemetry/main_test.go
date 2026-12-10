@@ -66,6 +66,7 @@ func TestVirtualKeyMetricLifecycle(t *testing.T) {
 	if err := store.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}); err != nil {
 		t.Fatal(err)
 	}
+	p.flushVirtualKeyDeletes()
 	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 1 {
 		t.Fatalf("upstream series after delete = %d, want surviving sibling only", got)
 	}
@@ -136,11 +137,13 @@ func TestVirtualKeyMetricRemovalDuringObservation(t *testing.T) {
 	if err := store.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-race", Remove: true}}); err != nil {
 		t.Fatal(err)
 	}
+	p.flushVirtualKeyDeletes()
 	p.UpstreamRequestsTotal.WithLabelValues(labels...).Inc()
 	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 1 {
 		t.Fatalf("series before the post-check = %d, want the recreated one", got)
 	}
 	p.settleVirtualKeyMetrics(pending)
+	p.flushVirtualKeyDeletes()
 
 	families, err := p.registry.Gather()
 	if err != nil {
@@ -231,6 +234,7 @@ func TestVirtualKeyMetricSeriesTrackActiveKeys(t *testing.T) {
 		if err := store.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-" + n, Remove: true}}); err != nil {
 			t.Fatal(err)
 		}
+		p.flushVirtualKeyDeletes()
 		series, keys = seriesAndKeys()
 		if len(keys) != 0 {
 			t.Fatalf("round %d: deleted keys still carry series: %v", i, keys)
@@ -1756,4 +1760,102 @@ func testDatasheet(t testing.TB, baseModelIndex map[string]string) *datasheet.St
 	}
 	t.Cleanup(ds.Close)
 	return ds
+}
+
+const (
+	benchVirtualKeys  = 10000
+	benchModelsPerKey = 4
+)
+
+// newVirtualKeyBench builds a plugin following benchVirtualKeys live keys and returns it with a
+// function that closes both.
+func newVirtualKeyBench(b *testing.B) (*livestore.Store, *PrometheusPlugin, func()) {
+	b.Helper()
+	store, err := livestore.New()
+	if err != nil {
+		b.Fatal(err)
+	}
+	records := make([]livestore.Record, 0, benchVirtualKeys)
+	for i := range benchVirtualKeys {
+		records = append(records, livestore.Rec(store.Collections.VirtualKeys, &registry.VirtualKey{ID: "vk-" + strconv.Itoa(i), Name: "key-" + strconv.Itoa(i)}))
+	}
+	if err := store.LoadRecords(context.Background(), records); err != nil {
+		b.Fatal(err)
+	}
+	p, err := Init(&Config{VirtualKeys: store.Collections.VirtualKeys}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		b.Fatal(err)
+	}
+	return store, p, func() {
+		_ = p.Cleanup()
+		store.Close()
+	}
+}
+
+// BenchmarkVirtualKeyRemovalPublish times the store publish that removes a key, which is what
+// holds the live store's lock. The subscriber only counts the removal and queues the key, so the
+// series count does not enter it; the worker is stopped so its deletes, timed by
+// BenchmarkDeleteVirtualKeyMetrics, neither compete with the publish nor pile up.
+func BenchmarkVirtualKeyRemovalPublish(b *testing.B) {
+	ctx := context.Background()
+	var (
+		store      *livestore.Store
+		closeBench func()
+	)
+	defer func() {
+		if closeBench != nil {
+			closeBench()
+		}
+	}()
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		// A removed key can't be re-added without a database, so the keys are rebuilt once all
+		// of them have been removed.
+		if i%benchVirtualKeys == 0 {
+			b.StopTimer()
+			if closeBench != nil {
+				closeBench()
+			}
+			var p *PrometheusPlugin
+			store, p, closeBench = newVirtualKeyBench(b)
+			close(p.virtualKeyDeleteStop)
+			p.virtualKeyDeleteWG.Wait()
+			p.virtualKeyDeleteStop = nil
+			b.StartTimer()
+		}
+		if err := store.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-" + strconv.Itoa(i%benchVirtualKeys), Remove: true}}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkDeleteVirtualKeyMetrics times the background delete of one key's series among
+// benchVirtualKeys keys of series.
+func BenchmarkDeleteVirtualKeyMetrics(b *testing.B) {
+	_, p, closeBench := newVirtualKeyBench(b)
+	defer closeBench()
+	vecs := []*prometheus.CounterVec{
+		p.UpstreamRequestsTotal, p.SuccessRequestsTotal, p.CacheReadInputTokensTotal,
+		p.InputTokensTotal, p.OutputTokensTotal, p.CostTotal,
+	}
+	populate := func(id string) {
+		for m := range benchModelsPerKey {
+			labels := getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{
+				"virtual_key_id": id, "virtual_key_name": "name-" + id, "model": "model-" + strconv.Itoa(m),
+			})
+			for _, vec := range vecs {
+				vec.WithLabelValues(labels...).Inc()
+			}
+		}
+	}
+	for i := range benchVirtualKeys {
+		populate("vk-" + strconv.Itoa(i))
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		populate("vk-0")
+		b.StartTimer()
+		p.deleteVirtualKeyMetrics("vk-0")
+	}
 }

@@ -183,8 +183,16 @@ type PrometheusPlugin struct {
 
 	logger                schemas.Logger
 	virtualKeys           *livestore.Collection[liveregistry.VirtualKey]
-	virtualKeyDeletions   atomic.Uint64 // bumped by the subscriber before it deletes a key's series
+	virtualKeyDeletions   atomic.Uint64 // bumped by the subscriber before it queues a key's series for deletion
 	virtualKeyUnsubscribe func()
+
+	// Removed keys whose series the background worker has yet to delete.
+	virtualKeyDeleteMu      sync.Mutex
+	virtualKeyDeletePending map[string]struct{}
+	virtualKeyDeleteWake    chan struct{}      // capacity 1; a send means pending may be non-empty
+	virtualKeyDeleteFlush   chan chan struct{} // tests: the worker drains, then closes the reply
+	virtualKeyDeleteStop    chan struct{}
+	virtualKeyDeleteWG      sync.WaitGroup
 
 	// Built-in collectors registered by this plugin
 	GoCollector      prometheus.Collector
@@ -883,6 +891,12 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	}
 
 	if plugin.virtualKeys != nil {
+		plugin.virtualKeyDeletePending = make(map[string]struct{})
+		plugin.virtualKeyDeleteWake = make(chan struct{}, 1)
+		plugin.virtualKeyDeleteFlush = make(chan chan struct{})
+		plugin.virtualKeyDeleteStop = make(chan struct{})
+		plugin.virtualKeyDeleteWG.Add(1)
+		go plugin.runVirtualKeyDeletes()
 		plugin.virtualKeyUnsubscribe = plugin.virtualKeys.Subscribe(plugin.clearDeletedVirtualKeyMetrics)
 	}
 
@@ -930,12 +944,15 @@ type virtualKeyMetricCheck struct {
 // id, and the caller passes it to settleVirtualKeyMetrics after its last observation.
 //
 // Neither step takes a lock. The collection applies a removal before it notifies subscribers, and
-// the subscriber bumps virtualKeyDeletions before it deletes any series. The deletion count is read
-// before the key is looked up, so the two checks bracket the writes:
+// the subscriber bumps virtualKeyDeletions before it returns, and queues the key for a background
+// worker to delete its series. The deletion count is read before the key is looked up, so the two
+// checks bracket the writes:
 //   - if no deletion was counted by the time settleVirtualKeyMetrics runs, the writes happened
-//     before any later subscriber call, whose delete clears them if their key is the one removed;
-//   - if one was counted, the key is looked up again and, when it is gone, the series the writes
-//     created are deleted.
+//     before the subscriber call, and the worker's delete, queued by that call, clears them if
+//     their key is the one removed;
+//   - if one was counted, the key is looked up again and, when it is gone, it is queued again. The
+//     worker's earlier delete may have run before the write, but this later one runs after it, so
+//     the series the writes created are removed by a later worker pass.
 //
 // An observation inside the delete window is dropped, not moved to the no-key series. In steady
 // state, with no deletions, an observation costs one lookup and two atomic loads.
@@ -963,7 +980,60 @@ func (p *PrometheusPlugin) settleVirtualKeyMetrics(check virtualKeyMetricCheck) 
 		return
 	}
 	if _, exists := p.virtualKeys.Get(check.id); !exists {
-		p.deleteVirtualKeyMetrics(check.id)
+		p.enqueueVirtualKeyDelete(check.id)
+	}
+}
+
+// enqueueVirtualKeyDelete queues a key id for the delete worker. It is a map insert and a
+// non-blocking send, so neither the live store's publish nor a request waits on a series walk.
+func (p *PrometheusPlugin) enqueueVirtualKeyDelete(id string) {
+	p.virtualKeyDeleteMu.Lock()
+	p.virtualKeyDeletePending[id] = struct{}{}
+	p.virtualKeyDeleteMu.Unlock()
+	select {
+	case p.virtualKeyDeleteWake <- struct{}{}:
+	default:
+	}
+}
+
+// runVirtualKeyDeletes deletes the series of queued keys until stopped, then drains once more.
+func (p *PrometheusPlugin) runVirtualKeyDeletes() {
+	defer p.virtualKeyDeleteWG.Done()
+	for {
+		select {
+		case <-p.virtualKeyDeleteWake:
+			p.drainVirtualKeyDeletes()
+		case reply := <-p.virtualKeyDeleteFlush:
+			p.drainVirtualKeyDeletes()
+			close(reply)
+		case <-p.virtualKeyDeleteStop:
+			p.drainVirtualKeyDeletes()
+			return
+		}
+	}
+}
+
+func (p *PrometheusPlugin) drainVirtualKeyDeletes() {
+	p.virtualKeyDeleteMu.Lock()
+	ids := p.virtualKeyDeletePending
+	p.virtualKeyDeletePending = make(map[string]struct{})
+	p.virtualKeyDeleteMu.Unlock()
+	for id := range ids {
+		p.deleteVirtualKeyMetrics(id)
+	}
+}
+
+// flushVirtualKeyDeletes blocks until every id queued before the call has been deleted. It does
+// nothing when the worker is not running. Tests use it to assert right after a store publish.
+func (p *PrometheusPlugin) flushVirtualKeyDeletes() {
+	if p.virtualKeyDeleteFlush == nil {
+		return
+	}
+	reply := make(chan struct{})
+	select {
+	case p.virtualKeyDeleteFlush <- reply:
+		<-reply
+	case <-p.virtualKeyDeleteStop:
 	}
 }
 
@@ -971,7 +1041,7 @@ func (p *PrometheusPlugin) clearDeletedVirtualKeyMetrics(_ context.Context, chan
 	for _, change := range changes {
 		if change.New == nil {
 			p.virtualKeyDeletions.Add(1)
-			p.deleteVirtualKeyMetrics(change.ID)
+			p.enqueueVirtualKeyDelete(change.ID)
 		}
 	}
 }
@@ -2001,6 +2071,10 @@ func (p *PrometheusPlugin) Cleanup() error {
 	p.cleanupOnce.Do(func() {
 		if p.virtualKeyUnsubscribe != nil {
 			p.virtualKeyUnsubscribe()
+		}
+		if p.virtualKeyDeleteStop != nil {
+			close(p.virtualKeyDeleteStop)
+			p.virtualKeyDeleteWG.Wait()
 		}
 		if p.overheadSweepTicker != nil {
 			p.overheadSweepTicker.Stop()
