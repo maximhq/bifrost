@@ -1099,6 +1099,39 @@ test("routing-wiring: the weighted key split takes enough samples that a fair sp
   assert.ok(samples.length >= 24, `only ${samples.length} samples`);
 });
 
+// The control-plane get is judged on the key that served it and on the id AWS answered for: served by the
+// heavier key outside the restriction, or answering for the alias's target, it fails.
+test("routing-wiring: the Bedrock control-plane get fails on the wrong key, an alias target or an alias header", () => {
+  const get = requestsIn("Bedrock control plane: a virtual key's key restriction holds").find((item) =>
+    item.request.method === "GET" && item.request.url.raw.endsWith("/bedrock/inference-profiles/us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+  );
+  assert.ok(get, "no /bedrock GetInferenceProfile request");
+  const src = get.event.find((e) => e.listen === "test").script.exec.join("\n");
+  const judge = ({ key, id, headers = {} }) => {
+    const all = { "x-bifrost-routing-info-key": `catwiring-rt-bedrock-control-plane-key-restriction-${key}-r1`, ...headers };
+    const results = [];
+    const pm = {
+      variables: { get: (k) => (k === "run_id" ? "r1" : undefined) },
+      response: {
+        code: 200,
+        text: () => JSON.stringify({ inferenceProfileId: id }),
+        json: () => ({ inferenceProfileId: id }),
+        headers: { get: (k) => all[k], each: (fn) => Object.entries(all).forEach(([k, v]) => fn({ key: k, value: v })) },
+      },
+      test: (name, fn) => { try { fn(); results.push(true); } catch { results.push(false); } },
+      execution: { setNextRequest: () => {} },
+    };
+    new Function("pm", src)(pm);
+    assert.strictEqual(results.length, 1);
+    return results[0];
+  };
+  const sonnet = "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+  assert.strictEqual(judge({ key: "knarrow", id: sonnet }), true);
+  assert.strictEqual(judge({ key: "kwide", id: sonnet }), false, "served by the key outside the restriction");
+  assert.strictEqual(judge({ key: "knarrow", id: "us.anthropic.claude-haiku-4-5-20251001-v1:0" }), false, "AWS answered for the alias target");
+  assert.strictEqual(judge({ key: "knarrow", id: sonnet, headers: { "x-bifrost-routing-info-alias-model-id": "x" } }), false, "an alias routing header");
+});
+
 // routingWiringRequests lists every request of the routing-wiring collection, in order.
 function routingWiringRequests() {
   const out = [];
