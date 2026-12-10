@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -203,6 +204,15 @@ func TestConfigResolvedFormatAndCompression(t *testing.T) {
 		{name: "parquet on gcs rejected", cfg: Config{Type: StoreTypeGCS, Format: FormatParquet}, wantErr: "not supported for gcs"},
 		{name: "unknown format", cfg: Config{Type: StoreTypeS3, Format: "avro"}, wantErr: "unsupported format"},
 		{name: "unknown parquet codec", cfg: Config{Type: StoreTypeS3, Format: FormatParquet, Compression: "lz4"}, wantErr: "unsupported compression"},
+		{name: "azure endpoint auth", cfg: Config{Type: StoreTypeAzure, Endpoint: schemas.NewSecretVar("https://acct.blob.core.windows.net")}, wantFormat: FormatJSON, wantCompression: CompressionNone},
+		{name: "azure connection string auth", cfg: Config{Type: StoreTypeAzure, ConnectionString: schemas.NewSecretVar("DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=;EndpointSuffix=core.windows.net")}, wantFormat: FormatJSON, wantCompression: CompressionNone},
+		{name: "azure malformed connection string", cfg: Config{Type: StoreTypeAzure, ConnectionString: schemas.NewSecretVar("invalid")}, wantErr: "connection_string is invalid"},
+		{name: "azure relative endpoint", cfg: Config{Type: StoreTypeAzure, Endpoint: schemas.NewSecretVar("not-a-url")}, wantErr: "must be an absolute Blob service URL"},
+		{name: "azure endpoint without a host", cfg: Config{Type: StoreTypeAzure, Endpoint: schemas.NewSecretVar("https://")}, wantErr: "must be an absolute Blob service URL"},
+		{name: "azure with both auth modes", cfg: Config{Type: StoreTypeAzure, Endpoint: schemas.NewSecretVar("https://acct.blob.core.windows.net"), ConnectionString: schemas.NewSecretVar("x")}, wantErr: "mutually exclusive"},
+		{name: "azure with neither auth mode", cfg: Config{Type: StoreTypeAzure}, wantErr: "needs connection_string, or endpoint"},
+		{name: "azure blank endpoint", cfg: Config{Type: StoreTypeAzure, Endpoint: schemas.NewSecretVar("  ")}, wantErr: "endpoint must resolve to a non-empty"},
+		{name: "azure blank connection string", cfg: Config{Type: StoreTypeAzure, ConnectionString: schemas.NewSecretVar(" ")}, wantErr: "connection_string must resolve to a non-empty"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -657,6 +667,10 @@ func azureRESTError(w http.ResponseWriter, code string) {
 	if code == "BlobNotFound" || code == "ContainerNotFound" {
 		status = http.StatusNotFound
 	}
+	azureRESTErrorStatus(w, status, code)
+}
+
+func azureRESTErrorStatus(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("x-ms-error-code", code)
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
@@ -725,9 +739,15 @@ func (f *azureRESTFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		metadata := make(map[string]string)
-		for name := range r.Header {
+		for name, values := range r.Header {
 			if strings.HasPrefix(strings.ToLower(name), "x-ms-meta-") {
-				metadata[strings.TrimPrefix(strings.ToLower(name), "x-ms-meta-")] = r.Header.Get(name)
+				// Azure rejects a metadata name that is not a C# identifier, and two names differing only in case.
+				metaName := strings.TrimPrefix(strings.ToLower(name), "x-ms-meta-")
+				if len(values) != 1 || !azureMetadataIdentifier.MatchString(metaName) {
+					azureRESTErrorStatus(w, http.StatusBadRequest, "InvalidMetadata")
+					return
+				}
+				metadata[metaName] = values[0]
 			}
 		}
 		f.objects[key] = azureRESTObject{
@@ -757,6 +777,80 @@ func (f *azureRESTFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 	default:
 		http.Error(w, "unexpected operation", http.StatusBadRequest)
+	}
+}
+
+var azureMetadataIdentifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+
+// Four tags of 256 CJK letters pass the per-tag limits but escape to over 9 KiB, past Azure's 8 KiB cap
+// on one blob's metadata; the tags that do not fit are dropped instead of failing the upload.
+func TestAzureMetadataStaysWithinTheBlobLimit(t *testing.T) {
+	long := strings.Repeat("语", 256)
+	tags := map[string]string{"a": long, "b": long, "c": long, "d": long, "e": "small"}
+	metadata := azureMetadata(tags)
+	size := 0
+	for name, value := range metadata {
+		size += len(name) + len(*value)
+	}
+	if size > azureMetadataLimit {
+		t.Fatalf("metadata is %d bytes, over the %d byte limit", size, azureMetadataLimit)
+	}
+	for _, kept := range []string{"a", "b", "c", "e"} {
+		if _, ok := metadata[kept]; !ok {
+			t.Errorf("tag %q fits the remaining budget and must be kept", kept)
+		}
+	}
+	if _, ok := metadata["d"]; ok {
+		t.Errorf("tag d does not fit the remaining budget and must be dropped")
+	}
+	if small := azureMetadata(map[string]string{"team": "platform", "env": "prod"}); len(small) != 2 {
+		t.Errorf("tags within the budget are all kept, got %d", len(small))
+	}
+}
+
+func TestAzureMetadataName(t *testing.T) {
+	for _, tc := range []struct{ key, want string }{
+		{"model", "model"},
+		{"virtual_key", "virtual_key"},
+		{"cost-center", "cost_center"},
+		{"team.name", "team_name"},
+		{"1st", "_1st"},
+		{"r\u00e9gion", "r_gion"},
+		{"", "_"},
+	} {
+		if got := azureMetadataName(tc.key); got != tc.want {
+			t.Errorf("azureMetadataName(%q) = %q, want %q", tc.key, got, tc.want)
+		}
+	}
+}
+
+func TestAzureObjectStoreMetadataNames(t *testing.T) {
+	store, fixture := newAzureRESTFixture(t, Config{}, false)
+	ctx := context.Background()
+	tags := map[string]string{"cost-center": "R&D / 研究", "1st": "a", "": "empty"}
+	if err := store.Put(ctx, "payload/names.json", []byte(`{}`), tags); err != nil {
+		t.Fatal(err)
+	}
+	fixture.mu.Lock()
+	wire := fixture.objects["payload/names.json"]
+	fixture.mu.Unlock()
+	for name, value := range map[string]string{"cost_center": "R&D / 研究", "_1st": "a", "_": "empty"} {
+		if wire.metadata[name] != url.QueryEscape(value) {
+			t.Errorf("metadata %s: got %q, want %q", name, wire.metadata[name], url.QueryEscape(value))
+		}
+	}
+
+	// Keys that differ only after mapping and case would be duplicate names; the key sorting first is kept.
+	for i := 0; i < 50; i++ {
+		if err := store.Put(ctx, "payload/collide.json", []byte(`{}`), map[string]string{"a-b": "lower", "A_b": "upper"}); err != nil {
+			t.Fatal(err)
+		}
+		fixture.mu.Lock()
+		got := fixture.objects["payload/collide.json"].metadata
+		fixture.mu.Unlock()
+		if len(got) != 1 || got["a_b"] != "upper" {
+			t.Fatalf("colliding names: got %v, want only a_b=upper", got)
+		}
 	}
 }
 
@@ -1041,7 +1135,8 @@ func TestAzureObjectStoreConfiguration(t *testing.T) {
 		{name: "empty endpoint", cfg: &Config{Bucket: bucket, Endpoint: schemas.NewSecretVar(" ")}, want: "non-empty"},
 		{name: "empty connection string", cfg: &Config{Bucket: bucket, ConnectionString: schemas.NewSecretVar("")}, want: "non-empty"},
 		{name: "both auth forms", cfg: &Config{Bucket: bucket, ConnectionString: schemas.NewSecretVar("invalid"), Endpoint: schemas.NewSecretVar("https://example.invalid")}, want: "mutually exclusive"},
-		{name: "invalid connection string", cfg: &Config{Bucket: bucket, ConnectionString: schemas.NewSecretVar("invalid")}, want: "create azure client"},
+		{name: "invalid connection string", cfg: &Config{Bucket: bucket, ConnectionString: schemas.NewSecretVar("invalid")}, want: "connection_string is invalid"},
+		{name: "relative endpoint", cfg: &Config{Bucket: bucket, Endpoint: schemas.NewSecretVar("not-a-url")}, want: "absolute Blob service URL"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := NewAzureObjectStore(context.Background(), tc.cfg, nil)

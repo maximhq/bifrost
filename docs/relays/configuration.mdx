@@ -102,6 +102,10 @@ Callers never see or send the API's secret. They send their Bifrost virtual key,
 
 Pick the method the API expects under **Authentication**, either when you add the relay or on the **Authentication** tab of **Edit Relay Config**.
 
+<Note>
+The caller's remaining headers then go through the global [header filter](/deployment-guides/config-json/client#header-filtering) (`client.header_filter_config`). Headers matching its denylist are dropped. If its allowlist has entries, only matching headers are forwarded; if it is empty, every header the denylist does not match is forwarded. `Content-Type`, `Content-Encoding`, `Accept`, `Accept-Language`, `User-Agent`, `Cache-Control`, `If-Match`, `If-None-Match`, `Range` and `X-Amz-Target` bypass the filter, so neither list drops them. Route header matchers see only the forwarded headers, so a route that matches on a header the filter drops never matches.
+</Note>
+
 | Method | `auth.type` | What Bifrost sends |
 | --- | --- | --- |
 | **Bearer token** (default) | `bearer` | `Authorization: Bearer <key>` |

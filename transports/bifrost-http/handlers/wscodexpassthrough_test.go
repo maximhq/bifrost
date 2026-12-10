@@ -226,9 +226,10 @@ func newCodexRelayFixture(t *testing.T, config *lib.Config) *codexRelayFixture {
 // codexFixtureOptions customizes a relay fixture: the handler store, plugins registered ahead of
 // the recorder (the real governance plugin, for admission tests), and the gateway server.
 type codexFixtureOptions struct {
-	store   testWSHandlerStore
-	plugins []schemas.LLMPlugin
-	server  func(*fasthttp.Server)
+	store       testWSHandlerStore
+	plugins     []schemas.LLMPlugin
+	server      func(*fasthttp.Server)
+	passthrough *schemas.PassthroughPolicy // the OpenAI provider's passthrough policy; nil is the default
 }
 
 func newCodexRelayFixtureWith(t *testing.T, config *lib.Config, opts codexFixtureOptions) *codexRelayFixture {
@@ -237,13 +238,14 @@ func newCodexRelayFixtureWith(t *testing.T, config *lib.Config, opts codexFixtur
 		config = &lib.Config{}
 	}
 	if config.LiveStore == nil {
-		// The relay reads OpenAI's proxy and network config from the live store.
-		config = libtest.FileOnly(t, config, nil, nil)
+		// The relay reads OpenAI's proxy and network config from the live store, and a config the
+		// test built without client settings reads them as all off.
+		config = libtest.FileOnly(t, libtest.WithSettings(t, config, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	}
 	plugins := opts.plugins
 	recorder := &codexPipelineRecorder{}
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account:    wsTwoKeyAccount{baseURL: "http://127.0.0.1:1"},
+		Account:    wsTwoKeyAccount{baseURL: "http://127.0.0.1:1", passthrough: opts.passthrough},
 		LLMPlugins: append(plugins, recorder),
 		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
 	})
@@ -368,7 +370,7 @@ func TestCodexWebSocketRefusesBeforeUpgrade(t *testing.T) {
 // inference, the ChatGPT token alone is not a Bifrost credential, so the upgrade is refused before
 // chatgpt.com is dialed.
 func TestCodexWebSocketRefusesAnonymousCallerWhenAuthIsEnforced(t *testing.T) {
-	f := newCodexRelayFixture(t, &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: true}})
+	f := newCodexRelayFixture(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: true}}))
 	headers := codexHeaders()
 	headers.Del("x-bf-vk")
 	_, resp, err := websocket.DefaultDialer.Dial(f.url, headers)
@@ -751,7 +753,7 @@ func TestCodexWebSocketCallerLimitIgnoresUnresolvedVirtualKeys(t *testing.T) {
 // virtual key that does not resolve is refused at the upgrade, before chatgpt.com is dialed, as
 // realtime refuses it.
 func TestCodexWebSocketRefusesAnUnresolvedVirtualKeyWhenAuthIsEnforced(t *testing.T) {
-	f := newCodexRelayFixture(t, &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: true}})
+	f := newCodexRelayFixture(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: true}}))
 	_, resp, err := websocket.DefaultDialer.Dial(f.url, codexHeaders())
 	require.ErrorIs(t, err, websocket.ErrBadHandshake)
 	require.NotNil(t, resp)
@@ -795,6 +797,13 @@ func TestCodexCallerKey(t *testing.T) {
 // that may use OpenAI.
 func codexGovernedFixture(t *testing.T, enforceAuth, allowDirectKeys bool) *codexRelayFixture {
 	t.Helper()
+	return codexGovernedFixtureWithPolicy(t, enforceAuth, allowDirectKeys, nil)
+}
+
+// codexGovernedFixtureWithPolicy is codexGovernedFixture with the OpenAI provider's passthrough
+// policy set to passthrough.
+func codexGovernedFixtureWithPolicy(t *testing.T, enforceAuth, allowDirectKeys bool, passthrough *schemas.PassthroughPolicy) *codexRelayFixture {
+	t.Helper()
 	virtualKey := func(name string) configtables.TableVirtualKey {
 		return configtables.TableVirtualKey{
 			ID: name, Name: name, Value: *schemas.NewSecretVar("sk-bf-" + name), IsActive: new(true),
@@ -806,16 +815,14 @@ func codexGovernedFixture(t *testing.T, enforceAuth, allowDirectKeys bool) *code
 	expired := virtualKey("codex-expired")
 	expiredAt := time.Now().Add(-time.Hour)
 	expired.ExpiresAt = &expiredAt
-	config := libtest.FileOnlyGovernance(t, &lib.Config{
-		ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth},
-	}, map[schemas.ModelProvider]configstore.ProviderConfig{
+	config := libtest.FileOnlyGovernance(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.OpenAI: {},
 	}, map[schemas.ModelProvider][]schemas.Key{
 		schemas.OpenAI: {{ID: "openai-key", Models: schemas.WhiteList{"*"}, Value: *schemas.NewSecretVar("sk-openai"), Weight: 1}},
 	}, &configstore.GovernanceConfig{VirtualKeys: []configtables.TableVirtualKey{virtualKey("codex-a"), virtualKey("codex-b"), inactive, expired}})
 	plugin, err := governance.Init(t.Context(), nil, bifrost.NewNoOpLogger(), nil, config.LiveStore, nil, nil)
 	require.NoError(t, err)
-	return newCodexRelayFixtureWith(t, config, codexFixtureOptions{store: testWSHandlerStore{allowDirectKeys: allowDirectKeys}, plugins: []schemas.LLMPlugin{plugin}})
+	return newCodexRelayFixtureWith(t, config, codexFixtureOptions{store: testWSHandlerStore{allowDirectKeys: allowDirectKeys}, plugins: []schemas.LLMPlugin{plugin}, passthrough: passthrough})
 }
 
 // TestCodexWebSocketAdmitsAValidVirtualKeyWhenAuthIsEnforced: with auth enforced, a virtual key
@@ -836,6 +843,64 @@ func TestCodexWebSocketAdmitsAValidVirtualKeyWhenAuthIsEnforced(t *testing.T) {
 	require.ErrorIs(t, err, websocket.ErrBadHandshake)
 	require.NotNil(t, resp)
 	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+}
+
+// TestCodexWebSocketRelaysAVirtualKeyTurnWithoutAPolicy: the Codex relay dials chatgpt.com
+// directly with the caller's own ChatGPT token, and each turn is a fixed-host passthrough of the
+// responses route. A virtual-key caller on an OpenAI provider with no passthrough policy keeps
+// both: the handshake is dialed, the turn reaches chatgpt.com, and the relay completes it through
+// the pipeline. Turns are written to the upstream socket and never enter the core worker, so this
+// pins WebSocket turn completion; the core exemption for a fixed-host HTTP turn is pinned by the
+// UpstreamURL cases in core/passthroughpolicy_test.go.
+func TestCodexWebSocketRelaysAVirtualKeyTurnWithoutAPolicy(t *testing.T) {
+	f := codexGovernedFixture(t, true, false)
+	headers := codexHeaders()
+	headers.Set("x-bf-vk", "sk-bf-codex-a")
+	app, _ := f.dial(t, headers)
+	chatgpt := f.upstream.accept(t)
+	assert.Equal(t, "Bearer "+codexTestToken, f.upstream.seenHandshake().Get("Authorization"))
+
+	sendCodexFrame(t, app, codexCreateFrame)
+	assert.Equal(t, codexCreateFrame, readCodexFrame(t, chatgpt), "the turn reaches chatgpt.com")
+	for _, event := range []string{codexCreatedEvent, codexCompletedEvent} {
+		sendCodexFrame(t, chatgpt, event)
+		assert.Equal(t, event, readCodexFrame(t, app))
+	}
+	finals := f.recorder.awaitFinals(t, 1)
+	require.Len(t, finals, 1)
+	assert.Equal(t, http.StatusOK, finals[0].status, "the WebSocket turn completes through the relay post-hook")
+}
+
+// TestCodexWebSocketAdmitsTheHandshakeAsATurn: the relay dials chatgpt.com before any turn reaches
+// the core gate, so the handshake gets the same decision a turn would, on the resolved caller and
+// the headers the handshake carries. A virtual key's handshake with a method override is refused
+// before the dial under the default and under an explicit empty policy; without one, the Codex
+// surface on the caller's ChatGPT token is admitted under both.
+func TestCodexWebSocketAdmitsTheHandshakeAsATurn(t *testing.T) {
+	for _, policy := range []struct {
+		name        string
+		passthrough *schemas.PassthroughPolicy
+	}{
+		{"default", nil},
+		{"explicit empty policy", &schemas.PassthroughPolicy{AllowedRoutes: []schemas.PassthroughRouteRule{}}},
+	} {
+		t.Run(policy.name, func(t *testing.T) {
+			f := codexGovernedFixtureWithPolicy(t, true, false, policy.passthrough)
+			overridden := codexHeaders()
+			overridden.Set("x-bf-vk", "sk-bf-codex-a")
+			overridden.Set("X-HTTP-Method-Override", "DELETE")
+			_, resp, err := websocket.DefaultDialer.Dial(f.url, overridden)
+			require.ErrorIs(t, err, websocket.ErrBadHandshake)
+			require.NotNil(t, resp)
+			assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+			assert.Nil(t, f.upstream.seenHandshake(), "chatgpt.com is not dialed for a refused handshake")
+
+			clean := codexHeaders()
+			clean.Set("x-bf-vk", "sk-bf-codex-a")
+			f.dial(t, clean)
+			f.upstream.accept(t)
+		})
+	}
 }
 
 // TestCodexWebSocketCallerLimitKeysOnTheResolvedVirtualKey: each virtual key governance resolves
