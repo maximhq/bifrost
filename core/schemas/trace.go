@@ -40,6 +40,11 @@ const (
 	// TraceAttrTraceState holds the inbound W3C tracestate. Vendor data such as Datadog's
 	// propagating tags lives there, not in traceparent.
 	TraceAttrTraceState = "tracestate"
+	// TraceAttrOrigin marks a trace that no gateway request made: TraceOriginSDK for one received
+	// from an observability SDK. Request metrics and session grouping skip such traces.
+	TraceAttrOrigin = "bifrost.trace.origin"
+	// TraceOriginSDK is the TraceAttrOrigin of a trace received from an observability SDK.
+	TraceOriginSDK = "sdk"
 )
 
 // GetStringAttr returns a string attribute, or "" when absent or another type.

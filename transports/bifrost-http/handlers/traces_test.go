@@ -5,8 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -304,6 +302,19 @@ func (b *blockingSpanStore) UpsertTraceSpans(ctx context.Context, spans []*logst
 	return b.LogStore.UpsertTraceSpans(ctx, spans)
 }
 
+// awaitBlockedCommit waits until the ingest in flight is inside its span write. An ingest that fails
+// first answers on ingested, which fails the test instead of leaving it waiting.
+func awaitBlockedCommit(t *testing.T, blocking *blockingSpanStore, ingested <-chan error) {
+	t.Helper()
+	select {
+	case <-blocking.entered:
+	case err := <-ingested:
+		t.Fatalf("the ingest returned before its span write: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the ingest did not reach its span write")
+	}
+}
+
 // A retried project delete (the row is already gone) waits for commits still pending before it
 // lists and removes the project's traces, so a commit that lands late leaves nothing behind.
 func TestDeleteProjectRetryWaitsForPendingCommits(t *testing.T) {
@@ -330,13 +341,7 @@ func TestDeleteProjectRetryWaitsForPendingCommits(t *testing.T) {
 	go func() {
 		ingested <- env.service.Ingest(ctx, principal, &created.Project, logstore.TraceSourceOTel, []*traceingest.SpanPart{{TraceID: "late", SpanID: "root", Name: "run", StartTime: &start}})
 	}()
-	select {
-	case <-blocking.entered:
-	case err := <-ingested:
-		t.Fatalf("the ingest ended before its write reached the blocker: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("the ingest's write never reached the blocker")
-	}
+	awaitBlockedCommit(t, blocking, ingested)
 	// A first delete removed the row and failed before its barrier returned.
 	require.NoError(t, env.config.DeleteTraceProject(ctx, created.Project.ID))
 	deleted := make(chan int, 1)
@@ -359,6 +364,50 @@ func TestDeleteProjectRetryWaitsForPendingCommits(t *testing.T) {
 	keys, err := env.store.ListProjectTraceKeys(ctx, created.Project.ID, 10)
 	require.NoError(t, err)
 	assert.Empty(t, keys, "the late commit's spans are removed too")
+}
+
+// A trace delete waits for commits already queued for the trace before it looks the trace up,
+// so a commit that read the trace's parts first does not write its spans back after the delete.
+func TestDeleteTraceWaitsForPendingCommits(t *testing.T) {
+	ctx := context.Background()
+	blocking := &blockingSpanStore{entered: make(chan struct{}), release: make(chan struct{})}
+	env := newTracesAPITestEnvWith(t, func(store logstore.LogStore) logstore.LogStore {
+		blocking.LogStore = store
+		return blocking
+	})
+	var created struct {
+		Project tables.TableTraceProject `json:"project"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "agent"}, &created))
+	start := time.Now().UTC().Add(-time.Minute)
+	ingested := make(chan error, 1)
+	go func() {
+		ingested <- env.service.Ingest(ctx, traceingest.AdminPrincipal(), &created.Project, logstore.TraceSourceOTel, []*traceingest.SpanPart{{TraceID: "late", SpanID: "root", Name: "run", StartTime: &start}})
+	}()
+	awaitBlockedCommit(t, blocking, ingested)
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(blocking.release) }) }
+	t.Cleanup(release)
+	deleted := make(chan int, 1)
+	go func() {
+		deleted <- env.call(t, "DELETE", "/api/traces/trace/"+created.Project.ID+"/late", nil, nil)
+	}()
+	select {
+	case code := <-deleted:
+		t.Fatalf("the delete answered %d while a commit was still pending", code)
+	case <-time.After(300 * time.Millisecond):
+	}
+	release()
+	select {
+	case code := <-deleted:
+		assert.Equal(t, fasthttp.StatusOK, code)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the delete did not answer once the commit was released")
+	}
+	require.NoError(t, <-ingested)
+	spans, err := env.store.ListTraceSpans(ctx, created.Project.ID, "late")
+	require.NoError(t, err)
+	assert.Empty(t, spans, "the queued commit is written before the delete, and deleted with the trace")
 }
 
 // failingListStore fails every ListProjectTraceKeys.
@@ -643,86 +692,37 @@ func TestTraceReviewChangesOnlyTheCallersOwnReviews(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusOK, env.callAs(t, "alice@example.com", "DELETE", base+"/comments/alice-comment", nil))
 }
 
-// TestTraceProjectSettingsForwardAndDelete pins the project settings and what they drive: a
-// masking rule that does not compile is refused, the forward target's credential is never sent
-// back to the dashboard and survives an edit that leaves it masked, a stored request is replayed
-// to the upstream with that credential, and a deleted trace is gone.
-func TestTraceProjectSettingsForwardAndDelete(t *testing.T) {
+// TestTraceProjectSettingsAndDelete pins the project settings open source keeps (name, description,
+// retention), that the fields the enterprise build owns are not accepted here, and that a deleted
+// trace is gone with its received parts.
+func TestTraceProjectSettingsAndDelete(t *testing.T) {
 	ctx := context.Background()
 	env := newTracesAPITestEnv(t)
-	var mu sync.Mutex
-	var upstreamAuth, upstreamPath string
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		upstreamAuth, upstreamPath = r.Header.Get("Authorization"), r.URL.Path
-		mu.Unlock()
-	}))
-	defer upstream.Close()
-
 	var created struct {
-		Project tables.TableTraceProject `json:"project"`
+		Project map[string]any `json:"project"`
 	}
-	body := map[string]any{
-		"name": "agent", "retention_days": 14,
-		"masking_rules": []map[string]any{{"name": "email", "pattern": `[\w.]+@[\w.]+`, "replacement": "[email]"}},
-		"forward":       map[string]any{"vendor": "otel", "base_url": upstream.URL, "headers": map[string]string{"Authorization": "Bearer upstream-secret"}, "enabled": true},
-	}
+	body := map[string]any{"name": "agent", "retention_days": 14, "masking_rules": []map[string]any{{"pattern": "x"}}}
 	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", body, &created))
-	projectID := created.Project.ID
-	assert.Equal(t, traceForwardSecretMask, created.Project.Forward.Headers["Authorization"], "the upstream credential is never sent back")
+	projectID := created.Project["id"].(string)
+	assert.NotContains(t, created.Project, "masking_rules", "masking is an enterprise feature: the open-source API ignores it")
+	assert.NotContains(t, created.Project, "forward")
+	assert.NotContains(t, created.Project, "evaluators")
+	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "PUT", "/api/traces/projects/"+projectID, map[string]any{"name": "agent", "retention_days": 0}, nil))
 
-	for name, bad := range map[string]map[string]any{
-		"pattern does not compile": {"name": "agent", "masking_rules": []map[string]any{{"pattern": "("}}},
-		"pattern matches nothing":  {"name": "agent", "masking_rules": []map[string]any{{"pattern": "a*"}}},
-		"unknown vendor":           {"name": "agent", "forward": map[string]any{"vendor": "datadog", "base_url": "https://x.test"}},
-		"relative url":             {"name": "agent", "forward": map[string]any{"vendor": "otel", "base_url": "/v1/traces"}},
-	} {
-		assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "PUT", "/api/traces/projects/"+projectID, bad, nil), name)
-	}
-
-	// Evaluator rules: refused when malformed, stored when valid, left alone by an edit that omits them.
-	for name, bad := range map[string][]map[string]any{
-		"no evaluator":   {{"sample_rate": 1}},
-		"rate above one": {{"evaluator_id": "ev-1", "sample_rate": 1.5}},
-		"listed twice":   {{"evaluator_id": "ev-1", "sample_rate": 1}, {"evaluator_id": "ev-1", "sample_rate": 0.5}},
-		"negative cap":   {{"evaluator_id": "ev-1", "sample_rate": 1, "daily_cap": -1}},
-	} {
-		assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "PUT", "/api/traces/projects/"+projectID, map[string]any{"name": "agent", "evaluators": bad}, nil), name)
-	}
-	body["evaluators"] = []map[string]any{{"evaluator_id": "ev-1", "name": "faithfulness", "sample_rate": 0.25, "daily_cap": 100, "enabled": true}}
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "PUT", "/api/traces/projects/"+projectID, body, nil))
-	delete(body, "evaluators")
-
-	// An edit that sends the mask back keeps the stored credential.
-	body["description"] = "edited"
-	body["forward"].(map[string]any)["headers"] = map[string]string{"Authorization": traceForwardSecretMask}
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "PUT", "/api/traces/projects/"+projectID, body, nil))
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "PUT", "/api/traces/projects/"+projectID, map[string]any{"name": "agent", "description": "edited", "retention_days": 14}, nil))
 	stored, err := env.config.GetTraceProject(ctx, projectID)
 	require.NoError(t, err)
-	assert.Equal(t, "Bearer upstream-secret", stored.Forward.Headers["Authorization"])
 	assert.Equal(t, "edited", stored.Description)
-	require.Len(t, stored.Evaluators, 1, "an edit that does not send evaluators leaves the rules in place")
-	assert.Equal(t, 0.25, stored.Evaluators[0].SampleRate)
 
-	forwarder := traceingest.NewForwarder(nil, logger)
-	defer forwarder.Close()
-	env.ingest.SetForwarder(forwarder)
 	reqCtx := &fasthttp.RequestCtx{}
 	reqCtx.Request.Header.SetMethod(fasthttp.MethodPost)
 	reqCtx.Request.SetRequestURI("/tracing/otel/v1/traces")
 	reqCtx.Request.Header.Set("Authorization", traceTestKey)
+	reqCtx.Request.Header.Set("x-project-name", "agent")
 	reqCtx.Request.Header.SetContentType("application/x-protobuf")
 	reqCtx.Request.SetBody(otlpTestExport(t))
 	env.router.Handler(reqCtx)
 	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
-	require.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return upstreamPath == "/v1/traces"
-	}, 3*time.Second, 10*time.Millisecond, "the stored request is replayed to the project's upstream")
-	mu.Lock()
-	assert.Equal(t, "Bearer upstream-secret", upstreamAuth, "with the upstream's credential, not the Bifrost tracing key")
-	mu.Unlock()
 
 	spans, err := env.store.ListTraceSpans(ctx, projectID, otlpTestTrace)
 	require.NoError(t, err)
@@ -1412,4 +1412,35 @@ func TestTraceExperimentSummaryIsOneAggregate(t *testing.T) {
 	assert.Equal(t, 15, summary.TotalTokens)
 	assert.InDelta(t, 2000, summary.AvgDurationMs, 1e-6)
 	assert.Equal(t, map[string]float64{"acc": 0.75}, summary.Scores, "the mean of each trace's mean, as the trace rollups show it")
+}
+
+// spanlessTraceStore reads as a trace store whose spans are already deleted: the state a delete
+// leaves when it fails after removing the spans and before removing the rollup.
+type spanlessTraceStore struct{ logstore.LogStore }
+
+func (spanlessTraceStore) ListTraceSpans(context.Context, string, string) ([]*logstore.TraceSpan, error) {
+	return nil, nil
+}
+
+// A delete that stopped after removing the spans is finished by a retry: the rest of the trace is
+// still found and removed, not answered with 404.
+func TestTraceDeleteRetryFinishesAPartialDelete(t *testing.T) {
+	ctx := context.Background()
+	env := newTracesAPITestEnv(t)
+	start := time.Now().UTC().Add(-time.Minute)
+	end := start.Add(time.Second)
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, []*logstore.TraceSpan{{ProjectID: "p1", TraceID: "half", SpanID: "root", Source: logstore.TraceSourceOTel, Name: "run", StartTime: start, EndTime: &end}}))
+	require.NoError(t, env.store.MarkTracesDirty(ctx, []logstore.TraceKey{{ProjectID: "p1", TraceID: "half"}}))
+	require.NoError(t, env.service.FlushRollups(ctx))
+	_, err := env.store.FindTrace(ctx, "p1", "half")
+	require.NoError(t, err, "the rollup row exists")
+
+	rt := router.New()
+	spanless, err := NewTracesHandler(spanlessTraceStore{LogStore: env.store}, env.config, env.ingest, logger)
+	require.NoError(t, err)
+	spanless.RegisterRoutes(rt)
+	retry := &tracesAPITestEnv{router: rt, store: env.store, config: env.config, service: env.service}
+	assert.Equal(t, fasthttp.StatusOK, retry.call(t, "DELETE", "/api/traces/trace/p1/half", nil, nil), "the retry finishes the delete")
+	_, err = env.store.FindTrace(ctx, "p1", "half")
+	assert.ErrorIs(t, err, logstore.ErrNotFound, "the rollup row is gone")
 }

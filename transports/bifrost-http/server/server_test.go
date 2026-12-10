@@ -4279,3 +4279,11 @@ func TestTraceGRPCPortMustDifferFromTheHTTPPort(t *testing.T) {
 		}
 	}
 }
+
+// An SDK trace that completes before the tracer exists (an OTLP gRPC export during boot) is refused,
+// so trace ingest keeps its spans unsent and exports them once the tracer runs.
+func TestSDKTraceExportIsRefusedUntilTheTracerExists(t *testing.T) {
+	exporter := sdkTraceExporter{server: &BifrostHTTPServer{}}
+	err := exporter.ExportTrace(context.Background(), &schemas.Trace{TraceID: "0af7651916cd43dd8448eb211c80319c"})
+	assert.ErrorIs(t, err, errTracingNotReady)
+}

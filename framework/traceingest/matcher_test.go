@@ -732,12 +732,13 @@ func (m *memoryRollupStore) ListRecentTraceKeys(context.Context, time.Time, int)
 func (m *memoryRollupStore) MarkTracesDirty(context.Context, []logstore.TraceKey) error { return nil }
 
 // The pricer is in place before the rollup worker starts, so a trace that is already dirty when the
-// service starts is priced on the worker's first pass, and the worker never reads the pricer while
-// it is being set.
+// worker starts is priced on its first pass, and the worker never reads the pricer while it is being
+// set.
 func TestPricerIsSetBeforeTheRollupWorkerRuns(t *testing.T) {
 	store := &memoryRollupStore{}
 	service := NewService(store, newFakeConfig(), Config{RollupInterval: time.Millisecond, Pricer: fakePricer{}}, testLogger{})
 	t.Cleanup(service.Close)
+	service.StartRollups()
 	require.Eventually(t, func() bool { return store.cost.Load() != nil }, 5*time.Second, time.Millisecond)
 }
 

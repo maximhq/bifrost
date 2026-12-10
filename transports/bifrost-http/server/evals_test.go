@@ -207,3 +207,11 @@ func TestEvalsMemoryQueueNeedsAnExecutionStoreNoOtherGatewayShares(t *testing.T)
 		assert.Equal(t, tc.queued, forgets, tc.dialect)
 	}
 }
+
+// Shutting the evals runtime down clears EvalsService, so nothing submits to a closed runner,
+// also when a later setup fails to start a new one.
+func TestShutdownEvalsClearsTheEvalsService(t *testing.T) {
+	s := &BifrostHTTPServer{EvalsService: evals.NewService(nil, nil, nil)}
+	s.shutdownEvals()
+	assert.Nil(t, s.EvalsService)
+}

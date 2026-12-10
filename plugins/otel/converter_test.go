@@ -331,6 +331,35 @@ func TestSessionGroupingOverridesTraceID(t *testing.T) {
 	}
 }
 
+// TestSessionGroupingSkipsSDKTraces asserts that a trace received from an observability SDK keeps
+// its own trace id with grouping on: a session id that reaches the trace after its root was first
+// exported must not move the later batches to the session trace.
+func TestSessionGroupingSkipsSDKTraces(t *testing.T) {
+	p := &OtelPlugin{}
+	const original = "0000000000000000000000000000000b"
+	tr := makeSessionTrace(original, "user-42", "")
+	tr.Attributes[schemas.TraceAttrOrigin] = schemas.TraceOriginSDK
+	rs := p.convertTraceToResourceSpan("svc", tr, convertOptions{groupTracesBySession: true})
+	spans := rs.ScopeSpans[0].Spans
+
+	wantTrace := hexToBytes(original, 16)
+	for _, s := range spans {
+		if !bytes.Equal(s.TraceId, wantTrace) {
+			t.Errorf("span %q TraceId = %x, want original %x", s.Name, s.TraceId, wantTrace)
+		}
+	}
+	root := findRoot(spans)
+	if root == nil {
+		t.Fatal("root span not found")
+	}
+	if root.ParentSpanId != nil {
+		t.Errorf("root ParentSpanId = %x, want nil (an SDK trace is not grouped)", root.ParentSpanId)
+	}
+	if got := attrString(root, "session.id"); got != "user-42" {
+		t.Errorf("root session.id = %q, want %q (still tagged)", got, "user-42")
+	}
+}
+
 // TestSessionGroupingTraceparentWins asserts that an inbound W3C traceparent (root span has a
 // ParentID) takes precedence: the request keeps its original trace ID and root parent even when
 // grouping is enabled and a session ID is present.

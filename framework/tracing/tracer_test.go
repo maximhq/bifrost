@@ -1730,3 +1730,122 @@ func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalo
 
 // datasheetForTest returns a datasheet over a new live store closed when the test ends.
 var datasheetForTest = datasheettest.New
+
+// gatewayOnlyPlugin is a connector that records gateway requests only, as the logging plugin does.
+type gatewayOnlyPlugin struct{ testRealtimeObservabilityPlugin }
+
+func (p *gatewayOnlyPlugin) GetName() string                 { return "gateway-only" }
+func (p *gatewayOnlyPlugin) ConsumesGatewayTracesOnly() bool { return true }
+
+// TestTracer_ExportExternalTraceReachesConnectorsButNotGatewayOnlyPlugins pins the fan-out of a trace
+// received from an SDK: every connector gets it, except a plugin that records gateway requests only
+// (request logs and request metrics), which must not count SDK spans as gateway traffic.
+func TestTracer_ExportExternalTraceReachesConnectorsButNotGatewayOnlyPlugins(t *testing.T) {
+	store := NewTraceStore(5*time.Minute, nil)
+	defer store.Stop()
+	tracer := NewTracer(store, nil, nil)
+	defer tracer.Stop()
+
+	connector := &testRealtimeObservabilityPlugin{injected: make(chan *schemas.Trace, 1)}
+	logs := &gatewayOnlyPlugin{testRealtimeObservabilityPlugin{injected: make(chan *schemas.Trace, 1)}}
+	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{connector, logs}, nil)
+
+	external := &schemas.Trace{TraceID: "0af7651916cd43dd8448eb211c80319c", Spans: []*schemas.Span{{SpanID: "b7ad6b7169203331", Name: "chat"}}}
+	external.RootSpan = external.Spans[0]
+	tracer.ExportTrace(context.Background(), external)
+
+	select {
+	case got := <-connector.injected:
+		if got.TraceID != external.TraceID || len(got.Spans) != 1 {
+			t.Fatalf("connector got %+v, want the external trace", got)
+		}
+	default:
+		t.Fatal("ExportTrace returned before the connector received the trace")
+	}
+	select {
+	case <-logs.injected:
+		t.Fatal("a gateway-only plugin received an SDK trace")
+	default:
+	}
+	if len(external.Spans) != 1 || external.Spans[0].Name != "chat" {
+		t.Fatal("the caller's trace was changed")
+	}
+}
+
+// stalledCapabilityPlugin blocks in its capability check until released.
+type stalledCapabilityPlugin struct {
+	testRealtimeObservabilityPlugin
+	release chan struct{}
+}
+
+func (p *stalledCapabilityPlugin) GetName() string { return "stalled-capability" }
+func (p *stalledCapabilityPlugin) ConsumesGatewayTracesOnly() bool {
+	<-p.release
+	return false
+}
+
+// A connector whose capability check blocks does not hold back the connectors after it: the check
+// runs on that connector's own goroutine, after its slot is taken.
+func TestTracer_ExportTraceIsNotHeldBackByABlockingCapabilityCheck(t *testing.T) {
+	store := NewTraceStore(5*time.Minute, nil)
+	defer store.Stop()
+	tracer := NewTracer(store, nil, nil)
+	defer tracer.Stop()
+
+	stalled := &stalledCapabilityPlugin{testRealtimeObservabilityPlugin{injected: make(chan *schemas.Trace, 1)}, make(chan struct{})}
+	connector := &testRealtimeObservabilityPlugin{injected: make(chan *schemas.Trace, 1)}
+	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{stalled, connector}, nil)
+
+	external := &schemas.Trace{TraceID: "0af7651916cd43dd8448eb211c80319c", Spans: []*schemas.Span{{SpanID: "b7ad6b7169203331", Name: "chat"}}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tracer.ExportTrace(context.Background(), external)
+	}()
+	select {
+	case <-connector.injected:
+	case <-time.After(5 * time.Second):
+		close(stalled.release)
+		<-done
+		t.Fatal("a blocking capability check kept the next connector from receiving the trace")
+	}
+	close(stalled.release)
+	<-done
+}
+
+// An SDK export returns by its caller's deadline even while a connector's capability check blocks.
+// The connector keeps its slot until the check returns, and a late answer starts no inject.
+func TestTracer_ExportTraceReturnsByItsDeadlineWhileACapabilityCheckBlocks(t *testing.T) {
+	store := NewTraceStore(5*time.Minute, nil)
+	defer store.Stop()
+	tracer := NewTracer(store, nil, nil)
+	defer tracer.Stop()
+
+	stalled := &stalledCapabilityPlugin{testRealtimeObservabilityPlugin{injected: make(chan *schemas.Trace, 1)}, make(chan struct{})}
+	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{stalled}, nil)
+	slot := (*tracer.obsPlugins.Load())[0]
+
+	external := &schemas.Trace{TraceID: "0af7651916cd43dd8448eb211c80319c", Spans: []*schemas.Span{{SpanID: "b7ad6b7169203331", Name: "chat"}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tracer.ExportTrace(ctx, external)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		close(stalled.release)
+		<-done
+		t.Fatal("ExportTrace waited past its deadline for a blocked capability check")
+	}
+	require.Len(t, slot.sem, 1, "the connector keeps its slot while its check runs")
+	close(stalled.release)
+	require.Eventually(t, func() bool { return len(slot.sem) == 0 }, 5*time.Second, 10*time.Millisecond)
+	select {
+	case <-stalled.injected:
+		t.Fatal("a capability answer that came after the deadline started an inject")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
