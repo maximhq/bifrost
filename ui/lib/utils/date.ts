@@ -31,3 +31,14 @@ export function dateToRfc3339Local(dateObj?: Date): string {
 	const rfc3339Local = `${Y}-${M}-${D}T${H}:${m}:${S}.${ms}${sign}${offsetHours}:${offsetMinutes}`;
 	return rfc3339Local;
 }
+
+/**
+ * How far the gateway's clock is ahead of the browser's, from a response's Date header and the
+ * browser's time when the response arrived. Zero when the header is missing or unreadable (a
+ * cross-origin response does not expose it), which falls back to the browser's clock.
+ */
+export function serverClockOffset(dateHeader: string | null | undefined, localMs: number): number {
+	if (!dateHeader) return 0;
+	const serverMs = Date.parse(dateHeader);
+	return Number.isNaN(serverMs) ? 0 : serverMs - localMs;
+}
