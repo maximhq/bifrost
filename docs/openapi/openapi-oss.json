@@ -101469,6 +101469,10 @@
               "search_queries_cost": {
                 "type": "number",
                 "description": "Cost for web search queries"
+              },
+              "avatar_cost": {
+                "type": "number",
+                "description": "Realtime avatar time"
               }
             }
           },
@@ -115548,7 +115552,7 @@
               "send_back_cost": {
                 "type": "boolean",
                 "default": false,
-                "description": "Return Bifrost's computed cost of each request to the caller. With extra_fields_placement set to body, native /v1 responses, errors and final stream chunks carry it in extra_fields.cost; with headers, no body carries it. In both modes the x-bifrost-cost response header carries it on non-streaming responses and on errors that cost something, except an SDK-route error raised while converting the response. POST /v1/mcp/tool/execute returns it only in that header. Streams carry it only on the final chunk, in body mode. A request can turn it on or off for itself with the x-bf-send-back-cost header, which applies regardless of this setting."
+                "description": "Return Bifrost's computed cost of each request to the caller. With extra_fields_placement set to body, native /v1 responses, errors and final stream chunks carry it in extra_fields.cost; with headers, no extra_fields carries it. In both modes the x-bifrost-cost response header carries it on non-streaming responses and on errors that cost something, except an SDK-route error raised while converting the response. POST /v1/mcp/tool/execute returns it only in that header. Streams carry it only on the final chunk, in body mode; a plain error a stream plugin returns to stop the stream carries none, only a StreamInterceptionError does. A /mcp tools/call result carries it in _meta[\"bifrost/cost\"] in both modes. A request can turn it on or off for itself with the x-bf-send-back-cost header, which applies regardless of this setting."
               },
               "enforce_auth_on_inference": {
                 "type": "boolean",
@@ -117119,7 +117123,7 @@
               "send_back_cost": {
                 "type": "boolean",
                 "default": false,
-                "description": "Return Bifrost's computed cost of each request to the caller. With extra_fields_placement set to body, native /v1 responses, errors and final stream chunks carry it in extra_fields.cost; with headers, no body carries it. In both modes the x-bifrost-cost response header carries it on non-streaming responses and on errors that cost something, except an SDK-route error raised while converting the response. POST /v1/mcp/tool/execute returns it only in that header. Streams carry it only on the final chunk, in body mode. A request can turn it on or off for itself with the x-bf-send-back-cost header, which applies regardless of this setting."
+                "description": "Return Bifrost's computed cost of each request to the caller. With extra_fields_placement set to body, native /v1 responses, errors and final stream chunks carry it in extra_fields.cost; with headers, no extra_fields carries it. In both modes the x-bifrost-cost response header carries it on non-streaming responses and on errors that cost something, except an SDK-route error raised while converting the response. POST /v1/mcp/tool/execute returns it only in that header. Streams carry it only on the final chunk, in body mode; a plain error a stream plugin returns to stop the stream carries none, only a StreamInterceptionError does. A /mcp tools/call result carries it in _meta[\"bifrost/cost\"] in both modes. A request can turn it on or off for itself with the x-bf-send-back-cost header, which applies regardless of this setting."
               },
               "enforce_auth_on_inference": {
                 "type": "boolean",
