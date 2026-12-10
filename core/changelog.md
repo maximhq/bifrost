@@ -1,0 +1,7 @@
+- feat: code mode tells the model which code mode servers it can reach, with a one-line hint in the system message or instructions and a server catalogue in the listToolFiles description built from each MCP client's description; a code mode server called as a direct tool now gets guidance instead of ending the request
+- fix: Vertex passthrough on the meta and openai publisher Responses paths (Muse, GPT-6) now parses usage with the OpenAI parsers, so logs record tokens, cache reads/writes and cost
+- fix: added a neutral reasoning.block_binding field so /v1/responses, /v1/chat/completions, the Go SDK and Bedrock Converse callers can set Anthropic's prefix_mismatch_behavior; the drop_block retry is skipped when the thinking type takes no binding (disabled, between_tools)
+- fix: raw response capture on the Anthropic stream keeps the message_delta frame
+- fix: /bedrock InvokeModel routes forward Claude Code auto-mode safeguards and return stop_details and safeguard_results; guardrail blocks report end_turn instead of refusal, and unary stop reasons translate max_output_tokens and content_filter like the stream does
+- fix: Bedrock logs a one-time warning when a request is blocked because the endpoint resolves to a private IP and network_config.allow_private_network is off (thanks [@Zeming-Yuan](https://github.com/Zeming-Yuan)!)
+- fix: the Bedrock Converse stream metadata event now includes metrics.latencyMs
