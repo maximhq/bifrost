@@ -101,6 +101,10 @@ const endpoints = createTlsEndpoints({
 				converseEvent("metadata", { usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, metrics: { latencyMs: 1 } }),
 			]) };
 		}
+		// A 200 Converse body with no "output", which the gateway must turn into an error.
+		if (/^\/model\/fixture\.converse-no-output\/converse$/.test(url)) {
+			return { status: 200, headers: { "Content-Type": "application/json", "X-Amzn-Requestid": "req-converse-no-output" }, body: JSON.stringify({ stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 0, totalTokens: 1 }, metrics: { latencyMs: 1 } }) };
+		}
 		if (/^\/model\/.+\/converse$/.test(url)) {
 			return { status: 200, headers: { "Content-Type": "application/json", "X-Amzn-Requestid": "req-converse" }, body: JSON.stringify({ output: { message: { role: "assistant", content: [{ text: "OK" }] } }, stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, metrics: { latencyMs: 1 } }) };
 		}
