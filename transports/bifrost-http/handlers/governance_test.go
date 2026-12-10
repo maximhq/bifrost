@@ -2605,6 +2605,39 @@ func TestApplyExternalBudgets_ManagedWithNoGovernanceFlagsAndClears(t *testing.T
 	}
 }
 
+// TestApplyExternalBudgets_CalendarAlignedFollowsGovernance checks a managed key reports the
+// governing profile's reset mode, not its own, in both directions.
+func TestApplyExternalBudgets_CalendarAlignedFollowsGovernance(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	for _, tc := range []struct {
+		name          string
+		own, governed bool
+	}{
+		{name: "profile aligned, key rolling", own: false, governed: true},
+		{name: "profile rolling, key aligned", own: true, governed: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &GovernanceHandler{
+				externalQuotaBudgetResolver: func(_ context.Context, _ *configstoreTables.TableVirtualKey) (*ExternalQuotaBudgetResult, error) {
+					return &ExternalQuotaBudgetResult{
+						Budgets:         []SourcedBudget{{TableBudget: configstoreTables.TableBudget{ID: "ap-b", ResetDuration: "1M"}}},
+						Managed:         true,
+						CalendarAligned: tc.governed,
+					}, nil
+				},
+			}
+			vk := &configstoreTables.TableVirtualKey{ID: "vk-1", CalendarAligned: tc.own}
+
+			h.applyExternalBudgets(context.Background(), vk)
+
+			if vk.CalendarAligned != tc.governed {
+				t.Fatalf("calendar_aligned = %v, want the governing profile's %v", vk.CalendarAligned, tc.governed)
+			}
+		})
+	}
+}
+
 // TestGetVirtualKeyQuota_ExternalResolverErrorFailsClosed verifies the endpoint returns
 // 500 (not a partial response) when the registered resolver errors — usage must not be
 // silently under-reported.
