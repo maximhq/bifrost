@@ -12,7 +12,6 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
-	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -117,20 +116,21 @@ func TestModelScoreIndex_DisabledWithoutKey(t *testing.T) {
 	t.Cleanup(live.Close)
 	t.Setenv(artificialAnalysisAPIKeyEnv, " ")
 
-	h := NewInferenceHandler(nil, nil, &lib.Config{LiveStore: live})
-	if h.scores != nil {
+	idx, err := newModelScoreIndex(live)
+	require.NoError(t, err)
+	if idx != nil {
 		t.Fatalf("no score index may exist without a key")
 	}
 	resp := &schemas.BifrostListModelsResponse{Data: []schemas.Model{{ID: "anthropic/claude-opus-5"}}}
-	h.scores.attachList(resp)
+	idx.attachList(resp)
 	retrieved := schemas.Model{ID: "claude-opus-5"}
-	h.scores.attach(&retrieved)
+	idx.attach(&retrieved)
 	if resp.Data[0].Benchmarks != nil || retrieved.Benchmarks != nil {
 		t.Fatalf("no score source may be consulted without a key")
 	}
 
 	t.Setenv(artificialAnalysisAPIKeyEnv, "test-key")
-	if h := NewInferenceHandler(nil, nil, &lib.Config{LiveStore: live}); h.scores == nil {
+	if idx, err := newModelScoreIndex(live); err != nil || idx == nil {
 		t.Fatalf("the key must turn the score index on")
 	}
 }

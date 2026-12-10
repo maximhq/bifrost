@@ -9,7 +9,9 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/valyala/fasthttp"
 )
 
@@ -154,7 +156,7 @@ type failingMCPManager struct {
 	MCPManager
 }
 
-func (failingMCPManager) AddMCPClient(context.Context, *schemas.MCPClientConfig) error {
+func (failingMCPManager) AddMCPClient(context.Context, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
 	return errors.New("manager must not be reached")
 }
 
@@ -170,8 +172,9 @@ func postMCPClient(t *testing.T, body string) (int, string) {
 	t.Helper()
 	SetLogger(&mockLogger{})
 	h := &MCPHandler{
-		store:      &lib.Config{ConfigStore: newRealOAuth2Store(t), ClientConfig: &configstore.ClientConfig{}},
-		mcpManager: failingMCPManager{},
+		store:             libtest.WithSettings(t, &lib.Config{ConfigStore: newRealOAuth2Store(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}),
+		manager:           failingMCPManager{},
+		governanceManager: pricingOverrideTestGovernanceManager{},
 	}
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodPost)

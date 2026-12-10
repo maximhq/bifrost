@@ -16,12 +16,19 @@ type MCPInferenceHandler struct {
 	config *lib.Config
 }
 
-// NewMCPInferenceHandler creates a new MCP inference handler instance
-func NewMCPInferenceHandler(client *bifrost.Bifrost, config *lib.Config) *MCPInferenceHandler {
+// NewMCPInferenceHandler creates a new MCP inference handler instance. client and config are
+// required.
+func NewMCPInferenceHandler(client *bifrost.Bifrost, config *lib.Config) (*MCPInferenceHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("mcp inference", "client")
+	}
+	if config == nil {
+		return nil, MissingDependency("mcp inference", "config")
+	}
 	return &MCPInferenceHandler{
 		client: client,
 		config: config,
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the MCP inference routes
