@@ -2,6 +2,7 @@ Bifrost has been installed!
 {{- /* Trailing slash trimmed so "/bifrost/" and "/" never print a double slash. */ -}}
 {{- $basePath := .Values.bifrost.server.basePath | default "" | trimSuffix "/" }}
 
+{{- $route := .Values.httpRoute | default dict }}
 {{- $isLegacy := true }}
 {{- range $k, $v := .Values.ingress }}
 {{- if and (kindIs "map" $v) (hasKey $v "enabled") }}{{- $isLegacy = false }}{{- end }}
@@ -25,11 +26,11 @@ Bifrost has been installed!
 {{- end }}
 {{- end }}
 
-{{- else if and .Values.httpRoute.enabled .Values.httpRoute.parentRefs }}
+{{- else if and $route.enabled $route.parentRefs }}
 
 1. Bifrost is exposed by an HTTPRoute on the Gateway listener(s) in parentRefs
    (use the listener's scheme: https on a TLS listener, http otherwise).
-{{- with .Values.httpRoute.hostnames }}
+{{- with $route.hostnames }}
    Hostnames:
 {{- range . }}
    {{ . }}{{ $basePath }}{{ if hasPrefix "*" . }}  (wildcard: use a hostname it matches that resolves to the Gateway){{ end }}
@@ -37,7 +38,7 @@ Bifrost has been installed!
 {{- else }}
    No hostname is set: use the Gateway's address{{ $basePath }}.
 {{- end }}
-{{- if .Values.httpRoute.rules }}
+{{- if $route.rules }}
    Only the paths matched by httpRoute.rules are routed.
 {{- end }}
 

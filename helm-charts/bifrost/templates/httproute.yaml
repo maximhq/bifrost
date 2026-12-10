@@ -1,32 +1,33 @@
-{{- if .Values.httpRoute.enabled }}
+{{- $route := .Values.httpRoute | default dict }}
+{{- if $route.enabled }}
 {{- /*
   Gateway API HTTPRoute, as an alternative to the Ingress. Every rule sends its
   matches to the Bifrost service, except a rule with a RequestRedirect filter (it
   redirects and has no backend); with no rules, a single PathPrefix "/" rule is
   rendered. Restrict paths with rules[].matches as the Ingress does with paths.
 */}}
-apiVersion: {{ .Values.httpRoute.apiVersion | default "gateway.networking.k8s.io/v1" }}
+apiVersion: {{ $route.apiVersion | default "gateway.networking.k8s.io/v1" }}
 kind: HTTPRoute
 metadata:
   name: {{ include "bifrost.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- toYaml (mustMergeOverwrite (include "bifrost.labels" . | fromYaml) (.Values.httpRoute.labels | default dict)) | nindent 4 }}
-  {{- with .Values.httpRoute.annotations }}
+    {{- toYaml (mustMergeOverwrite (include "bifrost.labels" . | fromYaml) ($route.labels | default dict)) | nindent 4 }}
+  {{- with $route.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  {{- with .Values.httpRoute.parentRefs }}
+  {{- with $route.parentRefs }}
   parentRefs:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-  {{- with .Values.httpRoute.hostnames }}
+  {{- with $route.hostnames }}
   hostnames:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   rules:
-    {{- range (.Values.httpRoute.rules | default (list (dict "matches" (list (dict "path" (dict "type" "PathPrefix" "value" "/")))))) }}
+    {{- range ($route.rules | default (list (dict "matches" (list (dict "path" (dict "type" "PathPrefix" "value" "/")))))) }}
     - {{- with .name }}
       name: {{ . | quote }}
       {{- end }}

@@ -1908,8 +1908,11 @@ assert "backendRefs" not in rule, rule' \
 expect_render_failure "httpRoute: parentRefs need a name" "httpRoute.parentRefs.0: name is required" \
   --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].namespace=gateway-system'
 
-expect_render_failure "httpRoute: enabled needs a parentRef" "httpRoute.parentRefs: Array must have at least 1 items" \
+expect_render_failure "httpRoute: enabled needs a parentRef" "httpRoute: parentRefs is required" \
   --set httpRoute.enabled=true --set 'httpRoute.hostnames[0]=bifrost.example.com'
+
+expect_render_failure "httpRoute: enabled refuses an empty parentRefs list" "httpRoute.parentRefs: Array must have at least 1 items" \
+  --set httpRoute.enabled=true --set-json 'httpRoute.parentRefs=[]'
 
 expect_render_failure "httpRoute: unsupported rule keys are refused, not dropped" "Additional property backendRefs is not allowed" \
   --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' --set 'httpRoute.rules[0].backendRefs[0].name=other'
