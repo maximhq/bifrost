@@ -3986,6 +3986,49 @@ func TestRunPreRequestHooks_CommitsRoutingPinnedKey(t *testing.T) {
 	})
 }
 
+// preRequestCountingPlugin counts how often its PreRequestHook runs.
+type preRequestCountingPlugin struct{ calls atomic.Int32 }
+
+func (p *preRequestCountingPlugin) GetName() string { return "pre-request-counting" }
+func (p *preRequestCountingPlugin) Cleanup() error  { return nil }
+func (p *preRequestCountingPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	p.calls.Add(1)
+	return nil
+}
+func (p *preRequestCountingPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *preRequestCountingPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// TestRunPreRequestHooksWithoutContextLeavesTheSharedContextUnmarked covers an SDK caller that
+// passes a nil context to RunPreRequestHooks. The mark must not land on the shared bifrost.ctx:
+// an inference call that also passed nil and ran on that context would then skip its routing pass.
+func TestRunPreRequestHooksWithoutContextLeavesTheSharedContextUnmarked(t *testing.T) {
+	plugin := &preRequestCountingPlugin{}
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:    NewMockAccount(),
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	t.Cleanup(client.Shutdown)
+
+	client.RunPreRequestHooks(nil, &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini"},
+	})
+	if got := plugin.calls.Load(); got != 1 {
+		t.Fatalf("PreRequestHook ran %d times, want 1", got)
+	}
+	if client.ctx.TakePreRequestHooksDone() {
+		t.Fatal("RunPreRequestHooks(nil) marked the shared bifrost.ctx")
+	}
+}
+
 // modelRewritingPlugin rewrites the model in PreRequestHook the way a routing rule does, and
 // records what its PreLLMHook then reads for the caller's original route.
 type modelRewritingPlugin struct {
