@@ -307,6 +307,7 @@ func fallbackAttemptOf(fallback schemas.Fallback, err *schemas.BifrostError) sch
 	}
 	if err.Error != nil {
 		attempt.Message = err.Error.Message
+		attempt.Cause = err.Error.Error
 		if attempt.Message == "" && err.Error.Error != nil {
 			attempt.Message = err.Error.Error.Error()
 		}
