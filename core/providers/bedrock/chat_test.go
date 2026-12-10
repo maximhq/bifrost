@@ -2,6 +2,7 @@ package bedrock
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
@@ -35,6 +36,9 @@ func TestConverseResponse_MissingOutputReturnsError(t *testing.T) {
 			bifrostResp, err := resp.ToBifrostChatResponse(context.Background(), "global.anthropic.claude-opus-4-7")
 			if err == nil {
 				t.Fatal("ToBifrostChatResponse accepted a response with no output")
+			}
+			if !strings.Contains(err.Error(), "no output") {
+				t.Fatalf("expected a no output error, got %v", err)
 			}
 			if bifrostResp != nil {
 				t.Fatalf("expected nil response on error, got %+v", bifrostResp)
