@@ -168,10 +168,6 @@ var reviewedSites = map[string]siteReview{
 		reason: "writes accumulate into small local values (a single schema branch, an enum array), " +
 			"never the request body; the quadratic term is in enum cardinality, which is schema-bounded",
 	},
-	"mistral.normalizeMistralContentArray": {
-		status: elementSized,
-		reason: "rewrites each choice-sized container once, then replaces the choices array outside the loop",
-	},
 	"schemas.applyObjects": {
 		status: elementSized,
 		reason: "each write rewrites one provider stream frame's own bytes (frames are capped at their own end by " +
