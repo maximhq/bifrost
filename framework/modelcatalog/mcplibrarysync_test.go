@@ -3,12 +3,21 @@ package modelcatalog
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/network"
+	"github.com/maximhq/bifrost/core/network/proxytest"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/stretchr/testify/require"
 )
 
@@ -17,7 +26,7 @@ func TestFetchMCPLibraryFromFileURL(t *testing.T) {
 	payload := `{"servers":[{"name":"Filesystem","connection_type":"stdio","auth_type":"none"}]}`
 	require.NoError(t, os.WriteFile(path, []byte(payload), 0o600))
 
-	entries, err := fetchMCPLibrary(context.Background(), "file://"+path)
+	entries, err := fetchMCPLibrary(context.Background(), "file://"+path, false)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	require.Equal(t, "Filesystem", entries[0].Name)
@@ -47,12 +56,24 @@ func TestFetchMCPLibraryFromRelativeFileURL(t *testing.T) {
 		"file://localhost" + path,
 	} {
 		t.Run(rawURL, func(t *testing.T) {
-			entries, err := fetchMCPLibrary(context.Background(), rawURL)
+			entries, err := fetchMCPLibrary(context.Background(), rawURL, false)
 			require.NoError(t, err)
 			require.Len(t, entries, 1)
 			require.Equal(t, "Filesystem", entries[0].Name)
 		})
 	}
+}
+
+// TestSyncMCPLibraryMissingFileFailsAtOnce checks that a file:// catalog path that does not exist
+// fails the sync with the open error on the first attempt. Boot logs it and carries on with an
+// empty library; retrying with backoff would only delay that by about 7s.
+func TestSyncMCPLibraryMissingFileFailsAtOnce(t *testing.T) {
+	missing := "file://" + filepath.Join(t.TempDir(), "missing.json")
+	start := time.Now()
+	// The fetch fails before the store is used, so none is passed.
+	_, err := SyncMCPLibrary(context.Background(), missing, nil)
+	require.ErrorContains(t, err, "failed to open MCP library file")
+	require.Less(t, time.Since(start), time.Second, "a missing catalog file must not be retried")
 }
 
 // TestIsFileURL guards the retry carve-out: a local catalog file either exists
@@ -231,4 +252,190 @@ func TestWithRetries_TableDriven(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestFetchMCPLibraryRefusesRedirectToLinkLocal: a reachable catalog host that
+// redirects to the cloud metadata address must be refused at the redirect hop.
+func TestFetchMCPLibraryRefusesRedirectToLinkLocal(t *testing.T) {
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	defer redirect.Close()
+
+	_, err := fetchMCPLibrary(context.Background(), redirect.URL, false)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "link-local")
+}
+
+// TestFetchMCPLibraryUsesGlobalProxy pins that catalog syncs honour the global proxy when
+// it is enabled for API traffic. They used to follow only the environment proxy.
+func TestFetchMCPLibraryUsesGlobalProxy(t *testing.T) {
+	set := proxytest.NewSet(t)
+	network.SetDefaultHTTPClientFactory(network.NewHTTPClientFactory(&network.GlobalProxyConfig{
+		Enabled: true, Type: network.GlobalProxyTypeHTTP, URL: "http://127.0.0.1:" + set.Config.Port(), EnableForAPI: true,
+	}, nil))
+	t.Cleanup(func() { network.SetDefaultHTTPClientFactory(nil) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	// A public IP literal: ValidateExternalURL resolves the host before any request.
+	_, _ = fetchMCPLibrary(ctx, "https://203.0.113.10/mcp-library.json", false)
+	proxytest.AssertRoute(t, set, proxytest.Route{Proxy: "config"}, "203.0.113.10:443", nil)
+}
+
+// TestSyncMCPLibraryDoesNotRetryPermanentErrors checks that a catalog answering
+// malformed JSON or a 4xx fails on its first request with the same message.
+func TestSyncMCPLibraryDoesNotRetryPermanentErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{name: "malformed JSON", status: http.StatusOK, body: "{", wantErr: "failed to unmarshal MCP library data"},
+		{name: "HTTP 404", status: http.StatusNotFound, wantErr: "failed to download MCP library data: HTTP 404"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			// The fetch fails before the store is used, so none is passed.
+			_, err := SyncMCPLibrary(context.Background(), srv.URL, nil)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Equal(t, int32(1), hits.Load())
+		})
+	}
+}
+
+// TestSyncMCPLibrarySkipsEntriesThePublishAPIRejects checks that catalog
+// entries failing the publish API's connection and auth checks are skipped
+// while the valid ones sync.
+func TestSyncMCPLibrarySkipsEntriesThePublishAPIRejects(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "servers.json")
+	payload := `{"servers":[
+		{"name":"Valid HTTP","connection_type":"http","connection_url":"https://a.example/mcp"},
+		{"name":"Valid STDIO","connection_type":"stdio","stdio_config":{"command":"npx"},"auth_type":"headers"},
+		{"name":"Unknown Type","connection_type":"openapi","connection_url":"https://b.example/mcp"},
+		{"name":"No Type","connection_url":"https://c.example/mcp"},
+		{"name":"HTTP Without URL","connection_type":"http"},
+		{"name":"SSE Blank URL","connection_type":"sse","connection_url":"  "},
+		{"name":"STDIO Without Command","connection_type":"stdio","stdio_config":{"args":["x"]}},
+		{"name":"Unknown Auth","connection_type":"http","connection_url":"https://d.example/mcp","auth_type":"bogus"}
+	]}`
+	require.NoError(t, os.WriteFile(path, []byte(payload), 0o600))
+
+	store, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true,
+		Type:    configstore.ConfigStoreTypeSQLite,
+		Config:  &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+	}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+
+	count, err := SyncMCPLibrary(ctx, "file://"+path, store)
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
+
+	entries, _, err := store.GetMCPLibraryPaginated(ctx, configstore.MCPLibraryQueryParams{})
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name)
+	}
+	require.Equal(t, []string{"Valid HTTP", "Valid STDIO"}, names)
+}
+
+// TestMCPLibraryHoldsAPISavedURLToPublicAddresses: an MCP library URL saved
+// through the API is fetched under the public-address rule it was accepted
+// under, so a loopback host and a file:// URL are refused. The same server set
+// in config.json still syncs.
+func TestMCPLibraryHoldsAPISavedURLToPublicAddresses(t *testing.T) {
+	ctx := context.Background()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"servers":[{"name":"Local","connection_type":"http","connection_url":"https://a.example/mcp"}]}`))
+	}))
+	defer srv.Close()
+
+	_, err := fetchMCPLibrary(ctx, srv.URL, true)
+	require.ErrorContains(t, err, "non-public address")
+	_, err = fetchMCPLibrary(ctx, "file://"+filepath.Join(t.TempDir(), "servers.json"), true)
+	require.ErrorIs(t, err, datasheet.ErrFileURLNeedsConfigFile)
+	require.Zero(t, hits.Load())
+
+	store, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true,
+		Type:    configstore.ConfigStoreTypeSQLite,
+		Config:  &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+	}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+
+	// The exported one-shot syncs: SyncMCPLibraryPublicOnly applies the API rule,
+	// SyncMCPLibrary the config.json rule.
+	_, err = SyncMCPLibraryPublicOnly(ctx, "file://"+filepath.Join(t.TempDir(), "servers.json"), store)
+	require.ErrorIs(t, err, datasheet.ErrFileURLNeedsConfigFile)
+	count, err := SyncMCPLibrary(ctx, srv.URL, store)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+	require.Equal(t, int32(1), hits.Load())
+}
+
+// TestCatalogCarriesURLRulesFromConfig: the catalog takes each URL's rule from
+// its config at Init and on every update, and never applies the public-address
+// rule to a built-in default URL.
+func TestCatalogCarriesURLRulesFromConfig(t *testing.T) {
+	dir := t.TempDir()
+	pricingURL := "file://" + filepath.Join(dir, "pricing.json")
+	paramsURL := "file://" + filepath.Join(dir, "params.json")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pricing.json"), []byte(`{}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "params.json"), []byte(`{}`), 0o600))
+	mirror := "https://catalog.example/feed.json"
+	disabled := MCPLibrarySyncDisabled
+
+	liveStore, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(liveStore.Close)
+	mc, err := Init(t.Context(), &Config{
+		PricingURL: &pricingURL, ModelParametersURL: &paramsURL,
+		MCPLibraryURL: &mirror, MCPLibraryURLPublicOnly: true, MCPLibrarySyncInterval: &disabled,
+	}, nil, liveStore, bifrost.NewNoOpLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mc.Cleanup() })
+	gotURL, publicOnly := mc.getMCPLibraryURL()
+	require.Equal(t, mirror, gotURL)
+	require.True(t, publicOnly)
+	require.False(t, mc.datasheet.URLPublicOnly())
+	require.False(t, mc.datasheet.ModelParametersURLPublicOnly())
+
+	// A cancelled context stops the sync that follows an update; the new rules
+	// are already in place by then.
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_ = mc.UpdateSyncConfig(cancelled, &Config{
+		PricingURL: &mirror, PricingURLPublicOnly: true,
+		ModelParametersURL: &mirror, ModelParametersURLPublicOnly: true,
+		MCPLibraryURL: &mirror, MCPLibrarySyncInterval: &disabled,
+	})
+	_, publicOnly = mc.getMCPLibraryURL()
+	require.False(t, publicOnly)
+	require.True(t, mc.datasheet.URLPublicOnly())
+	require.True(t, mc.datasheet.ModelParametersURLPublicOnly())
+
+	// Unset URLs resolve to the built-in defaults, which keep the config.json rule.
+	_ = mc.UpdateSyncConfig(cancelled, &Config{
+		PricingURLPublicOnly: true, ModelParametersURLPublicOnly: true, MCPLibraryURLPublicOnly: true,
+		MCPLibrarySyncInterval: &disabled,
+	})
+	_, publicOnly = mc.getMCPLibraryURL()
+	require.False(t, publicOnly)
+	require.False(t, mc.datasheet.URLPublicOnly())
+	require.False(t, mc.datasheet.ModelParametersURLPublicOnly())
 }

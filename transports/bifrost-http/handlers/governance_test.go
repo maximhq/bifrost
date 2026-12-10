@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
+	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +18,9 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
@@ -37,6 +43,11 @@ func (m *mockGovernanceManagerForVK) GetGovernanceData(ctx context.Context) *gov
 	return m.data
 }
 
+// OverlayLiveUsage changes nothing: the mock has no governance store.
+func (m *mockGovernanceManagerForVK) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
+
 // mockConfigStoreForVK embeds the interface so unimplemented methods panic.
 // Only GetVirtualKeysPaginated is called in the paginated path.
 type mockConfigStoreForVK struct {
@@ -57,19 +68,27 @@ func (m *mockConfigStoreForVK) GetVirtualKeys(_ context.Context) ([]configstoreT
 
 type mockRotateConfigStore struct {
 	configstore.ConfigStore
-	virtualKeys     map[string]*configstoreTables.TableVirtualKey
-	modelConfigs    map[string]*configstoreTables.TableModelConfig
-	clientConfig    *configstore.ClientConfig
-	clientConfigErr error
-	updates         int
-	updateErr       error
+	virtualKeys   map[string]*configstoreTables.TableVirtualKey
+	modelConfigs  map[string]*configstoreTables.TableModelConfig
+	clientConfig  configstore.ClientConfig // the client settings of the live store the test hands its handler
+	updates       int
+	updateErr     error
+	revokedGrants []string // "<bf_mode>:<bf_sub>" per grant-revocation call
+	revokeErr     error
 }
 
-func (m *mockRotateConfigStore) GetClientConfig(_ context.Context) (*configstore.ClientConfig, error) {
-	if m.clientConfigErr != nil {
-		return nil, m.clientConfigErr
+// ExecuteTransaction runs fn directly: the mock has no database, and its writes are
+// already all-or-nothing per call.
+func (m *mockRotateConfigStore) ExecuteTransaction(_ context.Context, fn func(tx *gorm.DB) error) error {
+	return fn(nil)
+}
+
+func (m *mockRotateConfigStore) RevokeOAuth2GrantsBySubject(_ context.Context, bfMode, bfSub string, _ ...*gorm.DB) (int64, error) {
+	if m.revokeErr != nil {
+		return 0, m.revokeErr
 	}
-	return m.clientConfig, nil
+	m.revokedGrants = append(m.revokedGrants, bfMode+":"+bfSub)
+	return 1, nil
 }
 
 func cloneTestVirtualKey(vk *configstoreTables.TableVirtualKey) *configstoreTables.TableVirtualKey {
@@ -80,6 +99,7 @@ func cloneTestVirtualKey(vk *configstoreTables.TableVirtualKey) *configstoreTabl
 	clone.Budgets = append([]configstoreTables.TableBudget(nil), vk.Budgets...)
 	clone.ProviderConfigs = append([]configstoreTables.TableVirtualKeyProviderConfig(nil), vk.ProviderConfigs...)
 	clone.MCPConfigs = append([]configstoreTables.TableVirtualKeyMCPConfig(nil), vk.MCPConfigs...)
+	clone.AgentGrants = append([]configstoreTables.TableVirtualKeyAgentGrant(nil), vk.AgentGrants...)
 	return &clone
 }
 
@@ -134,7 +154,7 @@ func (m *mockRotateConfigStore) GetModelConfig(_ context.Context, scope string, 
 
 // GetModelConfigsByScopeAndScopeIDs returns the stored configs matching the scope and scope IDs,
 // mirroring the bulk load hydrateVKGovernance performs.
-func (m *mockRotateConfigStore) GetModelConfigsByScopeAndScopeIDs(_ context.Context, scope string, scopeIDs []string) ([]configstoreTables.TableModelConfig, error) {
+func (m *mockRotateConfigStore) GetModelConfigsByScopeAndScopeIDs(_ context.Context, scope string, scopeIDs []string, _ ...*gorm.DB) ([]configstoreTables.TableModelConfig, error) {
 	idset := make(map[string]bool, len(scopeIDs))
 	for _, id := range scopeIDs {
 		idset[id] = true
@@ -154,6 +174,21 @@ type mockRotateGovernanceManager struct {
 	store     *mockRotateConfigStore
 	reloadIDs []string
 	reloadErr error
+	// liveBudgetUsage stands in for a governance store's usage, by budget ID; nil means none is loaded.
+	liveBudgetUsage map[string]float64
+}
+
+// OverlayLiveUsage gives each budget the usage liveBudgetUsage holds for its ID, as a governance
+// store would, and changes nothing when liveBudgetUsage is nil.
+func (m *mockRotateGovernanceManager) OverlayLiveUsage(_ context.Context, budgets [][]configstoreTables.TableBudget, _ []*configstoreTables.TableRateLimit) bool {
+	for _, group := range budgets {
+		for i := range group {
+			if usage, ok := m.liveBudgetUsage[group[i].ID]; ok {
+				group[i].CurrentUsage = usage
+			}
+		}
+	}
+	return m.liveBudgetUsage != nil
 }
 
 // budgetOverrideTestGovernanceManager records reloads after budget override mutations.
@@ -163,13 +198,18 @@ type budgetOverrideTestGovernanceManager struct {
 	reloadIDs []string
 }
 
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*budgetOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
+
 // ReloadVirtualKey records the reload and returns the current persisted virtual key.
-func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	return m.store.GetVirtualKey(ctx, id)
 }
 
-func (m *mockRotateGovernanceManager) ReloadVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m *mockRotateGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	if m.reloadErr != nil {
 		return nil, m.reloadErr
@@ -177,54 +217,242 @@ func (m *mockRotateGovernanceManager) ReloadVirtualKey(ctx context.Context, id s
 	return m.store.GetVirtualKey(ctx, id)
 }
 
-func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
-	return nil, nil
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return nil
 }
 func (m *budgetOverrideTestGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m *budgetOverrideTestGovernanceManager) AttachVirtualMCPToVirtualKeyInMemory(ctx context.Context, vkID string, id uint) error {
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *budgetOverrideTestGovernanceManager) DetachVirtualMCPFromVirtualKeyInMemory(ctx context.Context, vkID string, id uint) error {
-	return nil
-}
-
-func (m *mockRotateGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
-	return nil, nil
-}
-func (m *mockRotateGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error { return nil }
-func (m *mockRotateGovernanceManager) AttachVirtualMCPToVirtualKeyInMemory(ctx context.Context, vkID string, id uint) error {
-	return nil
-}
-func (m *mockRotateGovernanceManager) DetachVirtualMCPFromVirtualKeyInMemory(ctx context.Context, vkID string, id uint) error {
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	return nil
 }
 
-func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
-	return nil, nil
+func (m *mockRotateGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return nil
+}
+func (m *mockRotateGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
+	return nil
+}
+func (m *mockRotateGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
+	return nil
+}
+func (m *mockRotateGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
+	return nil
+}
+
+func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return nil
 }
 func (m pricingOverrideTestGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m pricingOverrideTestGovernanceManager) AttachVirtualMCPToVirtualKeyInMemory(ctx context.Context, vkID string, id uint) error {
+func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m pricingOverrideTestGovernanceManager) DetachVirtualMCPFromVirtualKeyInMemory(ctx context.Context, vkID string, id uint) error {
+func (m pricingOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	return nil
 }
 
-func (m *providerGovernanceAdoptionManager) ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
-	return nil, nil
+func (m *providerGovernanceAdoptionManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return nil
 }
 func (m *providerGovernanceAdoptionManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m *providerGovernanceAdoptionManager) AttachVirtualMCPToVirtualKeyInMemory(ctx context.Context, vkID string, id uint) error {
+func (m *providerGovernanceAdoptionManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *providerGovernanceAdoptionManager) DetachVirtualMCPFromVirtualKeyInMemory(ctx context.Context, vkID string, id uint) error {
+func (m *providerGovernanceAdoptionManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	return nil
+}
+
+type recordingAgentAuthorizationRefresher struct {
+	calls []string
+}
+
+func (r *recordingAgentAuthorizationRefresher) RefreshAuthorization(_ context.Context, virtualKeyID string) error {
+	r.calls = append(r.calls, virtualKeyID)
+	return nil
+}
+
+func TestClassifyAgentGrantReplacementError(t *testing.T) {
+	validationErr := fmt.Errorf("%w: duplicate agent name: alpha", configstore.ErrInvalidAgentGrant)
+	var badReqErr *badRequestError
+	require.ErrorAs(t, classifyAgentGrantReplacementError(validationErr), &badReqErr)
+	require.ErrorIs(t, badReqErr, configstore.ErrInvalidAgentGrant)
+
+	for _, err := range []error{configstore.ErrNotFound, errors.New("database unavailable")} {
+		classified := classifyAgentGrantReplacementError(err)
+		require.ErrorIs(t, classified, err)
+		require.NotErrorAs(t, classified, &badReqErr)
+	}
+}
+
+// A virtual key holds one config per provider, so create and update refuse provider_configs that name
+// a provider twice, before anything is written.
+func TestVirtualKeyProviderConfigsHoldOneConfigPerProvider(t *testing.T) {
+	SetLogger(&mockLogger{})
+	ctx := context.Background()
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
+	// Configured, so the only thing wrong with each request below is the repeated provider.
+	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
+
+	duplicates := []string{
+		`"provider_configs":[{"provider":"openai","allowed_models":["gpt-4o-mini"]},{"provider":"openai","allowed_models":["gpt-4.1-mini"]}]`,
+		`"provider_configs":[{"provider":"openai","allowed_models":["*"]},{"provider":" openai ","allowed_models":["*"]}]`,
+	}
+
+	for _, configs := range duplicates {
+		createCtx := newTestRequestCtx(`{"name":"two-openai",` + configs + `}`)
+		handler.createVirtualKey(createCtx)
+		require.Equal(t, fasthttp.StatusBadRequest, createCtx.Response.StatusCode(), string(createCtx.Response.Body()))
+		assert.Contains(t, string(createCtx.Response.Body()), `provider_configs names provider \"openai\" more than once`)
+	}
+	keys, err := store.GetVirtualKeys(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, keys, "a refused create writes nothing")
+
+	createCtx := newTestRequestCtx(`{"name":"no-providers","description":"original"}`)
+	handler.createVirtualKey(createCtx)
+	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), string(createCtx.Response.Body()))
+	var created struct {
+		VirtualKey struct {
+			ID string `json:"id"`
+		} `json:"virtual_key"`
+	}
+	require.NoError(t, json.Unmarshal(createCtx.Response.Body(), &created))
+
+	for _, configs := range duplicates {
+		updateCtx := newTestRequestCtx(`{"description":"changed",` + configs + `}`)
+		updateCtx.SetUserValue("vk_id", created.VirtualKey.ID)
+		handler.updateVirtualKey(updateCtx)
+		require.Equal(t, fasthttp.StatusBadRequest, updateCtx.Response.StatusCode(), string(updateCtx.Response.Body()))
+	}
+	persisted, err := store.GetVirtualKey(ctx, created.VirtualKey.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "original", persisted.Description, "a refused update changes nothing")
+	assert.Empty(t, persisted.ProviderConfigs)
+}
+
+func TestValidateVirtualKeyProviders(t *testing.T) {
+	assert.NoError(t, validateVirtualKeyProviders(nil))
+	assert.NoError(t, validateVirtualKeyProviders([]string{"openai", "anthropic"}))
+	assert.NoError(t, validateVirtualKeyProviders([]string{"", " "}), "blank names are the provider check's to refuse")
+	assert.ErrorContains(t, validateVirtualKeyProviders([]string{"openai", "anthropic", "openai"}), `"openai"`)
+	assert.ErrorContains(t, validateVirtualKeyProviders([]string{"openai", " openai"}), `"openai"`, "compared as stored, trimmed")
+}
+
+func TestVirtualKeyAgentAssignmentsHTTPContract(t *testing.T) {
+	SetLogger(&mockLogger{})
+	ctx := context.Background()
+	store := setupPricingOverrideHandlerStore(t)
+	manager := &budgetOverrideTestGovernanceManager{store: store}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
+	agentStore, ok := store.(interface {
+		CreateAgentRegistration(context.Context, *schemas.AgentRegistration) error
+	})
+	if !ok {
+		t.Fatal("test config store does not support agent registrations")
+	}
+	for _, name := range []string{"alpha", "beta"} {
+		now := time.Now().UTC()
+		if err := agentStore.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: name, AgentCardURL: "https://example.com/" + name, Enabled: true, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatalf("create agent %s: %v", name, err)
+		}
+	}
+
+	createCtx := newTestRequestCtx(`{"name":"agent-assigned","description":"original","agent_grants":[{"agent_name":"beta"},{"agent_name":"alpha"}]}`)
+	handler.createVirtualKey(createCtx)
+	if createCtx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("create status=%d body=%s", createCtx.Response.StatusCode(), createCtx.Response.Body())
+	}
+	var createResponse struct {
+		VirtualKey struct {
+			ID          string `json:"id"`
+			AgentGrants []struct {
+				VirtualKeyID string `json:"virtual_key_id"`
+				AgentName    string `json:"agent_name"`
+			} `json:"agent_grants"`
+		} `json:"virtual_key"`
+	}
+	if err := json.Unmarshal(createCtx.Response.Body(), &createResponse); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	vkID := createResponse.VirtualKey.ID
+	// The agent grant preload imposes no ordering, so assert set membership.
+	createdGrantNames := make([]string, 0, len(createResponse.VirtualKey.AgentGrants))
+	for _, grant := range createResponse.VirtualKey.AgentGrants {
+		if grant.VirtualKeyID != vkID {
+			t.Fatalf("create assignments=%#v", createResponse.VirtualKey.AgentGrants)
+		}
+		createdGrantNames = append(createdGrantNames, grant.AgentName)
+	}
+	sort.Strings(createdGrantNames)
+	if !reflect.DeepEqual(createdGrantNames, []string{"alpha", "beta"}) {
+		t.Fatalf("create assignments=%#v", createResponse.VirtualKey.AgentGrants)
+	}
+
+	updateCtx := newTestRequestCtx(`{"description":"omitted-preserves"}`)
+	updateCtx.SetUserValue("vk_id", vkID)
+	handler.updateVirtualKey(updateCtx)
+	if updateCtx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("omitted update status=%d body=%s", updateCtx.Response.StatusCode(), updateCtx.Response.Body())
+	}
+	persistedVK, err := store.GetVirtualKey(ctx, vkID)
+	if err != nil || len(persistedVK.AgentGrants) != 2 {
+		t.Fatalf("omitted update assignments=%#v err=%v", persistedVK, err)
+	}
+
+	for _, invalid := range []string{
+		`{"description":"must-rollback-duplicate","agent_grants":[{"agent_name":"alpha"},{"agent_name":"alpha"}]}`,
+		`{"description":"must-rollback-unknown","agent_grants":[{"agent_name":"missing"}]}`,
+	} {
+		badCtx := newTestRequestCtx(invalid)
+		badCtx.SetUserValue("vk_id", vkID)
+		handler.updateVirtualKey(badCtx)
+		if badCtx.Response.StatusCode() != fasthttp.StatusBadRequest {
+			t.Fatalf("invalid update status=%d body=%s", badCtx.Response.StatusCode(), badCtx.Response.Body())
+		}
+		persisted, getErr := store.GetVirtualKey(ctx, vkID)
+		if getErr != nil || persisted.Description != "omitted-preserves" {
+			t.Fatalf("invalid update did not roll back VK fields: vk=%+v err=%v", persisted, getErr)
+		}
+		if grants := persisted.AgentGrants; len(grants) != 2 {
+			t.Fatalf("invalid update did not preserve assignments: %#v", grants)
+		}
+	}
+
+	clearCtx := newTestRequestCtx(`{"agent_grants":[]}`)
+	clearCtx.SetUserValue("vk_id", vkID)
+	handler.updateVirtualKey(clearCtx)
+	if clearCtx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("clear status=%d body=%s", clearCtx.Response.StatusCode(), clearCtx.Response.Body())
+	}
+	// Clearing removes the grant rows themselves; because governance reads those
+	// rows live, the change is effective immediately with no refresh call.
+	clearedVK, clearedErr := store.GetVirtualKey(ctx, vkID)
+	if clearedErr != nil || len(clearedVK.AgentGrants) != 0 {
+		t.Fatalf("clear did not remove grants: vk=%#v err=%v", clearedVK, clearedErr)
+	}
+	if strings.Contains(string(clearCtx.Response.Body()), `"agent_grants":null`) || !strings.Contains(string(clearCtx.Response.Body()), `"agent_grants":[]`) {
+		t.Fatalf("clear response must contain agent_grants:[]: %s", clearCtx.Response.Body())
+	}
+
+	getCtx := newTestRequestCtx("")
+	getCtx.SetUserValue("vk_id", vkID)
+	handler.getVirtualKey(getCtx)
+	if getCtx.Response.StatusCode() != fasthttp.StatusOK || !strings.Contains(string(getCtx.Response.Body()), `"agent_grants":[]`) {
+		t.Fatalf("get response status=%d body=%s", getCtx.Response.StatusCode(), getCtx.Response.Body())
+	}
+	listCtx := newTestRequestCtx("")
+	handler.getVirtualKeys(listCtx)
+	if listCtx.Response.StatusCode() != fasthttp.StatusOK || !strings.Contains(string(listCtx.Response.Body()), `"agent_grants":[]`) {
+		t.Fatalf("list response status=%d body=%s", listCtx.Response.StatusCode(), listCtx.Response.Body())
+	}
 }
 
 // TestVirtualKeyBudgetOverrideLifecycle verifies finite, replacement, and clear mutations preserve base budget state.
@@ -232,7 +460,7 @@ func TestVirtualKeyBudgetOverrideLifecycle(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 
 	active := true
@@ -310,7 +538,7 @@ func TestVirtualKeyBudgetOverrideRejectsDirectMirrorBudget(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 
 	active := true
@@ -347,6 +575,227 @@ func TestVirtualKeyBudgetOverrideRejectsDirectMirrorBudget(t *testing.T) {
 	if stored.OverrideMode != "" {
 		t.Fatalf("direct mirror override changed unexpectedly: %+v", stored)
 	}
+}
+
+// The content-logging decision is tri-state on the wire: an omitted field keeps whatever the key
+// says today, null clears it back to inheriting the client setting, and true/false set it. Each of
+// the three must be distinguishable, which is why the update request carries OptionalJSON.
+func TestApplyVirtualKeyContentLoggingUpdate(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		initial *bool
+		want    *bool
+	}{
+		{name: "omitted keeps off", body: `{"name":"renamed"}`, initial: new(true), want: new(true)},
+		{name: "omitted keeps inherit", body: `{"name":"renamed"}`, initial: nil, want: nil},
+		{name: "true forces off", body: `{"disable_content_logging":true}`, initial: nil, want: new(true)},
+		{name: "false forces on", body: `{"disable_content_logging":false}`, initial: new(true), want: new(false)},
+		{name: "null clears to inherit", body: `{"disable_content_logging":null}`, initial: new(true), want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vk := &configstoreTables.TableVirtualKey{ID: "vk-1", DisableContentLogging: tt.initial}
+			var req UpdateVirtualKeyRequest
+			if err := json.Unmarshal([]byte(tt.body), &req); err != nil {
+				t.Fatalf("unmarshal request: %v", err)
+			}
+			applyVirtualKeyContentLoggingUpdate(vk, &req)
+			if tt.want == nil {
+				if vk.DisableContentLogging != nil {
+					t.Fatalf("want inherit (nil), got %v", *vk.DisableContentLogging)
+				}
+				return
+			}
+			if vk.DisableContentLogging == nil || *vk.DisableContentLogging != *tt.want {
+				t.Fatalf("want %v, got %#v", *tt.want, vk.DisableContentLogging)
+			}
+		})
+	}
+}
+
+// TestVirtualKeyContentLoggingRoundTrip drives the handlers end to end: a key created with the
+// decision persists it, an update can flip it, and a null update clears it to inherit. This is
+// what the UI's three-way control and a config-sync client both rely on.
+func TestVirtualKeyContentLoggingRoundTrip(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	manager := &budgetOverrideTestGovernanceManager{store: store}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
+	ctx := context.Background()
+
+	createCtx := newTestRequestCtx(`{"name":"vk-content-off","disable_content_logging":true}`)
+	handler.createVirtualKey(createCtx)
+	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), "create resp=%s", createCtx.Response.Body())
+	var created struct {
+		VirtualKey struct {
+			ID                    string `json:"id"`
+			DisableContentLogging *bool  `json:"disable_content_logging"`
+		} `json:"virtual_key"`
+	}
+	require.NoError(t, json.Unmarshal(createCtx.Response.Body(), &created))
+	require.NotEmpty(t, created.VirtualKey.ID)
+	require.NotNil(t, created.VirtualKey.DisableContentLogging, "create response must echo the decision")
+	assert.True(t, *created.VirtualKey.DisableContentLogging)
+
+	stored, err := store.GetVirtualKey(ctx, created.VirtualKey.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored.DisableContentLogging, "create must persist the decision")
+	assert.True(t, *stored.DisableContentLogging)
+
+	putVK := func(t *testing.T, body string) {
+		t.Helper()
+		putCtx := newTestRequestCtx(body)
+		putCtx.SetUserValue("vk_id", created.VirtualKey.ID)
+		handler.updateVirtualKey(putCtx)
+		require.Equal(t, fasthttp.StatusOK, putCtx.Response.StatusCode(), "PUT body=%s resp=%s", body, putCtx.Response.Body())
+	}
+
+	putVK(t, `{"description":"touched"}`)
+	stored, err = store.GetVirtualKey(ctx, created.VirtualKey.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored.DisableContentLogging, "an update that omits the field must not clear it")
+	assert.True(t, *stored.DisableContentLogging)
+
+	putVK(t, `{"disable_content_logging":false}`)
+	stored, err = store.GetVirtualKey(ctx, created.VirtualKey.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored.DisableContentLogging)
+	assert.False(t, *stored.DisableContentLogging, "false is a decision to force content on, not an absence")
+
+	putVK(t, `{"disable_content_logging":null}`)
+	stored, err = store.GetVirtualKey(ctx, created.VirtualKey.ID)
+	require.NoError(t, err)
+	assert.Nil(t, stored.DisableContentLogging, "null clears the decision back to inherit")
+}
+
+// modelConfigTestGovernanceManager answers the two manager calls the model-config handlers make
+// from the store, so create/update tests run against a real config store without a plugin.
+type modelConfigTestGovernanceManager struct {
+	GovernanceManager
+	store configstore.ConfigStore
+}
+
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*modelConfigTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
+
+func (m *modelConfigTestGovernanceManager) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
+	return m.store.GetModelConfigByID(ctx, id)
+}
+
+func (m *modelConfigTestGovernanceManager) RemoveModelConfig(context.Context, string) error {
+	return nil
+}
+
+// ModelConfigIndexKey mirrors the store: a provider-less config collapses to its base model
+// (here a one-entry alias table stands in for the catalog), a provider-scoped one keeps its
+// canonical spelling.
+func (m *modelConfigTestGovernanceManager) ModelConfigIndexKey(model string, provider *string) string {
+	name := governance.CanonicalModelConfigName(model, provider)
+	if provider == nil && name == "gpt-4o-2024-08-06" {
+		return "gpt-4o"
+	}
+	return name
+}
+
+// TestModelConfig_RejectsCanonicalNameCollision pins that two configs which only differ in
+// spelling (case, whitespace, a provider prefix naming the config's own provider) cannot
+// coexist in the same scope and provider: the in-memory index keys them identically and the
+// later one would silently shadow the earlier one's limits. Create and rename both answer 409
+// naming the existing config; a different provider is a different identity.
+func TestModelConfig_RejectsCanonicalNameCollision(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{store: store}}
+
+	create := func(body string) *fasthttp.RequestCtx {
+		ctx := newTestRequestCtx(body)
+		handler.createModelConfig(ctx)
+		return ctx
+	}
+	first := create(`{"model_name":"gpt-4o","provider":"openai","budgets":[{"max_limit":1,"reset_duration":"1h"}]}`)
+	require.Equal(t, fasthttp.StatusOK, first.Response.StatusCode(), "create resp=%s", first.Response.Body())
+	var created struct {
+		ModelConfig struct {
+			ID string `json:"id"`
+		} `json:"model_config"`
+	}
+	require.NoError(t, json.Unmarshal(first.Response.Body(), &created))
+	require.NotEmpty(t, created.ModelConfig.ID)
+
+	for _, spelling := range []string{"GPT-4O", " gpt-4o ", "openai/gpt-4o", "OpenAI/GPT-4o"} {
+		ctx := create(`{"model_name":` + strconv.Quote(spelling) + `,"provider":"openai"}`)
+		require.Equal(t, fasthttp.StatusConflict, ctx.Response.StatusCode(), "spelling %q resp=%s", spelling, ctx.Response.Body())
+		assert.Contains(t, string(ctx.Response.Body()), created.ModelConfig.ID, "the refusal names the colliding config")
+	}
+
+	other := create(`{"model_name":"GPT-4O","provider":"azure"}`)
+	require.Equal(t, fasthttp.StatusOK, other.Response.StatusCode(), "another provider is a distinct identity: %s", other.Response.Body())
+
+	mini := create(`{"model_name":"gpt-4o-mini","provider":"openai"}`)
+	require.Equal(t, fasthttp.StatusOK, mini.Response.StatusCode(), "resp=%s", mini.Response.Body())
+	var miniCreated struct {
+		ModelConfig struct {
+			ID string `json:"id"`
+		} `json:"model_config"`
+	}
+	require.NoError(t, json.Unmarshal(mini.Response.Body(), &miniCreated))
+
+	rename := newTestRequestCtx(`{"model_name":"GPT-4O"}`)
+	rename.SetUserValue("mc_id", miniCreated.ModelConfig.ID)
+	handler.updateModelConfig(rename)
+	require.Equal(t, fasthttp.StatusConflict, rename.Response.StatusCode(), "rename onto an existing canonical name resp=%s", rename.Response.Body())
+
+	same := newTestRequestCtx(`{"model_name":"GPT-4O-MINI"}`)
+	same.SetUserValue("mc_id", miniCreated.ModelConfig.ID)
+	handler.updateModelConfig(same)
+	require.Equal(t, fasthttp.StatusOK, same.Response.StatusCode(), "re-spelling a config's own name is not a collision: %s", same.Response.Body())
+}
+
+// TestModelConfig_RejectsProviderlessBaseAliasCollision: a provider-less config is indexed
+// under its catalog base name, so a provider-less dated alias and its base model share one key.
+// The collision check must use that same key, which only the governance store (with the
+// catalog) knows, rather than the catalog-independent spelling.
+func TestModelConfig_RejectsProviderlessBaseAliasCollision(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{store: store}}
+
+	base := newTestRequestCtx(`{"model_name":"gpt-4o","budgets":[{"max_limit":1,"reset_duration":"1h"}]}`)
+	handler.createModelConfig(base)
+	require.Equal(t, fasthttp.StatusOK, base.Response.StatusCode(), "resp=%s", base.Response.Body())
+
+	dated := newTestRequestCtx(`{"model_name":"gpt-4o-2024-08-06"}`)
+	handler.createModelConfig(dated)
+	require.Equal(t, fasthttp.StatusConflict, dated.Response.StatusCode(), "a provider-less dated alias shares the base model's key: %s", dated.Response.Body())
+	assert.Contains(t, string(dated.Response.Body()), "gpt-4o")
+
+	scoped := newTestRequestCtx(`{"model_name":"gpt-4o-2024-08-06","provider":"openai"}`)
+	handler.createModelConfig(scoped)
+	require.Equal(t, fasthttp.StatusOK, scoped.Response.StatusCode(), "a provider-scoped dated alias keeps its own key: %s", scoped.Response.Body())
+}
+
+// TestCreateVirtualKeyWithNullContentLoggingInherits pins the create contract the OpenAPI schema
+// documents: an explicit null is accepted and means the same as omitting the field, inherit.
+func TestCreateVirtualKeyWithNullContentLoggingInherits(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
+
+	createCtx := newTestRequestCtx(`{"name":"vk-content-null","disable_content_logging":null}`)
+	handler.createVirtualKey(createCtx)
+	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), "create resp=%s", createCtx.Response.Body())
+	var created struct {
+		VirtualKey struct {
+			ID string `json:"id"`
+		} `json:"virtual_key"`
+	}
+	require.NoError(t, json.Unmarshal(createCtx.Response.Body(), &created))
+	stored, err := store.GetVirtualKey(context.Background(), created.VirtualKey.ID)
+	require.NoError(t, err)
+	assert.Nil(t, stored.DisableContentLogging, "null on create must store inherit, like omitting the field")
 }
 
 func TestApplyVirtualKeyOwnershipUpdatePreservesOmittedAssociation(t *testing.T) {
@@ -453,6 +902,70 @@ func TestApplyVirtualKeyOwnershipUpdateRejectsDualAssociation(t *testing.T) {
 		t.Fatalf("unmarshal request: %v", err)
 	}
 	if err := applyVirtualKeyOwnershipUpdate(vk, &req); !errors.Is(err, errVirtualKeyDualAssociation) {
+		t.Fatalf("expected dual-association error, got %v", err)
+	}
+}
+
+// A whitespace-only owner id names nothing, on the update path as on create: it clears the owner
+// rather than counting as one, so an update that pairs it with a real owner is the real owner's.
+func TestApplyVirtualKeyOwnershipUpdateTreatsBlankOwnerAsAbsent(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		body         string
+		initialTeam  *string
+		wantTeam     *string
+		wantCustomer *string
+	}{
+		{
+			name:         "whitespace beside a real owner is not a second owner",
+			body:         `{"team_id":"  ","customer_id":"customer-1"}`,
+			initialTeam:  schemas.Ptr("team-1"),
+			wantTeam:     nil,
+			wantCustomer: schemas.Ptr("customer-1"),
+		},
+		{
+			name:        "whitespace alone clears the owner, like an empty string",
+			body:        `{"team_id":" "}`,
+			initialTeam: schemas.Ptr("team-1"),
+			wantTeam:    nil,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			vk := &configstoreTables.TableVirtualKey{ID: "vk-1", TeamID: tt.initialTeam}
+			var req UpdateVirtualKeyRequest
+			if err := json.Unmarshal([]byte(tt.body), &req); err != nil {
+				t.Fatalf("unmarshal request: %v", err)
+			}
+			if err := applyVirtualKeyOwnershipUpdate(vk, &req); err != nil {
+				t.Fatalf("apply ownership: %v", err)
+			}
+			assertStringPtrEqual(t, "team", vk.TeamID, tt.wantTeam)
+			assertStringPtrEqual(t, "customer", vk.CustomerID, tt.wantCustomer)
+		})
+	}
+}
+
+// A business unit is the third owner a key can have. Naming it clears a team or customer the key
+// held before, and naming it alongside either is refused like any other pair.
+func TestApplyVirtualKeyOwnershipUpdateBusinessUnit(t *testing.T) {
+	team := "team-1"
+	vk := &configstoreTables.TableVirtualKey{ID: "vk-1", TeamID: &team}
+	var req UpdateVirtualKeyRequest
+	if err := json.Unmarshal([]byte(`{"business_unit_id":"bu-1"}`), &req); err != nil {
+		t.Fatalf("unmarshal request: %v", err)
+	}
+	if err := applyVirtualKeyOwnershipUpdate(vk, &req); err != nil {
+		t.Fatalf("apply ownership update: %v", err)
+	}
+	bu := "bu-1"
+	assertStringPtrEqual(t, "business unit", vk.BusinessUnitID, &bu)
+	assertStringPtrEqual(t, "team", vk.TeamID, nil)
+
+	var dual UpdateVirtualKeyRequest
+	if err := json.Unmarshal([]byte(`{"business_unit_id":"bu-1","customer_id":"customer-1"}`), &dual); err != nil {
+		t.Fatalf("unmarshal request: %v", err)
+	}
+	if err := applyVirtualKeyOwnershipUpdate(vk, &dual); !errors.Is(err, errVirtualKeyDualAssociation) {
 		t.Fatalf("expected dual-association error, got %v", err)
 	}
 }
@@ -1159,7 +1672,7 @@ func TestRotateVirtualKey_OnlyChangesValueAndReloads(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1168,6 +1681,9 @@ func TestRotateVirtualKey_OnlyChangesValueAndReloads(t *testing.T) {
 
 	if ctx.Response.StatusCode() != 200 {
 		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	if len(store.revokedGrants) != 1 || store.revokedGrants[0] != "vk:vk-1" {
+		t.Fatalf("expected the rotated key's vk-mode OAuth grants to be revoked, got %v", store.revokedGrants)
 	}
 	if store.updates != 1 {
 		t.Fatalf("expected one update, got %d", store.updates)
@@ -1222,12 +1738,12 @@ func TestRotateVirtualKey_CooldownStoresPreviousValue(t *testing.T) {
 				Value: *schemas.NewSecretVar("sk-bf-old"),
 			},
 		},
-		clientConfig: &configstore.ClientConfig{
+		clientConfig: configstore.ClientConfig{
 			VKRotationCooldown: schemas.Duration(5 * time.Minute),
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1275,10 +1791,10 @@ func TestRotateVirtualKey_ZeroCooldownClearsPreviousValue(t *testing.T) {
 				RotatedAt:              &rotatedEarlier,
 			},
 		},
-		// No client config row: cooldown resolves to 0 (immediate flip).
+		// No cooldown in the client settings: it resolves to 0 (immediate flip).
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1306,7 +1822,7 @@ func TestRotateVirtualKey_ZeroCooldownClearsPreviousValue(t *testing.T) {
 func rotateWithDefaultCooldownStore(store *mockRotateConfigStore, t *testing.T) *configstoreTables.TableVirtualKey {
 	t.Helper()
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1360,30 +1876,17 @@ func TestRotateVirtualKey_DefaultUnsetCooldownRevokesImmediately(t *testing.T) {
 		// A real config row with other settings populated, but the cooldown
 		// left at its zero value - the shape of a config saved by any UI page
 		// that does not touch the rotation setting.
-		clientConfig: &configstore.ClientConfig{LogRetentionDays: 30},
+		clientConfig: configstore.ClientConfig{LogRetentionDays: 30},
 	}
 	rotateWithDefaultCooldownStore(store, t)
 }
 
 // TestRotateVirtualKey_NoClientConfigRevokesImmediately covers a brand-new
-// install with no persisted client config at all.
+// install, whose client settings set no cooldown at all.
 func TestRotateVirtualKey_NoClientConfigRevokesImmediately(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	store := &mockRotateConfigStore{virtualKeys: staleGraceVirtualKeys()}
-	rotateWithDefaultCooldownStore(store, t)
-}
-
-// TestRotateVirtualKey_ClientConfigErrorRevokesImmediately pins the fail-closed
-// direction: if the cooldown cannot be read, rotation still happens and the old
-// value dies immediately rather than being granted an unbounded grace window.
-func TestRotateVirtualKey_ClientConfigErrorRevokesImmediately(t *testing.T) {
-	SetLogger(&mockLogger{})
-
-	store := &mockRotateConfigStore{
-		virtualKeys:     staleGraceVirtualKeys(),
-		clientConfigErr: errors.New("config store unavailable"),
-	}
 	rotateWithDefaultCooldownStore(store, t)
 }
 
@@ -1394,10 +1897,10 @@ func TestRotateVirtualKeys_BulkDefaultCooldownRevokesImmediately(t *testing.T) {
 
 	store := &mockRotateConfigStore{
 		virtualKeys:  staleGraceVirtualKeys(),
-		clientConfig: &configstore.ClientConfig{LogRetentionDays: 30},
+		clientConfig: configstore.ClientConfig{LogRetentionDays: 30},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBody([]byte(`{"ids":["vk-1"]}`))
@@ -1417,7 +1920,7 @@ func TestRotateVirtualKey_NotFound(t *testing.T) {
 
 	store := &mockRotateConfigStore{virtualKeys: map[string]*configstoreTables.TableVirtualKey{}}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "missing")
@@ -1445,7 +1948,7 @@ func TestRotateVirtualKey_UpdateFailureDoesNotReload(t *testing.T) {
 		updateErr: errors.New("database unavailable"),
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1463,7 +1966,7 @@ func TestRotateVirtualKey_UpdateFailureDoesNotReload(t *testing.T) {
 	}
 }
 
-func TestRotateVirtualKey_ReloadFailureReturnsErrorAfterUpdate(t *testing.T) {
+func TestRotateVirtualKey_ReloadFailureStillReturnsNewValue(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	store := &mockRotateConfigStore{
@@ -1472,27 +1975,158 @@ func TestRotateVirtualKey_ReloadFailureReturnsErrorAfterUpdate(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store, reloadErr: errors.New("reload failed")}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
 
 	h.rotateVirtualKey(ctx)
 
-	if ctx.Response.StatusCode() != 500 {
-		t.Fatalf("expected status 500, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	if ctx.Response.StatusCode() != 200 {
+		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
 	}
-	if store.updates != 1 {
-		t.Fatalf("expected one update, got %d", store.updates)
+	newValue := store.virtualKeys["vk-1"].Value.GetValue()
+	if store.updates != 1 || newValue == "sk-bf-old" {
+		t.Fatalf("expected one update to a new value, got %d updates, value %q", store.updates, newValue)
 	}
-	if store.virtualKeys["vk-1"].Value.GetValue() == "sk-bf-old" {
-		t.Fatal("expected value to rotate before reload failure")
+	body := string(ctx.Response.Body())
+	if !strings.Contains(body, newValue) {
+		t.Fatalf("expected the new value in the response, got %s", body)
 	}
-	if len(manager.reloadIDs) != 1 || manager.reloadIDs[0] != "vk-1" {
-		t.Fatalf("expected reload for vk-1, got %#v", manager.reloadIDs)
+	if !strings.Contains(body, "in-memory reload failed") {
+		t.Fatalf("expected the reload failure in the message, got %s", body)
 	}
-	if !strings.Contains(string(ctx.Response.Body()), "failed to reload in-memory state") {
-		t.Fatalf("expected reload failure in response, got %s", string(ctx.Response.Body()))
+	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+	if len(changes) != 1 || changes[0].EventName != "virtual_key.rotated" {
+		t.Fatalf("expected a virtual_key.rotated audit change, got %#v", changes)
+	}
+}
+
+// TestRotateVirtualKey_ReloadFailureReturnsPlaintext runs the save through the encryption hook, which rewrites the row's value in place.
+func TestRotateVirtualKey_ReloadFailureReturnsPlaintext(t *testing.T) {
+	SetLogger(&mockLogger{})
+	encrypt.Init("rotation-reload-test-encryption-key", &mockLogger{})
+	t.Cleanup(func() { encrypt.Init("", &mockLogger{}) })
+	store := setupPricingOverrideHandlerStore(t)
+	bg := context.Background()
+	if err := store.CreateVirtualKey(bg, &configstoreTables.TableVirtualKey{ID: "vk-enc", Name: "enc", Value: *schemas.NewSecretVar("sk-bf-old")}); err != nil {
+		t.Fatalf("create virtual key: %v", err)
+	}
+	scopeID := "vk-enc"
+	if err := store.CreateModelConfig(bg, &configstoreTables.TableModelConfig{
+		ID: "mc-enc", ModelName: configstoreTables.ModelConfigAllModels, Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: &scopeID,
+		Budgets: []configstoreTables.TableBudget{{ID: "budget-enc", MaxLimit: 100, ResetDuration: "1d"}},
+	}); err != nil {
+		t.Fatalf("create model config: %v", err)
+	}
+	h := &GovernanceHandler{configStore: store, manager: &mockRotateGovernanceManager{reloadErr: errors.New("reload failed")}, live: livestoretest.Loaded(t)}
+
+	ctx := newTestRequestCtx("")
+	ctx.SetUserValue("vk_id", "vk-enc")
+	h.rotateVirtualKey(ctx)
+
+	if ctx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	stored, err := store.GetVirtualKey(bg, "vk-enc")
+	if err != nil {
+		t.Fatalf("read virtual key: %v", err)
+	}
+	if stored.EncryptionStatus != configstoreTables.EncryptionStatusEncrypted {
+		t.Fatalf("encryption status = %q, want the row encrypted", stored.EncryptionStatus)
+	}
+	var resp struct {
+		Loaded     *bool `json:"loaded"`
+		VirtualKey struct {
+			Value   string                          `json:"value"`
+			Budgets []configstoreTables.TableBudget `json:"budgets"`
+		} `json:"virtual_key"`
+	}
+	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.VirtualKey.Value != stored.Value.GetValue() || resp.VirtualKey.Value == "sk-bf-old" || resp.Loaded == nil || *resp.Loaded {
+		t.Fatalf("response = %s, want the new plaintext value and loaded false", ctx.Response.Body())
+	}
+	if len(resp.VirtualKey.Budgets) != 1 || resp.VirtualKey.Budgets[0].ID != "budget-enc" {
+		t.Fatalf("response = %s, want the key's model config budget", ctx.Response.Body())
+	}
+}
+
+func TestRotateVirtualKeys_ReloadFailureCountsAsRotated(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	store := &mockRotateConfigStore{
+		virtualKeys: map[string]*configstoreTables.TableVirtualKey{
+			"vk-1": {ID: "vk-1", Name: "One", Value: *schemas.NewSecretVar("sk-bf-old")},
+		},
+	}
+	manager := &mockRotateGovernanceManager{store: store, reloadErr: errors.New("reload failed")}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetBody([]byte(`{"ids":["vk-1"]}`))
+	h.rotateVirtualKeys(ctx)
+
+	if ctx.Response.StatusCode() != 200 {
+		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	var resp struct {
+		VirtualKeys []json.RawMessage `json:"virtual_keys"`
+		Errors      map[string]string `json:"errors"`
+		Loaded      map[string]bool   `json:"loaded"`
+	}
+	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if loaded, ok := resp.Loaded["vk-1"]; len(resp.VirtualKeys) != 1 || len(resp.Errors) != 0 || !ok || loaded {
+		t.Fatalf("expected vk-1 rotated with loaded false, got %s", string(ctx.Response.Body()))
+	}
+	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+	if len(changes) != 1 {
+		t.Fatalf("expected one audit change, got %#v", changes)
+	}
+}
+
+// TestRotateVirtualKeys_ReloadFailureShowsLiveUsage checks that a bulk rotation whose reload fails
+// still answers the key's budgets with the usage the governance store counts, not the stored usage.
+func TestRotateVirtualKeys_ReloadFailureShowsLiveUsage(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	store := &mockRotateConfigStore{
+		virtualKeys: map[string]*configstoreTables.TableVirtualKey{
+			"vk-1": {
+				ID: "vk-1", Name: "One", Value: *schemas.NewSecretVar("sk-bf-old"),
+				Budgets: []configstoreTables.TableBudget{{ID: "budget-1", CurrentUsage: 1}},
+			},
+		},
+	}
+	manager := &mockRotateGovernanceManager{store: store, reloadErr: errors.New("reload failed"), liveBudgetUsage: map[string]float64{"budget-1": 7}}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetBody([]byte(`{"ids":["vk-1"]}`))
+	h.rotateVirtualKeys(ctx)
+
+	if ctx.Response.StatusCode() != 200 {
+		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	var resp struct {
+		VirtualKeys []struct {
+			Budgets []struct {
+				CurrentUsage float64 `json:"current_usage"`
+			} `json:"budgets"`
+		} `json:"virtual_keys"`
+		Loaded map[string]bool `json:"loaded"`
+	}
+	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if loaded, ok := resp.Loaded["vk-1"]; !ok || loaded {
+		t.Fatalf("expected vk-1 rotated with loaded false, got %s", string(ctx.Response.Body()))
+	}
+	if len(resp.VirtualKeys) != 1 || len(resp.VirtualKeys[0].Budgets) != 1 || resp.VirtualKeys[0].Budgets[0].CurrentUsage != 7 {
+		t.Fatalf("expected the budget to show the live usage 7, got %s", string(ctx.Response.Body()))
 	}
 }
 
@@ -1506,7 +2140,7 @@ func TestRotateVirtualKeys_PartialSuccess(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBodyString(`{"ids":["vk-1","missing","vk-2","vk-1"]}`)
@@ -1562,7 +2196,7 @@ func TestRotateVirtualKeys_RejectsInvalidRequests(t *testing.T) {
 				},
 			}
 			manager := &mockRotateGovernanceManager{store: store}
-			h := &GovernanceHandler{configStore: store, governanceManager: manager}
+			h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetBodyString(tt.body)
@@ -1595,7 +2229,7 @@ func TestRotateVirtualKeys_TrimsAndDeduplicatesIDs(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBodyString(`{"ids":[" vk-1 ","vk-1","vk-2"]}`)
@@ -1618,7 +2252,7 @@ func TestRotateVirtualKeys_AllFailuresReturnsServerError(t *testing.T) {
 
 	store := &mockRotateConfigStore{virtualKeys: map[string]*configstoreTables.TableVirtualKey{}}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBodyString(`{"ids":["missing-1","missing-2"]}`)
@@ -1673,7 +2307,7 @@ func (m *mockQuotaConfigStore) GetVirtualKeyQuotaByValue(_ context.Context, _ st
 	return cloneTestVirtualKey(m.vk), nil
 }
 
-func (m *mockQuotaConfigStore) GetModelConfigsByScopeAndScopeIDs(_ context.Context, scope string, scopeIDs []string) ([]configstoreTables.TableModelConfig, error) {
+func (m *mockQuotaConfigStore) GetModelConfigsByScopeAndScopeIDs(_ context.Context, scope string, scopeIDs []string, _ ...*gorm.DB) ([]configstoreTables.TableModelConfig, error) {
 	if m.modelConfigsErr != nil {
 		return nil, m.modelConfigsErr
 	}
@@ -2697,8 +3331,8 @@ func TestGetVirtualKeys_PaginatedEndpoint_ResponseShape(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	h := &GovernanceHandler{
-		configStore:       &mockConfigStoreForVK{},
-		governanceManager: &mockGovernanceManagerForVK{},
+		configStore: &mockConfigStoreForVK{},
+		manager:     &mockGovernanceManagerForVK{},
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -2770,8 +3404,8 @@ func TestGetVirtualKeys_PaginatedEndpoint_QueryParams(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	h := &GovernanceHandler{
-		configStore:       &mockConfigStoreForVK{},
-		governanceManager: &mockGovernanceManagerForVK{},
+		configStore: &mockConfigStoreForVK{},
+		manager:     &mockGovernanceManagerForVK{},
 	}
 
 	tests := []struct {
@@ -2830,12 +3464,18 @@ func TestGetVirtualKeys_FromMemoryUsesGovernanceData(t *testing.T) {
 	store := &mockConfigStoreForVK{}
 	manager := &mockGovernanceManagerForVK{
 		data: &governance.GovernanceData{
-			VirtualKeys: map[string]*configstoreTables.TableVirtualKey{},
+			VirtualKeys: map[string]*configstoreTables.TableVirtualKey{
+				"assigned": {ID: "assigned", Name: "Assigned", AgentGrants: []configstoreTables.TableVirtualKeyAgentGrant{
+					{VirtualKeyID: "assigned", AgentName: "beta"},
+					{VirtualKeyID: "assigned", AgentName: "alpha"},
+				}},
+				"empty": {ID: "empty", Name: "Empty"},
+			},
 		},
 	}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -2856,6 +3496,34 @@ func TestGetVirtualKeys_FromMemoryUsesGovernanceData(t *testing.T) {
 	if store.getVirtualKeysPaginatedCalls != 0 {
 		t.Fatalf("from_memory path called GetVirtualKeysPaginated %d times", store.getVirtualKeysPaginatedCalls)
 	}
+	var response struct {
+		VirtualKeys []struct {
+			ID          string `json:"id"`
+			AgentGrants []struct {
+				AgentName string `json:"agent_name"`
+			} `json:"agent_grants"`
+		} `json:"virtual_keys"`
+	}
+	if err := json.Unmarshal(ctx.Response.Body(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(response.VirtualKeys) != 2 {
+		t.Fatalf("expected two virtual keys, got %#v", response.VirtualKeys)
+	}
+	byID := make(map[string][]string, len(response.VirtualKeys))
+	for _, vk := range response.VirtualKeys {
+		names := make([]string, 0, len(vk.AgentGrants))
+		for _, grant := range vk.AgentGrants {
+			names = append(names, grant.AgentName)
+		}
+		byID[vk.ID] = names
+	}
+	if got := byID["assigned"]; len(got) != 2 || got[0] != "beta" || got[1] != "alpha" {
+		t.Fatalf("expected in-memory grants as stored, got %#v", got)
+	}
+	if got := byID["empty"]; len(got) != 0 {
+		t.Fatalf("expected no grants, got %#v", got)
+	}
 }
 
 // TestGetVirtualKeys_FromMemoryTakesPrecedenceOverLimit verifies the
@@ -2871,8 +3539,8 @@ func TestGetVirtualKeys_FromMemoryTakesPrecedenceOverLimit(t *testing.T) {
 		},
 	}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -2909,8 +3577,8 @@ func TestGetVirtualKeys_FromMemoryRejectsUserFilter(t *testing.T) {
 		},
 	}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -2944,8 +3612,8 @@ func TestGetVirtualKeys_FromMemoryIgnoresOtherFilters(t *testing.T) {
 		},
 	}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -2992,6 +3660,14 @@ func TestBudgetRemovalRequestDetection(t *testing.T) {
 			req:  &UpdateBudgetRequest{ResetDuration: schemas.Ptr("1h")},
 			want: false,
 		},
+		{
+			// Only the window settings: still an edit of the budget that is there. Read as a removal it
+			// would delete that budget, and - on a governed entity - do it without the governance check,
+			// which only runs for a request that leaves a limit behind.
+			name: "reset config only is not removal",
+			req:  &UpdateBudgetRequest{ResetConfig: &configstoreTables.BudgetResetConfig{QuarterStartMonth: 4}},
+			want: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -3001,6 +3677,60 @@ func TestBudgetRemovalRequestDetection(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A deprecated single-budget update merges into the budget already stored, so every field it does not
+// name has to survive - the window settings included. Before, BudgetsFromSingleBudgetUpdate dropped them, which
+// moved a quarterly budget's fiscal start back to the default on any unrelated edit.
+func TestBudgetsFromSingleBudgetUpdateKeepsResetConfig(t *testing.T) {
+	existing := &configstoreTables.TableBudget{
+		ID:            "budget-1",
+		MaxLimit:      100,
+		ResetDuration: "1Q",
+		ResetConfig:   &configstoreTables.BudgetResetConfig{QuarterStartMonth: 2},
+	}
+
+	t.Run("an edit that does not name it keeps the stored value", func(t *testing.T) {
+		got := BudgetsFromSingleBudgetUpdate(&UpdateBudgetRequest{MaxLimit: schemas.Ptr(250.0)}, existing)
+		if got == nil || len(*got) != 1 {
+			t.Fatalf("expected one budget, got %v", got)
+		}
+		budget := (*got)[0]
+		if budget.MaxLimit != 250 || budget.ResetDuration != "1Q" {
+			t.Fatalf("expected the new maximum on the stored window, got %+v", budget)
+		}
+		if budget.ResetConfig == nil || budget.ResetConfig.QuarterStartMonth != 2 {
+			t.Fatalf("expected the stored quarter start to survive, got %+v", budget.ResetConfig)
+		}
+	})
+
+	t.Run("moving off the quarterly window drops the stored quarter start", func(t *testing.T) {
+		got := BudgetsFromSingleBudgetUpdate(&UpdateBudgetRequest{ResetDuration: schemas.Ptr("1M")}, existing)
+		if got == nil || len(*got) != 1 {
+			t.Fatalf("expected one budget, got %v", got)
+		}
+		budget := (*got)[0]
+		if budget.ResetDuration != "1M" || budget.MaxLimit != 100 {
+			t.Fatalf("expected the stored maximum on the new window, got %+v", budget)
+		}
+		if budget.ResetConfig != nil {
+			t.Fatalf("expected no quarter start on a monthly window, got %+v", budget.ResetConfig)
+		}
+	})
+
+	t.Run("an edit that names it applies the requested value", func(t *testing.T) {
+		got := BudgetsFromSingleBudgetUpdate(&UpdateBudgetRequest{ResetConfig: &configstoreTables.BudgetResetConfig{QuarterStartMonth: 4}}, existing)
+		if got == nil || len(*got) != 1 {
+			t.Fatalf("expected one budget, got %v", got)
+		}
+		budget := (*got)[0]
+		if budget.ResetConfig == nil || budget.ResetConfig.QuarterStartMonth != 4 {
+			t.Fatalf("expected the requested quarter start, got %+v", budget.ResetConfig)
+		}
+		if budget.MaxLimit != 100 {
+			t.Fatalf("expected the stored maximum to survive, got %v", budget.MaxLimit)
+		}
+	})
 }
 
 func TestRateLimitRemovalRequestDetection(t *testing.T) {
@@ -3111,7 +3841,7 @@ func TestCollectProviderConfigDeleteIDs(t *testing.T) {
 	}
 }
 
-func TestCoerceLegacyBudget(t *testing.T) {
+func TestBudgetsFromSingleBudgetUpdate(t *testing.T) {
 	existing := &configstoreTables.TableBudget{ID: "bud-1", MaxLimit: 50, ResetDuration: "1d"}
 
 	tests := []struct {
@@ -3170,7 +3900,7 @@ func TestCoerceLegacyBudget(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := coerceLegacyBudget(tt.req, tt.existing)
+			got := BudgetsFromSingleBudgetUpdate(tt.req, tt.existing)
 			if tt.wantNil {
 				if got != nil {
 					t.Fatalf("expected nil, got %+v", got)
@@ -3332,29 +4062,71 @@ func TestUpdateProviderGovernance_BudgetMutualExclusion(t *testing.T) {
 
 func TestValidateRoutingFallbacks(t *testing.T) {
 
+	// Inputs are raw JSON so each case also covers RoutingFallback decoding, which is where the
+	// legacy "provider/model" string is split and an unknown prefix collapses to an empty provider.
 	tests := []struct {
 		name    string
-		fbs     []string
+		fbsJSON string
 		wantErr bool
 	}{
-		{name: "nil", fbs: nil, wantErr: false},
-		{name: "empty", fbs: []string{}, wantErr: false},
-		{name: "provider model", fbs: []string{"openai/gpt-4o"}, wantErr: false},
-		{name: "provider slash incoming model", fbs: []string{"azure/"}, wantErr: false},
-		{name: "bare known provider name rejected", fbs: []string{"openrouter"}, wantErr: true},
-		{name: "bare model rejected", fbs: []string{"gpt-4o"}, wantErr: true},
-		{name: "empty element", fbs: []string{"openai/gpt-4o", ""}, wantErr: true},
-		{name: "huggingface namespace not a provider prefix", fbs: []string{"meta-llama/Llama-3.1-8B"}, wantErr: true},
+		{name: "nil", fbsJSON: `null`, wantErr: false},
+		{name: "empty", fbsJSON: `[]`, wantErr: false},
+		{name: "provider model", fbsJSON: `["openai/gpt-4o"]`, wantErr: false},
+		{name: "provider slash incoming model", fbsJSON: `["azure/"]`, wantErr: false},
+		{name: "bare known provider name rejected", fbsJSON: `["openrouter"]`, wantErr: true},
+		{name: "bare model rejected", fbsJSON: `["gpt-4o"]`, wantErr: true},
+		{name: "empty element", fbsJSON: `["openai/gpt-4o",""]`, wantErr: true},
+		{name: "huggingface namespace not a provider prefix", fbsJSON: `["meta-llama/Llama-3.1-8B"]`, wantErr: true},
+		{name: "object with pinned key", fbsJSON: `[{"provider":"azure","model":"gpt-4o","key_id":"k1"}]`, wantErr: false},
+		{name: "object pinning a key for the incoming model", fbsJSON: `[{"provider":"azure","key_id":"k1"}]`, wantErr: false},
+		{name: "key_id without provider rejected", fbsJSON: `[{"key_id":"k1"}]`, wantErr: true},
+		{name: "provider_key_name rejected over the API", fbsJSON: `[{"provider":"azure","provider_key_name":"prod"}]`, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateRoutingFallbacks(tt.fbs)
+			var fbs []configstoreTables.RoutingFallback
+			if err := json.Unmarshal([]byte(tt.fbsJSON), &fbs); err != nil {
+				t.Fatalf("failed to decode fallbacks: %v", err)
+			}
+			err := validateRoutingFallbacks(fbs)
 			if tt.wantErr && err == nil {
 				t.Fatal("expected error")
 			}
 			if !tt.wantErr && err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
+		})
+	}
+}
+
+// TestValidateRoutingTargetsWeights pins the target weight rule the API, config.schema.json
+// (exclusiveMinimum 0) and the dashboard form all state: every weight is greater than 0 and the
+// weights sum to 1. The API alone used to accept a zero weight, a target that is never drawn.
+func TestValidateRoutingTargetsWeights(t *testing.T) {
+	openai, anthropic := "openai", "anthropic"
+	target := func(provider string, weight float64) RoutingTarget {
+		return RoutingTarget{Provider: &provider, Weight: weight}
+	}
+	tests := []struct {
+		name    string
+		targets []RoutingTarget
+		wantErr string
+	}{
+		{name: "one target at 1", targets: []RoutingTarget{target(openai, 1)}},
+		{name: "two targets summing to 1", targets: []RoutingTarget{target(openai, 0.7), target(anthropic, 0.3)}},
+		{name: "a zero weight beside a full one", targets: []RoutingTarget{target(openai, 1), target(anthropic, 0)}, wantErr: "greater than 0"},
+		{name: "a negative weight", targets: []RoutingTarget{target(openai, 1.5), target(anthropic, -0.5)}, wantErr: "greater than 0"},
+		{name: "weights not summing to 1", targets: []RoutingTarget{target(openai, 0.5)}, wantErr: "sum to 1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateRoutingTargets(tt.targets)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
 }
@@ -3373,10 +4145,12 @@ func newMockCustomerStore() *mockCustomerStore {
 	return &mockCustomerStore{customers: make(map[string]*configstoreTables.TableCustomer)}
 }
 
+// ExecuteTransaction runs fn with a placeholder transaction. The mock's methods ignore it, but a real
+// store never hands fn a nil one, and code that requires a transaction refuses nil.
 func (m *mockCustomerStore) ExecuteTransaction(_ context.Context, fn func(*gorm.DB) error) error {
-	return fn(nil)
+	return fn(&gorm.DB{})
 }
-func (m *mockCustomerStore) GetCustomer(_ context.Context, id string) (*configstoreTables.TableCustomer, error) {
+func (m *mockCustomerStore) GetCustomer(_ context.Context, id string, _ ...*gorm.DB) (*configstoreTables.TableCustomer, error) {
 	c, ok := m.customers[id]
 	if !ok {
 		return nil, configstore.ErrNotFound
@@ -3445,13 +4219,18 @@ type mockCustomerGovernanceManager struct {
 	adoptCalls       int
 }
 
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*mockCustomerGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
+
 func (m *mockCustomerGovernanceManager) AdoptCalendarAlignmentInMemory(_ context.Context, _ BudgetUsageResetOwner, budgetIDs []string, _ []string) error {
 	m.adoptCalls++
 	m.adoptedBudgetIDs = append(m.adoptedBudgetIDs, budgetIDs...)
 	return nil
 }
 
-func (m *mockCustomerGovernanceManager) ReloadCustomer(_ context.Context, _ string) (*configstoreTables.TableCustomer, error) {
+func (m *mockCustomerGovernanceManager) ReloadCustomer(_ context.Context, _ string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
 	return nil, nil
 }
 
@@ -3461,7 +4240,7 @@ func (m *mockCustomerGovernanceManager) ReloadCustomer(_ context.Context, _ stri
 func TestCreateCustomer_CalendarAligned_SnapsBudgetLastReset(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newMockCustomerStore()
-	h := &GovernanceHandler{configStore: store, governanceManager: &mockCustomerGovernanceManager{}}
+	h := &GovernanceHandler{configStore: store, manager: &mockCustomerGovernanceManager{}}
 
 	body, _ := json.Marshal(map[string]any{
 		"name":             "ACME",
@@ -3504,7 +4283,7 @@ func TestCreateCustomer_CalendarAligned_SnapsBudgetLastReset(t *testing.T) {
 func TestCreateCustomer_CalendarAligned_False(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newMockCustomerStore()
-	h := &GovernanceHandler{configStore: store, governanceManager: &mockCustomerGovernanceManager{}}
+	h := &GovernanceHandler{configStore: store, manager: &mockCustomerGovernanceManager{}}
 
 	body, _ := json.Marshal(map[string]any{
 		"name": "Globex",
@@ -3565,7 +4344,7 @@ func TestUpdateCustomer_CalendarAligned_DoesNotTouchBudgets(t *testing.T) {
 		}},
 	}
 	governanceManager := &mockCustomerGovernanceManager{}
-	h := &GovernanceHandler{configStore: store, governanceManager: governanceManager}
+	h := &GovernanceHandler{configStore: store, manager: governanceManager}
 
 	body, _ := json.Marshal(map[string]any{"calendar_aligned": true})
 	ctx := &fasthttp.RequestCtx{}
@@ -3600,6 +4379,44 @@ func TestUpdateCustomer_CalendarAligned_DoesNotTouchBudgets(t *testing.T) {
 	}
 }
 
+// TestUpdateCustomer_LegacyBudgetLeavesTheQuarterBehind pins the deprecated single-budget update that
+// moves a quarterly budget to another window: the stored quarter start does not travel onto a window it
+// is invalid for, so the request succeeds instead of failing validation with a 500.
+func TestUpdateCustomer_LegacyBudgetLeavesTheQuarterBehind(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newMockCustomerStore()
+	store.customers["cust-q"] = &configstoreTables.TableCustomer{
+		ID:   "cust-q",
+		Name: "Quarterly",
+		Budgets: []configstoreTables.TableBudget{{
+			ID:            "bud-q",
+			MaxLimit:      500,
+			ResetDuration: "1Q",
+			ResetConfig:   &configstoreTables.BudgetResetConfig{QuarterStartMonth: 4},
+			LastReset:     time.Now(),
+		}},
+	}
+	h := &GovernanceHandler{configStore: store, manager: &mockCustomerGovernanceManager{}}
+
+	body, _ := json.Marshal(map[string]any{"budget": map[string]any{"reset_duration": "1M"}})
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetBody(body)
+	ctx.SetUserValue("customer_id", "cust-q")
+
+	h.updateCustomer(ctx)
+
+	if ctx.Response.StatusCode() != 200 {
+		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	budgets := store.customers["cust-q"].Budgets
+	if len(budgets) != 1 || budgets[0].ResetDuration != "1M" || budgets[0].MaxLimit != 500 {
+		t.Fatalf("expected the budget moved to 1M with its maximum, got %+v", budgets)
+	}
+	if budgets[0].ResetConfig != nil {
+		t.Fatalf("expected no quarter start on a monthly budget, got %+v", budgets[0].ResetConfig)
+	}
+}
+
 // TestUpdateCustomer_CalendarAligned_NoSnapWhenAlreadyEnabled verifies that if
 // calendar_aligned is already true, no snap/UpdateBudget call occurs on update.
 func TestUpdateCustomer_CalendarAligned_NoSnapWhenAlreadyEnabled(t *testing.T) {
@@ -3628,7 +4445,7 @@ func TestUpdateCustomer_CalendarAligned_NoSnapWhenAlreadyEnabled(t *testing.T) {
 		},
 	}
 	governanceManager := &mockCustomerGovernanceManager{}
-	h := &GovernanceHandler{configStore: store, governanceManager: governanceManager}
+	h := &GovernanceHandler{configStore: store, manager: governanceManager}
 
 	body, _ := json.Marshal(map[string]any{"calendar_aligned": true})
 	ctx := &fasthttp.RequestCtx{}
@@ -3697,6 +4514,55 @@ func TestApplyVKGovernanceFromModelConfigs_PreservesDirectlyAttachedBudget(t *te
 	}
 }
 
+// TestUpdateVirtualKey_AdoptsStandaloneBudgetFromConfigJSON is a regression test for
+// updating the budget of a VK provisioned from config.json. Such a VK carries its
+// budget as a standalone row (TableBudget.VirtualKeyID set, no model config), and the
+// first update adopts that row into a new VK-scoped model config. The adoption only
+// moves the row to its new owner; it must not run TableBudget's BeforeSave hook,
+// which validates a zero-value model and rejects it with
+// "invalid reset duration format: ".
+func TestUpdateVirtualKey_AdoptsStandaloneBudgetFromConfigJSON(t *testing.T) {
+	SetLogger(&mockLogger{})
+	ctx := context.Background()
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
+
+	const vkID = "vk-from-config"
+	active := true
+	vk := &configstoreTables.TableVirtualKey{
+		ID:       vkID,
+		Name:     "svc-from-config",
+		Value:    *schemas.NewSecretVar("sk-bf-config-json-secret"),
+		IsActive: &active,
+	}
+	require.NoError(t, store.CreateVirtualKey(ctx, vk))
+	// The shape config.json provisioning writes: a budget owned directly by the VK.
+	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{
+		ID:            "bud-from-config",
+		MaxLimit:      100,
+		ResetDuration: "1M",
+		VirtualKeyID:  schemas.Ptr(vkID),
+	}))
+
+	updateCtx := newTestRequestCtx(`{"budgets":[{"max_limit":250,"reset_duration":"1M"}]}`)
+	updateCtx.SetUserValue("vk_id", vkID)
+	handler.updateVirtualKey(updateCtx)
+	require.Equal(t, fasthttp.StatusOK, updateCtx.Response.StatusCode(), string(updateCtx.Response.Body()))
+
+	persisted, err := store.GetVirtualKey(ctx, vkID)
+	require.NoError(t, err)
+	assert.Equal(t, "sk-bf-config-json-secret", persisted.Value.GetValue(), "the key value must not change")
+
+	budgets, err := store.GetBudgets(ctx)
+	require.NoError(t, err)
+	var limits []float64
+	for _, budget := range budgets {
+		assert.Nil(t, budget.VirtualKeyID, "no budget is left owned directly by the VK after adoption: %+v", budget)
+		limits = append(limits, budget.MaxLimit)
+	}
+	assert.Equal(t, []float64{250}, limits, "the VK keeps exactly one budget, at the new limit")
+}
+
 // TestApplyVKGovernanceFromModelConfigs_OverlaysModelConfigGovernance verifies the
 // existing overlay path: when a VK-scoped model config owns the governance
 // (TableBudget.ModelConfigID set, not preloaded onto the VK), hydration overlays it.
@@ -3749,8 +4615,8 @@ func TestProviderGovernance_DecodesEncodedProviderName(t *testing.T) {
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	// Seed a custom provider whose name contains a space.
@@ -3799,8 +4665,8 @@ func TestProviderGovernance_UnknownProviderStill404(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	putCtx := newGovernanceProviderNameCtx("Nope%20Missing", `{"budgets":[{"max_limit":10,"reset_duration":"1M"}]}`)
@@ -3843,7 +4709,7 @@ func TestUpdateProviderGovernance_AdoptsReconciledBudgetsNotStaleOnes(t *testing
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &providerGovernanceAdoptionManager{}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 
 	const providerName = "openai"
 	require.NoError(t, store.AddProvider(ctx, schemas.ModelProvider(providerName), configstore.ProviderConfig{}))
@@ -3892,8 +4758,8 @@ func TestProviderGovernance_MalformedEncodingReturns400(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	const malformedName = "OpenRouter%2"
@@ -3930,8 +4796,8 @@ func TestTeam_DecodesEncodedTeamID(t *testing.T) {
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	cases := []struct {
@@ -4010,8 +4876,8 @@ func TestTeam_MalformedEncodingReturns400(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	const malformedID = "Team%2"
@@ -4243,4 +5109,2128 @@ func TestBudgetLastResetUsesBudgetQuarterStart(t *testing.T) {
 	// A nil budget must not panic; callers reach this on the non-aligned path.
 	assert.False(t, budgetLastReset(false, nil).IsZero())
 	assert.False(t, budgetLastReset(true, nil).IsZero())
+}
+
+// TestApplyBusinessUnits covers the hook that names each virtual key's owning business unit on
+// the read responses, the counterpart of the preloaded Team and Customer relations.
+func TestApplyBusinessUnits(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	newVKs := func() []*configstoreTables.TableVirtualKey {
+		return []*configstoreTables.TableVirtualKey{
+			{ID: "vk-1", BusinessUnitID: new("bu-1")},
+			{ID: "vk-2", BusinessUnitID: new("bu-1")},
+			{ID: "vk-3", BusinessUnitID: new("bu-2")},
+			{ID: "vk-4"},
+		}
+	}
+
+	t.Run("names owners in one call over the distinct business units", func(t *testing.T) {
+		var gotIDs [][]string
+		h := &GovernanceHandler{
+			virtualKeyBusinessUnitResolver: func(_ context.Context, ids []string) (map[string]*configstoreTables.VirtualKeyBusinessUnit, error) {
+				gotIDs = append(gotIDs, ids)
+				return map[string]*configstoreTables.VirtualKeyBusinessUnit{"bu-1": {ID: "bu-1", Name: "Payments"}}, nil
+			},
+		}
+		vks := newVKs()
+		h.applyBusinessUnits(context.Background(), vks)
+
+		if len(gotIDs) != 1 || len(gotIDs[0]) != 2 || gotIDs[0][0] != "bu-1" || gotIDs[0][1] != "bu-2" {
+			t.Fatalf("expected one call with the distinct business units, got %#v", gotIDs)
+		}
+		for _, vk := range vks[:2] {
+			if vk.BusinessUnit == nil || vk.BusinessUnit.Name != "Payments" {
+				t.Fatalf("expected %s to name its business unit, got %#v", vk.ID, vk.BusinessUnit)
+			}
+		}
+		if vks[2].BusinessUnit != nil || vks[3].BusinessUnit != nil {
+			t.Fatalf("expected unknown and unowned keys to carry no business unit, got %#v / %#v", vks[2].BusinessUnit, vks[3].BusinessUnit)
+		}
+	})
+
+	t.Run("no-ops without a resolver or when the resolver fails", func(t *testing.T) {
+		failing := &GovernanceHandler{
+			virtualKeyBusinessUnitResolver: func(_ context.Context, _ []string) (map[string]*configstoreTables.VirtualKeyBusinessUnit, error) {
+				return nil, errors.New("boom")
+			},
+		}
+		for _, h := range []*GovernanceHandler{{}, failing} {
+			vks := newVKs()
+			h.applyBusinessUnits(context.Background(), vks)
+			for _, vk := range vks {
+				if vk.BusinessUnit != nil {
+					t.Fatalf("expected no business unit, got %#v", vk.BusinessUnit)
+				}
+			}
+		}
+	})
+}
+
+// TestApplyAssignees covers the hook that puts each virtual key's assigned user on
+// the read responses. Before it existed the assignee was only reachable through a
+// per-key endpoint, so the CSV export - which cannot issue one request per row -
+// left the "Assigned To" column blank for every user-assigned key.
+func TestApplyAssignees(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	newVKs := func() []*configstoreTables.TableVirtualKey {
+		return []*configstoreTables.TableVirtualKey{
+			{ID: "vk-1", Name: "One"},
+			{ID: "vk-2", Name: "Two"},
+		}
+	}
+
+	t.Run("fills in assignees in one batched call", func(t *testing.T) {
+		var gotIDs [][]string
+		h := &GovernanceHandler{
+			virtualKeyAssigneeResolver: func(_ context.Context, vkIDs []string) (map[string]*configstoreTables.AssignedUser, error) {
+				gotIDs = append(gotIDs, vkIDs)
+				return map[string]*configstoreTables.AssignedUser{
+					"vk-1": {ID: "user-1", Name: "Ada", Email: "ada@example.com"},
+				}, nil
+			},
+		}
+		vks := newVKs()
+		h.applyAssignees(context.Background(), vks)
+
+		// One call for the whole page, not one per key.
+		if len(gotIDs) != 1 {
+			t.Fatalf("expected a single resolver call, got %d", len(gotIDs))
+		}
+		if len(gotIDs[0]) != 2 || gotIDs[0][0] != "vk-1" || gotIDs[0][1] != "vk-2" {
+			t.Fatalf("expected both VK ids in one call, got %#v", gotIDs[0])
+		}
+		if vks[0].AssignedUser == nil || vks[0].AssignedUser.Email != "ada@example.com" {
+			t.Fatalf("expected vk-1 to carry its assignee, got %#v", vks[0].AssignedUser)
+		}
+		// A key the resolver did not mention is unassigned, not stale.
+		if vks[1].AssignedUser != nil {
+			t.Fatalf("expected vk-2 to have no assignee, got %#v", vks[1].AssignedUser)
+		}
+		// Both keys carry a settled answer, so both serialize assigned_user.
+		for _, vk := range vks {
+			if !vk.AssigneeResolved {
+				t.Fatalf("expected %s to be marked resolved after a successful lookup", vk.ID)
+			}
+		}
+	})
+
+	t.Run("no-ops without a resolver", func(t *testing.T) {
+		h := &GovernanceHandler{}
+		vks := newVKs()
+		h.applyAssignees(context.Background(), vks)
+		for _, vk := range vks {
+			if vk.AssignedUser != nil {
+				t.Fatalf("expected no assignee in OSS, got %#v", vk.AssignedUser)
+			}
+			// OSS has no VK-user link at all, so "nobody is assigned" is a settled
+			// answer, not an unknown one: the UI must not refetch what cannot exist.
+			if !vk.AssigneeResolved {
+				t.Fatalf("expected %s to be marked resolved in OSS", vk.ID)
+			}
+		}
+	})
+
+	t.Run("degrades to no assignee when the resolver fails", func(t *testing.T) {
+		h := &GovernanceHandler{
+			virtualKeyAssigneeResolver: func(_ context.Context, _ []string) (map[string]*configstoreTables.AssignedUser, error) {
+				return nil, errors.New("boom")
+			},
+		}
+		vks := newVKs()
+		h.applyAssignees(context.Background(), vks)
+		// One degraded column beats a failed page.
+		for _, vk := range vks {
+			if vk.AssignedUser != nil {
+				t.Fatalf("expected no assignee after a resolver error, got %#v", vk.AssignedUser)
+			}
+			// But the column degrades to "unknown", not to "unassigned": leaving these
+			// marked resolved would serialize null and make the UI show "-" for a key
+			// that does have an assignee, instead of falling back to a per-key lookup.
+			if vk.AssigneeResolved {
+				t.Fatalf("expected %s to stay unresolved after a resolver error", vk.ID)
+			}
+		}
+	})
+
+	t.Run("skips the resolver for an empty page", func(t *testing.T) {
+		called := false
+		h := &GovernanceHandler{
+			virtualKeyAssigneeResolver: func(_ context.Context, _ []string) (map[string]*configstoreTables.AssignedUser, error) {
+				called = true
+				return nil, nil
+			},
+		}
+		h.applyAssignees(context.Background(), nil)
+		if called {
+			t.Fatal("expected no resolver call for an empty page")
+		}
+	})
+}
+
+// TestUpdateVirtualKey_PutWithoutKeyIDsPreservesKeyAssociations is the regression
+// for the GET -> edit -> PUT round-trip dropping key associations: the GET
+// response carries allow_all_keys/keys but not key_ids, so a client that echoes
+// the config back with only another field changed silently flips AllowAllKeys to
+// false and detaches every key (issue #7347). An omitted key_ids must leave the
+// existing associations untouched; only an explicit list (including []) changes
+// them.
+func TestUpdateVirtualKey_PutWithoutKeyIDsPreservesKeyAssociations(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	manager := &budgetOverrideTestGovernanceManager{store: store}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
+	ctx := context.Background()
+
+	const providerName = "openai"
+	require.NoError(t, store.AddProvider(ctx, schemas.ModelProvider(providerName), configstore.ProviderConfig{}))
+
+	// Seed one provider key so the explicit-list case has something to attach.
+	require.NoError(t, store.CreateProviderKey(ctx, schemas.ModelProvider(providerName), schemas.Key{
+		ID:    "key-a",
+		Name:  "key-a",
+		Value: *schemas.NewSecretVar("sk-test-a"),
+	}))
+
+	newVK := func(t *testing.T, id string, allowAll bool, keys []configstoreTables.TableKey) *configstoreTables.TableVirtualKey {
+		t.Helper()
+		active := true
+		vk := &configstoreTables.TableVirtualKey{
+			ID:       id,
+			Name:     id,
+			Value:    *schemas.NewSecretVar("sk-bf-" + id),
+			IsActive: &active,
+		}
+		require.NoError(t, store.CreateVirtualKey(ctx, vk))
+		pc := &configstoreTables.TableVirtualKeyProviderConfig{
+			VirtualKeyID:  vk.ID,
+			Provider:      providerName,
+			AllowedModels: schemas.WhiteList{"*"},
+			AllowAllKeys:  allowAll,
+			Keys:          keys,
+		}
+		require.NoError(t, store.CreateVirtualKeyProviderConfig(ctx, pc))
+		return vk
+	}
+
+	putVK := func(t *testing.T, vkID, body string) *fasthttp.RequestCtx {
+		t.Helper()
+		putCtx := newTestRequestCtx(body)
+		putCtx.SetUserValue("vk_id", vkID)
+		handler.updateVirtualKey(putCtx)
+		require.Equal(t, fasthttp.StatusOK, putCtx.Response.StatusCode(), "PUT body=%s resp=%s", body, putCtx.Response.Body())
+		return putCtx
+	}
+
+	providerConfigOf := func(t *testing.T, vkID string) *configstoreTables.TableVirtualKeyProviderConfig {
+		t.Helper()
+		vk, err := store.GetVirtualKey(ctx, vkID)
+		require.NoError(t, err)
+		require.Len(t, vk.ProviderConfigs, 1)
+		return &vk.ProviderConfigs[0]
+	}
+
+	// Case 1: allow_all_keys=true survives a PUT that omits key_ids entirely.
+	vk1 := newVK(t, "vk-roundtrip-allowall", true, nil)
+	pc1 := providerConfigOf(t, vk1.ID)
+	putVK(t, vk1.ID, fmt.Sprintf(
+		`{"description":"edited via GET->PUT","is_active":true,"provider_configs":[{"id":%d,"provider":"%s","allowed_models":["*"]}]}`,
+		pc1.ID, providerName))
+	got := providerConfigOf(t, vk1.ID)
+	require.True(t, got.AllowAllKeys, "omitted key_ids wiped allow_all_keys")
+
+	// Case 2: explicit key list survives a PUT that omits key_ids.
+	keys, err := store.GetKeysByIDs(ctx, []string{"key-a"})
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	vk2 := newVK(t, "vk-roundtrip-keys", false, keys)
+	pc2 := providerConfigOf(t, vk2.ID)
+	putVK(t, vk2.ID, fmt.Sprintf(
+		`{"description":"edited via GET->PUT","is_active":true,"provider_configs":[{"id":%d,"provider":"%s","allowed_models":["*"]}]}`,
+		pc2.ID, providerName))
+	got2 := providerConfigOf(t, vk2.ID)
+	require.False(t, got2.AllowAllKeys)
+	require.Len(t, got2.Keys, 1, "omitted key_ids detached the existing key")
+	require.Equal(t, "key-a", got2.Keys[0].KeyID)
+
+	// Case 3: an explicit key_ids list still replaces the associations, and an
+	// explicit empty list still clears them - omitted is not the same as empty.
+	putVK(t, vk1.ID, fmt.Sprintf(
+		`{"is_active":true,"provider_configs":[{"id":%d,"provider":"%s","allowed_models":["*"],"key_ids":[]}]}`,
+		pc1.ID, providerName))
+	got3 := providerConfigOf(t, vk1.ID)
+	require.False(t, got3.AllowAllKeys, "explicit empty key_ids must still deny-all")
+	require.Empty(t, got3.Keys)
+
+	putVK(t, vk1.ID, fmt.Sprintf(
+		`{"is_active":true,"provider_configs":[{"id":%d,"provider":"%s","allowed_models":["*"],"key_ids":["key-a"]}]}`,
+		pc1.ID, providerName))
+	got4 := providerConfigOf(t, vk1.ID)
+	require.False(t, got4.AllowAllKeys)
+	require.Len(t, got4.Keys, 1)
+	require.Equal(t, "key-a", got4.Keys[0].KeyID)
+}
+
+// TestVirtualKeyProviderConfigWeight_RejectsNegative pins that no virtual key write path stores a
+// negative provider-config weight. Load balancing draws a provider by its share of the summed
+// weights, and a negative weight pulls the sum below the draw, so the pick fell through to the
+// first configured provider whatever the weights said. A null weight opts the provider out of load
+// balancing and zero is a weight that is never drawn; both stay accepted.
+func TestVirtualKeyProviderConfigWeight_RejectsNegative(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
+	ctx := context.Background()
+	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
+	require.NoError(t, store.AddProvider(ctx, schemas.Anthropic, configstore.ProviderConfig{}))
+
+	create := func(t *testing.T, name, weight string) *fasthttp.RequestCtx {
+		t.Helper()
+		c := newTestRequestCtx(fmt.Sprintf(`{"name":%q,"provider_configs":[{"provider":"openai","allowed_models":["*"],"weight":%s}]}`, name, weight))
+		handler.createVirtualKey(c)
+		return c
+	}
+	for _, tc := range []struct {
+		weight     string
+		wantStatus int
+	}{
+		{"-1", fasthttp.StatusBadRequest},
+		{"0", fasthttp.StatusOK},
+		{"0.5", fasthttp.StatusOK},
+		{"null", fasthttp.StatusOK},
+	} {
+		c := create(t, "vk-weight-"+tc.weight, tc.weight)
+		require.Equal(t, tc.wantStatus, c.Response.StatusCode(), "create with weight %s: resp=%s", tc.weight, c.Response.Body())
+		if tc.wantStatus == fasthttp.StatusBadRequest {
+			require.Contains(t, string(c.Response.Body()), "weight", "the error must name the weight")
+		}
+	}
+
+	c := create(t, "vk-weight-update", "1")
+	require.Equal(t, fasthttp.StatusOK, c.Response.StatusCode(), "create resp=%s", c.Response.Body())
+	var created struct {
+		VirtualKey struct {
+			ID              string `json:"id"`
+			ProviderConfigs []struct {
+				ID uint `json:"id"`
+			} `json:"provider_configs"`
+		} `json:"virtual_key"`
+	}
+	require.NoError(t, json.Unmarshal(c.Response.Body(), &created))
+	require.Len(t, created.VirtualKey.ProviderConfigs, 1)
+	pcID := created.VirtualKey.ProviderConfigs[0].ID
+
+	for name, body := range map[string]string{
+		"an existing config to a negative weight": fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"weight":-0.5}]}`, pcID),
+		"a new config with a negative weight":     fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"weight":1},{"provider":"anthropic","allowed_models":["*"],"weight":-1}]}`, pcID),
+	} {
+		put := newTestRequestCtx(body)
+		put.SetUserValue("vk_id", created.VirtualKey.ID)
+		handler.updateVirtualKey(put)
+		require.Equal(t, fasthttp.StatusBadRequest, put.Response.StatusCode(), "update %s: resp=%s", name, put.Response.Body())
+		require.Contains(t, string(put.Response.Body()), "weight", "update %s: the error must name the weight", name)
+	}
+
+	stored, err := store.GetVirtualKey(ctx, created.VirtualKey.ID)
+	require.NoError(t, err)
+	require.Len(t, stored.ProviderConfigs, 1, "a rejected update must not add a provider config")
+	require.NotNil(t, stored.ProviderConfigs[0].Weight)
+	require.Equal(t, 1.0, *stored.ProviderConfigs[0].Weight, "a rejected update must not change the stored weight")
+}
+
+// expiryCleanupTestStore backs the cleanup job tests with in-memory keys and
+// records which ones were deleted.
+type expiryCleanupTestStore struct {
+	configstore.ConfigStore
+	keys    map[string]*configstoreTables.TableVirtualKey
+	listErr error
+	// scanOverride, when set, replaces the scan result so a test can present a
+	// stale candidate list.
+	scanOverride []configstoreTables.TableVirtualKey
+	// staleReads, when set, is what GetVirtualKey returns for an id: the row as it was
+	// before an update committed, while keys holds the committed state.
+	staleReads map[string]*configstoreTables.TableVirtualKey
+	deleted    []string
+	inFlight   *configstoreTables.TableSidekiqJob
+}
+
+func (s *expiryCleanupTestStore) ListExpiredVirtualKeysForDeletion(_ context.Context, now time.Time, includeUnset bool) ([]configstoreTables.TableVirtualKey, error) {
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	if s.scanOverride != nil {
+		return s.scanOverride, nil
+	}
+	var out []configstoreTables.TableVirtualKey
+	for _, vk := range s.keys {
+		if !vk.IsExpiredAt(now) {
+			continue
+		}
+		if vk.DeletesAfterExpire(includeUnset) {
+			out = append(out, configstoreTables.TableVirtualKey{ID: vk.ID, Name: vk.Name, ExpiresAt: vk.ExpiresAt, DeleteAfterExpire: vk.DeleteAfterExpire})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (s *expiryCleanupTestStore) GetVirtualKey(_ context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+	if stale, ok := s.staleReads[id]; ok {
+		copied := *stale
+		return &copied, nil
+	}
+	vk, ok := s.keys[id]
+	if !ok {
+		return nil, configstore.ErrNotFound
+	}
+	copied := *vk
+	return &copied, nil
+}
+
+// DeleteVirtualKey deletes the key and records it.
+func (s *expiryCleanupTestStore) DeleteVirtualKey(_ context.Context, id string, _ ...*gorm.DB) error {
+	if _, ok := s.keys[id]; !ok {
+		return configstore.ErrNotFound
+	}
+	delete(s.keys, id)
+	s.deleted = append(s.deleted, id)
+	return nil
+}
+
+// DeleteExpiredVirtualKey deletes and records the key when it is expired and eligible, and returns a
+// nil row otherwise.
+func (s *expiryCleanupTestStore) DeleteExpiredVirtualKey(_ context.Context, id string, now time.Time, includeUnset bool) (*configstoreTables.TableVirtualKey, error) {
+	vk, ok := s.keys[id]
+	if !ok {
+		return nil, configstore.ErrNotFound
+	}
+	if !vk.IsExpiredAt(now) || !vk.DeletesAfterExpire(includeUnset) {
+		return nil, nil
+	}
+	delete(s.keys, id)
+	s.deleted = append(s.deleted, id)
+	copied := *vk
+	return &copied, nil
+}
+
+func (s *expiryCleanupTestStore) GetInFlightSidekiqJobByKind(_ context.Context, _ string) (*configstoreTables.TableSidekiqJob, error) {
+	return s.inFlight, nil
+}
+
+// expiryCleanupTestManager records in-memory removals.
+type expiryCleanupTestManager struct {
+	GovernanceManager
+	removed []string
+}
+
+// RemoveVirtualKey records the removed key.
+func (m *expiryCleanupTestManager) RemoveVirtualKey(_ context.Context, id string) error {
+	m.removed = append(m.removed, id)
+	return nil
+}
+
+func newExpiryCleanupHandler(t testing.TB, now time.Time, keys ...*configstoreTables.TableVirtualKey) (*GovernanceHandler, *expiryCleanupTestStore, *expiryCleanupTestManager, *[]schemas.NotificationInput) {
+	store := &expiryCleanupTestStore{keys: map[string]*configstoreTables.TableVirtualKey{}}
+	for _, vk := range keys {
+		store.keys[vk.ID] = vk
+	}
+	manager := &expiryCleanupTestManager{}
+	published := &[]schemas.NotificationInput{}
+	h := &GovernanceHandler{
+		configStore: store,
+		manager:     manager,
+		live:        livestoretest.Loaded(t),
+		now:         func() time.Time { return now },
+		notify: func(_ context.Context, input schemas.NotificationInput) (*schemas.Notification, error) {
+			*published = append(*published, input)
+			return &schemas.Notification{}, nil
+		},
+	}
+	return h, store, manager, published
+}
+
+func TestVKExpiryCleanupJobID_OnePerUTCDay(t *testing.T) {
+	morning := time.Date(2026, 9, 24, 1, 0, 0, 0, time.UTC)
+	evening := time.Date(2026, 9, 24, 23, 59, 0, 0, time.UTC)
+	nextDay := time.Date(2026, 9, 25, 0, 0, 0, 0, time.UTC)
+	assert.Equal(t, vkExpiryCleanupJobID(morning), vkExpiryCleanupJobID(evening))
+	assert.NotEqual(t, vkExpiryCleanupJobID(morning), vkExpiryCleanupJobID(nextDay))
+	// Local zones must not shift the bucket.
+	ist := time.FixedZone("IST", 5*3600+1800)
+	assert.Equal(t, vkExpiryCleanupJobID(morning), vkExpiryCleanupJobID(morning.In(ist)))
+}
+
+func TestRunVKExpiryCleanupJob_DeletesFlaggedExpiredKeysAndNotifiesOnce(t *testing.T) {
+	SetLogger(&mockLogger{})
+	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+	inactive := false
+	h, store, manager, published := newExpiryCleanupHandler(t, now,
+		&configstoreTables.TableVirtualKey{ID: "vk-a", Name: "alpha", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
+		&configstoreTables.TableVirtualKey{ID: "vk-b", Name: "beta", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true), IsActive: &inactive},
+		&configstoreTables.TableVirtualKey{ID: "vk-c", Name: "gamma", ExpiresAt: &past},
+		&configstoreTables.TableVirtualKey{ID: "vk-d", Name: "delta", ExpiresAt: &future, DeleteAfterExpire: schemas.Ptr(true)},
+	)
+
+	var checkpoints []string
+	meta, err := h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{Metadata: "{}"}, func(m string) error {
+		checkpoints = append(checkpoints, m)
+		return nil
+	})
+	require.NoError(t, err)
+
+	assert.ElementsMatch(t, []string{"vk-a", "vk-b"}, store.deleted)
+	assert.ElementsMatch(t, []string{"vk-a", "vk-b"}, manager.removed)
+	assert.Len(t, checkpoints, 2, "one checkpoint per handled key")
+
+	var final vkExpiryCleanupMeta
+	require.NoError(t, json.Unmarshal([]byte(meta), &final))
+	assert.ElementsMatch(t, []string{"alpha", "beta"}, final.Deleted)
+	assert.Empty(t, final.Failed)
+	assert.ElementsMatch(t, []string{"vk-a", "vk-b"}, final.HandledIDs)
+
+	require.Len(t, *published, 1)
+	n := (*published)[0]
+	assert.Equal(t, schemas.NotificationSeveritySuccess, n.Severity)
+	assert.Equal(t, schemas.NotificationAudienceAll, n.Audience)
+	assert.Equal(t, "Expired virtual keys deleted", n.Title)
+	assert.Equal(t, "Deleted 2 expired virtual keys.", n.Message)
+	assert.Equal(t, vkExpiryCleanupActionPath, n.ActionPath)
+	assert.NotEmpty(t, n.ActionLabel)
+}
+
+func TestRunVKExpiryCleanupJob_NothingToDeleteStaysSilent(t *testing.T) {
+	SetLogger(&mockLogger{})
+	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	h, store, manager, published := newExpiryCleanupHandler(t, now,
+		&configstoreTables.TableVirtualKey{ID: "vk-unflagged", Name: "unflagged", ExpiresAt: &past},
+	)
+
+	_, err := h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{}, func(string) error { return nil })
+	require.NoError(t, err)
+	assert.Empty(t, store.deleted)
+	assert.Empty(t, manager.removed)
+	assert.Empty(t, *published, "no notification when nothing was deleted")
+}
+
+func TestRunVKExpiryCleanupJob_SkipsKeysChangedSinceScan(t *testing.T) {
+	SetLogger(&mockLogger{})
+	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+	h, store, manager, published := newExpiryCleanupHandler(t, now,
+		&configstoreTables.TableVirtualKey{ID: "vk-extended", Name: "extended", ExpiresAt: &future, DeleteAfterExpire: schemas.Ptr(true)},
+		&configstoreTables.TableVirtualKey{ID: "vk-unflagged", Name: "unflagged", ExpiresAt: &past},
+	)
+	// The scan ran before the user extended one key and cleared the other's flag.
+	store.scanOverride = []configstoreTables.TableVirtualKey{
+		{ID: "vk-extended", Name: "extended", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
+		{ID: "vk-unflagged", Name: "unflagged", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
+		{ID: "vk-gone", Name: "gone", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
+	}
+
+	_, err := h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{}, func(string) error { return nil })
+	require.NoError(t, err)
+	assert.Empty(t, store.deleted)
+	assert.Empty(t, manager.removed)
+	assert.Empty(t, *published)
+}
+
+func TestRunVKExpiryCleanupJob_UpdateCommittedAfterRecheckKeepsKey(t *testing.T) {
+	SetLogger(&mockLogger{})
+	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	// The operator cleared the flag; the commit landed after the job's own read.
+	h, store, manager, published := newExpiryCleanupHandler(t, now,
+		&configstoreTables.TableVirtualKey{ID: "vk-kept", Name: "kept", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(false)},
+	)
+	store.scanOverride = []configstoreTables.TableVirtualKey{
+		{ID: "vk-kept", Name: "kept", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
+	}
+	store.staleReads = map[string]*configstoreTables.TableVirtualKey{
+		"vk-kept": {ID: "vk-kept", Name: "kept", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
+	}
+
+	meta, err := h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{}, func(string) error { return nil })
+	require.NoError(t, err)
+	assert.Empty(t, store.deleted, "eligibility must be decided under the delete's row lock")
+	assert.Empty(t, manager.removed)
+	assert.Empty(t, *published)
+	var final vkExpiryCleanupMeta
+	require.NoError(t, json.Unmarshal([]byte(meta), &final))
+	assert.Empty(t, final.Deleted)
+}
+
+func TestRunVKExpiryCleanupJob_CheckpointErrorFailsJobWithProgress(t *testing.T) {
+	SetLogger(&mockLogger{})
+	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	h, store, _, published := newExpiryCleanupHandler(t, now,
+		&configstoreTables.TableVirtualKey{ID: "vk-a", Name: "alpha", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
+		&configstoreTables.TableVirtualKey{ID: "vk-b", Name: "beta", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
+	)
+	checkpointErr := errors.New("lost ownership")
+
+	meta, err := h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{}, func(string) error { return checkpointErr })
+	require.ErrorIs(t, err, checkpointErr, "a failed checkpoint must fail the job so sidekiq persists the metadata")
+	assert.Equal(t, []string{"vk-a"}, store.deleted, "no further keys after a failed checkpoint")
+	assert.Empty(t, *published)
+	// The returned metadata carries the deletion the checkpoint failed to persist.
+	var final vkExpiryCleanupMeta
+	require.NoError(t, json.Unmarshal([]byte(meta), &final))
+	assert.Equal(t, []string{"alpha"}, final.Deleted)
+	assert.Equal(t, []string{"vk-a"}, final.HandledIDs)
+}
+
+func TestRunVKExpiryCleanupJob_ResumesWithoutRepeatingHandledKeys(t *testing.T) {
+	SetLogger(&mockLogger{})
+	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	h, store, manager, published := newExpiryCleanupHandler(t, now,
+		&configstoreTables.TableVirtualKey{ID: "vk-done", Name: "done", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
+		&configstoreTables.TableVirtualKey{ID: "vk-todo", Name: "todo", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
+	)
+	// A re-claimed job carries the cursor from the crashed attempt.
+	resume := vkExpiryCleanupMeta{Deleted: []string{"done"}, HandledIDs: []string{"vk-done"}}
+	metaJSON, err := json.Marshal(resume)
+	require.NoError(t, err)
+
+	meta, err := h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{Metadata: string(metaJSON)}, func(string) error { return nil })
+	require.NoError(t, err)
+	assert.Equal(t, []string{"vk-todo"}, store.deleted, "already handled key must not be deleted again")
+	assert.Equal(t, []string{"vk-todo"}, manager.removed)
+
+	var final vkExpiryCleanupMeta
+	require.NoError(t, json.Unmarshal([]byte(meta), &final))
+	assert.Equal(t, []string{"done", "todo"}, final.Deleted)
+	require.Len(t, *published, 1)
+	assert.Contains(t, (*published)[0].Message, "Deleted 2 expired virtual keys")
+}
+
+func TestRunVKExpiryCleanupJob_ListErrorFailsJob(t *testing.T) {
+	SetLogger(&mockLogger{})
+	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
+	h, store, _, published := newExpiryCleanupHandler(t, now)
+	store.listErr = errors.New("db down")
+
+	_, err := h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{}, func(string) error { return nil })
+	require.Error(t, err)
+	assert.Empty(t, *published)
+}
+
+func TestVKExpiryCleanupNotification_CountsOnly(t *testing.T) {
+	n := vkExpiryCleanupNotification(vkExpiryCleanupMeta{Deleted: []string{"alpha"}, Failed: []string{"stuck", "jammed"}})
+	assert.Equal(t, schemas.NotificationSeverityWarning, n.Severity)
+	assert.Equal(t, "Deleted 1 expired virtual key. 2 could not be deleted.", n.Message)
+}
+
+func TestVirtualKeyDeleteAfterExpire_APIValidation(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	manager := &budgetOverrideTestGovernanceManager{store: store}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
+	ctx := context.Background()
+
+	// Create: the flag without an expiry is rejected.
+	postCtx := newTestRequestCtx(`{"name":"no-expiry","delete_after_expire":true}`)
+	handler.createVirtualKey(postCtx)
+	require.Equal(t, fasthttp.StatusBadRequest, postCtx.Response.StatusCode(), "body=%s", postCtx.Response.Body())
+	assert.Contains(t, string(postCtx.Response.Body()), "delete_after_expire requires expires_at")
+
+	// Create: the flag with an expiry is persisted.
+	future := time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339)
+	postCtx = newTestRequestCtx(fmt.Sprintf(`{"name":"with-expiry","expires_at":%q,"delete_after_expire":true}`, future))
+	handler.createVirtualKey(postCtx)
+	require.Equal(t, fasthttp.StatusOK, postCtx.Response.StatusCode(), "body=%s", postCtx.Response.Body())
+	var created struct {
+		VirtualKey configstoreTables.TableVirtualKey `json:"virtual_key"`
+	}
+	require.NoError(t, json.Unmarshal(postCtx.Response.Body(), &created))
+	require.NotEmpty(t, created.VirtualKey.ID)
+	stored, err := store.GetVirtualKey(ctx, created.VirtualKey.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored.DeleteAfterExpire)
+	assert.True(t, *stored.DeleteAfterExpire)
+
+	// Update: clearing the expiry resets the flag to inherit.
+	putCtx := newTestRequestCtx(`{"expires_at":""}`)
+	putCtx.SetUserValue("vk_id", stored.ID)
+	handler.updateVirtualKey(putCtx)
+	require.Equal(t, fasthttp.StatusOK, putCtx.Response.StatusCode(), "body=%s", putCtx.Response.Body())
+	stored, err = store.GetVirtualKey(ctx, stored.ID)
+	require.NoError(t, err)
+	assert.Nil(t, stored.ExpiresAt)
+	assert.Nil(t, stored.DeleteAfterExpire)
+
+	// Update: setting the flag on a key without an expiry is rejected, false included.
+	for _, body := range []string{`{"delete_after_expire":true}`, `{"delete_after_expire":false}`} {
+		putCtx = newTestRequestCtx(body)
+		putCtx.SetUserValue("vk_id", stored.ID)
+		handler.updateVirtualKey(putCtx)
+		require.Equal(t, fasthttp.StatusBadRequest, putCtx.Response.StatusCode(), "body=%s", putCtx.Response.Body())
+	}
+
+	// Update: setting expiry and an explicit false together works and is stored as false.
+	putCtx = newTestRequestCtx(fmt.Sprintf(`{"expires_at":%q,"delete_after_expire":false}`, future))
+	putCtx.SetUserValue("vk_id", stored.ID)
+	handler.updateVirtualKey(putCtx)
+	require.Equal(t, fasthttp.StatusOK, putCtx.Response.StatusCode(), "body=%s", putCtx.Response.Body())
+	stored, err = store.GetVirtualKey(ctx, stored.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored.DeleteAfterExpire)
+	assert.False(t, *stored.DeleteAfterExpire)
+
+	// Update: null clears the override back to inherit while keeping the expiry.
+	putCtx = newTestRequestCtx(`{"delete_after_expire":null}`)
+	putCtx.SetUserValue("vk_id", stored.ID)
+	handler.updateVirtualKey(putCtx)
+	require.Equal(t, fasthttp.StatusOK, putCtx.Response.StatusCode(), "body=%s", putCtx.Response.Body())
+	stored, err = store.GetVirtualKey(ctx, stored.ID)
+	require.NoError(t, err)
+	assert.NotNil(t, stored.ExpiresAt)
+	assert.Nil(t, stored.DeleteAfterExpire)
+
+	// Update: omitting the field leaves an explicit value alone.
+	putCtx = newTestRequestCtx(`{"delete_after_expire":true}`)
+	putCtx.SetUserValue("vk_id", stored.ID)
+	handler.updateVirtualKey(putCtx)
+	require.Equal(t, fasthttp.StatusOK, putCtx.Response.StatusCode(), "body=%s", putCtx.Response.Body())
+	putCtx = newTestRequestCtx(`{"description":"touched"}`)
+	putCtx.SetUserValue("vk_id", stored.ID)
+	handler.updateVirtualKey(putCtx)
+	require.Equal(t, fasthttp.StatusOK, putCtx.Response.StatusCode(), "body=%s", putCtx.Response.Body())
+	stored, err = store.GetVirtualKey(ctx, stored.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored.DeleteAfterExpire)
+	assert.True(t, *stored.DeleteAfterExpire)
+
+	// Create: omitting the flag stores nil, which inherits the client default.
+	postCtx = newTestRequestCtx(fmt.Sprintf(`{"name":"inherits","expires_at":%q}`, future))
+	handler.createVirtualKey(postCtx)
+	require.Equal(t, fasthttp.StatusOK, postCtx.Response.StatusCode(), "body=%s", postCtx.Response.Body())
+	require.NoError(t, json.Unmarshal(postCtx.Response.Body(), &created))
+	stored, err = store.GetVirtualKey(ctx, created.VirtualKey.ID)
+	require.NoError(t, err)
+	assert.Nil(t, stored.DeleteAfterExpire)
+}
+
+func TestRunVKExpiryCleanupJob_ClientDefaultAppliesToUnsetKeys(t *testing.T) {
+	SetLogger(&mockLogger{})
+	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	keys := func() []*configstoreTables.TableVirtualKey {
+		return []*configstoreTables.TableVirtualKey{
+			{ID: "vk-unset", Name: "unset", ExpiresAt: &past},
+			{ID: "vk-opt-out", Name: "opt out", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(false)},
+			{ID: "vk-opt-in", Name: "opt in", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
+			{ID: "vk-unset-future", Name: "unset future", ExpiresAt: schemas.Ptr(now.Add(time.Hour))},
+		}
+	}
+
+	// Client default on: unset keys go, explicit false stays.
+	h, store, manager, published := newExpiryCleanupHandler(t, now, keys()...)
+	h.live = livestoretest.WithClientSettings(t, configstore.ClientConfig{DeleteExpiredVirtualKeys: true})
+	_, err := h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{}, func(string) error { return nil })
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"vk-unset", "vk-opt-in"}, store.deleted)
+	assert.ElementsMatch(t, []string{"vk-unset", "vk-opt-in"}, manager.removed)
+	require.Len(t, *published, 1)
+
+	// Client default off: only explicit true goes.
+	h, store, manager, published = newExpiryCleanupHandler(t, now, keys()...)
+	_, err = h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{}, func(string) error { return nil })
+	require.NoError(t, err)
+	assert.Equal(t, []string{"vk-opt-in"}, store.deleted)
+	assert.Equal(t, []string{"vk-opt-in"}, manager.removed)
+	require.Len(t, *published, 1)
+}
+
+// TestVirtualKeyMetadataRoundTrip drives the handlers end to end: create stores metadata, an
+// update that omits it leaves it alone, an object replaces it, {} clears it, and invalid metadata
+// is refused with a 400 that names the problem on both create and update.
+func TestVirtualKeyMetadataRoundTrip(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
+	ctx := context.Background()
+
+	createCtx := newTestRequestCtx(`{"name":"vk-metadata","metadata":{"cost_center":"cc-42","owner":"a@example.com"}}`)
+	handler.createVirtualKey(createCtx)
+	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), "create resp=%s", createCtx.Response.Body())
+	var created struct {
+		VirtualKey struct {
+			ID       string            `json:"id"`
+			Metadata map[string]string `json:"metadata"`
+		} `json:"virtual_key"`
+	}
+	require.NoError(t, json.Unmarshal(createCtx.Response.Body(), &created))
+	assert.Equal(t, map[string]string{"cost_center": "cc-42", "owner": "a@example.com"}, created.VirtualKey.Metadata, "create response must echo the metadata")
+
+	putVK := func(t *testing.T, body string, wantStatus int) []byte {
+		t.Helper()
+		putCtx := newTestRequestCtx(body)
+		putCtx.SetUserValue("vk_id", created.VirtualKey.ID)
+		handler.updateVirtualKey(putCtx)
+		require.Equal(t, wantStatus, putCtx.Response.StatusCode(), "PUT body=%s resp=%s", body, putCtx.Response.Body())
+		return putCtx.Response.Body()
+	}
+	metadataOf := func(t *testing.T) map[string]string {
+		t.Helper()
+		stored, err := store.GetVirtualKey(ctx, created.VirtualKey.ID)
+		require.NoError(t, err)
+		return stored.Metadata
+	}
+
+	putVK(t, `{"description":"touched"}`, fasthttp.StatusOK)
+	assert.Equal(t, map[string]string{"cost_center": "cc-42", "owner": "a@example.com"}, metadataOf(t), "an update that omits metadata must not change it")
+
+	putVK(t, `{"metadata":{"cost_center":"cc-7"}}`, fasthttp.StatusOK)
+	assert.Equal(t, map[string]string{"cost_center": "cc-7"}, metadataOf(t), "metadata replaces as a whole")
+
+	body := putVK(t, `{"metadata":{"bad key":"x"}}`, fasthttp.StatusBadRequest)
+	assert.Contains(t, string(body), "invalid metadata key")
+	assert.Equal(t, map[string]string{"cost_center": "cc-7"}, metadataOf(t), "a refused update must not change metadata")
+
+	putVK(t, `{"metadata":{}}`, fasthttp.StatusOK)
+	assert.Empty(t, metadataOf(t), "{} clears metadata")
+
+	for _, bad := range []string{
+		`{"name":"vk-bad-1","metadata":{"bifrost_alb_provider":"x"}}`,
+		`{"name":"vk-bad-2","metadata":{"a/b":"x"}}`,
+	} {
+		badCtx := newTestRequestCtx(bad)
+		handler.createVirtualKey(badCtx)
+		assert.Equal(t, fasthttp.StatusBadRequest, badCtx.Response.StatusCode(), "create body=%s resp=%s", bad, badCtx.Response.Body())
+		assert.Contains(t, string(badCtx.Response.Body()), "metadata key")
+	}
+}
+
+// TestGetVirtualKeysMetadataFilter pins the list contract: metadata_<key>=<value> query params
+// route to the filtered store path and AND together, and an invalid key is a 400 rather than an
+// ignored filter that would return every key.
+func TestGetVirtualKeysMetadataFilter(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
+
+	for _, body := range []string{
+		`{"name":"vk-a","metadata":{"cost_center":"cc-42","env":"prod"}}`,
+		`{"name":"vk-b","metadata":{"cost_center":"cc-42","env":"dev"}}`,
+		`{"name":"vk-c"}`,
+	} {
+		createCtx := newTestRequestCtx(body)
+		handler.createVirtualKey(createCtx)
+		require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), "create resp=%s", createCtx.Response.Body())
+	}
+
+	list := func(t *testing.T, query string) (int, []string) {
+		t.Helper()
+		listCtx := newTestRequestCtx("")
+		listCtx.Request.SetRequestURI("/api/governance/virtual-keys?" + query)
+		handler.getVirtualKeys(listCtx)
+		if listCtx.Response.StatusCode() != fasthttp.StatusOK {
+			return listCtx.Response.StatusCode(), nil
+		}
+		var resp struct {
+			VirtualKeys []struct {
+				Name string `json:"name"`
+			} `json:"virtual_keys"`
+		}
+		require.NoError(t, json.Unmarshal(listCtx.Response.Body(), &resp))
+		names := make([]string, 0, len(resp.VirtualKeys))
+		for _, vk := range resp.VirtualKeys {
+			names = append(names, vk.Name)
+		}
+		sort.Strings(names)
+		return fasthttp.StatusOK, names
+	}
+
+	status, names := list(t, "metadata_cost_center=cc-42")
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Equal(t, []string{"vk-a", "vk-b"}, names)
+
+	status, names = list(t, "metadata_cost_center=cc-42&metadata_env=prod")
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Equal(t, []string{"vk-a"}, names)
+
+	status, names = list(t, "search=cc-42&limit=10")
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Equal(t, []string{"vk-a", "vk-b"}, names, "search matches metadata values")
+
+	status, _ = list(t, "metadata_bad%20key=x")
+	assert.Equal(t, fasthttp.StatusBadRequest, status)
+
+	// An empty key is invalid too: it must be refused, not dropped (which would list every key).
+	status, _ = list(t, "metadata_=x")
+	assert.Equal(t, fasthttp.StatusBadRequest, status)
+
+	// from_memory serves the cached keys, and must apply the same filter and validation.
+	keys, err := store.GetVirtualKeys(context.Background())
+	require.NoError(t, err)
+	cached := make(map[string]*configstoreTables.TableVirtualKey, len(keys))
+	for i := range keys {
+		cached[keys[i].ID] = &keys[i]
+	}
+	handler.manager = &mockGovernanceManagerForVK{data: &governance.GovernanceData{VirtualKeys: cached}}
+	status, names = list(t, "from_memory=true&metadata_cost_center=cc-42&metadata_env=dev")
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Equal(t, []string{"vk-b"}, names, "from_memory must apply metadata filters")
+	status, names = list(t, "from_memory=true")
+	require.Equal(t, fasthttp.StatusOK, status)
+	assert.Equal(t, []string{"vk-a", "vk-b", "vk-c"}, names)
+	status, _ = list(t, "from_memory=true&metadata_=x")
+	assert.Equal(t, fasthttp.StatusBadRequest, status)
+}
+
+// TestVirtualKeyMCPConfigCallerErrorsAre400 pins that naming an MCP client that does not exist, or
+// another key's config id, is the caller's error. Both came back as 500s: the client lookup's not-found
+// and the ownership check were returned as plain errors, which the handler reports as server faults.
+func TestVirtualKeyMCPConfigCallerErrorsAre400(t *testing.T) {
+	SetLogger(&mockLogger{})
+	ctx := context.Background()
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
+	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:               "client-alpha",
+		Name:             "alpha",
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
+		ToolsToExecute:   []string{"*"},
+	}, nil))
+	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
+
+	create := func(body string) *fasthttp.RequestCtx {
+		c := newTestRequestCtx(body)
+		handler.createVirtualKey(c)
+		return c
+	}
+	update := func(vkID, body string) *fasthttp.RequestCtx {
+		c := newTestRequestCtx(body)
+		c.SetUserValue("vk_id", vkID)
+		handler.updateVirtualKey(c)
+		return c
+	}
+	created := func(name string) *configstoreTables.TableVirtualKey {
+		c := create(`{"name":"` + name + `","mcp_configs":[{"mcp_client_name":"alpha","tools_to_execute":["echo"]}],"provider_configs":[{"provider":"openai","allowed_models":["*"],"key_ids":["*"]}]}`)
+		require.Equal(t, fasthttp.StatusOK, c.Response.StatusCode(), "create %s: %s", name, c.Response.Body())
+		var resp struct {
+			VirtualKey struct {
+				ID string `json:"id"`
+			} `json:"virtual_key"`
+		}
+		require.NoError(t, json.Unmarshal(c.Response.Body(), &resp))
+		vk, err := store.GetVirtualKey(ctx, resp.VirtualKey.ID)
+		require.NoError(t, err)
+		require.Len(t, vk.MCPConfigs, 1)
+		require.Len(t, vk.ProviderConfigs, 1)
+		return vk
+	}
+	assertBadRequest := func(t *testing.T, c *fasthttp.RequestCtx, message string) {
+		t.Helper()
+		assert.Equal(t, fasthttp.StatusBadRequest, c.Response.StatusCode(), "body: %s", c.Response.Body())
+		assert.Contains(t, string(c.Response.Body()), message)
+	}
+
+	assertBadRequest(t, create(`{"name":"unknown-client","mcp_configs":[{"mcp_client_name":"no-such","tools_to_execute":["*"]}]}`), "unknown mcp_client_name: no-such")
+
+	a := created("vk-a")
+	b := created("vk-b")
+	assertBadRequest(t, update(a.ID, `{"mcp_configs":[{"mcp_client_name":"no-such","tools_to_execute":["*"]}]}`), "unknown mcp_client_name: no-such")
+	assertBadRequest(t, update(a.ID, fmt.Sprintf(`{"mcp_configs":[{"id":%d,"mcp_client_name":"alpha","tools_to_execute":["*"]}]}`, b.MCPConfigs[0].ID)),
+		fmt.Sprintf("MCP config %d does not belong to this virtual key", b.MCPConfigs[0].ID))
+	assertBadRequest(t, update(a.ID, fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"key_ids":["*"]}]}`, b.ProviderConfigs[0].ID)),
+		fmt.Sprintf("provider config %d does not belong to this virtual key", b.ProviderConfigs[0].ID))
+
+	// The refused updates changed nothing.
+	unchanged, err := store.GetVirtualKey(ctx, a.ID)
+	require.NoError(t, err)
+	require.Len(t, unchanged.MCPConfigs, 1)
+	assert.Equal(t, a.MCPConfigs[0].ID, unchanged.MCPConfigs[0].ID)
+	assert.Equal(t, []string{"echo"}, []string(unchanged.MCPConfigs[0].ToolsToExecute))
+}
+
+// newOwnedBudgetsStore opens a sqlite store holding one team for the budgets to belong to.
+
+func newOwnedBudgetsStore(t *testing.T) configstore.ConfigStore {
+	t.Helper()
+	ctx := context.Background()
+	store, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true,
+		Type:    configstore.ConfigStoreTypeSQLite,
+		Config:  &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "owned-budgets.db")},
+	}, &mockLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Team"}))
+	return store
+}
+func ownedByTeam(b *configstoreTables.TableBudget) {
+	teamID := "team-1"
+	b.TeamID = &teamID
+}
+func reconcileOwned(t *testing.T, store configstore.ConfigStore, existing []configstoreTables.TableBudget, requests []CreateBudgetRequest, usageReset *BudgetUsageReset) ([]configstoreTables.TableBudget, error) {
+	t.Helper()
+	var out []configstoreTables.TableBudget
+	err := store.ExecuteTransaction(context.Background(), func(tx *gorm.DB) error {
+		var err error
+		out, err = ReconcileOwnedBudgets(context.Background(), store, tx, existing, requests, false, ownedByTeam, usageReset, NewBudgetInheritsShorterWindow)
+		return err
+	})
+	return out, err
+}
+func TestReconcileOwnedBudgets(t *testing.T) {
+	store := newOwnedBudgetsStore(t)
+	ctx := context.Background()
+
+	first, err := reconcileOwned(t, store, nil, []CreateBudgetRequest{{MaxLimit: 100, ResetDuration: "1M"}, {MaxLimit: 1000, ResetDuration: "1Y"}}, nil)
+	require.NoError(t, err)
+	require.Len(t, first, 2)
+	for _, b := range first {
+		require.NotNil(t, b.TeamID, "a new row carries the owner setOwner stamped")
+		assert.Equal(t, "team-1", *b.TeamID)
+	}
+	var monthly, yearly configstoreTables.TableBudget
+	for _, b := range first {
+		if b.ResetDuration == "1M" {
+			monthly = b
+		} else {
+			yearly = b
+		}
+	}
+	require.NoError(t, store.UpdateBudgetUsage(ctx, monthly.ID, 42))
+	stored, err := store.GetBudget(ctx, monthly.ID)
+	require.NoError(t, err)
+	first = []configstoreTables.TableBudget{*stored, yearly}
+
+	// Matched by window: the same row, a new limit, the spend it had.
+	second, err := reconcileOwned(t, store, first, []CreateBudgetRequest{{MaxLimit: 200, ResetDuration: "1M"}, {ID: yearly.ID, MaxLimit: 1000, ResetDuration: "2Y"}}, nil)
+	require.NoError(t, err)
+	require.Len(t, second, 2)
+	assert.Equal(t, monthly.ID, second[0].ID, "matched by window")
+	assert.Equal(t, 200.0, second[0].MaxLimit)
+	assert.Equal(t, 42.0, second[0].CurrentUsage, "usage survives an edit")
+	assert.Equal(t, yearly.ID, second[1].ID, "matched by id")
+	assert.Equal(t, "2Y", second[1].ResetDuration, "and moved onto the window the request names")
+
+	// Left out: deleted. Reset: zeroed and reported.
+	reset := NewBudgetUsageReset(true)
+	third, err := reconcileOwned(t, store, second, []CreateBudgetRequest{{ID: monthly.ID, MaxLimit: 300, ResetDuration: "1M"}}, reset)
+	require.NoError(t, err)
+	require.Len(t, third, 1)
+	assert.Zero(t, third[0].CurrentUsage)
+	assert.Equal(t, []string{monthly.ID}, reset.BudgetIDs(), "the in-memory pass is told which rows were zeroed")
+	persisted, err := store.GetBudget(ctx, monthly.ID)
+	require.NoError(t, err)
+	assert.Zero(t, persisted.CurrentUsage, "the reset reached the column the store owns")
+	_, err = store.GetBudget(ctx, yearly.ID)
+	assert.ErrorIs(t, err, configstore.ErrNotFound, "a row the request leaves out is deleted")
+
+	// Nothing reset when nothing was asked for.
+	quiet := NewBudgetUsageReset(false)
+	_, err = reconcileOwned(t, store, third, []CreateBudgetRequest{{ID: monthly.ID, MaxLimit: 300, ResetDuration: "1M"}}, quiet)
+	require.NoError(t, err)
+	assert.Empty(t, quiet.BudgetIDs())
+}
+func TestReconcileOwnedBudgetsRefusesBadDeclarations(t *testing.T) {
+	store := newOwnedBudgetsStore(t)
+	for name, requests := range map[string][]CreateBudgetRequest{
+		"shared window":  {{MaxLimit: 1, ResetDuration: "1M"}, {MaxLimit: 2, ResetDuration: "1M"}},
+		"negative limit": {{MaxLimit: -1, ResetDuration: "1M"}},
+		"zero limit":     {{MaxLimit: 0, ResetDuration: "1M"}},
+		"bad window":     {{MaxLimit: 1, ResetDuration: "fortnight"}},
+		"foreign id":     {{ID: "someone-elses", MaxLimit: 1, ResetDuration: "1M"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := reconcileOwned(t, store, nil, requests, nil)
+			require.Error(t, err)
+			assert.True(t, IsBadRequestError(err), "%v should answer 400", err)
+		})
+	}
+}
+func TestReconcileOwnedBudgetsRefusesANilTransaction(t *testing.T) {
+	store := newOwnedBudgetsStore(t)
+	_, err := ReconcileOwnedBudgets(context.Background(), store, nil, nil, []CreateBudgetRequest{{MaxLimit: 1, ResetDuration: "1M"}}, false, nil, nil, NewBudgetStartsAtZero)
+	require.Error(t, err)
+	assert.False(t, IsBadRequestError(err), "a missing transaction is the caller's bug, not a bad request")
+}
+func TestReconcileOwnedBudgetsNewBudgetUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		mode  NewBudgetUsage
+		usage float64
+	}{
+		{"starts at zero", NewBudgetStartsAtZero, 0},
+		{"inherits the shorter window", NewBudgetInheritsShorterWindow, 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newOwnedBudgetsStore(t)
+			ctx := context.Background()
+			teamID := "team-1"
+			weekly := configstoreTables.TableBudget{ID: "weekly", MaxLimit: 100, ResetDuration: "1w", CurrentUsage: 40, TeamID: &teamID}
+			require.NoError(t, store.CreateBudget(ctx, &weekly))
+			var out []configstoreTables.TableBudget
+			require.NoError(t, store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+				var err error
+				out, err = ReconcileOwnedBudgets(ctx, store, tx, []configstoreTables.TableBudget{weekly},
+					[]CreateBudgetRequest{{ID: "weekly", MaxLimit: 100, ResetDuration: "1w"}, {MaxLimit: 500, ResetDuration: "1M"}},
+					false, ownedByTeam, nil, tc.mode)
+				return err
+			}))
+			for _, b := range out {
+				if b.ResetDuration == "1M" {
+					assert.Equal(t, tc.usage, b.CurrentUsage)
+					return
+				}
+			}
+			t.Fatal("the monthly budget was not created")
+		})
+	}
+}
+func TestApplyRateLimitUpdate(t *testing.T) {
+	hour, day := "1h", "1d"
+	tokens, requests := int64(100), int64(10)
+	stored := func() *configstoreTables.TableRateLimit {
+		return &configstoreTables.TableRateLimit{TokenMaxLimit: &tokens, TokenResetDuration: &hour, RequestMaxLimit: &requests, RequestResetDuration: &hour}
+	}
+
+	keepWindow := stored()
+	newTokens := int64(200)
+	applyRateLimitUpdate(keepWindow, &UpdateRateLimitRequest{TokenMaxLimit: &newTokens, RequestMaxLimit: &requests})
+	assert.Equal(t, int64(200), *keepWindow.TokenMaxLimit)
+	require.NotNil(t, keepWindow.TokenResetDuration)
+	assert.Equal(t, "1h", *keepWindow.TokenResetDuration, "a maximum sent alone keeps the stored window")
+	require.NoError(t, validateRateLimit(keepWindow))
+
+	newWindow := stored()
+	applyRateLimitUpdate(newWindow, &UpdateRateLimitRequest{TokenMaxLimit: &tokens, TokenResetDuration: &day})
+	assert.Equal(t, "1d", *newWindow.TokenResetDuration)
+	assert.Nil(t, newWindow.RequestMaxLimit, "a maximum left out is cleared")
+	assert.Nil(t, newWindow.RequestResetDuration, "with its window")
+}
+func TestReconcileOwnedBudgetsNewWindowFollowsTheResetChoice(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reset bool
+		want  float64
+	}{
+		{name: "keep carries the spend over", reset: false, want: 5},
+		{name: "reset starts it at zero", reset: true, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newOwnedBudgetsStore(t)
+			ctx := context.Background()
+			first, err := reconcileOwned(t, store, nil, []CreateBudgetRequest{{MaxLimit: 10, ResetDuration: "1d"}}, nil)
+			require.NoError(t, err)
+			require.NoError(t, store.UpdateBudgetUsage(ctx, first[0].ID, 5))
+			daily, err := store.GetBudget(ctx, first[0].ID)
+			require.NoError(t, err)
+
+			out, err := reconcileOwned(t, store, []configstoreTables.TableBudget{*daily},
+				[]CreateBudgetRequest{{ID: daily.ID, MaxLimit: 10, ResetDuration: "1d"}, {MaxLimit: 100, ResetDuration: "1M"}},
+				NewBudgetUsageReset(tc.reset))
+			require.NoError(t, err)
+			require.Len(t, out, 2)
+			for _, b := range out {
+				if b.ResetDuration == "1M" {
+					assert.Equal(t, tc.want, b.CurrentUsage)
+				}
+			}
+		})
+	}
+}
+
+// TestUpdateTeamNewBudgetStartsAtZero pins that a team's budgets go through the shared reconciler and
+// keep the team behaviour: a window added on an edit starts at zero whether usage is preserved or
+// reset, never with the spend counted in the team's shorter window. The existing window keeps its
+// spend unless the operator resets it.
+func TestUpdateTeamNewBudgetStartsAtZero(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reset     bool
+		wantDaily float64
+	}{
+		{name: "preserve keeps the existing spend", reset: false, wantDaily: 5},
+		{name: "reset zeroes the existing spend", reset: true, wantDaily: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetLogger(&mockLogger{})
+			store := setupPricingOverrideHandlerStore(t)
+			handler := &GovernanceHandler{configStore: store, manager: pricingOverrideTestGovernanceManager{}}
+			ctx := context.Background()
+			teamID := "team-carry"
+			require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: teamID, Name: "Carry " + tc.name}))
+			require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "team-daily", MaxLimit: 10, ResetDuration: "1d", TeamID: &teamID, LastReset: time.Now()}))
+			require.NoError(t, store.UpdateBudgetUsage(ctx, "team-daily", 5))
+
+			body := fmt.Sprintf(`{"budgets":[{"id":"team-daily","max_limit":10,"reset_duration":"1d"},{"max_limit":100,"reset_duration":"1M"}],"reset_budget_usage":%t}`, tc.reset)
+			put := newGovernanceTeamIDCtx(teamID, body)
+			handler.updateTeam(put)
+			require.Equal(t, fasthttp.StatusOK, put.Response.StatusCode(), "body: %s", put.Response.Body())
+
+			team, err := store.GetTeam(ctx, teamID)
+			require.NoError(t, err)
+			require.Len(t, team.Budgets, 2)
+			for _, b := range team.Budgets {
+				switch b.ResetDuration {
+				case "1M":
+					assert.Equal(t, 0.0, b.CurrentUsage, "the new monthly budget starts at zero")
+				case "1d":
+					assert.Equal(t, tc.wantDaily, b.CurrentUsage, "the existing daily budget")
+				}
+			}
+		})
+	}
+}
+
+// TestTeamContentLoggingRoundTrip drives the team handlers end to end: a team created with the
+// decision persists it, an update that omits the field keeps it, false flips it to a decision to
+// force content on, and null clears it back to inherit.
+func TestTeamContentLoggingRoundTrip(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: pricingOverrideTestGovernanceManager{}}
+	ctx := context.Background()
+
+	createCtx := newTestRequestCtx(`{"name":"team-content-off","disable_content_logging":true}`)
+	handler.createTeam(createCtx)
+	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), "create resp=%s", createCtx.Response.Body())
+	teams, _, err := store.GetTeamsPaginated(ctx, configstore.TeamsQueryParams{Search: "team-content-off"})
+	require.NoError(t, err)
+	require.Len(t, teams, 1)
+	teamID := teams[0].ID
+
+	read := func(t *testing.T) *bool {
+		t.Helper()
+		stored, err := store.GetTeam(ctx, teamID)
+		require.NoError(t, err)
+		return stored.DisableContentLogging
+	}
+	require.NotNil(t, read(t), "create must persist the decision")
+	assert.True(t, *read(t))
+
+	putTeam := func(t *testing.T, body string) {
+		t.Helper()
+		putCtx := newGovernanceTeamIDCtx(teamID, body)
+		handler.updateTeam(putCtx)
+		require.Equal(t, fasthttp.StatusOK, putCtx.Response.StatusCode(), "PUT body=%s resp=%s", body, putCtx.Response.Body())
+	}
+
+	putTeam(t, `{"name":"team-content-renamed"}`)
+	require.NotNil(t, read(t), "an update that omits the field must not clear it")
+	assert.True(t, *read(t))
+
+	putTeam(t, `{"disable_content_logging":false}`)
+	require.NotNil(t, read(t))
+	assert.False(t, *read(t), "false is a decision to force content on, not an absence")
+
+	putTeam(t, `{"disable_content_logging":null}`)
+	assert.Nil(t, read(t), "null clears the decision back to inherit")
+}
+
+// deleteOrderGovernanceManager records, for each team or customer removed from memory, what
+// reading its row returned at that moment: ErrNotFound once the row is deleted, nil while it is
+// still there, and any other error when the read itself failed.
+type deleteOrderGovernanceManager struct {
+	pricingOverrideTestGovernanceManager
+	store   configstore.ConfigStore
+	readErr map[string]error
+}
+
+// RemoveTeam records what reading the team's row returned.
+func (m *deleteOrderGovernanceManager) RemoveTeam(ctx context.Context, id string) error {
+	_, err := m.store.GetTeam(ctx, id)
+	m.readErr["team:"+id] = err
+	return nil
+}
+
+// RemoveCustomer records what reading the customer's row returned.
+func (m *deleteOrderGovernanceManager) RemoveCustomer(ctx context.Context, id string) error {
+	_, err := m.store.GetCustomer(ctx, id)
+	m.readErr["customer:"+id] = err
+	return nil
+}
+
+// TestDeleteTeamAndCustomerDeleteTheRowBeforeRemovingTheRecord checks that the delete routes
+// delete the row before they remove the record, so the removal re-reads the keys and teams under it
+// with the reference the delete cleared.
+func TestDeleteTeamAndCustomerDeleteTheRowBeforeRemovingTheRecord(t *testing.T) {
+	SetLogger(&mockLogger{})
+	ctx := context.Background()
+	store := setupPricingOverrideHandlerStore(t)
+	manager := &deleteOrderGovernanceManager{store: store, readErr: map[string]error{}}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
+	require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}))
+	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
+
+	teamCtx := newGovernanceTeamIDCtx("team-1", "")
+	handler.deleteTeam(teamCtx)
+	require.Equal(t, fasthttp.StatusOK, teamCtx.Response.StatusCode(), string(teamCtx.Response.Body()))
+	readErr, removed := manager.readErr["team:team-1"]
+	require.True(t, removed, "the team is removed from memory")
+	require.ErrorIs(t, readErr, configstore.ErrNotFound, "the team's row is deleted before its record is removed")
+
+	customerCtx := newTestRequestCtx("")
+	customerCtx.SetUserValue("customer_id", "cust-1")
+	handler.deleteCustomer(customerCtx)
+	require.Equal(t, fasthttp.StatusOK, customerCtx.Response.StatusCode(), string(customerCtx.Response.Body()))
+	readErr, removed = manager.readErr["customer:cust-1"]
+	require.True(t, removed, "the customer is removed from memory")
+	require.ErrorIs(t, readErr, configstore.ErrNotFound, "the customer's row is deleted before its record is removed")
+}
+
+// createReloadFailureGovernanceManager fails the in-memory reload of every created virtual key,
+// team, customer and model config, recording each id it was asked to reload.
+type createReloadFailureGovernanceManager struct {
+	GovernanceManager
+	reloadIDs []string
+}
+
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*createReloadFailureGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
+
+// errCreateReload is what every reload of createReloadFailureGovernanceManager answers.
+var errCreateReload = errors.New("in-memory reload failed")
+
+// ReloadVirtualKey records id and fails.
+func (m *createReloadFailureGovernanceManager) ReloadVirtualKey(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
+	m.reloadIDs = append(m.reloadIDs, id)
+	return nil, errCreateReload
+}
+
+// ReloadTeam records id and fails.
+func (m *createReloadFailureGovernanceManager) ReloadTeam(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
+	m.reloadIDs = append(m.reloadIDs, id)
+	return nil, errCreateReload
+}
+
+// ReloadCustomer records id and fails.
+func (m *createReloadFailureGovernanceManager) ReloadCustomer(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
+	m.reloadIDs = append(m.reloadIDs, id)
+	return nil, errCreateReload
+}
+
+// ReloadModelConfig records id and fails.
+func (m *createReloadFailureGovernanceManager) ReloadModelConfig(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
+	m.reloadIDs = append(m.reloadIDs, id)
+	return nil, errCreateReload
+}
+
+// ModelConfigIndexKey keys a model config by its canonical name, as the governance store does.
+func (m *createReloadFailureGovernanceManager) ModelConfigIndexKey(model string, provider *string) string {
+	return governance.CanonicalModelConfigName(model, provider)
+}
+
+// TestCreate_ReloadFailureAnswers500AfterTheWrite pins that a virtual key, team, customer or
+// model config create whose in-memory reload fails answers 500 naming the saved write, and
+// leaves the row in the database: the create is not rolled back, and the caller is not told
+// the gateway serves an entity it has not loaded.
+func TestCreate_ReloadFailureAnswers500AfterTheWrite(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, tc := range []struct {
+		entity string
+		body   string
+		create func(*GovernanceHandler, *fasthttp.RequestCtx)
+		rowIDs func(context.Context, configstore.ConfigStore) ([]string, error)
+	}{
+		{"Virtual key", `{"name":"reload-fails"}`, (*GovernanceHandler).createVirtualKey,
+			func(ctx context.Context, store configstore.ConfigStore) ([]string, error) {
+				rows, err := store.GetVirtualKeys(ctx)
+				ids := make([]string, 0, len(rows))
+				for _, row := range rows {
+					ids = append(ids, row.ID)
+				}
+				return ids, err
+			}},
+		{"Team", `{"name":"reload-fails"}`, (*GovernanceHandler).createTeam,
+			func(ctx context.Context, store configstore.ConfigStore) ([]string, error) {
+				rows, err := store.GetTeams(ctx, "")
+				ids := make([]string, 0, len(rows))
+				for _, row := range rows {
+					ids = append(ids, row.ID)
+				}
+				return ids, err
+			}},
+		{"Customer", `{"name":"reload-fails"}`, (*GovernanceHandler).createCustomer,
+			func(ctx context.Context, store configstore.ConfigStore) ([]string, error) {
+				rows, err := store.GetCustomers(ctx)
+				ids := make([]string, 0, len(rows))
+				for _, row := range rows {
+					ids = append(ids, row.ID)
+				}
+				return ids, err
+			}},
+		{"Model config", `{"model_name":"gpt-4o","provider":"openai"}`, (*GovernanceHandler).createModelConfig,
+			func(ctx context.Context, store configstore.ConfigStore) ([]string, error) {
+				rows, err := store.GetModelConfigs(ctx)
+				ids := make([]string, 0, len(rows))
+				for _, row := range rows {
+					ids = append(ids, row.ID)
+				}
+				return ids, err
+			}},
+	} {
+		t.Run(tc.entity, func(t *testing.T) {
+			store := setupPricingOverrideHandlerStore(t)
+			manager := &createReloadFailureGovernanceManager{}
+			handler := &GovernanceHandler{configStore: store, manager: manager}
+
+			ctx := newTestRequestCtx(tc.body)
+			tc.create(handler, ctx)
+
+			require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			assert.Contains(t, string(ctx.Response.Body()), tc.entity+" created in database but failed to reload in-memory state")
+			ids, err := tc.rowIDs(context.Background(), store)
+			require.NoError(t, err)
+			require.Len(t, ids, 1, "the created row stays in the database")
+			assert.Equal(t, ids, manager.reloadIDs, "the create reloads the row it wrote")
+		})
+	}
+}
+
+// TestRelayGrantRowsFollowAllowedModels checks the API reads relay_configs as allowed_models is
+// read: an omitted or empty list allows no route, ["*"] every route, and a list only those. The
+// deprecated relay_grants grants each relay on every route, and is ignored beside relay_configs.
+func TestRelayGrantRowsFollowAllowedModels(t *testing.T) {
+	const search = "11111111-1111-4111-8111-111111111111"
+	rows, err := relayGrantRows([]relayConfigBody{
+		{RelayName: "omitted"},
+		{RelayName: "empty", Routes: schemas.WhiteList{}},
+		{RelayName: "all", Routes: schemas.WhiteList{"*"}},
+		{RelayName: "some", Routes: schemas.WhiteList{search}},
+	}, []relayGrantBody{{RelayName: "legacy"}})
+	require.NoError(t, err)
+	got := map[string]schemas.WhiteList{}
+	for _, r := range rows {
+		got[r.RelayName] = r.Routes
+	}
+	assert.Empty(t, got["omitted"], "an omitted list allows no route")
+	assert.Equal(t, schemas.WhiteList{}, got["empty"])
+	assert.Equal(t, schemas.WhiteList{"*"}, got["all"])
+	assert.Equal(t, schemas.WhiteList{search}, got["some"])
+	assert.NotContains(t, got, "legacy", "relay_grants is ignored when relay_configs is sent")
+
+	rows, err = relayGrantRows(nil, []relayGrantBody{{RelayName: "tavily"}})
+	require.NoError(t, err)
+	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{{RelayName: "tavily", Routes: schemas.WhiteList{"*"}}}, rows, "relay_grants grants the whole relay")
+
+	_, err = relayGrantRows([]relayConfigBody{{RelayName: "x"}, {RelayName: "x"}}, nil)
+	assert.Error(t, err, "a relay given twice is refused")
+	_, err = relayGrantRows(nil, []relayGrantBody{{RelayName: "x"}, {RelayName: "x"}})
+	assert.Error(t, err, "a relay given twice in relay_grants is refused")
+}
+
+// rateLimitFlagTestGovernanceManager answers the reloads the virtual key, team and customer handlers
+// make from the store, so rate limit round trips run against a real config store without a plugin.
+// While failReloads is set every reload fails, as a re-read whose retries ran out does.
+type rateLimitFlagTestGovernanceManager struct {
+	budgetOverrideTestGovernanceManager
+	failReloads bool
+}
+
+// errRateLimitFlagReload is what every reload answers while failReloads is set.
+var errRateLimitFlagReload = errors.New("re-read failed after its retries")
+
+// ReloadVirtualKey returns the persisted virtual key, or fails while failReloads is set.
+func (m *rateLimitFlagTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
+	if m.failReloads {
+		return nil, errRateLimitFlagReload
+	}
+	return m.budgetOverrideTestGovernanceManager.ReloadVirtualKey(ctx, id, opts...)
+}
+
+// ReloadTeam returns the persisted team, or fails while failReloads is set.
+func (m *rateLimitFlagTestGovernanceManager) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
+	if m.failReloads {
+		return nil, errRateLimitFlagReload
+	}
+	return m.store.GetTeam(ctx, id)
+}
+
+// ReloadCustomer returns the persisted customer, or fails while failReloads is set.
+func (m *rateLimitFlagTestGovernanceManager) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
+	if m.failReloads {
+		return nil, errRateLimitFlagReload
+	}
+	return m.store.GetCustomer(ctx, id)
+}
+
+// ModelConfigIndexKey indexes a config by its canonical name, as the governance store does.
+func (m *rateLimitFlagTestGovernanceManager) ModelConfigIndexKey(model string, provider *string) string {
+	return governance.CanonicalModelConfigName(model, provider)
+}
+
+// ReloadModelConfig returns the persisted model config, or fails while failReloads is set.
+func (m *rateLimitFlagTestGovernanceManager) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
+	if m.failReloads {
+		return nil, errRateLimitFlagReload
+	}
+	return m.store.GetModelConfigByID(ctx, id)
+}
+
+// ResetBudgetUsageInMemory has nothing in memory to reset in these tests.
+func (m *rateLimitFlagTestGovernanceManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
+	return nil
+}
+
+// AdoptCalendarAlignmentInMemory has nothing in memory to align in these tests.
+func (m *rateLimitFlagTestGovernanceManager) AdoptCalendarAlignmentInMemory(context.Context, BudgetUsageResetOwner, []string, []string) error {
+	return nil
+}
+
+// rateLimitFlagOwner is one place a rate limit is set through the API: how to create it with a given
+// rate limit body, how to update it, how to read its stored rate limit back, and how to read the rate
+// limit object a client gets from the owner's GET route (nil when the answer carries none).
+type rateLimitFlagOwner struct {
+	create func(t *testing.T, rateLimit string) string
+	update func(t *testing.T, id, rateLimit string)
+	stored func(t *testing.T, id string) *configstoreTables.TableRateLimit
+	read   func(t *testing.T, id string) map[string]any
+}
+
+// rateLimitFlagOwners lists every route that saves a rate limit: the virtual key, a virtual key's
+// provider config and per-model budget, a team, a customer, a model config and a provider's governance.
+func rateLimitFlagOwners(t *testing.T) map[string]rateLimitFlagOwner {
+	return rateLimitFlagOwnersWith(t, nil, nil)
+}
+
+// rateLimitFlagOwnersWith is rateLimitFlagOwners on a store wrap returns, when wrap is not nil, so a
+// test can put a step in front of a store method the routes call. When managerOut is not nil it is
+// set to the routes' manager, so a test can make its reloads fail; a route called while they fail
+// must answer the saved-but-not-applied 500 rather than 200.
+func rateLimitFlagOwnersWith(t *testing.T, wrap func(configstore.ConfigStore) configstore.ConfigStore, managerOut **rateLimitFlagTestGovernanceManager) map[string]rateLimitFlagOwner {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	if wrap != nil {
+		store = wrap(store)
+	}
+	manager := &rateLimitFlagTestGovernanceManager{budgetOverrideTestGovernanceManager: budgetOverrideTestGovernanceManager{store: store}}
+	if managerOut != nil {
+		*managerOut = manager
+	}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
+	ctx := context.Background()
+	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
+	call := func(t *testing.T, run func(*fasthttp.RequestCtx), body string, values map[string]string) []byte {
+		t.Helper()
+		rc := newTestRequestCtx(body)
+		for k, v := range values {
+			rc.SetUserValue(k, v)
+		}
+		run(rc)
+		if manager.failReloads {
+			require.Equal(t, fasthttp.StatusInternalServerError, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
+			require.Contains(t, string(rc.Response.Body()), SavedNotAppliedCode, "the answer says the write was saved but not applied")
+			return rc.Response.Body()
+		}
+		require.Equal(t, fasthttp.StatusOK, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
+		return rc.Response.Body()
+	}
+	idOf := func(t *testing.T, body []byte, key string) string {
+		t.Helper()
+		var resp map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &resp))
+		var owner struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.Unmarshal(resp[key], &owner), "resp=%s", body)
+		require.NotEmpty(t, owner.ID, "resp=%s", body)
+		return owner.ID
+	}
+	// answer decodes a GET answer into plain JSON values, as a client sees it.
+	answer := func(t *testing.T, body []byte) map[string]any {
+		t.Helper()
+		var resp map[string]any
+		require.NoError(t, json.Unmarshal(body, &resp), "resp=%s", body)
+		return resp
+	}
+	// object walks a decoded answer along keys and returns the JSON object found there, or nil.
+	object := func(t *testing.T, value any, keys ...string) map[string]any {
+		t.Helper()
+		for _, key := range keys {
+			obj, ok := value.(map[string]any)
+			if !ok {
+				return nil
+			}
+			value = obj[key]
+		}
+		obj, _ := value.(map[string]any)
+		return obj
+	}
+	// first returns the first element of a JSON array, or nil.
+	first := func(value any) any {
+		list, _ := value.([]any)
+		if len(list) == 0 {
+			return nil
+		}
+		return list[0]
+	}
+	readVirtualKey := func(t *testing.T, id string) map[string]any {
+		t.Helper()
+		return object(t, answer(t, call(t, handler.getVirtualKey, "", map[string]string{"vk_id": id})), "virtual_key")
+	}
+	name := func(prefix string) string { return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano()) }
+	// Provider governance is one row per provider, so each create takes a provider of its own.
+	providerGovernanceProviders := []schemas.ModelProvider{schemas.Anthropic, schemas.Gemini, schemas.Mistral, schemas.Groq, schemas.Cohere, schemas.Bedrock, schemas.Vertex, schemas.Ollama}
+	return map[string]rateLimitFlagOwner{
+		"virtual key": {
+			create: func(t *testing.T, rl string) string {
+				return idOf(t, call(t, handler.createVirtualKey, fmt.Sprintf(`{"name":%q,"rate_limit":%s}`, name("vk"), rl), nil), "virtual_key")
+			},
+			update: func(t *testing.T, id, rl string) {
+				call(t, handler.updateVirtualKey, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"vk_id": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				return vkScopedRateLimit(t, store, id, nil)
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				return object(t, readVirtualKey(t, id), "rate_limit")
+			},
+		},
+		"virtual key provider config": {
+			create: func(t *testing.T, rl string) string {
+				return idOf(t, call(t, handler.createVirtualKey, fmt.Sprintf(`{"name":%q,"provider_configs":[{"provider":"openai","allowed_models":["*"],"rate_limit":%s}]}`, name("vk-pc"), rl), nil), "virtual_key")
+			},
+			update: func(t *testing.T, id, rl string) {
+				vk, err := store.GetVirtualKey(ctx, id)
+				require.NoError(t, err)
+				require.Len(t, vk.ProviderConfigs, 1)
+				call(t, handler.updateVirtualKey, fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"rate_limit":%s}]}`, vk.ProviderConfigs[0].ID, rl), map[string]string{"vk_id": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				provider := "openai"
+				return vkScopedRateLimit(t, store, id, &provider)
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				return object(t, first(readVirtualKey(t, id)["provider_configs"]), "rate_limit")
+			},
+		},
+		"team": {
+			create: func(t *testing.T, rl string) string {
+				return idOf(t, call(t, handler.createTeam, fmt.Sprintf(`{"name":%q,"rate_limit":%s}`, name("team"), rl), nil), "team")
+			},
+			update: func(t *testing.T, id, rl string) {
+				call(t, handler.updateTeam, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"team_id": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				team, err := store.GetTeam(ctx, id)
+				require.NoError(t, err)
+				return team.RateLimit
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				return object(t, answer(t, call(t, handler.getTeam, "", map[string]string{"team_id": id})), "team", "rate_limit")
+			},
+		},
+		"customer": {
+			create: func(t *testing.T, rl string) string {
+				return idOf(t, call(t, handler.createCustomer, fmt.Sprintf(`{"name":%q,"rate_limit":%s}`, name("customer"), rl), nil), "customer")
+			},
+			update: func(t *testing.T, id, rl string) {
+				call(t, handler.updateCustomer, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"customer_id": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				customer, err := store.GetCustomer(ctx, id)
+				require.NoError(t, err)
+				return customer.RateLimit
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				return object(t, answer(t, call(t, handler.getCustomer, "", map[string]string{"customer_id": id})), "customer", "rate_limit")
+			},
+		},
+		"virtual key model budget": {
+			create: func(t *testing.T, rl string) string {
+				return idOf(t, call(t, handler.createVirtualKey, fmt.Sprintf(`{"name":%q,"provider_configs":[{"provider":"openai","allowed_models":["*"],"model_budgets":[{"model_name":"gpt-4o","rate_limit":%s}]}]}`, name("vk-mb"), rl), nil), "virtual_key")
+			},
+			update: func(t *testing.T, id, rl string) {
+				vk, err := store.GetVirtualKey(ctx, id)
+				require.NoError(t, err)
+				require.Len(t, vk.ProviderConfigs, 1)
+				call(t, handler.updateVirtualKey, fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"model_budgets":[{"model_name":"gpt-4o","rate_limit":%s}]}]}`, vk.ProviderConfigs[0].ID, rl), map[string]string{"vk_id": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				return vkModelRateLimit(t, store, id, "openai", "gpt-4o")
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				pc := object(t, first(readVirtualKey(t, id)["provider_configs"]))
+				budgets, _ := pc["model_budgets"].([]any)
+				for _, b := range budgets {
+					if budget, _ := b.(map[string]any); budget["model_name"] == "gpt-4o" {
+						return object(t, budget, "rate_limit")
+					}
+				}
+				return nil
+			},
+		},
+		"model config": {
+			create: func(t *testing.T, rl string) string {
+				return idOf(t, call(t, handler.createModelConfig, fmt.Sprintf(`{"model_name":%q,"rate_limit":%s}`, name("model"), rl), nil), "model_config")
+			},
+			update: func(t *testing.T, id, rl string) {
+				call(t, handler.updateModelConfig, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"mc_id": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				mc, err := store.GetModelConfigByID(ctx, id)
+				require.NoError(t, err)
+				return storedRateLimitOf(t, store, mc.RateLimitID)
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				return object(t, answer(t, call(t, handler.getModelConfig, "", map[string]string{"mc_id": id})), "model_config", "rate_limit")
+			},
+		},
+		"provider governance": {
+			create: func(t *testing.T, rl string) string {
+				provider := providerGovernanceProviders[0]
+				providerGovernanceProviders = providerGovernanceProviders[1:]
+				require.NoError(t, store.AddProvider(ctx, provider, configstore.ProviderConfig{}))
+				call(t, handler.updateProviderGovernance, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"provider_name": string(provider)})
+				return string(provider)
+			},
+			update: func(t *testing.T, id, rl string) {
+				call(t, handler.updateProviderGovernance, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"provider_name": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				mc, err := store.GetModelConfig(ctx, configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, &id)
+				require.NoError(t, err)
+				return storedRateLimitOf(t, store, mc.RateLimitID)
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				providers, _ := answer(t, call(t, handler.getProviderGovernance, "", nil))["providers"].([]any)
+				for _, p := range providers {
+					if entry, _ := p.(map[string]any); entry["provider"] == id {
+						return object(t, entry, "rate_limit")
+					}
+				}
+				return nil
+			},
+		},
+	}
+}
+
+// storedRateLimitOf reads the rate limit a model config names, or nil when it names none.
+func storedRateLimitOf(t *testing.T, store configstore.ConfigStore, id *string) *configstoreTables.TableRateLimit {
+	t.Helper()
+	if id == nil {
+		return nil
+	}
+	rl, err := store.GetRateLimit(context.Background(), *id)
+	require.NoError(t, err)
+	return rl
+}
+
+// vkModelRateLimit returns the rate limit stored on a virtual key's per-model config for one model of
+// one provider.
+func vkModelRateLimit(t *testing.T, store configstore.ConfigStore, vkID, provider, model string) *configstoreTables.TableRateLimit {
+	t.Helper()
+	configs, err := store.GetModelConfigsByScopeAndScopeIDs(context.Background(), configstoreTables.ModelConfigScopeVirtualKey, []string{vkID})
+	require.NoError(t, err)
+	for _, mc := range configs {
+		if mc.ModelName == model && mc.Provider != nil && *mc.Provider == provider {
+			return storedRateLimitOf(t, store, mc.RateLimitID)
+		}
+	}
+	t.Fatalf("no key-scoped config for %s/%s on %s", provider, model, vkID)
+	return nil
+}
+
+// TestVirtualKeyUpdateAddingAProviderWithOnlyTheFlagStoresNoLimit: a virtual key update that adds a
+// provider config whose rate limit names only exclude_cached_read_tokens is a removal, as it is for
+// a config the key already has, so no limit is stored and a cap added later counts cached reads
+// unless it names the flag itself.
+func TestVirtualKeyUpdateAddingAProviderWithOnlyTheFlagStoresNoLimit(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &rateLimitFlagTestGovernanceManager{budgetOverrideTestGovernanceManager: budgetOverrideTestGovernanceManager{store: store}}}
+	ctx := context.Background()
+	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
+	call := func(run func(*fasthttp.RequestCtx), body string, values map[string]string) []byte {
+		t.Helper()
+		rc := newTestRequestCtx(body)
+		for k, v := range values {
+			rc.SetUserValue(k, v)
+		}
+		run(rc)
+		require.Equal(t, fasthttp.StatusOK, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
+		return rc.Response.Body()
+	}
+	var created struct {
+		VirtualKey struct {
+			ID string `json:"id"`
+		} `json:"virtual_key"`
+	}
+	require.NoError(t, json.Unmarshal(call(handler.createVirtualKey, fmt.Sprintf(`{"name":"vk-flag-only-%d"}`, time.Now().UnixNano()), nil), &created))
+	id := created.VirtualKey.ID
+
+	call(handler.updateVirtualKey, `{"provider_configs":[{"provider":"openai","allowed_models":["*"],"rate_limit":{"exclude_cached_read_tokens":true}}]}`, map[string]string{"vk_id": id})
+	configs, err := store.GetModelConfigsByScopeAndScopeIDs(ctx, configstoreTables.ModelConfigScopeVirtualKey, []string{id})
+	require.NoError(t, err)
+	for _, mc := range configs {
+		if mc.Provider != nil && *mc.Provider == "openai" {
+			assert.Nil(t, mc.RateLimitID, "a flag-only rate limit on a new provider config stores no limit")
+		}
+	}
+
+	vk, err := store.GetVirtualKey(ctx, id)
+	require.NoError(t, err)
+	require.Len(t, vk.ProviderConfigs, 1)
+	call(handler.updateVirtualKey, fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"rate_limit":{"token_max_limit":5000,"token_reset_duration":"1h"}}]}`, vk.ProviderConfigs[0].ID), map[string]string{"vk_id": id})
+	provider := "openai"
+	rl := vkScopedRateLimit(t, store, id, &provider)
+	require.NotNil(t, rl.TokenMaxLimit)
+	assert.Equal(t, int64(5000), *rl.TokenMaxLimit)
+	assert.False(t, storedExcludeCachedReads(t, rl), "the cap added later counts cached reads")
+}
+
+// TestRateLimitUpdateWithOnlyTheFlagStoresNoLimitOnAnyRoute: on every update that can create a rate
+// limit for an owner that has none (a virtual key's own limit, an existing or new provider config,
+// a model entry under an existing or new provider config, a team, a customer, a model config and a
+// provider's governance), a rate limit body naming only exclude_cached_read_tokens stores no limit.
+func TestRateLimitUpdateWithOnlyTheFlagStoresNoLimitOnAnyRoute(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &rateLimitFlagTestGovernanceManager{budgetOverrideTestGovernanceManager: budgetOverrideTestGovernanceManager{store: store}}}
+	ctx := context.Background()
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic, schemas.Gemini} {
+		require.NoError(t, store.AddProvider(ctx, provider, configstore.ProviderConfig{}))
+	}
+	call := func(t *testing.T, run func(*fasthttp.RequestCtx), body string, values map[string]string) []byte {
+		t.Helper()
+		rc := newTestRequestCtx(body)
+		for k, v := range values {
+			rc.SetUserValue(k, v)
+		}
+		run(rc)
+		require.Equal(t, fasthttp.StatusOK, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
+		return rc.Response.Body()
+	}
+	idOf := func(t *testing.T, body []byte, key string) string {
+		t.Helper()
+		var resp map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &resp))
+		var owner struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.Unmarshal(resp[key], &owner), "resp=%s", body)
+		require.NotEmpty(t, owner.ID, "resp=%s", body)
+		return owner.ID
+	}
+	name := func(prefix string) string { return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano()) }
+	// noVKLimit fails when the key-scoped config for model under provider (nil for the key's own)
+	// names a rate limit.
+	noVKLimit := func(t *testing.T, vkID string, provider *string, model string) {
+		t.Helper()
+		configs, err := store.GetModelConfigsByScopeAndScopeIDs(ctx, configstoreTables.ModelConfigScopeVirtualKey, []string{vkID})
+		require.NoError(t, err)
+		for _, mc := range configs {
+			if mc.ModelName == model && (mc.Provider == nil) == (provider == nil) && (provider == nil || *mc.Provider == *provider) {
+				label := "the key's own"
+				if provider != nil {
+					label = *provider
+				}
+				assert.Nil(t, mc.RateLimitID, "no rate limit is stored for %s/%s", label, model)
+			}
+		}
+	}
+	flagOnly := `{"exclude_cached_read_tokens":true}`
+	openai, anthropic, gemini := "openai", "anthropic", "gemini"
+
+	t.Run("virtual key own limit", func(t *testing.T) {
+		vk := idOf(t, call(t, handler.createVirtualKey, fmt.Sprintf(`{"name":%q}`, name("vk")), nil), "virtual_key")
+		call(t, handler.updateVirtualKey, `{"rate_limit":`+flagOnly+`}`, map[string]string{"vk_id": vk})
+		noVKLimit(t, vk, nil, configstoreTables.ModelConfigAllModels)
+	})
+	t.Run("virtual key provider configs and model entries", func(t *testing.T) {
+		vk := idOf(t, call(t, handler.createVirtualKey, fmt.Sprintf(`{"name":%q,"provider_configs":[{"provider":"openai","allowed_models":["*"]}]}`, name("vk")), nil), "virtual_key")
+		stored, err := store.GetVirtualKey(ctx, vk)
+		require.NoError(t, err)
+		require.Len(t, stored.ProviderConfigs, 1)
+		pcID := stored.ProviderConfigs[0].ID
+		call(t, handler.updateVirtualKey, fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"rate_limit":%s}]}`, pcID, flagOnly), map[string]string{"vk_id": vk})
+		noVKLimit(t, vk, &openai, configstoreTables.ModelConfigAllModels)
+		call(t, handler.updateVirtualKey, fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"model_budgets":[{"model_name":"gpt-4o","rate_limit":%s}]},{"provider":"anthropic","allowed_models":["*"],"rate_limit":%s,"model_budgets":[{"model_name":"claude-sonnet-5","rate_limit":%s}]}]}`, pcID, flagOnly, flagOnly, flagOnly), map[string]string{"vk_id": vk})
+		noVKLimit(t, vk, &openai, "gpt-4o")
+		noVKLimit(t, vk, &anthropic, configstoreTables.ModelConfigAllModels)
+		noVKLimit(t, vk, &anthropic, "claude-sonnet-5")
+	})
+	t.Run("team", func(t *testing.T) {
+		team := idOf(t, call(t, handler.createTeam, fmt.Sprintf(`{"name":%q}`, name("team")), nil), "team")
+		call(t, handler.updateTeam, `{"rate_limit":`+flagOnly+`}`, map[string]string{"team_id": team})
+		stored, err := store.GetTeam(ctx, team)
+		require.NoError(t, err)
+		assert.Nil(t, stored.RateLimitID)
+	})
+	t.Run("customer", func(t *testing.T) {
+		customer := idOf(t, call(t, handler.createCustomer, fmt.Sprintf(`{"name":%q}`, name("customer")), nil), "customer")
+		call(t, handler.updateCustomer, `{"rate_limit":`+flagOnly+`}`, map[string]string{"customer_id": customer})
+		stored, err := store.GetCustomer(ctx, customer)
+		require.NoError(t, err)
+		assert.Nil(t, stored.RateLimitID)
+	})
+	t.Run("model config", func(t *testing.T) {
+		mc := idOf(t, call(t, handler.createModelConfig, fmt.Sprintf(`{"model_name":%q}`, name("model")), nil), "model_config")
+		call(t, handler.updateModelConfig, `{"rate_limit":`+flagOnly+`}`, map[string]string{"mc_id": mc})
+		stored, err := store.GetModelConfigByID(ctx, mc)
+		require.NoError(t, err)
+		assert.Nil(t, stored.RateLimitID)
+	})
+	t.Run("provider governance", func(t *testing.T) {
+		call(t, handler.updateProviderGovernance, `{"rate_limit":`+flagOnly+`}`, map[string]string{"provider_name": gemini})
+		stored, err := store.GetModelConfig(ctx, configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, &gemini)
+		if err == nil && stored != nil {
+			assert.Nil(t, stored.RateLimitID)
+		}
+	})
+}
+
+// vkScopedRateLimit returns the rate limit a virtual key's governance is stored on: the key-scoped
+// all-models config for its own limit (provider nil) or for one of its provider configs.
+func vkScopedRateLimit(t *testing.T, store configstore.ConfigStore, vkID string, provider *string) *configstoreTables.TableRateLimit {
+	t.Helper()
+	configs, err := store.GetModelConfigsByScopeAndScopeIDs(context.Background(), configstoreTables.ModelConfigScopeVirtualKey, []string{vkID})
+	require.NoError(t, err)
+	for _, mc := range configs {
+		if mc.ModelName != configstoreTables.ModelConfigAllModels || (mc.Provider == nil) != (provider == nil) || (provider != nil && *mc.Provider != *provider) {
+			continue
+		}
+		require.NotNil(t, mc.RateLimitID, "the config names its rate limit")
+		rl, err := store.GetRateLimit(context.Background(), *mc.RateLimitID)
+		require.NoError(t, err)
+		return rl
+	}
+	t.Fatalf("no key-scoped all-models config for provider %v on %s", provider, vkID)
+	return nil
+}
+
+// storedExcludeCachedReads reads whether the stored rate limit leaves cached reads out.
+func storedExcludeCachedReads(t *testing.T, rl *configstoreTables.TableRateLimit) bool {
+	t.Helper()
+	require.NotNil(t, rl, "the rate limit is stored")
+	return rl.ExcludeCachedReadTokens
+}
+
+// answeredExcludeCachedReads reads exclude_cached_read_tokens from the rate limit object an owner's
+// GET route answers: the object must be there and carry the field as a JSON boolean.
+func answeredExcludeCachedReads(t *testing.T, owner rateLimitFlagOwner, id string) bool {
+	t.Helper()
+	rl := owner.read(t, id)
+	require.NotNil(t, rl, "the GET answer carries the rate limit")
+	value, ok := rl["exclude_cached_read_tokens"]
+	require.True(t, ok, "the GET answer names exclude_cached_read_tokens: %v", rl)
+	flag, ok := value.(bool)
+	require.True(t, ok, "exclude_cached_read_tokens is a boolean: %v", value)
+	return flag
+}
+
+// TestRateLimitCapsRoundTripWithoutTheCachedReadFlag pins how a rate limit is saved today on every
+// owner: a limit created without the flag stores its caps and does not leave cached reads out, and an
+// update of its caps stores the new caps.
+func TestRateLimitCapsRoundTripWithoutTheCachedReadFlag(t *testing.T) {
+	for name, owner := range rateLimitFlagOwners(t) {
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, `{"token_max_limit":5000,"token_reset_duration":"1h"}`)
+			rl := owner.stored(t, id)
+			require.NotNil(t, rl)
+			require.NotNil(t, rl.TokenMaxLimit)
+			assert.Equal(t, int64(5000), *rl.TokenMaxLimit)
+			assert.False(t, storedExcludeCachedReads(t, rl), "cached reads count by default")
+
+			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h"}`)
+			rl = owner.stored(t, id)
+			require.NotNil(t, rl.TokenMaxLimit)
+			assert.Equal(t, int64(9000), *rl.TokenMaxLimit)
+			assert.False(t, storedExcludeCachedReads(t, rl))
+		})
+	}
+}
+
+// TestRateLimitExcludeCachedReadTokensRoundTrip: a rate limit created with exclude_cached_read_tokens
+// stores it, an update that omits the flag keeps it, an explicit false clears it and an explicit true
+// sets it again, on every owner, and the owner's GET route answers the flag as stored at each step.
+func TestRateLimitExcludeCachedReadTokensRoundTrip(t *testing.T) {
+	for name, owner := range rateLimitFlagOwners(t) {
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, `{"token_max_limit":5000,"token_reset_duration":"1h","exclude_cached_read_tokens":true}`)
+			assert.True(t, storedExcludeCachedReads(t, owner.stored(t, id)), "create stores the flag")
+			assert.True(t, answeredExcludeCachedReads(t, owner, id), "the GET answer shows the flag after create")
+
+			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h"}`)
+			rl := owner.stored(t, id)
+			require.NotNil(t, rl.TokenMaxLimit)
+			assert.Equal(t, int64(9000), *rl.TokenMaxLimit)
+			assert.True(t, storedExcludeCachedReads(t, rl), "an update that omits the flag keeps it")
+			assert.True(t, answeredExcludeCachedReads(t, owner, id), "the GET answer shows the flag kept")
+
+			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h","exclude_cached_read_tokens":false}`)
+			assert.False(t, storedExcludeCachedReads(t, owner.stored(t, id)), "an explicit false clears it")
+			assert.False(t, answeredExcludeCachedReads(t, owner, id), "the GET answer shows the flag cleared")
+
+			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h","exclude_cached_read_tokens":true}`)
+			assert.True(t, storedExcludeCachedReads(t, owner.stored(t, id)), "an explicit true sets it again")
+			assert.True(t, answeredExcludeCachedReads(t, owner, id), "the GET answer shows the flag set again")
+		})
+	}
+}
+
+// racingRateLimitStore runs race once, inside the next rate limit update's transaction and before
+// the update reads the row: a save that lands after a route read the limit and before it saves.
+type racingRateLimitStore struct {
+	configstore.ConfigStore
+	race func(tx *gorm.DB, rateLimitID string)
+}
+
+// UpdateRateLimit runs the pending race, if any, then the store's update.
+func (s *racingRateLimitStore) UpdateRateLimit(ctx context.Context, rateLimit *configstoreTables.TableRateLimit, tx ...*gorm.DB) error {
+	if race := s.race; race != nil && len(tx) > 0 {
+		s.race = nil
+		race(tx[0], rateLimit.ID)
+	}
+	return s.ConfigStore.UpdateRateLimit(ctx, rateLimit, tx...)
+}
+
+// TestRateLimitUpdateThatOmitsTheFlagKeepsAFlagSavedAfterItsRead: on every route, an update that
+// changes only the caps, whose save runs after another save set exclude_cached_read_tokens and
+// counted usage on the same limit, stores its caps and keeps that flag and that usage; an
+// explicit false still clears the flag.
+func TestRateLimitUpdateThatOmitsTheFlagKeepsAFlagSavedAfterItsRead(t *testing.T) {
+	racing := &racingRateLimitStore{}
+	owners := rateLimitFlagOwnersWith(t, func(store configstore.ConfigStore) configstore.ConfigStore {
+		racing.ConfigStore = store
+		return racing
+	}, nil)
+	for name, owner := range owners {
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, `{"token_max_limit":5000,"token_reset_duration":"1h"}`)
+			raced := false
+			racing.race = func(tx *gorm.DB, rateLimitID string) {
+				raced = true
+				require.NoError(t, tx.Model(&configstoreTables.TableRateLimit{}).Where("id = ?", rateLimitID).
+					Updates(map[string]any{"exclude_cached_read_tokens": true, "token_current_usage": 77}).Error)
+			}
+			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h"}`)
+			require.True(t, raced, "the update saved the limit through UpdateRateLimit")
+			rl := owner.stored(t, id)
+			require.NotNil(t, rl)
+			require.NotNil(t, rl.TokenMaxLimit)
+			assert.Equal(t, int64(9000), *rl.TokenMaxLimit, "the update's caps are stored")
+			assert.True(t, storedExcludeCachedReads(t, rl), "the flag saved after the update read the limit survives")
+			assert.Equal(t, int64(77), rl.TokenCurrentUsage, "the usage counted in between survives")
+
+			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h","exclude_cached_read_tokens":false}`)
+			assert.False(t, storedExcludeCachedReads(t, owner.stored(t, id)), "an explicit false clears the flag")
+		})
+	}
+}
+
+// TestRateLimitFlagUpdateWhoseReloadFailsKeepsTheSavedFlag: on every route, an update that sets
+// exclude_cached_read_tokens and whose re-read of the owner fails after its retries answers 500 with
+// saved_not_applied, and the committed flag stays in the database: the write is not rolled back
+// because only its re-read failed. Memory keeping the previous record is the manager's part.
+func TestRateLimitFlagUpdateWhoseReloadFailsKeepsTheSavedFlag(t *testing.T) {
+	var manager *rateLimitFlagTestGovernanceManager
+	owners := rateLimitFlagOwnersWith(t, nil, &manager)
+	for name, owner := range owners {
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, `{"token_max_limit":5000,"token_reset_duration":"1h"}`)
+			require.False(t, storedExcludeCachedReads(t, owner.stored(t, id)))
+
+			manager.failReloads = true
+			// Reset even when the update's checks fail, so one route's failure leaves the other
+			// routes' reloads working.
+			defer func() { manager.failReloads = false }()
+			owner.update(t, id, `{"token_max_limit":5000,"token_reset_duration":"1h","exclude_cached_read_tokens":true}`)
+			manager.failReloads = false
+			assert.True(t, storedExcludeCachedReads(t, owner.stored(t, id)), "the committed flag stays in the database")
+		})
+	}
+}
+
+// TestRateLimitUpdateCapsFollowTheDocumentedRulesOnEveryRoute pins what UpdateRateLimitRequest
+// documents for each route family: an update replaces the caps, so a cap left out is cleared on
+// every route; team and customer updates keep the stored duration of a cap sent without one; and a
+// body with reset durations but no caps removes the limit on team, customer and model config
+// updates while virtual key and provider governance updates keep it, flag included.
+func TestRateLimitUpdateCapsFollowTheDocumentedRulesOnEveryRoute(t *testing.T) {
+	full := `{"token_max_limit":5000,"token_reset_duration":"1h","request_max_limit":50,"request_reset_duration":"1d","exclude_cached_read_tokens":true}`
+	removesOnDurationsOnly := map[string]bool{"team": true, "customer": true, "model config": true}
+	keepsStoredDuration := map[string]bool{"team": true, "customer": true}
+	for name, owner := range rateLimitFlagOwners(t) {
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, full)
+			owner.update(t, id, `{"token_max_limit":6000,"token_reset_duration":"1h"}`)
+			rl := owner.stored(t, id)
+			require.NotNil(t, rl)
+			require.NotNil(t, rl.TokenMaxLimit)
+			assert.Equal(t, int64(6000), *rl.TokenMaxLimit)
+			assert.Nil(t, rl.RequestMaxLimit, "a cap left out is cleared")
+			assert.True(t, rl.ExcludeCachedReadTokens, "the omitted flag is kept")
+
+			if keepsStoredDuration[name] {
+				owner.update(t, id, `{"token_max_limit":7000,"request_max_limit":70,"request_reset_duration":"1d"}`)
+				rl = owner.stored(t, id)
+				require.NotNil(t, rl)
+				require.NotNil(t, rl.TokenResetDuration)
+				assert.Equal(t, "1h", *rl.TokenResetDuration, "a cap sent without its duration keeps the stored one")
+				assert.Equal(t, int64(7000), *rl.TokenMaxLimit)
+			}
+
+			owner.update(t, id, `{"token_reset_duration":"2h","request_reset_duration":"2d"}`)
+			rl = owner.stored(t, id)
+			if removesOnDurationsOnly[name] {
+				assert.Nil(t, rl, "reset durations with no caps remove the limit")
+				return
+			}
+			require.NotNil(t, rl, "reset durations with no caps keep the limit")
+			assert.Nil(t, rl.TokenMaxLimit)
+			assert.Nil(t, rl.RequestMaxLimit)
+			assert.True(t, rl.ExcludeCachedReadTokens)
+		})
+	}
+}
+
+// TestRateLimitExcludeCachedReadTokensWithoutATokenCap: a request-only limit keeps the flag it is
+// created with, and an update naming the flag but no cap is a removal on routes where absent caps
+// remove the limit.
+func TestRateLimitExcludeCachedReadTokensWithoutATokenCap(t *testing.T) {
+	owners := rateLimitFlagOwners(t)
+	for _, name := range []string{"team", "customer"} {
+		owner := owners[name]
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, `{"request_max_limit":10,"request_reset_duration":"1h","exclude_cached_read_tokens":true}`)
+			rl := owner.stored(t, id)
+			require.NotNil(t, rl)
+			assert.Nil(t, rl.TokenMaxLimit)
+			assert.True(t, storedExcludeCachedReads(t, rl), "a request-only limit keeps the flag")
+
+			owner.update(t, id, `{"exclude_cached_read_tokens":false}`)
+			assert.Nil(t, owner.stored(t, id), "a body with no cap removes the limit")
+		})
+	}
+}
+
+// TestRequestOnlyRateLimitRoundTripsWithoutTheCachedReadFlag pins a request-only limit sent by a
+// client that knows nothing of cached reads, on every owner: it stores its request cap and no token
+// cap, counts cached reads, and an update of its request cap stores the new cap the same way.
+func TestRequestOnlyRateLimitRoundTripsWithoutTheCachedReadFlag(t *testing.T) {
+	for name, owner := range rateLimitFlagOwners(t) {
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, `{"request_max_limit":10,"request_reset_duration":"1h"}`)
+			rl := owner.stored(t, id)
+			require.NotNil(t, rl)
+			assert.Nil(t, rl.TokenMaxLimit)
+			require.NotNil(t, rl.RequestMaxLimit)
+			assert.Equal(t, int64(10), *rl.RequestMaxLimit)
+			assert.False(t, storedExcludeCachedReads(t, rl), "cached reads count by default")
+
+			owner.update(t, id, `{"request_max_limit":20,"request_reset_duration":"1h"}`)
+			rl = owner.stored(t, id)
+			require.NotNil(t, rl)
+			assert.Nil(t, rl.TokenMaxLimit)
+			require.NotNil(t, rl.RequestMaxLimit)
+			assert.Equal(t, int64(20), *rl.RequestMaxLimit)
+			assert.False(t, storedExcludeCachedReads(t, rl))
+		})
+	}
 }

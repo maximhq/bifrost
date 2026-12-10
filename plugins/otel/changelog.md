@@ -1,1 +1,2 @@
-- chore: upgraded core to v1.9.0 and framework to v1.7.0
+- feat: `custom_labels` option adds user-defined dimensions to OTel metrics (requires `metrics_enabled`)
+- chore: upgraded core to v1.19.0 and framework to v1.16.0

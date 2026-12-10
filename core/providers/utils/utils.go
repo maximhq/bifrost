@@ -18,6 +18,8 @@ import (
 	"net/textproto"
 	"net/url"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -33,7 +35,7 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"github.com/valyala/fasthttp"
-	"github.com/valyala/fasthttp/fasthttpproxy"
+	"golang.org/x/net/http/httpproxy"
 )
 
 // ThoughtSignatureSeparator delimits a tool call's base ID from a provider reasoning
@@ -287,6 +289,41 @@ func GetJSONSubtree(data []byte, path string) []byte {
 	return out
 }
 
+// MergeJSONObjects lays patch over base the way OpenAI applies a session.update: a key the patch leaves
+// out keeps its value, an object is merged key by key, and anything else, an array or a null included,
+// replaces the value, since a null can be a setting. An empty patch returns base and an empty base
+// returns patch, both as they came; a merge returns its keys sorted. The error is the decoder's, for the
+// caller to name the document it was reading.
+func MergeJSONObjects(base, patch []byte) ([]byte, error) {
+	if len(patch) == 0 {
+		return base, nil
+	}
+	if len(base) == 0 {
+		return patch, nil
+	}
+	var merged, overlay map[string]json.RawMessage
+	if err := schemas.Unmarshal(base, &merged); err != nil {
+		return nil, err
+	}
+	if err := schemas.Unmarshal(patch, &overlay); err != nil {
+		return nil, err
+	}
+	if merged == nil {
+		merged = make(map[string]json.RawMessage, len(overlay))
+	}
+	for key, value := range overlay {
+		if previous, ok := merged[key]; ok && gjson.ParseBytes(previous).IsObject() && gjson.ParseBytes(value).IsObject() {
+			nested, err := MergeJSONObjects(previous, value)
+			if err != nil {
+				return nil, err
+			}
+			value = nested
+		}
+		merged[key] = value
+	}
+	return MarshalSorted(merged)
+}
+
 // UnmarshalOrdered decodes JSON bytes into a *schemas.OrderedMap, preserving the key order
 // of the source document. Use this in preference to sonic.Unmarshal into a map[string]any
 // whenever the caller cares about field order (e.g., LLM prompt-cache keying or property
@@ -538,7 +575,26 @@ func (b *upstreamTimingBody) Close() error { return b.inner.Close() }
 // client.Do covers headers only, so the returned body is wrapped to time the
 // reads that drain it. Streamed responses consumed through NewIdleTimeoutReader
 // are unwrapped there — the idle reader does its own per-chunk timing.
+//
+// A stream attempt with a first-token deadline (AttemptAbort on the context)
+// runs on a child context that the abort cancels, so a missed deadline ends
+// both the header wait and the body read without cancelling the request.
 func DoHTTPRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	if abort := AttemptAbortFromContext(req.Context()); abort != nil {
+		if abort.Fired() {
+			return nil, ErrStreamFirstTokenTimeout
+		}
+		attemptCtx, cancel := context.WithCancelCause(req.Context())
+		go func() {
+			select {
+			case <-abort.Done():
+				cancel(ErrStreamFirstTokenTimeout)
+			case <-abort.Stopped():
+			case <-attemptCtx.Done():
+			}
+		}()
+		req = req.WithContext(attemptCtx)
+	}
 	startTime := time.Now()
 	resp, err := client.Do(req)
 	schemas.AddUpstreamLatency(req.Context(), time.Since(startTime))
@@ -571,6 +627,164 @@ func ConfigureRetry(client *fasthttp.Client) *fasthttp.Client {
 // Dead connections are detected within ~25s (10 + 5*3), before the 30s
 // MaxIdleConnDuration expires and the connection is reused.
 func ConfigureDialer(client *fasthttp.Client, allowPrivateNetwork bool) *fasthttp.Client {
+	// A factory client forwards each request to an inner client that already carries
+	// the factory's proxy, dialer and retry policy; it is left as it is.
+	if network.IsLiveFasthttpClient(client) {
+		return client
+	}
+
+	return configureDialer(client, allowPrivateNetwork, func(ctx context.Context, network, host string) ([]net.IP, error) {
+		return net.DefaultResolver.LookupIP(ctx, network, host)
+	}, (*net.Dialer).Dial)
+}
+
+// Reasons a DialBlockedError carries.
+const (
+	DialBlockedUnspecified = "unspecified"
+	DialBlockedLinkLocal   = "link-local"
+	DialBlockedPrivate     = "private"
+)
+
+// DialBlockedError reports a resolved address the provider network policy refused to dial.
+// Its message names the fix, and NewBifrostUpstreamConnectionError surfaces it to the client.
+type DialBlockedError struct {
+	IP     net.IP
+	Reason string // DialBlockedUnspecified, DialBlockedLinkLocal or DialBlockedPrivate
+}
+
+func (e *DialBlockedError) Error() string {
+	switch e.Reason {
+	case DialBlockedPrivate:
+		return fmt.Sprintf("connection to private IP %s is not allowed: set network_config.allow_private_network to true on this provider to reach private endpoints (VPC/PrivateLink endpoints, private DNS, internal gateways)", e.IP)
+	case DialBlockedLinkLocal:
+		return fmt.Sprintf("connection to link-local IP %s is not allowed: link-local and cloud metadata addresses are always blocked", e.IP)
+	default:
+		return fmt.Sprintf("connection to unspecified IP %s is not allowed", e.IP)
+	}
+}
+
+// checkDialIP applies the provider network policy to one resolved address. Unspecified
+// (0.0.0.0, ::) and link-local (169.254.x.x, fe80::, which includes cloud metadata) addresses
+// are always refused; loopback is always allowed; RFC 1918 and other private addresses are
+// refused unless the operator set allow_private_network.
+func checkDialIP(ip net.IP, allowPrivateNetwork bool) error {
+	if ip.IsUnspecified() {
+		return &DialBlockedError{IP: ip, Reason: DialBlockedUnspecified}
+	}
+	if network.IsLinkLocal(ip) {
+		return &DialBlockedError{IP: ip, Reason: DialBlockedLinkLocal}
+	}
+	if !ip.IsLoopback() && !allowPrivateNetwork && network.IsPrivateIP(ip) {
+		return &DialBlockedError{IP: ip, Reason: DialBlockedPrivate}
+	}
+	return nil
+}
+
+// ConfigureNetHTTPDialer applies ConfigureDialer's address policy to a net/http transport, for
+// providers whose inference client is net/http (Bedrock's HTTP/2 runtime client). Call it after
+// transport.Proxy is set and before network.DialHTTPSProxyWithHopTLS, which dials https proxies
+// through the DialContext installed here.
+//
+// A direct connection resolves the host once, refuses it if any resolved address fails
+// checkDialIP, and dials the checked IP literal, so a second DNS answer cannot swap in another
+// address (DNS rebinding). IPv4 addresses are tried before IPv6 ones because dialing literals
+// gives up net.Dialer's dual-stack racing. TLS still verifies and sends SNI for the request's
+// hostname. A connection to a proxy picked by transport.Proxy is dialed as is, matching
+// ConfigureDialer, which skips its checks when a proxy dialer is configured: the proxy is
+// operator configuration, and it is the proxy that connects to the target.
+func ConfigureNetHTTPDialer(transport *http.Transport, allowPrivateNetwork bool) {
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	configureNetHTTPDialer(transport, allowPrivateNetwork, net.DefaultResolver.LookupIP, dialer.DialContext)
+}
+
+// configureNetHTTPDialer is ConfigureNetHTTPDialer with injectable DNS resolution and dialing.
+func configureNetHTTPDialer(
+	transport *http.Transport,
+	allowPrivateNetwork bool,
+	lookupIP func(ctx context.Context, network, host string) ([]net.IP, error),
+	dial func(ctx context.Context, network, addr string) (net.Conn, error),
+) {
+	// Proxy host:port values transport.Proxy has returned. Bounded by the configured proxy and
+	// the environment proxies, so it stays a handful of entries for the transport's lifetime.
+	var proxyAddrs sync.Map
+	if proxy := transport.Proxy; proxy != nil {
+		transport.Proxy = func(req *http.Request) (*url.URL, error) {
+			proxyURL, err := proxy(req)
+			if err == nil && proxyURL != nil {
+				addr := netHTTPProxyAddr(proxyURL)
+				if _, seen := proxyAddrs.Load(addr); !seen {
+					proxyAddrs.Store(addr, struct{}{})
+				}
+			}
+			return proxyURL, err
+		}
+	}
+	transport.DialContext = func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		if _, isProxy := proxyAddrs.Load(addr); isProxy {
+			return dial(ctx, netw, addr)
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := lookupIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no usable address resolved for %s", host)
+		}
+		for _, ip := range ips {
+			if blockErr := checkDialIP(ip, allowPrivateNetwork); blockErr != nil {
+				return nil, blockErr
+			}
+		}
+		ordered := make([]net.IP, 0, len(ips))
+		for _, ip := range ips {
+			if ip.To4() != nil {
+				ordered = append(ordered, ip)
+			}
+		}
+		for _, ip := range ips {
+			if ip.To4() == nil {
+				ordered = append(ordered, ip)
+			}
+		}
+		var lastErr error
+		for _, ip := range ordered {
+			conn, dialErr := dial(ctx, netw, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+}
+
+// netHTTPProxyAddr is the host:port net/http dials for proxyURL, with the scheme's default port.
+func netHTTPProxyAddr(proxyURL *url.URL) string {
+	if proxyURL.Port() != "" {
+		return proxyURL.Host
+	}
+	port := "80"
+	switch proxyURL.Scheme {
+	case "https":
+		port = "443"
+	case "socks5", "socks5h":
+		port = "1080"
+	}
+	return net.JoinHostPort(proxyURL.Hostname(), port)
+}
+
+// configureDialer allows tests to control DNS resolution and TCP dialing without
+// changing global network state. The dial callback receives the configured dialer.
+func configureDialer(
+	client *fasthttp.Client,
+	allowPrivateNetwork bool,
+	lookupIP func(context.Context, string, string) ([]net.IP, error),
+	dial func(*net.Dialer, string, string) (net.Conn, error),
+) *fasthttp.Client {
 	// Configure stale-connection retry policy
 	client.RetryIfErr = network.StaleConnectionRetryIfErr
 
@@ -593,11 +807,24 @@ func ConfigureDialer(client *fasthttp.Client, allowPrivateNetwork bool) *fasthtt
 		var conn net.Conn
 		var err error
 
-		switch {
-		case existingDial != nil:
+		viaExistingDial := existingDial != nil
+		bypassed := false
+		if viaExistingDial {
 			// Proxy or custom dial function is set — use it, then enable keepalive
 			conn, err = existingDial(addr)
-		case existingDialTimeout != nil:
+			// A no_proxy match on the proxy dialer: connect directly instead,
+			// through the same checked path as a client with no proxy at all.
+			if errors.Is(err, errBypassProxy) {
+				viaExistingDial = false
+				bypassed = true
+				conn, err = nil, nil
+			}
+		}
+
+		switch {
+		case viaExistingDial:
+		case existingDialTimeout != nil && !bypassed:
+			// A bypassed target never takes this callback: it has no IP checks.
 			// Preserve dial-timeout behavior
 			conn, err = existingDialTimeout(addr, client.ReadTimeout)
 		default:
@@ -615,7 +842,7 @@ func ConfigureDialer(client *fasthttp.Client, allowPrivateNetwork bool) *fasthtt
 				resolveCtx, cancel = context.WithTimeout(resolveCtx, client.ReadTimeout)
 				defer cancel()
 			}
-			ips, resolveErr := net.DefaultResolver.LookupIP(resolveCtx, "ip", host)
+			ips, resolveErr := lookupIP(resolveCtx, "ip", host)
 			if resolveErr != nil {
 				return nil, resolveErr
 			}
@@ -625,18 +852,10 @@ func ConfigureDialer(client *fasthttp.Client, allowPrivateNetwork bool) *fasthtt
 			}
 			var lastErr error
 			for _, ip := range ips {
-				// Unspecified (0.0.0.0, ::) and link-local (169.254.x.x, fe80::) are always blocked
-				if ip.IsUnspecified() {
-					return nil, fmt.Errorf("connection to unspecified IP %s is not allowed", ip)
+				if blockErr := checkDialIP(ip, allowPrivateNetwork); blockErr != nil {
+					return nil, blockErr
 				}
-				if network.IsLinkLocal(ip) {
-					return nil, fmt.Errorf("connection to link-local IP %s is not allowed", ip)
-				}
-				// RFC 1918 blocked unless operator explicitly opted in; loopback always allowed
-				if !ip.IsLoopback() && !allowPrivateNetwork && network.IsPrivateIP(ip) {
-					return nil, fmt.Errorf("connection to private IP %s is not allowed", ip)
-				}
-				conn, err = dialer.Dial("tcp", net.JoinHostPort(ip.String(), port))
+				conn, err = dial(dialer, "tcp", net.JoinHostPort(ip.String(), port))
 				if err == nil {
 					break
 				}
@@ -667,15 +886,43 @@ func ConfigureDialer(client *fasthttp.Client, allowPrivateNetwork bool) *fasthtt
 // It supports HTTP, SOCKS5, and environment-based proxy configurations.
 // Returns the configured client or the original client if proxy configuration is invalid.
 func ConfigureProxy(client *fasthttp.Client, proxyConfig *schemas.ProxyConfig, logger schemas.Logger) *fasthttp.Client {
+	return configureProxy(client, proxyConfig, logger, nil)
+}
+
+// configureProxy is ConfigureProxy with schemeFor, which tells the environment dialer a
+// target's scheme (nil chooses it by port, see envProxyDialFunc).
+func configureProxy(client *fasthttp.Client, proxyConfig *schemas.ProxyConfig, logger schemas.Logger, schemeFor func(addr string) string) *fasthttp.Client {
 	if proxyConfig == nil {
 		return client
 	}
 
+	if proxyConfig.Type == schemas.NoProxy {
+		return client
+	}
+
+	// The proxy CA is trusted for TLS through the proxy (a TLS-inspecting proxy re-signs
+	// targets with it) and, for an https:// proxy URL, for the TLS session with the proxy
+	// itself. skip_tls_verify covers only that proxy session: targets are verified.
+	if proxyConfig.CACertPEM != nil && proxyConfig.CACertPEM.IsFromSecret() && proxyConfig.CACertPEM.GetValue() == "" {
+		errMsg := fmt.Sprintf("invalid proxy configuration: %s references %q but it resolved to an empty value", "proxy.ca_cert_pem", proxyConfig.CACertPEM.GetRawRef())
+		getLogger().Error(errMsg)
+		client.Dial = dialErrorFunc(errMsg)
+		return client
+	}
+	var caTLS *tls.Config
+	if proxyCACertPEM := proxyConfig.CACertPEM.GetValue(); proxyCACertPEM != "" {
+		tlsConfig, err := createTLSConfigWithCA(proxyCACertPEM)
+		if err != nil {
+			getLogger().Warn("Failed to configure custom CA certificate: %v", err)
+		} else {
+			caTLS = tlsConfig
+		}
+	}
+	proxyTLS := proxyHopTLS(caTLS, proxyConfig.SkipTLSVerify)
+
 	var dialFunc fasthttp.DialFunc
 	// Create the appropriate proxy based on type
 	switch proxyConfig.Type {
-	case schemas.NoProxy:
-		return client
 	case schemas.HTTPProxy:
 		if proxyConfig.URL != nil && proxyConfig.URL.IsFromSecret() && proxyConfig.URL.GetValue() == "" {
 			errMsg := fmt.Sprintf("invalid proxy configuration: %s references %q but it resolved to an empty value", "proxy.url", proxyConfig.URL.GetRawRef())
@@ -688,6 +935,7 @@ func ConfigureProxy(client *fasthttp.Client, proxyConfig *schemas.ProxyConfig, l
 			getLogger().Warn("Warning: HTTP proxy URL is required for setting up proxy")
 			return client
 		}
+		proxyURLValue = proxyURLWithScheme(proxyURLValue, "http")
 		proxyURL := proxyURLValue
 		proxyUsername := proxyConfig.Username.GetValue()
 		proxyPassword := proxyConfig.Password.GetValue()
@@ -701,7 +949,7 @@ func ConfigureProxy(client *fasthttp.Client, proxyConfig *schemas.ProxyConfig, l
 			parsedURL.User = url.UserPassword(proxyUsername, proxyPassword)
 			proxyURL = parsedURL.String()
 		}
-		dialFunc = fasthttpproxy.FasthttpHTTPDialer(proxyURL)
+		dialFunc = proxyDialFunc(proxyURL, "http", proxyTLS)
 	case schemas.Socks5Proxy:
 		if proxyConfig.URL != nil && proxyConfig.URL.IsFromSecret() && proxyConfig.URL.GetValue() == "" {
 			errMsg := fmt.Sprintf("invalid proxy configuration: %s references %q but it resolved to an empty value", "proxy.url", proxyConfig.URL.GetRawRef())
@@ -714,6 +962,7 @@ func ConfigureProxy(client *fasthttp.Client, proxyConfig *schemas.ProxyConfig, l
 			getLogger().Warn("Warning: SOCKS5 proxy URL is required for setting up proxy")
 			return client
 		}
+		proxyURLValue = proxyURLWithScheme(proxyURLValue, "socks5")
 		proxyURL := proxyURLValue
 		// Add authentication if provided
 		proxyUsername := proxyConfig.Username.GetValue()
@@ -728,95 +977,434 @@ func ConfigureProxy(client *fasthttp.Client, proxyConfig *schemas.ProxyConfig, l
 			parsedURL.User = url.UserPassword(proxyUsername, proxyPassword)
 			proxyURL = parsedURL.String()
 		}
-		dialFunc = fasthttpproxy.FasthttpSocksDialer(proxyURL)
+		dialFunc = proxyDialFunc(proxyURL, "socks5", proxyTLS)
 	case schemas.EnvProxy:
 		// Use environment variables for proxy configuration
-		dialFunc = fasthttpproxy.FasthttpProxyHTTPDialer()
+		dialFunc = envProxyDialFunc(proxyTLS, schemeFor)
 	default:
 		getLogger().Warn("Invalid proxy configuration: unsupported proxy type: %s", proxyConfig.Type)
 		return client
 	}
 
 	if dialFunc != nil {
+		if noProxy := proxyConfig.NoProxy; noProxy != "" {
+			proxyDial := dialFunc
+			dialFunc = func(addr string) (net.Conn, error) {
+				if network.MatchesNoProxy(network.DialAddrHost(addr), noProxy) {
+					// ConfigureDialer turns this into its own direct dial, so a
+					// bypassed host still gets the private-network checks.
+					return nil, errBypassProxy
+				}
+				return proxyDial(addr)
+			}
+		}
 		client.Dial = dialFunc
 	}
 
-	// Configure custom CA certificate if provided
-	if proxyConfig.CACertPEM != nil && proxyConfig.CACertPEM.IsFromSecret() && proxyConfig.CACertPEM.GetValue() == "" {
-		errMsg := fmt.Sprintf("invalid proxy configuration: %s references %q but it resolved to an empty value", "proxy.ca_cert_pem", proxyConfig.CACertPEM.GetRawRef())
-		getLogger().Error(errMsg)
-		client.Dial = dialErrorFunc(errMsg)
-		return client
-	}
-	proxyCACertPEM := proxyConfig.CACertPEM.GetValue()
-	if proxyCACertPEM != "" {
-		tlsConfig, err := createTLSConfigWithCA(proxyCACertPEM)
-		if err != nil {
-			getLogger().Warn("Failed to configure custom CA certificate: %v", err)
-		} else {
-			client.TLSConfig = tlsConfig
-		}
+	if caTLS != nil {
+		// The dialers above use proxyTLS for the hop to an https:// proxy; the client's
+		// TLS to its targets trusts the proxy CA and never skips verification.
+		client.TLSConfig = caTLS
 	}
 
 	return client
 }
 
-// ConfigureWebSocketProxy sets up a proxy for a WebSocket dialer based on the provided configuration.
-// It supports HTTP, SOCKS5, and environment-based proxy configurations, mirroring ConfigureProxy above.
-// Unlike ConfigureProxy (which fails fast by swapping in an always-erroring fasthttp.DialFunc on a
-// client that's built once and reused silently), this returns an error directly: callers resolve proxy
-// configuration fresh on every dial, so a returned error surfaces immediately instead of on first use.
+// NetHTTPProxy resolves a ProxyConfig into what a net/http transport needs: the
+// Proxy func and, when the proxy carries a CA, a TLS config that trusts it. It is
+// the net/http counterpart of ConfigureProxy, so every stack a provider uses reads
+// proxy_config by the same rules.
 //
-// ws.Dialer.Proxy dispatches on the resolved proxy URL's scheme internally (HTTP CONNECT tunneling for
-// "http", golang.org/x/net/proxy.FromURL — which handles "socks5" — for everything else), so unlike the
-// fasthttp path there is no need for separate HTTP vs SOCKS5 dialer constructors.
-func ConfigureWebSocketProxy(dialer *ws.Dialer, proxyConfig *schemas.ProxyConfig) (*ws.Dialer, error) {
+// A nil config, type "none", or an http/socks5 config with no URL returns a nil
+// Proxy func: the caller keeps its own default. The UI saves "none" when the proxy
+// form is left alone, so "none" must mean "not configured", not "force direct".
+//
+// net/http dispatches on the proxy URL's scheme (HTTP CONNECT for "http", SOCKS5
+// for "socks5"), so both types share one path.
+func NetHTTPProxy(proxyConfig *schemas.ProxyConfig) (func(*http.Request) (*url.URL, error), *tls.Config, error) {
+	proxy, targetTLS, _, err := NetHTTPProxyWithHopTLS(proxyConfig)
+	return proxy, targetTLS, err
+}
+
+// NetHTTPProxyWithHopTLS is NetHTTPProxy that also returns hopTLS, the TLS config for
+// the connection to an https:// proxy itself: its CA and skip_tls_verify. targetTLS
+// trusts the same CA (a TLS-inspecting proxy re-signs targets with it) and always
+// verifies, so the skip never reaches a target. hopTLS is a separate copy.
+func NetHTTPProxyWithHopTLS(proxyConfig *schemas.ProxyConfig) (proxy func(*http.Request) (*url.URL, error), targetTLS, hopTLS *tls.Config, err error) {
 	if proxyConfig == nil {
-		return dialer, nil
+		return nil, nil, nil, nil
 	}
 
 	switch proxyConfig.Type {
 	case schemas.NoProxy:
-		return dialer, nil
+		return nil, nil, nil, nil
 	case schemas.HTTPProxy, schemas.Socks5Proxy:
 		if proxyConfig.URL != nil && proxyConfig.URL.IsFromSecret() && proxyConfig.URL.GetValue() == "" {
-			return nil, fmt.Errorf("invalid proxy configuration: %s references %q but it resolved to an empty value", "proxy.url", proxyConfig.URL.GetRawRef())
+			return nil, nil, nil, fmt.Errorf("invalid proxy configuration: %s references %q but it resolved to an empty value", "proxy.url", proxyConfig.URL.GetRawRef())
 		}
 		proxyURLValue := proxyConfig.URL.GetValue()
 		if proxyURLValue == "" {
-			getLogger().Warn("Warning: proxy URL is required for setting up WebSocket proxy")
-			return dialer, nil
+			getLogger().Warn("Warning: proxy URL is required for setting up proxy")
+			return nil, nil, nil, nil
 		}
-		parsedURL, err := url.Parse(proxyURLValue)
+		defaultScheme := "http"
+		if proxyConfig.Type == schemas.Socks5Proxy {
+			defaultScheme = "socks5"
+		}
+		parsedURL, err := url.Parse(proxyURLWithScheme(proxyURLValue, defaultScheme))
 		if err != nil {
-			return nil, fmt.Errorf("invalid proxy configuration: invalid proxy URL: %w", err)
+			return nil, nil, nil, fmt.Errorf("invalid proxy configuration: invalid proxy URL: %w", err)
 		}
 		proxyUsername := proxyConfig.Username.GetValue()
 		proxyPassword := proxyConfig.Password.GetValue()
 		if proxyUsername != "" && proxyPassword != "" {
 			parsedURL.User = url.UserPassword(proxyUsername, proxyPassword)
 		}
-		dialer.Proxy = http.ProxyURL(parsedURL)
+		proxy = http.ProxyURL(parsedURL)
 	case schemas.EnvProxy:
-		dialer.Proxy = http.ProxyFromEnvironment
+		proxy = EnvProxyFunc()
 	default:
-		return nil, fmt.Errorf("invalid proxy configuration: unsupported proxy type: %s", proxyConfig.Type)
+		return nil, nil, nil, fmt.Errorf("invalid proxy configuration: unsupported proxy type: %s", proxyConfig.Type)
 	}
-
-	if proxyConfig.CACertPEM != nil && proxyConfig.CACertPEM.IsFromSecret() && proxyConfig.CACertPEM.GetValue() == "" {
-		return nil, fmt.Errorf("invalid proxy configuration: %s references %q but it resolved to an empty value", "proxy.ca_cert_pem", proxyConfig.CACertPEM.GetRawRef())
-	}
-	proxyCACertPEM := proxyConfig.CACertPEM.GetValue()
-	if proxyCACertPEM != "" {
-		tlsConfig, err := createTLSConfigWithCA(proxyCACertPEM)
-		if err != nil {
-			return nil, fmt.Errorf("invalid proxy configuration: invalid proxy CA certificate: %w", err)
-		} else {
-			dialer.TLSClientConfig = tlsConfig
+	if noProxy := proxyConfig.NoProxy; noProxy != "" {
+		configured := proxy
+		proxy = func(req *http.Request) (*url.URL, error) {
+			if network.MatchesNoProxy(req.URL.Hostname(), noProxy) {
+				return nil, nil
+			}
+			return configured(req)
 		}
 	}
 
+	if proxyConfig.CACertPEM != nil && proxyConfig.CACertPEM.IsFromSecret() && proxyConfig.CACertPEM.GetValue() == "" {
+		return nil, nil, nil, fmt.Errorf("invalid proxy configuration: %s references %q but it resolved to an empty value", "proxy.ca_cert_pem", proxyConfig.CACertPEM.GetRawRef())
+	}
+	var tlsConfig *tls.Config
+	if proxyCACertPEM := proxyConfig.CACertPEM.GetValue(); proxyCACertPEM != "" {
+		var err error
+		tlsConfig, err = createTLSConfigWithCA(proxyCACertPEM)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("invalid proxy configuration: invalid proxy CA certificate: %w", err)
+		}
+	}
+
+	// targetTLS trusts the proxy CA and never skips verification; skip_tls_verify covers
+	// only hopTLS, the https:// proxy's own certificate (see DialHTTPSProxyWithHopTLS).
+	return proxy, tlsConfig, proxyHopTLS(tlsConfig, proxyConfig.SkipTLSVerify), nil
+}
+
+// proxyHopTLS is the TLS config for the hop to an https:// proxy: a copy of caTLS (the
+// proxy CA on the system roots, or nil for the system roots), with verification off when
+// skip is set. nil when there is neither a CA nor a skip. caTLS is never modified.
+func proxyHopTLS(caTLS *tls.Config, skip bool) *tls.Config {
+	var hop *tls.Config
+	if caTLS != nil {
+		hop = caTLS.Clone()
+	}
+	return withProxySkipVerify(hop, skip)
+}
+
+// withProxySkipVerify turns certificate verification off on the proxy TLS config when
+// skip is set (an inherited global proxy with skip_tls_verify), creating one if needed.
+func withProxySkipVerify(tlsConfig *tls.Config, skip bool) *tls.Config {
+	if !skip {
+		return tlsConfig
+	}
+	if tlsConfig == nil {
+		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	tlsConfig.InsecureSkipVerify = true
+	return tlsConfig
+}
+
+// EnvProxyFunc returns a net/http Proxy func for HTTP_PROXY, HTTPS_PROXY and
+// NO_PROXY (upper- or lower-case), read when EnvProxyFunc is called.
+//
+// http.ProxyFromEnvironment reads the environment once per process and caches it,
+// while fasthttp's env dialer (envProxyDialFunc, used by
+// ConfigureProxy for type "environment") reads it each time a client is built.
+// Reading at client build here keeps a provider's net/http and fasthttp stacks on
+// the same values across provider rebuilds.
+//
+// Like http.ProxyFromEnvironment it picks the variable by request scheme (https ->
+// HTTPS_PROXY, http -> HTTP_PROXY) and never proxies localhost or loopback targets.
+// One difference: when both spellings of a variable are set, golang.org/x/net's
+// httpproxy (used here and by fasthttpproxy) prefers the lowercase one, while the
+// copy vendored in net/http prefers the uppercase one. Using x/net everywhere keeps
+// every provider stack on the same answer.
+func EnvProxyFunc() func(*http.Request) (*url.URL, error) {
+	proxyFunc := httpproxy.FromEnvironment().ProxyFunc()
+	return func(req *http.Request) (*url.URL, error) {
+		return proxyFunc(req.URL)
+	}
+}
+
+// ConfigureWebSocketProxy sets up a proxy for a WebSocket dialer from the provider's
+// proxy configuration, using the same rules as NetHTTPProxy.
+// Unlike ConfigureProxy (which fails fast by swapping in an always-erroring fasthttp.DialFunc on a
+// client that's built once and reused silently), this returns an error directly: callers resolve proxy
+// configuration fresh on every dial, so a returned error surfaces immediately instead of on first use.
+func ConfigureWebSocketProxy(dialer *ws.Dialer, proxyConfig *schemas.ProxyConfig) (*ws.Dialer, error) {
+	proxy, tlsConfig, hopTLS, err := NetHTTPProxyWithHopTLS(proxyConfig)
+	if err != nil {
+		return nil, err
+	}
+	if tlsConfig != nil {
+		dialer.TLSClientConfig = tlsConfig
+	}
+	if proxy == nil {
+		return dialer, nil
+	}
+	// The websocket library's own proxy support knows http and socks5 but not https
+	// proxies, so the dialer reaches the proxy through network.DialViaProxyTLS, as
+	// every other provider stack does. The library calls NetDialTLSContext only for
+	// wss:// and then skips its own TLS, and NetDialContext for ws://, so the scheme
+	// the proxy is chosen by is still the request's.
+	dialer.Proxy = nil
+	dialer.NetDialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return dialWebSocketUpstream(ctx, proxy, "http", addr, hopTLS)
+	}
+	dialer.NetDialTLSContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		conn, err := dialWebSocketUpstream(ctx, proxy, "https", addr, hopTLS)
+		if err != nil {
+			return nil, err
+		}
+		cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+		if dialer.TLSClientConfig != nil {
+			cfg = dialer.TLSClientConfig.Clone()
+		}
+		if cfg.ServerName == "" {
+			cfg.ServerName = network.DialAddrHost(addr)
+		}
+		// The upgrade is an HTTP/1.1 request: never let the upstream pick h2.
+		cfg.NextProtos = []string{"http/1.1"}
+		tlsConn := tls.Client(conn, cfg)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
+	}
 	return dialer, nil
+}
+
+// DialHTTPSProxyWithHopTLS makes transport reach an https:// proxy with hopTLS (see
+// NetHTTPProxyWithHopTLS) instead of TLSClientConfig; see network.DialHTTPSProxyWithHopTLS.
+func DialHTTPSProxyWithHopTLS(transport *http.Transport, hopTLS *tls.Config) {
+	network.DialHTTPSProxyWithHopTLS(transport, hopTLS)
+}
+
+// dialWebSocketUpstream opens the TCP stream to a WebSocket upstream: through the proxy
+// that proxy picks for scheme://addr, or directly when it picks none.
+func dialWebSocketUpstream(ctx context.Context, proxy func(*http.Request) (*url.URL, error), scheme, addr string, proxyTLS *tls.Config) (net.Conn, error) {
+	proxyURL, err := proxy(&http.Request{URL: &url.URL{Scheme: scheme, Host: addr}})
+	if err != nil {
+		return nil, err
+	}
+	if proxyURL == nil {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	return network.DialViaProxyTLS(ctx, proxyURL, addr, proxyTLS)
+}
+
+// NewProviderHTTPClient builds the *http.Client a provider hands to libraries that
+// only accept one, for calls that do not go to its inference endpoint: OAuth token
+// exchange and refresh (golang.org/x/oauth2 for Vertex and Databricks, azidentity for
+// Azure). Only the API is net/http. Requests run on fasthttp through
+// fasthttpRoundTripper, over a client whose proxy comes from the same ConfigureProxy
+// the inference clients use, so there is one proxy implementation for every
+// provider call except Bedrock's HTTP/2 runtime client.
+//
+// When proxy_config names a proxy, it is used. Otherwise the client proxies from the
+// environment (HTTP_PROXY, HTTPS_PROXY, NO_PROXY), as http.DefaultTransport did for
+// these calls before, so a deployment that relied on HTTPS_PROXY sees no change.
+//
+// Local and instance-metadata targets always connect directly (see
+// network.IsLocalOrMetadataHost), and direct connections are not held to ConfigureDialer's
+// private-network rules: managed identity must reach IMDS at 169.254.169.254, and a
+// token endpoint behind private link resolves to a private address. That is the
+// reach these calls had on http.DefaultTransport.
+//
+// TLS follows network_config (custom CA, insecure_skip_verify) layered on the proxy's
+// CA, via ConfigureTLS. An invalid proxy or TLS config does not fail provider
+// construction: every request returns the configuration error instead.
+func NewProviderHTTPClient(proxyConfig *schemas.ProxyConfig, networkConfig schemas.NetworkConfig, logger schemas.Logger) *http.Client {
+	timeout := time.Duration(networkConfig.DefaultRequestTimeoutInSeconds) * time.Second
+	client := &fasthttp.Client{
+		ReadTimeout:              timeout,
+		WriteTimeout:             timeout,
+		MaxIdleConnDuration:      30 * time.Second,
+		MaxResponseBodySize:      maxAuthResponseBytes,
+		NoDefaultUserAgentHeader: true,
+	}
+	effective := proxyConfig
+	if !namesProxy(proxyConfig) {
+		effective = &schemas.ProxyConfig{Type: schemas.EnvProxy}
+	}
+	schemes := &sync.Map{} // dial address -> request scheme, for the environment dialer
+	client = configureProxy(client, effective, logger, func(addr string) string {
+		if scheme, ok := schemes.Load(addr); ok {
+			return scheme.(string)
+		}
+		return ""
+	})
+	client = ConfigureTLS(client, networkConfig, logger)
+	client.Dial = directForLocalTargets(client.Dial, timeout)
+	client.Transport = NewContextTransport()
+	return &http.Client{Transport: &fasthttpRoundTripper{client: client, schemes: schemes}, Timeout: timeout}
+}
+
+// NewHTTPClientOn returns an *http.Client that sends its requests on client, for a call that
+// must keep the inference client's ConfigureProxy, ConfigureDialer and ConfigureTLS setup but
+// goes through a library or helper that only takes an *http.Client.
+func NewHTTPClientOn(client *fasthttp.Client, timeout time.Duration) *http.Client {
+	return &http.Client{Transport: &fasthttpRoundTripper{client: client}, Timeout: timeout}
+}
+
+// namesProxy reports whether proxyConfig names a proxy. nil, an empty type and the
+// UI's default "none" all mean "not configured".
+func namesProxy(proxyConfig *schemas.ProxyConfig) bool {
+	return proxyConfig != nil && proxyConfig.Type != "" && proxyConfig.Type != schemas.NoProxy
+}
+
+// directForLocalTargets wraps a proxy dialer for the auth client. Local and
+// instance-metadata targets, no_proxy matches (errBypassProxy) and a client with no
+// proxy dialer at all connect directly with a plain dial.
+func directForLocalTargets(proxyDial fasthttp.DialFunc, timeout time.Duration) fasthttp.DialFunc {
+	dialer := &net.Dialer{Timeout: timeout}
+	direct := func(addr string) (net.Conn, error) {
+		return dialer.Dial("tcp", addr)
+	}
+	if proxyDial == nil {
+		return direct
+	}
+	return func(addr string) (net.Conn, error) {
+		if network.IsLocalOrMetadataHost(network.DialAddrHost(addr)) {
+			return direct(addr)
+		}
+		conn, err := proxyDial(addr)
+		if errors.Is(err, errBypassProxy) {
+			return direct(addr)
+		}
+		return conn, err
+	}
+}
+
+// fasthttpRoundTripper implements http.RoundTripper on a fasthttp.Client, so
+// libraries that require an *http.Client run on the same dialer, proxy and TLS
+// setup as the rest of the provider. http.Client calls RoundTrip once per redirect
+// hop, so redirect handling and CheckRedirect keep working above it.
+//
+// The response body is buffered: these calls (token exchange, bounded URL fetches)
+// are small, and fasthttp returns the body in a pooled buffer that must be copied
+// out before the response is released anyway.
+//
+// The request context is honoured the way net/http honours it: the context
+// transport (NewContextTransport) closes the socket once the request is on the
+// wire, and RoundTrip itself returns ctx.Err() as soon as the context ends, even
+// while fasthttp is still dialing, which fasthttp cannot interrupt.
+type fasthttpRoundTripper struct {
+	client  *fasthttp.Client
+	schemes *sync.Map // non-nil: record each request's scheme under its dial address
+}
+
+// maxAuthResponseBytes caps a token or credential response on the auth client:
+// fasthttpRoundTripper buffers the whole body, so an unbounded one would be held twice.
+const maxAuthResponseBytes = 4 << 20
+
+// dialAddr is the host:port fasthttp dials for u, the port defaulted by scheme.
+func dialAddr(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port)
+}
+
+func (rt *fasthttpRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body []byte
+	if req.Body != nil && req.Body != http.NoBody {
+		var err error
+		body, err = io.ReadAll(req.Body)
+		req.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	freq := fasthttp.AcquireRequest()
+	fresp := fasthttp.AcquireResponse()
+	release := func() {
+		fasthttp.ReleaseRequest(freq)
+		fasthttp.ReleaseResponse(fresp)
+	}
+	if rt.schemes != nil {
+		rt.schemes.Store(dialAddr(req.URL), req.URL.Scheme)
+	}
+	freq.SetRequestURI(req.URL.String())
+	freq.Header.SetMethod(req.Method)
+	for name, values := range req.Header {
+		for _, value := range values {
+			freq.Header.Add(name, value)
+		}
+	}
+	if req.Host != "" && req.Host != req.URL.Host {
+		freq.UseHostHeader = true
+		freq.Header.SetHost(req.Host)
+	}
+	if body != nil {
+		freq.SetBody(body)
+	}
+
+	ctx := req.Context()
+	unbind := bindRequestContext(freq, ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- rt.client.Do(freq, fresp)
+	}()
+
+	var err error
+	select {
+	case err = <-done:
+		unbind()
+	case <-ctx.Done():
+		// fasthttp may still be dialing; let it finish in the background and
+		// release the pooled objects only once it has.
+		go func() {
+			<-done
+			unbind()
+			release()
+		}()
+		return nil, ctx.Err()
+	}
+	defer release()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, err
+	}
+
+	statusCode := fresp.StatusCode()
+	resp := &http.Response{
+		Status:     fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode)),
+		StatusCode: statusCode,
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     make(http.Header),
+		Request:    req,
+	}
+	for name, value := range fresp.Header.All() {
+		resp.Header.Add(string(name), string(value))
+	}
+	respBody := append([]byte(nil), fresp.Body()...)
+	resp.Body = io.NopCloser(bytes.NewReader(respBody))
+	resp.ContentLength = int64(len(respBody))
+	return resp, nil
 }
 
 // createTLSConfigWithCA creates a TLS configuration with a custom CA certificate
@@ -843,19 +1431,30 @@ func createTLSConfigWithCA(caCertPEM string) (*tls.Config, error) {
 // ConfigureTLS applies TLS settings from NetworkConfig to the fasthttp client.
 // It merges with any existing TLSConfig (e.g., from ConfigureProxy).
 func ConfigureTLS(client *fasthttp.Client, networkConfig schemas.NetworkConfig, logger schemas.Logger) *fasthttp.Client {
-	if networkConfig.CACertPEM != nil && networkConfig.CACertPEM.IsFromSecret() && networkConfig.CACertPEM.GetValue() == "" {
-		errMsg := fmt.Sprintf("invalid provider configuration: %s references %q but it resolved to an empty value", "network_config.ca_cert_pem", networkConfig.CACertPEM.GetRawRef())
-		logger.Error(errMsg)
-		client.Dial = dialErrorFunc(errMsg)
+	tlsConfig, err := networkTLSConfig(client.TLSConfig, networkConfig, logger)
+	if err != nil {
+		logger.Error(err.Error())
+		client.Dial = dialErrorFunc(err.Error())
 		return client
+	}
+	client.TLSConfig = tlsConfig
+	return client
+}
+
+// networkTLSConfig layers NetworkConfig's TLS settings (insecure_skip_verify, a
+// custom CA) onto base, which may already trust a proxy CA. base is returned
+// unchanged when neither setting is present, and never mutated otherwise.
+func networkTLSConfig(base *tls.Config, networkConfig schemas.NetworkConfig, logger schemas.Logger) (*tls.Config, error) {
+	if networkConfig.CACertPEM != nil && networkConfig.CACertPEM.IsFromSecret() && networkConfig.CACertPEM.GetValue() == "" {
+		return nil, fmt.Errorf("invalid provider configuration: %s references %q but it resolved to an empty value", "network_config.ca_cert_pem", networkConfig.CACertPEM.GetRawRef())
 	}
 
 	caCertPEM := networkConfig.CACertPEM.GetValue()
 	if !networkConfig.InsecureSkipVerify && caCertPEM == "" {
-		return client
+		return base, nil
 	}
 
-	tlsConfig := client.TLSConfig
+	tlsConfig := base
 	if tlsConfig == nil {
 		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	} else {
@@ -884,9 +1483,90 @@ func ConfigureTLS(client *fasthttp.Client, networkConfig schemas.NetworkConfig, 
 		}
 	}
 
-	client.TLSConfig = tlsConfig
-	return client
+	return tlsConfig, nil
 }
+
+// proxyDialFunc returns a fasthttp dialer that reaches each target through rawURL with
+// network.DialViaProxy: dual-stack, and bounded by network.ProxyHandshakeTimeout for the
+// dial and the CONNECT or SOCKS5 handshake. fasthttp calls a Dial func without any
+// deadline, and fasthttpproxy's dialers wait for the handshake indefinitely, so a proxy
+// that accepts connections and never answers used to hang every request. A URL without
+// a scheme takes defaultScheme. proxyTLS verifies an https:// proxy (nil: system roots).
+func proxyDialFunc(rawURL, defaultScheme string, proxyTLS *tls.Config) fasthttp.DialFunc {
+	proxyURL, err := url.Parse(proxyURLWithScheme(rawURL, defaultScheme))
+	if err != nil {
+		return dialErrorFunc("invalid proxy configuration: invalid proxy URL")
+	}
+	return func(addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), proxyHandshakeTimeout)
+		defer cancel()
+		return network.DialViaProxyTLS(ctx, proxyURL, addr, proxyTLS)
+	}
+}
+
+// proxyURLWithScheme prefixes a proxy URL written without a scheme (host:port) with
+// defaultScheme, the scheme of its proxy type. It must run before url.Parse, which reads
+// "proxy.corp:3128" as scheme "proxy.corp" and refuses "127.0.0.1:3128", so every stack
+// (fasthttp, net/http, WebSocket) reads a bare proxy_config URL the same way.
+func proxyURLWithScheme(rawURL, defaultScheme string) string {
+	if strings.Contains(rawURL, "://") {
+		return rawURL
+	}
+	return defaultScheme + "://" + rawURL
+}
+
+// proxyHandshakeTimeout bounds the dial and handshake of provider proxy dialers. A
+// variable so tests can shorten it.
+var proxyHandshakeTimeout = network.ProxyHandshakeTimeout
+
+// envProxyDialFunc is the fasthttp dialer for proxy_config type "environment". It
+// reads HTTP_PROXY, HTTPS_PROXY and NO_PROXY (either case) once, when the client is
+// built, and reaches each proxy through network.DialViaProxy (dual-stack, bounded
+// handshake).
+//
+// It replaces fasthttpproxy.FasthttpProxyHTTPDialer. That dialer connects to the proxy
+// over tcp4 only, waits for the handshake indefinitely, and for a target it should not
+// proxy (a NO_PROXY match, localhost, no variable set) dials the target itself, which
+// skips the checks the caller's direct dial applies: ConfigureDialer's private-network
+// rules for inference, the SSRF dialer for URL fetches. This one returns errBypassProxy
+// instead, so every direct connection goes through the caller.
+//
+// A fasthttp dialer sees only host:port, not the scheme. schemeFor supplies it when the
+// caller knows it (the auth client records each request's scheme); with nil, or when it
+// returns "", the variable is chosen by port the way fasthttpproxy chooses it: 443 uses
+// HTTPS_PROXY, any other port uses HTTP_PROXY.
+// proxyTLS verifies an https:// proxy the variables name (nil: system roots).
+func envProxyDialFunc(proxyTLS *tls.Config, schemeFor func(addr string) string) fasthttp.DialFunc {
+	proxyFunc := httpproxy.FromEnvironment().ProxyFunc()
+	return func(addr string) (net.Conn, error) {
+		scheme := ""
+		if schemeFor != nil {
+			scheme = schemeFor(addr)
+		}
+		if scheme == "" {
+			scheme = "http"
+			if strings.HasSuffix(addr, ":443") {
+				scheme = "https"
+			}
+		}
+		proxyURL, err := proxyFunc(&url.URL{Scheme: scheme, Host: addr})
+		if err != nil {
+			return nil, fmt.Errorf("invalid proxy configuration: %w", err)
+		}
+		if proxyURL == nil {
+			return nil, errBypassProxy
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), proxyHandshakeTimeout)
+		defer cancel()
+		return network.DialViaProxyTLS(ctx, proxyURL, addr, proxyTLS)
+	}
+}
+
+// errBypassProxy is returned by the proxy dialers ConfigureProxy installs when the
+// target should not be proxied (a no_proxy or NO_PROXY match, or no environment
+// proxy for it). The caller's direct dial catches it: ConfigureDialer for inference
+// clients, the SSRF dialer for URL fetches, directForLocalTargets for auth clients.
+var errBypassProxy = errors.New("target matches no_proxy: dial directly")
 
 func dialErrorFunc(message string) fasthttp.DialFunc {
 	return func(_ string) (net.Conn, error) {
@@ -998,11 +1678,13 @@ func ExtractProviderResponseHeaders(resp *fasthttp.Response) map[string]string {
 
 // ExtractPassthroughProviderResponseHeaders extracts and filters response headers from a
 // fasthttp response. Transport-level and credential-bearing headers are excluded, except
-// content-type, which the passthrough response must retain.
+// content-type, which the passthrough response must retain. A content-type the upstream did
+// not send stays absent: fasthttp otherwise reports text/plain for it, which mislabels streams.
 func ExtractPassthroughProviderResponseHeaders(resp *fasthttp.Response) map[string]string {
 	if resp == nil {
 		return nil
 	}
+	resp.Header.SetNoDefaultContentType(true)
 	headers := make(map[string]string)
 	resp.Header.VisitAll(func(key, value []byte) {
 		k := string(key)
@@ -1042,12 +1724,35 @@ func ExtractProviderResponseHeadersFromHTTP(resp *http.Response) map[string]stri
 	return headers
 }
 
+// ExtractPassthroughProviderResponseHeadersFromHTTP is the net/http twin of
+// ExtractPassthroughProviderResponseHeaders: a passthrough caller decodes the body by the upstream
+// Content-Type, so it is kept even though the generic provider-header filter drops it.
+func ExtractPassthroughProviderResponseHeadersFromHTTP(resp *http.Response) map[string]string {
+	if resp == nil {
+		return nil
+	}
+	headers := make(map[string]string)
+	for k, values := range resp.Header {
+		kLower := strings.ToLower(k)
+		if shouldFilterProviderResponseHeader(kLower) && kLower != "content-type" {
+			continue
+		}
+		if len(values) > 0 {
+			headers[k] = strings.Join(values, ", ")
+		}
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return headers
+}
+
 // SetExtraHeaders sets additional headers from NetworkConfig to the fasthttp request.
 // This allows users to configure custom headers for their provider requests.
 // Header keys are canonicalized using textproto.CanonicalMIMEHeaderKey to avoid duplicates.
 // It accepts a list of headers (all canonicalized) to skip for security reasons.
 // Headers are only set if they don't already exist on the request to avoid overwriting important headers.
-func SetExtraHeaders(ctx context.Context, req *fasthttp.Request, extraHeaders map[string]string, skipHeaders []string) {
+func SetExtraHeaders(ctx context.Context, req *fasthttp.Request, extraHeaders map[string]schemas.SecretVar, skipHeaders []string) {
 	for key, value := range extraHeaders {
 		canonicalKey := textproto.CanonicalMIMEHeaderKey(key)
 		if skipHeaders != nil {
@@ -1057,7 +1762,7 @@ func SetExtraHeaders(ctx context.Context, req *fasthttp.Request, extraHeaders ma
 		}
 		// Only set the header if it doesn't already exist to avoid overwriting important headers
 		if len(req.Header.Peek(canonicalKey)) == 0 {
-			req.Header.Set(canonicalKey, value)
+			req.Header.Set(canonicalKey, value.GetValue())
 		}
 	}
 	// Give priority to extra headers in the context
@@ -1189,12 +1894,95 @@ func setPassthroughHeaders(ctx context.Context, req *fasthttp.Request, provider 
 	}
 }
 
+// StripCallerAuthForInsecureURL removes a forwarded caller Authorization header from
+// passthrough safe headers when the resolved upstream URL is neither HTTPS nor a
+// loopback address (RFC 6750 section 5.3; loopback is exempt per the RFC 8252
+// section 8.3 rationale - the bytes never leave the machine). The transport vets
+// which providers may receive caller auth, but the provider BaseURL is resolved in
+// core, so this is the last place that sees the final scheme. Stripping fails
+// closed: key selection was skipped for caller-auth requests, so an insecure
+// upstream sees an unauthenticated request instead of a cleartext token.
+func StripCallerAuthForInsecureURL(requestURL string, safeHeaders map[string]string) {
+	if len(safeHeaders) == 0 {
+		return
+	}
+	u, err := url.Parse(requestURL)
+	if err == nil && (strings.EqualFold(u.Scheme, "https") || isLoopbackHost(u.Hostname())) {
+		return
+	}
+	for k := range safeHeaders {
+		if strings.EqualFold(k, "authorization") {
+			delete(safeHeaders, k)
+		}
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// passthroughPathDelimiters restores the bytes a client sent for a decoded passthrough path
+// before it is joined onto the base URL: a literal % can only have arrived as %25 and is
+// re-encoded first (the replacer is single-pass, so the %3F/%23 it emits are not touched),
+// and ? and # would otherwise end the path as a query or fragment.
+var passthroughPathDelimiters = strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
+
+// BuildPassthroughURL joins a provider base URL with a caller-supplied passthrough path and
+// raw query, and refuses any combination whose resolved authority differs from the base URL.
+// The path arrives percent-decoded from the transport and is sent on as received, except
+// that %, ? and # are re-encoded (see passthroughPathDelimiters) so the upstream sees the
+// bytes the client sent; nothing is cleaned or normalised. It must already be a rooted path:
+// empty, or starting with exactly one "/". A remainder such as "@host/x" or "//host/x"
+// appended to a bare origin would otherwise turn the base host into userinfo or a
+// scheme-relative authority and send the operator's credential to a caller-chosen host. The
+// transport validates the path before dispatch; this is the last check before the dial.
+func BuildPassthroughURL(baseURL, path, rawQuery string) (string, error) {
+	base := strings.TrimRight(baseURL, "/")
+	baseParsed, err := url.Parse(base)
+	if err != nil || baseParsed.Scheme == "" || baseParsed.Host == "" {
+		return "", fmt.Errorf("invalid provider base url %q", baseURL)
+	}
+	if path != "" && (!strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//")) {
+		return "", fmt.Errorf("invalid passthrough path %q: must be a rooted path", path)
+	}
+	// The transport hands over the decoded path, so a client's %25, %3F or %23 arrives as a
+	// literal %, ? or #. Joined as-is the upstream would decode % once more or see the path
+	// end at the ? or #; re-encode them so the path stays exactly what was sent. The real
+	// query arrives separately in rawQuery.
+	path = passthroughPathDelimiters.Replace(path)
+	full := base + path
+	if rawQuery != "" {
+		full += "?" + rawQuery
+	}
+	resolved, err := url.Parse(full)
+	if err != nil {
+		return "", fmt.Errorf("invalid passthrough url: %w", err)
+	}
+	if resolved.Scheme != baseParsed.Scheme || resolved.Host != baseParsed.Host || resolved.User.String() != baseParsed.User.String() {
+		return "", fmt.Errorf("passthrough url does not stay on provider host %q", baseParsed.Host)
+	}
+	return full, nil
+}
+
 // GetPathFromContext gets the path from the context, if it exists, otherwise returns the default path.
 func GetPathFromContext(ctx context.Context, defaultPath string) string {
 	if pathInContext, ok := ctx.Value(schemas.BifrostContextKeyURLPath).(string); ok {
 		return pathInContext
 	}
 	return defaultPath
+}
+
+// IsAbsoluteRequestURL reports whether a request-path override is a full URL (scheme and host)
+// that GetRequestPath sends requests to directly, rather than a path on the provider's base URL.
+func IsAbsoluteRequestURL(s string) bool {
+	u, err := url.Parse(strings.TrimSpace(s))
+	return err == nil && u != nil && u.IsAbs() && u.Host != ""
 }
 
 // GetRequestPath gets the request path from the context, if it exists, checking for path overrides in the custom provider config.
@@ -1219,7 +2007,7 @@ func GetRequestPath(ctx context.Context, defaultPath string, customProviderConfi
 			}
 
 			// Treat absolute URLs with scheme+host as full URLs.
-			if u, err := url.Parse(override); err == nil && u != nil && u.IsAbs() && u.Host != "" {
+			if IsAbsoluteRequestURL(override) {
 				return override, true
 			}
 
@@ -1250,8 +2038,6 @@ func CheckAndGetRawRequestBody(ctx context.Context, request RequestBodyGetter) (
 type RequestBodyWithExtraParams interface {
 	GetExtraParams() map[string]interface{}
 }
-
-type RequestBodyConverter func() (RequestBodyWithExtraParams, error)
 
 // IsLargePayloadPassthroughEnabled returns true when large payload mode has already
 // prepared an upstream body reader in context.
@@ -2004,69 +2790,115 @@ func StartScopedPhaseSpan(ctx *schemas.BifrostContext, name string) (schemas.Tra
 	return t, h, func() { ctx.SetValue(schemas.BifrostContextKeySpanID, prev) }
 }
 
-// CheckContextAndGetRequestBody checks if the raw request body should be used, and returns it if it exists.
-func CheckContextAndGetRequestBody(ctx context.Context, request RequestBodyGetter, requestConverter RequestBodyConverter) ([]byte, *schemas.BifrostError) {
+// CheckContextAndGetRequestBody returns the raw request body when the context asks for it,
+// and otherwise converts the request with requestConverter and marshals the result.
+//
+// The converter returns its concrete body pointer (P), not the RequestBodyWithExtraParams
+// interface. Converters return nil for a request they cannot build, and a nil pointer
+// returned as the interface is a non-nil interface value: it would pass a nil check and
+// then panic in MarshalJSON on the nil receiver. Keeping the pointer type makes the nil
+// check a plain pointer comparison, enforced at every call site by the compiler. Every
+// pointer type shares one GC shape, so this is a single instantiation, and passing the
+// pointer on as an interface does not allocate.
+func CheckContextAndGetRequestBody[B any, P interface {
+	*B
+	RequestBodyWithExtraParams
+}](ctx context.Context, request RequestBodyGetter, requestConverter func() (P, error)) ([]byte, *schemas.BifrostError) {
 	if IsLargePayloadPassthroughEnabled(ctx) {
 		return nil, nil
 	}
-
-	rawBody, ok := CheckAndGetRawRequestBody(ctx, request)
-	if !ok {
-		// The converting path splits into two non-overlapping overhead phases so their
-		// costs are attributed separately (and never double-counted): "convertor" for
-		// the Bifrost->provider format conversion, then "request-marshal" for the JSON
-		// encode. The raw-body passthrough branch does neither.
-		ct, chdl := startPhaseSpan(ctx, "convertor")
-		convertedBody, err := requestConverter()
-		if err != nil {
-			if ct != nil {
-				ct.EndSpan(chdl, schemas.SpanStatusError, err.Error())
-			}
-			// Caller-fault refusals carry their own 400; everything else is a conversion
-			// bug on our side and keeps the 500 default.
-			if badRequest, ok := AsBifrostBadRequestError(err); ok {
-				return nil, badRequest
-			}
-			return nil, NewBifrostOperationError(schemas.ErrRequestBodyConversion, err)
-		}
-		if ct != nil {
-			ct.EndSpan(chdl, schemas.SpanStatusOk, "")
-		}
-		if convertedBody == nil {
-			return nil, NewBifrostOperationError("request body is not provided", nil)
-		}
-
-		mt, mhdl := startPhaseSpan(ctx, "request-marshal")
-		// Indenting is removed to reduce data on wire
-		jsonBody, err := MarshalProviderRequest(convertedBody)
-		if err != nil {
-			if mt != nil {
-				mt.EndSpan(mhdl, schemas.SpanStatusError, err.Error())
-			}
-			return nil, NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
-		}
-		// Merge ExtraParams into the JSON if passthrough is enabled
-		if ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams) != nil && ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams) == true {
-			extraParams := convertedBody.GetExtraParams()
-			if len(extraParams) > 0 {
-				// Use order-preserving merge to avoid destroying key ordering in
-				// tool schemas and other order-sensitive JSON structures.
-				jsonBody, err = MergeExtraParamsIntoJSON(jsonBody, extraParams)
-				if err != nil {
-					if mt != nil {
-						mt.EndSpan(mhdl, schemas.SpanStatusError, err.Error())
-					}
-					return nil, NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
-				}
-			}
-		}
-		if mt != nil {
-			mt.EndSpan(mhdl, schemas.SpanStatusOk, "")
-		}
-		return jsonBody, nil
-	} else {
+	if rawBody, ok := CheckAndGetRawRequestBody(ctx, request); ok {
 		return rawBody, nil
 	}
+	// The converting path splits into two non-overlapping overhead phases so their costs are
+	// attributed separately (and never double-counted): "convertor" for the Bifrost->provider
+	// format conversion, then "request-marshal" for the JSON encode. The raw-body passthrough
+	// branch does neither.
+	ct, chdl := startPhaseSpan(ctx, "convertor")
+	convertedBody, err := requestConverter()
+	if bifrostErr := endConvertorPhase(ct, chdl, err); bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	if convertedBody == nil {
+		return nil, NewBifrostOperationError("request body is not provided", nil)
+	}
+	return marshalConvertedRequestBody(ctx, convertedBody)
+}
+
+// CheckContextAndGetRequestBodyFromInterface is CheckContextAndGetRequestBody for a
+// converter that can return more than one concrete body type, such as the custom request
+// converters the OpenAI-compatible handlers accept, so its result can only be the
+// interface. Its nil check sees an untyped nil only: a converter used here must return a
+// literal nil, never a nil concrete pointer, when it has no body. Prefer the generic
+// CheckContextAndGetRequestBody wherever the converter has a single concrete type.
+func CheckContextAndGetRequestBodyFromInterface(ctx context.Context, request RequestBodyGetter, requestConverter func() (RequestBodyWithExtraParams, error)) ([]byte, *schemas.BifrostError) {
+	if IsLargePayloadPassthroughEnabled(ctx) {
+		return nil, nil
+	}
+	if rawBody, ok := CheckAndGetRawRequestBody(ctx, request); ok {
+		return rawBody, nil
+	}
+	ct, chdl := startPhaseSpan(ctx, "convertor")
+	convertedBody, err := requestConverter()
+	if bifrostErr := endConvertorPhase(ct, chdl, err); bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	if convertedBody == nil {
+		return nil, NewBifrostOperationError("request body is not provided", nil)
+	}
+	return marshalConvertedRequestBody(ctx, convertedBody)
+}
+
+// endConvertorPhase closes the "convertor" phase span and maps a converter error to the
+// client error: caller-fault refusals carry their own 400, everything else is a
+// conversion bug on our side and keeps the 500 default.
+func endConvertorPhase(ct schemas.Tracer, chdl schemas.SpanHandle, err error) *schemas.BifrostError {
+	if err != nil {
+		if ct != nil {
+			ct.EndSpan(chdl, schemas.SpanStatusError, err.Error())
+		}
+		if badRequest, ok := AsBifrostBadRequestError(err); ok {
+			return badRequest
+		}
+		return NewBifrostOperationError(schemas.ErrRequestBodyConversion, err)
+	}
+	if ct != nil {
+		ct.EndSpan(chdl, schemas.SpanStatusOk, "")
+	}
+	return nil
+}
+
+// marshalConvertedRequestBody encodes a converted, non-nil body under the
+// "request-marshal" phase and merges its extra params when passthrough is enabled.
+func marshalConvertedRequestBody(ctx context.Context, convertedBody RequestBodyWithExtraParams) ([]byte, *schemas.BifrostError) {
+	mt, mhdl := startPhaseSpan(ctx, "request-marshal")
+	// Indenting is removed to reduce data on wire
+	jsonBody, err := MarshalProviderRequest(convertedBody)
+	if err != nil {
+		if mt != nil {
+			mt.EndSpan(mhdl, schemas.SpanStatusError, err.Error())
+		}
+		return nil, NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
+	}
+	// Merge ExtraParams into the JSON if passthrough is enabled
+	if ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams) != nil && ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams) == true {
+		extraParams := convertedBody.GetExtraParams()
+		if len(extraParams) > 0 {
+			// Use order-preserving merge to avoid destroying key ordering in
+			// tool schemas and other order-sensitive JSON structures.
+			jsonBody, err = MergeExtraParamsIntoJSON(jsonBody, extraParams)
+			if err != nil {
+				if mt != nil {
+					mt.EndSpan(mhdl, schemas.SpanStatusError, err.Error())
+				}
+				return nil, NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
+			}
+		}
+	}
+	if mt != nil {
+		mt.EndSpan(mhdl, schemas.SpanStatusOk, "")
+	}
+	return jsonBody, nil
 }
 
 // SetExtraHeadersHTTP sets additional headers from NetworkConfig to the standard HTTP request.
@@ -2074,7 +2906,7 @@ func CheckContextAndGetRequestBody(ctx context.Context, request RequestBodyGette
 // Header keys are canonicalized using textproto.CanonicalMIMEHeaderKey to avoid duplicates.
 // It accepts a list of headers (all canonicalized) to skip for security reasons.
 // Headers are only set if they don't already exist on the request to avoid overwriting important headers.
-func SetExtraHeadersHTTP(ctx context.Context, req *http.Request, extraHeaders map[string]string, skipHeaders []string) {
+func SetExtraHeadersHTTP(ctx context.Context, req *http.Request, extraHeaders map[string]schemas.SecretVar, skipHeaders []string) {
 	for key, value := range extraHeaders {
 		canonicalKey := textproto.CanonicalMIMEHeaderKey(key)
 		if skipHeaders != nil {
@@ -2084,7 +2916,7 @@ func SetExtraHeadersHTTP(ctx context.Context, req *http.Request, extraHeaders ma
 		}
 		// Only set the header if it doesn't already exist to avoid overwriting important headers
 		if req.Header.Get(canonicalKey) == "" {
-			req.Header.Set(canonicalKey, value)
+			req.Header.Set(canonicalKey, value.GetValue())
 		}
 	}
 
@@ -2105,13 +2937,43 @@ func SetExtraHeadersHTTP(ctx context.Context, req *http.Request, extraHeaders ma
 	}
 }
 
+// rootErrorMessage returns a root-level "message" or "detail" string from a parsed
+// provider error body, or "" when the body carries neither. AWS uses a flat "message"
+// for every Bedrock error (the exception name travels separately, in "__type" or the
+// X-Amzn-Errortype header) and FastAPI-based gateways use a flat string "detail", while
+// providers whose errors nest the message under "error" simply have neither root key.
+func rootErrorMessage(raw interface{}) string {
+	body, ok := raw.(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	if message, ok := body["message"].(string); ok {
+		if trimmed := strings.TrimSpace(message); trimmed != "" {
+			return trimmed
+		}
+	}
+	if detail, ok := body["detail"].(string); ok {
+		return strings.TrimSpace(detail)
+	}
+	return ""
+}
+
 // HandleProviderAPIError processes error responses from provider APIs.
 // It attempts to unmarshal the error response and returns a BifrostError
-// with the appropriate status code and error information.
+// with the appropriate status code and error information, and the retry hint from the
+// response headers (see ApplyRetryAfter).
 // HTML detection only runs if JSON parsing fails to avoid expensive regex operations
 // on responses that are almost certainly valid JSON. errorResp must be a pointer to
 // the target struct for unmarshaling.
 func HandleProviderAPIError(resp *fasthttp.Response, errorResp any) *schemas.BifrostError {
+	bifrostErr := handleProviderAPIError(resp, errorResp)
+	ApplyRetryAfter(bifrostErr, &resp.Header)
+	return bifrostErr
+}
+
+// handleProviderAPIError builds the error from the response, leaving the retry hint to its
+// caller so every branch below picks it up.
+func handleProviderAPIError(resp *fasthttp.Response, errorResp any) *schemas.BifrostError {
 	statusCode := resp.StatusCode()
 
 	// Decode body
@@ -2180,11 +3042,17 @@ func HandleProviderAPIError(resp *fasthttp.Response, errorResp any) *schemas.Bif
 
 	// Try JSON parsing first
 	if err := sonic.Unmarshal(decodedBody, errorResp); err == nil {
-		// JSON parsing succeeded, return success
+		// JSON parsing succeeded, return success. The message is seeded from a
+		// root-level "message" so a body the caller's own error shape cannot
+		// describe still reports a reason: AWS answers every Bedrock surface
+		// (bedrock-runtime and Mantle) with a flat {"message":"..."}, which
+		// neither the Anthropic error envelope nor the OpenAI one matches, and
+		// those surfaces are served by the shared Anthropic/OpenAI handlers.
+		// Callers overwrite this as soon as their own parse finds a message.
 		return &schemas.BifrostError{
 			IsBifrostError: false,
 			StatusCode:     &statusCode,
-			Error:          &schemas.ErrorField{},
+			Error:          &schemas.ErrorField{Message: rootErrorMessage(rawErrorResponse)},
 			ExtraFields: schemas.BifrostErrorExtraFields{
 				RawResponse: rawErrorResponse,
 			},
@@ -2239,7 +3107,7 @@ func EnrichError(
 		SetErrorLatency(bifrostErr, latency[0])
 	}
 
-	if ShouldSendBackRawRequest(ctx, sendBackRawRequest) && len(requestBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, sendBackRawRequest) && len(requestBody) > 0 {
 		// Store as json.RawMessage to preserve exact JSON bytes (including key ordering).
 		// Compact to remove insignificant whitespace that would break SSE framing.
 		bifrostErr.ExtraFields.RawRequest = compactRawJSON(requestBody)
@@ -2247,7 +3115,7 @@ func EnrichError(
 		bifrostErr.ExtraFields.RawRequest = nil
 	}
 
-	if ShouldSendBackRawResponse(ctx, sendBackRawResponse) {
+	if ShouldCaptureRawResponseOnError(ctx, sendBackRawResponse) {
 		if len(responseBody) > 0 {
 			bifrostErr.ExtraFields.RawResponse = compactRawJSON(responseBody)
 		}
@@ -2775,6 +3643,12 @@ func IsInvalidRequestError(err error) bool {
 // client-side bad-request errors. Mirrors NewBifrostTimeoutError; IsBifrostError
 // is false because the upstream provider is the cause.
 func NewBifrostUpstreamConnectionError(message string, err error) *schemas.BifrostError {
+	// A dial the network policy refused is a configuration problem the operator can fix, so
+	// its message (which names the setting) replaces the generic one.
+	var blocked *DialBlockedError
+	if errors.As(err, &blocked) {
+		message = blocked.Error()
+	}
 	statusCode := 502
 	errorType := schemas.ProviderConnectionFailed
 	return &schemas.BifrostError{
@@ -2808,8 +3682,12 @@ func NewProviderAPIError(message string, err error, statusCode int, errorType *s
 // bifrost.go always writes BifrostContextKeyCaptureRawRequest before provider dispatch,
 // combining provider config, per-request overrides, and store_raw_request_response.
 // The default parameter is a fallback for callers outside the normal bifrost dispatch path.
+// Under raw_request_response_mode errors_only it captures only a side the request asked for.
 func ShouldSendBackRawRequest(ctx context.Context, defaultSendBackRawRequest bool) bool {
 	if capture, ok := ctx.Value(schemas.BifrostContextKeyCaptureRawRequest).(bool); ok {
+		if capture && rawErrorsOnly(ctx) {
+			return rawSideRequested(ctx, false)
+		}
 		return capture
 	}
 	return defaultSendBackRawRequest
@@ -2819,11 +3697,70 @@ func ShouldSendBackRawRequest(ctx context.Context, defaultSendBackRawRequest boo
 // bifrost.go always writes BifrostContextKeyCaptureRawResponse before provider dispatch,
 // combining provider config, per-request overrides, and store_raw_request_response.
 // The default parameter is a fallback for callers outside the normal bifrost dispatch path.
+// Under raw_request_response_mode errors_only it captures only a side the request asked for.
 func ShouldSendBackRawResponse(ctx context.Context, defaultSendBackRawResponse bool) bool {
+	if capture, ok := ctx.Value(schemas.BifrostContextKeyCaptureRawResponse).(bool); ok {
+		if capture && rawErrorsOnly(ctx) {
+			return rawSideRequested(ctx, true)
+		}
+		return capture
+	}
+	return defaultSendBackRawResponse
+}
+
+// ShouldCaptureRawRequestOnError is ShouldSendBackRawRequest for error paths: it ignores
+// raw_request_response_mode, so errors_only still captures on a failed attempt.
+func ShouldCaptureRawRequestOnError(ctx context.Context, defaultSendBackRawRequest bool) bool {
+	if capture, ok := ctx.Value(schemas.BifrostContextKeyCaptureRawRequest).(bool); ok {
+		return capture
+	}
+	return defaultSendBackRawRequest
+}
+
+// ShouldCaptureRawResponseOnError is ShouldSendBackRawResponse for error paths: it ignores
+// raw_request_response_mode, so errors_only still captures on a failed attempt.
+func ShouldCaptureRawResponseOnError(ctx context.Context, defaultSendBackRawResponse bool) bool {
 	if capture, ok := ctx.Value(schemas.BifrostContextKeyCaptureRawResponse).(bool); ok {
 		return capture
 	}
 	return defaultSendBackRawResponse
+}
+
+// rawErrorsOnly reports whether the serving provider's raw_request_response_mode is errors_only.
+func rawErrorsOnly(ctx context.Context) bool {
+	errorsOnly, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawErrorsOnly).(bool)
+	return errorsOnly
+}
+
+// rawSideRequested reports whether the request itself asked for a raw side, through a
+// per-request header or a passthrough route. Mirrors the override check in applyRawCaptureSignals.
+func rawSideRequested(ctx context.Context, response bool) bool {
+	allowed, _ := ctx.Value(schemas.BifrostContextKeyAllowPerRequestRawOverride).(bool)
+	if !allowed {
+		allowed, _ = ctx.Value(schemas.BifrostContextKeyPassthroughOverridesPresent).(bool)
+	}
+	if !allowed {
+		return false
+	}
+	// Constant keys: a key passed as a parameter allocates on every lookup.
+	if response {
+		requested, _ := ctx.Value(schemas.BifrostContextKeySendBackRawResponse).(bool)
+		return requested
+	}
+	requested, _ := ctx.Value(schemas.BifrostContextKeySendBackRawRequest).(bool)
+	return requested
+}
+
+// ResponsesStreamRawIndex picks the one response of a provider event's Responses expansion that carries the event's
+// raw payload: the response streaming the event's text or arguments (its delta), so the raw text travels with the
+// normalized text it backs and is never sent ahead of it, otherwise fallback.
+func ResponsesStreamRawIndex(responses []*schemas.BifrostResponsesStreamResponse, fallback int) int {
+	for i := len(responses) - 1; i >= 0; i-- {
+		if responses[i] != nil && responses[i].Delta != nil {
+			return i
+		}
+	}
+	return fallback
 }
 
 // SendCreatedEventResponsesChunk sends a ResponsesStreamResponseTypeCreated event.
@@ -3011,9 +3948,11 @@ func GateSendChunk(ctx *schemas.BifrostContext, chunk *schemas.BifrostStreamChun
 // pause/resume gate when one has been engaged for this stream. If gating is
 // active, the close blocks on the tracer's WaitForFlusher so any chunks
 // buffered while paused (including a terminal chunk that arrived during
-// pause) reach the consumer before EOS. For non-gated streams (the common
-// case), this is a single map read on the context — identical cost to a
-// bare close.
+// pause) reach the consumer before EOS.
+//
+// It also completes a deferred LLM span the terminal path left open, before the
+// close: once the channel closes, the retry loop may register the next attempt's
+// span under the same trace ID, so a provider goroutine does no span work after it.
 //
 // Provider streaming goroutines should `defer providerUtils.CloseStream(ctx,
 // responseChan)` instead of `defer close(responseChan)`.
@@ -3028,7 +3967,32 @@ func CloseStream(ctx *schemas.BifrostContext, ch chan *schemas.BifrostStreamChun
 			}
 		}
 	}
+	completeUnfinishedStreamSpan(ctx)
 	close(ch)
+}
+
+// completeUnfinishedStreamSpan completes a deferred span the stream's terminal path
+// left open, so a goroutine that died before completing it cannot leak the span, or
+// the accumulated response it pins. The stream-end indicator sets the status: an
+// unended stream is marked failed, an ended one (its final send failed) keeps OK.
+// An unended stream that produced no chunk is left to the retry loop, which ends an
+// empty stream's span itself. A noop when the terminal path already cleared it.
+func completeUnfinishedStreamSpan(ctx *schemas.BifrostContext) {
+	var streamErr *schemas.BifrostError
+	if ended, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool); !ended {
+		tracer, _ := ctx.Value(schemas.BifrostContextKeyTracer).(schemas.Tracer)
+		traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
+		if tracer == nil || traceID == "" {
+			return
+		}
+		if _, _, chunks := tracer.GetAccumulatedChunks(traceID); chunks == 0 {
+			return
+		}
+		streamErr = &schemas.BifrostError{
+			Error: &schemas.ErrorField{Message: "stream ended before completion"},
+		}
+	}
+	completeDeferredSpan(ctx, nil, streamErr, nil)
 }
 
 // ProcessAndSendResponse handles post-hook processing and sends the response to the channel.
@@ -3068,6 +4032,7 @@ func ProcessAndSendResponse(
 		// Even if skipping, complete the deferred span if this is the final chunk
 		if isFinalChunk := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator); isFinalChunk != nil {
 			if final, ok := isFinalChunk.(bool); ok && final {
+				markStreamTerminalHandled(ctx)
 				completeDeferredSpan(ctx, processedResponse, processedError, postHookSpanFinalizer)
 			}
 		}
@@ -3086,6 +4051,7 @@ func ProcessAndSendResponse(
 	// Check if this is the final chunk and complete deferred span with post-processed data
 	if isFinalChunk := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator); isFinalChunk != nil {
 		if final, ok := isFinalChunk.(bool); ok && final {
+			markStreamTerminalHandled(ctx)
 			completeDeferredSpan(ctx, processedResponse, processedError, postHookSpanFinalizer)
 		}
 	}
@@ -3111,6 +4077,7 @@ func ProcessAndSendBifrostError(
 		// Even if skipping, complete the deferred span if this is the final chunk
 		if isFinalChunk := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator); isFinalChunk != nil {
 			if final, ok := isFinalChunk.(bool); ok && final {
+				markStreamTerminalHandled(ctx)
 				completeDeferredSpan(ctx, processedResponse, processedError, postHookSpanFinalizer)
 			}
 		}
@@ -3124,9 +4091,108 @@ func ProcessAndSendBifrostError(
 	// Check if this is the final chunk and complete deferred span with post-processed data
 	if isFinalChunk := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator); isFinalChunk != nil {
 		if final, ok := isFinalChunk.(bool); ok && final {
+			markStreamTerminalHandled(ctx)
 			completeDeferredSpan(ctx, processedResponse, processedError, postHookSpanFinalizer)
 		}
 	}
+}
+
+// ErrStreamPanicMessage is the client-facing message of the terminal error chunk a
+// provider stream emits after RecoverStreamPanic catches a panic on its goroutine.
+const ErrStreamPanicMessage = "internal error while streaming the provider response"
+
+// streamTerminalHandledKey marks, on a provider stream's context, that its final chunk
+// went through a send helper: delivered to the client, or deliberately dropped by a
+// plugin's stream-control skip. StreamEndIndicator cannot carry this: providers set it
+// before the final chunk is traced and post-hooked, so a panic there would otherwise
+// look like a stream that already ended.
+type streamTerminalHandledKey struct{}
+
+// markStreamTerminalHandled records that the client's final chunk was handled. While a
+// provider-injected tool loop has another turn pending, this stream's final chunk is not
+// the client's (the loop sets the flag before handing the chunk back as a skip), so the
+// marker is left unset for the turn that really ends the client stream.
+func markStreamTerminalHandled(ctx *schemas.BifrostContext) {
+	if pending, _ := ctx.Value(schemas.BifrostContextKeyStreamTurnPending).(bool); pending {
+		return
+	}
+	ctx.SetValue(streamTerminalHandledKey{}, true)
+}
+
+// ResetStreamAttemptState clears the stream state one attempt leaves on a context that the
+// next attempt reuses, so the new attempt's end markers and terminal are its own. Call it
+// only once the previous attempt's stream has drained.
+func ResetStreamAttemptState(ctx *schemas.BifrostContext) {
+	ctx.ClearValue(schemas.BifrostContextKeyStreamEndIndicator)
+	ctx.ClearValue(schemas.BifrostContextKeyStreamBodyExhausted)
+	ctx.ClearValue(schemas.BifrostContextKeyStreamParkedAfterFinish)
+	ctx.ClearValue(schemas.BifrostContextKeyStreamProviderJob)
+	ctx.ClearValue(streamTerminalHandledKey{})
+}
+
+func streamTerminalHandled(ctx *schemas.BifrostContext) bool {
+	handled, _ := ctx.Value(streamTerminalHandledKey{}).(bool)
+	return handled
+}
+
+// PanicSummary describes a recovered panic value without echoing arbitrary content.
+// Runtime errors keep their message (runtime-generated, no request data); any other
+// value is reduced to its type, since a panic value can wrap request content or secrets.
+func PanicSummary(r any) string {
+	if rerr, ok := r.(runtime.Error); ok {
+		return rerr.Error()
+	}
+	return fmt.Sprintf("%T", r)
+}
+
+// RecoverStreamPanic is deferred by every provider streaming goroutine, directly after
+// the defer that closes responseChan, so it runs first while the channel is still open.
+// Nothing above that goroutine can catch a panic in it (a chunk converter, a decoder, or
+// the post-hook runner), so without this a single bad chunk ends the whole process.
+//
+// It logs the panic and, unless the stream is already cancelled or its final chunk was
+// already handled by a send helper (see streamTerminalHandledKey), sends one terminal 500 error chunk through the post-hooks, the same path
+// HandleStreamCancellation uses, so logging and billing record the failure and the client
+// sees an error instead of a silently truncated stream. A second panic while sending is
+// logged and dropped; the close defer that runs next still ends the stream.
+func RecoverStreamPanic(
+	ctx *schemas.BifrostContext,
+	postHookRunner schemas.PostHookRunner,
+	responseChan chan *schemas.BifrostStreamChunk,
+	logger schemas.Logger,
+	postHookSpanFinalizer func(context.Context),
+) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	if logger == nil {
+		logger = getLogger()
+	}
+	logger.Error("recovered from panic in provider stream goroutine: %s\n%s", PanicSummary(r), debug.Stack())
+	// A cancelled or timed-out stream gets its terminal chunk from the cancellation defer.
+	if ctx == nil || ctx.Err() != nil || postHookRunner == nil {
+		return
+	}
+	if streamTerminalHandled(ctx) {
+		return // the final chunk already went out
+	}
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	defer func() {
+		if r2 := recover(); r2 != nil {
+			logger.Error("recovered from panic while sending the stream panic error: %s", PanicSummary(r2))
+		}
+	}()
+	panicErr := &schemas.BifrostError{
+		IsBifrostError: true,
+		StatusCode:     schemas.Ptr(500),
+		Error: &schemas.ErrorField{
+			Message: ErrStreamPanicMessage,
+			Type:    schemas.Ptr("server_error"),
+		},
+	}
+	attachBilledUsageFromContext(ctx, panicErr)
+	ProcessAndSendBifrostError(ctx, postHookRunner, panicErr, responseChan, logger, postHookSpanFinalizer)
 }
 
 // EnsureStreamFinalizerCalled invokes the post-hook span finalizer registered
@@ -3142,12 +4208,8 @@ func ProcessAndSendBifrostError(
 // path — e.g. a panic mid-stream — which would otherwise leak the plugin
 // pipeline back-reference held by the finalizer closure.
 //
-// It also completes any deferred LLM span still parked for this trace so a
-// goroutine that died before completing it cannot leak the span — and the
-// accumulated response it pins. The stream-end indicator sets the status: an
-// unended stream is marked failed, an ended one keeps its success status.
-// completeDeferredSpan is idempotent (nil-handle guard), so this is a noop when
-// the terminal path already cleared it.
+// A span the terminal path left open is completed by CloseStream, which runs
+// before this: after the close, the trace's deferred span may be the next attempt's.
 //
 // Panics inside the finalizer are recovered and logged so they never mask an
 // in-flight panic that triggered the defer.
@@ -3157,18 +4219,6 @@ func EnsureStreamFinalizerCalled(ctx context.Context, finalizer func(context.Con
 			getLogger().Debug("recovered panic in deferred stream finalizer: %v", r)
 		}
 	}()
-
-	// Complete any span the terminal path left parked. Unended = died mid-flight
-	// (mark failed); ended = delivery failed after success (keep the OK status).
-	if bfCtx, ok := ctx.(*schemas.BifrostContext); ok {
-		var streamErr *schemas.BifrostError
-		if ended, _ := bfCtx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool); !ended {
-			streamErr = &schemas.BifrostError{
-				Error: &schemas.ErrorField{Message: "stream ended before completion"},
-			}
-		}
-		completeDeferredSpan(bfCtx, nil, streamErr, finalizer)
-	}
 
 	if finalizer == nil {
 		return
@@ -3201,40 +4251,56 @@ func SetupStreamCancellation(ctx *schemas.BifrostContext, bodyStream io.Reader, 
 				logger.Debug("recovered panic in stream cancellation closeBodyStream: %v", rec)
 			}
 		}()
-		select {
-		case <-ctx.Done():
-			// Claim the close so only one owner (this goroutine, the idle-timeout
-			// timer, or ReleaseStreamingResponse) drives it. The claim orders the
-			// close against ReleaseStreamingResponse's drain; fasthttp itself is
-			// idempotent here (clientStreamBody.CloseWithError is guarded by a
-			// sync.Once), so a lost race is no longer destructive.
-			if prev, _ := ctx.GetAndSetValue(schemas.BifrostContextKeyConnectionClosed, true).(bool); prev {
-				return
-			}
-			// Closing here interrupts a read that is still in flight. That is safe
-			// only on a fasthttp carrying upstream commit fb3b29e ("wait for
-			// streaming reads before releasing pooled resources", #2353), where
-			// clientStreamBody interrupts the connection and then waits on its
-			// readLock before returning the *requestStream and the connection's
-			// *bufio.Reader to their pools.
-			//
-			// On fasthttp v1.71.0 through v1.73.0 this close pooled both objects
-			// underneath an active reader, so a later request acquired an aliased
-			// object and read another request's bytes. That is maximhq/bifrost#6143,
-			// and TestStreamCloseUnderActiveReaderIsSafe is the guard: it fails
-			// under -race on any fasthttp without that fix.
-			closeBodyStream(bodyStream, ctx.Err())
-		case <-done:
-			// The streaming goroutine reached its defer chain and ctx is also
-			// cancelled. Claim and close so ReleaseStreamingResponse does not drain
-			// a body nobody wants, and so a half-read connection is closed rather
-			// than returned to the idle pool.
-			if ctx.Err() != nil {
+		abort := AttemptAbortFromContext(ctx)
+		abortDone, abortStopped := abort.Done(), abort.Stopped()
+		for {
+			select {
+			case <-abortDone:
+				// The attempt missed its first-token deadline. The request itself is
+				// still live (a fallback follows), so close only this attempt's body.
 				if prev, _ := ctx.GetAndSetValue(schemas.BifrostContextKeyConnectionClosed, true).(bool); prev {
 					return
 				}
+				closeBodyStream(bodyStream, ErrStreamFirstTokenTimeout)
+			case <-abortStopped:
+				// The attempt produced output; keep watching ctx only.
+				abortDone, abortStopped = nil, nil
+				continue
+			case <-ctx.Done():
+				// Claim the close so only one owner (this goroutine, the idle-timeout
+				// timer, or ReleaseStreamingResponse) drives it. The claim orders the
+				// close against ReleaseStreamingResponse's drain; fasthttp itself is
+				// idempotent here (clientStreamBody.CloseWithError is guarded by a
+				// sync.Once), so a lost race is no longer destructive.
+				if prev, _ := ctx.GetAndSetValue(schemas.BifrostContextKeyConnectionClosed, true).(bool); prev {
+					return
+				}
+				// Closing here interrupts a read that is still in flight. That is safe
+				// only on a fasthttp carrying upstream commit fb3b29e ("wait for
+				// streaming reads before releasing pooled resources", #2353), where
+				// clientStreamBody interrupts the connection and then waits on its
+				// readLock before returning the *requestStream and the connection's
+				// *bufio.Reader to their pools.
+				//
+				// On fasthttp v1.71.0 through v1.73.0 this close pooled both objects
+				// underneath an active reader, so a later request acquired an aliased
+				// object and read another request's bytes. That is maximhq/bifrost#6143,
+				// and TestStreamCloseUnderActiveReaderIsSafe is the guard: it fails
+				// under -race on any fasthttp without that fix.
 				closeBodyStream(bodyStream, ctx.Err())
+			case <-done:
+				// The streaming goroutine reached its defer chain and ctx is also
+				// cancelled. Claim and close so ReleaseStreamingResponse does not drain
+				// a body nobody wants, and so a half-read connection is closed rather
+				// than returned to the idle pool.
+				if ctx.Err() != nil {
+					if prev, _ := ctx.GetAndSetValue(schemas.BifrostContextKeyConnectionClosed, true).(bool); prev {
+						return
+					}
+					closeBodyStream(bodyStream, ctx.Err())
+				}
 			}
+			return
 		}
 	}()
 	return func() {
@@ -3289,23 +4355,24 @@ func closeBodyStream(bodyStream io.Reader, err error) {
 }
 
 // idleTimeoutReader wraps an io.Reader and closes the underlying body stream
-// if no data arrives within the configured timeout. This unblocks any pending
-// Read() call on the wrapped reader.
+// if a Read blocks beyond the configured timeout, unblocking that Read.
+// The timer is disarmed while the consumer processes returned data.
 type idleTimeoutReader struct {
-	ctx           *schemas.BifrostContext
-	reader        io.Reader
-	bodyStream    io.Reader // closed via type assertion to io.Closer on timeout
-	timeout       time.Duration
-	timer         *time.Timer
-	once          sync.Once
-	cleanupOnce   sync.Once
-	timerDoneOnce sync.Once
-	timerDone     chan struct{}
-	fired         atomic.Bool // set true when the idle timer fires
+	ctx        *schemas.BifrostContext
+	reader     io.Reader
+	bodyStream io.Reader
+	timeout    time.Duration
+	mu         sync.Mutex // serializes timer state and body closure with cleanup
+	timer      *time.Timer
+	deadline   time.Time
+	reading    bool
+	stopped    bool
+	fired      atomic.Bool
 }
 
-// NewIdleTimeoutReader wraps reader with idle detection. If reader.Read() returns
-// no data for the given timeout duration, bodyStream is closed to unblock the read.
+// NewIdleTimeoutReader wraps reader with idle detection. Only time spent waiting
+// in Read counts toward the timeout; processing between reads does not. A blocked
+// Read exceeding timeout closes bodyStream to unblock it. Reads must be sequential.
 // Supports both io.Closer and fasthttp's CloseWithError interface — the latter
 // closes the underlying TCP connection when called with a non-nil error, which is
 // required to interrupt a blocked Read on fasthttp streaming responses.
@@ -3337,53 +4404,67 @@ func NewIdleTimeoutReader(reader io.Reader, bodyStream io.Reader, timeout time.D
 		reader:     reader,
 		bodyStream: bodyStream,
 		timeout:    timeout,
-		timerDone:  make(chan struct{}),
 	}
-	r.timer = time.AfterFunc(timeout, func() {
-		defer r.timerDoneOnce.Do(func() { close(r.timerDone) })
-		r.once.Do(func() {
-			// Atomically claim the close before tearing anything down. If a
-			// cancellation/release owner already closed the stream, do nothing:
-			// a second closeBodyStream re-runs releaseRequestStream and
-			// double-Puts the pooled requestStream, poisoning another request.
-			// Setting r.fired only on the winning path keeps the Read recover's
-			// idle-timeout vs closed error classification accurate.
-			if ctx != nil {
-				if prev, _ := ctx.GetAndSetValue(schemas.BifrostContextKeyConnectionClosed, true).(bool); prev {
-					return
-				}
-			}
-			r.fired.Store(true)
-			// closeBodyStream may panic: an orphaned timer can fire after the
-			// stream's connection has already been released to / reused from
-			// the fasthttp pool, so CloseWithError nil-derefs in
-			// (*HostClient).CloseConn. Because this runs in the timer goroutine,
-			// that panic is unrecoverable by callers and crashes the whole
-			// process. Recover here so a stale idle timer can never take the
-			// process down (companion to the Read() recover added in #3677).
-			// Unlike the Read() path we cannot re-panic an unexpected value
-			// (that would crash the process — the very thing we are guarding
-			// against), so log the recovered value to leave a forensic trace
-			// for any future, unrelated panic introduced into this path.
-			defer func() {
-				if rec := recover(); rec != nil {
-					getLogger().Debug("recovered panic in idle-timeout timer closeBodyStream: %v", rec)
-				}
-			}()
-			closeBodyStream(r.bodyStream, ErrStreamIdleTimeout)
-		})
-	})
 	return r, r.cleanup
 }
 
-func (r *idleTimeoutReader) cleanup() {
-	r.cleanupOnce.Do(func() {
-		if r.timer.Stop() {
-			r.timerDoneOnce.Do(func() { close(r.timerDone) })
+func (r *idleTimeoutReader) startRead() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.connectionClosed() {
+		return false
+	}
+	r.reading = true
+	r.deadline = time.Now().Add(r.timeout)
+	if r.timer == nil {
+		r.timer = time.AfterFunc(r.timeout, r.onTimeout)
+	} else {
+		r.timer.Reset(r.timeout)
+	}
+	return true
+}
+
+func (r *idleTimeoutReader) finishRead() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reading = false
+	r.timer.Stop()
+}
+
+func (r *idleTimeoutReader) onTimeout() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Stop cannot retract a callback that is already queued. Ignore callbacks
+	// between reads and callbacks from an earlier read whose timer was reset.
+	if r.stopped || !r.reading || time.Now().Before(r.deadline) {
+		return
+	}
+	r.stopped = true
+	// Cancellation and response release share this atomic ownership claim.
+	// Only the winner may close the body or classify the error as idle timeout.
+	if r.ctx != nil {
+		if prev, _ := r.ctx.GetAndSetValue(schemas.BifrostContextKeyConnectionClosed, true).(bool); prev {
 			return
 		}
-		<-r.timerDone
-	})
+	}
+	r.fired.Store(true)
+	defer func() {
+		if rec := recover(); rec != nil {
+			getLogger().Debug("recovered panic in idle-timeout timer closeBodyStream: %v", rec)
+		}
+	}()
+	// Hold mu through close: cleanup must wait for the callback to finish
+	// touching the body before the caller can release/reuse the response.
+	closeBodyStream(r.bodyStream, ErrStreamIdleTimeout)
+}
+
+func (r *idleTimeoutReader) cleanup() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopped = true
+	if r.timer != nil {
+		r.timer.Stop()
+	}
 }
 
 func (r *idleTimeoutReader) connectionClosed() bool {
@@ -3402,32 +4483,30 @@ func (r *idleTimeoutReader) closedReadError() error {
 }
 
 func (r *idleTimeoutReader) Read(p []byte) (n int, err error) {
+	if !r.startRead() {
+		return 0, r.closedReadError()
+	}
+	readStart := time.Now()
 	defer func() {
+		elapsed := time.Since(readStart)
+		r.finishRead()
 		if recovered := recover(); recovered != nil {
 			if r.fired.Load() || r.connectionClosed() {
 				n = 0
 				err = r.closedReadError()
 				return
 			}
+			panic(recovered)
+		}
+		if r.ctx != nil {
+			schemas.AddUpstreamLatency(r.ctx, elapsed)
+		}
+		if err != nil && err != io.EOF && r.fired.Load() {
+			err = ErrStreamIdleTimeout
 		}
 	}()
 
-	// Checking if stream is already closed
-	if r.connectionClosed() {
-		return 0, r.closedReadError()
-	}
-	readStart := time.Now()
-	n, err = r.reader.Read(p)
-	if r.ctx != nil {
-		schemas.AddUpstreamLatency(r.ctx, time.Since(readStart))
-	}
-	if n > 0 {
-		r.timer.Reset(r.timeout)
-	}
-	if err != nil && err != io.EOF && r.fired.Load() {
-		return n, ErrStreamIdleTimeout
-	}
-	return n, err
+	return r.reader.Read(p)
 }
 
 // ErrStreamIdleTimeout is returned when no data is received within the configured
@@ -3473,7 +4552,7 @@ func HandleStreamCancellation(
 		},
 	}
 
-	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		cancelErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 
@@ -3488,11 +4567,19 @@ func HandleStreamCancellation(
 // attachBilledUsageFromContext copies a streaming provider's in-place
 // accumulated usage handle (BifrostContextKeyStreamAccumulatedUsage), if any,
 // onto the error's BilledUsage so downstream post-hooks (governance billing,
-// logging cost) can charge for tokens the provider already processed before the
-// stream was cancelled or timed out. No-op when nothing measurable was
-// accumulated, so failures that consumed no tokens bill nothing.
+// logging cost) can charge for tokens the provider already processed. It is
+// called only where Bifrost ended the stream (a client cancellation, the request
+// deadline, an idle timeout, a panic in the stream goroutine): the provider bills
+// a turn its caller walked away from. A turn the provider failed itself (a 5xx,
+// an exception frame, a truncated or dropped stream) is not billed by it, so
+// those paths call attachStoredRunFromContext instead. No-op when nothing
+// measurable was accumulated, so failures that consumed no tokens bill nothing.
 func attachBilledUsageFromContext(ctx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) {
 	if ctx == nil || bifrostErr == nil {
+		return
+	}
+	// A stored run the stream started goes on without it and is settled once, so nothing is billed here.
+	if attachStoredRunFromContext(ctx, bifrostErr) {
 		return
 	}
 	usage, ok := ctx.Value(schemas.BifrostContextKeyStreamAccumulatedUsage).(*schemas.BifrostLLMUsage)
@@ -3527,7 +4614,33 @@ func attachBilledUsageFromContext(ctx *schemas.BifrostContext, bifrostErr *schem
 		costCopy := *usage.Cost
 		usageCopy.Cost = &costCopy
 	}
+	usageCopy.Iterations = slices.Clone(usage.Iterations)
 	bifrostErr.ExtraFields.BilledUsage = &usageCopy
+}
+
+// attachStoredRunFromContext hands the stored run a background create started
+// (BifrostContextKeyStreamProviderJob), if any, to the error that ends its stream.
+// The run goes on without the stream and job accounting settles it once, whoever
+// ended the stream, so every terminal error carries it. It reports whether a run
+// was attached.
+func attachStoredRunFromContext(ctx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) bool {
+	if ctx == nil || bifrostErr == nil {
+		return false
+	}
+	job, ok := ctx.Value(schemas.BifrostContextKeyStreamProviderJob).(*schemas.BifrostPassthroughJob)
+	if !ok || job == nil {
+		return false
+	}
+	bifrostErr.ExtraFields.ProviderJob = job
+	return true
+}
+
+// bifrostStoppedReading reports whether a stream read error means Bifrost stopped
+// reading a healthy stream: it went silent past the idle timeout, or sent a line
+// over the reader's size limit. The provider bills such a turn as one its caller
+// walked away from.
+func bifrostStoppedReading(err error) bool {
+	return errors.Is(err, ErrStreamIdleTimeout) || errors.Is(err, bufio.ErrTooLong)
 }
 
 // HandleStreamTimeout should be called when a streaming goroutine exits
@@ -3561,7 +4674,7 @@ func HandleStreamTimeout(
 		},
 	}
 
-	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		timeoutErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 
@@ -3598,10 +4711,16 @@ func ProcessAndSendNonSSEStreamError(
 			Error:   err,
 		},
 	}
-	if len(info.Sample) > 0 && ShouldSendBackRawResponse(ctx, false) {
+	if len(info.Sample) > 0 && ShouldCaptureRawResponseOnError(ctx, false) {
 		bifrostError.ExtraFields.RawResponse = string(info.Sample)
 	}
-	attachBilledUsageFromContext(ctx, bifrostError)
+	// A body that never became SSE is the provider failing the turn and bills
+	// nothing; a stream that stayed silent was ended by Bifrost and bills what was reported.
+	if bifrostStoppedReading(err) {
+		attachBilledUsageFromContext(ctx, bifrostError)
+	} else {
+		attachStoredRunFromContext(ctx, bifrostError)
+	}
 	ProcessAndSendBifrostError(ctx, postHookRunner, bifrostError, responseChan, logger, postHookSpanFinalizer)
 }
 
@@ -3632,6 +4751,12 @@ func ProcessAndSendError(
 	var carrier BifrostErrorCarrier
 	if errors.As(err, &carrier) {
 		if typed := carrier.BifrostError(); typed != nil {
+			// A classified reader error (a Bedrock InvokeModel exception frame) is the
+			// provider failing the turn, so the reported usage is not billed; usage
+			// the error already carries is kept, and a stored run is handed over.
+			if typed.ExtraFields.ProviderJob == nil {
+				attachStoredRunFromContext(ctx, typed)
+			}
 			ProcessAndSendBifrostError(ctx, postHookRunner, typed, responseChan, logger, postHookSpanFinalizer)
 			return
 		}
@@ -3644,25 +4769,16 @@ func ProcessAndSendError(
 			Error:   err,
 		},
 	}
-	processedResponse, processedError := postHookRunner(ctx, nil, bifrostError)
-
-	if HandleStreamControlSkip(processedError) {
-		return
+	// An idle timeout or a line over the reader's limit ends the stream like a cancel
+	// does, so it bills the usage the provider already reported. Any other read error
+	// (a dropped connection) is the provider failing the turn and bills nothing.
+	if bifrostStoppedReading(err) {
+		attachBilledUsageFromContext(ctx, bifrostError)
+	} else {
+		attachStoredRunFromContext(ctx, bifrostError)
 	}
-
-	streamResponse := &schemas.BifrostStreamChunk{}
-	if processedResponse != nil {
-		streamResponse.BifrostTextCompletionResponse = processedResponse.TextCompletionResponse
-		streamResponse.BifrostChatResponse = processedResponse.ChatResponse
-		streamResponse.BifrostResponsesStreamResponse = processedResponse.ResponsesStreamResponse
-		streamResponse.BifrostSpeechStreamResponse = processedResponse.SpeechStreamResponse
-		streamResponse.BifrostTranscriptionStreamResponse = processedResponse.TranscriptionStreamResponse
-	}
-	if processedError != nil {
-		streamResponse.BifrostError = processedError
-	}
-
-	GateSendChunk(ctx, streamResponse, responseChan)
+	// Completes the span as failed before CloseStream, whose safety net would end it OK.
+	ProcessAndSendBifrostError(ctx, postHookRunner, bifrostError, responseChan, logger, postHookSpanFinalizer)
 }
 
 // SendStreamTruncatedError surfaces an upstream stream that ended without a
@@ -3692,13 +4808,12 @@ func SendStreamTruncatedError(
 
 	truncatedErr := NewBifrostUpstreamConnectionError(schemas.ErrProviderStreamTruncated, io.ErrUnexpectedEOF)
 
-	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		truncatedErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 
-	// Bill for tokens the provider already produced before the stream died.
-	attachBilledUsageFromContext(ctx, truncatedErr)
-
+	// The provider ended the turn early, so the usage it reported is not billed.
+	attachStoredRunFromContext(ctx, truncatedErr)
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 	ProcessAndSendBifrostError(ctx, postHookRunner, truncatedErr, responseChan, logger, postHookSpanFinalizer)
 }
@@ -3764,16 +4879,19 @@ func CreateBifrostChatCompletionChunkResponse(
 
 // HandleStreamControlSkip checks if the stream control should be skipped.
 func HandleStreamControlSkip(bifrostErr *schemas.BifrostError) bool {
-	if bifrostErr == nil || bifrostErr.StreamControl == nil {
+	if !isStreamControlSkip(bifrostErr) {
 		return false
 	}
-	if bifrostErr.StreamControl.SkipStream != nil && *bifrostErr.StreamControl.SkipStream {
-		if bifrostErr.StreamControl.LogError != nil && *bifrostErr.StreamControl.LogError {
-			getLogger().Warn("Error in stream: " + bifrostErr.Error.Message)
-		}
-		return true
+	if bifrostErr.StreamControl.LogError != nil && *bifrostErr.StreamControl.LogError {
+		getLogger().Warn("Error in stream: " + bifrostErr.Error.Message)
 	}
-	return false
+	return true
+}
+
+// isStreamControlSkip reports whether a plugin asked for this chunk to be dropped from the stream.
+func isStreamControlSkip(bifrostErr *schemas.BifrostError) bool {
+	return bifrostErr != nil && bifrostErr.StreamControl != nil &&
+		bifrostErr.StreamControl.SkipStream != nil && *bifrostErr.StreamControl.SkipStream
 }
 
 // GetProviderName extracts the provider name from custom provider configuration.
@@ -3893,8 +5011,26 @@ func ReleaseStreamingResponse(ctx *schemas.BifrostContext, resp *fasthttp.Respon
 			closeBodyStream(bodyStream, errStreamParkedAfterFinish)
 			return
 		}
-		if _, err := io.Copy(io.Discard, bodyStream); err != nil {
-			getLogger().Warn("failed to drain streaming response body before release (may cause stale connection reuse): %v", err)
+		// Synchronous before CloseStream by design: on well-behaved upstreams 0\r\n\r\n
+		// drains immediately so the socket is back in HostClient's pool before the
+		// caller starts its next sequential stream, and before the caller's deferred
+		// ctx cancel runs on EOS. An upstream that sends [DONE]/message_stop without
+		// closing its chunked body pays at most min(250ms, stream_idle_timeout) here
+		// before the socket is closed and discarded.
+		drainTimeout := defaultStreamDrainTimeout
+		if idleTimeout := GetStreamIdleTimeout(ctx); idleTimeout > 0 && idleTimeout < drainTimeout {
+			drainTimeout = idleTimeout
+		}
+		var stdCtx context.Context = context.Background()
+		if ctx != nil {
+			stdCtx = ctx
+		}
+		abandoned, err := drainStreamingBody(stdCtx, drainTimeout, bodyStream)
+		if err != nil {
+			getLogger().Debug("failed to drain streaming response body before release (discarding connection): %v", err)
+		}
+		if abandoned {
+			return
 		}
 	}
 	// Close the body-stream wrapper exactly once HERE and detach it from resp
@@ -4248,6 +5384,12 @@ func completeDeferredSpan(ctx *schemas.BifrostContext, result *schemas.BifrostRe
 	if ctx == nil {
 		return
 	}
+	// A provider-injected tool loop chains several upstream streams into one client
+	// stream. While another turn will follow, this stream's end is not the request's,
+	// so the request's single LLM span stays open for the final turn to complete.
+	if pending, _ := ctx.Value(schemas.BifrostContextKeyStreamTurnPending).(bool); pending {
+		return
+	}
 
 	// Get the trace ID from context (this IS available in the provider's goroutine)
 	traceID, ok := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
@@ -4308,28 +5450,13 @@ func completeDeferredSpan(ctx *schemas.BifrostContext, result *schemas.BifrostRe
 		tracer.PopulateLLMResponseAttributes(ctx, handle, nil, err)
 	}
 
-	// Finalize aggregated post-hook spans before ending the LLM span
-	// This creates one span per plugin with average execution time
-	// We need to set the llm.call span ID in context so post-hook spans become its children
+	// End the per-plugin post-hook spans (opened under this span) before the span itself.
 	if postHookSpanFinalizer != nil {
-		// Get the deferred span ID (the llm.call span) to set as parent for post-hook spans
-		spanID := tracer.GetDeferredSpanID(traceID)
-		if spanID != "" {
-			finalizerCtx := context.WithValue(ctx, schemas.BifrostContextKeySpanID, spanID)
-			postHookSpanFinalizer(finalizerCtx)
-		} else {
-			postHookSpanFinalizer(ctx)
-		}
+		postHookSpanFinalizer(ctx)
 	}
 
-	// End span with appropriate status
+	// Error attributes are stamped by PopulateLLMResponseAttributes above.
 	if err != nil {
-		if err.Error != nil {
-			tracer.SetAttribute(handle, "error", err.Error.Message)
-		}
-		if err.StatusCode != nil {
-			tracer.SetAttribute(handle, "status_code", *err.StatusCode)
-		}
 		tracer.EndSpan(handle, schemas.SpanStatusError, "streaming request failed")
 	} else {
 		tracer.EndSpan(handle, schemas.SpanStatusOk, "")
@@ -4355,6 +5482,673 @@ func ModelMatchesDenylist(denylist []string, candidates ...string) bool {
 		}
 		for _, d := range denylist {
 			if schemas.SameBaseModel(d, c) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// jsonSchemaPatternKey is the JSON Schema keyword whose value is a regex.
+const jsonSchemaPatternKey = "pattern"
+
+// NormalizeRegexNULEscape rewrites the `\0` NUL escape to `\x00`.
+//
+// The two denote the same character in every engine that accepts both, but some
+// model backends reject the `\0` spelling when they validate tool schemas, and
+// they fail the whole request rather than reporting a bad pattern. They also fail
+// differently: DeepSeek answers 400 `"^[^\0]*$" is not a "regex"`, while
+// moonshotai.kimi-k3 on Bedrock answers 200 with an empty event stream and says
+// nothing at all. This is those validators' behaviour, not a regex-engine rule:
+// Go's own regexp accepts `\0` as a one-digit octal escape, and OpenAI, Anthropic
+// and Gemini accept it unchanged. `\x00` is accepted by every backend tested, so
+// the rewrite is lossless; which models receive it is decided by the caller (see
+// toolSchemaPolicy in core), not here.
+//
+// Only a `\0` that is not the start of a legacy octal escape is rewritten, so
+// `\012` is left alone, and escape pairs are consumed two at a time so the `0` in
+// `\\0` (a literal backslash then a zero) is never mistaken for a NUL.
+func NormalizeRegexNULEscape(pattern string) string {
+	if !strings.Contains(pattern, `\0`) {
+		return pattern
+	}
+	var b strings.Builder
+	b.Grow(len(pattern) + 8)
+	for i := 0; i < len(pattern); {
+		if pattern[i] != '\\' || i+1 >= len(pattern) {
+			b.WriteByte(pattern[i])
+			i++
+			continue
+		}
+		// Only 0-7 are octal digits: `\012` is a legacy octal escape and stays,
+		// but `\08` is a NUL escape followed by a literal 8 and must be rewritten.
+		if pattern[i+1] == '0' && (i+2 >= len(pattern) || pattern[i+2] < '0' || pattern[i+2] > '7') {
+			b.WriteString(`\x00`)
+		} else {
+			b.WriteByte(pattern[i])
+			b.WriteByte(pattern[i+1])
+		}
+		i += 2
+	}
+	return b.String()
+}
+
+// jsonSchemaFormatKey is the JSON Schema keyword naming a value's format.
+const jsonSchemaFormatKey = "format"
+
+// ToolSchemaPolicy is the tool-schema subset a model's validator accepts. The zero
+// value accepts everything, and callers skip the walk for it.
+type ToolSchemaPolicy struct {
+	NormalizeNULEscape bool     // rewrite `\0` to `\x00` in patterns
+	StripLookaround    bool     // remove lookaround assertions from patterns
+	DropPattern        bool     // remove the pattern keyword outright
+	StringFormats      []string // formats a non-numeric schema may keep; nil keeps every format
+}
+
+// IsZero reports whether the policy leaves every schema untouched.
+func (p ToolSchemaPolicy) IsZero() bool {
+	return !p.NormalizeNULEscape && !p.StripLookaround && !p.DropPattern && p.StringFormats == nil
+}
+
+// rewritePattern applies the policy's regex rewrites, returning pattern unchanged
+// when none applies.
+func (p ToolSchemaPolicy) rewritePattern(pattern string) string {
+	if p.NormalizeNULEscape {
+		pattern = NormalizeRegexNULEscape(pattern)
+	}
+	if p.StripLookaround {
+		pattern = StripRegexLookaround(pattern)
+	}
+	return pattern
+}
+
+// dropsFormat reports whether a schema of type typ must lose its format. Formats on
+// numeric types pass every validator tested, so only string and untyped schemas are
+// filtered.
+func (p ToolSchemaPolicy) dropsFormat(format string, typ any) bool {
+	return p.StringFormats != nil && !slices.Contains(p.StringFormats, format) && !isNumericSchemaType(typ)
+}
+
+// isNumericSchemaType reports whether a JSON Schema `type` admits only numbers,
+// optionally alongside null.
+func isNumericSchemaType(typ any) bool {
+	switch t := typ.(type) {
+	case string:
+		return t == "integer" || t == "number"
+	case []any:
+		numeric := false
+		for _, v := range t {
+			switch v {
+			case "null":
+			case "integer", "number":
+				numeric = true
+			default:
+				return false
+			}
+		}
+		return numeric
+	}
+	return false
+}
+
+// normalizeSchemaEntry normalizes one member of a schema object. names marks a map
+// keyed by property or definition names rather than keywords, and typ is the
+// enclosing schema's `type`. remove reports that the member must be deleted.
+func normalizeSchemaEntry(key string, value, typ any, p ToolSchemaPolicy, names bool) (normalized any, changed, remove bool) {
+	if !names {
+		switch key {
+		case jsonSchemaPatternKey:
+			if pattern, ok := value.(string); ok {
+				if p.DropPattern {
+					return value, false, true
+				}
+				if rewritten := p.rewritePattern(pattern); rewritten != pattern {
+					return rewritten, true, false
+				}
+				return value, false, false
+			}
+		case jsonSchemaFormatKey:
+			if format, ok := value.(string); ok {
+				return value, false, p.dropsFormat(format, typ)
+			}
+		case "enum", "const", "default", "examples":
+			// Instance data, not schema: a "format" key inside is the caller's value.
+			return value, false, false
+		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
+			normalized, changed = normalizeSchemaValue(value, p, true)
+			return normalized, changed, false
+		}
+	}
+	normalized, changed = normalizeSchemaValue(value, p, false)
+	return normalized, changed, false
+}
+
+// normalizeSchemaValue normalizes any nested JSON Schema value. It returns the
+// input untouched, and reports false, when nothing changed -- the common case,
+// which must not allocate, so no-change paths hand back value itself: re-boxing a
+// slice into any would allocate.
+func normalizeSchemaValue(value any, p ToolSchemaPolicy, names bool) (any, bool) {
+	switch typed := value.(type) {
+	case *schemas.OrderedMap:
+		return normalizeSchemaMap(typed, p, names)
+	case map[string]any:
+		// Nested schemas built in code arrive as plain maps (BuildDecisionSchema
+		// stores each question's schema this way inside an OrderedMap), so they
+		// need the same handling. Copy-on-write like the other cases: the map is
+		// duplicated only when a value changes.
+		var typ any
+		if !names {
+			typ = typed["type"]
+		}
+		var updated map[string]any
+		for key, nested := range typed {
+			normalized, changed, remove := normalizeSchemaEntry(key, nested, typ, p, names)
+			if !changed && !remove {
+				continue
+			}
+			if updated == nil {
+				updated = make(map[string]any, len(typed))
+				for k, v := range typed {
+					updated[k] = v
+				}
+			}
+			if remove {
+				delete(updated, key)
+			} else {
+				updated[key] = normalized
+			}
+		}
+		if updated == nil {
+			return value, false
+		}
+		return updated, true
+	case []any:
+		var updated []any
+		for i := range typed {
+			normalized, changed := normalizeSchemaValue(typed[i], p, false)
+			if !changed {
+				continue
+			}
+			if updated == nil {
+				updated = make([]any, len(typed))
+				copy(updated, typed)
+			}
+			updated[i] = normalized
+		}
+		if updated == nil {
+			return value, false
+		}
+		return updated, true
+	}
+	return value, false
+}
+
+// normalizeSchemaMap walks one schema object. OrderedMap.Clone is shallow, so a
+// clone is taken only when this level actually changes and untouched subtrees stay
+// shared with the caller's schema. Set and Delete leave the remaining key order
+// alone, which the prompt cache depends on.
+func normalizeSchemaMap(schema *schemas.OrderedMap, p ToolSchemaPolicy, names bool) (*schemas.OrderedMap, bool) {
+	if schema == nil || schema.Len() == 0 {
+		return schema, false
+	}
+	var typ any
+	if !names {
+		typ, _ = schema.Get("type")
+	}
+	// Range, not Keys: Keys copies the key slice on every visit, and an unchanged
+	// schema must not allocate. Edits go to the clone, never the map being ranged.
+	var updated *schemas.OrderedMap
+	schema.Range(func(key string, value any) bool {
+		normalized, changed, remove := normalizeSchemaEntry(key, value, typ, p, names)
+		if !changed && !remove {
+			return true
+		}
+		if updated == nil {
+			updated = schema.Clone()
+		}
+		if remove {
+			updated.Delete(key)
+		} else {
+			updated.Set(key, normalized)
+		}
+		return true
+	})
+	if updated == nil {
+		return schema, false
+	}
+	return updated, true
+}
+
+// ApplyToolSchemaPolicy applies p to a tool parameter schema, copy-on-write: a schema
+// with nothing to change is returned as-is and allocates nothing.
+func ApplyToolSchemaPolicy(params *schemas.ToolFunctionParameters, p ToolSchemaPolicy) (*schemas.ToolFunctionParameters, bool) {
+	if params == nil {
+		return params, false
+	}
+
+	// The struct is copied on the first change only, so an unchanged schema does not
+	// allocate. Struct assignment carries the unexported keyOrder and
+	// explicitEmptyObject fields across, so a rewritten schema still serializes in
+	// the client's key order and an explicit `{}` stays `{}`.
+	var updated *schemas.ToolFunctionParameters
+	edit := func() *schemas.ToolFunctionParameters {
+		if updated == nil {
+			cp := *params
+			updated = &cp
+		}
+		return updated
+	}
+
+	if params.Pattern != nil {
+		if p.DropPattern {
+			edit().Pattern = nil
+		} else if rewritten := p.rewritePattern(*params.Pattern); rewritten != *params.Pattern {
+			edit().Pattern = &rewritten
+		}
+	}
+	if params.Format != nil && p.dropsFormat(*params.Format, params.Type) {
+		edit().Format = nil
+	}
+
+	for _, field := range []struct {
+		value  *schemas.OrderedMap
+		names  bool
+		assign func(*schemas.ToolFunctionParameters, *schemas.OrderedMap)
+	}{
+		{params.Properties, true, func(d *schemas.ToolFunctionParameters, m *schemas.OrderedMap) { d.Properties = m }},
+		{params.Items, false, func(d *schemas.ToolFunctionParameters, m *schemas.OrderedMap) { d.Items = m }},
+		{params.Defs, true, func(d *schemas.ToolFunctionParameters, m *schemas.OrderedMap) { d.Defs = m }},
+		{params.Definitions, true, func(d *schemas.ToolFunctionParameters, m *schemas.OrderedMap) { d.Definitions = m }},
+	} {
+		if normalized, fieldChanged := normalizeSchemaMap(field.value, p, field.names); fieldChanged {
+			field.assign(edit(), normalized)
+		}
+	}
+
+	// additionalProperties is a schema in its own right, not just a boolean, so a
+	// pattern under it must be rewritten too. The struct is copied only when its
+	// map changes; the boolean variant is carried through untouched.
+	if additional := params.AdditionalProperties; additional != nil && additional.AdditionalPropertiesMap != nil {
+		if normalized, fieldChanged := normalizeSchemaMap(additional.AdditionalPropertiesMap, p, false); fieldChanged {
+			additionalCopy := *additional
+			additionalCopy.AdditionalPropertiesMap = normalized
+			edit().AdditionalProperties = &additionalCopy
+		}
+	}
+
+	for _, composition := range []struct {
+		value  []schemas.OrderedMap
+		assign func(*schemas.ToolFunctionParameters, []schemas.OrderedMap)
+	}{
+		{params.AnyOf, func(d *schemas.ToolFunctionParameters, s []schemas.OrderedMap) { d.AnyOf = s }},
+		{params.OneOf, func(d *schemas.ToolFunctionParameters, s []schemas.OrderedMap) { d.OneOf = s }},
+		{params.AllOf, func(d *schemas.ToolFunctionParameters, s []schemas.OrderedMap) { d.AllOf = s }},
+	} {
+		var rewritten []schemas.OrderedMap
+		for i := range composition.value {
+			normalized, elementChanged := normalizeSchemaMap(&composition.value[i], p, false)
+			if !elementChanged {
+				continue
+			}
+			if rewritten == nil {
+				rewritten = make([]schemas.OrderedMap, len(composition.value))
+				copy(rewritten, composition.value)
+			}
+			rewritten[i] = *normalized
+		}
+		if rewritten != nil {
+			composition.assign(edit(), rewritten)
+		}
+	}
+
+	if updated == nil {
+		return params, false
+	}
+	return updated, true
+}
+
+// ApplyResponsesToolSchemaPolicy applies p to every Responses tool's parameter
+// schema, including the members of namespace tools, copy-on-write. Tools with
+// nothing to change are shared with the caller's slice rather than copied, and
+// ResponsesToolFunction and ResponsesToolNamespace are embedded by pointer, so a
+// changed one is replaced rather than written through.
+func ApplyResponsesToolSchemaPolicy(tools []schemas.ResponsesTool, p ToolSchemaPolicy) ([]schemas.ResponsesTool, bool) {
+	var updated []schemas.ResponsesTool
+	for i := range tools {
+		function, namespace := tools[i].ResponsesToolFunction, tools[i].ResponsesToolNamespace
+		changed := false
+		if function != nil && function.Parameters != nil {
+			if normalized, ok := ApplyToolSchemaPolicy(function.Parameters, p); ok {
+				cp := *function
+				cp.Parameters = normalized
+				function, changed = &cp, true
+			}
+		}
+		if namespace != nil {
+			if members, ok := ApplyResponsesToolSchemaPolicy(namespace.Tools, p); ok {
+				cp := *namespace
+				cp.Tools = members
+				namespace, changed = &cp, true
+			}
+		}
+		if !changed {
+			continue
+		}
+		if updated == nil {
+			updated = make([]schemas.ResponsesTool, len(tools))
+			copy(updated, tools)
+		}
+		updated[i].ResponsesToolFunction, updated[i].ResponsesToolNamespace = function, namespace
+	}
+	if updated == nil {
+		return tools, false
+	}
+	return updated, true
+}
+
+// ApplyChatToolSchemaPolicy is the Chat Completions parallel of
+// ApplyResponsesToolSchemaPolicy, with the same copy-on-write guarantee.
+func ApplyChatToolSchemaPolicy(tools []schemas.ChatTool, p ToolSchemaPolicy) ([]schemas.ChatTool, bool) {
+	var updated []schemas.ChatTool
+	for i := range tools {
+		if tools[i].Function == nil || tools[i].Function.Parameters == nil {
+			continue
+		}
+		normalized, changed := ApplyToolSchemaPolicy(tools[i].Function.Parameters, p)
+		if !changed {
+			continue
+		}
+		if updated == nil {
+			updated = make([]schemas.ChatTool, len(tools))
+			copy(updated, tools)
+		}
+		function := *tools[i].Function
+		function.Parameters = normalized
+		updated[i].Function = &function
+	}
+	if updated == nil {
+		return tools, false
+	}
+	return updated, true
+}
+
+// StripRegexLookaround removes every zero-width lookaround assertion, `(?=...)`,
+// `(?!...)`, `(?<=...)` and `(?<!...)`, from a regex pattern.
+//
+// This is a lossy relaxation and is deliberately not applied to every provider.
+// Some model backends reject lookaround outright: moonshotai.kimi-k3 on Bedrock
+// answers a tool whose schema uses `(?!` with HTTP 200 and an empty event
+// stream, and Claude Code's ArtifactData tool ships four such patterns, so every
+// Claude Code request to kimi-k3 died. OpenAI and Anthropic accept lookaround,
+// and for them the assertion is real guidance, so the rewrite is gated to models
+// outside those families (see toolSchemaPolicy in core).
+//
+// Removing a zero-width assertion can only widen what the pattern matches, never
+// narrow it, so the result is always a valid relaxation of the original: the
+// character-class and length constraints survive and only the exclusion the
+// lookaround expressed is lost. Non-capturing `(?:...)` and named `(?<name>...)`
+// groups are not lookaround and are left alone. An unbalanced pattern is
+// returned unchanged rather than truncated.
+func StripRegexLookaround(pattern string) string {
+	if !strings.Contains(pattern, "(?") {
+		return pattern
+	}
+	var b strings.Builder
+	b.Grow(len(pattern))
+	changed := false
+	for i := 0; i < len(pattern); {
+		c := pattern[i]
+		switch {
+		case c == '\\' && i+1 < len(pattern):
+			b.WriteByte(c)
+			b.WriteByte(pattern[i+1])
+			i += 2
+		case c == '[':
+			end := regexClassEnd(pattern, i)
+			b.WriteString(pattern[i:end])
+			i = end
+		case c == '(' && isRegexLookaroundStart(pattern, i):
+			end := regexGroupEnd(pattern, i)
+			if end < 0 {
+				return pattern
+			}
+			changed = true
+			// A quantifier attached to the removed assertion would otherwise land on
+			// the previous atom, or lead the pattern and fail to parse, so it goes too.
+			i = regexQuantifierEnd(pattern, end)
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	if !changed {
+		return pattern
+	}
+	return b.String()
+}
+
+// regexQuantifierEnd returns the index just past a quantifier starting at
+// pattern[start] (`*`, `+`, `?`, or a well-formed `{n}`, `{n,}`, `{n,m}`), plus an
+// optional lazy `?`. Anything else, including a malformed brace, is left in place
+// and start is returned unchanged.
+func regexQuantifierEnd(pattern string, start int) int {
+	if start >= len(pattern) {
+		return start
+	}
+	i := start
+	switch pattern[i] {
+	case '*', '+', '?':
+		i++
+	case '{':
+		j := i + 1
+		digits := func() bool {
+			n := j
+			for j < len(pattern) && pattern[j] >= '0' && pattern[j] <= '9' {
+				j++
+			}
+			return j > n
+		}
+		if !digits() {
+			return start
+		}
+		if j < len(pattern) && pattern[j] == ',' {
+			j++
+			digits()
+		}
+		if j >= len(pattern) || pattern[j] != '}' {
+			return start
+		}
+		i = j + 1
+	default:
+		return start
+	}
+	if i < len(pattern) && pattern[i] == '?' {
+		i++
+	}
+	return i
+}
+
+// isRegexLookaroundStart reports whether pattern[i:] opens a lookaround group.
+func isRegexLookaroundStart(pattern string, i int) bool {
+	rest := pattern[i:]
+	return strings.HasPrefix(rest, "(?=") || strings.HasPrefix(rest, "(?!") ||
+		strings.HasPrefix(rest, "(?<=") || strings.HasPrefix(rest, "(?<!")
+}
+
+// regexClassEnd returns the index just past the character class opening at
+// pattern[start]. A `]` in first position (after an optional `^`) is a literal,
+// and escapes are skipped, so a `(` inside the class is never read as a group.
+func regexClassEnd(pattern string, start int) int {
+	j := start + 1
+	if j < len(pattern) && pattern[j] == '^' {
+		j++
+	}
+	if j < len(pattern) && pattern[j] == ']' {
+		j++
+	}
+	for j < len(pattern) {
+		switch pattern[j] {
+		case '\\':
+			j += 2
+		case ']':
+			return j + 1
+		default:
+			j++
+		}
+	}
+	return len(pattern)
+}
+
+// regexGroupEnd returns the index just past the `)` that closes the group opening
+// at pattern[start], honouring escapes, character classes and nesting. It returns
+// -1 when the group never closes.
+func regexGroupEnd(pattern string, start int) int {
+	depth := 0
+	for j := start; j < len(pattern); {
+		switch pattern[j] {
+		case '\\':
+			j += 2
+		case '[':
+			j = regexClassEnd(pattern, j)
+		case '(':
+			depth++
+			j++
+		case ')':
+			depth--
+			j++
+			if depth == 0 {
+				return j
+			}
+		default:
+			j++
+		}
+	}
+	return -1
+}
+
+// DecisionImageURLItem is an image in a decision state array, as Perplexity and OpenRouter
+// read it: {"type":"image_url","image_url":{"url":...,"detail":...}}.
+type DecisionImageURLItem struct {
+	Type     string               `json:"type"` // always "image_url"
+	ImageURL DecisionImageURLBody `json:"image_url"`
+}
+
+// DecisionImageURLBody is the image of a DecisionImageURLItem.
+type DecisionImageURLBody struct {
+	URL    string  `json:"url"`
+	Detail *string `json:"detail,omitempty"`
+}
+
+// ExtractDecisionImages lays out a decision input that carries images for providers whose
+// state is not a message list but an array of plain-string text items and
+// {"type":"image_url"} image items (Perplexity, OpenRouter). Any other object in that array
+// reaches the model as JSON text, so a message object next to an image skews the answer
+// (gpt-6-luna on OpenRouter reads a red image as 0.03 red that way, and as 1.0 with plain
+// strings). Each message contributes its text and images in their original order; roles are
+// dropped, since the format has no place for them. A tool call or output has no place in it
+// either, so it is sent as its JSON text, which keeps the call an output answers.
+//
+// It returns the input without images, which the Typesafe converter validates as usual
+// (rejecting any other part type), and the state to send. state is nil when the input
+// carries no images, so the caller keeps the state it already builds. Only a missing
+// image_url is rejected here; whether a URL or detail is accepted is the provider's call.
+// The input is not modified.
+func ExtractDecisionImages(input schemas.DecisionInput) (textOnly schemas.DecisionInput, state interface{}, err error) {
+	if !hasDecisionImage(input.Messages) {
+		return input, nil, nil
+	}
+	messages := make([]schemas.DecisionInputMessage, 0, len(input.Messages))
+	items := make([]interface{}, 0, len(input.Messages))
+	for _, message := range input.Messages {
+		if message.Content.Parts == nil {
+			messages = append(messages, message)
+			switch {
+			case message.Content.Text != nil:
+				items = append(items, *message.Content.Text)
+			case message.Type != nil && *message.Type != schemas.DecisionInputItemTypeMessage:
+				item, err := schemas.Marshal(message)
+				if err != nil {
+					return schemas.DecisionInput{}, nil, InvalidRequestErrorf("decision input item could not be encoded as text: %v", err)
+				}
+				items = append(items, string(item))
+			}
+			continue
+		}
+		parts := make([]schemas.DecisionInputPart, 0, len(message.Content.Parts))
+		for _, part := range message.Content.Parts {
+			switch part.Type {
+			case schemas.DecisionInputPartTypeImage:
+				if part.ImageURL == nil || *part.ImageURL == "" {
+					return schemas.DecisionInput{}, nil, InvalidRequestErrorf("decision input carries an input_image part without an image_url")
+				}
+				items = append(items, DecisionImageURLItem{
+					Type:     "image_url",
+					ImageURL: DecisionImageURLBody{URL: *part.ImageURL, Detail: part.Detail},
+				})
+				continue
+			case schemas.DecisionInputPartTypeText, schemas.DecisionInputPartTypeOutputText:
+				if part.Text != nil {
+					items = append(items, *part.Text)
+				}
+			case schemas.DecisionInputPartTypeRefusal:
+				if part.Refusal != nil {
+					items = append(items, *part.Refusal)
+				}
+			case schemas.DecisionInputPartTypeJSON:
+				if part.Data.Structured != nil {
+					items = append(items, renderStructuredText(part.Data.Structured))
+				}
+			}
+			parts = append(parts, part)
+		}
+		if len(parts) > 0 {
+			message.Content.Parts = parts
+			messages = append(messages, message)
+		}
+	}
+	return schemas.DecisionInput{Messages: messages}, items, nil
+}
+
+// SplitDecisionImages removes the input's image parts and returns them, in order, for a
+// provider whose request carries one top-level images array shared by every question
+// (vLLM, SGLang). URLs are sent as given, so the server decides whether the model reads
+// them. A message left with no parts is dropped. Text and structured inputs are returned
+// unchanged. The input is not modified.
+func SplitDecisionImages(input schemas.DecisionInput) (schemas.DecisionInput, []string, error) {
+	if !hasDecisionImage(input.Messages) {
+		return input, nil, nil
+	}
+	messages := make([]schemas.DecisionInputMessage, 0, len(input.Messages))
+	var images []string
+	for _, message := range input.Messages {
+		if message.Content.Parts == nil {
+			messages = append(messages, message)
+			continue
+		}
+		parts := make([]schemas.DecisionInputPart, 0, len(message.Content.Parts))
+		for _, part := range message.Content.Parts {
+			if part.Type != schemas.DecisionInputPartTypeImage {
+				parts = append(parts, part)
+				continue
+			}
+			if part.ImageURL == nil || *part.ImageURL == "" {
+				return schemas.DecisionInput{}, nil, InvalidRequestErrorf("decision input carries an input_image part without an image_url")
+			}
+			images = append(images, *part.ImageURL)
+		}
+		if len(parts) > 0 {
+			message.Content.Parts = parts
+			messages = append(messages, message)
+		}
+	}
+	return schemas.DecisionInput{Messages: messages}, images, nil
+}
+
+// hasDecisionImage reports whether any message carries an input_image part.
+func hasDecisionImage(messages []schemas.DecisionInputMessage) bool {
+	for _, message := range messages {
+		for _, part := range message.Content.Parts {
+			if part.Type == schemas.DecisionInputPartTypeImage {
 				return true
 			}
 		}

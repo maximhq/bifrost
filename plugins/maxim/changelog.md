@@ -1,1 +1,1 @@
-- chore: upgraded core to v1.9.0 and framework to v1.7.0
+- chore: upgraded core to v1.19.0 and framework to v1.16.0

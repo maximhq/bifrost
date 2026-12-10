@@ -1,12 +1,14 @@
 package streaming
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
 )
@@ -16,6 +18,95 @@ func testResponsesAccumulator(tb testing.TB) *Accumulator {
 	acc := NewAccumulator(nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	tb.Cleanup(acc.Cleanup)
 	return acc
+}
+
+func TestBedrockDocumentCitationsMultipleTextItems(t *testing.T) {
+	state := bedrock.NewBedrockResponsesStreamState()
+	state.Model = schemas.Ptr("global.anthropic.claude-haiku-5-5")
+	var chunks []*ResponsesStreamChunk
+	sequence := 0
+	emit := func(event *bedrock.BedrockStreamEvent) {
+		responses, err, _ := event.ToBifrostResponsesStream(sequence, state)
+		require.Nil(t, err)
+		for _, response := range responses {
+			chunks = append(chunks, &ResponsesStreamChunk{ChunkIndex: sequence, StreamResponse: response})
+			sequence++
+		}
+	}
+	emit(&bedrock.BedrockStreamEvent{Role: schemas.Ptr("assistant")})
+	for i, text := range []string{"Budget: $4.2M.", "Audit: March."} {
+		emit(&bedrock.BedrockStreamEvent{ContentBlockIndex: schemas.Ptr(i), Delta: &bedrock.BedrockContentBlockDelta{
+			Citation: &bedrock.BedrockCitation{
+				Title:         schemas.Ptr("pack"),
+				SourceContent: []bedrock.BedrockDocumentContentBlock{{Text: &text}},
+				Location: bedrock.BedrockCitationLocation{DocumentChunk: &bedrock.BedrockDocumentCitationLocation{
+					DocumentIndex: schemas.Ptr(0), Start: &i, End: schemas.Ptr(i + 1),
+				}},
+			},
+		}})
+		emit(&bedrock.BedrockStreamEvent{ContentBlockIndex: schemas.Ptr(i), Delta: &bedrock.BedrockContentBlockDelta{Text: &text}})
+		emit(&bedrock.BedrockStreamEvent{ContentBlockIndex: schemas.Ptr(i), ContentBlockStop: true})
+	}
+	messages := BuildResponsesMessagesFromChunks(chunks)
+	require.Len(t, messages, 2)
+	for i, text := range []string{"Budget: $4.2M.", "Audit: March."} {
+		require.Len(t, messages[i].Content.ContentBlocks, 1, "each output item has one content part at index zero")
+		block := messages[i].Content.ContentBlocks[0]
+		require.Equal(t, text, *block.Text)
+		require.Len(t, block.Annotations, 1)
+		require.Equal(t, i, *block.Annotations[0].StartBlockIndex)
+	}
+}
+
+func TestDocumentCitationsCopyIsolation(t *testing.T) {
+	annotation := schemas.ResponsesOutputMessageContentTextAnnotation{Type: "content_block_location", SourceContent: []string{"Budget: $4.2M."}}
+	part := schemas.ResponsesMessageContentBlock{
+		Type: schemas.ResponsesOutputMessageContentTypeText,
+		ResponsesOutputMessageContentText: &schemas.ResponsesOutputMessageContentText{
+			Annotations: []schemas.ResponsesOutputMessageContentTextAnnotation{annotation},
+		},
+	}
+	copiedPart := deepCopyResponsesMessageContentBlock(part)
+	copiedPart.Annotations[0].SourceContent[0] = "changed"
+	require.Equal(t, "Budget: $4.2M.", part.Annotations[0].SourceContent[0])
+	original := &schemas.BifrostResponsesStreamResponse{Annotation: &annotation, BedrockContentBlockIndex: schemas.Ptr(1)}
+	copiedEvent := deepCopyResponsesStreamResponse(original)
+	copiedEvent.Annotation.SourceContent[0] = "changed"
+	require.Equal(t, "Budget: $4.2M.", original.Annotation.SourceContent[0])
+	require.NotNil(t, copiedEvent.BedrockContentBlockIndex)
+	*copiedEvent.BedrockContentBlockIndex = 2
+	require.Equal(t, 1, *original.BedrockContentBlockIndex)
+}
+
+// TestDeepCopyResponsesStreamResponseCopiesEventID pins that a copied chunk's resume cursor is its own.
+func TestDeepCopyResponsesStreamResponseCopiesEventID(t *testing.T) {
+	original := &schemas.BifrostResponsesStreamResponse{EventID: schemas.Ptr("e1")}
+	copied := deepCopyResponsesStreamResponse(original)
+	require.NotNil(t, copied.EventID)
+	*copied.EventID = "e2"
+	require.Equal(t, "e1", *original.EventID)
+	require.Nil(t, deepCopyResponsesStreamResponse(&schemas.BifrostResponsesStreamResponse{}).EventID)
+}
+
+func TestDeepCopyResponsesMessageCopiesStructuredErrorPointers(t *testing.T) {
+	original := schemas.ResponsesMessage{ResponsesToolMessage: &schemas.ResponsesToolMessage{Error: &schemas.ResponsesToolMessageError{
+		ResponsesToolMessageErrorStruct: &schemas.ResponsesToolMessageErrorStruct{
+			Type: "http_error", Code: schemas.Ptr(502), Message: schemas.Ptr("upstream failed"),
+		},
+	}}}
+
+	copied := deepCopyResponsesMessage(original)
+	originalError := original.ResponsesToolMessage.Error.ResponsesToolMessageErrorStruct
+	copiedError := copied.ResponsesToolMessage.Error.ResponsesToolMessageErrorStruct
+	require.NotNil(t, copiedError)
+	require.NotSame(t, originalError, copiedError)
+	require.NotSame(t, originalError.Code, copiedError.Code)
+	require.NotSame(t, originalError.Message, copiedError.Message)
+
+	*copiedError.Code = 503
+	*copiedError.Message = "changed"
+	require.Equal(t, 502, *originalError.Code)
+	require.Equal(t, "upstream failed", *originalError.Message)
 }
 
 func TestAccumulatedResponsesStreamPreservesServiceTierBeforeUsageOnlyChunk(t *testing.T) {
@@ -152,6 +243,25 @@ func TestDeepCopyResponsesStreamResponseCopiesToolCaller(t *testing.T) {
 	if copied.Item.ResponsesToolMessage.Caller.ToolID == original.Item.ResponsesToolMessage.Caller.ToolID {
 		t.Fatal("caller tool id pointer was aliased")
 	}
+}
+
+func TestDeepCopyResponsesStreamResponseCopiesAsync(t *testing.T) {
+	original := &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeOutputItemDone,
+		Item: &schemas.ResponsesMessage{
+			ID:   schemas.Ptr("fc_1"),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"),
+				Async:  new(true),
+			},
+		},
+	}
+
+	copied := deepCopyResponsesStreamResponse(original)
+	require.NotNil(t, copied.Item.ResponsesToolMessage.Async)
+	require.True(t, *copied.Item.ResponsesToolMessage.Async)
+	require.NotSame(t, original.Item.ResponsesToolMessage.Async, copied.Item.ResponsesToolMessage.Async)
 }
 
 // TestBuildResponsesMessageAccumulatesReasoningSummary verifies reasoning
@@ -365,6 +475,34 @@ func BenchmarkBuildResponsesMessageTextDeltas(b *testing.B) {
 	}
 }
 
+// BenchmarkDeepCopyResponsesMessageFunctionCall measures copying a function call, without and with
+// encrypted_function_args.
+func BenchmarkDeepCopyResponsesMessageFunctionCall(b *testing.B) {
+	call := func(encryptedArgs *[]string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type: new(schemas.ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: new("call_1"), Name: new("spawn_agent"), Namespace: new("collaboration"),
+				Arguments: new(`{"message":"Fix the login test"}`), EncryptedFunctionArgs: encryptedArgs,
+			},
+		}
+	}
+	for _, c := range []struct {
+		name string
+		msg  schemas.ResponsesMessage
+	}{
+		{"function_call", call(nil)},
+		{"function_call_plaintext_args", call(new([]string{}))},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = deepCopyResponsesMessage(c.msg)
+			}
+		})
+	}
+}
+
 // TestDeepCopyResponsesStreamResponsePreservesAllFields guards the deep-copy
 // helper against silently dropping fields that survive unmarshal/WithDefaults.
 // Covers the fields introduced in PR #3528 (Phase, SummaryIndex, Obfuscation)
@@ -534,4 +672,360 @@ func TestBuildResponsesMessageItemDoneKeepsStreamedText(t *testing.T) {
 	require.Len(t, msgs[0].Content.ContentBlocks, 1)
 	require.NotNil(t, msgs[0].Content.ContentBlocks[0].Text)
 	require.Equal(t, "hello world", *msgs[0].Content.ContentBlocks[0].Text)
+}
+
+// Only output_item.done carries a custom_tool_call's `input`, so the accumulator
+// must take that item wholesale.
+func TestBuildResponsesMessagePreservesCustomToolCallInput(t *testing.T) {
+	acc := testResponsesAccumulator(t)
+	const input = `{"cmd":"whoami","max_output_tokens":1000}`
+
+	shell := schemas.ResponsesMessage{
+		ID:   schemas.Ptr("ctc_1"),
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeCustomToolCall),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID: schemas.Ptr("call_1"),
+			Name:   schemas.Ptr("exec_command"),
+		},
+	}
+	complete := shell
+	complete.ResponsesToolMessage = &schemas.ResponsesToolMessage{
+		CallID:                  schemas.Ptr("call_1"),
+		Name:                    schemas.Ptr("exec_command"),
+		ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: input},
+	}
+
+	chunks := []*ResponsesStreamChunk{
+		{ChunkIndex: 0, StreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, Item: &shell}},
+		{ChunkIndex: 1, StreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Type:   schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta,
+			ItemID: schemas.Ptr("ctc_1"), Delta: schemas.Ptr(`{"cmd":"who`)}},
+		{ChunkIndex: 2, StreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Type:   schemas.ResponsesStreamResponseTypeCustomToolCallInputDone,
+			ItemID: schemas.Ptr("ctc_1"), Input: schemas.Ptr(input)}},
+		{ChunkIndex: 3, StreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemDone, Item: &complete}},
+	}
+
+	msgs := acc.buildCompleteMessageFromResponsesStreamChunks(chunks)
+	if len(msgs) != 1 {
+		t.Fatalf("want 1 message, got %d: %+v", len(msgs), msgs)
+	}
+	tm := msgs[0].ResponsesToolMessage
+	if tm == nil || tm.ResponsesCustomToolCall == nil {
+		t.Fatalf("custom tool call lost: %+v", msgs[0])
+	}
+	if tm.ResponsesCustomToolCall.Input != input {
+		t.Fatalf("input = %q, want %q", tm.ResponsesCustomToolCall.Input, input)
+	}
+}
+
+// TestBuildResponsesMessageKeepsShellCallPayload covers a streamed shell turn.
+// The item deep copy lists every action variant by hand, so a missing shell
+// branch left the assembled log row with an empty action and no commands.
+func TestBuildResponsesMessageKeepsShellCallPayload(t *testing.T) {
+	acc := testResponsesAccumulator(t)
+	chunks := []*ResponsesStreamChunk{
+		{
+			StreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeOutputItemAdded,
+				Item: &schemas.ResponsesMessage{
+					ID:     schemas.Ptr("shc_1"),
+					Type:   schemas.Ptr(schemas.ResponsesMessageTypeShellCall),
+					Status: schemas.Ptr("in_progress"),
+				},
+			},
+		},
+		{
+			StreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type:         schemas.ResponsesStreamResponseTypeShellCallCommandDone,
+				Command:      schemas.Ptr("ls -la"),
+				CommandIndex: schemas.Ptr(0),
+			},
+		},
+		{
+			StreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeOutputItemDone,
+				Item: &schemas.ResponsesMessage{
+					ID:     schemas.Ptr("shc_1"),
+					Type:   schemas.Ptr(schemas.ResponsesMessageTypeShellCall),
+					Status: schemas.Ptr("completed"),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						CallID: schemas.Ptr("call_1"),
+						Action: &schemas.ResponsesToolMessageActionStruct{
+							ResponsesShellToolCallAction: &schemas.ResponsesShellToolCallAction{
+								Commands:  []string{"ls -la"},
+								TimeoutMS: schemas.Ptr(5000),
+							},
+						},
+						CreatedBy: schemas.Ptr("asst_1"),
+						ResponsesShellCall: &schemas.ResponsesShellCall{
+							Environment: &schemas.ResponsesShellCallEnvironment{
+								Type:        "container_reference",
+								ContainerID: schemas.Ptr("cntr_1"),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	for i, c := range chunks {
+		c.ChunkIndex = i
+	}
+
+	msgs := acc.buildCompleteMessageFromResponsesStreamChunks(chunks)
+	require.Len(t, msgs, 1)
+	require.NotNil(t, msgs[0].ResponsesToolMessage)
+	action := msgs[0].ResponsesToolMessage.Action
+	require.NotNil(t, action)
+	require.NotNil(t, action.ResponsesShellToolCallAction)
+	require.Equal(t, []string{"ls -la"}, action.ResponsesShellToolCallAction.Commands)
+	require.Equal(t, 5000, *action.ResponsesShellToolCallAction.TimeoutMS)
+
+	// The action must marshal — an empty action struct errors, which used to fail
+	// the whole log write for a streamed shell call.
+	_, err := schemas.Marshal(msgs[0])
+	require.NoError(t, err)
+
+	shellCall := msgs[0].ResponsesToolMessage.ResponsesShellCall
+	require.NotNil(t, shellCall)
+	require.NotNil(t, shellCall.Environment)
+	require.Equal(t, "cntr_1", *shellCall.Environment.ContainerID)
+	require.Equal(t, "asst_1", *msgs[0].ResponsesToolMessage.CreatedBy)
+}
+
+// TestBuildResponsesMessageKeepsShellCallOutput checks the client-sent output
+// items survive accumulation with their outcomes.
+func TestBuildResponsesMessageKeepsShellCallOutput(t *testing.T) {
+	acc := testResponsesAccumulator(t)
+	chunks := []*ResponsesStreamChunk{{
+		ChunkIndex: 0,
+		StreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemDone,
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("shco_1"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeShellCallOutput),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("call_1"),
+					Output: &schemas.ResponsesToolMessageOutputStruct{
+						ResponsesShellCallOutput: []schemas.ResponsesShellCallOutputContent{{
+							Stdout:  "hello\n",
+							Outcome: schemas.ResponsesShellCallOutcome{Type: "exit", ExitCode: schemas.Ptr(0)},
+						}},
+					},
+					ResponsesShellCall: &schemas.ResponsesShellCall{MaxOutputLength: schemas.Ptr(1000)},
+				},
+			},
+		},
+	}}
+
+	msgs := acc.buildCompleteMessageFromResponsesStreamChunks(chunks)
+	require.Len(t, msgs, 1)
+	output := msgs[0].ResponsesToolMessage.Output
+	require.NotNil(t, output)
+	require.Len(t, output.ResponsesShellCallOutput, 1)
+	require.Equal(t, "hello\n", output.ResponsesShellCallOutput[0].Stdout)
+	require.Equal(t, 0, *output.ResponsesShellCallOutput[0].Outcome.ExitCode)
+	require.Equal(t, 1000, *msgs[0].ResponsesToolMessage.ResponsesShellCall.MaxOutputLength)
+}
+
+// TestResponsesStreamRetainsStopReason reproduces a synthetic refusal followed by a metadata-only terminal chunk.
+func TestResponsesStreamRetainsStopReason(t *testing.T) {
+	for _, reason := range []string{"refusal", "content_filter", "stop", "future_reason"} {
+		t.Run(reason, func(t *testing.T) {
+			acc := testResponsesAccumulator(t)
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			ctx.SetValue(schemas.BifrostContextKeyAccumulatorID, "stop-"+reason)
+			response := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Response: &schemas.BifrostResponsesResponse{StopReason: schemas.Ptr(reason)},
+			}}
+			_, err := acc.processResponsesStreamingResponse(ctx, response, nil)
+			require.NoError(t, err)
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			tail := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}
+			tail.ResponsesStreamResponse.ExtraFields.ChunkIndex = 1
+			got, err := acc.processResponsesStreamingResponse(ctx, tail, nil)
+			require.NoError(t, err)
+			require.NotNil(t, got.Data.FinishReason)
+			require.Equal(t, reason, *got.Data.FinishReason)
+		})
+	}
+}
+
+// TestAccumulatedResponsesStreamKeepsRawResponseFormat verifies the joined raw keeps the format its events declared,
+// so an event without a declaration (a synthetic tail) does not clear it.
+func TestAccumulatedResponsesStreamKeepsRawResponseFormat(t *testing.T) {
+	acc := testResponsesAccumulator(t)
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	ctx.SetValue(schemas.BifrostContextKeyAccumulatorID, "responses-raw-format")
+	declared := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, Delta: schemas.Ptr("Hello"), ContentIndex: schemas.Ptr(0),
+	}}
+	declared.ResponsesStreamResponse.ExtraFields.RawResponse = `{"type":"response.output_text.delta","delta":"Hello"}`
+	declared.ResponsesStreamResponse.ExtraFields.RawResponseFormat = schemas.RawResponseFormatOpenAIResponsesStreamEvent
+	_, err := acc.processResponsesStreamingResponse(ctx, declared, nil)
+	require.NoError(t, err)
+
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	tail := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}
+	tail.ResponsesStreamResponse.ExtraFields.ChunkIndex = 1
+	tail.ResponsesStreamResponse.ExtraFields.RawResponse = `{"type":"response.completed"}`
+	got, err := acc.processResponsesStreamingResponse(ctx, tail, nil)
+
+	require.NoError(t, err)
+	require.NotNil(t, got.Data.RawResponse)
+	require.Equal(t, `{"type":"response.output_text.delta","delta":"Hello"}`+"\n\n"+`{"type":"response.completed"}`, *got.Data.RawResponse)
+	require.Equal(t, schemas.RawResponseFormatOpenAIResponsesStreamEvent, got.Data.RawResponseFormat)
+}
+
+// TestBuildResponsesMessagesFromChunksWithoutAccumulator pins the exported builder used to rebuild
+// recorded streams outside a live Accumulator: it must sort out-of-order chunks itself and match
+// what the Accumulator method produces for the same input.
+func TestBuildResponsesMessagesFromChunksWithoutAccumulator(t *testing.T) {
+	ci := 0
+	makeChunks := func() []*ResponsesStreamChunk {
+		return []*ResponsesStreamChunk{
+			{ChunkIndex: 2, StreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, Delta: schemas.Ptr("world"), ContentIndex: &ci}},
+			{ChunkIndex: 0, StreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, Delta: schemas.Ptr("hello"), ContentIndex: &ci}},
+			{ChunkIndex: 1, StreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, Delta: schemas.Ptr(", "), ContentIndex: &ci}},
+		}
+	}
+
+	msgs := BuildResponsesMessagesFromChunks(makeChunks())
+	require.Len(t, msgs, 1)
+	require.NotNil(t, msgs[0].Content)
+	require.NotEmpty(t, msgs[0].Content.ContentBlocks)
+	require.NotNil(t, msgs[0].Content.ContentBlocks[0].Text)
+	require.Equal(t, "hello, world", *msgs[0].Content.ContentBlocks[0].Text)
+
+	viaAccumulator := testResponsesAccumulator(t).buildCompleteMessageFromResponsesStreamChunks(makeChunks())
+	require.Equal(t, viaAccumulator, msgs)
+}
+
+func TestPassthroughStreamCarriesServiceTierFromUsage(t *testing.T) {
+	acc := testResponsesAccumulator(t)
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	ctx.SetValue(schemas.BifrostContextKeyAccumulatorID, "passthrough-service-tier")
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	tier := schemas.BifrostServiceTierDefault
+
+	processed, err := acc.processPassthroughStreamingResponse(ctx, &schemas.BifrostResponse{
+		PassthroughResponse: &schemas.BifrostPassthroughResponse{
+			StatusCode: 200,
+			PassthroughUsage: &schemas.BifrostPassthroughUsage{
+				LLMUsage:    &schemas.BifrostLLMUsage{TotalTokens: 10},
+				ServiceTier: &tier,
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, processed.Data)
+	require.NotNil(t, processed.Data.ServiceTier)
+	require.Equal(t, schemas.BifrostServiceTierDefault, *processed.Data.ServiceTier)
+}
+
+// TestBuildResponsesMessageKeepsStreamedMedia pins that an answer's media, which has no delta event, is kept
+// beside the text that streamed, and is not repeated when the item already holds it.
+func TestBuildResponsesMessageKeepsStreamedMedia(t *testing.T) {
+	media := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: schemas.Ptr("data:image/png;base64,QQ==")}}
+	text := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeText, Text: schemas.Ptr("hi")}
+	item := func(status string, blocks ...schemas.ResponsesMessageContentBlock) *schemas.ResponsesMessage {
+		return &schemas.ResponsesMessage{ID: schemas.Ptr("msg_1"), Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant), Status: &status, Content: &schemas.ResponsesMessageContent{ContentBlocks: blocks}}
+	}
+	chunk := func(i int, resp *schemas.BifrostResponsesStreamResponse) *ResponsesStreamChunk {
+		return &ResponsesStreamChunk{ChunkIndex: i, StreamResponse: resp}
+	}
+	zero := 0
+	messages := testResponsesAccumulator(t).buildCompleteMessageFromResponsesStreamChunks([]*ResponsesStreamChunk{
+		chunk(0, &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: &zero, Item: item("in_progress")}),
+		chunk(1, &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeContentPartAdded, OutputIndex: &zero, ContentIndex: &zero, ItemID: schemas.Ptr("msg_1"), Part: &schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeText, Text: schemas.Ptr("")}}),
+		chunk(2, &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, OutputIndex: &zero, ContentIndex: &zero, ItemID: schemas.Ptr("msg_1"), Delta: schemas.Ptr("hi")}),
+		chunk(3, &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: &zero, Item: item("completed", text, media)}),
+		chunk(4, &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: &zero, Item: item("completed", text, media)}),
+	})
+	if len(messages) != 1 || messages[0].Content == nil || len(messages[0].Content.ContentBlocks) != 2 {
+		t.Fatalf("messages = %+v", messages)
+	}
+	if blocks := messages[0].Content.ContentBlocks; *blocks[0].Text != "hi" || blocks[1].ResponsesInputMessageContentBlockImage == nil {
+		t.Errorf("want the text and its image, got %+v", blocks)
+	}
+}
+
+// TestBuildResponsesMessageMediaOrder pins that an answer's media keeps its place among the text that streamed,
+// whichever came first, and is not shared with the chunk it came on.
+func TestBuildResponsesMessageMediaOrder(t *testing.T) {
+	image := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: schemas.Ptr("data:image/png;base64,QQ==")}}
+	text := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeText, Text: schemas.Ptr("hi")}
+	item := func(status string, blocks ...schemas.ResponsesMessageContentBlock) *schemas.ResponsesMessage {
+		return &schemas.ResponsesMessage{ID: schemas.Ptr("msg_1"), Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant), Status: &status, Content: &schemas.ResponsesMessageContent{ContentBlocks: blocks}}
+	}
+	for name, blocks := range map[string][]schemas.ResponsesMessageContentBlock{
+		"image first": {image, text}, "text first": {text, image}, "text between": {image, text, image},
+	} {
+		textAt := 0
+		if blocks[0].Text == nil {
+			textAt = 1
+		}
+		zero := 0
+		var chunks []*ResponsesStreamChunk
+		for i, resp := range []*schemas.BifrostResponsesStreamResponse{
+			{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: &zero, Item: item("in_progress")},
+			{Type: schemas.ResponsesStreamResponseTypeContentPartAdded, OutputIndex: &zero, ContentIndex: &textAt, ItemID: schemas.Ptr("msg_1"), Part: &schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeText, Text: schemas.Ptr("")}},
+			{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, OutputIndex: &zero, ContentIndex: &textAt, ItemID: schemas.Ptr("msg_1"), Delta: schemas.Ptr("hi")},
+			{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: &zero, Item: item("completed", blocks...)},
+		} {
+			// The accumulator stores its own copy of every chunk.
+			chunks = append(chunks, &ResponsesStreamChunk{ChunkIndex: i, StreamResponse: deepCopyResponsesStreamResponse(resp)})
+		}
+		messages := BuildResponsesMessagesFromChunks(chunks)
+		require.Len(t, messages, 1, name)
+		got := messages[0].Content.ContentBlocks
+		require.Len(t, got, len(blocks), name)
+		for i := range blocks {
+			if blocks[i].Text != nil {
+				require.NotNil(t, got[i].Text, name)
+				require.Equal(t, "hi", *got[i].Text, name)
+				continue
+			}
+			require.NotNil(t, got[i].ResponsesInputMessageContentBlockImage, name)
+			*got[i].ImageURL = "changed"
+		}
+		for _, b := range chunks[3].StreamResponse.Item.Content.ContentBlocks {
+			if b.ResponsesInputMessageContentBlockImage != nil {
+				require.Equal(t, "data:image/png;base64,QQ==", *b.ImageURL, name)
+			}
+		}
+	}
+	require.Equal(t, "data:image/png;base64,QQ==", *image.ImageURL)
+}
+
+// TestBuildResponsesMessageSummaryItems pins that summary items that streamed apart stay apart, and that deltas of
+// one item are joined, with or without a summary index.
+func TestBuildResponsesMessageSummaryItems(t *testing.T) {
+	build := func(deltas ...*schemas.BifrostResponsesStreamResponse) []schemas.ResponsesReasoningSummary {
+		zero := 0
+		item := &schemas.ResponsesMessage{ID: schemas.Ptr("rs_1"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}}
+		chunks := []*ResponsesStreamChunk{{ChunkIndex: 0, StreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: &zero, Item: item}}}
+		for i, d := range deltas {
+			d.Type, d.OutputIndex, d.ItemID = schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta, &zero, schemas.Ptr("rs_1")
+			chunks = append(chunks, &ResponsesStreamChunk{ChunkIndex: i + 1, StreamResponse: d})
+		}
+		messages := BuildResponsesMessagesFromChunks(chunks)
+		require.Len(t, messages, 1)
+		return messages[0].Summary
+	}
+	at := func(i int, text string) *schemas.BifrostResponsesStreamResponse {
+		return &schemas.BifrostResponsesStreamResponse{SummaryIndex: &i, Delta: &text}
+	}
+	got := build(at(0, "on"), at(0, "e"), at(1, "two"))
+	require.Len(t, got, 2)
+	require.Equal(t, "one", got[0].Text)
+	require.Equal(t, "two", got[1].Text)
+	require.Equal(t, schemas.ResponsesReasoningContentBlockTypeSummaryText, got[1].Type)
+
+	got = build(&schemas.BifrostResponsesStreamResponse{Delta: schemas.Ptr("a")}, &schemas.BifrostResponsesStreamResponse{Delta: schemas.Ptr("b")})
+	require.Len(t, got, 1)
+	require.Equal(t, "ab", got[0].Text)
 }

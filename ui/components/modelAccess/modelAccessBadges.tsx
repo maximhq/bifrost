@@ -1,6 +1,7 @@
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import type { ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 import { ModelAccessChipLabel } from "./modelAccessChip";
 import { isRegexEntry, isWildcardList, type ModelAccessMode } from "./utils";
 
@@ -15,6 +16,12 @@ interface ModelAccessBadgesProps {
 	 * projects carry that as a separate all_models_allowed flag.
 	 */
 	allModels?: boolean;
+	/**
+	 * For a block list, whether the allow side beside it permits every model. An empty block list
+	 * blocks nothing only when it does: against a restricted allow list, every model outside that
+	 * list is already denied, so "no models blocked" would read as "everything is available".
+	 */
+	allowsAllModels?: boolean;
 	/** Rendered when the list is empty; defaults to the mode's standard badge. */
 	empty?: ReactNode;
 	/** Badge variant for individual entries; defaults per mode. */
@@ -27,18 +34,28 @@ interface ModelAccessBadgesProps {
  * Read-only rendering of an allow or block side: the "All Models" badge, one
  * badge per entry (patterns in monospace with an icon), or an empty-state badge.
  */
-export function ModelAccessBadges({ value, mode, allModels, empty, entryVariant, entryClassName, className }: ModelAccessBadgesProps) {
+export function ModelAccessBadges({
+	value,
+	mode,
+	allModels,
+	allowsAllModels,
+	empty,
+	entryVariant,
+	entryClassName,
+	className,
+}: ModelAccessBadgesProps) {
+	const { t } = useTranslation();
 	const entries = (value ?? []).filter((e) => e !== "*");
 	const isAll = allModels || isWildcardList(value);
 
 	if (isAll) {
 		return mode === "allow" ? (
 			<Badge variant="success" className={cn("text-xs", className)}>
-				All Models
+				{t("modelAccess.allModels")}
 			</Badge>
 		) : (
 			<Badge variant="destructive" className={cn("text-xs", className)}>
-				All Models Blocked
+				{t("modelAccess.allModelsBlocked")}
 			</Badge>
 		);
 	}
@@ -47,11 +64,11 @@ export function ModelAccessBadges({ value, mode, allModels, empty, entryVariant,
 		if (empty !== undefined) return <>{empty}</>;
 		return mode === "allow" ? (
 			<Badge variant="destructive" className={cn("text-xs", className)}>
-				No models (deny all)
+				{t("modelAccess.noModelsDenyAll")}
 			</Badge>
 		) : (
 			<Badge variant="secondary" className={cn("text-xs", className)}>
-				No models blocked
+				{allowsAllModels === false ? t("modelAccess.allExceptAllowed") : t("modelAccess.noModelsBlocked")}
 			</Badge>
 		);
 	}

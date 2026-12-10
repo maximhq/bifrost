@@ -1,1 +1,2 @@
-- feat: `bifrost_error_requests_total` carries a normalized `error_type` label alongside `status_code`, drawn from a closed prefix-structured vocabulary (`caller_*`, `policy_*`, `provider_*`, `bifrost_*`, `_OTHER`), so alarm expressions can separate fault domains with a single regex instead of enumerating status codes (#7141)
+- chore: share custom label filtering and context dimension helpers with the OTel plugin
+- chore: upgraded core to v1.19.0 and framework to v1.16.0

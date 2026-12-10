@@ -2,12 +2,22 @@ package logstore
 
 import (
 	"context"
+	"fmt"
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 	"path/filepath"
 	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/maximhq/bifrost/core/schemas"
 )
 
 type testLogger struct{}
@@ -308,7 +318,7 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 		}
 	}
 
-	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: base})
+	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: base}, NodeUsageWindows{})
 	if err != nil {
 		t.Fatalf("GetNodeUsageSince() error = %v", err)
 	}
@@ -353,7 +363,7 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 		t.Fatalf("Create(%s) error = %v", lateEntry.ID, err)
 	}
 
-	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor)
+	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor, NodeUsageWindows{})
 	if err != nil {
 		t.Fatalf("GetNodeUsageAfter(after inc cursor) error = %v", err)
 	}
@@ -367,7 +377,7 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 		t.Fatalf("expected next cursor inc_number %d, got %+v", inc3, usage.NextCursor)
 	}
 
-	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor)
+	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor, NodeUsageWindows{})
 	if err != nil {
 		t.Fatalf("GetNodeUsageAfter(after max) error = %v", err)
 	}
@@ -439,7 +449,7 @@ func TestGetNodeUsageAfterIncludesSameTimestampGreaterLogIDs(t *testing.T) {
 	}
 
 	// Cursor after usage-1: should get usage-2 and usage-3 (same timestamp, greater IDs)
-	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: timestamp, LogID: "usage-1"})
+	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: timestamp, LogID: "usage-1"}, NodeUsageWindows{})
 	if err != nil {
 		t.Fatalf("GetNodeUsageAfter() error = %v", err)
 	}
@@ -648,6 +658,391 @@ func TestBulkUpdateCostSQLiteFallback(t *testing.T) {
 		if logEntry.InputCost != want.Input || logEntry.OutputCost != want.Output || logEntry.AdditionalCost != want.Additional {
 			t.Fatalf("split mismatch for %s: got in=%v out=%v add=%v want in=%v out=%v add=%v",
 				id, logEntry.InputCost, logEntry.OutputCost, logEntry.AdditionalCost, want.Input, want.Output, want.Additional)
+		}
+	}
+}
+
+// insertSpendLog inserts one finished request for a user at ts with the given cost.
+// An empty userID leaves user_id NULL.
+func insertSpendLog(t *testing.T, db *gorm.DB, id, userID string, ts time.Time, cost float64) {
+	t.Helper()
+	row := &Log{ID: id, Timestamp: ts, Status: "success", Provider: "openai", Model: "gpt-4o", Cost: &cost}
+	if userID != "" {
+		u := userID
+		row.UserID = &u
+	}
+	require.NoError(t, db.Create(row).Error)
+}
+
+// sortedSpend orders entries by user id so tests compare them deterministically.
+func sortedSpend(entries []UserSpendEntry) []UserSpendEntry {
+	out := append([]UserSpendEntry(nil), entries...)
+	sort.Slice(out, func(i, j int) bool { return out[i].UserID < out[j].UserID })
+	return out
+}
+
+// TestGetUserSpendRawSumsWindowInOneQuery checks the raw path sums each user's cost
+// inside the window only, skips rows with no user, and runs exactly one query (no
+// previous-period comparison).
+func TestGetUserSpendRawSumsWindowInOneQuery(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&Log{}))
+
+	end := time.Date(2026, 9, 20, 12, 0, 0, 0, time.UTC)
+	start := end.Add(-7 * 24 * time.Hour)
+	insertSpendLog(t, db, "a1", "alice", end.Add(-time.Hour), 3)
+	insertSpendLog(t, db, "a2", "alice", end.Add(-6*24*time.Hour), 2)
+	insertSpendLog(t, db, "a3", "alice", start.Add(-time.Hour), 100) // before the window
+	insertSpendLog(t, db, "b1", "bob", end.Add(-2*time.Hour), 7)
+	insertSpendLog(t, db, "n1", "", end.Add(-time.Hour), 50) // no user
+
+	var queries atomic.Int32
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("count_queries", func(*gorm.DB) { queries.Add(1) }))
+	require.NoError(t, db.Callback().Raw().Before("gorm:raw").Register("count_raw", func(*gorm.DB) { queries.Add(1) }))
+
+	store := &RDBLogStore{db: db, logger: bifrost.NewDefaultLogger(schemas.LogLevelInfo)}
+	got, err := store.GetUserSpend(context.Background(), SearchFilters{StartTime: &start, EndTime: &end})
+	require.NoError(t, err)
+	assert.Equal(t, []UserSpendEntry{{UserID: "alice", TotalCost: 5}, {UserID: "bob", TotalCost: 7}}, sortedSpend(got))
+	assert.Equal(t, int32(1), queries.Load(), "one aggregate query, no previous-period read")
+}
+
+// A failed request has no cost and, when it never reached a provider, no
+// latency. Sorted by either, those rows are "no value", not "the largest" or
+// "the smallest": Postgres puts NULLs first under DESC, so "most expensive
+// requests" led with zero-cost failures and Warp named a failed call as the
+// week's most expensive; SQLite puts them first under ASC instead. Both
+// directions, both backends: rows with the value come first.
+func TestSearchLogsSortsMissingCostAndLatencyLast(t *testing.T) {
+	stores := map[string]func(t *testing.T) *RDBLogStore{
+		"sqlite":   newTestSQLiteStore,
+		"postgres": func(t *testing.T) *RDBLogStore { store, _ := setupPerfTestDB(t); return store },
+	}
+	for name, newStore := range stores {
+		t.Run(name, func(t *testing.T) {
+			store := newStore(t)
+			ctx := context.Background()
+			base := time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)
+			cheap, dear := 0.01, 2.10
+			fast, slow := 100.0, 45000.0
+			prefix := "sort-nulls-" + name + "-"
+			entries := []*Log{
+				{ID: prefix + "failed", Timestamp: base, Object: "chat_completion", Provider: "anthropic", Model: "m", Status: "error"},
+				{ID: prefix + "cheap-fast", Timestamp: base.Add(time.Minute), Object: "chat_completion", Provider: "openai", Model: "m", Status: "success", Cost: &cheap, Latency: &fast},
+				{ID: prefix + "dear-slow", Timestamp: base.Add(2 * time.Minute), Object: "chat_completion", Provider: "anthropic", Model: "m", Status: "success", Cost: &dear, Latency: &slow},
+			}
+			for _, entry := range entries {
+				require.NoError(t, store.Create(ctx, entry))
+			}
+			filters := SearchFilters{Models: []string{"m"}, Providers: []string{"openai", "anthropic"}}
+			order := func(sortBy, direction string) []string {
+				result, err := store.SearchLogs(ctx, filters, PaginationOptions{Limit: 10, SortBy: sortBy, Order: direction})
+				require.NoError(t, err)
+				ids := []string{}
+				for _, log := range result.Logs {
+					if strings.HasPrefix(log.ID, prefix) {
+						ids = append(ids, strings.TrimPrefix(log.ID, prefix))
+					}
+				}
+				return ids
+			}
+			for _, sortBy := range []string{"cost", "latency"} {
+				require.Equal(t, []string{"dear-slow", "cheap-fast", "failed"}, order(sortBy, "desc"), sortBy+" desc")
+				require.Equal(t, []string{"cheap-fast", "dear-slow", "failed"}, order(sortBy, "asc"), sortBy+" asc")
+			}
+		})
+	}
+}
+
+func TestLogListsPreserveStopReasons(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	sessionID := "stop-reason-session"
+	reasons := []*string{schemas.Ptr("stop"), schemas.Ptr("length"), schemas.Ptr("content_filter"), schemas.Ptr("tool_calls"), schemas.Ptr("provider_specific"), schemas.Ptr(""), nil}
+	want := make(map[string]*string, len(reasons))
+	for i, reason := range reasons {
+		id := "stop-reason-" + string(rune('a'+i))
+		want[id] = reason
+		require.NoError(t, store.Create(ctx, &Log{
+			ID: id, Timestamp: time.Now().UTC(), Object: "chat_completion", Provider: "openai",
+			Model: "gpt-4", Status: "success", ParentRequestID: &sessionID, StopReason: reason,
+		}))
+	}
+	check := func(t *testing.T, logs []Log) {
+		t.Helper()
+		require.Len(t, logs, len(want))
+		for _, log := range logs {
+			require.Contains(t, want, log.ID)
+			assert.Equal(t, want[log.ID], log.StopReason, "stop reason for %s", log.ID)
+		}
+	}
+	t.Run("search", func(t *testing.T) {
+		result, err := store.SearchLogs(ctx, SearchFilters{}, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		check(t, result.Logs)
+	})
+	t.Run("session", func(t *testing.T) {
+		result, err := store.GetSessionLogs(ctx, sessionID, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		check(t, result.Logs)
+	})
+}
+
+func BenchmarkLogListSelectColumns(b *testing.B) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = sqlDB.Close() })
+	store := &RDBLogStore{db: db}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		store.listSelectColumns()
+	}
+}
+
+// TestNodeUsageWindowsFilterBeforeAggregation keeps dimensions and insertion cursors independent.
+func TestNodeUsageWindowsFilterBeforeAggregation(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	node := "ghost"
+	boundary := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	for i, stamp := range []time.Time{boundary.Add(-time.Minute), boundary.Add(time.Minute)} {
+		cost := []float64{4, 7}[i]
+		inc := int64(i + 1)
+		require.NoError(t, store.Create(ctx, &Log{ID: []string{"before", "after"}[i], IncNumber: &inc, Timestamp: stamp, Object: "chat.completion", Provider: "openai", Model: "test", Status: "success", ClusterNodeID: &node, Cost: &cost, TotalTokens: (i + 1) * 10, BudgetIDsParsed: []string{"b", "b"}, RateLimitIDsParsed: []string{"r", "r"}}))
+	}
+	cursor := NodeUsageCursor{Timestamp: boundary.Add(-2 * time.Minute)}
+	windows := NodeUsageWindows{Budgets: map[string]int64{"b": boundary.UnixNano()}, Tokens: map[string]int64{"r": boundary.UnixNano()}, Requests: map[string]int64{"r": boundary.Add(2 * time.Minute).UnixNano()}}
+	usage, err := store.GetNodeUsageAfter(ctx, node, cursor, windows)
+	require.NoError(t, err)
+	require.Equal(t, 7.0, usage.BudgetCosts["b"])
+	require.Equal(t, int64(20), usage.RateLimitTokens["r"])
+	require.Zero(t, usage.RateLimitRequests["r"])
+	require.Equal(t, 2, usage.RowCount)
+	require.NotNil(t, usage.NextCursor.IncNumber)
+	// A late-inserted old request is scanned, excluded, and acknowledged by the cursor.
+	cost := 9.0
+	inc := int64(3)
+	require.NoError(t, store.Create(ctx, &Log{ID: "late-old", IncNumber: &inc, Timestamp: boundary.Add(-time.Second), Object: "chat.completion", Provider: "openai", Model: "test", Status: "success", ClusterNodeID: &node, Cost: &cost, TotalTokens: 99, BudgetIDsParsed: []string{"b"}, RateLimitIDsParsed: []string{"r"}}))
+	late, err := store.GetNodeUsageAfter(ctx, node, usage.NextCursor, windows)
+	require.NoError(t, err)
+	require.Empty(t, late.BudgetCosts)
+	require.Empty(t, late.RateLimitTokens)
+	require.Empty(t, late.RateLimitRequests)
+	require.Greater(t, *late.NextCursor.IncNumber, *usage.NextCursor.IncNumber)
+	legacy, err := store.GetNodeUsageAfter(ctx, node, cursor, NodeUsageWindows{})
+	require.NoError(t, err)
+	require.Equal(t, 20.0, legacy.BudgetCosts["b"])
+	// Hybrid storage must use the same row filtering rather than its legacy aggregate reader.
+	hybrid := &HybridLogStore{inner: store}
+	wrapped, err := hybrid.GetNodeUsageAfter(ctx, node, cursor, windows)
+	require.NoError(t, err)
+	require.Equal(t, 7.0, wrapped.BudgetCosts["b"])
+}
+
+// seedCachedReadNodeUsage writes a disconnected node's log rows charged to two rate limits, "net" and
+// "gross": one row before net's token reset, one mostly read from the cache, one with no reads, and
+// one whose read count exceeds its total. It returns the cursor that starts before all of them and
+// windows holding net's token and request resets.
+func seedCachedReadNodeUsage(t *testing.T, store *RDBLogStore, node string) (NodeUsageCursor, NodeUsageWindows) {
+	t.Helper()
+	ctx := context.Background()
+	boundary := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	rows := []struct {
+		id          string
+		at          time.Time
+		total, read int
+	}{
+		{"before-reset", boundary.Add(-time.Minute), 50, 10},
+		{"mostly-cached", boundary.Add(time.Minute), 1000, 800},
+		{"no-reads", boundary.Add(2 * time.Minute), 500, 0},
+		{"reads-above-total", boundary.Add(3 * time.Minute), 100, 300},
+	}
+	for i, row := range rows {
+		inc := int64(i + 1)
+		require.NoError(t, store.Create(ctx, &Log{
+			ID: row.id, IncNumber: &inc, Timestamp: row.at, Object: "chat.completion", Provider: "anthropic",
+			Model: "test", Status: "success", ClusterNodeID: &node, TotalTokens: row.total, CachedReadTokens: row.read,
+			RateLimitIDsParsed: []string{"net", "gross"},
+		}))
+	}
+	return NodeUsageCursor{Timestamp: boundary.Add(-2 * time.Minute)},
+		NodeUsageWindows{Tokens: map[string]int64{"net": boundary.UnixNano()}, Requests: map[string]int64{"net": boundary.UnixNano()}}
+}
+
+// TestNodeUsageRecoveryCountsCachedReadsByDefault pins how a disconnected node's rows are counted by default:
+// every rate limit on a row takes the row's total, cached reads included, within its own reset window.
+func TestNodeUsageRecoveryCountsCachedReadsByDefault(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	cursor, windows := seedCachedReadNodeUsage(t, store, "disconnected")
+
+	usage, err := store.GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
+	require.NoError(t, err)
+	require.Equal(t, int64(1600), usage.RateLimitTokens["net"], "rows after net's reset, cached reads included")
+	require.Equal(t, int64(1650), usage.RateLimitTokens["gross"], "every row, cached reads included")
+	require.Equal(t, int64(3), usage.RateLimitRequests["net"])
+	require.Equal(t, int64(4), usage.RateLimitRequests["gross"])
+}
+
+// TestNodeUsageRecoveryLeavesCachedReadsOutForOptedInLimits: when the windows name a rate limit as one
+// that leaves cached reads out, each of its rows contributes its total minus its cached reads, never
+// below zero, while a limit on the same rows that is not named takes the totals. Requests, the reset
+// windows and the cursor behave as for any limit, and the hybrid store reads the same way.
+func TestNodeUsageRecoveryLeavesCachedReadsOutForOptedInLimits(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	cursor, windows := seedCachedReadNodeUsage(t, store, "disconnected")
+	windows.ExcludeCachedReadTokens = map[string]bool{"net": true}
+	queries := captureNodeUsageQueries(t, store)
+
+	for name, read := range map[string]func() (*NodeUsageAggregate, error){
+		"rdb": func() (*NodeUsageAggregate, error) {
+			return store.GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
+		},
+		"hybrid": func() (*NodeUsageAggregate, error) {
+			return (&HybridLogStore{inner: store}).GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			usage, err := read()
+			require.NoError(t, err)
+			require.Equal(t, int64(700), usage.RateLimitTokens["net"], "200 + 500 + 0: reads left out, clamped at zero, the row before the reset skipped")
+			require.True(t, queries.readCachedReads(t), "the scan reads the cached read column when a limit leaves reads out")
+			require.Equal(t, int64(1650), usage.RateLimitTokens["gross"], "the limit not named takes every total")
+			require.Equal(t, int64(3), usage.RateLimitRequests["net"])
+			require.Equal(t, int64(4), usage.RateLimitRequests["gross"])
+			require.Equal(t, 4, usage.RowCount)
+			require.NotNil(t, usage.NextCursor.IncNumber)
+			require.Equal(t, int64(4), *usage.NextCursor.IncNumber)
+		})
+	}
+}
+
+// BenchmarkGetNodeUsageAfterCachedReads measures one scan of a disconnected node's 500 rows, each
+// charged to two rate limits, with no limit leaving cached reads out and with one that does.
+func BenchmarkGetNodeUsageAfterCachedReads(b *testing.B) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(b.TempDir(), "logs.db")}, testLogger{})
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = store.Close(ctx) })
+	node := "disconnected"
+	start := time.Now().Add(-time.Hour).UTC()
+	for i := range 500 {
+		inc := int64(i + 1)
+		require.NoError(b, store.Create(ctx, &Log{
+			ID: fmt.Sprintf("row-%03d", i), IncNumber: &inc, Timestamp: start.Add(time.Duration(i) * time.Second),
+			Object: "chat.completion", Provider: "anthropic", Model: "test", Status: "success", ClusterNodeID: &node,
+			TotalTokens: 1000, CachedReadTokens: 800, RateLimitIDsParsed: []string{"net", "gross"},
+		}))
+	}
+	cursor := NodeUsageCursor{Timestamp: start.Add(-time.Minute)}
+	for _, bc := range []struct {
+		name    string
+		windows NodeUsageWindows
+	}{
+		{name: "no opted-in limits"},
+		{name: "one opted-in limit", windows: NodeUsageWindows{ExcludeCachedReadTokens: map[string]bool{"net": true}}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := store.GetNodeUsageAfter(ctx, node, cursor, bc.windows); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// nodeUsageQueries records the SQL of the node usage scans run on a store since it was set up.
+type nodeUsageQueries struct {
+	mu  sync.Mutex
+	sql []string
+}
+
+// captureNodeUsageQueries records every query the store runs against the logs table that filters by
+// cluster node, so a test can tell which columns a node usage scan selected.
+func captureNodeUsageQueries(t *testing.T, store *RDBLogStore) *nodeUsageQueries {
+	t.Helper()
+	q := &nodeUsageQueries{}
+	name := "test:capture_node_usage_" + strings.ReplaceAll(t.Name(), "/", "_")
+	require.NoError(t, store.db.Callback().Query().After("gorm:query").Register(name, func(tx *gorm.DB) {
+		sql := tx.Statement.SQL.String()
+		if strings.Contains(sql, "cluster_node_id") {
+			q.mu.Lock()
+			q.sql = append(q.sql, sql)
+			q.mu.Unlock()
+		}
+	}))
+	t.Cleanup(func() { _ = store.db.Callback().Query().Remove(name) })
+	return q
+}
+
+// readCachedReads reports whether the last recorded scan selected the cached read column; it fails
+// the test when no scan was recorded.
+func (q *nodeUsageQueries) readCachedReads(t *testing.T) bool {
+	t.Helper()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.sql) == 0 {
+		t.Fatal("no node usage scan was recorded")
+	}
+	return strings.Contains(q.sql[len(q.sql)-1], "cached_read_tokens")
+}
+
+// TestNodeUsageRecoveryWithNoOptedInLimitsCountsCachedReads pins a scan of a disconnected node's rows
+// where no rate limit on the rows leaves cached reads out: windows that name no limit, name an empty
+// set, or name only a limit with no rows here all count every limit's totals, on the rdb and hybrid
+// stores. Only the last selects the cached read column; the first two read the columns a scan read
+// before the setting existed.
+func TestNodeUsageRecoveryWithNoOptedInLimitsCountsCachedReads(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	cursor, base := seedCachedReadNodeUsage(t, store, "disconnected")
+	queries := captureNodeUsageQueries(t, store)
+
+	for _, variant := range []struct {
+		name      string
+		optedIn   map[string]bool
+		readsRead bool
+	}{
+		{name: "unset", optedIn: nil},
+		{name: "empty", optedIn: map[string]bool{}},
+		{name: "a limit with no rows here", optedIn: map[string]bool{"elsewhere": true}, readsRead: true},
+	} {
+		windows := base
+		windows.ExcludeCachedReadTokens = variant.optedIn
+		for name, read := range map[string]func() (*NodeUsageAggregate, error){
+			"rdb": func() (*NodeUsageAggregate, error) {
+				return store.GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
+			},
+			"hybrid": func() (*NodeUsageAggregate, error) {
+				return (&HybridLogStore{inner: store}).GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
+			},
+		} {
+			t.Run(variant.name+"/"+name, func(t *testing.T) {
+				usage, err := read()
+				require.NoError(t, err)
+				require.Equal(t, int64(1600), usage.RateLimitTokens["net"], "rows after net's reset, cached reads included")
+				require.Equal(t, int64(1650), usage.RateLimitTokens["gross"])
+				require.Equal(t, int64(3), usage.RateLimitRequests["net"])
+				require.Equal(t, int64(4), usage.RateLimitRequests["gross"])
+				require.Equal(t, 4, usage.RowCount)
+				require.Equal(t, variant.readsRead, queries.readCachedReads(t), "whether the scan selects the cached read column")
+			})
 		}
 	}
 }

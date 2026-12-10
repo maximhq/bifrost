@@ -3,10 +3,8 @@ package bedrock
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,15 +19,12 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
-	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	openai "github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
@@ -40,18 +35,15 @@ type BedrockProvider struct {
 	logger                schemas.Logger                // Logger for provider operations
 	client                *http.Client                  // HTTP client for unary API requests (Client.Timeout bounds overall response)
 	streamingClient       *http.Client                  // HTTP client for streaming API requests (no Timeout; idle governed by NewIdleTimeoutReader)
+	realtimeClient        *http.Client                  // HTTP/2-only client for Nova Sonic bidirectional streams (no Timeout)
 	mantleClient          *fasthttp.Client              // fasthttp client for Bedrock Mantle unary requests (OpenAI-compatible and native-Anthropic paths)
 	mantleStreamingClient *fasthttp.Client              // fasthttp streaming client for Bedrock Mantle streaming requests
 	networkConfig         schemas.NetworkConfig         // Network configuration including extra headers
+	runtimeHost           string                        // bedrock-runtime host from network_config.base_url; empty means the public regional host
 	customProviderConfig  *schemas.CustomProviderConfig // Custom provider config
 	sendBackRawRequest    bool                          // Whether to include raw request in BifrostResponse
 	sendBackRawResponse   bool                          // Whether to include raw response in BifrostResponse
 }
-
-// assumeRoleCredsCache caches *aws.CredentialsCache instances keyed by the
-// unique combination of role parameters so that STS AssumeRole is not called
-// on every request.
-var assumeRoleCredsCache sync.Map
 
 // bedrockChatResponsePool provides a pool for Bedrock response objects.
 var bedrockChatResponsePool = sync.Pool{
@@ -82,60 +74,42 @@ func NewBedrockProvider(config *schemas.ProviderConfig, logger schemas.Logger) (
 
 	requestTimeout := time.Second * time.Duration(config.NetworkConfig.DefaultRequestTimeoutInSeconds)
 
-	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		MaxConnsPerHost:       config.NetworkConfig.MaxConnsPerHost,
-		MaxIdleConns:          schemas.DefaultMaxIdleConnsPerHost,
-		MaxIdleConnsPerHost:   schemas.DefaultMaxIdleConnsPerHost,
-		IdleConnTimeout:       time.Second * time.Duration(config.NetworkConfig.KeepAliveTimeoutInSeconds),
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: requestTimeout,
-		ExpectContinueTimeout: 1 * time.Second,
-		ForceAttemptHTTP2:     config.NetworkConfig.EnforceHTTP2,
+	// Bedrock's runtime client is net/http, so proxy_config has to be applied here
+	// explicitly; ConfigureProxy below only covers the fasthttp Mantle clients. With
+	// no proxy configured, keep proxying from the environment as before.
+	proxy, proxyTLS, proxyHopTLS, err := providerUtils.NetHTTPProxyWithHopTLS(config.ProxyConfig)
+	if err != nil {
+		return nil, err
+	}
+	proxyFromConfig := proxy != nil
+	if !proxyFromConfig {
+		proxy = providerUtils.EnvProxyFunc()
 	}
 
-	// Disable HTTP/2 auto-negotiation when not explicitly enforced.
-	// ForceAttemptHTTP2=false alone does NOT prevent HTTP/2 — Go's http2 package
-	// auto-registers h2 via TLSNextProto in init(). Setting TLSNextProto to an
-	// empty map prevents ALPN negotiation from upgrading connections to h2.
+	transport, err := newBedrockHTTPTransport(config, proxy, proxyFromConfig, proxyTLS, proxyHopTLS, requestTimeout, config.NetworkConfig.EnforceHTTP2)
+	if err != nil {
+		return nil, err
+	}
+	// Nova Sonic's bidirectional stream is HTTP/2 only, so it needs its own transport unless enforce_http2 is on.
+	realtimeTransport := transport
 	if !config.NetworkConfig.EnforceHTTP2 {
-		transport.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+		if realtimeTransport, err = newBedrockHTTPTransport(config, proxy, proxyFromConfig, proxyTLS, proxyHopTLS, requestTimeout, true); err != nil {
+			return nil, err
+		}
 	}
 
-	// Apply TLS settings from NetworkConfig
-	caCertPEM := ""
-	if config.NetworkConfig.CACertPEM != nil {
-		caCertPEM = config.NetworkConfig.CACertPEM.GetValue()
-	}
-	if config.NetworkConfig.InsecureSkipVerify || caCertPEM != "" {
-		tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
-		if config.NetworkConfig.InsecureSkipVerify {
-			tlsConfig.InsecureSkipVerify = true
-		}
-		if caCertPEM != "" {
-			certPool, err := x509.SystemCertPool()
-			if err != nil {
-				certPool = x509.NewCertPool()
-			}
-			if !certPool.AppendCertsFromPEM([]byte(caCertPEM)) {
-				return nil, fmt.Errorf("failed to parse CA certificate PEM")
-			}
-			tlsConfig.RootCAs = certPool
-		}
-		transport.TLSClientConfig = tlsConfig
-	}
-
-	// When HTTP/2 is enforced and a ping interval is configured, send client-initiated
-	// PING keepalives so an idle streaming connection isn't closed by an intermediary
-	// (surfaces as "unexpected EOF"). Left off by default; opt in via the interval.
-	if config.NetworkConfig.EnforceHTTP2 && config.NetworkConfig.HTTP2PingIntervalInSeconds > 0 {
-		transport.HTTP2 = &http.HTTP2Config{
-			SendPingTimeout: time.Duration(config.NetworkConfig.HTTP2PingIntervalInSeconds) * time.Second,
+	if logger != nil && !config.NetworkConfig.AllowPrivateNetwork {
+		providerName := providerUtils.GetProviderName(schemas.Bedrock, config.CustomProviderConfig)
+		var warned sync.Once
+		warnOnPrivateDial(transport, providerName, logger, &warned)
+		if realtimeTransport != transport {
+			warnOnPrivateDial(realtimeTransport, providerName, logger, &warned)
 		}
 	}
 
 	client := &http.Client{Transport: transport, Timeout: requestTimeout}
 	streamingClient := providerUtils.BuildStreamingHTTPClient(client)
+	realtimeClient := &http.Client{Transport: realtimeTransport}
 
 	// fasthttp clients for Bedrock Mantle (shared by OpenAI-compatible and native-Anthropic paths).
 	// ReadTimeout is the shared provider request timeout, not an OpenAI-specific value; oversized
@@ -173,13 +147,105 @@ func NewBedrockProvider(config *schemas.ProviderConfig, logger schemas.Logger) (
 		logger:                logger,
 		client:                client,
 		streamingClient:       streamingClient,
+		realtimeClient:        realtimeClient,
 		mantleClient:          mantleFasthttpClient,
 		mantleStreamingClient: mantleStreamingFasthttpClient,
 		networkConfig:         config.NetworkConfig,
+		runtimeHost:           schemas.NormalizeEndpointHost(&schemas.SecretVar{Val: config.NetworkConfig.BaseURL}),
 		customProviderConfig:  config.CustomProviderConfig,
 		sendBackRawRequest:    config.SendBackRawRequest,
 		sendBackRawResponse:   config.SendBackRawResponse,
 	}, nil
+}
+
+func warnOnPrivateDial(transport *http.Transport, providerName schemas.ModelProvider, logger schemas.Logger, warned *sync.Once) {
+	dial := transport.DialContext
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		var blocked *providerUtils.DialBlockedError
+		if errors.As(err, &blocked) && blocked.Reason == providerUtils.DialBlockedPrivate {
+			warned.Do(func() {
+				logger.Warn("%s: upstream dial blocked: %v", providerName, blocked)
+			})
+		}
+		return conn, err
+	}
+}
+
+// newBedrockHTTPTransport returns an independent transport; enabling HTTP/2 mutates it and its TLS config.
+func newBedrockHTTPTransport(config *schemas.ProviderConfig, proxy func(*http.Request) (*url.URL, error), proxyFromConfig bool, proxyTLS, proxyHopTLS *tls.Config, requestTimeout time.Duration, enforceHTTP2 bool) (*http.Transport, error) {
+	transport := &http.Transport{
+		Proxy:                 proxy,
+		TLSClientConfig:       proxyTLS.Clone(), // HTTP/2 setup appends to NextProtos, so never share it
+		MaxConnsPerHost:       config.NetworkConfig.MaxConnsPerHost,
+		MaxIdleConns:          schemas.DefaultMaxIdleConnsPerHost,
+		MaxIdleConnsPerHost:   schemas.DefaultMaxIdleConnsPerHost,
+		IdleConnTimeout:       time.Second * time.Duration(config.NetworkConfig.KeepAliveTimeoutInSeconds),
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: requestTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     enforceHTTP2,
+	}
+
+	// Disable HTTP/2 auto-negotiation when not explicitly enforced.
+	// ForceAttemptHTTP2=false alone does NOT prevent HTTP/2 — Go's http2 package
+	// auto-registers h2 via TLSNextProto in init(). Setting TLSNextProto to an
+	// empty map prevents ALPN negotiation from upgrading connections to h2.
+	if !enforceHTTP2 {
+		transport.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	}
+
+	// Apply TLS settings from NetworkConfig
+	caCertPEM := ""
+	if config.NetworkConfig.CACertPEM != nil {
+		caCertPEM = config.NetworkConfig.CACertPEM.GetValue()
+	}
+	if config.NetworkConfig.InsecureSkipVerify || caCertPEM != "" {
+		// Layer on top of the proxy's CA, if any, so both are trusted.
+		tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+		if proxyTLS != nil {
+			tlsConfig = proxyTLS.Clone()
+		}
+		if config.NetworkConfig.InsecureSkipVerify {
+			tlsConfig.InsecureSkipVerify = true
+		}
+		if caCertPEM != "" {
+			var certPool *x509.CertPool
+			var err error
+			if tlsConfig.RootCAs != nil {
+				certPool = tlsConfig.RootCAs.Clone()
+			} else if certPool, err = x509.SystemCertPool(); err != nil {
+				certPool = x509.NewCertPool()
+			}
+			if !certPool.AppendCertsFromPEM([]byte(caCertPEM)) {
+				return nil, fmt.Errorf("failed to parse CA certificate PEM")
+			}
+			tlsConfig.RootCAs = certPool
+		}
+		transport.TLSClientConfig = tlsConfig
+	}
+
+	// Dial-time address policy, shared with the fasthttp Mantle clients (ConfigureDialer). It must
+	// be installed before the https-proxy hop dialer below, which dials proxies through it.
+	providerUtils.ConfigureNetHTTPDialer(transport, config.NetworkConfig.AllowPrivateNetwork)
+
+	// An https:// proxy from proxy_config is dialed with its own TLS config (proxy CA,
+	// skip_tls_verify), separate from the target's, which net/http would otherwise share
+	// through TLSClientConfig. skip_tls_verify covers only that hop: targets are verified.
+	if proxyFromConfig {
+		providerUtils.DialHTTPSProxyWithHopTLS(transport, proxyHopTLS)
+	}
+
+	// When HTTP/2 is enforced and a ping interval is configured, send client-initiated
+	// PING keepalives so an idle streaming connection isn't closed by an intermediary
+	// (surfaces as "unexpected EOF"). Left off by default; opt in via the interval.
+	if enforceHTTP2 && config.NetworkConfig.HTTP2PingIntervalInSeconds > 0 {
+		transport.HTTP2 = &http.HTTP2Config{
+			SendPingTimeout: time.Duration(config.NetworkConfig.HTTP2PingIntervalInSeconds) * time.Second,
+		}
+	}
+
+	return transport, nil
 }
 
 // GetProviderKey returns the provider identifier for Bedrock.
@@ -213,12 +279,25 @@ func isStreamTransportError(err error) bool {
 	return errors.As(err, &opErr) || errors.As(err, &dnsErr)
 }
 
+// newStreamTransportError reports a connection lost after the 200 as a 502 from
+// upstream. Without a status the error resolves to 400, a client fault.
+func newStreamTransportError(err error) *schemas.BifrostError {
+	return &schemas.BifrostError{
+		IsBifrostError: false,
+		StatusCode:     schemas.Ptr(fasthttp.StatusBadGateway),
+		Error: &schemas.ErrorField{
+			Message: schemas.ErrProviderNetworkError,
+			Error:   err,
+		},
+	}
+}
+
 // retryableBedrockExceptions maps AWS Bedrock EventStream exception types (the
 // camelCase shape names AWS uses for ConverseStream / InvokeModelWithResponseStream
 // in-stream exception members) to a retryable HTTP status code. These exceptions
 // are transient and should be retried — the retry gate in executeRequestWithRetries
-// checks StatusCode against transientServerStatusCodes (500, 502, 503, 504) for
-// same-key retries and perKeyFailureStatusCodes (429) for rotation-triggered retries.
+// classifies the StatusCode (ClassifyFailure): 500, 502, 503 and 504 retry on the same
+// key, 429 rotates to the next one.
 //
 // Some AWS exceptions have a native status code the gate does not recognize
 // (modelStreamErrorException=424, modelTimeoutException=408); they are mapped to
@@ -236,6 +315,34 @@ var retryableBedrockExceptions = map[string]int{
 	"internalServerException":     500,
 	"modelStreamErrorException":   503, // native 424; AWS guidance: "Retry your request"
 	"modelTimeoutException":       504, // native 408; processing timeout, transient
+}
+
+type converseStreamProgress struct {
+	messageStopped bool
+	eventCount     int
+	lastEventType  string
+	lastPayload    []byte
+}
+
+func (progress *converseStreamProgress) observe(message eventstream.Message, event *BedrockStreamEvent) {
+	progress.eventCount++
+	progress.lastEventType = "unknown"
+	if header := message.Headers.Get(":event-type"); header != nil {
+		progress.lastEventType = header.String()
+	}
+	progress.lastPayload = append(progress.lastPayload[:0], message.Payload[:min(len(message.Payload), 4096)]...)
+	if event.StopReason != nil && *event.StopReason != "" {
+		progress.messageStopped = true
+	}
+}
+
+// incompleteError reports a stream Bedrock ended before messageStop. It is the
+// provider failing the turn, so it carries no billed usage.
+func (progress *converseStreamProgress) incompleteError() *schemas.BifrostError {
+	return providerUtils.NewBifrostUpstreamConnectionError(
+		fmt.Sprintf("Bedrock Converse stream ended before messageStop (events: %d, last event: %q)", progress.eventCount, progress.lastEventType),
+		io.ErrUnexpectedEOF,
+	)
 }
 
 // newBedrockStreamException builds a BifrostError from an AWS EventStream
@@ -287,11 +394,14 @@ func newBedrockStreamException(providerName, excType string, payload []byte) *sc
 // It constructs the API URL, sets up AWS authentication, and processes the response.
 // Returns the response body, request latency, or an error if the request fails.
 func (provider *BedrockProvider) completeRequest(ctx *schemas.BifrostContext, jsonData []byte, path string, key schemas.Key, model string) ([]byte, time.Duration, map[string]string, *schemas.BifrostError) {
+	if bifrostErr := checkBodyS3Locations(ctx, key, jsonData); bifrostErr != nil {
+		return nil, 0, nil, bifrostErr
+	}
 	config := key.BedrockKeyConfig
 	region := resolveBedrockRegion(ctx, key, model)
 
 	// Create the request with the JSON body
-	requestURL := fmt.Sprintf("https://%s/model/%s", resolveBedrockHost(bedrockEndpoints(config), bedrockServiceRuntime, region), path)
+	requestURL := fmt.Sprintf("https://%s/model/%s", provider.serviceHost(bedrockEndpoints(config), bedrockServiceRuntime, region), path)
 	req, err := http.NewRequestWithContext(ctx, "POST", requestURL, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return nil, 0, nil, &schemas.BifrostError{
@@ -323,7 +433,56 @@ func (provider *BedrockProvider) completeRequest(ctx *schemas.BifrostContext, js
 	}
 
 	body, latency, providerResponseHeaders, bErr := provider.executeBedrockRequest(req)
+	if bErr != nil {
+		markNativeSchemaRejection(ctx, jsonData, bErr)
+	}
 	return body, latency, providerResponseHeaders, bErr
+}
+
+// nativeSchemaRejections are the Converse 400s for a native structured-output schema Claude will
+// not compile (shape or grammar size); the same request succeeds on the synthetic tool.
+var nativeSchemaRejections = []string{"output_config.format.schema:", "compiled grammar is too large", "grammar compilation timed out", "schema is too complex"}
+
+// markNativeSchemaRejection flags a natively sent structured-output request whose schema was
+// rejected, so core re-sends it once with the synthetic tool.
+func markNativeSchemaRejection(ctx *schemas.BifrostContext, jsonData []byte, bErr *schemas.BifrostError) {
+	if ctx.Value(schemas.BifrostContextKeyStructuredOutputGrammarRetry) == schemas.StructuredOutputForceTool ||
+		bErr.StatusCode == nil || *bErr.StatusCode != http.StatusBadRequest || bErr.Error == nil ||
+		!providerUtils.JSONFieldExists(jsonData, "outputConfig") {
+		return
+	}
+	message := strings.ToLower(bErr.Error.Message)
+	for _, limit := range nativeSchemaRejections {
+		if strings.Contains(message, limit) {
+			ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputGrammarRejected)
+			return
+		}
+	}
+}
+
+// newRequestError classifies a failed net/http request the way the shared fasthttp
+// path does in makeRequestWithDoFunc.
+func newRequestError(err error, latency time.Duration) *schemas.BifrostError {
+	if errors.Is(err, context.Canceled) {
+		return providerUtils.SetErrorLatency(&schemas.BifrostError{
+			IsBifrostError: false,
+			Error: &schemas.ErrorField{
+				Type:    schemas.Ptr(schemas.RequestCancelled),
+				Message: schemas.ErrRequestCancelled,
+				Error:   err,
+			},
+		}, latency)
+	}
+	var netErr net.Error
+	if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, http.ErrHandlerTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		return providerUtils.SetErrorLatency(providerUtils.NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, err), latency)
+	}
+	var opErr *net.OpError
+	var dnsErr *net.DNSError
+	if errors.As(err, &opErr) || errors.As(err, &dnsErr) {
+		return providerUtils.SetErrorLatency(providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, err), latency)
+	}
+	return providerUtils.SetErrorLatency(providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderDoRequest, err), latency)
 }
 
 // executeBedrockRequest sends an already-built (and authenticated) request via the
@@ -335,43 +494,7 @@ func (provider *BedrockProvider) executeBedrockRequest(req *http.Request) ([]byt
 	resp, err := providerUtils.DoHTTPRequest(provider.client, req)
 	latency := time.Since(startTime)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return nil, latency, nil, providerUtils.SetErrorLatency(&schemas.BifrostError{
-				IsBifrostError: false,
-				Error: &schemas.ErrorField{
-					Type:    schemas.Ptr(schemas.RequestCancelled),
-					Message: schemas.ErrRequestCancelled,
-					Error:   err,
-				},
-			}, latency)
-		}
-		// Check for timeout first using net.Error before checking net.OpError
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
-			return nil, latency, nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, err), latency)
-		}
-		if errors.Is(err, http.ErrHandlerTimeout) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, latency, nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, err), latency)
-		}
-		// Check for DNS lookup and network errors after timeout checks
-		var opErr *net.OpError
-		var dnsErr *net.DNSError
-		if errors.As(err, &opErr) || errors.As(err, &dnsErr) {
-			return nil, latency, nil, providerUtils.SetErrorLatency(&schemas.BifrostError{
-				IsBifrostError: false,
-				Error: &schemas.ErrorField{
-					Message: schemas.ErrProviderNetworkError,
-					Error:   err,
-				},
-			}, latency)
-		}
-		return nil, latency, nil, providerUtils.SetErrorLatency(&schemas.BifrostError{
-			IsBifrostError: false,
-			Error: &schemas.ErrorField{
-				Message: schemas.ErrProviderDoRequest,
-				Error:   err,
-			},
-		}, latency)
+		return nil, latency, nil, newRequestError(err, latency)
 	}
 
 	// Extract provider response headers before closing the body
@@ -408,6 +531,9 @@ func (provider *BedrockProvider) executeBedrockRequest(req *http.Request) ([]byt
 // completeAgentRuntimeRequest sends a request to Bedrock Agent Runtime API and handles the response.
 // This is used for operations (like rerank) that are served by bedrock-agent-runtime.
 func (provider *BedrockProvider) completeAgentRuntimeRequest(ctx *schemas.BifrostContext, jsonData []byte, path string, key schemas.Key) ([]byte, time.Duration, map[string]string, *schemas.BifrostError) {
+	if bifrostErr := checkBodyS3Locations(ctx, key, jsonData); bifrostErr != nil {
+		return nil, 0, nil, bifrostErr
+	}
 	config := key.BedrockKeyConfig
 
 	region := DefaultBedrockRegion
@@ -440,41 +566,7 @@ func (provider *BedrockProvider) completeAgentRuntimeRequest(ctx *schemas.Bifros
 	resp, err := providerUtils.DoHTTPRequest(provider.client, req)
 	latency := time.Since(startTime)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return nil, latency, nil, providerUtils.SetErrorLatency(&schemas.BifrostError{
-				IsBifrostError: false,
-				Error: &schemas.ErrorField{
-					Type:    schemas.Ptr(schemas.RequestCancelled),
-					Message: schemas.ErrRequestCancelled,
-					Error:   err,
-				},
-			}, latency)
-		}
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
-			return nil, latency, nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, err), latency)
-		}
-		if errors.Is(err, http.ErrHandlerTimeout) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, latency, nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, err), latency)
-		}
-		var opErr *net.OpError
-		var dnsErr *net.DNSError
-		if errors.As(err, &opErr) || errors.As(err, &dnsErr) {
-			return nil, latency, nil, providerUtils.SetErrorLatency(&schemas.BifrostError{
-				IsBifrostError: false,
-				Error: &schemas.ErrorField{
-					Message: schemas.ErrProviderNetworkError,
-					Error:   err,
-				},
-			}, latency)
-		}
-		return nil, latency, nil, providerUtils.SetErrorLatency(&schemas.BifrostError{
-			IsBifrostError: false,
-			Error: &schemas.ErrorField{
-				Message: schemas.ErrProviderDoRequest,
-				Error:   err,
-			},
-		}, latency)
+		return nil, latency, nil, newRequestError(err, latency)
 	}
 
 	// Extract provider response headers before closing the body
@@ -503,11 +595,14 @@ func (provider *BedrockProvider) completeAgentRuntimeRequest(ctx *schemas.Bifros
 // It formats the request, sends it to Bedrock, and returns the response.
 // Returns the response body and an error if the request fails.
 func (provider *BedrockProvider) makeStreamingRequest(ctx *schemas.BifrostContext, jsonData []byte, key schemas.Key, model string, action string) (*http.Response, *schemas.BifrostError) {
+	if bifrostErr := checkBodyS3Locations(ctx, key, jsonData); bifrostErr != nil {
+		return nil, bifrostErr
+	}
 	// Parse region and path in one pass to avoid running the regex twice.
 	path, region := provider.getModelPathAndRegion(ctx, action, model, key)
 
 	// Create HTTP request for streaming
-	requestURL := fmt.Sprintf("https://%s/model/%s", resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceRuntime, region), path)
+	requestURL := fmt.Sprintf("https://%s/model/%s", provider.serviceHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceRuntime, region), path)
 	req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, requestURL, bytes.NewReader(jsonData))
 	if reqErr != nil {
 		return nil, providerUtils.NewBifrostOperationError("error creating request", reqErr)
@@ -542,43 +637,7 @@ func (provider *BedrockProvider) makeStreamingRequest(ctx *schemas.BifrostContex
 	resp, respErr := providerUtils.DoHTTPRequest(provider.streamingClient, req)
 	latency := time.Since(startTime)
 	if respErr != nil {
-		if errors.Is(respErr, context.Canceled) {
-			return nil, providerUtils.SetErrorLatency(&schemas.BifrostError{
-				IsBifrostError: false,
-				Error: &schemas.ErrorField{
-					Type:    schemas.Ptr(schemas.RequestCancelled),
-					Message: schemas.ErrRequestCancelled,
-					Error:   respErr,
-				},
-			}, latency)
-		}
-		// Check for timeout first using net.Error before checking net.OpError
-		var netErr net.Error
-		if errors.As(respErr, &netErr) && netErr.Timeout() {
-			return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, respErr), latency)
-		}
-		if errors.Is(respErr, http.ErrHandlerTimeout) || errors.Is(respErr, context.DeadlineExceeded) {
-			return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, respErr), latency)
-		}
-		// Check for DNS lookup and network errors after timeout checks
-		var opErr *net.OpError
-		var dnsErr *net.DNSError
-		if errors.As(respErr, &opErr) || errors.As(respErr, &dnsErr) {
-			return nil, providerUtils.SetErrorLatency(&schemas.BifrostError{
-				IsBifrostError: false,
-				Error: &schemas.ErrorField{
-					Message: schemas.ErrProviderNetworkError,
-					Error:   respErr,
-				},
-			}, latency)
-		}
-		return nil, providerUtils.SetErrorLatency(&schemas.BifrostError{
-			IsBifrostError: false,
-			Error: &schemas.ErrorField{
-				Message: schemas.ErrProviderDoRequest,
-				Error:   respErr,
-			},
-		}, latency)
+		return nil, newRequestError(respErr, latency)
 	}
 
 	// Extract provider response headers before status check so error responses also forward them
@@ -588,68 +647,35 @@ func (provider *BedrockProvider) makeStreamingRequest(ctx *schemas.BifrostContex
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		return nil, providerUtils.SetErrorLatency(parseBedrockHTTPError(resp.StatusCode, resp.Header, body), latency)
+		bErr := parseBedrockHTTPError(resp.StatusCode, resp.Header, body)
+		markNativeSchemaRejection(ctx, jsonData, bErr)
+		return nil, providerUtils.SetErrorLatency(bErr, latency)
 	}
 
 	return resp, nil
 }
 
-// Returns a BifrostError if signing fails.
-// unsignableHeaders must not be covered by the SigV4 signature: hop-by-hop and
-// proxy-managed headers that an intermediary may rewrite in transit, which invalidates the
-// signature. AWS's signing guide requires only host and x-amz-* to be signed and warns
-// against "volatile transport headers that are mutated by proxies, load balancers, and the
-// nodes in a distributed system". The AWS SDK itself skips only authorization, user-agent,
-// x-amzn-trace-id, expect and transfer-encoding, so the rest is on us. These are removed for
-// signing and restored afterwards, so what goes on the wire is unchanged.
-var unsignableHeaders = map[string]struct{}{
-	"connection":          {},
-	"keep-alive":          {},
-	"te":                  {},
-	"trailer":             {},
-	"upgrade":             {},
-	"proxy-authorization": {},
-	"proxy-authenticate":  {},
-	"x-real-ip":           {},
-	"x-request-id":        {},
+// SignAWSRequest SigV4-signs req for service in region with the key's AWS credentials (static,
+// assumed role, or the default chain when the key holds none). Other providers that relay to AWS
+// APIs (relays) sign through it so the credential handling lives in one place.
+func SignAWSRequest(ctx *schemas.BifrostContext, req *http.Request, keyCfg *schemas.BedrockKeyConfig, region, service string) *schemas.BifrostError {
+	// A relayed request is signed as the caller sent it: no Content-Type or Accept is invented,
+	// since an S3 PutObject would store the guess as the object's metadata.
+	return signAWSRequestWithDefaults(ctx, req, keyCfg, region, service, false)
 }
 
-// internalHeaderPrefix marks Bifrost's own headers. They carry the caller's virtual key, so
-// they are dropped outright rather than restored — they must never reach a provider.
-const internalHeaderPrefix = "x-bf-"
-
-// restoredHeader is a header lifted off the request for signing, to be put back after.
-type restoredHeader struct {
-	name   string
-	values []string
+// signAWSRequest signs a Bedrock request, defaulting Content-Type and Accept to JSON when the
+// caller set neither, which every Bedrock API expects.
+func signAWSRequest(ctx *schemas.BifrostContext, req *http.Request, keyCfg *schemas.BedrockKeyConfig, region, service string) *schemas.BifrostError {
+	return signAWSRequestWithDefaults(ctx, req, keyCfg, region, service, true)
 }
 
-// stripHeadersForSigning removes headers that must not be signed and returns the ones to put
-// back after signing. Bifrost-internal headers are dropped and never returned. A request with
-// no volatile headers — the common case — allocates nothing and leaves the request untouched.
-func stripHeadersForSigning(header http.Header) []restoredHeader {
-	var restore []restoredHeader
-	for name, values := range header {
-		lower := strings.ToLower(name)
-		internal := strings.HasPrefix(lower, internalHeaderPrefix)
-		_, volatile := unsignableHeaders[lower]
-		if !internal && !volatile && !strings.HasPrefix(lower, "x-forwarded-") {
-			continue
-		}
-		if !internal {
-			restore = append(restore, restoredHeader{name: name, values: values})
-		}
-		// The name came straight off the map, so skip Del's redundant canonicalization.
-		delete(header, name)
-	}
-	return restore
-}
-
-func signAWSRequest(
+func signAWSRequestWithDefaults(
 	ctx *schemas.BifrostContext,
 	req *http.Request,
 	keyCfg *schemas.BedrockKeyConfig,
 	region, service string,
+	jsonDefaults bool,
 ) (signErr *schemas.BifrostError) {
 	// "request-sign" overhead phase: AWS SigV4 signing is real per-request work. The
 	// nested "credentials-fetch" span (below) isolates the network portion (STS
@@ -669,138 +695,55 @@ func signAWSRequest(
 		}()
 	}
 
-	var accessKey, secretKey schemas.SecretVar
-	var sessionToken, roleARN, externalID, sessionName *schemas.SecretVar
-
-	if keyCfg != nil {
-		accessKey = keyCfg.AccessKey
-		secretKey = keyCfg.SecretKey
-		sessionToken = keyCfg.SessionToken
-		roleARN = keyCfg.RoleARN
-		externalID = keyCfg.ExternalID
-		sessionName = keyCfg.RoleSessionName
-	}
-
 	// Set required headers before signing (only if not already set)
-	if req.Header.Get("Content-Type") == "" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if req.Header.Get("Accept") == "" {
-		req.Header.Set("Accept", "application/json")
-	}
-
-	// Calculate SHA256 hash of the request body
-	var bodyHash string
-	if req.Body != nil {
-		bodyBytes, err := io.ReadAll(req.Body)
-		if err != nil {
-			return providerUtils.NewBifrostOperationError("error reading request body", err)
+	if jsonDefaults {
+		if req.Header.Get("Content-Type") == "" {
+			req.Header.Set("Content-Type", "application/json")
 		}
-		// Restore the body for subsequent reads
-		req.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+		if req.Header.Get("Accept") == "" {
+			req.Header.Set("Accept", "application/json")
+		}
+	}
 
-		hash := sha256.Sum256(bodyBytes)
-		bodyHash = hex.EncodeToString(hash[:])
-	} else {
-		// For empty body, use the hash of an empty string
-		hash := sha256.Sum256([]byte{})
-		bodyHash = hex.EncodeToString(hash[:])
+	bodyHash, err := awsauth.HashBody(req)
+	if err != nil {
+		return providerUtils.NewBifrostOperationError("error reading request body", err)
 	}
 
 	// Set x-amz-content-sha256 header (required for S3, harmless for other AWS services)
 	req.Header.Set("x-amz-content-sha256", bodyHash)
 
-	var cfg aws.Config
-	var err error
-
-	// If both accessKey and secretKey are empty, use the default credential provider chain
-	// This will automatically use IAM roles, environment variables, shared credentials, etc.
-	if accessKey.GetValue() == "" && secretKey.GetValue() == "" {
-		cfg, err = config.LoadDefaultConfig(ctx,
-			config.WithRegion(region),
-		)
-	} else {
-		// Use explicit credentials when provided
-		cfg, err = config.LoadDefaultConfig(ctx,
-			config.WithRegion(region),
-			config.WithCredentialsProvider(aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {
-				creds := aws.Credentials{
-					AccessKeyID:     accessKey.GetValue(),
-					SecretAccessKey: secretKey.GetValue(),
-				}
-				if sessionToken != nil && sessionToken.GetValue() != "" {
-					creds.SessionToken = sessionToken.GetValue()
-				}
-				return creds, nil
-			})),
-		)
+	creds, credErr := ResolveAWSCredentials(ctx, keyCfg, region)
+	if credErr != nil {
+		return credErr
 	}
+
+	return signWithCredentials(ctx, req, creds, bodyHash, service, region)
+}
+
+// signWithCredentials signs req with SigV4 using already resolved credentials.
+func signWithCredentials(ctx context.Context, req *http.Request, creds aws.Credentials, payloadHash, service, region string) *schemas.BifrostError {
+	if err := awsauth.Sign(ctx, req, creds, payloadHash, service, region); err != nil {
+		return providerUtils.NewBifrostOperationError("failed to sign request", err)
+	}
+	return nil
+}
+
+// ResolveAWSCredentials resolves the AWS credentials for keyCfg: explicit keys, else the default
+// chain, with an optional STS AssumeRole on top. Providers are cached per source and role, so a
+// warm call fetches nothing.
+func ResolveAWSCredentials(ctx *schemas.BifrostContext, keyCfg *schemas.BedrockKeyConfig, region string) (aws.Credentials, *schemas.BifrostError) {
+	provider, err := awsauth.CredentialsProvider(ctx, awsAuthConfig(keyCfg), region)
 	if err != nil {
-		return providerUtils.NewBifrostOperationError("failed to load aws config", err)
+		return aws.Credentials{}, providerUtils.NewBifrostOperationError("failed to load aws config", err)
 	}
-
-	if roleARN != nil && roleARN.GetValue() != "" {
-		extID := ""
-		if externalID != nil {
-			extID = externalID.GetValue()
-		}
-		sessName := "bifrost-session"
-		if sessionName != nil && sessionName.GetValue() != "" {
-			sessName = sessionName.GetValue()
-		}
-		sourceIdentity := "default_chain"
-		if accessKey.GetValue() != "" || secretKey.GetValue() != "" {
-			sourceIdentity = accessKey.GetValue()
-			if sessionToken != nil && sessionToken.GetValue() != "" {
-				tokenHash := sha256.Sum256([]byte(sessionToken.GetValue()))
-				sourceIdentity = sourceIdentity + "|" + hex.EncodeToString(tokenHash[:8])
-			}
-		}
-		cacheKey := strings.Join([]string{
-			region,
-			roleARN.GetValue(),
-			extID,
-			sessName,
-			sourceIdentity,
-		}, "|")
-
-		if cached, ok := assumeRoleCredsCache.Load(cacheKey); ok {
-			cfg.Credentials = cached.(*aws.CredentialsCache)
-		} else {
-			stsClient := sts.NewFromConfig(cfg)
-
-			opts := func(o *stscreds.AssumeRoleOptions) {
-				if extID != "" {
-					o.ExternalID = aws.String(extID)
-				}
-				o.RoleSessionName = sessName
-			}
-
-			credsCache := aws.NewCredentialsCache(
-				stscreds.NewAssumeRoleProvider(
-					stsClient,
-					roleARN.GetValue(),
-					opts,
-				),
-			)
-			actual, _ := assumeRoleCredsCache.LoadOrStore(cacheKey, credsCache)
-			cfg.Credentials = actual.(*aws.CredentialsCache)
-		}
-	}
-
-	// The SDK signs every header still on the request, so lift the volatile ones out for
-	// the duration of signing and put them back before the request goes out.
-	restoreHeaders := stripHeadersForSigning(req.Header)
-
-	// Create the AWS signer
-	signer := v4.NewSigner()
 
 	// Get credentials. Nested "credentials-fetch" span: on a cache miss this triggers a
 	// network round trip (STS AssumeRole when RoleARN is set, or the default provider
 	// chain's IMDS/env/STS lookup), which is the dominant cost on an idle box whose
 	// credential cache has expired between sparse requests.
 	credT, credH := providerUtils.StartPhaseSpan(ctx, "credentials-fetch")
-	creds, err := cfg.Credentials.Retrieve(ctx)
+	creds, err := provider.Retrieve(ctx)
 	if credT != nil {
 		if err != nil {
 			credT.EndSpan(credH, schemas.SpanStatusError, "credential retrieval failed")
@@ -809,31 +752,41 @@ func signAWSRequest(
 		}
 	}
 	if err != nil {
-		return providerUtils.NewBifrostOperationError("failed to retrieve aws credentials", err)
+		return aws.Credentials{}, providerUtils.NewBifrostOperationError("failed to retrieve aws credentials", err)
 	}
+	return creds, nil
+}
 
-	// Sign the request with AWS Signature V4
-	err = signer.SignHTTP(ctx, creds, req, bodyHash, service, region, time.Now())
-	for _, h := range restoreHeaders {
-		req.Header[h.name] = h.values
+// awsAuthConfig maps a Bedrock key's AWS credential fields onto awsauth.Config.
+func awsAuthConfig(keyCfg *schemas.BedrockKeyConfig) awsauth.Config {
+	if keyCfg == nil {
+		return awsauth.Config{}
 	}
-	if err != nil {
-		return providerUtils.NewBifrostOperationError("failed to sign request", err)
+	value := func(v *schemas.SecretVar) string {
+		if v == nil {
+			return ""
+		}
+		return v.GetValue()
 	}
-
-	return nil
+	return awsauth.Config{
+		AccessKey:    keyCfg.AccessKey.GetValue(),
+		SecretKey:    keyCfg.SecretKey.GetValue(),
+		SessionToken: value(keyCfg.SessionToken),
+		RoleARN:      value(keyCfg.RoleARN),
+		ExternalID:   value(keyCfg.ExternalID),
+		SessionName:  value(keyCfg.RoleSessionName),
+	}
 }
 
 // listModelsByKey performs a list models request to Bedrock's API for a single key.
 // It retrieves all foundation models available in Amazon Bedrock for a specific key.
-// listMantleModels lists models from the Bedrock Mantle (OpenAI-compatible) /v1/models
-// endpoint, converted to a Bifrost response with the same allow/blacklist/alias gating as
-// the foundation-model path. The bare /v1/models path returns the full mantle catalog
+// listMantleModels fetches the Bedrock Mantle (OpenAI-compatible) /v1/models catalog; listModelsByKey
+// filters it through the key's pipeline. The bare /v1/models path returns the full mantle catalog
 // (including the mantle-only gpt-5.x / gemma-4 models that ListFoundationModels omits).
 // The request is signed as it is sent (mantleSigV4Headers signs POST and can't be reused
 // for this GET). Best-effort: returns nil on any failure so the foundation-model list is
 // still returned.
-func (provider *BedrockProvider) listMantleModels(ctx *schemas.BifrostContext, key schemas.Key, region string, unfiltered bool) *schemas.BifrostListModelsResponse {
+func (provider *BedrockProvider) listMantleModels(ctx *schemas.BifrostContext, key schemas.Key, region string) *openai.OpenAIListModelsResponse {
 	mURL := mantleOpenAIURL(bedrockEndpoints(key.BedrockKeyConfig), region, "", "models")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mURL, nil)
 	if err != nil {
@@ -869,7 +822,69 @@ func (provider *BedrockProvider) listMantleModels(ctx *schemas.BifrostContext, k
 		provider.logger.Warn("failed to parse mantle list-models response: %v", err)
 		return nil
 	}
-	return mantleResponse.ToBifrostListModelsResponse(provider.GetProviderKey(), key.Models, key.BlacklistedModels, key.Aliases, unfiltered)
+	return mantleResponse
+}
+
+// bedrockInferenceProfilesMaxPages bounds ListInferenceProfiles pagination (1000 per page).
+const bedrockInferenceProfilesMaxPages = 10
+
+// listInferenceProfiles fetches the SYSTEM_DEFINED (cross-region) inference profiles callable
+// from the key's region via ListInferenceProfiles. Profiles are per source region, so a us-east-1
+// key yields us./global. IDs and an eu-west-1 key yields eu./global. IDs; the multi-key fan-out
+// unions them. Best-effort: returns nil on any failure (e.g. IAM lacking
+// bedrock:ListInferenceProfiles) so the foundation-model list is still returned.
+func (provider *BedrockProvider) listInferenceProfiles(ctx *schemas.BifrostContext, key schemas.Key, region string) *BedrockListInferenceProfilesResponse {
+	host := resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceControlPlane, region)
+	merged := &BedrockListInferenceProfilesResponse{}
+	nextToken := ""
+	for range bedrockInferenceProfilesMaxPages {
+		params := url.Values{}
+		params.Set("type", "SYSTEM_DEFINED")
+		params.Set("maxResults", "1000")
+		if nextToken != "" {
+			params.Set("nextToken", nextToken)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://%s/inference-profiles?%s", host, params.Encode()), nil)
+		if err != nil {
+			provider.logger.Warn("failed to build list-inference-profiles request: %v", err)
+			return nil
+		}
+		providerUtils.SetExtraHeadersHTTP(ctx, req, provider.networkConfig.ExtraHeaders, nil)
+		if key.Value.GetValue() != "" {
+			req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", key.Value.GetValue()))
+		} else if bifrostErr := signAWSRequest(ctx, req, key.BedrockKeyConfig, region, bedrockSigningService); bifrostErr != nil {
+			provider.logger.Warn("failed to sign list-inference-profiles request: %v", bifrostErr.Error.Message)
+			return nil
+		}
+
+		resp, err := providerUtils.DoHTTPRequest(provider.client, req)
+		if err != nil {
+			provider.logger.Warn("list-inference-profiles request failed: %v", err)
+			return nil
+		}
+		responseBody, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			provider.logger.Warn("failed to read list-inference-profiles response: %v", err)
+			return nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			provider.logger.Warn("list-inference-profiles returned status %d", resp.StatusCode)
+			return nil
+		}
+
+		page := &BedrockListInferenceProfilesResponse{}
+		if err := sonic.Unmarshal(responseBody, page); err != nil {
+			provider.logger.Warn("failed to parse list-inference-profiles response: %v", err)
+			return nil
+		}
+		merged.InferenceProfileSummaries = append(merged.InferenceProfileSummaries, page.InferenceProfileSummaries...)
+		if page.NextToken == nil || *page.NextToken == "" {
+			return merged
+		}
+		nextToken = *page.NextToken
+	}
+	return merged
 }
 
 func (provider *BedrockProvider) listModelsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
@@ -932,43 +947,7 @@ func (provider *BedrockProvider) listModelsByKey(ctx *schemas.BifrostContext, ke
 	resp, err := providerUtils.DoHTTPRequest(provider.client, req)
 	latency := time.Since(startTime)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return nil, providerUtils.SetErrorLatency(&schemas.BifrostError{
-				IsBifrostError: false,
-				Error: &schemas.ErrorField{
-					Type:    schemas.Ptr(schemas.RequestCancelled),
-					Message: schemas.ErrRequestCancelled,
-					Error:   err,
-				},
-			}, latency)
-		}
-		// Check for timeout first using net.Error before checking net.OpError
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
-			return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, err), latency)
-		}
-		if errors.Is(err, http.ErrHandlerTimeout) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, err), latency)
-		}
-		// Check for DNS lookup and network errors after timeout checks
-		var opErr *net.OpError
-		var dnsErr *net.DNSError
-		if errors.As(err, &opErr) || errors.As(err, &dnsErr) {
-			return nil, providerUtils.SetErrorLatency(&schemas.BifrostError{
-				IsBifrostError: false,
-				Error: &schemas.ErrorField{
-					Message: schemas.ErrProviderNetworkError,
-					Error:   err,
-				},
-			}, latency)
-		}
-		return nil, providerUtils.SetErrorLatency(&schemas.BifrostError{
-			IsBifrostError: false,
-			Error: &schemas.ErrorField{
-				Message: schemas.ErrProviderDoRequest,
-				Error:   err,
-			},
-		}, latency)
+		return nil, newRequestError(err, latency)
 	}
 
 	// Read response body and close
@@ -995,26 +974,45 @@ func (provider *BedrockProvider) listModelsByKey(ctx *schemas.BifrostContext, ke
 		return nil, bifrostErr
 	}
 
-	// Convert to Bifrost response
-	response := bedrockResponse.ToBifrostListModelsResponse(providerName, key.Models, key.BlacklistedModels, key.Aliases, request.Unfiltered)
-	if response == nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to convert Bedrock model list response", nil)
+	// One pipeline for every list source. Each source only filters; the allowlist backfill runs once
+	// after all of them, so a placeholder never shadows a model that a later source lists.
+	pipeline := &providerUtils.ListModelsPipeline{
+		AllowedModels:     key.Models,
+		BlacklistedModels: key.BlacklistedModels,
+		Aliases:           key.Aliases,
+		Unfiltered:        request.Unfiltered,
+		ProviderKey:       providerName,
+		MatchFns:          providerUtils.DefaultMatchFns(),
 	}
+	response := &schemas.BifrostListModelsResponse{Data: make([]schemas.Model, 0, len(bedrockResponse.ModelSummaries))}
+	if !pipeline.ShouldEarlyExit() {
+		included := make(map[string]bool)
+		response.Data = append(response.Data, bedrockResponse.ToBifrostModels(providerName, pipeline, included)...)
 
-	// Merge in the mantle catalog: ListFoundationModels omits the mantle-only models
-	// (gpt-5.x, gemma-4, ...) served on the OpenAI-compatible endpoint. Same gating, dedup by id.
-	if mantleResponse := provider.listMantleModels(ctx, key, region, request.Unfiltered); mantleResponse != nil {
-		seen := make(map[string]struct{}, len(response.Data))
-		for _, m := range response.Data {
-			seen[m.ID] = struct{}{}
-		}
-		for _, m := range mantleResponse.Data {
-			if _, ok := seen[m.ID]; ok {
-				continue
+		// Cross-region inference profiles (us./eu./apac./global. ...): ListFoundationModels returns only
+		// bare IDs, and most Claude/Llama/Stability models are invokable only through a profile. With
+		// by* filters set, only profiles whose foundation model survived the filter are kept.
+		if profilesResponse := provider.listInferenceProfiles(ctx, key, region); profilesResponse != nil {
+			foundationModels := make(map[string]*BedrockModel, len(bedrockResponse.ModelSummaries))
+			for i := range bedrockResponse.ModelSummaries {
+				foundationModels[bedrockResponse.ModelSummaries[i].ModelID] = &bedrockResponse.ModelSummaries[i]
 			}
-			seen[m.ID] = struct{}{}
-			response.Data = append(response.Data, m)
+			response.Data = append(response.Data, profilesResponse.ToBifrostModels(providerName, pipeline, included, foundationModels, len(params) > 0)...)
 		}
+
+		// Mantle catalog: ListFoundationModels omits the mantle-only models (gpt-5.x, gemma-4, ...)
+		// served on the OpenAI-compatible endpoint.
+		if mantleResponse := provider.listMantleModels(ctx, key, region); mantleResponse != nil {
+			response.Data = append(response.Data, toBifrostMantleModels(mantleResponse, providerName, pipeline, included)...)
+		}
+
+		// Sources dedupe on the exact ID, so aliases differing only by case are both listed; backfill
+		// compares case-insensitively and takes lowercased keys.
+		backfillIncluded := make(map[string]bool, len(included))
+		for id := range included {
+			backfillIncluded[strings.ToLower(id)] = true
+		}
+		response.Data = append(response.Data, pipeline.BackfillModels(backfillIncluded)...)
 	}
 
 	response.ExtraFields.Latency = time.Since(startTime).Milliseconds()
@@ -1058,7 +1056,7 @@ func (provider *BedrockProvider) TextCompletion(ctx *schemas.BifrostContext, key
 	jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*BedrockTextCompletionRequest, error) {
 			return ToBedrockTextCompletionRequest(request), nil
 		})
 	if bifrostErr != nil {
@@ -1155,7 +1153,7 @@ func (provider *BedrockProvider) TextCompletionStream(ctx *schemas.BifrostContex
 	jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*BedrockTextCompletionRequest, error) {
 			return ToBedrockTextCompletionRequest(request), nil
 		})
 	if bifrostErr != nil {
@@ -1186,6 +1184,7 @@ func (provider *BedrockProvider) TextCompletionStream(ctx *schemas.BifrostContex
 			}
 			providerUtils.CloseStream(ctx, responseChan)
 		}()
+		defer providerUtils.RecoverStreamPanic(ctx, postHookRunner, responseChan, provider.logger, postHookSpanFinalizer)
 		defer resp.Body.Close()
 
 		// Wrap body with idle timeout to detect stalled streams.
@@ -1221,13 +1220,7 @@ func (provider *BedrockProvider) TextCompletionStream(ctx *schemas.BifrostContex
 				// Transport-level errors (stale/closed connection, unexpected EOF) are retryable.
 				// Use IsBifrostError:false so the retry gate in executeRequestWithRetries can retry.
 				if isStreamTransportError(err) {
-					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, &schemas.BifrostError{
-						IsBifrostError: false,
-						Error: &schemas.ErrorField{
-							Message: schemas.ErrProviderNetworkError,
-							Error:   err,
-						},
-					}, responseChan, provider.logger, postHookSpanFinalizer)
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, newStreamTransportError(err), responseChan, provider.logger, postHookSpanFinalizer)
 				} else {
 					providerUtils.ProcessAndSendError(ctx, postHookRunner, err, responseChan, provider.logger, postHookSpanFinalizer)
 				}
@@ -1305,7 +1298,7 @@ func (provider *BedrockProvider) ChatCompletion(ctx *schemas.BifrostContext, key
 	jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*BedrockConverseRequest, error) {
 			return ToBedrockChatCompletionRequest(ctx, request)
 		})
 	if bifrostErr != nil {
@@ -1338,6 +1331,9 @@ func (provider *BedrockProvider) ChatCompletion(ctx *schemas.BifrostContext, key
 	if parseTracer != nil {
 		parseTracer.EndSpan(parseHandle, schemas.SpanStatusOk, "")
 	}
+	if IsDSMLLeakModel(ctx, request.Model) {
+		stripDSMLLeakConverse(bedrockResponse)
+	}
 
 	// Convert using the new response converter
 	convTracer, convHandle := providerUtils.StartResponseConvertorSpan(ctx)
@@ -1355,7 +1351,10 @@ func (provider *BedrockProvider) ChatCompletion(ctx *schemas.BifrostContext, key
 	// Override finish reason for structured output (Converse API only)
 	if _, ok := ctx.Value(schemas.BifrostContextKeyStructuredOutputToolName).(string); ok {
 		if len(bifrostResponse.Choices) > 0 && bifrostResponse.Choices[0].FinishReason != nil {
-			if *bifrostResponse.Choices[0].FinishReason == string(schemas.BifrostFinishReasonToolCalls) {
+			choice := bifrostResponse.Choices[0]
+			hasToolCalls := choice.ChatNonStreamResponseChoice != nil && choice.Message != nil &&
+				choice.Message.ChatAssistantMessage != nil && len(choice.Message.ChatAssistantMessage.ToolCalls) > 0
+			if !hasToolCalls && *choice.FinishReason == string(schemas.BifrostFinishReasonToolCalls) {
 				bifrostResponse.Choices[0].FinishReason = schemas.Ptr(string(schemas.BifrostFinishReasonStop))
 			}
 		}
@@ -1504,7 +1503,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 	jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*BedrockConverseRequest, error) {
 			return ToBedrockChatCompletionRequest(ctx, request)
 		})
 	if bifrostErr != nil {
@@ -1535,6 +1534,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 			}
 			providerUtils.CloseStream(ctx, responseChan)
 		}()
+		defer providerUtils.RecoverStreamPanic(ctx, postHookRunner, responseChan, provider.logger, postHookSpanFinalizer)
 		defer resp.Body.Close()
 
 		// Wrap body with idle timeout to detect stalled streams.
@@ -1570,6 +1570,8 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 			}
 		}()
 		var finishReason *string
+		var progress converseStreamProgress
+		dsml := NewDSMLStreamFilter(ctx, request.Model)
 		chunkIndex := 0
 
 		// Process AWS Event Stream format using proper decoder
@@ -1588,8 +1590,49 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 		}
 
 		streamState := NewBedrockStreamStateWithContext(ctx)
-		var isAccumulatingStructuredOutput bool
+		var isAccumulatingStructuredOutput, sawCallerToolUse, usedStructuredOutputTool bool
 		var structuredOutputBuilder strings.Builder
+		var heldSO []heldConverseEvent      // events held from the first text until the turn shows whether bf_so_* answered
+		var heldTextBlocks map[int]struct{} // content block indices of held text
+		sendRaw := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
+		var held heldStreamRaw
+
+		// sendEvent converts one Converse event and sends it; false means an error was sent.
+		sendEvent := func(ev *BedrockStreamEvent, payload []byte) bool {
+			// Per-event mapping -> "convertor" (Convertor) stream phase.
+			convStart := time.Now()
+			response, bifrostErr, _ := ev.ToBifrostChatCompletionStream(streamState)
+			schemas.AddStreamConvert(ctx, time.Since(convStart))
+			if bifrostErr != nil {
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, bifrostErr, responseChan, provider.logger, postHookSpanFinalizer)
+				return false
+			}
+			if response != nil {
+				response.ID = id
+				response.Model = request.Model
+				response.ExtraFields = schemas.BifrostResponseExtraFields{
+					ChunkIndex: chunkIndex,
+					Latency:    time.Since(lastChunkTime).Milliseconds(),
+				}
+				chunkIndex++
+				lastChunkTime = time.Now()
+
+				if sendRaw {
+					if payload != nil {
+						response.ExtraFields.RawResponse = string(payload)
+						response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatBedrockConverseStreamEvent
+					} else {
+						held.attach(&response.ExtraFields, false)
+					}
+				}
+
+				providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, response, nil, nil, nil, nil), responseChan, postHookSpanFinalizer)
+			} else if sendRaw && payload != nil {
+				held.hold(payload)
+			}
+			return true
+		}
 
 		for {
 			if ctx.Err() != nil {
@@ -1604,6 +1647,13 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 				}
 				// End of stream - this is normal
 				if err == io.EOF {
+					if !progress.messageStopped {
+						normalizeUsage()
+						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+						streamErr := providerUtils.EnrichError(ctx, progress.incompleteError(), jsonData, progress.lastPayload, provider.sendBackRawRequest, provider.sendBackRawResponse, time.Since(startTime))
+						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, streamErr, responseChan, provider.logger, postHookSpanFinalizer)
+						return
+					}
 					break
 				}
 				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
@@ -1611,13 +1661,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 				// Transport-level errors (stale/closed connection, unexpected EOF) are retryable.
 				// Use IsBifrostError:false so the retry gate in executeRequestWithRetries can retry.
 				if isStreamTransportError(err) {
-					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, &schemas.BifrostError{
-						IsBifrostError: false,
-						Error: &schemas.ErrorField{
-							Message: schemas.ErrProviderNetworkError,
-							Error:   err,
-						},
-					}, responseChan, provider.logger, postHookSpanFinalizer)
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, newStreamTransportError(err), responseChan, provider.logger, postHookSpanFinalizer)
 				} else {
 					providerUtils.ProcessAndSendError(ctx, postHookRunner, err, responseChan, provider.logger, postHookSpanFinalizer)
 				}
@@ -1650,6 +1694,14 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 					provider.logger.Debug("Failed to parse JSON from event buffer: %v, data: %s", umErr, string(message.Payload))
 					providerUtils.ProcessAndSendError(ctx, postHookRunner, umErr, responseChan, provider.logger, postHookSpanFinalizer)
 					return
+				}
+
+				progress.observe(message, &streamEvent)
+				// Held text the next event showed was the answer goes out first; structured output drops text anyway.
+				if release := dsml.filterConverseEvent(&streamEvent); release != nil && structuredOutputToolName == "" {
+					if !sendEvent(release, nil) {
+						return
+					}
 				}
 
 				if streamEvent.Usage != nil {
@@ -1701,7 +1753,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 
 					// Override finish reason for structured output
 					// When structured output is used, tool_use stop reason should appear as "stop" to the client
-					if structuredOutputToolName != "" && *finishReason == string(schemas.BifrostFinishReasonToolCalls) {
+					if structuredOutputToolName != "" && !sawCallerToolUse && *finishReason == string(schemas.BifrostFinishReasonToolCalls) {
 						finishReason = schemas.Ptr(string(schemas.BifrostFinishReasonStop))
 					}
 				}
@@ -1714,8 +1766,19 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 						if streamEvent.Start.ToolUse.Name == structuredOutputToolName {
 							// This is the structured output tool - start accumulating, don't forward
 							isAccumulatingStructuredOutput = true
+							usedStructuredOutputTool = true
+							// The held text was prose beside the answer; what followed it still goes out, in order.
+							for _, h := range heldSO {
+								if !h.text && !sendEvent(h.event, h.payload) {
+									return
+								}
+							}
+							heldSO = nil
 							continue
 						}
+						// A caller tool block ends the synthetic one; its deltas stay a tool call.
+						isAccumulatingStructuredOutput = false
+						sawCallerToolUse = true
 					}
 
 					// Check for tool use delta event
@@ -1749,46 +1812,45 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 
 						if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
 							response.ExtraFields.RawResponse = string(message.Payload)
+							response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatBedrockConverseStreamEvent
 						}
 
 						providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, response, nil, nil, nil, nil), responseChan, postHookSpanFinalizer)
 						continue
 					}
 
-					// Suppress non-tool content events that would leak into the
-					// assembled structured output (mirrors ResponsesStreamRequest).
-					if streamEvent.Delta != nil && (streamEvent.Delta.Text != nil || streamEvent.Delta.ReasoningContent != nil) {
+					// Text is held, not dropped: see the matching block in ResponsesStream.
+					if streamEvent.Delta != nil && streamEvent.Delta.ReasoningContent != nil {
 						continue
 					}
-					if streamEvent.Start != nil && streamEvent.Start.ToolUse == nil {
-						continue // non-tool content-block start (text block) — drop
+					if isTextBlockEvent(&streamEvent, heldTextBlocks) {
+						if !usedStructuredOutputTool {
+							if heldTextBlocks == nil {
+								heldTextBlocks = make(map[int]struct{}, 1)
+							}
+							if streamEvent.ContentBlockIndex != nil {
+								heldTextBlocks[*streamEvent.ContentBlockIndex] = struct{}{}
+							}
+							heldSO = append(heldSO, holdConverseEvent(&streamEvent, message.Payload, sendRaw, true))
+						}
+						continue
+					}
+					if len(heldSO) > 0 && !usedStructuredOutputTool {
+						if streamEvent.StopReason == nil {
+							heldSO = append(heldSO, holdConverseEvent(&streamEvent, message.Payload, sendRaw, false))
+							continue
+						}
+						for _, h := range heldSO {
+							if !sendEvent(h.event, h.payload) {
+								return
+							}
+						}
+						heldSO = nil
 					}
 				}
 
-				// Per-event mapping -> "convertor" (Convertor) stream phase.
-				convStart := time.Now()
-				response, bifrostErr, _ := streamEvent.ToBifrostChatCompletionStream(streamState)
-				schemas.AddStreamConvert(ctx, time.Since(convStart))
-				if bifrostErr != nil {
-					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, bifrostErr, responseChan, provider.logger, postHookSpanFinalizer)
+				if !sendEvent(&streamEvent, message.Payload) {
 					return
-				}
-				if response != nil {
-					response.ID = id
-					response.Model = request.Model
-					response.ExtraFields = schemas.BifrostResponseExtraFields{
-						ChunkIndex: chunkIndex,
-						Latency:    time.Since(lastChunkTime).Milliseconds(),
-					}
-					chunkIndex++
-					lastChunkTime = time.Now()
-
-					if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
-						response.ExtraFields.RawResponse = string(message.Payload)
-					}
-
-					providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, response, nil, nil, nil, nil), responseChan, postHookSpanFinalizer)
 				}
 			}
 		}
@@ -1797,6 +1859,9 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 
 		// Send final chunk with accumulated usage
 		response := providerUtils.CreateBifrostChatCompletionChunkResponse(id, usage, finishReason, chunkIndex, request.Model, 0)
+		if sendRaw {
+			held.attach(&response.ExtraFields, true)
+		}
 		// Set raw request if enabled
 		if providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest) {
 			providerUtils.ParseAndSetRawRequest(&response.ExtraFields, jsonData)
@@ -1834,7 +1899,7 @@ func (provider *BedrockProvider) Responses(ctx *schemas.BifrostContext, key sche
 	jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*BedrockConverseRequest, error) {
 			return ToBedrockResponsesRequest(ctx, request)
 		})
 	if bifrostErr != nil {
@@ -1866,6 +1931,9 @@ func (provider *BedrockProvider) Responses(ctx *schemas.BifrostContext, key sche
 	}
 	if parseTracer != nil {
 		parseTracer.EndSpan(parseHandle, schemas.SpanStatusOk, "")
+	}
+	if IsDSMLLeakModel(ctx, request.Model) {
+		stripDSMLLeakConverse(bedrockResponse)
 	}
 
 	// Convert using the new response converter
@@ -1927,7 +1995,7 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 	jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*BedrockConverseRequest, error) {
 			return ToBedrockResponsesRequest(ctx, request)
 		})
 	if bifrostErr != nil {
@@ -1960,6 +2028,7 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 			}
 			providerUtils.CloseStream(ctx, responseChan)
 		}()
+		defer providerUtils.RecoverStreamPanic(ctx, postHookRunner, responseChan, provider.logger, postHookSpanFinalizer)
 		// Always release response on exit; bodyStream close should prevent indefinite blocking.
 		defer resp.Body.Close()
 
@@ -1994,6 +2063,8 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 		}()
 
 		var streamTrace *BedrockConverseTrace
+		var progress converseStreamProgress
+		dsml := NewDSMLStreamFilter(ctx, request.Model)
 		chunkIndex := 0
 
 		// Create stream state for stateful conversions (used by Converse API path)
@@ -2009,11 +2080,59 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 			structuredOutputToolName = toolName
 		}
 		var isAccumulatingStructuredOutput bool
+		var heldSO []heldConverseEvent      // events held from the first text until the turn shows whether bf_so_* answered
+		var heldTextBlocks map[int]struct{} // content block indices of heldText
 
 		// Process AWS Event Stream format using proper decoder
 		lastChunkTime := startTime
 		decoder := eventstream.NewDecoder()
 		payloadBuf := make([]byte, 0, 1024*1024) // 1MB payload buffer
+		sendRaw := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
+		var held heldStreamRaw
+
+		// sendEvent converts one Converse event and sends it; false means an error was sent.
+		sendEvent := func(ev *BedrockStreamEvent, payload []byte) bool {
+			// Per-event mapping -> "convertor" (Convertor) stream phase.
+			convStart := time.Now()
+			responses, bifrostErr, _ := ev.ToBifrostResponsesStream(chunkIndex, streamState)
+			schemas.AddStreamConvert(ctx, time.Since(convStart))
+			if bifrostErr != nil {
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, bifrostErr, responseChan, provider.logger, postHookSpanFinalizer)
+				return false
+			}
+			// Attach the upstream event to exactly one response: the one streaming its text or arguments.
+			rawIdx := providerUtils.ResponsesStreamRawIndex(responses, len(responses)-1)
+			sent := false
+			for i, response := range responses {
+				if response != nil {
+					response.ExtraFields = schemas.BifrostResponseExtraFields{
+						ChunkIndex: chunkIndex,
+						Latency:    time.Since(lastChunkTime).Milliseconds(),
+					}
+					chunkIndex++
+					lastChunkTime = time.Now()
+
+					if sendRaw {
+						if payload != nil && i == rawIdx {
+							response.ExtraFields.RawResponse = string(payload)
+							response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatBedrockConverseStreamEvent
+						} else if payload == nil || i < rawIdx {
+							// Only responses ahead of this event's own payload take held events, keeping the record in order.
+							held.attach(&response.ExtraFields, false)
+						}
+					}
+
+					providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, response, nil, nil, nil), responseChan, postHookSpanFinalizer)
+					sent = true
+				}
+			}
+			if !sent && sendRaw && payload != nil {
+				held.hold(payload)
+			}
+			return true
+		}
+
 		for {
 			// If context was cancelled/timed out, let defer handle it
 			if ctx.Err() != nil {
@@ -2027,6 +2146,13 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 					return
 				}
 				if err == io.EOF {
+					if !progress.messageStopped {
+						normalizeUsage()
+						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+						streamErr := providerUtils.EnrichError(ctx, progress.incompleteError(), jsonData, progress.lastPayload, provider.sendBackRawRequest, provider.sendBackRawResponse, time.Since(startTime))
+						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, streamErr, responseChan, provider.logger, postHookSpanFinalizer)
+						return
+					}
 					// Converse API: finalize any open items at end of stream.
 					finalResponses := FinalizeBedrockStream(streamState, chunkIndex, usage, streamTrace)
 					for i, finalResponse := range finalResponses {
@@ -2037,8 +2163,9 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 						chunkIndex++
 						lastChunkTime = time.Now()
 
-						if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
-							finalResponse.ExtraFields.RawResponse = "{}" // Final event has no payload
+						if sendRaw {
+							// The stream's held events (messageStop, metadata, ...) ride on its closing chunks.
+							held.attach(&finalResponse.ExtraFields, i == len(finalResponses)-1)
 						}
 
 						if i == len(finalResponses)-1 {
@@ -2059,13 +2186,7 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 				// Transport-level errors (stale/closed connection, unexpected EOF) are retryable.
 				// Use IsBifrostError:false so the retry gate in executeRequestWithRetries can retry.
 				if isStreamTransportError(err) {
-					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, &schemas.BifrostError{
-						IsBifrostError: false,
-						Error: &schemas.ErrorField{
-							Message: schemas.ErrProviderNetworkError,
-							Error:   err,
-						},
-					}, responseChan, provider.logger, postHookSpanFinalizer)
+					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, newStreamTransportError(err), responseChan, provider.logger, postHookSpanFinalizer)
 				} else {
 					providerUtils.ProcessAndSendError(ctx, postHookRunner, err, responseChan, provider.logger, postHookSpanFinalizer)
 				}
@@ -2100,6 +2221,17 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 					return
 				}
 
+				progress.observe(message, &streamEvent)
+				// Held text the next event showed was the answer goes out first; structured output drops text anyway.
+				if release := dsml.filterConverseEvent(&streamEvent); release != nil && structuredOutputToolName == "" {
+					if !sendEvent(release, nil) {
+						return
+					}
+				}
+
+				// The stop discriminator is in the event header, not the JSON payload. While the DSML
+				// filter holds text past the stop, the block stays open so the release lands in it.
+				streamEvent.ContentBlockStop = progress.lastEventType == "contentBlockStop" && !dsml.isHolding()
 				if streamEvent.Trace != nil {
 					streamTrace = streamEvent.Trace
 				}
@@ -2119,71 +2251,57 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 							// This is the structured output tool - start accumulating, don't forward
 							isAccumulatingStructuredOutput = true
 							streamState.UsedStructuredOutputTool = true
+							// The held text was prose beside the answer; what followed it still goes out, in order.
+							for _, h := range heldSO {
+								if !h.text && !sendEvent(h.event, h.payload) {
+									return
+								}
+							}
+							heldSO = nil
 							continue
 						}
+						// A caller tool block ends the synthetic one; its deltas stay a tool call.
+						isAccumulatingStructuredOutput = false
 					}
 
-					// Check for tool use delta event
+					// The synthetic tool's input is the answer: send it as a text delta on the same
+					// content block so the converter opens and closes a regular text item around it.
 					if streamEvent.Delta != nil && streamEvent.Delta.ToolUse != nil && isAccumulatingStructuredOutput {
-						// Convert tool use delta to text delta
-						content := streamEvent.Delta.ToolUse.Input
-						response := &schemas.BifrostResponsesStreamResponse{
-							Type:           schemas.ResponsesStreamResponseTypeOutputTextDelta,
-							SequenceNumber: chunkIndex,
-							Delta:          &content,
-							ExtraFields: schemas.BifrostResponseExtraFields{
-								ChunkIndex: chunkIndex,
-								Latency:    time.Since(lastChunkTime).Milliseconds(),
-							},
-						}
-						chunkIndex++
-						lastChunkTime = time.Now()
-
-						if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
-							response.ExtraFields.RawResponse = string(message.Payload)
-						}
-
-						providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, response, nil, nil, nil), responseChan, postHookSpanFinalizer)
+						text := streamEvent.Delta.ToolUse.Input
+						streamEvent.Delta = &BedrockContentBlockDelta{Text: &text}
+					} else if streamEvent.Delta != nil && streamEvent.Delta.ReasoningContent != nil {
 						continue
-					}
-
-					// Suppress non-tool content events that would leak into the
-					// assembled structured output. Bedrock Claude can emit prose
-					// alongside the forced tool call (markdown, preambles, reasoning
-					// blocks); forwarding those as text deltas corrupts the JSON
-					// the client assembles from the structured-output stream.
-					if streamEvent.Delta != nil && (streamEvent.Delta.Text != nil || streamEvent.Delta.ReasoningContent != nil) {
+					} else if isTextBlockEvent(&streamEvent, heldTextBlocks) {
+						// Prose beside the synthetic tool would corrupt the JSON, but an unpinned
+						// tool (thinking, Fable 5.1+) can be answered in plain text instead: hold
+						// it until the turn shows which one happened.
+						if !streamState.UsedStructuredOutputTool {
+							if heldTextBlocks == nil {
+								heldTextBlocks = make(map[int]struct{}, 1)
+							}
+							if streamEvent.ContentBlockIndex != nil {
+								heldTextBlocks[*streamEvent.ContentBlockIndex] = struct{}{}
+							}
+							heldSO = append(heldSO, holdConverseEvent(&streamEvent, message.Payload, sendRaw, true))
+						}
 						continue
-					}
-					if streamEvent.Start != nil && streamEvent.Start.ToolUse == nil {
-						continue // non-tool content-block start (text block) — drop
+					} else if len(heldSO) > 0 && !streamState.UsedStructuredOutputTool {
+						if streamEvent.StopReason == nil {
+							// Anything after held text waits behind it, so blocks reach the client in order.
+							heldSO = append(heldSO, holdConverseEvent(&streamEvent, message.Payload, sendRaw, false))
+							continue
+						}
+						for _, h := range heldSO {
+							if !sendEvent(h.event, h.payload) {
+								return
+							}
+						}
+						heldSO = nil
 					}
 				}
 
-				// Per-event mapping -> "convertor" (Convertor) stream phase.
-				convStart := time.Now()
-				responses, bifrostErr, _ := streamEvent.ToBifrostResponsesStream(chunkIndex, streamState)
-				schemas.AddStreamConvert(ctx, time.Since(convStart))
-				if bifrostErr != nil {
-					ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-					providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, bifrostErr, responseChan, provider.logger, postHookSpanFinalizer)
+				if !sendEvent(&streamEvent, message.Payload) {
 					return
-				}
-				for _, response := range responses {
-					if response != nil {
-						response.ExtraFields = schemas.BifrostResponseExtraFields{
-							ChunkIndex: chunkIndex,
-							Latency:    time.Since(lastChunkTime).Milliseconds(),
-						}
-						chunkIndex++
-						lastChunkTime = time.Now()
-
-						if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
-							response.ExtraFields.RawResponse = string(message.Payload)
-						}
-
-						providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, response, nil, nil, nil), responseChan, postHookSpanFinalizer)
-					}
 				}
 			}
 		}
@@ -2192,57 +2310,48 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 	return responseChan, nil
 }
 
+// bedrockEmbeddingBody builds the InvokeModel body of an embedding request with the converter of
+// the model's family (Titan, Cohere or Nova), and returns the family. Embedding signs it, and key
+// selection reads its storage locations from it.
+func bedrockEmbeddingBody(ctx *schemas.BifrostContext, request *schemas.BifrostEmbeddingRequest) (string, []byte, *schemas.BifrostError) {
+	modelType, err := DetermineEmbeddingModelType(ctx, request.Model)
+	if err != nil {
+		return "", nil, providerUtils.NewConfigurationError(err.Error())
+	}
+	var jsonData []byte
+	var bifrostError *schemas.BifrostError
+	switch modelType {
+	case "titan":
+		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*BedrockTitanEmbeddingRequest, error) {
+			return ToBedrockTitanEmbeddingRequest(request)
+		})
+	case "cohere":
+		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*BedrockCohereEmbeddingRequest, error) {
+			return ToBedrockCohereEmbeddingRequest(request)
+		})
+	case "nova":
+		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*BedrockNovaEmbeddingRequest, error) {
+			return ToBedrockNovaEmbeddingRequest(request)
+		})
+	default:
+		return "", nil, providerUtils.NewConfigurationError("unsupported embedding model type")
+	}
+	return modelType, jsonData, bifrostError
+}
+
 // Embedding generates embeddings for the given input text(s) using Amazon Bedrock.
-// Supports Titan and Cohere embedding models. Returns a BifrostResponse containing the embedding(s) and any error that occurred.
+// Supports Titan, Cohere and Nova embedding models. Returns a BifrostResponse containing the embedding(s) and any error that occurred.
 func (provider *BedrockProvider) Embedding(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
 	if err := providerUtils.CheckOperationAllowed(schemas.Bedrock, provider.customProviderConfig, schemas.EmbeddingRequest); err != nil {
 		return nil, err
 	}
 
-	// Determine model type
-	modelType, err := DetermineEmbeddingModelType(ctx, request.Model)
-	if err != nil {
-		return nil, providerUtils.NewConfigurationError(err.Error())
+	modelType, jsonData, bifrostError := bedrockEmbeddingBody(ctx, request)
+	if bifrostError != nil {
+		return nil, bifrostError
 	}
-
-	// Convert request and execute based on model type
-	var rawResponse []byte
-	var bifrostError *schemas.BifrostError
-	var latency time.Duration
-	var providerResponseHeaders map[string]string
-	var path string
-	var jsonData []byte
-
-	switch modelType {
-	case "titan":
-		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(
-			ctx,
-			request,
-			func() (providerUtils.RequestBodyWithExtraParams, error) {
-				return ToBedrockTitanEmbeddingRequest(request)
-			})
-		if bifrostError != nil {
-			return nil, bifrostError
-		}
-		path, _ = provider.getModelPathAndRegion(ctx, "invoke", request.Model, key)
-		rawResponse, latency, providerResponseHeaders, bifrostError = provider.completeRequest(ctx, jsonData, path, key, request.Model)
-
-	case "cohere":
-		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(
-			ctx,
-			request,
-			func() (providerUtils.RequestBodyWithExtraParams, error) {
-				return ToBedrockCohereEmbeddingRequest(request)
-			})
-		if bifrostError != nil {
-			return nil, bifrostError
-		}
-		path, _ = provider.getModelPathAndRegion(ctx, "invoke", request.Model, key)
-		rawResponse, latency, providerResponseHeaders, bifrostError = provider.completeRequest(ctx, jsonData, path, key, request.Model)
-
-	default:
-		return nil, providerUtils.NewConfigurationError("unsupported embedding model type")
-	}
+	path, _ := provider.getModelPathAndRegion(ctx, "invoke", request.Model, key)
+	rawResponse, latency, providerResponseHeaders, bifrostError := provider.completeRequest(ctx, jsonData, path, key, request.Model)
 
 	if providerResponseHeaders != nil {
 		ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerResponseHeaders)
@@ -2302,6 +2411,42 @@ func (provider *BedrockProvider) Embedding(ctx *schemas.BifrostContext, key sche
 		}
 		bifrostResponse = converted
 		bifrostResponse.Model = request.Model
+
+	case "nova":
+		var novaResp BedrockNovaEmbeddingResponse
+		novaParseTracer, novaParseHandle := providerUtils.StartResponseParseSpan(ctx)
+		umErr := sonic.Unmarshal(rawResponse, &novaResp)
+		if novaParseTracer != nil {
+			if umErr != nil {
+				novaParseTracer.EndSpan(novaParseHandle, schemas.SpanStatusError, umErr.Error())
+			} else {
+				novaParseTracer.EndSpan(novaParseHandle, schemas.SpanStatusOk, "")
+			}
+		}
+		if umErr != nil {
+			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing Nova embedding response", umErr), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		}
+		novaConvTracer, novaConvHandle := providerUtils.StartResponseConvertorSpan(ctx)
+		converted, convErr := novaResp.ToBifrostEmbeddingResponse()
+		if novaConvTracer != nil {
+			if convErr != nil {
+				novaConvTracer.EndSpan(novaConvHandle, schemas.SpanStatusError, convErr.Error())
+			} else {
+				novaConvTracer.EndSpan(novaConvHandle, schemas.SpanStatusOk, "")
+			}
+		}
+		if convErr != nil {
+			return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error parsing Nova embedding response", convErr), jsonData, rawResponse, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		}
+		bifrostResponse = converted
+		bifrostResponse.Model = request.Model
+	}
+
+	// Titan admits only float/binary and Cohere v3 has no base64 at all, so a base64 request
+	// is served by re-encoding the float vector here rather than by asking AWS for a
+	// representation it would reject. The bytes match what Cohere v4 returns natively.
+	if shouldEncodeEmbeddingsAsBase64(request) {
+		encodeEmbeddingsAsBase64(bifrostResponse)
 	}
 
 	// Bedrock Cohere embed models omit token usage from the response body and instead
@@ -2319,6 +2464,11 @@ func (provider *BedrockProvider) Embedding(ctx *schemas.BifrostContext, key sche
 	// Set ExtraFields
 	bifrostResponse.ExtraFields.Latency = latency.Milliseconds()
 	bifrostResponse.ExtraFields.ProviderResponseHeaders = providerResponseHeaders
+
+	// Set raw request if enabled
+	if providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest) {
+		providerUtils.ParseAndSetRawRequest(&bifrostResponse.ExtraFields, jsonData)
+	}
 
 	// Set raw response if enabled
 	if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
@@ -2353,7 +2503,7 @@ func (provider *BedrockProvider) Rerank(ctx *schemas.BifrostContext, key schemas
 	jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*BedrockRerankRequest, error) {
 			return ToBedrockRerankRequest(request, modelARN)
 		},
 	)
@@ -2415,6 +2565,11 @@ func (provider *BedrockProvider) Rerank(ctx *schemas.BifrostContext, key schemas
 	return bifrostResponse, nil
 }
 
+// Decision is not supported by the Bedrock provider.
+func (provider *BedrockProvider) Decision(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	return nil, providerUtils.NewUnsupportedOperationError(schemas.DecisionRequest, provider.GetProviderKey())
+}
+
 // OCR is not supported by the Bedrock provider.
 func (provider *BedrockProvider) OCR(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostOCRRequest) (*schemas.BifrostOCRResponse, *schemas.BifrostError) {
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.OCRRequest, provider.GetProviderKey())
@@ -2452,15 +2607,22 @@ func (provider *BedrockProvider) ImageGeneration(ctx *schemas.BifrostContext, ke
 
 	path, _ = provider.getModelPathAndRegion(ctx, "invoke", request.Model, key)
 
-	jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(
-		ctx,
-		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
-			if isStabilityAIModel(request.Model) {
+	// Branch before the call so each converter keeps its concrete body type.
+	if isStabilityAIModel(request.Model) {
+		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(
+			ctx,
+			request,
+			func() (*StabilityAIImageGenerationRequest, error) {
 				return ToStabilityAIImageGenerationRequest(request)
-			}
-			return ToBedrockImageGenerationRequest(request)
-		})
+			})
+	} else {
+		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(
+			ctx,
+			request,
+			func() (*BedrockImageGenerationRequest, error) {
+				return ToBedrockImageGenerationRequest(request)
+			})
+	}
 	if bifrostError != nil {
 		return nil, bifrostError
 	}
@@ -2538,15 +2700,22 @@ func (provider *BedrockProvider) ImageEdit(ctx *schemas.BifrostContext, key sche
 	// Stability AI routing and task-type inference use the actual model ID.
 	path, _ := provider.getModelPathAndRegion(ctx, "invoke", request.Model, key)
 
-	jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(
-		ctx,
-		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
-			if isStabilityAIModel(request.Model) {
+	// Branch before the call so each converter keeps its concrete body type.
+	if isStabilityAIModel(request.Model) {
+		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(
+			ctx,
+			request,
+			func() (*StabilityAIImageEditRequest, error) {
 				return ToStabilityAIImageEditRequest(request, request.Model)
-			}
-			return ToBedrockImageEditRequest(request)
-		})
+			})
+	} else {
+		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(
+			ctx,
+			request,
+			func() (*BedrockImageEditRequest, error) {
+				return ToBedrockImageEditRequest(request)
+			})
+	}
 	if bifrostError != nil {
 		return nil, bifrostError
 	}
@@ -2623,7 +2792,7 @@ func (provider *BedrockProvider) ImageVariation(ctx *schemas.BifrostContext, key
 	jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*BedrockImageVariationRequest, error) {
 			return ToBedrockImageVariationRequest(request)
 		})
 	if bifrostError != nil {
@@ -2721,7 +2890,6 @@ func (provider *BedrockProvider) VideoRemix(_ *schemas.BifrostContext, _ schemas
 
 // FileUpload uploads a file to S3 for Bedrock batch processing.
 func (provider *BedrockProvider) FileUpload(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostFileUploadRequest) (*schemas.BifrostFileUploadResponse, *schemas.BifrostError) {
-
 	if err := providerUtils.CheckOperationAllowed(schemas.Bedrock, provider.customProviderConfig, schemas.FileUploadRequest); err != nil {
 		if err.Error != nil {
 			provider.logger.Error("file upload operation not allowed: %s", err.Error.Message)
@@ -2729,96 +2897,29 @@ func (provider *BedrockProvider) FileUpload(ctx *schemas.BifrostContext, key sch
 		return nil, err
 	}
 
-	// Get S3 bucket from storage config or extra params
-	s3Bucket := ""
-	s3Prefix := ""
-	if request.StorageConfig != nil && request.StorageConfig.S3 != nil {
-		if request.StorageConfig.S3.Bucket != "" {
-			s3Bucket = request.StorageConfig.S3.Bucket
-		}
-		if request.StorageConfig.S3.Prefix != "" {
-			s3Prefix = request.StorageConfig.S3.Prefix
-		}
-	} else if request.ExtraParams != nil {
-		if bucket, ok := request.ExtraParams["s3_bucket"].(string); ok && bucket != "" {
-			s3Bucket = bucket
-		}
-		if prefix, ok := request.ExtraParams["s3_prefix"].(string); ok && prefix != "" {
-			s3Prefix = prefix
-		}
-	}
-
-	if s3Bucket == "" {
-		provider.logger.Error("s3_bucket is required for Bedrock file operations (provide in storage_config.s3 or extra_params)")
-		return nil, providerUtils.NewBifrostOperationError("s3_bucket is required for Bedrock file operations (provide in storage_config.s3 or extra_params)", nil)
-	}
-
-	// Parse bucket name and optional prefix from s3Bucket (could be "bucket-name" or "s3://bucket-name/prefix/")
-	bucketName, bucketPrefix := parseS3URI(s3Bucket)
-	if bucketPrefix != "" {
-		s3Prefix = bucketPrefix + s3Prefix
-	}
-
 	region := DefaultBedrockRegion
 	if key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
 		region = key.BedrockKeyConfig.Region.GetValue()
 	}
 
-	// Generate S3 key for the file
 	filename := request.Filename
 	if filename == "" {
 		filename = fmt.Sprintf("file-%d.jsonl", time.Now().UnixNano())
 	}
+	bucketName, s3Key, locationErr := fileUploadS3Location(request, filename)
+	if locationErr != nil {
+		provider.logger.Error(locationErr.Error.Message)
+		return nil, locationErr
+	}
 
-	cleanedPrefix := strings.Trim(s3Prefix, "/")
-	s3Key := filename
-	if cleanedPrefix != "" {
-		s3Key = cleanedPrefix + "/" + filename
+	if _, bucketErr := keysAllowingS3Object([]schemas.Key{key}, bucketName, s3Key, schemas.RestrictsCallerStorageLocations(ctx)); bucketErr != nil {
+		return nil, bucketErr
 	}
 
 	provider.logger.Debug("uploading file to s3: %s", s3Key)
-
-	// Build S3 PUT request URL
-	// Escape each path segment individually to handle special characters while preserving "/"
-	reqURL := fmt.Sprintf("https://%s.%s/%s", bucketName, resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region), escapeS3KeyForURL(s3Key))
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, bytes.NewReader(request.File))
-	if err != nil {
-		return nil, providerUtils.NewBifrostOperationError("error creating request", err)
-	}
-
-	httpReq.Header.Set("Content-Type", "application/octet-stream")
-	httpReq.ContentLength = int64(len(request.File))
-
-	// Sign request for S3
-	if err := signAWSRequest(ctx, httpReq, key.BedrockKeyConfig, region, "s3"); err != nil {
-		provider.logger.Error("error signing request: %s", err.Error.Message)
-		return nil, err
-	}
-
-	// Execute request
-	startTime := time.Now()
-	resp, err := providerUtils.DoHTTPRequest(provider.client, httpReq)
-	latency := time.Since(startTime)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return nil, &schemas.BifrostError{
-				IsBifrostError: false,
-				Error: &schemas.ErrorField{
-					Type:    schemas.Ptr(schemas.RequestCancelled),
-					Message: schemas.ErrRequestCancelled,
-					Error:   err,
-				},
-			}
-		}
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
-		provider.logger.Error("s3 upload failed: %d", resp.StatusCode)
-		return nil, providerUtils.NewProviderAPIError(fmt.Sprintf("S3 upload failed: %s", string(body)), nil, resp.StatusCode, nil, nil)
+	latency, bifrostErr := provider.putS3Object(ctx, key, region, bucketName, s3Key, "application/octet-stream", request.File)
+	if bifrostErr != nil {
+		return nil, bifrostErr
 	}
 
 	// Return S3 URI as the file ID
@@ -2838,6 +2939,48 @@ func (provider *BedrockProvider) FileUpload(ctx *schemas.BifrostContext, key sch
 			Latency: latency.Milliseconds(),
 		},
 	}, nil
+}
+
+// putS3Object writes content to bucket/objectKey with the key's own credentials (static, its
+// assumed role, or the default chain, as every other signed call) through the key's S3 endpoint.
+// The bucket is checked first, before any credential is resolved, since it is part of the URL.
+func (provider *BedrockProvider) putS3Object(ctx *schemas.BifrostContext, key schemas.Key, region, bucket, objectKey, contentType string, content []byte) (time.Duration, *schemas.BifrostError) {
+	if bucketErr := validateS3Bucket(bucket); bucketErr != nil {
+		return 0, bucketErr
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, s3URL(key, region, bucket, escapeS3KeyForURL(objectKey)), bytes.NewReader(content))
+	if err != nil {
+		return 0, providerUtils.NewBifrostOperationError("error creating request", err)
+	}
+	httpReq.Header.Set("Content-Type", contentType)
+	httpReq.ContentLength = int64(len(content))
+	if bifrostErr := signAWSRequest(ctx, httpReq, key.BedrockKeyConfig, region, "s3"); bifrostErr != nil {
+		provider.logger.Error("error signing request: %s", bifrostErr.Error.Message)
+		return 0, bifrostErr
+	}
+	startTime := time.Now()
+	resp, err := providerUtils.DoHTTPRequest(provider.client, httpReq)
+	latency := time.Since(startTime)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return latency, &schemas.BifrostError{
+				IsBifrostError: false,
+				Error: &schemas.ErrorField{
+					Type:    schemas.Ptr(schemas.RequestCancelled),
+					Message: schemas.ErrRequestCancelled,
+					Error:   err,
+				},
+			}
+		}
+		return latency, providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		provider.logger.Error("s3 upload failed: %d", resp.StatusCode)
+		return latency, providerUtils.NewProviderAPIError(fmt.Sprintf("S3 upload failed: %s", string(body)), nil, resp.StatusCode, nil, nil)
+	}
+	return latency, nil
 }
 
 // FileList lists files in the S3 bucket used for Bedrock batch processing from all provided keys.
@@ -2873,8 +3016,15 @@ func (provider *BedrockProvider) FileList(ctx *schemas.BifrostContext, keys []sc
 	}
 
 	bucketName, bucketPrefix := parseS3URI(s3Bucket)
+	if bucketErr := validateS3Bucket(bucketName); bucketErr != nil {
+		return nil, bucketErr
+	}
 	if bucketPrefix != "" {
 		s3Prefix = bucketPrefix + s3Prefix
+	}
+	keys, bucketErr := keysAllowingS3Object(keys, bucketName, s3Prefix, schemas.RestrictsCallerStorageLocations(ctx))
+	if bucketErr != nil {
+		return nil, bucketErr
 	}
 
 	// Initialize serial pagination helper
@@ -2913,7 +3063,7 @@ func (provider *BedrockProvider) FileList(ctx *schemas.BifrostContext, keys []sc
 		params.Set("continuation-token", nativeCursor)
 	}
 
-	requestURL := fmt.Sprintf("https://%s.%s/?%s", bucketName, resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region), params.Encode())
+	requestURL := s3URL(key, region, bucketName, "?"+params.Encode())
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
@@ -3013,8 +3163,15 @@ func (provider *BedrockProvider) FileRetrieve(ctx *schemas.BifrostContext, keys 
 	if bucketName == "" || s3Key == "" {
 		return nil, providerUtils.NewBifrostOperationError("invalid S3 URI format, expected s3://bucket/key", nil)
 	}
+	if bucketErr := validateS3Bucket(bucketName); bucketErr != nil {
+		return nil, bucketErr
+	}
+	keys, bucketErr := keysAllowingS3Object(keys, bucketName, s3Key, schemas.RestrictsCallerStorageLocations(ctx))
+	if bucketErr != nil {
+		return nil, bucketErr
+	}
 
-	var lastErr *schemas.BifrostError
+	var keyErrs s3KeyErrors
 	for _, key := range keys {
 		region := DefaultBedrockRegion
 		if key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
@@ -3023,17 +3180,17 @@ func (provider *BedrockProvider) FileRetrieve(ctx *schemas.BifrostContext, keys 
 
 		// Build S3 HEAD request
 		// Escape each path segment individually to handle special characters while preserving "/"
-		reqURL := fmt.Sprintf("https://%s.%s/%s", bucketName, resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region), escapeS3KeyForURL(s3Key))
+		reqURL := s3URL(key, region, bucketName, escapeS3KeyForURL(s3Key))
 
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodHead, reqURL, nil)
 		if err != nil {
-			lastErr = providerUtils.NewBifrostOperationError("error creating request", err)
+			keyErrs.local = providerUtils.NewBifrostOperationError("error creating request", err)
 			continue
 		}
 
 		// Sign request for S3
 		if err := signAWSRequest(ctx, httpReq, key.BedrockKeyConfig, region, "s3"); err != nil {
-			lastErr = err
+			keyErrs.local = err
 			continue
 		}
 
@@ -3052,13 +3209,13 @@ func (provider *BedrockProvider) FileRetrieve(ctx *schemas.BifrostContext, keys 
 					},
 				}
 			}
-			lastErr = providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
+			keyErrs.local = providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
 			continue
 		}
 
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
-			lastErr = providerUtils.NewProviderAPIError(fmt.Sprintf("S3 HEAD failed with status %d", resp.StatusCode), nil, resp.StatusCode, nil, nil)
+			keyErrs.status(resp.StatusCode, resp.Header, bucketName, region, providerUtils.NewProviderAPIError(fmt.Sprintf("S3 HEAD failed with status %d", resp.StatusCode), nil, resp.StatusCode, nil, nil))
 			continue
 		}
 
@@ -3093,7 +3250,7 @@ func (provider *BedrockProvider) FileRetrieve(ctx *schemas.BifrostContext, keys 
 		}, nil
 	}
 
-	return nil, lastErr
+	return nil, keyErrs.result()
 }
 
 // FileDelete deletes an S3 object used for Bedrock batch processing by trying each key until successful.
@@ -3111,8 +3268,15 @@ func (provider *BedrockProvider) FileDelete(ctx *schemas.BifrostContext, keys []
 	if bucketName == "" || s3Key == "" {
 		return nil, providerUtils.NewBifrostOperationError("invalid S3 URI format, expected s3://bucket/key", nil)
 	}
+	if bucketErr := validateS3Bucket(bucketName); bucketErr != nil {
+		return nil, bucketErr
+	}
+	keys, bucketErr := keysAllowingS3Object(keys, bucketName, s3Key, schemas.RestrictsCallerStorageLocations(ctx))
+	if bucketErr != nil {
+		return nil, bucketErr
+	}
 
-	var lastErr *schemas.BifrostError
+	var keyErrs s3KeyErrors
 	for _, key := range keys {
 		region := DefaultBedrockRegion
 		if key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
@@ -3121,17 +3285,17 @@ func (provider *BedrockProvider) FileDelete(ctx *schemas.BifrostContext, keys []
 
 		// Build S3 DELETE request
 		// Escape each path segment individually to handle special characters while preserving "/"
-		reqURL := fmt.Sprintf("https://%s.%s/%s", bucketName, resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region), escapeS3KeyForURL(s3Key))
+		reqURL := s3URL(key, region, bucketName, escapeS3KeyForURL(s3Key))
 
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, reqURL, nil)
 		if err != nil {
-			lastErr = providerUtils.NewBifrostOperationError("error creating request", err)
+			keyErrs.local = providerUtils.NewBifrostOperationError("error creating request", err)
 			continue
 		}
 
 		// Sign request for S3
 		if err := signAWSRequest(ctx, httpReq, key.BedrockKeyConfig, region, "s3"); err != nil {
-			lastErr = err
+			keyErrs.local = err
 			continue
 		}
 
@@ -3150,7 +3314,7 @@ func (provider *BedrockProvider) FileDelete(ctx *schemas.BifrostContext, keys []
 					},
 				}
 			}
-			lastErr = providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
+			keyErrs.local = providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
 			continue
 		}
 
@@ -3158,7 +3322,7 @@ func (provider *BedrockProvider) FileDelete(ctx *schemas.BifrostContext, keys []
 		if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			lastErr = providerUtils.NewProviderAPIError(fmt.Sprintf("S3 DELETE failed: %s", string(body)), nil, resp.StatusCode, nil, nil)
+			keyErrs.status(resp.StatusCode, resp.Header, bucketName, region, providerUtils.NewProviderAPIError(fmt.Sprintf("S3 DELETE failed: %s", string(body)), nil, resp.StatusCode, nil, nil))
 			continue
 		}
 
@@ -3174,7 +3338,7 @@ func (provider *BedrockProvider) FileDelete(ctx *schemas.BifrostContext, keys []
 		}, nil
 	}
 
-	return nil, lastErr
+	return nil, keyErrs.result()
 }
 
 // FileContent downloads S3 object content for Bedrock batch processing by trying each key until found.
@@ -3192,8 +3356,15 @@ func (provider *BedrockProvider) FileContent(ctx *schemas.BifrostContext, keys [
 	if bucketName == "" || s3Key == "" {
 		return nil, providerUtils.NewBifrostOperationError("invalid S3 URI format, expected s3://bucket/key", nil)
 	}
+	if bucketErr := validateS3Bucket(bucketName); bucketErr != nil {
+		return nil, bucketErr
+	}
+	keys, bucketErr := keysAllowingS3Object(keys, bucketName, s3Key, schemas.RestrictsCallerStorageLocations(ctx))
+	if bucketErr != nil {
+		return nil, bucketErr
+	}
 
-	var lastErr *schemas.BifrostError
+	var keyErrs s3KeyErrors
 	for _, key := range keys {
 		region := DefaultBedrockRegion
 		if key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
@@ -3202,17 +3373,17 @@ func (provider *BedrockProvider) FileContent(ctx *schemas.BifrostContext, keys [
 
 		// Build S3 GET request
 		// Escape each path segment individually to handle special characters while preserving "/"
-		reqURL := fmt.Sprintf("https://%s.%s/%s", bucketName, resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region), escapeS3KeyForURL(s3Key))
+		reqURL := s3URL(key, region, bucketName, escapeS3KeyForURL(s3Key))
 
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
-			lastErr = providerUtils.NewBifrostOperationError("error creating request", err)
+			keyErrs.local = providerUtils.NewBifrostOperationError("error creating request", err)
 			continue
 		}
 
 		// Sign request for S3
 		if err := signAWSRequest(ctx, httpReq, key.BedrockKeyConfig, region, "s3"); err != nil {
-			lastErr = err
+			keyErrs.local = err
 			continue
 		}
 
@@ -3231,21 +3402,21 @@ func (provider *BedrockProvider) FileContent(ctx *schemas.BifrostContext, keys [
 					},
 				}
 			}
-			lastErr = providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
+			keyErrs.local = providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
 			continue
 		}
 
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			lastErr = providerUtils.NewProviderAPIError(fmt.Sprintf("S3 GET failed: %s", string(body)), nil, resp.StatusCode, nil, nil)
+			keyErrs.status(resp.StatusCode, resp.Header, bucketName, region, providerUtils.NewProviderAPIError(fmt.Sprintf("S3 GET failed: %s", string(body)), nil, resp.StatusCode, nil, nil))
 			continue
 		}
 
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
-			lastErr = providerUtils.NewBifrostOperationError("error reading S3 object content", err)
+			keyErrs.local = providerUtils.NewBifrostOperationError("error reading S3 object content", err)
 			continue
 		}
 
@@ -3264,7 +3435,7 @@ func (provider *BedrockProvider) FileContent(ctx *schemas.BifrostContext, keys [
 		}, nil
 	}
 
-	return nil, lastErr
+	return nil, keyErrs.result()
 }
 
 // BatchCreate creates a new batch inference job on AWS Bedrock.
@@ -3280,11 +3451,15 @@ func (provider *BedrockProvider) BatchCreate(ctx *schemas.BifrostContext, key sc
 	if key.BedrockKeyConfig.BatchRoleARN != nil {
 		roleArn = key.BedrockKeyConfig.BatchRoleARN.GetValue()
 	}
+	// The job reads and writes S3 as this role, so a restricted caller may only name the key's own.
+	callerRole, _ := request.ExtraParams["role_arn"].(string)
+	if callerRole != "" && callerRole != roleArn && schemas.RestrictsCallerStorageLocations(ctx) {
+		return nil, &schemas.BifrostError{IsBifrostError: true, StatusCode: schemas.Ptr(http.StatusForbidden), Error: &schemas.ErrorField{
+			Message: "role_arn in extra_params is not allowed for this request: set batch_role_arn on the key to choose the role batch jobs run as"}}
+	}
 	// Then we will honor the role_arn coming from the client side if present
-	if roleArn == "" && request.ExtraParams != nil {
-		if r, ok := request.ExtraParams["role_arn"].(string); ok {
-			roleArn = r
-		}
+	if roleArn == "" {
+		roleArn = callerRole
 	}
 	// If its empty then we will honor the role_arn from the key config
 	if roleArn == "" {
@@ -3309,6 +3484,20 @@ func (provider *BedrockProvider) BatchCreate(ctx *schemas.BifrostContext, key sc
 		return nil, providerUtils.NewBifrostOperationError("output_s3_uri is required for Bedrock batch API (provide in extra_params)", nil)
 	}
 
+	// The job reads its input from and writes its output to S3 on the key's behalf, so
+	// both locations follow the key's bucket list, on this key, the one that signs the job.
+	restricted := schemas.RestrictsCallerStorageLocations(ctx)
+	outputBucket, outputKey := parseS3URI(outputS3Uri)
+	if _, bucketErr := keysAllowingS3Folder([]schemas.Key{key}, outputBucket, outputKey, restricted); bucketErr != nil {
+		return nil, bucketErr
+	}
+	if request.InputFileID != "" {
+		inputBucket, inputKey := parseS3URI(request.InputFileID)
+		if _, bucketErr := keysAllowingS3Object([]schemas.Key{key}, inputBucket, inputKey, restricted); bucketErr != nil {
+			return nil, bucketErr
+		}
+	}
+
 	if request.Model == nil {
 		provider.logger.Error("model is required for Bedrock batch API")
 		return nil, providerUtils.NewBifrostOperationError("model is required for Bedrock batch API", nil)
@@ -3327,15 +3516,9 @@ func (provider *BedrockProvider) BatchCreate(ctx *schemas.BifrostContext, key sc
 
 	// If no S3 URI provided but inline requests are available, upload them to S3 first
 	if inputFileID == "" && len(request.Requests) > 0 {
-		// Get region for S3 upload
 		region := DefaultBedrockRegion
 		if key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
 			region = key.BedrockKeyConfig.Region.GetValue()
-		}
-
-		var sessionKey *string
-		if key.BedrockKeyConfig.SessionToken != nil && key.BedrockKeyConfig.SessionToken.GetValue() != "" {
-			sessionKey = schemas.Ptr(key.BedrockKeyConfig.SessionToken.GetValue())
 		}
 
 		// Convert inline requests to Bedrock JSONL format
@@ -3343,25 +3526,24 @@ func (provider *BedrockProvider) BatchCreate(ctx *schemas.BifrostContext, key sc
 		if err != nil {
 			return nil, providerUtils.NewBifrostOperationError("failed to convert requests to JSONL", err)
 		}
+		// The job reads each record's model input with its role, so every location a record
+		// names follows the key's list too. All records pass before anything is uploaded.
+		if restricted && !keyAllowsAnyS3Location(key) {
+			for line := range bytes.SplitSeq(bytes.TrimSuffix(jsonlData, []byte("\n")), []byte("\n")) {
+				if bifrostErr := checkS3Locations(key, line, false); bifrostErr != nil {
+					return nil, bifrostErr
+				}
+			}
+		}
 
-		// Generate S3 key for the input file
-		inputKey := generateBatchInputS3Key(jobName)
-
-		// Derive bucket from output S3 URI
-		inputS3URI := deriveInputS3URIFromOutput(outputS3Uri, inputKey)
-		bucket, s3Key := parseS3URI(inputS3URI)
-
-		// Upload to S3 using Bedrock credentials
-		if bifrostErr := uploadToS3(
-			ctx,
-			key.BedrockKeyConfig.AccessKey.GetValue(),
-			key.BedrockKeyConfig.SecretKey.GetValue(),
-			sessionKey,
-			region,
-			bucket,
-			s3Key,
-			jsonlData,
-		); bifrostErr != nil {
+		// The input goes next to the output, inside the key's bucket list, and its final
+		// location is checked like one the caller named.
+		bucket, s3Key := batchInputS3Location(key, outputS3Uri, jobName)
+		if _, bucketErr := keysAllowingS3Object([]schemas.Key{key}, bucket, s3Key, restricted); bucketErr != nil {
+			return nil, bucketErr
+		}
+		inputS3URI := fmt.Sprintf("s3://%s/%s", bucket, s3Key)
+		if _, bifrostErr := provider.putS3Object(ctx, key, region, bucket, s3Key, "application/jsonl", jsonlData); bifrostErr != nil {
 			return nil, bifrostErr
 		}
 
@@ -3649,7 +3831,7 @@ func (provider *BedrockProvider) fetchBatchManifest(ctx *schemas.BifrostContext,
 
 	// Parse the output S3 URI and construct manifest path
 	bucketName, prefix := parseS3URI(outputS3Uri)
-	if bucketName == "" {
+	if validateS3Bucket(bucketName) != nil {
 		return nil
 	}
 
@@ -3659,9 +3841,15 @@ func (provider *BedrockProvider) fetchBatchManifest(ctx *schemas.BifrostContext,
 	if base != "" {
 		manifestKey = base + "/manifest.json.out"
 	}
+	// The read is signed with the key's credentials, so it follows the key's bucket list
+	// like any other file read. A job whose output the key does not list reports no counts.
+	// The job ARN is caller input, so a restricted caller also needs a key that lists the output.
+	if !keyAllowsS3Object(key, bucketName, manifestKey, schemas.RestrictsCallerStorageLocations(ctx)) {
+		return nil
+	}
 
 	// Build S3 GET request
-	reqURL := fmt.Sprintf("https://%s.%s/%s", bucketName, resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region), escapeS3KeyForURL(manifestKey))
+	reqURL := s3URL(key, region, bucketName, escapeS3KeyForURL(manifestKey))
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
@@ -3702,6 +3890,18 @@ func (provider *BedrockProvider) fetchBatchManifest(ctx *schemas.BifrostContext,
 	return &manifest
 }
 
+func escapeBedrockBatchARN(batchID string) (string, *schemas.BifrostError) {
+	if !strings.HasPrefix(batchID, "arn:") || !strings.Contains(batchID, ":bedrock:") {
+		return "", providerUtils.NewBifrostBadRequestError("invalid batch_id: a Bedrock job ARN is required")
+	}
+	for _, r := range batchID {
+		if r == '?' || r == '#' || r == '\\' || r == '%' || r < 0x20 || r == 0x7f {
+			return "", providerUtils.NewBifrostBadRequestError("invalid batch_id: URL delimiters and control characters are not allowed")
+		}
+	}
+	return url.PathEscape(batchID), nil
+}
+
 // BatchRetrieve retrieves a specific batch inference job from AWS Bedrock by trying each key until found.
 func (provider *BedrockProvider) BatchRetrieve(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostBatchRetrieveRequest) (*schemas.BifrostBatchRetrieveResponse, *schemas.BifrostError) {
 	if err := providerUtils.CheckOperationAllowed(schemas.Bedrock, provider.customProviderConfig, schemas.BatchRetrieveRequest); err != nil {
@@ -3711,6 +3911,10 @@ func (provider *BedrockProvider) BatchRetrieve(ctx *schemas.BifrostContext, keys
 	if request.BatchID == "" {
 		return nil, providerUtils.NewBifrostOperationError("batch_id (job ARN) is required", nil)
 	}
+	encodedJobArn, idErr := escapeBedrockBatchARN(request.BatchID)
+	if idErr != nil {
+		return nil, idErr
+	}
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
@@ -3719,8 +3923,6 @@ func (provider *BedrockProvider) BatchRetrieve(ctx *schemas.BifrostContext, keys
 			region = key.BedrockKeyConfig.Region.GetValue()
 		}
 
-		// URL encode the job ARN
-		encodedJobArn := url.PathEscape(request.BatchID)
 		reqURL := fmt.Sprintf("https://%s/model-invocation-job/%s", resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceControlPlane, region), encodedJobArn)
 
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
@@ -3857,6 +4059,10 @@ func (provider *BedrockProvider) BatchCancel(ctx *schemas.BifrostContext, keys [
 	if request.BatchID == "" {
 		return nil, providerUtils.NewBifrostOperationError("batch_id (job ARN) is required", nil)
 	}
+	encodedJobArn, idErr := escapeBedrockBatchARN(request.BatchID)
+	if idErr != nil {
+		return nil, idErr
+	}
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
@@ -3865,8 +4071,6 @@ func (provider *BedrockProvider) BatchCancel(ctx *schemas.BifrostContext, keys [
 			region = key.BedrockKeyConfig.Region.GetValue()
 		}
 
-		// URL encode the job ARN
-		encodedJobArn := url.PathEscape(request.BatchID)
 		reqURL := fmt.Sprintf("https://%s/model-invocation-job/%s/stop", resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceControlPlane, region), encodedJobArn)
 
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, nil)
@@ -3980,11 +4184,15 @@ func (provider *BedrockProvider) BatchResults(ctx *schemas.BifrostContext, keys 
 		allFiles  []schemas.FileObject
 	)
 	for {
+		// The job ARN is caller input (BatchList shows every job in the account), so its output is
+		// read under the caller's storage restriction like any location the caller names.
 		listResp, bifrostErr = provider.FileList(ctx, keys, &schemas.BifrostFileListRequest{
 			Provider: request.Provider,
 			StorageConfig: &schemas.FileStorageConfig{
 				S3: &schemas.S3StorageConfig{
-					Bucket: outputS3URI,
+					// Listed as the folder BatchCreate accepted, whether or not it was written
+					// with its trailing slash. The direct read below keeps the URI as written.
+					Bucket: s3FolderURI(outputS3URI),
 				},
 			},
 			Limit: 100,
@@ -4007,6 +4215,10 @@ func (provider *BedrockProvider) BatchResults(ctx *schemas.BifrostContext, keys 
 			FileID:   outputS3URI,
 		})
 		if directErr != nil {
+			// A bucket-list refusal keeps its 403: the caller must see the location is not allowed.
+			if directErr.StatusCode != nil && *directErr.StatusCode == http.StatusForbidden {
+				return nil, directErr
+			}
 			return nil, providerUtils.NewBifrostOperationError(
 				fmt.Sprintf("failed to access batch results at %s: listing failed and direct access failed", outputS3URI),
 				nil)
@@ -4033,8 +4245,7 @@ func (provider *BedrockProvider) BatchResults(ctx *schemas.BifrostContext, keys 
 	// Find and download JSONL output files (files ending with .jsonl.out or containing results)
 	var allParseErrors []schemas.BatchError
 	for _, file := range allFiles {
-		// Skip manifest files, only process JSONL output files
-		if strings.HasSuffix(file.ID, ".jsonl.out") || strings.HasSuffix(file.ID, ".jsonl") {
+		if isBatchResultFile(file.ID) {
 			fileContentResp, fileErr := provider.FileContent(ctx, keys, &schemas.BifrostFileContentRequest{
 				Provider: request.Provider,
 				FileID:   file.ID,
@@ -4109,7 +4320,11 @@ func (provider *BedrockProvider) getModelPathAndRegion(ctx *schemas.BifrostConte
 func (provider *BedrockProvider) buildCountTokensBody(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) ([]byte, error) {
 	countTokensReq := &BedrockCountTokensRequest{}
 	if responsesUsesAnthropicInvokePath(ctx, request) {
-		body, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, request, provider.invokeBuildConfig(request.Model, false, true))
+		request, guardrailBody, err := invokeGuardTagging(request)
+		if err != nil {
+			return nil, err
+		}
+		body, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, request, provider.invokeBuildConfig(request.Model, false, true, guardrailBody))
 		if bifrostErr != nil {
 			return nil, fmt.Errorf("build InvokeModel body for count-tokens: %s", bifrostErr.Error.Message)
 		}
@@ -4132,6 +4347,10 @@ func (provider *BedrockProvider) CountTokens(ctx *schemas.BifrostContext, key sc
 	// Convert to Bedrock Converse format using the existing responses converter
 	jsonData, err := provider.buildCountTokensBody(ctx, request)
 	if err != nil {
+		// A malformed guardrailConfig.tagSuffix is the caller's input, not a marshal fault.
+		if badRequest, ok := providerUtils.AsBifrostBadRequestError(err); ok {
+			return nil, badRequest
+		}
 		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
 	}
 
@@ -4189,6 +4408,11 @@ func (provider *BedrockProvider) CountTokens(ctx *schemas.BifrostContext, key sc
 	return response, nil
 }
 
+// ModelRetrieve is not supported by the Bedrock provider.
+func (provider *BedrockProvider) ModelRetrieve(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostModelRetrieveRequest) (*schemas.BifrostModelRetrieveResponse, *schemas.BifrostError) {
+	return nil, providerUtils.NewUnsupportedOperationError(schemas.ModelRetrieveRequest, provider.GetProviderKey())
+}
+
 // Compaction is not supported by the Bedrock provider.
 func (provider *BedrockProvider) Compaction(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostCompactionRequest) (*schemas.BifrostCompactionResponse, *schemas.BifrostError) {
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.CompactionRequest, provider.GetProviderKey())
@@ -4237,15 +4461,6 @@ func (provider *BedrockProvider) ContainerFileContent(_ *schemas.BifrostContext,
 // ContainerFileDelete is not supported by the Bedrock provider.
 func (provider *BedrockProvider) ContainerFileDelete(_ *schemas.BifrostContext, _ []schemas.Key, _ *schemas.BifrostContainerFileDeleteRequest) (*schemas.BifrostContainerFileDeleteResponse, *schemas.BifrostError) {
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.ContainerFileDeleteRequest, provider.GetProviderKey())
-}
-
-// Passthrough is not supported by the Bedrock provider.
-func (provider *BedrockProvider) Passthrough(_ *schemas.BifrostContext, _ schemas.Key, _ *schemas.BifrostPassthroughRequest) (*schemas.BifrostPassthroughResponse, *schemas.BifrostError) {
-	return nil, providerUtils.NewUnsupportedOperationError(schemas.PassthroughRequest, provider.GetProviderKey())
-}
-
-func (provider *BedrockProvider) PassthroughStream(_ *schemas.BifrostContext, _ schemas.PostHookRunner, _ func(context.Context), _ schemas.Key, _ *schemas.BifrostPassthroughRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	return nil, providerUtils.NewUnsupportedOperationError(schemas.PassthroughStreamRequest, provider.GetProviderKey())
 }
 
 // ---------------------------------------------------------------------------
@@ -4347,6 +4562,38 @@ func toolNeedsAnthropicInvokePath(toolType string, deferLoading *bool) bool {
 	return deferLoading != nil && *deferLoading
 }
 
+// safeguardsSurviveStrip reports whether the shared Anthropic strip gate would
+// keep safeguards for this model. Only supported requests need InvokeModel,
+// where the native field and its required beta are assembled together.
+func safeguardsSurviveStrip(ctx *schemas.BifrostContext, model string) bool {
+	capModel := schemas.ResolveCanonicalModel(ctx, model)
+	caps := schemas.ResolveModelCaps(schemas.Bedrock, capModel)
+	return anthropic.ProviderFeatures[schemas.Bedrock].Safeguards &&
+		caps.SupportsSafeguards(anthropic.DefaultSupportsSafeguards(schemas.Bedrock, caps.Model()))
+}
+
+// extraParamsHasSafeguards accepts opaque JSON and programmatic parameter values. Empty
+// JSON and a JSON null count as absent.
+func extraParamsHasSafeguards(extraParams map[string]interface{}) bool {
+	v, exists := extraParams["safeguards"]
+	if !exists || v == nil {
+		return false
+	}
+	switch val := v.(type) {
+	case json.RawMessage:
+		return rawJSONPresent(val)
+	case []byte:
+		return rawJSONPresent(val)
+	default:
+		return true
+	}
+}
+
+func rawJSONPresent(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
 func chatUsesAnthropicInvokePath(ctx *schemas.BifrostContext, request *schemas.BifrostChatRequest) bool {
 	if request == nil || request.Params == nil {
 		return false
@@ -4357,6 +4604,9 @@ func chatUsesAnthropicInvokePath(ctx *schemas.BifrostContext, request *schemas.B
 	if !schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		return false
 	}
+	if extraParamsHasSafeguards(request.Params.ExtraParams) && safeguardsSurviveStrip(ctx, request.Model) {
+		return true
+	}
 	for _, tool := range request.Params.Tools {
 		if toolNeedsAnthropicInvokePath(string(tool.Type), tool.DeferLoading) {
 			return true
@@ -4366,28 +4616,107 @@ func chatUsesAnthropicInvokePath(ctx *schemas.BifrostContext, request *schemas.B
 }
 
 func responsesUsesAnthropicInvokePath(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) bool {
-	if request == nil || request.Params == nil {
+	if request == nil {
 		return false
 	}
-	if usesAnthropicInvokePath(ctx, request.Model, request.Params.ContextManagement, request.Params.ExtraParams["context_management"]) {
+	if request.Params != nil && usesAnthropicInvokePath(ctx, request.Model, request.Params.ContextManagement, request.Params.ExtraParams["context_management"]) {
 		return true
 	}
 	if !schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		return false
 	}
-	for _, tool := range request.Params.Tools {
+	return responsesParamsNeedAnthropicInvokePath(ctx, request.Model, request.Params) || responsesInputHasToolReference(request.Input) || inputHasToolChanges(request.Input)
+}
+
+func responsesParamsNeedAnthropicInvokePath(ctx *schemas.BifrostContext, model string, params *schemas.ResponsesParameters) bool {
+	if params == nil {
+		return false
+	}
+	if extraParamsHasSafeguards(params.ExtraParams) && safeguardsSurviveStrip(ctx, model) {
+		return true
+	}
+	if invokeIngressThinkingNeedsInvokePath(ctx, params.Reasoning) {
+		return true
+	}
+	for _, tool := range params.Tools {
 		if toolNeedsAnthropicInvokePath(string(tool.Type), tool.DeferLoading) {
+			return true
+		}
+		if tool.Type == schemas.ResponsesToolTypeComputer || tool.Type == schemas.ResponsesToolTypeComputerUsePreview {
 			return true
 		}
 	}
 	return false
 }
 
+// responsesInputHasToolReference runs on every Anthropic-family Responses request, so
+// it indexes rather than ranging by value: a by-value range copies each 224-byte
+// ResponsesMessage, which cost ~0.5µs on a 200-message conversation.
+func responsesInputHasToolReference(input []schemas.ResponsesMessage) bool {
+	for i := range input {
+		toolMsg := input[i].ResponsesToolMessage
+		if toolMsg == nil || toolMsg.Output == nil {
+			continue
+		}
+		blocks := toolMsg.Output.ResponsesFunctionToolCallOutputBlocks
+		for j := range blocks {
+			if blocks[j].Type == schemas.ResponsesInputMessageContentBlockTypeToolReference {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// inputHasToolChanges reports tool_addition / tool_removal blocks (system or developer
+// messages) or a compaction item's tool_changes, which Converse has no block for.
+func inputHasToolChanges(input []schemas.ResponsesMessage) bool {
+	for i := range input {
+		if input[i].Content == nil || len(input[i].Content.ContentBlocks) == 0 {
+			continue
+		}
+		blocks := input[i].Content.ContentBlocks
+		if cmp := blocks[0].ResponsesOutputMessageContentCompaction; cmp != nil && len(cmp.ToolChanges) > 0 {
+			return true
+		}
+		if role := input[i].Role; role == nil || (*role != schemas.ResponsesInputMessageRoleSystem && *role != schemas.ResponsesInputMessageRoleDeveloper) {
+			continue
+		}
+		for j := range blocks {
+			if blocks[j].Type == schemas.ResponsesInputMessageContentBlockTypeToolAddition || blocks[j].Type == schemas.ResponsesInputMessageContentBlockTypeToolRemoval {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// invokeIngressThinkingNeedsInvokePath reports whether a request from the
+// InvokeModel-shaped ingress (BedrockContextKeyAnthropicInvokeIngress) has
+// thinking on. Converse TokenUsage has no thinking-token breakdown, while
+// InvokeModel returns usage.output_tokens_details.thinking_tokens, so such a
+// request is served by InvokeModel to keep the count the client asked for
+// (#7649). Thinking disabled (effort "none") or absent stays on Converse, and
+// so does every other ingress: /v1 and /bedrock converse callers never see
+// the marker. Callers gate on the Anthropic model family first.
+func invokeIngressThinkingNeedsInvokePath(ctx *schemas.BifrostContext, reasoning *schemas.ResponsesParametersReasoning) bool {
+	if ctx == nil || reasoning == nil {
+		return false
+	}
+	if marked, _ := ctx.Value(BedrockContextKeyAnthropicInvokeIngress).(bool); !marked {
+		return false
+	}
+	if reasoning.Effort != nil && *reasoning.Effort == "none" {
+		return false
+	}
+	return true
+}
+
 // invokeURL builds https://<bedrock-runtime host>/model/<model>/<action> using
 // the same region and model-path resolution as the Converse path.
 func (provider *BedrockProvider) invokeURL(ctx *schemas.BifrostContext, key schemas.Key, model, action string) (requestURL, region string) {
 	path, region := provider.getModelPathAndRegion(ctx, action, model, key)
-	host := resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceRuntime, region)
+	host := provider.serviceHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceRuntime, region)
 	return fmt.Sprintf("https://%s/model/%s", host, path), region
 }
 
@@ -4403,13 +4732,23 @@ func (provider *BedrockProvider) invokeSigner(ctx *schemas.BifrostContext, key s
 	}
 }
 
-func (provider *BedrockProvider) invokeBuildConfig(model string, streaming, validateTools bool) anthropic.AnthropicRequestBuildConfig {
+// invokeBuildConfig shapes the Anthropic Messages body for InvokeModel. guardrailBody, when
+// non-nil, is injected as the top-level amazon-bedrock-guardrailConfig field (input tagging,
+// see invokeGuardTagging); the Converse-shaped guardrailConfig extra param is always removed
+// because InvokeModel takes the guardrail through headers and rejects it as a body field.
+func (provider *BedrockProvider) invokeBuildConfig(model string, streaming, validateTools bool, guardrailBody map[string]any) anthropic.AnthropicRequestBuildConfig {
 	_, bareModel := parseBedrockRegionAndModel(model)
+	var includeFields map[string]any
+	if guardrailBody != nil {
+		includeFields = map[string]any{"amazon-bedrock-guardrailConfig": guardrailBody}
+	}
 	return anthropic.AnthropicRequestBuildConfig{
 		Provider:                  schemas.Bedrock,
 		Model:                     bareModel,
 		IsStreaming:               streaming,
 		ValidateTools:             validateTools,
+		ExcludeFields:             []string{"guardrailConfig", "additionalModelRequestFieldPaths", "additionalModelResponseFieldPaths"},
+		IncludeFields:             includeFields,
 		BetaHeaderOverrides:       provider.networkConfig.BetaHeaderOverrides,
 		ProviderExtraHeaders:      provider.networkConfig.ExtraHeaders,
 		ShouldSendBackRawRequest:  provider.sendBackRawRequest,
@@ -4417,24 +4756,60 @@ func (provider *BedrockProvider) invokeBuildConfig(model string, streaming, vali
 	}
 }
 
+// invokeGuardrailHeaders adds the X-Amzn-Bedrock-Guardrail* headers InvokeModel takes in place
+// of the guardrailConfig body field that invokeBuildConfig strips. Without them the request
+// runs unguarded. The Converse-shaped lowercase trace is uppercased, as the header requires.
+func invokeGuardrailHeaders(base map[string]schemas.SecretVar, extraParams map[string]any) map[string]schemas.SecretVar {
+	out := withGuardrailHeaders(base, extraParams)
+	config, _ := extraParams["guardrailConfig"].(map[string]any)
+	traceHeader := out[guardrailTraceHeader]
+	if trace, _ := config["trace"].(string); trace != "" && traceHeader.GetValue() == trace {
+		// out may still be the shared provider headers, so write to a copy.
+		out = maps.Clone(out)
+		out[guardrailTraceHeader] = *schemas.NewSecretVar(strings.ToUpper(trace))
+	}
+	return out
+}
+
+func chatExtraParams(request *schemas.BifrostChatRequest) map[string]any {
+	if request.Params == nil {
+		return nil
+	}
+	return request.Params.ExtraParams
+}
+
+func responsesExtraParams(request *schemas.BifrostResponsesRequest) map[string]any {
+	if request.Params == nil {
+		return nil
+	}
+	return request.Params.ExtraParams
+}
+
 // invokeStreamHeaders adds Accept-Encoding: identity to the static extra
 // headers so the event stream arrives frame by frame rather than as one gzip
 // burst, matching what makeStreamingRequest does for ConverseStream.
-func (provider *BedrockProvider) invokeStreamHeaders() map[string]string {
-	out := maps.Clone(provider.networkConfig.ExtraHeaders)
+func (provider *BedrockProvider) invokeStreamHeaders(extraParams map[string]any) map[string]schemas.SecretVar {
+	out := maps.Clone(invokeGuardrailHeaders(provider.networkConfig.ExtraHeaders, extraParams))
 	if out == nil {
-		out = make(map[string]string, 1)
+		out = make(map[string]schemas.SecretVar, 1)
 	}
-	out["Accept-Encoding"] = "identity"
+	out["Accept-Encoding"] = *schemas.NewSecretVar("identity")
 	return out
 }
 
 func (provider *BedrockProvider) invokeAnthropicChatCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 	requestURL, region := provider.invokeURL(ctx, key, request.Model, bedrockInvokeAction)
+	request, guardrailBody, err := invokeChatGuardTagging(request)
+	if err != nil {
+		if badRequest, ok := providerUtils.AsBifrostBadRequestError(err); ok {
+			return nil, badRequest
+		}
+		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
+	}
 	return anthropic.HandleAnthropicChatCompletionRequest(
 		ctx, provider.mantleClient, requestURL, request,
-		provider.invokeBuildConfig(request.Model, false, false),
-		openai.BearerAuthHeader(key), provider.networkConfig.ExtraHeaders,
+		provider.invokeBuildConfig(request.Model, false, false, guardrailBody),
+		openai.BearerAuthHeader(key), invokeGuardrailHeaders(provider.networkConfig.ExtraHeaders, chatExtraParams(request)),
 		provider.invokeSigner(ctx, key, requestURL, bedrockInvokeAccept, region),
 		provider.logger,
 	)
@@ -4442,7 +4817,14 @@ func (provider *BedrockProvider) invokeAnthropicChatCompletion(ctx *schemas.Bifr
 
 func (provider *BedrockProvider) invokeAnthropicChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	requestURL, region := provider.invokeURL(ctx, key, request.Model, bedrockInvokeStreamAction)
-	jsonData, bifrostErr := anthropic.BuildAnthropicChatRequestBody(ctx, request, provider.invokeBuildConfig(request.Model, true, false))
+	request, guardrailBody, err := invokeChatGuardTagging(request)
+	if err != nil {
+		if badRequest, ok := providerUtils.AsBifrostBadRequestError(err); ok {
+			return nil, badRequest
+		}
+		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
+	}
+	jsonData, bifrostErr := anthropic.BuildAnthropicChatRequestBody(ctx, request, provider.invokeBuildConfig(request.Model, true, false, guardrailBody))
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
@@ -4452,7 +4834,7 @@ func (provider *BedrockProvider) invokeAnthropicChatCompletionStream(ctx *schema
 	ctx.SetValue(schemas.BifrostContextKeySSEReaderFactory, invokeSSEReaderFactory)
 	return anthropic.HandleAnthropicChatCompletionStreaming(
 		ctx, provider.mantleStreamingClient, requestURL, jsonData,
-		openai.BearerAuthHeader(key), provider.invokeStreamHeaders(),
+		openai.BearerAuthHeader(key), provider.invokeStreamHeaders(chatExtraParams(request)),
 		provider.networkConfig.StreamIdleTimeoutInSeconds,
 		provider.networkConfig.BetaHeaderOverrides,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
@@ -4465,10 +4847,17 @@ func (provider *BedrockProvider) invokeAnthropicChatCompletionStream(ctx *schema
 
 func (provider *BedrockProvider) invokeAnthropicResponses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 	requestURL, region := provider.invokeURL(ctx, key, request.Model, bedrockInvokeAction)
+	request, guardrailBody, err := invokeGuardTagging(request)
+	if err != nil {
+		if badRequest, ok := providerUtils.AsBifrostBadRequestError(err); ok {
+			return nil, badRequest
+		}
+		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
+	}
 	return anthropic.HandleAnthropicResponsesRequest(
 		ctx, provider.mantleClient, requestURL, request,
-		provider.invokeBuildConfig(request.Model, false, true),
-		openai.BearerAuthHeader(key), provider.networkConfig.ExtraHeaders,
+		provider.invokeBuildConfig(request.Model, false, true, guardrailBody),
+		openai.BearerAuthHeader(key), invokeGuardrailHeaders(provider.networkConfig.ExtraHeaders, responsesExtraParams(request)),
 		provider.invokeSigner(ctx, key, requestURL, bedrockInvokeAccept, region),
 		provider.logger,
 	)
@@ -4476,14 +4865,21 @@ func (provider *BedrockProvider) invokeAnthropicResponses(ctx *schemas.BifrostCo
 
 func (provider *BedrockProvider) invokeAnthropicResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	requestURL, region := provider.invokeURL(ctx, key, request.Model, bedrockInvokeStreamAction)
-	jsonData, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, request, provider.invokeBuildConfig(request.Model, true, true))
+	request, guardrailBody, err := invokeGuardTagging(request)
+	if err != nil {
+		if badRequest, ok := providerUtils.AsBifrostBadRequestError(err); ok {
+			return nil, badRequest
+		}
+		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
+	}
+	jsonData, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, request, provider.invokeBuildConfig(request.Model, true, true, guardrailBody))
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
 	ctx.SetValue(schemas.BifrostContextKeySSEReaderFactory, invokeSSEReaderFactory)
 	return anthropic.HandleAnthropicResponsesStream(
 		ctx, provider.mantleStreamingClient, requestURL, jsonData,
-		openai.BearerAuthHeader(key), provider.invokeStreamHeaders(),
+		openai.BearerAuthHeader(key), provider.invokeStreamHeaders(responsesExtraParams(request)),
 		provider.networkConfig.StreamIdleTimeoutInSeconds,
 		provider.networkConfig.BetaHeaderOverrides,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
@@ -4579,4 +4975,38 @@ func (r *invokeEventStreamReader) ReadEvent() (string, []byte, error) {
 		// payloadBuf and is safe to hand to the caller before the next Decode.
 		return gjson.GetBytes(chunk.Bytes, "type").String(), chunk.Bytes, nil
 	}
+}
+
+// isTextBlockEvent reports whether ev starts, extends, or ends a text content block: a text or citation delta, a
+// non-tool block start, or the stop of a block already in textBlocks.
+func isTextBlockEvent(ev *BedrockStreamEvent, textBlocks map[int]struct{}) bool {
+	if ev.Delta != nil {
+		return ev.Delta.Text != nil || ev.Delta.Citation != nil // a citation belongs to its prose block
+	}
+	if ev.Start != nil {
+		return ev.Start.ToolUse == nil
+	}
+	if ev.ContentBlockIndex != nil && ev.StopReason == nil && ev.Usage == nil {
+		_, ok := textBlocks[*ev.ContentBlockIndex]
+		return ok
+	}
+	return false
+}
+
+// heldConverseEvent is a Converse stream event held back on the synthetic structured-output path.
+type heldConverseEvent struct {
+	event   *BedrockStreamEvent
+	payload []byte // upstream payload, copied off the reused decoder buffer; nil when raw responses are off
+	text    bool   // part of a text block, dropped if bf_so_* turns out to carry the answer
+}
+
+// holdConverseEvent copies ev, and its payload when raw responses are on, so both outlive the
+// decoder's buffer reuse.
+func holdConverseEvent(ev *BedrockStreamEvent, payload []byte, sendRaw, text bool) heldConverseEvent {
+	h := heldConverseEvent{event: new(BedrockStreamEvent), text: text}
+	*h.event = *ev
+	if sendRaw && len(payload) > 0 {
+		h.payload = append([]byte(nil), payload...)
+	}
+	return h
 }

@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -19,12 +21,14 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/grant"
 
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
 const isGeminiEmbedContentRequestContextKey schemas.BifrostContextKey = "bifrost-is-gemini-embed-content-request"
+
+const isGeminiBatchEmbedContentsRequestContextKey schemas.BifrostContextKey = "bifrost-is-gemini-batch-embed-contents-request"
 
 const isGeminiVideoGenerationRequestContextKey schemas.BifrostContextKey = "bifrost-is-gemini-video-generation-request"
 
@@ -34,9 +38,55 @@ const requestedGeminiModelMetadataContextKey schemas.BifrostContextKey = "bifros
 
 const genAIRawRequestBodyContextKey schemas.BifrostContextKey = "bifrost-genai-raw-request-body"
 
+// genAIStreamStateKey holds the id of a generateContent stream's state in genAIStreams.
+const genAIStreamStateKey schemas.BifrostContextKey = "bifrost-genai-stream-state"
+
+// genAIStreams holds the state of each generateContent stream in progress, which grows with its
+// output, by an id of the stream's own: a request id is the caller's and can repeat. The router's
+// stream cleanup drops an entry when its stream ends, however it ends.
+var genAIStreams sync.Map // string -> *gemini.BifrostToGeminiStreamState
+
+// genAIStreamSeq names streams uniquely; the id is an opaque handle, so a counter is enough.
+var genAIStreamSeq atomic.Uint64
+
+// genAIStreamState returns the state of ctx's stream, opened on first use.
+func genAIStreamState(ctx *schemas.BifrostContext) *gemini.BifrostToGeminiStreamState {
+	if id, _ := ctx.Value(genAIStreamStateKey).(string); id != "" {
+		if state, ok := genAIStreams.Load(id); ok {
+			return state.(*gemini.BifrostToGeminiStreamState)
+		}
+	}
+	id, state := strconv.FormatUint(genAIStreamSeq.Add(1), 36), gemini.NewBifrostToGeminiStreamState()
+	state.StreamFunctionCallArguments = gemini.StreamFunctionCallArgumentsRequested(ctx)
+	genAIStreams.Store(id, state)
+	ctx.SetValue(genAIStreamStateKey, id)
+	return state
+}
+
+// releaseGenAIStreamState drops the state of ctx's stream, if it opened one.
+func releaseGenAIStreamState(ctx *schemas.BifrostContext) {
+	if id, _ := ctx.Value(genAIStreamStateKey).(string); id != "" {
+		genAIStreams.Delete(id)
+	}
+}
+
 // GenAIRouter holds route registrations for genai endpoints.
 type GenAIRouter struct {
 	*GenericRouter
+}
+
+// GenAIRealtimePaths returns the WebSocket GET path a Google GenAI client opens for the Live API.
+func GenAIRealtimePaths(pathPrefix string) []string {
+	return []string{pathPrefix + "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"}
+}
+
+// GenAIVertexRealtimePaths returns the WebSocket GET paths a Google GenAI client in Vertex mode opens for the Live
+// API: the Vertex AI service, in the API versions the SDK uses.
+func GenAIVertexRealtimePaths(pathPrefix string) []string {
+	return []string{
+		pathPrefix + "/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent",
+		pathPrefix + "/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent",
+	}
 }
 
 // CreateGenAIRouteConfigs creates a route configurations for GenAI endpoints.
@@ -82,13 +132,17 @@ func CreateGenAIRouteConfigs(pathPrefix string) []RouteConfig {
 			return requestType
 		},
 		GetRequestTypeInstance: func(ctx context.Context) interface{} {
-			if requestType, ok := ctx.Value(schemas.BifrostContextKeyHTTPRequestType).(schemas.RequestType); ok && requestType == schemas.EmbeddingRequest && ctx.Value(isGeminiEmbedContentRequestContextKey) != nil {
+			requestType, _ := ctx.Value(schemas.BifrostContextKeyHTTPRequestType).(schemas.RequestType)
+			if requestType == schemas.EmbeddingRequest && ctx.Value(isGeminiEmbedContentRequestContextKey) != nil {
 				return &gemini.GeminiEmbeddingRequest{}
 			}
-			if requestType, ok := ctx.Value(schemas.BifrostContextKeyHTTPRequestType).(schemas.RequestType); ok && requestType == schemas.VideoGenerationRequest && ctx.Value(isGeminiVideoGenerationRequestContextKey) != nil {
+			if requestType == schemas.EmbeddingRequest && ctx.Value(isGeminiBatchEmbedContentsRequestContextKey) != nil {
+				return &gemini.GeminiBatchEmbeddingRequest{}
+			}
+			if requestType == schemas.VideoGenerationRequest && ctx.Value(isGeminiVideoGenerationRequestContextKey) != nil {
 				return &gemini.GeminiVideoGenerationRequest{}
 			}
-			if requestType, ok := ctx.Value(schemas.BifrostContextKeyHTTPRequestType).(schemas.RequestType); ok && requestType == schemas.BatchCreateRequest && ctx.Value(isGeminiBatchCreateRequestContextKey) != nil {
+			if requestType == schemas.BatchCreateRequest && ctx.Value(isGeminiBatchCreateRequestContextKey) != nil {
 				return &gemini.GeminiBatchCreateRequest{}
 			}
 			if requestType, ok := ctx.Value(schemas.BifrostContextKeyHTTPRequestType).(schemas.RequestType); ok && requestType == schemas.CountTokensRequest {
@@ -129,18 +183,25 @@ func CreateGenAIRouteConfigs(pathPrefix string) []RouteConfig {
 						ImageEditRequest: geminiReq.ToBifrostImageEditRequest(ctx),
 					}, nil
 				} else {
+					gemini.RecordStreamFunctionCallArguments(ctx, geminiReq)
 					return &schemas.BifrostRequest{
 						ResponsesRequest: geminiReq.ToBifrostResponsesRequest(ctx),
 					}, nil
 				}
 			} else if geminiReq, ok := req.(*gemini.GeminiEmbeddingRequest); ok {
-				req := &gemini.GeminiGenerationRequest{
-					Model:    geminiReq.Model,
-					Requests: []gemini.GeminiEmbeddingRequest{*geminiReq},
+				embReq, err := geminiReq.ToBifrostEmbeddingRequest(ctx)
+				if err != nil {
+					return nil, err
 				}
-				return &schemas.BifrostRequest{
-					EmbeddingRequest: req.ToBifrostEmbeddingRequest(ctx),
-				}, nil
+				return &schemas.BifrostRequest{EmbeddingRequest: embReq}, nil
+			} else if geminiReq, ok := req.(*gemini.GeminiBatchEmbeddingRequest); ok {
+				// :batchEmbedContents is Gemini's multi-input embedding call, not a batch job.
+				// Identical entry params go request-level; differing ones stay per input item.
+				embReq, err := geminiReq.ToBifrostEmbeddingRequest(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return &schemas.BifrostRequest{EmbeddingRequest: embReq}, nil
 			} else if geminiReq, ok := req.(*gemini.GeminiVideoGenerationRequest); ok {
 				// convert to bifrost video generation request
 				bifrostReq, err := geminiReq.ToBifrostVideoGenerationRequest(ctx)
@@ -249,22 +310,15 @@ func CreateGenAIRouteConfigs(pathPrefix string) []RouteConfig {
 			// only, the same trade-off the Bedrock route makes.
 			HeartbeatFraming: lib.SSEHeartbeatNone,
 			ResponsesStreamResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesStreamResponse) (string, interface{}, error) {
-				// Store state in context so it persists across chunks of the same stream
-				const stateKey = "gemini_stream_state"
-				var state *gemini.BifrostToGeminiStreamState
-
-				if stateValue := ctx.Value(stateKey); stateValue != nil {
-					state = stateValue.(*gemini.BifrostToGeminiStreamState)
-				} else {
-					state = gemini.NewBifrostToGeminiStreamState()
-					ctx.SetValue(stateKey, state)
-				}
-
-				geminiResponse := gemini.ToGeminiResponsesStreamResponse(resp, state)
+				geminiResponse := gemini.ToGeminiResponsesStreamResponse(resp, genAIStreamState(ctx))
 				if geminiResponse == nil {
 					return "", nil, nil
 				}
 				return "", geminiResponse, nil
+			},
+			Cleanup: releaseGenAIStreamState,
+			SpeechStreamResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostSpeechStreamResponse) (string, interface{}, error) {
+				return "", gemini.ToGeminiSpeechStreamResponse(resp), nil
 			},
 			ErrorConverter: func(ctx *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 				return gemini.ToGeminiError(err)
@@ -376,10 +430,7 @@ func CreateGenAIFileRouteConfigs(pathPrefix string, handlerStore lib.HandlerStor
 				return true, fmt.Errorf("failed to generate upload ID: %w", err)
 			}
 
-			kvStore := handlerStore.GetKVStore()
-			if kvStore == nil {
-				return true, errors.New("kvstore not initialized")
-			}
+			uploads := handlerStore.GetSharedTables().GenAIUploads
 
 			session := &gemini.GeminiResumableUploadSession{
 				DisplayName: r.File.DisplayName,
@@ -389,9 +440,7 @@ func CreateGenAIFileRouteConfigs(pathPrefix string, handlerStore lib.HandlerStor
 			if vk, ok := bifrostCtx.Value(schemas.BifrostContextKeyVirtualKey).(string); ok && vk != "" {
 				session.VirtualKey = vk
 			}
-			if err := kvStore.SetWithTTL(uploadID, session, 1*time.Minute); err != nil {
-				return true, fmt.Errorf("failed to store upload session: %w", err)
-			}
+			uploads.PutWithTTL(uploadID, session, 1*time.Minute)
 
 			baseURL := lib.BuildBaseURL(ctx, "")
 			if baseURL == "" {
@@ -406,8 +455,8 @@ func CreateGenAIFileRouteConfigs(pathPrefix string, handlerStore lib.HandlerStor
 			ctx.SetBody([]byte("{}"))
 			return true, nil
 		},
-		// FileRequestConverter handles step 2: retrieves the saved session from
-		// the KV store and builds a full BifrostFileUploadRequest.
+		// FileRequestConverter handles step 2: takes the saved session from the
+		// shared upload table and builds a full BifrostFileUploadRequest.
 		FileRequestConverter: func(ctx *schemas.BifrostContext, req interface{}) (*FileRequest, error) {
 			r, ok := req.(*gemini.GeminiFileUploadHandlerReq)
 			if !ok {
@@ -417,19 +466,9 @@ func CreateGenAIFileRouteConfigs(pathPrefix string, handlerStore lib.HandlerStor
 				return nil, errors.New("upload_id missing — step 1 should have been short-circuited")
 			}
 
-			kvStore := handlerStore.GetKVStore()
-			if kvStore == nil {
-				return nil, errors.New("kvstore not initialized")
-			}
-
-			val, err := kvStore.GetAndDelete(r.UploadID)
-			if err != nil {
-				return nil, fmt.Errorf("upload session not found for id %q: %w", r.UploadID, err)
-			}
-
-			session, ok := val.(*gemini.GeminiResumableUploadSession)
-			if !ok {
-				return nil, errors.New("invalid upload session type in kvstore")
+			session, ok := handlerStore.GetSharedTables().GenAIUploads.GetAndDelete(r.UploadID)
+			if !ok || session == nil {
+				return nil, fmt.Errorf("upload session not found for id %q: key not found", r.UploadID)
 			}
 
 			// Chunk requests carry no auth headers (resumable-upload protocol:
@@ -1216,7 +1255,7 @@ func CreateGenAICachedContentRouteConfigs(pathPrefix string, handlerStore lib.Ha
 					createReq.Provider = schemas.Gemini
 				}
 				if len(createReq.RawRequestBody) > 0 {
-					ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+					enableGenAIRawRequestBodyRedaction(ctx)
 				}
 				return &CachedContentRequest{Type: schemas.CachedContentCreateRequest, CreateRequest: createReq}, nil
 			},
@@ -1378,6 +1417,7 @@ func NewGenAIRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, acce
 	routes = append(routes, CreateGenAIBatchRouteConfigs("/genai", handlerStore)...)
 	routes = append(routes, CreateVertexBatchRouteConfigs("/genai")...)
 	routes = append(routes, CreateGenAICachedContentRouteConfigs("/genai", handlerStore)...)
+	routes = append(routes, CreateGenAIInteractionsRouteConfigs("/genai", handlerStore)...)
 
 	return &GenAIRouter{
 		GenericRouter: NewGenericRouter(client, handlerStore, accessResolver, routes, nil, logger),
@@ -1522,6 +1562,11 @@ func extractAndSetModelAndRequestType(ctx *fasthttp.RequestCtx, bifrostCtx *sche
 			r.Model = modelStr
 		}
 		return nil
+	case *gemini.GeminiBatchEmbeddingRequest:
+		if modelStr != "" {
+			r.Model = modelStr
+		}
+		return nil
 	case *gemini.GeminiVideoGenerationRequest:
 		if modelStr != "" {
 			r.Model = modelStr
@@ -1565,6 +1610,65 @@ func enableGenAIRawRequestBodyRedaction(bifrostCtx *schemas.BifrostContext) {
 // Keeping the allowlist here preserves configuration and other native fields Guardrails did not inspect.
 func rewriteGenAIRawRequestBody(rawBody []byte, replacements map[string]string) ([]byte, error) {
 	return rewriteRawRequestTextFields(rawBody, replacements, collectGenAIRawRequestTextPaths)
+}
+
+// rewriteGeminiInteractionsRawRequestBody applies runtime replacements to the texts a Gemini Interactions create is read
+// for.
+func rewriteGeminiInteractionsRawRequestBody(rawBody []byte, replacements map[string]string) ([]byte, error) {
+	return rewriteRawRequestTextFields(rawBody, replacements, collectGeminiInteractionsRawRequestTextPaths)
+}
+
+// collectGeminiInteractionsRawRequestTextPaths selects the texts of an Interactions create that passthroughparse reads:
+// the system instruction, and the input as a string, a text part, a user or model step's text parts, or a function
+// result given as a string, a content list of text parts, or a free-form object (its string values, as for a Gemini
+// function response), alone or in a list.
+func collectGeminiInteractionsRawRequestTextPaths(root gjson.Result, replacements map[string]string) ([]string, error) {
+	paths := make([]string, 0)
+	var collectErr error
+	appendRawRequestTextPath(&paths, root.Get("system_instruction"), "system_instruction")
+	collectTextParts := func(parts gjson.Result, path string) {
+		parts.ForEach(func(index, part gjson.Result) bool {
+			if part.Get("type").String() == "text" {
+				appendRawRequestTextPath(&paths, part.Get("text"), rawRequestObjectPath(rawRequestArrayPath(path, int(index.Int())), "text"))
+			}
+			return true
+		})
+	}
+	collectItem := func(item gjson.Result, path string) {
+		switch item.Get("type").String() {
+		case "text":
+			appendRawRequestTextPath(&paths, item.Get("text"), rawRequestObjectPath(path, "text"))
+		case "user_input", "model_output":
+			collectTextParts(item.Get("content"), rawRequestObjectPath(path, "content"))
+		case "function_call":
+			// Only string values are collected, so it cannot fail.
+			_ = collectRawRequestArgumentStringPaths(&paths, item.Get("arguments"), rawRequestObjectPath(path, "arguments"))
+		case "function_result":
+			result, resultPath := item.Get("result"), rawRequestObjectPath(path, "result")
+			switch {
+			case result.Type == gjson.String:
+				paths = append(paths, resultPath)
+			case result.IsObject():
+				if err := appendRawRequestJSONLeafPaths(&paths, result, resultPath, replacements); err != nil && collectErr == nil {
+					collectErr = err
+				}
+			default:
+				collectTextParts(result, resultPath)
+			}
+		}
+	}
+	switch input := root.Get("input"); {
+	case input.Type == gjson.String:
+		paths = append(paths, "input")
+	case input.IsObject():
+		collectItem(input, "input")
+	case input.IsArray():
+		input.ForEach(func(index, item gjson.Result) bool {
+			collectItem(item, rawRequestArrayPath("input", int(index.Int())))
+			return true
+		})
+	}
+	return paths, collectErr
 }
 
 // collectGenAIRawRequestTextPaths enumerates flat and countTokens-enveloped Gemini content fields.
@@ -1625,6 +1729,7 @@ func collectGenAIGenerationTextPaths(paths *[]string, request gjson.Result, path
 		if collectErr != nil {
 			return collectErr
 		}
+		collectGenAIStreamedArgumentPaths(paths, contents, contentsPath, replacements)
 	}
 
 	instances := request.Get("instances")
@@ -1644,7 +1749,8 @@ func collectGenAIGenerationTextPaths(paths *[]string, request gjson.Result, path
 	return collectErr
 }
 
-// collectGenAIContentTextPaths selects text parts and supported function-response JSON values from one Gemini content object.
+// collectGenAIContentTextPaths selects text parts, function-call argument string values, and supported function-response
+// JSON values from one Gemini content object.
 func collectGenAIContentTextPaths(paths *[]string, content gjson.Result, path string, includeFunctionResponses bool, replacements map[string]string) error {
 	if !content.Exists() || content.Type == gjson.Null {
 		return nil
@@ -1670,6 +1776,13 @@ func collectGenAIContentTextPaths(paths *[]string, content gjson.Result, path st
 		if !includeFunctionResponses {
 			return true
 		}
+		if collectErr = collectRawRequestArgumentStringPaths(
+			paths,
+			part.Get("functionCall.args"),
+			rawRequestObjectPath(rawRequestObjectPath(partPath, "functionCall"), "args"),
+		); collectErr != nil {
+			return false
+		}
 		functionResponse := part.Get("functionResponse")
 		if !functionResponse.Exists() || functionResponse.Type == gjson.Null {
 			return true
@@ -1688,6 +1801,38 @@ func collectGenAIContentTextPaths(paths *[]string, content gjson.Result, path st
 		return collectErr == nil
 	})
 	return collectErr
+}
+
+// collectGenAIStreamedArgumentPaths selects the streamed-call argument pieces (functionCall.partialArgs[].stringValue)
+// that hold a literal. A long call replays as thousands of pieces and the rewrite looks each selected path up from the
+// top of the body, so a piece with nothing to rewrite is left out.
+func collectGenAIStreamedArgumentPaths(paths *[]string, contents gjson.Result, path string, replacements map[string]string) {
+	// The rewrite also matches a literal's decoded form, so the selection does too.
+	forms := make(map[string]string, len(replacements))
+	for literal, replacement := range replacements {
+		forms[literal] = replacement
+		if form, ok := schemas.DecodedJSONLiteral(literal); ok {
+			forms[form] = replacement
+		}
+	}
+	contents.ForEach(func(contentIndex, content gjson.Result) bool {
+		content.Get("parts").ForEach(func(partIndex, part gjson.Result) bool {
+			pieces := part.Get("functionCall.partialArgs")
+			if !pieces.IsArray() {
+				return true
+			}
+			pieces.ForEach(func(index, piece gjson.Result) bool {
+				if value := piece.Get("stringValue"); value.Type == gjson.String && containsRuntimeLiteral(value.Str, forms) {
+					partPath := rawRequestArrayPath(rawRequestObjectPath(rawRequestArrayPath(path, int(contentIndex.Int())), "parts"), int(partIndex.Int()))
+					piecesPath := rawRequestObjectPath(rawRequestObjectPath(partPath, "functionCall"), "partialArgs")
+					*paths = append(*paths, rawRequestObjectPath(rawRequestArrayPath(piecesPath, int(index.Int())), "stringValue"))
+				}
+				return true
+			})
+			return true
+		})
+		return true
+	})
 }
 
 func copyBytes(in []byte) []byte {
@@ -1760,6 +1905,11 @@ func extractModelAndRequestType(ctx *fasthttp.RequestCtx) (string, schemas.Reque
 	}
 	if strings.HasSuffix(modelStr, ":embedContent") {
 		ctx.SetUserValue(isGeminiEmbedContentRequestContextKey, true)
+		return modelStr, schemas.EmbeddingRequest
+	}
+	if strings.HasSuffix(modelStr, ":batchEmbedContents") {
+		ctx.SetUserValue(isGeminiBatchEmbedContentsRequestContextKey, true)
+		return modelStr, schemas.EmbeddingRequest
 	}
 	if isEmbedding {
 		return modelStr, schemas.EmbeddingRequest
@@ -1890,16 +2040,14 @@ func isTranscriptionRequest(req *gemini.GeminiGenerationRequest) bool {
 		return false
 	}
 
-	// Check all contents for audio input
+	// Only inline audio counts: the transcription path carries bytes, not a fileData URI,
+	// so fileData audio stays on Responses, which forwards the URI.
 	for _, content := range req.Contents {
 		for _, part := range content.Parts {
-			// Check for inline audio data
-			if part.InlineData != nil && isAudioMimeType(part.InlineData.MIMEType) {
-				return true
+			if part == nil {
+				continue
 			}
-
-			// Check for file-based audio data
-			if part.FileData != nil && isAudioMimeType(part.FileData.MIMEType) {
+			if part.InlineData != nil && isAudioMimeType(part.InlineData.MIMEType) {
 				return true
 			}
 		}
@@ -2136,5 +2284,5 @@ func generateUploadID() (string, error) {
 		return "", err
 	}
 	encoded := base64.RawURLEncoding.EncodeToString(b)
-	return "genai_upload_session:" + encoded, nil
+	return lib.GenAIUploadKeyPrefix + encoded, nil
 }

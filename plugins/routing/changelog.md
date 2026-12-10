@@ -1,1 +1,3 @@
-- fix: a continuation turn, such as a tool result following a prior user message, is classified instead of skipped when no active session state is found. `BuildInputWithDisposition` now returns the populated `ComplexityInput` including `LastUserText` for trailing-continuation turns in both the chat and responses paths, and `computeComplexity` falls back to classifying that recovered text, so new or recovered sessions get a tier assignment; the skip path applies only when `LastUserText` is also empty (#7122)
+- fix: team-scoped and customer-scoped routing rules and model routers match every team and customer on a request, not only the primary one
+- feat: safeguard classifier calls keep their configured model and skip routing rules and routers
+- chore: upgraded core to v1.19.0 and framework to v1.16.0
