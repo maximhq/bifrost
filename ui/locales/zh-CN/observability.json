@@ -1995,6 +1995,10 @@
 		"overCounted": "测量的耗时总和（{{measured}}）超过计算的额外开销（{{overhead}}），上游累加器可能重复计数。"
 	},
 	"tracing": {
+		"experiments": {
+			"hint": "Braintrust experiments and Langfuse dataset runs. Scores are the mean across each experiment's traces.",
+			"filtered": "Showing experiment {{experiment}}"
+		},
 		"evals": {
 			"addToDataset": "Add to dataset",
 			"chooseDataset": "Choose a dataset",
@@ -2078,13 +2082,15 @@
 			"1h": "Last hour",
 			"24h": "Last 24h",
 			"7d": "Last 7 days",
-			"30d": "Last 30 days"
+			"30d": "Last 30 days",
+			"all": "全部时间"
 		},
 		"tabs": {
 			"overview": "Overview",
 			"traces": "Traces",
 			"spans": "Spans",
-			"sessions": "Trace sessions"
+			"sessions": "Trace sessions",
+			"experiments": "Experiments"
 		},
 		"columns": {
 			"timestamp": "Time",

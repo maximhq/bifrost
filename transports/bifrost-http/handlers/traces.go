@@ -449,10 +449,10 @@ func (h *TracesHandler) deleteProject(ctx *fasthttp.RequestCtx) {
 	defer cancel()
 	project, err := h.config.GetTraceProject(storeCtx, id)
 	if err != nil {
-		// A delete that failed partway removed the project row and left traces. A retry finishes
-		// them; only a project with nothing left is not found. A failed lookup of the leftovers
-		// is a server error: whether traces are left is unknown. Commits still pending from the
-		// first attempt are waited for first, so their spans are among the leftovers.
+		// A delete that failed partway removed the project row and left traces or experiments. A
+		// retry finishes them; only a project with nothing left is not found. A failed lookup of
+		// the leftovers is a server error: whether anything is left is unknown. Commits still
+		// pending from the first attempt are waited for first, so their spans are among the leftovers.
 		if errors.Is(err, configstore.ErrNotFound) {
 			if err := h.waitForPendingCommits(storeCtx); err != nil {
 				h.fail(ctx, "delete tracing project", err)
@@ -463,7 +463,12 @@ func (h *TracesHandler) deleteProject(ctx *fasthttp.RequestCtx) {
 				h.fail(ctx, "delete tracing project", listErr)
 				return
 			}
-			if len(leftover) > 0 {
+			experiments, listErr := h.store.ListTraceExperiments(storeCtx, []string{id}, 1, 0)
+			if listErr != nil {
+				h.fail(ctx, "delete tracing project", listErr)
+				return
+			}
+			if len(leftover) > 0 || len(experiments) > 0 {
 				h.deleteProjectTraces(ctx, storeCtx, id)
 				return
 			}
@@ -544,6 +549,10 @@ func (h *TracesHandler) deleteProjectTraces(ctx *fasthttp.RequestCtx, storeCtx c
 	}
 	if err := h.store.DeleteProjectTraceUploads(storeCtx, id); err != nil {
 		h.fail(ctx, "delete the project's uploads", err)
+		return
+	}
+	if err := h.store.DeleteTraceExperiments(storeCtx, id); err != nil {
+		h.fail(ctx, "delete the project's experiments", err)
 		return
 	}
 	SendJSON(ctx, map[string]any{"deleted": true})
