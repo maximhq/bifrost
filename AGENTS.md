@@ -407,6 +407,8 @@ type CompletionHandler struct {
 
 **Route registration:** Each handler implements `RegisterRoutes(router, middlewares...)` — routes get middleware chains applied per-route via `lib.ChainMiddlewares()`.
 
+**Audit event names:** A handler that changes state calls `lib.RecordAuditChange` with a `<resource>.<verb>` name (reuse the resource name the entity's other events use) right after the write commits. A route that records nothing is named from its URL and HTTP method by the audit layer, which only reads right for plain `/api/<resource>/{id}` CRUD; a POST that only reads, such as a preview, test, fetch or a protocol endpoint like `/v1/mcp`, would otherwise show up as a `.created` event. Enterprise `AGENTS.md` ("Audit event names") has the checklist.
+
 **SDK integration layers** (`transports/bifrost-http/integrations/`) provide request/response converters between provider-native SDK formats and Bifrost's internal format. This enables drop-in replacement of OpenAI SDK, Anthropic SDK, AWS Bedrock SDK, Google GenAI SDK, LangChain, and LiteLLM.
 
 ---
