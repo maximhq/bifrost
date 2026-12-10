@@ -36,6 +36,51 @@ func passthroughQueryStreams(method, rawQuery string) bool {
 	return err == nil && strings.EqualFold(q.Get("stream"), "true")
 }
 
+// passthroughSafeQuery is the query a passthrough forwards upstream. Google APIs (Gemini, Vertex AI) read an API
+// key from ?key= as well as from x-goog-api-key, which PassthroughSafeHeaders drops, so on those upstreams the
+// caller's key parameter is dropped too (as the Gemini Live upgrade drops it from the routing query): the key
+// Bifrost selected is the only credential the provider sees. Every other parameter is kept as sent, in order.
+// Other upstreams, and a query with no key parameter, get the query back unchanged without allocating.
+func passthroughSafeQuery(baseProvider schemas.ModelProvider, rawQuery string) string {
+	if (baseProvider != schemas.Gemini && baseProvider != schemas.Vertex) || rawQuery == "" ||
+		(!strings.Contains(rawQuery, "key") && !strings.Contains(rawQuery, "%")) {
+		return rawQuery
+	}
+	found := false
+	for param := range strings.SplitSeq(rawQuery, "&") {
+		if isKeyQueryParam(param) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return rawQuery
+	}
+	var kept strings.Builder
+	kept.Grow(len(rawQuery))
+	for param := range strings.SplitSeq(rawQuery, "&") {
+		if isKeyQueryParam(param) {
+			continue
+		}
+		if kept.Len() > 0 {
+			kept.WriteByte('&')
+		}
+		kept.WriteString(param)
+	}
+	return kept.String()
+}
+
+// isKeyQueryParam reports a query parameter named key, its name percent-decoded as the upstream decodes it.
+func isKeyQueryParam(param string) bool {
+	name, _, _ := strings.Cut(param, "=")
+	if strings.Contains(name, "%") {
+		if decoded, err := url.QueryUnescape(name); err == nil {
+			name = decoded
+		}
+	}
+	return name == "key"
+}
+
 // stripPassthroughPrefix removes the first configured prefix that matches path at a segment
 // boundary and returns the remainder as a rooted path. A prefix only matches when it ends the
 // path or is followed by "/", so "/genai_passthrough/v1" never matches
