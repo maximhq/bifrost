@@ -340,38 +340,6 @@ func (p *Provider) EvictCredentialsByMCPClient(mcpClientID string) {
 	p.credentials.EvictByMCPClient(mcpClientID)
 }
 
-// EvictCredentialsByVirtualKey drops every cached vk-mode credential bound
-// to the given virtual key, across all MCP clients. Used after virtual key
-// mutations that orphan or delete its credential rows as a set. Side-effect
-// only and safe to call when the cache is absent.
-func (p *Provider) EvictCredentialsByVirtualKey(virtualKeyID string) {
-	if p == nil {
-		return
-	}
-	p.credentials.EvictByVirtualKey(virtualKeyID)
-}
-
-// EvictCredentialsByUser drops every cached user-mode credential bound to
-// the given user, across all MCP clients. Used after user-level mutations
-// that orphan or delete the user's credential rows as a set. Side-effect
-// only and safe to call when the cache is absent.
-func (p *Provider) EvictCredentialsByUser(userID string) {
-	if p == nil {
-		return
-	}
-	p.credentials.EvictByUser(userID)
-}
-
-// FlushCredentialCache drops every cached per-user header credential. The
-// coarse fallback for mutations whose blast radius cannot be scoped to one
-// client or virtual key. Side-effect only.
-func (p *Provider) FlushCredentialCache() {
-	if p == nil {
-		return
-	}
-	p.credentials.Flush()
-}
-
 // InitiateUserSubmissionFlow creates a pending mcp_per_user_header_flows
 // row keyed by (mode, identity, mcp_client_id), mints a
 // mcp_headers_auth temp-token bound to the new row's ID, and returns the

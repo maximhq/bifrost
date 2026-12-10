@@ -33,10 +33,9 @@ var _ schemas.MCPDiscoveryStore = (*SharedStore)(nil)
 // the database. SetDiscovery records the discovery and hands the write to a
 // background writer, one per client, which writes the latest discovery it has
 // been handed, skips one whose content the row already holds, and retries a
-// failed write. A discovery
-// with no DiscoveredAt was not produced by an upstream tools/list (the
-// manager restored it from the row), so it is taken as what the row holds:
-// it is not written, and a write handed over before it is dropped.
+// failed write. A discovery with no DiscoveredAt was not produced by an
+// upstream tools/list (it was read from the row), so it is taken as what the
+// row holds: it is not written, and a write handed over before it is dropped.
 //
 // All methods are safe on a nil receiver: reads miss and writes are refused.
 type SharedStore struct {
@@ -93,12 +92,12 @@ func (s *SharedStore) Load(ctx context.Context) error {
 	if s == nil || s.configStore == nil {
 		return nil
 	}
-	clients, err := s.configStore.GetMCPClientConfigs(ctx)
+	rows, err := s.configStore.GetMCPClients(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to read the MCP clients' discoveries: %w", err)
 	}
-	for _, client := range clients {
-		s.restore(client)
+	for i := range rows {
+		s.restore(rows[i].ClientID, rows[i].PerUserDiscovery, configstore.MCPDiscoveryFromTable(&rows[i]))
 	}
 	return nil
 }
@@ -116,46 +115,40 @@ func (s *SharedStore) LoadClient(ctx context.Context, id string) error {
 	if _, held := s.discoveries.Get(id); held {
 		return nil
 	}
-	client, err := s.configStore.GetMCPClientConfigByID(ctx, id)
+	row, err := s.configStore.GetMCPClientByID(ctx, id)
 	if errors.Is(err, configstore.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("failed to read MCP client %s: %w", id, err)
 	}
-	s.restore(client)
+	s.restore(row.ClientID, row.PerUserDiscovery, configstore.MCPDiscoveryFromTable(row))
 	return nil
 }
 
-// restore records the discovery client's row holds as what the row holds, so it is not written
-// back, unless the store already holds a discovery for the client, which is as new as the row or
-// newer. A client with per_user_discovery on keeps no shared discovery and is left out, as is one
-// with nothing discovered.
-func (s *SharedStore) restore(client *schemas.MCPClientConfig) {
-	if client.PerUserDiscovery != nil && *client.PerUserDiscovery {
+// restore records discovery, read from the row of the client with this id, as what the row holds,
+// so it is not written back, unless the store already holds a discovery for the client, which is as
+// new as the row or newer. A client with per_user_discovery on keeps no shared discovery and is left
+// out, as is one with nothing discovered. discovery belongs to a row just read, so its tools are
+// serialized in place.
+func (s *SharedStore) restore(id string, perUserDiscovery *bool, discovery *schemas.MCPDiscovery) {
+	if perUserDiscovery != nil && *perUserDiscovery {
 		return
 	}
-	if len(client.DiscoveredTools) == 0 && client.DiscoveredInstructions == "" && len(client.DiscoveredResources) == 0 &&
-		len(client.DiscoveredResourceTemplates) == 0 && len(client.DiscoveredPrompts) == 0 {
+	if discovery.IsEmpty() {
 		return
 	}
-	for name, tool := range client.DiscoveredTools {
+	for name, tool := range discovery.Tools {
 		_ = tool.EnsureSerialized() // cache serialized JSON at the source
-		client.DiscoveredTools[name] = tool
+		discovery.Tools[name] = tool
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, held := s.discoveries.Get(client.ID); held {
+	if _, held := s.discoveries.Get(id); held {
 		return
 	}
-	// Zero DiscoveredAt: restored from the row, so it is recorded as what the row holds.
-	s.setLocked(client.ID, &schemas.MCPDiscovery{
-		Tools:             client.DiscoveredTools,
-		Instructions:      client.DiscoveredInstructions,
-		Resources:         client.DiscoveredResources,
-		ResourceTemplates: client.DiscoveredResourceTemplates,
-		Prompts:           client.DiscoveredPrompts,
-	})
+	// Zero DiscoveredAt: read from the row, so it is recorded as what the row holds.
+	s.setLocked(id, discovery)
 }
 
 // GetDiscovery returns client's discovery; ctx is ignored.

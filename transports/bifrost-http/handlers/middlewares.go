@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	ws "github.com/fasthttp/websocket"
 	"github.com/google/uuid"
@@ -2019,6 +2020,21 @@ func isSameOrigin(origin, host string) bool {
 	return ok && originPort == requestPort && strings.EqualFold(originHost, requestHost)
 }
 
+// isOwnOrigin reports whether origin is the origin this request was sent to: isSameOrigin on
+// the host, plus the scheme where the request's is known. http://host and https://host are
+// different origins, so a request that arrived over HTTPS does not take a plain-http page on
+// the same host for its own. The reverse is not refused: a proxy that terminates TLS without
+// reporting it leaves the request looking like http while the dashboard's origin is https.
+func isOwnOrigin(ctx *fasthttp.RequestCtx, origin string) bool {
+	if len(origin) >= 7 && strings.EqualFold(origin[:7], "http://") && lib.RequestIsHTTPS(ctx) {
+		return false
+	}
+	// isSameOrigin keeps neither string, so the Host bytes are viewed in place: a Host longer
+	// than the 32-byte stack buffer would otherwise allocate on every call.
+	host := ctx.Host()
+	return isSameOrigin(origin, unsafe.String(unsafe.SliceData(host), len(host)))
+}
+
 // splitOriginHostPort splits a host[:port] (an IPv6 host in brackets) into the host and its port,
 // defaultPort when none is given. ok is false for an empty host or a port that is not a number.
 func splitOriginHostPort(hostport, defaultPort string) (host, port string, ok bool) {
@@ -2086,11 +2102,150 @@ func refuseCrossOriginOnOpenAPI(ctx *fasthttp.RequestCtx, allowedOrigins []strin
 	if origin == "" {
 		return false
 	}
-	if originExplicitlyAllowed(origin, allowedOrigins) || isSameOrigin(origin, string(ctx.Host())) {
+	if originExplicitlyAllowed(origin, allowedOrigins) || isOwnOrigin(ctx, origin) {
 		return false
 	}
 	SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Cross-origin requests to the management API from %q are refused while dashboard auth is disabled; enable dashboard authentication, or list the origin explicitly in client_config.allowed_origins (localhost origins are always allowed).", origin))
 	return true
+}
+
+// cookieSessionOtherOriginMessage is the 403 body for a request authenticated by the dashboard
+// session cookie that a page on another origin sent. It names the cause and the remedy and never
+// echoes a request header.
+const cookieSessionOtherOriginMessage = "Request from another origin refused: a state-changing request or WebSocket upgrade authenticated by the dashboard session cookie must come from the dashboard's own origin or an origin listed exactly in client_config.allowed_origins; API clients should send an Authorization header instead of the cookie."
+
+// setupSessionOtherOriginMessage is cookieSessionOtherOriginMessage for the setup session cookie. The
+// setup lock takes the setup token header and never an Authorization header, so that is the remedy.
+const setupSessionOtherOriginMessage = "Request from another origin refused: a state-changing request or WebSocket upgrade authenticated by the setup session cookie must come from the dashboard's own origin or an origin listed exactly in client_config.allowed_origins; API clients should send the setup token in the " + SetupTokenHeader + " header instead of the cookie."
+
+// isCookieSessionOtherOrigin reports whether a request whose only credential is a browser
+// session cookie (the dashboard session or the setup session) was sent by a page on another
+// origin. Browsers attach those cookies to requests any same-site page makes, so the cookie
+// alone does not show the dashboard sent the request. Safe methods (GET, HEAD, OPTIONS,
+// TRACE) that are not WebSocket upgrades change nothing and are never refused; every other
+// request goes through isOtherOriginBrowserWrite. A request is a WebSocket upgrade by the same
+// check the upgrader applies (Connection and Upgrade token lists, case-insensitive), so every
+// handshake the upgrader accepts gets the upgrade rule.
+func isCookieSessionOtherOrigin(ctx *fasthttp.RequestCtx, allowedOrigins []string) bool {
+	if !isCookieSessionOriginChecked(ctx) {
+		return false
+	}
+	return isOtherOriginBrowserWrite(ctx, allowedOrigins, ws.FastHTTPIsWebSocketUpgrade(ctx) && ctx.IsGet())
+}
+
+// isOtherOriginBrowserWrite reports whether a request that changes state on the strength of a
+// browser cookie came from a page other than the dashboard. A route that writes state on a GET
+// (such as starting an MCP sign-in, which binds the browser) calls it directly. getUpgrade is
+// true only for a GET WebSocket upgrade. The rules, in order:
+//
+//  1. Origin "null" (sandboxed frames, opaque redirects) is refused.
+//  2. Sec-Fetch-Site "same-origin" is allowed, including behind a dev proxy that rewrote Host.
+//  3. Any other Origin is allowed only when it is the gateway's own origin or an exact
+//     allowed_origins entry. The bare "*" and wildcard patterns name no origin, and localhost
+//     gets no blanket trust.
+//  4. No Origin and no Sec-Fetch-Site is a non-browser client and is allowed.
+//  5. No Origin with Sec-Fetch-Site "none" (a user-initiated navigation) is allowed only for a
+//     GET upgrade.
+//  6. No Origin with any other Sec-Fetch-Site value is refused.
+//
+// Time is O(len(allowedOrigins)) string compares plus O(len(Origin)+len(Host)). It allocates
+// nothing for any Origin or Host length: both header values are viewed as strings in place.
+func isOtherOriginBrowserWrite(ctx *fasthttp.RequestCtx, allowedOrigins []string, getUpgrade bool) bool {
+	origin := ctx.Request.Header.Peek("Origin")
+	if string(origin) == "null" {
+		return true
+	}
+	site := ctx.Request.Header.Peek("Sec-Fetch-Site")
+	if string(site) == "same-origin" {
+		return false
+	}
+	if len(origin) > 0 {
+		// The header buffer outlives this call and nothing below keeps the string.
+		originStr := unsafe.String(unsafe.SliceData(origin), len(origin))
+		return !slices.Contains(allowedOrigins, originStr) && !isOwnOrigin(ctx, originStr)
+	}
+	switch string(site) {
+	case "":
+		return false
+	case "none":
+		return !getUpgrade
+	default:
+		return true
+	}
+}
+
+// setupSessionOriginCheckedKey marks a request that SetupLockMiddleware let through on the setup
+// session cookie after the browser-origin check judged it (a state-changing request or a WebSocket
+// upgrade). It is separate from BifrostContextKeySetupTokenAuthenticated, which the setup token
+// header sets too and which says nothing about the request's origin.
+const setupSessionOriginCheckedKey = schemas.BifrostContextKey("bf-setup-session-origin-checked")
+
+// isCookieSessionOriginChecked reports whether isCookieSessionOtherOrigin judges ctx by its origin
+// headers rather than letting it through as a safe method: true for a WebSocket upgrade and for
+// every method other than GET, HEAD, OPTIONS and TRACE.
+func isCookieSessionOriginChecked(ctx *fasthttp.RequestCtx) bool {
+	return ws.FastHTTPIsWebSocketUpgrade(ctx) || !(ctx.IsGet() || ctx.IsHead() || ctx.IsOptions() || ctx.IsTrace())
+}
+
+// setupSessionOriginChecked reports whether SetupLockMiddleware already accepted ctx's origin for
+// the setup session cookie. The open management API filter then has nothing to add: the cookie
+// check accepts Sec-Fetch-Site "same-origin", which a reverse proxy that rewrites Host leaves
+// intact, and is otherwise stricter (an exact allowed_origins entry or the gateway's own origin).
+func setupSessionOriginChecked(ctx *fasthttp.RequestCtx) bool {
+	checked, _ := ctx.UserValue(setupSessionOriginCheckedKey).(bool)
+	return checked
+}
+
+// refuseCookieSessionOtherOrigin writes a 403 with message and returns true when
+// isCookieSessionOtherOrigin refuses the request. message is cookieSessionOtherOriginMessage or
+// setupSessionOtherOriginMessage, for the cookie that granted access. Call it only where a session
+// cookie is what granted access, never for a request that carries its own credential
+// (Authorization, a virtual key, the setup token header, a WebSocket ticket).
+func refuseCookieSessionOtherOrigin(ctx *fasthttp.RequestCtx, allowedOrigins []string, message string) bool {
+	if !isCookieSessionOtherOrigin(ctx, allowedOrigins) {
+		return false
+	}
+	SendError(ctx, fasthttp.StatusForbidden, message)
+	return true
+}
+
+// allowedOriginsSnapshot returns the client_config.allowed_origins the middleware last saw.
+func (m *AuthMiddleware) allowedOriginsSnapshot() []string {
+	if stored := m.allowedOrigins.Load(); stored != nil {
+		return *stored
+	}
+	return nil
+}
+
+// RefuseCrossOriginOnOpenInference applies to inference routes the rule the management API and
+// /mcp already follow while no credential is required. With enforce_auth_on_inference off the
+// gateway answers anyone who can route to it, on the assumption that network position is the
+// control. A web page open in a browser on that network has the same position, and the default
+// allowed_origins of "*" would let any site call the gateway, and through it any auto-executed
+// tool, from the visitor's browser. So while no credential is required, a request carrying an
+// Origin header reaches an inference route only from the gateway's own origin (the bundled
+// dashboard), a localhost origin, or an origin the operator listed by name; the bare "*" does
+// not count.
+//
+// Requests without an Origin (SDKs, CLIs, servers) are unaffected, and so is every deployment
+// that requires a credential: there allowed_origins applies exactly as configured. The settings
+// are read per request, so a change takes effect without a restart.
+func RefuseCrossOriginOnOpenInference(config *lib.Config) schemas.BifrostHTTPMiddleware {
+	return func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			origin := string(ctx.Request.Header.Peek("Origin"))
+			if origin == "" || config == nil {
+				next(ctx)
+				return
+			}
+			settings := config.ClientSettings()
+			if settings.EnforceAuthOnInference || originExplicitlyAllowed(origin, settings.AllowedOrigins) || isOwnOrigin(ctx, origin) {
+				next(ctx)
+				return
+			}
+			SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Requests from origin %q are refused while enforce_auth_on_inference is off; require authentication on inference, or list the origin explicitly in client_config.allowed_origins (localhost origins are always allowed).", origin))
+		}
+	}
 }
 
 // UpdateTempTokenAuthEnabled updates whether scoped temp-token fallback auth is accepted.
@@ -2115,9 +2270,11 @@ const (
 // one of the codes above when a token was presented.
 //
 // Temp-token validation is intentionally *not* attempted when an
-// Authorization header or session cookie is present — those paths have
+// Authorization header or a valid session cookie is present: those paths have
 // their own success/failure semantics and silently rescuing a bad password
-// with a temp token would be surprising.
+// with a temp token would be surprising. That includes a valid session cookie
+// on a request the cookie-origin check refuses: it answers 403 and the temp
+// token is not tried.
 func (m *AuthMiddleware) tryTempTokenOrUnauthorized(ctx *fasthttp.RequestCtx, next fasthttp.RequestHandler) {
 	token := ""
 	if m.tempTokensService != nil {
@@ -2404,6 +2561,12 @@ func (m *AuthMiddleware) SetupLockMiddleware() schemas.BifrostHTTPMiddleware {
 			// The dashboard holds an HttpOnly setup session cookie instead of the token.
 			// Browsers send it on WebSocket upgrades too, so no ticket is needed.
 			if m.validSetupSession(string(ctx.Request.Header.Cookie(SetupSessionCookie)), time.Now()) {
+				if refuseCookieSessionOtherOrigin(ctx, m.allowedOriginsSnapshot(), setupSessionOtherOriginMessage) {
+					return
+				}
+				if isCookieSessionOriginChecked(ctx) {
+					ctx.SetUserValue(setupSessionOriginCheckedKey, true)
+				}
 				ctx.SetUserValue(schemas.BifrostContextKeySetupTokenAuthenticated, true)
 				next(ctx)
 				return
@@ -2431,7 +2594,7 @@ func (m *AuthMiddleware) middleware(shouldSkip func(*configstore.AuthConfig, str
 				// The open management API is still not a cross-origin one: a browser
 				// page from an unlisted origin is refused, while whitelisted routes
 				// (health, login, assets) and inference routes keep today's behaviour.
-				if !allowVirtualKeyAuth && !shouldSkip(authConfig, url) && m.refuseCrossOriginWhileAuthDisabled(ctx) {
+				if !allowVirtualKeyAuth && !shouldSkip(authConfig, url) && !setupSessionOriginChecked(ctx) && m.refuseCrossOriginWhileAuthDisabled(ctx) {
 					return
 				}
 				ctx.SetUserValue(schemas.BifrostContextKeySessionToken, "")
@@ -2483,7 +2646,7 @@ func (m *AuthMiddleware) middleware(shouldSkip func(*configstore.AuthConfig, str
 			// Get the authorization header
 			authorization := string(ctx.Request.Header.Peek("Authorization"))
 			if authorization == "" {
-				if string(ctx.Request.Header.Peek("Upgrade")) == "websocket" {
+				if ws.FastHTTPIsWebSocketUpgrade(ctx) {
 					path := url
 					if isInferenceWSEndpoint(path) {
 						// Inference WS endpoints (/v1/responses, /v1/realtime) use the same
@@ -2517,6 +2680,9 @@ func (m *AuthMiddleware) middleware(shouldSkip func(*configstore.AuthConfig, str
 						// Fallback: cookie-based WS auth
 						cookieToken := string(ctx.Request.Header.Cookie("token"))
 						if cookieToken != "" && validateSession(ctx, m.store, cookieToken) {
+							if refuseCookieSessionOtherOrigin(ctx, m.allowedOriginsSnapshot(), cookieSessionOtherOriginMessage) {
+								return
+							}
 							ctx.SetUserValue(schemas.BifrostContextKeySessionToken, cookieToken)
 							next(ctx)
 							return
@@ -2529,6 +2695,9 @@ func (m *AuthMiddleware) middleware(shouldSkip func(*configstore.AuthConfig, str
 				// This supports the dashboard which relies on cookies instead of localStorage tokens.
 				cookieToken := string(ctx.Request.Header.Cookie("token"))
 				if cookieToken != "" && validateSession(ctx, m.store, cookieToken) {
+					if refuseCookieSessionOtherOrigin(ctx, m.allowedOriginsSnapshot(), cookieSessionOtherOriginMessage) {
+						return
+					}
 					ctx.SetUserValue(schemas.BifrostContextKeySessionToken, cookieToken)
 					ctx.SetUserValue(schemas.IsLocalAdminContextKey, true)
 					next(ctx)
