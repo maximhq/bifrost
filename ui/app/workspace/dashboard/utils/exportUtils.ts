@@ -107,10 +107,12 @@ export function providerLatencyToCSV(data: ProviderLatencyHistogramResponse | nu
 }
 
 export function modelRankingsToCSV(data: ModelRankingsResponse | null): CSVData {
+	// Rows merged across providers (group_by=model) carry a providers list instead of one provider.
+	const merged = (data?.rankings ?? []).some((r) => r.providers);
 	const headers = [
 		"Model",
 		"Canonical Model",
-		"Provider",
+		merged ? "Providers" : "Provider",
 		"Total Requests",
 		"Success Count",
 		"Success Rate (%)",
@@ -127,7 +129,7 @@ export function modelRankingsToCSV(data: ModelRankingsResponse | null): CSVData 
 	const rows = (data?.rankings ?? []).map((r) => [
 		r.model,
 		r.canonical_model_name ?? "",
-		r.provider,
+		merged ? (r.providers ?? []).join("; ") : r.provider,
 		r.total_requests,
 		r.success_count,
 		r.success_rate,

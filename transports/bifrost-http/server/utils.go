@@ -15,6 +15,17 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
+// ensureConfigDir makes sure the app directory exists. The directory holds the
+// config and log databases, so one created here is accessible to the process
+// owner only. That holds on POSIX systems. Windows ignores the mode bits: a new
+// directory there inherits its parent's access control list, which for the
+// default location under the user profile is the user's own. A directory that
+// already exists is left as it is: its mode is the operator's choice (a shared
+// volume, a group that reads backups).
+func ensureConfigDir(dir string) error {
+	return os.MkdirAll(dir, 0o700)
+}
+
 // GetDefaultConfigDir returns the OS-specific default configuration directory for Bifrost.
 // This follows standard conventions:
 // - Linux/macOS: ~/.config/bifrost
@@ -269,12 +280,12 @@ func (s *BifrostHTTPServer) updateKeyStatus(
 		}
 	}
 	// Records are never changed in place: re-read the changed rows so memory holds them as written.
-	// This runs in the background, with no caller to report to, so the read retries as a peer's
-	// does and a failure is logged.
+	// This runs in the background, with no caller to report to, so a failure after the retries is
+	// logged.
 	if len(changed) == 0 {
 		return
 	}
-	if err := s.Config.LiveStore.Refresh(ctx, changed, lib.DBLookupRetry()...); err != nil {
+	if err := s.Config.LiveStore.Refresh(ctx, changed, lib.RefreshRetry()...); err != nil {
 		logger.Error("failed to refresh %d keys or providers after status updates: %v", len(changed), err)
 	}
 }
