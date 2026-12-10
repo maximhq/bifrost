@@ -40705,6 +40705,45 @@
             }
           },
           {
+            "name": "user_type",
+            "in": "query",
+            "description": "Filter by kind of user. `human` returns people only and `service_account` returns service accounts only.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "all",
+                "human",
+                "service_account"
+              ],
+              "default": "all"
+            }
+          },
+          {
+            "name": "role_id",
+            "in": "query",
+            "description": "Filter by RBAC role. A role ID returns the users holding that role, `none` the users with no role, and `all` applies no filter.",
+            "schema": {
+              "type": "string",
+              "default": "all"
+            }
+          },
+          {
+            "name": "team_id",
+            "in": "query",
+            "description": "Return only the members of this team",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "business_unit_id",
+            "in": "query",
+            "description": "Return only the users in this business unit",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "sort_by",
             "in": "query",
             "description": "Field to sort by. `name`, `email` and `role` sort A to Z by default and `created_at` newest first. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts read the limits the row shows (an access profile's when one governs it), and rows with nothing to compare come last in either order.",
@@ -40778,7 +40817,11 @@
                           "email": {
                             "type": "string",
                             "format": "email",
-                            "description": "User's email address"
+                            "description": "User's email address. A service account has no mailbox and carries a generated `svc-<id>@service.local` address instead.\n"
+                          },
+                          "is_service_account": {
+                            "type": "boolean",
+                            "description": "True for a service account: a non-human identity for automation that holds a role, teams and virtual keys, cannot sign in, and is never modified or removed by directory sync.\n"
                           },
                           "role_id": {
                             "type": "integer",
@@ -40968,7 +41011,7 @@
           "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Users:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Create user",
-        "description": "Manually creates a new user in the organization.\n",
+        "description": "Manually creates a new user in the organization. Set `is_service_account` to true and omit\n`email` to create a service account instead of a human user.\n",
         "tags": [
           "Users"
         ],
@@ -40978,9 +41021,9 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "Creates a human user or a service account. A human user needs `email`; a service account sets `is_service_account` to true and sends no `email`.\n",
                 "required": [
-                  "name",
-                  "email"
+                  "name"
                 ],
                 "properties": {
                   "name": {
@@ -40991,12 +41034,39 @@
                     "type": "string",
                     "format": "email",
                     "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",
-                    "description": "User's email address (must be unique)"
+                    "description": "User's email address (must be unique). Required for a human user. Must be omitted for a service account, which gets a generated address; the request is rejected with 400 otherwise. The `service.local` domain is reserved for service accounts.\n"
+                  },
+                  "is_service_account": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Set to true to create a service account: a non-human identity for automation that holds a role, teams and virtual keys, cannot sign in, and is never modified or removed by directory sync.\n"
                   },
                   "role_id": {
                     "type": "integer",
                     "description": "Optional RBAC role ID to assign"
                   }
+                },
+                "if": {
+                  "properties": {
+                    "is_service_account": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "is_service_account"
+                  ]
+                },
+                "then": {
+                  "not": {
+                    "required": [
+                      "email"
+                    ]
+                  }
+                },
+                "else": {
+                  "required": [
+                    "email"
+                  ]
                 }
               }
             }
@@ -41032,7 +41102,11 @@
                         "email": {
                           "type": "string",
                           "format": "email",
-                          "description": "User's email address"
+                          "description": "User's email address. A service account has no mailbox and carries a generated `svc-<id>@service.local` address instead.\n"
+                        },
+                        "is_service_account": {
+                          "type": "boolean",
+                          "description": "True for a service account: a non-human identity for automation that holds a role, teams and virtual keys, cannot sign in, and is never modified or removed by directory sync.\n"
                         },
                         "role_id": {
                           "type": "integer",
@@ -41269,7 +41343,11 @@
                     "email": {
                       "type": "string",
                       "format": "email",
-                      "description": "User's email address"
+                      "description": "User's email address. A service account has no mailbox and carries a generated `svc-<id>@service.local` address instead.\n"
+                    },
+                    "is_service_account": {
+                      "type": "boolean",
+                      "description": "True for a service account: a non-human identity for automation that holds a role, teams and virtual keys, cannot sign in, and is never modified or removed by directory sync.\n"
                     },
                     "role_id": {
                       "type": "integer",
@@ -43001,7 +43079,11 @@
                     "email": {
                       "type": "string",
                       "format": "email",
-                      "description": "User's email address"
+                      "description": "User's email address. A service account has no mailbox and carries a generated `svc-<id>@service.local` address instead.\n"
+                    },
+                    "is_service_account": {
+                      "type": "boolean",
+                      "description": "True for a service account: a non-human identity for automation that holds a role, teams and virtual keys, cannot sign in, and is never modified or removed by directory sync.\n"
                     },
                     "role_id": {
                       "type": "integer",
@@ -47829,6 +47911,10 @@
                             "type": "string",
                             "description": "Display name for the MCP client"
                           },
+                          "description": {
+                            "type": "string",
+                            "description": "One-line summary of what the MCP server is for (for example \"Dashboards, alerts, Prometheus and Loki queries\"). Models see it in the code mode catalogue. Surrounding whitespace is trimmed, and what is left may be at most 200 characters; more than that, or any control character (newline, carriage return and tab included), is rejected with 400. Omitted or empty means no description."
+                          },
                           "is_code_mode_client": {
                             "type": "boolean"
                           },
@@ -49295,6 +49381,10 @@
                           "name": {
                             "type": "string",
                             "description": "Display name for the MCP client"
+                          },
+                          "description": {
+                            "type": "string",
+                            "description": "One-line summary of what the MCP server is for (for example \"Dashboards, alerts, Prometheus and Loki queries\"). Models see it in the code mode catalogue. Surrounding whitespace is trimmed, and what is left may be at most 200 characters; more than that, or any control character (newline, carriage return and tab included), is rejected with 400. Omitted or empty means no description."
                           },
                           "is_code_mode_client": {
                             "type": "boolean"
@@ -50773,6 +50863,10 @@
                           "name": {
                             "type": "string",
                             "description": "Display name for the MCP client"
+                          },
+                          "description": {
+                            "type": "string",
+                            "description": "One-line summary of what the MCP server is for (for example \"Dashboards, alerts, Prometheus and Loki queries\"). Models see it in the code mode catalogue. Surrounding whitespace is trimmed, and what is left may be at most 200 characters; more than that, or any control character (newline, carriage return and tab included), is rejected with 400. Omitted or empty means no description."
                           },
                           "is_code_mode_client": {
                             "type": "boolean"
@@ -52270,6 +52364,10 @@
                             "type": "string",
                             "description": "Display name for the MCP client"
                           },
+                          "description": {
+                            "type": "string",
+                            "description": "One-line summary of what the MCP server is for (for example \"Dashboards, alerts, Prometheus and Loki queries\"). Models see it in the code mode catalogue. Surrounding whitespace is trimmed, and what is left may be at most 200 characters; more than that, or any control character (newline, carriage return and tab included), is rejected with 400. Omitted or empty means no description."
+                          },
                           "is_code_mode_client": {
                             "type": "boolean"
                           },
@@ -53684,6 +53782,10 @@
                   "name": {
                     "type": "string",
                     "description": "Display name for the MCP client"
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "One-line summary of what the MCP server is for, shown to models in the code mode catalogue. Omitting it keeps the stored description; an empty string clears it. Trimmed and validated as on create (at most 200 characters after trimming, no control characters), otherwise 400."
                   },
                   "is_code_mode_client": {
                     "type": "boolean",
@@ -59310,7 +59412,11 @@
                           "email": {
                             "type": "string",
                             "format": "email",
-                            "description": "User's email address"
+                            "description": "User's email address. A service account has no mailbox and carries a generated `svc-<id>@service.local` address instead.\n"
+                          },
+                          "is_service_account": {
+                            "type": "boolean",
+                            "description": "True for a service account: a non-human identity for automation that holds a role, teams and virtual keys, cannot sign in, and is never modified or removed by directory sync.\n"
                           },
                           "role_id": {
                             "type": "integer",
@@ -79676,7 +79782,11 @@
                           "email": {
                             "type": "string",
                             "format": "email",
-                            "description": "User's email address"
+                            "description": "User's email address. A service account has no mailbox and carries a generated `svc-<id>@service.local` address instead.\n"
+                          },
+                          "is_service_account": {
+                            "type": "boolean",
+                            "description": "True for a service account: a non-human identity for automation that holds a role, teams and virtual keys, cannot sign in, and is never modified or removed by directory sync.\n"
                           },
                           "role_id": {
                             "type": "integer",
@@ -81271,7 +81381,11 @@
                           "email": {
                             "type": "string",
                             "format": "email",
-                            "description": "User's email address"
+                            "description": "User's email address. A service account has no mailbox and carries a generated `svc-<id>@service.local` address instead.\n"
+                          },
+                          "is_service_account": {
+                            "type": "boolean",
+                            "description": "True for a service account: a non-human identity for automation that holds a role, teams and virtual keys, cannot sign in, and is never modified or removed by directory sync.\n"
                           },
                           "role_id": {
                             "type": "integer",
@@ -81463,7 +81577,7 @@
           "content": "<Warning>\n  This path is deprecated and will be removed in the following major release.\n  Use `/api/governance/users` instead.\n</Warning>\n<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Users:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Create user (deprecated path)",
-        "description": "Manually creates a new user in the organization.\n",
+        "description": "Manually creates a new user in the organization. Set `is_service_account` to true and omit\n`email` to create a service account instead of a human user.\n",
         "tags": [
           "Users"
         ],
@@ -81473,9 +81587,9 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "Creates a human user or a service account. A human user needs `email`; a service account sets `is_service_account` to true and sends no `email`.\n",
                 "required": [
-                  "name",
-                  "email"
+                  "name"
                 ],
                 "properties": {
                   "name": {
@@ -81486,12 +81600,39 @@
                     "type": "string",
                     "format": "email",
                     "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",
-                    "description": "User's email address (must be unique)"
+                    "description": "User's email address (must be unique). Required for a human user. Must be omitted for a service account, which gets a generated address; the request is rejected with 400 otherwise. The `service.local` domain is reserved for service accounts.\n"
+                  },
+                  "is_service_account": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Set to true to create a service account: a non-human identity for automation that holds a role, teams and virtual keys, cannot sign in, and is never modified or removed by directory sync.\n"
                   },
                   "role_id": {
                     "type": "integer",
                     "description": "Optional RBAC role ID to assign"
                   }
+                },
+                "if": {
+                  "properties": {
+                    "is_service_account": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "is_service_account"
+                  ]
+                },
+                "then": {
+                  "not": {
+                    "required": [
+                      "email"
+                    ]
+                  }
+                },
+                "else": {
+                  "required": [
+                    "email"
+                  ]
                 }
               }
             }
@@ -81527,7 +81668,11 @@
                         "email": {
                           "type": "string",
                           "format": "email",
-                          "description": "User's email address"
+                          "description": "User's email address. A service account has no mailbox and carries a generated `svc-<id>@service.local` address instead.\n"
+                        },
+                        "is_service_account": {
+                          "type": "boolean",
+                          "description": "True for a service account: a non-human identity for automation that holds a role, teams and virtual keys, cannot sign in, and is never modified or removed by directory sync.\n"
                         },
                         "role_id": {
                           "type": "integer",
@@ -81767,7 +81912,11 @@
                     "email": {
                       "type": "string",
                       "format": "email",
-                      "description": "User's email address"
+                      "description": "User's email address. A service account has no mailbox and carries a generated `svc-<id>@service.local` address instead.\n"
+                    },
+                    "is_service_account": {
+                      "type": "boolean",
+                      "description": "True for a service account: a non-human identity for automation that holds a role, teams and virtual keys, cannot sign in, and is never modified or removed by directory sync.\n"
                     },
                     "role_id": {
                       "type": "integer",
@@ -82589,7 +82738,11 @@
                     "email": {
                       "type": "string",
                       "format": "email",
-                      "description": "User's email address"
+                      "description": "User's email address. A service account has no mailbox and carries a generated `svc-<id>@service.local` address instead.\n"
+                    },
+                    "is_service_account": {
+                      "type": "boolean",
+                      "description": "True for a service account: a non-human identity for automation that holds a role, teams and virtual keys, cannot sign in, and is never modified or removed by directory sync.\n"
                     },
                     "role_id": {
                       "type": "integer",
