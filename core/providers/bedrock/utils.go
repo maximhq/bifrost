@@ -2859,9 +2859,12 @@ func chatToolChoiceNone(tc *schemas.ChatToolChoice) bool {
 // converseFieldPaths reports whether additionalModelRequestFieldPaths sets thinking or top_k. A
 // thinking value there replaces the one the converter builds, and the field paths are the only
 // way a Converse request sends top_k, since Converse has no top_k field and drops the neutral one.
-// It accepts the shapes applyBedrockExtraParams merges and reads them in place, without a copy.
+// It accepts every shape applyBedrockExtraParams merges. A plain map is read in place, without
+// the copy SafeExtractOrderedMap would make; any other shape goes through SafeExtractOrderedMap
+// like the merge, which returns an ordered map as it is and decodes raw JSON.
 func converseFieldPaths(extraParams map[string]interface{}) (thinking, topK bool) {
 	switch fields := extraParams["additionalModelRequestFieldPaths"].(type) {
+	case nil:
 	case map[string]interface{}:
 		_, thinking = fields["thinking"]
 		_, topK = fields["top_k"]
@@ -2870,14 +2873,11 @@ func converseFieldPaths(extraParams map[string]interface{}) (thinking, topK bool
 			_, thinking = (*fields)["thinking"]
 			_, topK = (*fields)["top_k"]
 		}
-	case *schemas.OrderedMap:
-		if fields != nil {
-			_, thinking = fields.Get("thinking")
-			_, topK = fields.Get("top_k")
+	default:
+		if ordered, ok := schemas.SafeExtractOrderedMap(fields); ok {
+			_, thinking = ordered.Get("thinking")
+			_, topK = ordered.Get("top_k")
 		}
-	case schemas.OrderedMap:
-		_, thinking = fields.Get("thinking")
-		_, topK = fields.Get("top_k")
 	}
 	return thinking, topK
 }

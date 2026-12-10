@@ -4154,6 +4154,27 @@ func TestAnthropicReasoningConfigUsesThinkingField(t *testing.T) {
 			expectNoOutputConfig: true,
 		},
 		{
+			// A Go SDK caller may pass the field paths as raw JSON, which the merge decodes.
+			name:                 "Sonnet4.6_DisplayOnlyWithTopKInRawAdditionalFields_StaysDisabled",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			extraParams:          map[string]any{"additionalModelRequestFieldPaths": json.RawMessage(`{"top_k":40}`)},
+			expectedFieldName:    "thinking",
+			expectedType:         "disabled",
+			expectNoOutputConfig: true,
+		},
+		{
+			name:                      "Sonnet4.6_DisplayOnlyWithThinkingInRawAdditionalFields_KeepsStructuredOutputToolPinned",
+			model:                     "anthropic.claude-sonnet-4-6",
+			display:                   schemas.Ptr("summarized"),
+			extraParams:               map[string]any{"additionalModelRequestFieldPaths": json.RawMessage(`{"thinking":{"type":"disabled"}}`)},
+			syntheticStructuredOutput: true,
+			expectedFieldName:         "thinking",
+			expectedType:              "disabled",
+			expectPinnedTool:          true,
+			expectNoOutputConfig:      true,
+		},
+		{
 			// A thinking value in additionalModelRequestFieldPaths replaces the one the converter
 			// builds, so it is the caller's own setting and wins: thinking stays as it was and the
 			// structured-output tool stays pinned.
@@ -4307,6 +4328,12 @@ func TestAnthropicReasoningConfigUsesThinkingField(t *testing.T) {
 				}
 			} else if configMap, ok := thinkingConfig.(map[string]string); ok {
 				assert.Equal(t, tt.expectedType, configMap["type"])
+			} else if configMap, ok := thinkingConfig.(*schemas.OrderedMap); ok {
+				// A caller's thinking decoded from raw JSON field paths.
+				typeValue, _ := configMap.Get("type")
+				assert.Equal(t, tt.expectedType, typeValue)
+			} else {
+				t.Errorf("unexpected thinking config type %T", thinkingConfig)
 			}
 		})
 	}
