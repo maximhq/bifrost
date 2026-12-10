@@ -1271,6 +1271,7 @@ func (cu *BifrostLLMUsage) ToResponsesResponseUsage() *ResponsesResponseUsage {
 	}
 	usage.ToolUsage = cu.ToolUsage.DeepCopy()
 	usage.Iterations = slices.Clone(cu.Iterations)
+	usage.Avatar = cu.Avatar.DeepCopy()
 
 	return usage
 }
@@ -1322,6 +1323,7 @@ func (ru *ResponsesResponseUsage) ToBifrostLLMUsage() *BifrostLLMUsage {
 	}
 	usage.ToolUsage = ru.ToolUsage.DeepCopy()
 	usage.Iterations = slices.Clone(ru.Iterations) // advisor passes are priced from these, so they survive the round trip
+	usage.Avatar = ru.Avatar.DeepCopy()
 
 	return usage
 }

@@ -42,7 +42,7 @@ import (
 // leasing, and forwarding semantics are identical across all three bindings.
 type AgentGatewayGRPCServer struct {
 	a2apb.UnimplementedA2AServiceServer
-	manager          *agent.Manager
+	runtime          *agent.Manager
 	config           *lib.Config
 	validator        AgentGatewayVirtualKeyValidator
 	identityResolver AgentGatewayIdentityResolver
@@ -54,12 +54,12 @@ type AgentGatewayGRPCServer struct {
 // NewAgentGatewayGRPCServer wires the dispatcher and its authentication
 // interceptors. Returns nil when a required dependency is missing, matching
 // NewAgentGatewayHandler.
-func NewAgentGatewayGRPCServer(manager *agent.Manager, config *lib.Config, validator AgentGatewayVirtualKeyValidator, baseDomain string, identityResolver AgentGatewayIdentityResolver, tracing *TracingMiddleware) *AgentGatewayGRPCServer {
-	if manager == nil || config == nil || baseDomain == "" {
+func NewAgentGatewayGRPCServer(runtime *agent.Manager, config *lib.Config, validator AgentGatewayVirtualKeyValidator, baseDomain string, identityResolver AgentGatewayIdentityResolver, tracing *TracingMiddleware) *AgentGatewayGRPCServer {
+	if runtime == nil || config == nil || baseDomain == "" {
 		return nil
 	}
 	s := &AgentGatewayGRPCServer{
-		manager:          manager,
+		runtime:          runtime,
 		config:           config,
 		validator:        validator,
 		identityResolver: identityResolver,
@@ -273,7 +273,7 @@ func (s *AgentGatewayGRPCServer) delegateFor(ctx context.Context) (a2apb.A2AServ
 	if err != nil {
 		return nil, err
 	}
-	requestHandler, ok := s.manager.A2ARequestHandler(name)
+	requestHandler, ok := s.runtime.A2ARequestHandler(name)
 	if !ok {
 		return nil, status.Error(codes.NotFound, "agent not found")
 	}
@@ -312,9 +312,7 @@ func (s *AgentGatewayGRPCServer) authenticate(ctx context.Context) (context.Cont
 	md, _ := metadata.FromIncomingContext(ctx)
 	rawVirtualKey, credentialKey := resolveVirtualKeyFromGRPCMetadata(md)
 
-	s.config.Mu.RLock()
-	enforceAuth := s.config.ClientConfig != nil && s.config.ClientConfig.EnforceAuthOnInference
-	s.config.Mu.RUnlock()
+	enforceAuth := s.config.ClientSettings().EnforceAuthOnInference
 
 	errUnauthenticated := status.Error(codes.Unauthenticated, "authentication required")
 	var userID string

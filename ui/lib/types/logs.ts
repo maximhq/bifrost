@@ -520,6 +520,7 @@ export interface OutputCostDetails {
 	reasoning_cost?: number;
 	citation_cost?: number;
 	search_queries_cost?: number;
+	avatar_cost?: number; // Azure Voice Live avatar time
 }
 
 export interface AdditionalCostDetails {
@@ -765,6 +766,15 @@ export interface PassthroughLogParams {
 	multipart_summary?: boolean; // request body is a summary of the form fields and file sizes, not the raw upload
 }
 
+export type SafeguardVerdict = "flagged" | "not_flagged" | "unavailable";
+
+export interface LogSafeguards {
+	requested?: boolean; // Tool calls in this response were sent for review
+	stage?: number; // 1 classifier, 2 reviewer; set on classifier rows only
+	outcome?: SafeguardVerdict;
+	tool_uses?: Record<string, SafeguardVerdict>; // Tool use ID -> verdict
+}
+
 export interface LogEntry {
 	id: string;
 	object: string; // text.completion, chat.completion, embedding, audio.speech, audio.transcription
@@ -880,6 +890,7 @@ export interface LogEntry {
 	passthrough_request_body?: string; // Raw passthrough request body (UTF-8)
 	passthrough_response_body?: string; // Raw passthrough response body (UTF-8)
 	metadata?: Record<string, string>; // JSON metadata (e.g., isAsyncRequest)
+	safeguards?: LogSafeguards; // Gateway safeguard review: verdicts on a reviewed row, the stage on a classifier row
 	redaction_mapping?: RedactionMapping; // Phase-scoped placeholder-to-original mappings, present only when caller has Logs:Reveal
 	user_agent?: string; // Raw HTTP User-Agent of the calling client
 	client_ip?: string; // Caller IP: leftmost X-Forwarded-For, else X-Real-IP, else the TCP peer
@@ -951,6 +962,7 @@ export interface LogFilters {
 	min_tokens?: number;
 	max_tokens?: number;
 	missing_cost_only?: boolean;
+	safeguard_classifier_only?: boolean; // Only safeguard classifier calls
 	cache_hit_types?: string[]; // For filtering by local-cache hit type ("direct", "semantic")
 	content_search?: string;
 	metadata_filters?: Record<string, string[]>; // metadata key to accepted values: any value per key, every key
@@ -1662,10 +1674,16 @@ export interface ModelRankingTrend {
 	throughput_trend: number;
 }
 
+// How model rankings and the model histogram group rows: per wire model and
+// provider, or merged across providers by canonical model name.
+export type ModelGroupBy = "model_provider" | "model";
+
 export interface ModelRankingEntry {
 	model: string;
 	canonical_model_name?: string;
 	provider: string;
+	// Sorted providers behind a row; set only for group_by=model, where provider is empty.
+	providers?: string[];
 	total_requests: number;
 	success_count: number;
 	success_rate: number;

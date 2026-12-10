@@ -79,6 +79,8 @@ type fixture struct {
 	hook   atomic.Pointer[func()] // runs inside the groups ByID read, after the query
 	// childHook runs inside the read of a group's items, after the query.
 	childHook atomic.Pointer[func()]
+	// itemHook runs inside the items ByID read, after the query.
+	itemHook atomic.Pointer[func()]
 	// readErr runs before the groups ByID query; an error it returns fails the read.
 	readErr atomic.Pointer[func() error]
 	// pageHook runs inside the groups Page read, after the page's records are built.
@@ -144,7 +146,11 @@ func newFixture(t *testing.T) *fixture {
 	byID := items.ByID
 	items.ByID = func(ctx context.Context, db *gorm.DB, ids []string) ([]*item, error) {
 		f.byID.Add(1)
-		return byID(ctx, db, ids)
+		recs, err := byID(ctx, db, ids)
+		if h := f.itemHook.Load(); h != nil {
+			(*h)()
+		}
+		return recs, err
 	}
 	idOf := items.ID
 	items.ID = func(i *item) string {
@@ -583,8 +589,10 @@ func TestRemoveNeedsNoDatabase(t *testing.T) {
 	}
 }
 
-// TestRetryMissing checks that a refresh with RetryMissing waits for a row that is not readable
-// yet, and never removes a row it cannot find.
+// TestRetryMissing checks that a refresh with RetryMissing waits for a row memory holds no record
+// for until it is readable, removes without waiting the record of a held row it cannot find, and
+// after its retries publishes nothing for a row memory never held; and that KeepMissing waits for a
+// held row too, then keeps its record and reports the row.
 func TestRetryMissing(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t)
@@ -614,14 +622,44 @@ func TestRetryMissing(t *testing.T) {
 		t.Fatalf("made %d reads, want the read that missed the row and a retry", n)
 	}
 
+	count := func() { reads.Add(1) }
+	f.hook.Store(&count)
+	defer f.hook.Store(nil)
+	f.mustExec(t, f.db.Delete(&groupRow{ID: "g3"}))
+	reads.Store(0)
+	if err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g3"}}, RetryMissing(2, time.Millisecond)); err != nil {
+		t.Fatalf("held row that is gone = %v", err)
+	}
+	if _, ok := f.groups.Get("g3"); ok {
+		t.Fatal("the record of a held row that is gone must be removed")
+	}
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("made %d reads, want one: a held row that is gone is not waited for", n)
+	}
+
+	reads.Store(0)
+	if err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g-never"}}, RetryMissing(2, time.Millisecond)); err != nil {
+		t.Fatalf("row that never comes = %v", err)
+	}
+	if n := reads.Load(); n != 3 {
+		t.Fatalf("made %d reads, want the read and two retries", n)
+	}
+	if _, ok := f.groups.Get("g-never"); ok {
+		t.Fatal("a row that never came must leave no record")
+	}
+
 	f.mustExec(t, f.db.Delete(&groupRow{ID: "g1"}))
-	err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g1"}}, RetryMissing(2, time.Millisecond))
+	reads.Store(0)
+	err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g1"}}, KeepMissing(), RetryMissing(2, time.Millisecond))
+	if n := reads.Load(); n != 3 {
+		t.Fatalf("made %d reads, want the read and two retries: under KeepMissing a held row is waited for", n)
+	}
 	var missing *MissingError
 	if !errors.As(err, &missing) || len(missing.Refs) != 1 || missing.Refs[0].ID != "g1" {
 		t.Fatalf("missing row = %v", err)
 	}
 	if _, ok := f.groups.Get("g1"); !ok {
-		t.Fatal("RetryMissing must never remove a record")
+		t.Fatal("KeepMissing must keep the record")
 	}
 }
 
@@ -643,7 +681,8 @@ func failReads(f *fixture, n int32, before func()) *atomic.Int32 {
 }
 
 // TestRetryErrorsRereadsAFailedRead checks that a refresh with RetryErrors reads again after a read
-// fails, publishes what the retry finds, and composes with RetryMissing in either order.
+// fails, publishes what the retry finds, and composes with KeepMissing and RetryMissing in any
+// order.
 func TestRetryErrorsRereadsAFailedRead(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t)
@@ -664,8 +703,8 @@ func TestRetryErrorsRereadsAFailedRead(t *testing.T) {
 
 	f.mustExec(t, f.db.Delete(&groupRow{ID: "g2"}))
 	for _, opts := range [][]RefreshOption{
-		{RetryErrors(2, time.Millisecond), RetryMissing(1, time.Millisecond)},
-		{RetryMissing(1, time.Millisecond), RetryErrors(2, time.Millisecond)},
+		{RetryErrors(2, time.Millisecond), KeepMissing(), RetryMissing(1, time.Millisecond)},
+		{KeepMissing(), RetryMissing(1, time.Millisecond), RetryErrors(2, time.Millisecond)},
 	} {
 		failReads(f, 1, nil)
 		err := f.s.Refresh(ctx, []Ref{{Kind: "group", ID: "g2"}}, opts...)
@@ -674,7 +713,7 @@ func TestRetryErrorsRereadsAFailedRead(t *testing.T) {
 			t.Fatalf("a missing row read after a failed read = %v, want a MissingError", err)
 		}
 		if _, ok := f.groups.Get("g2"); !ok {
-			t.Fatal("RetryMissing must still keep the record when RetryErrors is given too")
+			t.Fatal("KeepMissing must still keep the record when RetryErrors is given too")
 		}
 	}
 }
@@ -842,7 +881,7 @@ func TestParentRefreshKeepsAChildThatMovedToAnotherParent(t *testing.T) {
 	}
 }
 
-// TestLoad checks reading on a miss: one query for concurrent misses, the negative cache, the
+// TestLoad checks reading on a miss: one refresh for concurrent misses, the negative cache, the
 // primary key, and the errors for indexes that cannot load.
 func TestLoad(t *testing.T) {
 	f := newFixture(t)
@@ -863,8 +902,10 @@ func TestLoad(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if n := f.byID.Load(); n != 1 {
-		t.Fatalf("concurrent misses ran %d queries", n)
+	// The misses share one refresh, which reads i9 twice: i9 names group g1, whose lock its first
+	// read did not hold, so the row is read again with that lock held.
+	if n := f.byID.Load(); n != 2 {
+		t.Fatalf("concurrent misses ran %d queries, want one refresh's read and its read under g1's lock", n)
 	}
 	if it, ok := f.items.GetBy("label", "l9"); !ok || it.ID != "i9" {
 		t.Fatalf("a loaded record must be indexed too, got %+v, %v", it, ok)
@@ -875,14 +916,14 @@ func TestLoad(t *testing.T) {
 			t.Fatalf("Load nope = %v, %v", ok, err)
 		}
 	}
-	if n := f.byID.Load(); n != 2 {
+	if n := f.byID.Load(); n != 3 {
 		t.Fatalf("the negative cache must stop the second query, got %d queries", n)
 	}
 	*clock = clock.Add(2 * time.Minute)
 	if _, _, err := f.items.Load(ctx, "nope"); err != nil {
 		t.Fatal(err)
 	}
-	if n := f.byID.Load(); n != 3 {
+	if n := f.byID.Load(); n != 4 {
 		t.Fatalf("an expired miss must query again, got %d queries", n)
 	}
 }
@@ -2119,6 +2160,43 @@ func TestConcurrentReadsCostAtMostTwoReads(t *testing.T) {
 	}
 }
 
+// TestLoadWaiterReturnsWhenItsContextEnds checks that a Load waiting for another caller's read of
+// the same ID returns its context's error once that context ends, instead of staying parked until
+// the other read publishes, and that the read it waited on still completes.
+func TestLoadWaiterReturnsWhenItsContextEnds(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	f.load(t)
+	queried, release, _ := holdFirstGroupRead(t, f)
+	first := make(chan error, 1)
+	go func() {
+		_, _, err := f.groups.Load(context.Background(), "g9")
+		first <- err
+	}()
+	<-queried
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	waiter := make(chan error, 1)
+	go func() {
+		_, _, err := f.groups.Load(ctx, "g9")
+		waiter <- err
+	}()
+	waitForReads(t, &f.groups.reads, "g9", 2)
+	cancel()
+	select {
+	case err := <-waiter:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("the waiter whose context ended got %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a Load whose context ended stayed parked behind another caller's read")
+	}
+	release()
+	if err := <-first; err != nil {
+		t.Fatalf("the read the waiter left = %v", err)
+	}
+}
+
 // TestReadGroupCallDuringRunGetsFreshRun checks that a caller arriving while a run is in flight
 // does not share that run's result but waits for a run that started after its own call.
 func TestReadGroupCallDuringRunGetsFreshRun(t *testing.T) {
@@ -2554,5 +2632,25 @@ func TestShareIDsGivesRecordsTheNamedRecordsCopy(t *testing.T) {
 	}
 	if it, ok := items.Get("i3"); !ok || it.OwnerID != "o-gone" {
 		t.Fatalf("an item naming no held owner keeps its ID, got %+v", it)
+	}
+}
+
+// TestRetryReadReturnsTheContextsErrorWhenItEndsDuringTheMissingRowWait checks that a read whose
+// context ends while it waits to read a missing row again answers the context's error, not the last
+// read's result, and reads no more.
+func TestRetryReadReturnsTheContextsErrorWhenItEndsDuringTheMissingRowWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reads := 0
+	found, err := RetryRead(ctx, func(context.Context) (bool, error) {
+		reads++
+		cancel()
+		return false, nil
+	}, RetryMissing(3, time.Hour))
+	if found || !errors.Is(err, context.Canceled) {
+		t.Fatalf("RetryRead = %v, %v; want not found with the context's error", found, err)
+	}
+	if reads != 1 {
+		t.Fatalf("made %d reads, want one", reads)
 	}
 }

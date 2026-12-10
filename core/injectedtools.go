@@ -855,6 +855,9 @@ func prependChatText(resp *schemas.BifrostChatResponse, prior []string) {
 // tools on a provider with no tool search of its own (baseProvider and model are this
 // attempt's).
 func (bifrost *Bifrost) injectedToolsForAttempt(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string) *injectedToolSet {
+	if req.SafeguardStage() != 0 {
+		return nil
+	}
 	var set *injectedToolSet
 	if bifrost.MCPManager != nil {
 		set = resolveInjectedTools(ctx, bifrost.MCPManager, config, req.RequestType, bifrost.logger)
@@ -892,7 +895,7 @@ func withGatewayToolSearch(set *injectedToolSet, req *schemas.BifrostRequest, ba
 			}
 		}
 		if searchOutputs {
-			if merged, bifrostErr := mergeClientToolSearchOutputTools(r); bifrostErr == nil {
+			if merged, bifrostErr := mergeClientToolSearchOutputTools(nil, r, false); bifrostErr == nil {
 				r = merged
 			}
 		}

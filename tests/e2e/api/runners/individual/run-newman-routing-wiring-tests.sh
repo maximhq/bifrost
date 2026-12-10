@@ -133,7 +133,8 @@ add_env_var_if_set() {
 # the collection's keys use Bifrost's `env.<NAME>` resolution, so each key reads
 # its credential from the Bifrost process env at request time (the Bifrost server
 # must have the provider env vars, e.g. OPENAI_API_KEY/ANTHROPIC_API_KEY/...).
-for v in e2e_seed_prefix; do
+# bedrock_s3_media_bucket names a bucket the Bedrock credentials can read, holding jobs/img.png.
+for v in e2e_seed_prefix bedrock_s3_media_bucket; do
     add_env_var_if_set "$v"
 done
 

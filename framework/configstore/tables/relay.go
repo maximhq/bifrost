@@ -3,16 +3,19 @@ package tables
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/encrypt"
 	"gorm.io/gorm"
 )
 
-// TableRelay stores one relay. Routing and pricing settings live in
-// ConfigJSON. Every secret is its own top-level SecretVar column (or the ExtraHeaders map), so the
+// TableRelay stores one relay. Routes are rows of TableRelayRoute; the remaining routing and
+// pricing settings live in ConfigJSON. Every secret is its own top-level SecretVar column (or the ExtraHeaders map), so the
 // global vault callbacks store and remove them like any other owned secret, and BeforeSave encrypts
 // the literal values that remain (env and vault references are left as references). The name is the
 // primary key and is immutable: it is the URL segment callers use and the key grants reference.
@@ -43,18 +46,80 @@ type TableRelay struct {
 	ConfigHash       string    `gorm:"type:varchar(255);null" json:"-"` // detects changes synced from config.json
 	CreatedAt        time.Time `gorm:"index;not null" json:"created_at"`
 	UpdatedAt        time.Time `gorm:"index;not null" json:"updated_at"`
+
+	// Routes is loaded and written by the store alongside the row, ordered by (created_at, id).
+	Routes []TableRelayRoute `gorm:"-" json:"-"`
 }
 
 // TableName pins the physical table name.
 func (TableRelay) TableName() string { return "config_relays" }
 
+// TableRelayRoute stores one route of a relay under a stable ID, so grants can name it. There is
+// no position column: the gateway ranks routes by specificity in memory, and routes of equal rank
+// keep (created_at, id) order, which an edit never changes because a save keeps created_at.
+type TableRelayRoute struct {
+	RelayName            string                     `gorm:"primaryKey;type:varchar(64);not null" json:"relay_name"`
+	ID                   string                     `gorm:"primaryKey;type:varchar(64);not null" json:"id"`
+	Method               string                     `gorm:"type:varchar(16);not null" json:"method"`
+	Path                 string                     `gorm:"type:text;not null" json:"path"`
+	Headers              map[string]string          `gorm:"type:text;serializer:json" json:"headers,omitempty"`
+	Enabled              *bool                      `json:"enabled,omitempty"`
+	Billable             *bool                      `json:"billable,omitempty"`
+	Stream               *bool                      `json:"stream,omitempty"`
+	Usage                *schemas.RelayUsageConfig  `gorm:"type:text;serializer:json" json:"usage,omitempty"`
+	Job                  *schemas.RelayJobConfig    `gorm:"type:text;serializer:json" json:"job,omitempty"`
+	BodyOverrides        map[string]json.RawMessage `gorm:"type:text;serializer:json" json:"body_overrides,omitempty"`
+	InheritBodyOverrides *bool                      `json:"inherit_body_overrides,omitempty"`
+	CreatedAt            time.Time                  `gorm:"not null" json:"created_at"`
+	UpdatedAt            time.Time                  `gorm:"not null" json:"updated_at"`
+
+	// Relay exists to declare the cascade constraint and is never serialized.
+	Relay *TableRelay `gorm:"foreignKey:RelayName;references:Name;constraint:OnDelete:CASCADE" json:"-"`
+}
+
+// TableName pins the physical table name.
+func (TableRelayRoute) TableName() string { return "config_relay_routes" }
+
+// NewTableRelayRoute converts one route config into its row; the caller sets the timestamps.
+func NewTableRelayRoute(relayName string, route schemas.RelayRouteConfig) TableRelayRoute {
+	return TableRelayRoute{
+		RelayName: relayName, ID: route.ID, Method: route.Method, Path: route.Path, Headers: route.Headers,
+		Enabled: route.Enabled, Billable: route.Billable, Stream: route.Stream, Usage: route.Usage, Job: route.Job,
+		BodyOverrides: route.BodyOverrides, InheritBodyOverrides: route.InheritBodyOverrides,
+	}
+}
+
+// ToConfig converts the row back into a route config.
+func (r *TableRelayRoute) ToConfig() schemas.RelayRouteConfig {
+	return schemas.RelayRouteConfig{
+		ID: r.ID, Method: r.Method, Path: r.Path, Headers: r.Headers, Enabled: r.Enabled, Billable: r.Billable,
+		Stream: r.Stream, Usage: r.Usage, Job: r.Job, BodyOverrides: r.BodyOverrides, InheritBodyOverrides: r.InheritBodyOverrides,
+	}
+}
+
+// SortRelayRoutes puts routes in their stored order, (created_at, id), the order equal-rank
+// routes keep when the gateway ranks them.
+func SortRelayRoutes(routes []TableRelayRoute) {
+	slices.SortStableFunc(routes, func(a, b TableRelayRoute) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+}
+
 // VaultPathKey scopes this row's secrets in an external vault by endpoint name, its stable identity.
 func (t *TableRelay) VaultPathKey() string { return t.Name }
 
-// NewTableRelay splits cfg into its row form.
+// NewTableRelay splits cfg into its row form. Routes become TableRelayRoute rows in cfg order,
+// without timestamps: the store sets those, keeping each existing route's created_at.
 func NewTableRelay(cfg *schemas.RelayConfig) (*TableRelay, error) {
 	plain := cfg.Clone()
 	row := &TableRelay{Name: cfg.Name, Description: cfg.Description, ExtraHeaders: plain.ExtraHeaders}
+	for _, route := range plain.Routes {
+		row.Routes = append(row.Routes, NewTableRelayRoute(cfg.Name, route))
+	}
+	plain.Routes = nil
 	if c := plain.Credential; c != nil {
 		row.CredentialValue = c.Value.Clone()
 		if a := c.AWS; a != nil {
@@ -83,6 +148,15 @@ func (t *TableRelay) ToConfig() (*schemas.RelayConfig, error) {
 		return nil, fmt.Errorf("relay %s: decode config: %w", t.Name, err)
 	}
 	cfg.Name, cfg.Description = t.Name, t.Description
+	cfg.Routes = nil
+	if len(t.Routes) > 0 {
+		routes := slices.Clone(t.Routes)
+		SortRelayRoutes(routes)
+		cfg.Routes = make([]schemas.RelayRouteConfig, len(routes))
+		for i := range routes {
+			cfg.Routes[i] = routes[i].ToConfig()
+		}
+	}
 	if t.CredentialValue != nil || t.HasAWSCredential {
 		cfg.Credential = &schemas.RelayCredential{Value: t.CredentialValue.Clone()}
 		if t.HasAWSCredential {
@@ -202,16 +276,98 @@ func (t *TableRelay) AfterFind(*gorm.DB) error {
 	return nil
 }
 
-// TableVirtualKeyRelayGrant lets a virtual key call one relay; a key with no rows
-// can call none. The composite primary key makes a grant
-// idempotent, and both foreign keys cascade so deleting either side leaves no dangling grant.
+// TableVirtualKeyRelayGrant lets a virtual key call routes of one relay; a key with no rows
+// can call none. Routes follows WhiteList semantics with route IDs: ["*"] allows every route
+// (and calls no route matched), a list allows only those routes. The composite primary key makes
+// a grant idempotent, and both foreign keys cascade so deleting either side leaves no dangling grant.
 type TableVirtualKeyRelayGrant struct {
-	VirtualKeyID string    `gorm:"primaryKey;type:varchar(255);not null" json:"virtual_key_id"`
-	RelayName    string    `gorm:"primaryKey;type:varchar(64);not null;index" json:"relay_name"`
-	CreatedAt    time.Time `gorm:"not null" json:"created_at"`
+	VirtualKeyID string            `gorm:"primaryKey;type:varchar(255);not null" json:"virtual_key_id"`
+	RelayName    string            `gorm:"primaryKey;type:varchar(64);not null;index" json:"relay_name"`
+	Routes       schemas.WhiteList `gorm:"type:text;serializer:json" json:"routes"`
+	CreatedAt    time.Time         `gorm:"not null" json:"created_at"`
 
 	// Endpoint exists to declare the cascade constraint and is never serialized.
 	Endpoint *TableRelay `gorm:"foreignKey:RelayName;references:Name;constraint:OnDelete:CASCADE" json:"-"`
+}
+
+// WholeRelayGrants returns the deprecated relay_grants view of a holder's relay configs: the relays
+// it reaches on every route, as grants read before routes existed.
+func WholeRelayGrants[G RelayGrant](configs []G) []G {
+	out := make([]G, 0, len(configs))
+	for _, g := range configs {
+		if g.GetRoutes().IsUnrestricted() {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// DeclaredRelayConfigs returns the key's relay_configs or, when it sends none, the deprecated
+// relay_grants with each relay granted on every route, as before routes existed. Nil when the key
+// declares neither.
+func (vk *TableVirtualKey) DeclaredRelayConfigs() []TableVirtualKeyRelayGrant {
+	if vk.RelayConfigs != nil || vk.RelayGrants == nil {
+		return vk.RelayConfigs
+	}
+	configs := make([]TableVirtualKeyRelayGrant, 0, len(vk.RelayGrants))
+	for _, g := range vk.RelayGrants {
+		configs = append(configs, TableVirtualKeyRelayGrant{VirtualKeyID: g.VirtualKeyID, RelayName: g.RelayName, Routes: schemas.WhiteList{"*"}})
+	}
+	return configs
+}
+
+// PromoteDeprecatedRelayGrants moves the deprecated relay_grants into relay_configs, so the rest of
+// the stack reads one list; relay_configs wins when both are sent.
+func (vk *TableVirtualKey) PromoteDeprecatedRelayGrants() {
+	vk.RelayConfigs = vk.DeclaredRelayConfigs()
+	vk.RelayGrants = nil
+}
+
+// BeforeSave refuses a malformed route list.
+func (g *TableVirtualKeyRelayGrant) BeforeSave(*gorm.DB) error {
+	return ValidateRelayGrantRoutes(g.Routes)
+}
+
+// GetRelayName implements RelayGrant.
+func (g TableVirtualKeyRelayGrant) GetRelayName() string { return g.RelayName }
+
+// GetRoutes implements RelayGrant.
+func (g TableVirtualKeyRelayGrant) GetRoutes() schemas.WhiteList { return g.Routes }
+
+// RelayGrant is one holder's grant on one relay, whatever table holds it.
+type RelayGrant interface {
+	GetRelayName() string
+	GetRoutes() schemas.WhiteList
+}
+
+// ValidateRelayGrantRoutes refuses a route list naming something other than "*" or route IDs. An
+// empty list is valid and allows no route, as an empty allowed_models allows no model. Whether each
+// ID belongs to the relay is checked against the store.
+func ValidateRelayGrantRoutes(routes schemas.WhiteList) error {
+	if len(routes) == 0 {
+		return nil
+	}
+	if err := routes.Validate(); err != nil {
+		return fmt.Errorf("routes: %w", err)
+	}
+	if routes.IsUnrestricted() {
+		return nil
+	}
+	for _, id := range routes {
+		if parsed, err := uuid.Parse(id); err != nil || parsed.String() != id {
+			return fmt.Errorf("routes: %q is not a route ID", id)
+		}
+	}
+	return nil
+}
+
+// RelayGrantPermits turns a holder's relay grants into permits, each with its routes.
+func RelayGrantPermits[G RelayGrant](grants []G) []schemas.RelayPermit {
+	out := make([]schemas.RelayPermit, 0, len(grants))
+	for _, g := range grants {
+		out = append(out, schemas.RelayPermit{Relay: g.GetRelayName(), Routes: g.GetRoutes()})
+	}
+	return out
 }
 
 // TableName namespaces the grant under governance, since it is an authorization record.

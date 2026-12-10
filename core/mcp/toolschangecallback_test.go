@@ -144,13 +144,13 @@ func TestPerformCheck_PerCall_SuccessfulDiscovery_FiresToolsChangeCallback(t *te
 	assert.Contains(t, calls[0].tools, "checker-client-echo")
 }
 
-// TestAddClient_RestoreFromConfig_DoesNotFireToolsChangeCallback pins the
-// deliberate exception: AddClient restoring an already-known tool set read
-// back out of the config it was just given (the normal boot path for a
-// per-call client whose tools are already in the DB) must NOT notify —
-// nothing changed, so there is nothing new to persist. Only a genuine fresh
-// discovery result should reach the callback.
-func TestAddClient_RestoreFromConfig_DoesNotFireToolsChangeCallback(t *testing.T) {
+// TestAddClient_RestoreFromStore_DoesNotFireToolsChangeCallback pins the
+// deliberate exception: AddClient for a client whose tool set the discovery
+// store already holds (the normal boot path for a per-call client whose tools
+// are already in the DB, which the store is filled from first) must NOT
+// notify: nothing changed, so there is nothing new to persist. Only a
+// genuine fresh discovery result should reach the callback.
+func TestAddClient_RestoreFromStore_DoesNotFireToolsChangeCallback(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	t.Cleanup(func() { _ = m.Cleanup() })
 
@@ -166,10 +166,10 @@ func TestAddClient_RestoreFromConfig_DoesNotFireToolsChangeCallback(t *testing.T
 		ConnectionString:  schemas.NewSecretVar("https://example.invalid/mcp"),
 		AuthType:          schemas.MCPAuthTypePerUserHeaders,
 		PerUserHeaderKeys: []string{"X-User-Token"},
-		DiscoveredTools:   map[string]schemas.ChatTool{"tool-a": {}},
 	}
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"tool-a": {}}}))
 
 	require.NoError(t, addClient(context.Background(), m, config))
 
-	assert.False(t, fired, "restoring already-known tools from the config passed in must not re-trigger persistence")
+	assert.False(t, fired, "adding a client whose tools the store already holds must not re-trigger persistence")
 }
