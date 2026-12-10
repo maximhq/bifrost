@@ -573,7 +573,7 @@ func TestTagDecisionModels(t *testing.T) {
 
 	decisionsAllowed := &schemas.AllowedRequests{ListModels: true, Decision: true}
 	config := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		schemas.Typesafe: {}, schemas.Gemini: {}, schemas.OpenAI: {}, schemas.OpenRouter: {}, schemas.Cloudflare: {}, schemas.VLLM: {},
+		schemas.Typesafe: {}, schemas.Gemini: {}, schemas.OpenAI: {}, schemas.OpenRouter: {}, schemas.Cloudflare: {}, schemas.VLLM: {}, schemas.Fireworks: {},
 		"my-gemini": {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Gemini, AllowedRequests: decisionsAllowed}},
 		"my-openai": {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, AllowedRequests: decisionsAllowed}},
 	}, nil)
@@ -588,6 +588,8 @@ func TestTagDecisionModels(t *testing.T) {
 		{ID: "cloudflare/clef-flash"},
 		{ID: "cloudflare/clef-retired"},
 		{ID: "vllm/qwen3-8b"},
+		{ID: "fireworks/accounts/fireworks/models/rune"},
+		{ID: "fireworks/accounts/fireworks/models/glm-5p3-flash"},
 		{ID: "my-gemini/gemini-decision-1"},
 		{ID: "my-gemini/gemini-3-flash"},
 		{ID: "my-gemini/gemini-decision-retired"},
@@ -597,18 +599,20 @@ func TestTagDecisionModels(t *testing.T) {
 	tagDecisionModels(config, resp)
 
 	want := map[string][]string{
-		"typesafe/jev-1.13":                      {"decisions"},
-		"gemini/gemini-decision-1":               {"text", "decisions"},
-		"gemini/gemini-3-flash":                  {"text"},
-		"openai/gpt-6-luna":                      nil,
-		"openrouter/openai/gpt-6-luna-decisions": {"decisions"},
-		"cloudflare/clef-flash":                  {"decisions"},
-		"cloudflare/clef-retired":                nil,
-		"vllm/qwen3-8b":                          nil,
-		"my-gemini/gemini-decision-1":            {"decisions"},
-		"my-gemini/gemini-3-flash":               nil,
-		"my-gemini/gemini-decision-retired":      nil,
-		"my-openai/gpt-4o":                       nil,
+		"typesafe/jev-1.13":                                 {"decisions"},
+		"gemini/gemini-decision-1":                          {"text", "decisions"},
+		"gemini/gemini-3-flash":                             {"text"},
+		"openai/gpt-6-luna":                                 nil,
+		"openrouter/openai/gpt-6-luna-decisions":            {"decisions"},
+		"cloudflare/clef-flash":                             {"decisions"},
+		"cloudflare/clef-retired":                           nil,
+		"vllm/qwen3-8b":                                     nil,
+		"fireworks/accounts/fireworks/models/rune":          {"decisions"},
+		"fireworks/accounts/fireworks/models/glm-5p3-flash": nil,
+		"my-gemini/gemini-decision-1":                       {"decisions"},
+		"my-gemini/gemini-3-flash":                          nil,
+		"my-gemini/gemini-decision-retired":                 nil,
+		"my-openai/gpt-4o":                                  nil,
 	}
 	for _, row := range resp.Data {
 		var got []string
@@ -723,9 +727,7 @@ func TestModelRetrieveTagsDecisionModels(t *testing.T) {
 	t.Cleanup(upstream.Close)
 	log := bifrost.NewNoOpLogger()
 	SetLogger(log)
-	config := libtest.FileOnly(t, &lib.Config{
-		ClientConfig: &configstore.ClientConfig{},
-	}, map[schemas.ModelProvider]configstore.ProviderConfig{
+	config := libtest.FileOnly(t, &lib.Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.Gemini: {
 			NetworkConfig:            &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true},
 			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
@@ -736,7 +738,8 @@ func TestModelRetrieveTagsDecisionModels(t *testing.T) {
 	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: lib.NewBaseAccount(config), Logger: log})
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
-	handler := NewInferenceHandler(nil, client, config)
+	handler, err := NewInferenceHandler(nil, client, config)
+	require.NoError(t, err)
 
 	for model, want := range map[string][]string{
 		"gemini-decision-1": {"decisions"},
