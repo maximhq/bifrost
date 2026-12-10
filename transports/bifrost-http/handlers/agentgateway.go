@@ -138,7 +138,7 @@ func (h *AgentGatewayHandler) ReloadRegistration(ctx context.Context, name strin
 	if err != nil {
 		return err
 	}
-	return h.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindAgent, ID: view.Name}}, lib.DBLookupRetry()...)
+	return h.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindAgent, ID: view.Name}}, lib.RefreshRetry()...)
 }
 
 // RemoveRegistration unpublishes one runtime and removes its enabled-agent policy, for a delete
@@ -163,12 +163,7 @@ func (h *AgentGatewayHandler) refreshAgent(ctx context.Context, name string, rem
 func AgentGatewayAuthPolicy(config *lib.Config) schemas.AgentGatewayAuthPolicy {
 	return schemas.AgentGatewayAuthPolicy{
 		EnforceAuthentication: func() bool {
-			if config == nil {
-				return false
-			}
-			config.Mu.RLock()
-			defer config.Mu.RUnlock()
-			return config.ClientConfig != nil && config.ClientConfig.EnforceAuthOnInference
+			return config != nil && config.ClientSettings().EnforceAuthOnInference
 		},
 	}
 }
@@ -1106,9 +1101,7 @@ func AgentGatewayAuthenticationMiddleware(config *lib.Config, validator AgentGat
 				binding = agentBindingREST
 			}
 
-			config.Mu.RLock()
-			enforceAuth := config.ClientConfig != nil && config.ClientConfig.EnforceAuthOnInference
-			config.Mu.RUnlock()
+			enforceAuth := config.ClientSettings().EnforceAuthOnInference
 
 			rawVirtualKey, source := lib.ResolveVirtualKeyFromHeaders(ctx)
 			userID, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string)

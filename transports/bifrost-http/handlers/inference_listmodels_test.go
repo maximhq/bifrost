@@ -102,9 +102,7 @@ func newElevenlabsScribeHandler(tb testing.TB, keys []schemas.Key, virtualKeys [
 	tb.Cleanup(upstream.Close)
 	log := bifrost.NewNoOpLogger()
 	SetLogger(log)
-	config := libtest.FileOnlyGovernance(tb, &lib.Config{
-		ClientConfig: &configstore.ClientConfig{}, ModelCatalog: catalog,
-	}, map[schemas.ModelProvider]configstore.ProviderConfig{
+	config := libtest.FileOnlyGovernance(tb, libtest.WithSettings(tb, &lib.Config{ModelCatalog: catalog}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.Elevenlabs: {
 			NetworkConfig:            &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true},
 			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
@@ -585,6 +583,7 @@ func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalo
 
 // datasheetForTest returns a datasheet over a new live store closed when the test ends.
 var datasheetForTest = datasheettest.New
+
 // TestResponsesRetrieveForwardsLastEventID pins that GET /v1/responses/{id}?stream=true resumes a
 // Gemini Interactions stream at the caller's last_event_id rather than replaying it from the start.
 func TestResponsesRetrieveForwardsLastEventID(t *testing.T) {
@@ -600,7 +599,7 @@ func TestResponsesRetrieveForwardsLastEventID(t *testing.T) {
 	defer upstream.Close()
 	log := bifrost.NewNoOpLogger()
 	SetLogger(log)
-	config := libtest.FileOnlyGovernance(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}},
+	config := libtest.FileOnlyGovernance(t, &lib.Config{},
 		map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.Gemini: {
 				NetworkConfig:            &schemas.NetworkConfig{BaseURL: upstream.URL + "/v1beta", AllowPrivateNetwork: true},

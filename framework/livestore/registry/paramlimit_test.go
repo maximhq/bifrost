@@ -60,8 +60,8 @@ func TestProviderKeysByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {
 func TestMCPClientsByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {
 	ctx := context.Background()
 	store := newProviderDB(t, nil)
-	require.NoError(t, store.CreateMCPClientConfig(ctx, mcpClient("a")))
-	require.NoError(t, store.CreateMCPClientConfig(ctx, mcpClient("z")))
+	require.NoError(t, store.CreateMCPClientConfig(ctx, mcpClient("a"), nil))
+	require.NoError(t, store.CreateMCPClientConfig(ctx, mcpClient("z"), nil))
 	rows, err := MCPClientsByID(ctx, store.DB(), append(withMissingIDs("a"), "z"))
 	require.NoError(t, err)
 	ids := make([]string, 0, len(rows))

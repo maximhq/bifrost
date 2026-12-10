@@ -3,7 +3,9 @@ package semanticcache
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"runtime"
 	"strings"
@@ -404,7 +406,280 @@ func TestPreLLMHook_EmitsPluginLogOnEmbeddingFailure(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("expected a Warn plugin log mentioning semantic search skipped + the upstream error, got %+v", logs)
+		t.Fatalf("expected a Warn plugin log mentioning semantic search skipped and the rate limit category, got %+v", logs)
+	}
+}
+
+// embeddingFailureSentinel is upstream-controlled text that must never reach
+// the semantic cache warning in either log destination.
+const embeddingFailureSentinel = "UPSTREAM-ECHO-7f3a91"
+
+// upstreamEmbeddingError builds a provider error whose message, param, raw
+// response and error type all carry embeddingFailureSentinel next to the
+// given status code and safe error type.
+func upstreamEmbeddingError(status int, errType string) *schemas.BifrostError {
+	return &schemas.BifrostError{
+		StatusCode: schemas.Ptr(status),
+		Type:       schemas.Ptr("bad type " + embeddingFailureSentinel),
+		Error: &schemas.ErrorField{
+			Type:    schemas.Ptr(errType),
+			Code:    schemas.Ptr("code with spaces " + embeddingFailureSentinel),
+			Message: "request rejected, echoing input: " + embeddingFailureSentinel,
+			Param:   map[string]any{"input": embeddingFailureSentinel},
+		},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			RawResponse: json.RawMessage(`{"error":{"message":"` + embeddingFailureSentinel + `"}}`),
+			RawRequest:  json.RawMessage(`{"input":"` + embeddingFailureSentinel + `"}`),
+		},
+	}
+}
+
+// TestPreLLMHook_EmbeddingFailureWarningIsBounded checks that an embedding
+// failure is reported in the process log and the response log with the
+// status code, Bifrost's own error type and a fixed category, never with
+// upstream text, and that the request still falls through to the provider.
+func TestPreLLMHook_EmbeddingFailureWarningIsBounded(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		errType  string
+		category string
+		wantType string
+	}{
+		{name: "rate limit", status: 429, errType: "rate_limit_error", category: "rate limit", wantType: "provider_rate_limited"},
+		{name: "authentication", status: 401, errType: "invalid_request_error", category: "authentication failed", wantType: "provider_auth_failed"},
+		{name: "permission", status: 403, errType: "permission_error", category: "permission denied", wantType: "provider_auth_failed"},
+		{name: "upstream unavailable", status: 503, errType: "overloaded_error", category: "upstream unavailable", wantType: "provider_overloaded"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newObservableStore()
+			plugin := newTestPlugin(t, store)
+			logger := &capturingLogger{}
+			plugin.logger = logger
+			plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+				return nil, upstreamEmbeddingError(tc.status, tc.errType)
+			})
+
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: CreateBasicChatRequest("test prompt", 0.7, 50),
+			}
+			ctx := scopedTestContext(t, "")
+			_, sc, err := plugin.PreLLMHook(ctx, req)
+			if err != nil {
+				t.Fatalf("PreLLMHook failed: %v", err)
+			}
+			if sc != nil {
+				t.Fatalf("expected the request to fall through to the provider, got short-circuit %+v", sc)
+			}
+			requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+			if state := plugin.getCacheState(requestID); state == nil {
+				t.Fatal("expected cache state to exist so the response is still written")
+			} else if len(state.Embeddings) != 0 {
+				t.Fatalf("expected no embedding after a failed embedding call, got %v", state.Embeddings)
+			}
+
+			wantParts := []string{
+				"semantic search skipped",
+				"failed to generate embedding",
+				tc.category,
+				fmt.Sprintf("status=%d", tc.status),
+				"type=" + tc.wantType,
+			}
+			warnings, _ := logger.snapshot()
+			var processWarn string
+			for _, w := range warnings {
+				if strings.Contains(w, "semantic search skipped") {
+					processWarn = w
+				}
+			}
+			if processWarn == "" {
+				t.Fatalf("expected a process log warning for the embedding failure, got %q", warnings)
+			}
+			var responseWarn string
+			for _, l := range ctx.GetPluginLogs() {
+				if l.PluginName == PluginName && l.Level == schemas.LogLevelWarn && strings.Contains(l.Message, "semantic search skipped") {
+					responseWarn = l.Message
+				}
+			}
+			if responseWarn == "" {
+				t.Fatalf("expected a Warn response log for the embedding failure, got %+v", ctx.GetPluginLogs())
+			}
+			for dest, msg := range map[string]string{"process log": processWarn, "response log": responseWarn} {
+				if strings.Contains(msg, embeddingFailureSentinel) {
+					t.Errorf("%s carries upstream-controlled text: %q", dest, msg)
+				}
+				for _, part := range wantParts {
+					if !strings.Contains(msg, part) {
+						t.Errorf("%s %q is missing %q", dest, msg, part)
+					}
+				}
+			}
+		})
+	}
+}
+
+// gatewayErrorFromMessage builds the error core returns for a Go error it
+// raised itself, with no status code or type.
+func gatewayErrorFromMessage(message string) *schemas.BifrostError {
+	return &schemas.BifrostError{Error: &schemas.ErrorField{Message: message, Error: errors.New(message)}}
+}
+
+// privateIdentifierEmbeddingError builds a provider error with an
+// identifier-shaped private value in exactly one of the top-level type, the
+// nested type or the nested code.
+func privateIdentifierEmbeddingError(field, value string) *schemas.BifrostError {
+	err := &schemas.BifrostError{StatusCode: schemas.Ptr(429), Error: &schemas.ErrorField{Message: "slow down"}}
+	switch field {
+	case "type":
+		err.Type = schemas.Ptr(value)
+	case "error.type":
+		err.Error.Type = schemas.Ptr(value)
+	case "error.code":
+		err.Error.Code = schemas.Ptr(value)
+	}
+	return err
+}
+
+// TestPreLLMHook_EmbeddingFailureWarningOmitsProviderIdentifiers checks that a
+// provider error type or code is never copied into either log, even when it
+// is shaped like an identifier: the warning names only Bifrost's own error
+// type, from a closed vocabulary.
+func TestPreLLMHook_EmbeddingFailureWarningOmitsProviderIdentifiers(t *testing.T) {
+	for _, field := range []string{"type", "error.type", "error.code"} {
+		t.Run(field, func(t *testing.T) {
+			const private = "customer_42_private"
+			plugin := newTestPlugin(t, newObservableStore())
+			logger := &capturingLogger{}
+			plugin.logger = logger
+			plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+				return nil, privateIdentifierEmbeddingError(field, private)
+			})
+			ctx := scopedTestContext(t, "")
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: CreateBasicChatRequest("test prompt", 0.7, 50),
+			}
+			if _, sc, err := plugin.PreLLMHook(ctx, req); err != nil || sc != nil {
+				t.Fatalf("expected a fall-through miss, got short-circuit %+v err %v", sc, err)
+			}
+			const want = "semantic search skipped: failed to generate embedding: rate limit (status=429 type=provider_rate_limited)"
+			warnings, _ := logger.snapshot()
+			if len(warnings) != 1 || warnings[0] != want {
+				t.Fatalf("expected the process warning %q, got %q", want, warnings)
+			}
+			var responseWarn string
+			for _, l := range ctx.GetPluginLogs() {
+				if l.PluginName == PluginName && l.Level == schemas.LogLevelWarn {
+					responseWarn = l.Message
+				}
+			}
+			if responseWarn != want {
+				t.Fatalf("expected the response log warning %q, got %+v", want, ctx.GetPluginLogs())
+			}
+			if strings.Contains(warnings[0], private) || strings.Contains(responseWarn, private) {
+				t.Fatalf("a provider identifier reached the logs: %q / %q", warnings[0], responseWarn)
+			}
+		})
+	}
+}
+
+// TestPreLLMHook_EmbeddingFailureWarningKeepsGatewayErrorCategory checks that
+// a gateway-side embedding failure (no key for the model, a missing or deleted
+// embedding provider, a cancelled or unconnected request) is reported with a
+// fixed category ahead of any generic status reading, and never with its
+// message text.
+func TestPreLLMHook_EmbeddingFailureWarningKeepsGatewayErrorCategory(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      *schemas.BifrostError
+		category string
+		exact    bool // the whole warning, so no identifier follows the status
+	}{
+		{name: "no keys", err: &schemas.BifrostError{Error: &schemas.ErrorField{Message: "no keys found for provider " + embeddingFailureSentinel}}, category: "provider or key not configured"},
+		{name: "empty key pool without a declared error type", err: &schemas.BifrostError{
+			Type:       schemas.Ptr(schemas.NoKeySupportsModel),
+			StatusCode: schemas.Ptr(400),
+			Error:      &schemas.ErrorField{Message: embeddingFailureSentinel, Type: schemas.Ptr(schemas.NoKeySupportsModel)},
+		}, category: "provider or key not configured (status=400)", exact: true},
+		{name: "empty key pool", err: &schemas.BifrostError{
+			Type:       schemas.Ptr(schemas.NoKeySupportsModel),
+			StatusCode: schemas.Ptr(400),
+			Error: &schemas.ErrorField{
+				Message: "no keys found that support model: " + embeddingFailureSentinel,
+				Error:   errors.New("no keys found that support model: " + embeddingFailureSentinel),
+				Type:    schemas.Ptr(schemas.NoKeySupportsModel),
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypeCallerModelNotAvailable},
+		}, category: "provider or key not configured (status=400 type=caller_model_not_available)"},
+		{name: "no eligible key", err: &schemas.BifrostError{
+			StatusCode: schemas.Ptr(503),
+			Type:       schemas.Ptr("no_eligible_keys"),
+			Error:      &schemas.ErrorField{Type: schemas.Ptr("no_eligible_keys"), Message: "all keys filtered: " + embeddingFailureSentinel},
+		}, category: "no eligible key (status=503)", exact: true},
+		{name: "provider config missing", err: gatewayErrorFromMessage("failed to get config for provider " + embeddingFailureSentinel + ": not found"), category: "provider or key not configured"},
+		{name: "unsupported provider", err: gatewayErrorFromMessage("unsupported provider: " + embeddingFailureSentinel), category: "provider or key not configured"},
+		{name: "request queue missing", err: gatewayErrorFromMessage("request queue not found for provider " + embeddingFailureSentinel), category: "provider or key not configured"},
+		{name: "upstream connection failed", err: &schemas.BifrostError{
+			StatusCode: schemas.Ptr(502),
+			Error:      &schemas.ErrorField{Message: embeddingFailureSentinel, Type: schemas.Ptr(schemas.ProviderConnectionFailed)},
+		}, category: "connection failed (status=502 type=provider_connection_failed)"},
+		{name: "dial error without status", err: &schemas.BifrostError{Error: &schemas.ErrorField{
+			Message: embeddingFailureSentinel,
+			Error:   &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")},
+		}}, category: "connection failed"},
+		{name: "connection refused text", err: gatewayErrorFromMessage("dial tcp " + embeddingFailureSentinel + ": connect: connection refused"), category: "connection failed"},
+		{name: "keyword past the read bound", err: gatewayErrorFromMessage(strings.Repeat("x", 300) + " rate limit"), category: "upstream error"},
+		{name: "deadline", err: &schemas.BifrostError{Error: &schemas.ErrorField{Message: embeddingFailureSentinel, Error: context.DeadlineExceeded}}, category: "timeout"},
+		{name: "cancelled", err: &schemas.BifrostError{Error: &schemas.ErrorField{Message: embeddingFailureSentinel, Error: context.Canceled}}, category: "request cancelled"},
+		{name: "unknown", err: &schemas.BifrostError{Error: &schemas.ErrorField{Message: embeddingFailureSentinel}}, category: "upstream error"},
+		{name: "nil error field", err: &schemas.BifrostError{}, category: "upstream error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := newTestPlugin(t, newObservableStore())
+			logger := &capturingLogger{}
+			plugin.logger = logger
+			plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+				return nil, tc.err
+			})
+			ctx := scopedTestContext(t, "")
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: CreateBasicChatRequest("test prompt", 0.7, 50),
+			}
+			if _, sc, err := plugin.PreLLMHook(ctx, req); err != nil || sc != nil {
+				t.Fatalf("expected a fall-through miss, got short-circuit %+v err %v", sc, err)
+			}
+			want := "semantic search skipped: failed to generate embedding: " + tc.category
+			warnings, _ := logger.snapshot()
+			if len(warnings) != 1 || !strings.HasPrefix(warnings[0], want) || strings.Contains(warnings[0], embeddingFailureSentinel) {
+				t.Fatalf("expected one process warning starting with %q and no upstream text, got %q", want, warnings)
+			}
+			if tc.exact {
+				if warnings[0] != want {
+					t.Fatalf("expected the process warning %q, got %q", want, warnings[0])
+				}
+				var responseWarn string
+				for _, l := range ctx.GetPluginLogs() {
+					if l.PluginName == PluginName && l.Level == schemas.LogLevelWarn {
+						responseWarn = l.Message
+					}
+				}
+				if responseWarn != want {
+					t.Fatalf("expected the response log warning %q, got %+v", want, ctx.GetPluginLogs())
+				}
+			}
+			if !pluginLogContains(ctx.GetPluginLogs(), schemas.LogLevelWarn, want) {
+				t.Fatalf("expected a Warn response log starting with %q, got %+v", want, ctx.GetPluginLogs())
+			}
+			for _, l := range ctx.GetPluginLogs() {
+				if strings.Contains(l.Message, embeddingFailureSentinel) {
+					t.Fatalf("response log carries upstream-controlled text: %q", l.Message)
+				}
+			}
+		})
 	}
 }
 

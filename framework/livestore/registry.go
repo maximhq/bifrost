@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"gorm.io/gorm"
@@ -70,6 +71,19 @@ const (
 
 // KindGrantSet names the interned grant sets: what keys may use, stored once per content.
 const KindGrantSet Kind = "grant_set"
+
+// Settings kinds: each holds one record, under registry.SettingsID, built from the rows the
+// config store keeps the settings in. Client settings carry the MCP settings among their columns.
+const (
+	KindClientSettings     Kind = "client_settings"
+	KindFrameworkSettings  Kind = "framework_settings"
+	KindProxySettings      Kind = "proxy_settings"
+	KindAuthSettings       Kind = "auth_settings"
+	KindComplexitySettings Kind = "complexity_settings"
+)
+
+// SettingsID is the ID of the one record each settings kind holds.
+const SettingsID = registry.SettingsID
 
 // Collections holds the typed collection of each config store table the live store loads. New
 // registers every one of them, so a reader takes them from Store.Collections. The record types and
@@ -157,10 +171,24 @@ type Views struct {
 	ProviderKeyLists *Table[string, *[]schemas.Key]
 }
 
-// New returns a store with a collection registered for each config store table and the views
-// derived from them. It loads nothing: LoadAll fills the collections from the database, or
-// LoadRecords from config.json when there is none, and the views follow every publish, the load
-// included. A build that adds collections registers them on the returned store before either runs.
+// Singletons holds the typed singleton of each settings kind. New registers every one of them, so a
+// reader takes them from Store.Singletons.
+type Singletons struct {
+	// ClientSettings holds the MCP settings too. A running gateway always has a record: boot loads one,
+	// nothing deletes it, and a re-read that finds no row keeps it. A component that reads it refuses a
+	// store without one when it is built (ErrNoClientSettings), so its reads need no nil check.
+	ClientSettings     *Singleton[configstore.ClientConfig]
+	FrameworkSettings  *Singleton[tables.TableFrameworkConfig]
+	ProxySettings      *Singleton[tables.GlobalProxyConfig]
+	AuthSettings       *Singleton[configstore.AuthConfig]
+	ComplexitySettings *Singleton[configstore.ComplexityAnalyzerConfig]
+}
+
+// New returns a store with a collection registered for each config store table, a singleton for each
+// settings kind and the views derived from them. It loads nothing: LoadAll fills the collections and
+// singletons from the database, or LoadRecords from config.json when there is none, and the views
+// follow every publish, the load included. A build that adds kinds registers them on the returned
+// store before either runs.
 func New(opts ...StoreOption) (*Store, error) {
 	var o storeOptions
 	for _, opt := range opts {
@@ -173,6 +201,9 @@ func New(opts ...StoreOption) (*Store, error) {
 		return nil, err
 	}
 	s.Collections = cols
+	if s.Singletons, err = registerSingletons(s); err != nil {
+		return nil, err
+	}
 	lists := newTable[string, *[]schemas.Key](providerKeyListsTable, tableOptions{})
 	if err := s.addTable(providerKeyListsTable, lists, KindProvider); err != nil {
 		return nil, err
@@ -369,6 +400,38 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// SettingsLoader returns the loader of a settings kind, its one record read by read under SettingsID.
+func SettingsLoader[T any](read registry.SettingsRead[T]) Loader[T] {
+	return Loader[T]{
+		ID:   registry.SettingsRecordID[T],
+		Page: registry.SettingsPage(read),
+		ByID: registry.SettingsByID(read),
+	}
+}
+
+// registerSingletons registers the settings kinds on s, each read by the config store's read of its
+// rows. A read never writes a row, so a kind with nothing stored has no value.
+func registerSingletons(s *Store) (*Singletons, error) {
+	v := &Singletons{}
+	var err error
+	if v.ClientSettings, err = s.RegisterSingleton(KindClientSettings, SettingsLoader(registry.ReadClientSettings)); err != nil {
+		return nil, err
+	}
+	if v.FrameworkSettings, err = s.RegisterSingleton(KindFrameworkSettings, SettingsLoader(registry.ReadFrameworkSettings)); err != nil {
+		return nil, err
+	}
+	if v.ProxySettings, err = s.RegisterSingleton(KindProxySettings, SettingsLoader(registry.ReadProxySettings)); err != nil {
+		return nil, err
+	}
+	if v.AuthSettings, err = s.RegisterSingleton(KindAuthSettings, SettingsLoader(registry.ReadAuthSettings)); err != nil {
+		return nil, err
+	}
+	if v.ComplexitySettings, err = s.RegisterSingleton(KindComplexitySettings, SettingsLoader(registry.ReadComplexitySettings)); err != nil {
+		return nil, err
+	}
+	return v, nil
 }
 
 // rebuildProviderKeyLists is the ProviderKeys subscriber behind Views.ProviderKeyLists. For every

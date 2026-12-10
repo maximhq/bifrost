@@ -114,6 +114,10 @@ func NewTestRules(ctx context.Context, dir string, logger schemas.Logger) (*Test
 	if err != nil {
 		return nil, err
 	}
+	if err := cs.UpdateClientConfig(ctx, &configstore.ClientConfig{RoutingChainMaxDepth: DefaultChainMaxDepth}); err != nil {
+		cs.Close(ctx)
+		return nil, err
+	}
 	live, err := livestore.New()
 	if err != nil {
 		cs.Close(ctx)
@@ -250,13 +254,13 @@ func newTestRuleStore(t testing.TB) (*TestRules, error) {
 
 // newTestEngine builds a rule store and an engine over it, returning both so tests can add
 // rules and then evaluate them. The rule store is closed when t ends.
-func newTestEngine(t testing.TB, chainMaxDepth int) (*TestRules, *Engine, error) {
+func newTestEngine(t testing.TB) (*TestRules, *Engine, error) {
 	t.Helper()
 	rules, err := newTestRuleStore(t)
 	if err != nil {
 		return nil, nil, err
 	}
-	engine, err := NewEngine(rules.Store, NewMockGovernanceStore(), NewMockLogger(), &chainMaxDepth)
+	engine, err := NewEngine(rules.Store, NewMockGovernanceStore(), NewMockLogger())
 	if err != nil {
 		return nil, nil, err
 	}

@@ -2,6 +2,7 @@ package semanticcache
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -676,6 +677,29 @@ func TestPreLLMHookSkipsCacheForPrewarm(t *testing.T) {
 		requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
 		if state := plugin.getCacheState(requestID); state != nil {
 			t.Errorf("%s: prewarm must skip caching, got state with ParamsHash=%q", req.RequestType, state.ParamsHash)
+		}
+	}
+}
+
+// A safeguard classifier call judges one tool call, and its prompts differ only
+// in a short transcript, so a cached verdict would be replayed for a different call.
+func TestPreLLMHookSkipsCacheForSafeguardClassifier(t *testing.T) {
+	plugin := &Plugin{
+		config: getDefaultTestConfig(),
+		logger: bifrost.NewDefaultLogger(schemas.LogLevelError),
+		store:  newDirectFastPathStore(),
+	}
+	for _, stage := range []int{1, 2} {
+		chatReq := CreateBasicChatRequest("Review this tool call", 0, 64)
+		chatReq.SafeguardStage = stage
+		req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: chatReq}
+		ctx := CreateContextWithCacheKeyAndType(t, fmt.Sprintf("safeguard-stage-%d", stage), CacheTypeDirect)
+		if _, shortCircuit, err := plugin.PreLLMHook(ctx, req); err != nil || shortCircuit != nil {
+			t.Fatalf("stage %d: PreLLMHook shortCircuit=%v err=%v", stage, shortCircuit, err)
+		}
+		requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+		if state := plugin.getCacheState(requestID); state != nil {
+			t.Errorf("stage %d: classifier call must skip caching, got state with ParamsHash=%q", stage, state.ParamsHash)
 		}
 	}
 }

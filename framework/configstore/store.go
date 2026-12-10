@@ -328,9 +328,9 @@ type ConfigStore interface {
 
 	// MCP config CRUD
 	GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, error)
-	GetMCPClientConfigs(ctx context.Context) ([]*schemas.MCPClientConfig, error)
+	// GetMCPClients reads every MCP client row, in the order the clients were created.
+	GetMCPClients(ctx context.Context) ([]tables.TableMCPClient, error)
 	GetMCPClientByID(ctx context.Context, id string) (*tables.TableMCPClient, error)
-	GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error)
 	GetMCPClientByName(ctx context.Context, name string) (*tables.TableMCPClient, error)
 	// MCPEndpointSlugTaken reports whether a Virtual MCP or MCP client already
 	// serves /mcp/<slug>.
@@ -339,7 +339,9 @@ type ConfigStore interface {
 	UpdateMCPClientOAuthConfigID(ctx context.Context, clientID string, oauthConfigID *string) error
 	ClearMCPClientPendingVerification(ctx context.Context, clientID string) error
 	GetMCPClientsPaginated(ctx context.Context, params MCPClientsQueryParams) ([]tables.TableMCPClient, int64, error)
-	CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig) error
+	// CreateMCPClientConfig inserts the client's row with discovery, what verifying it found,
+	// stored on the same row; nil stores none.
+	CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) error
 	UpdateMCPClientConfig(ctx context.Context, id string, clientConfig *tables.TableMCPClient) error
 	// UpdateMCPClientConfigHash writes only config_hash, and only while it still equals oldHash.
 	UpdateMCPClientConfigHash(ctx context.Context, clientID, oldHash, newHash string) (bool, error)
@@ -429,7 +431,9 @@ type ConfigStore interface {
 	UpdateVirtualKey(ctx context.Context, virtualKey *tables.TableVirtualKey, tx ...*gorm.DB) error
 	DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) error
 	ReplaceVirtualKeyAgentGrants(ctx context.Context, virtualKeyID string, agentNames []string, tx ...*gorm.DB) error
-	ReplaceVirtualKeyRelayGrants(ctx context.Context, virtualKeyID string, endpointNames []string, tx ...*gorm.DB) error
+	ReplaceVirtualKeyRelayGrants(ctx context.Context, virtualKeyID string, grants []tables.TableVirtualKeyRelayGrant, tx ...*gorm.DB) error
+	GetRelayRouteIDs(ctx context.Context, names []string) (map[string][]string, error)
+	RegisterRelayGrantTable(table RelayGrantTable)
 
 	// Relay CRUD.
 	ListRelays(ctx context.Context) ([]*schemas.RelayConfig, error)
@@ -452,8 +456,10 @@ type ConfigStore interface {
 	// Agent Gateway push relay persistence, mirroring agent.PushStore for the
 	// same wrapper-forwarding reason as the registration CRUD above.
 	SaveAgentPushConfig(ctx context.Context, config *schemas.AgentPushConfig) error
+	PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error)
 	BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error
 	GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
+	GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error)
 	GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*schemas.AgentPushConfig, error)
 	ListAgentPushConfigs(ctx context.Context, agentName, taskID string) ([]schemas.AgentPushConfig, error)
 	ListAgentPushConfigsPaginated(ctx context.Context, query schemas.AgentPushConfigQuery) ([]schemas.AgentPushConfig, int64, error)
@@ -648,6 +654,7 @@ type ConfigStore interface {
 	// Datasheet overrides: user edits re-applied on top of every datasheet sync
 	GetDatasheetOverrides(ctx context.Context) ([]tables.TableDatasheetOverride, error)
 	GetDatasheetOverrideByID(ctx context.Context, id string) (*tables.TableDatasheetOverride, error)
+	GetDatasheetOverrideByTarget(ctx context.Context, provider, model, mode string, tx ...*gorm.DB) (*tables.TableDatasheetOverride, error)
 	UpsertDatasheetOverride(ctx context.Context, override *tables.TableDatasheetOverride, tx ...*gorm.DB) error
 	DeleteDatasheetOverride(ctx context.Context, id string, tx ...*gorm.DB) error
 
@@ -828,6 +835,9 @@ type ConfigStore interface {
 	// RecordOAuthFlowIssuer writes only a flow's expected issuer, while the flow is still pending with
 	// state; it reports whether the row matched.
 	RecordOAuthFlowIssuer(ctx context.Context, id, state, issuer string, issParameterSupported bool) (bool, error)
+	// RecordOAuthFlowBrowserBinding writes only the hash that ties a per-user flow to the browser
+	// that started it, while the flow is still pending with state; it reports whether the row matched.
+	RecordOAuthFlowBrowserBinding(ctx context.Context, id, state, bindingHash string) (bool, error)
 
 	// Per-user OAuth token CRUD. These operate on the same TableMCPOauthToken /
 	// oauth_tokens rows as the shared-token methods above, scoped to
@@ -1013,7 +1023,6 @@ type ConfigStore interface {
 	GetMCPPerUserDiscoverySummaries(ctx context.Context, bindings []MCPPerUserDiscoveryBinding) (map[MCPPerUserDiscoveryBinding]tables.TableMCPPerUserDiscovery, error)
 	UpsertMCPPerUserDiscovery(ctx context.Context, discovery *tables.TableMCPPerUserDiscovery) error
 	DeleteMCPPerUserDiscovery(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error
-	DeleteMCPPerUserDiscoveriesByClient(ctx context.Context, mcpClientID string) error
 
 	// Per-user-headers submission flow CRUD. Mirrors the OAuth user-session
 	// surface — the resolver creates a pending flow row when the inline-401
@@ -1075,9 +1084,6 @@ type ConfigStore interface {
 	// re-evaluates every VK that holds a credential for the changed MCP.
 	ReconcileOauthAfterMCPChange(ctx context.Context, mcpClientID string) error
 	ReconcileMCPHeadersAfterMCPChange(ctx context.Context, mcpClientID string) error
-
-	// Not found retry wrapper
-	RetryOnNotFound(ctx context.Context, fn func(ctx context.Context) (any, error), maxRetries int, retryDelay time.Duration) (any, error)
 
 	// Prompt Repository - Folders
 	GetFolders(ctx context.Context) ([]tables.TableFolder, error)

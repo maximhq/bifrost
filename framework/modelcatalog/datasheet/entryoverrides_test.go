@@ -241,8 +241,8 @@ func TestEntryOverride_IDlessTargetsWithSlashesStayDistinct(t *testing.T) {
 	})
 	assert.Equal(t, 5.0, *s.Get("team/model", "acme", schemas.ChatCompletionRequest).InputCostPerToken)
 	assert.Equal(t, 6.0, *s.Get("model", "acme/team", schemas.ChatCompletionRequest).InputCostPerToken, "the second target is not dropped as a duplicate")
-	a := s.FindEntryOverride("acme", "team/model", "chat")
-	b := s.FindEntryOverride("acme/team", "model", "chat")
+	a := s.findEntryOverride("acme", "team/model", "chat")
+	b := s.findEntryOverride("acme/team", "model", "chat")
 	require.NotNil(t, a)
 	require.NotNil(t, b)
 	assert.NotEqual(t, a.ID, b.ID)
@@ -266,7 +266,7 @@ func TestEntryOverride_OneOverridePerTarget(t *testing.T) {
 	require.Len(t, entries[0].Overrides, 1, "duplicates of a target are dropped")
 	assert.Equal(t, "first", entries[0].Overrides[0].ID)
 
-	found := s.FindEntryOverride("openai", "GPT-4o", "chat")
+	found := s.findEntryOverride("openai", "GPT-4o", "chat")
 	require.NotNil(t, found, "a target lookup ignores case")
 	assert.Equal(t, "first", found.ID)
 
@@ -332,7 +332,7 @@ func TestEntryOverride_BedrockAndMantleStayDistinct(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, mantle, "the bedrock_mantle override is not dropped as a duplicate")
 			assert.Equal(t, 200, *mantle.MaxOutputTokens)
-			b, m := s.FindEntryOverride("bedrock", "m", "chat"), s.FindEntryOverride("bedrock_mantle", "m", "chat")
+			b, m := s.findEntryOverride("bedrock", "m", "chat"), s.findEntryOverride("bedrock_mantle", "m", "chat")
 			require.NotNil(t, b)
 			require.NotNil(t, m)
 			assert.NotEqual(t, b.ID, m.ID)
@@ -373,7 +373,7 @@ func TestEntryOverride_PricingPatchesMustNotCollideAfterFolding(t *testing.T) {
 		{ID: "b", Provider: "bedrock_mantle", Model: "m", Mode: "chat", PricingPatch: json.RawMessage(`{"input_cost_per_token": 6}`)},
 	})
 	assert.Equal(t, 5.0, *s.Get("m", schemas.Bedrock, schemas.ChatCompletionRequest).InputCostPerToken, "a stored collision keeps the first override")
-	assert.Nil(t, s.FindEntryOverride("bedrock_mantle", "m", "chat"), "the colliding override is skipped")
+	assert.Nil(t, s.findEntryOverride("bedrock_mantle", "m", "chat"), "the colliding override is skipped")
 }
 
 // The detail view reads params for the provider asked about, not the provider
@@ -394,7 +394,7 @@ func TestGetDatasheetEntry_ParamsUseRequestedProvider(t *testing.T) {
 
 // A mixed-case provider alias in the listing filter folds like the override's
 // provider does, so it finds the canonical row, and the detail lookup through
-// that filter resolves the same target as FindEntryOverride.
+// that filter resolves the same target as findEntryOverride.
 func TestEntryOverride_ListProviderFilterFoldsMixedCaseAlias(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
@@ -498,10 +498,10 @@ func TestEntryOverride_DeleteRestoresUpstream(t *testing.T) {
 	})
 	assert.Contains(t, s.DeprecatedDatasheetModelsForProvider(schemas.OpenAI), "gpt-4o")
 
-	found := s.FindEntryOverride("openai", "gpt-4o", "chat")
+	found := s.findEntryOverride("openai", "gpt-4o", "chat")
 	require.NotNil(t, found)
 	assert.Equal(t, edit.ID, found.ID)
-	assert.Nil(t, s.FindEntryOverride("openai", "gpt-4o", "responses"))
+	assert.Nil(t, s.findEntryOverride("openai", "gpt-4o", "responses"))
 
 	s.DeleteEntryOverride(ctx, edit.ID)
 	s.DeleteEntryOverride(ctx, custom.ID)
@@ -532,13 +532,13 @@ func TestEntryOverride_ModeWideAndModeSpecificPrecedence(t *testing.T) {
 
 	// Applying mode-wide first must not detach an override from its saved row:
 	// the editor resets and deletes by the ID it gets back here.
-	require.NotNil(t, s.FindEntryOverride("openai", "m", "chat"))
-	assert.Equal(t, "chat", s.FindEntryOverride("openai", "m", "chat").ID)
-	assert.Equal(t, "all", s.FindEntryOverride("openai", "m", "").ID)
+	require.NotNil(t, s.findEntryOverride("openai", "m", "chat"))
+	assert.Equal(t, "chat", s.findEntryOverride("openai", "m", "chat").ID)
+	assert.Equal(t, "all", s.findEntryOverride("openai", "m", "").ID)
 	s.DeleteEntryOverride(context.Background(), "chat")
-	assert.Nil(t, s.FindEntryOverride("openai", "m", "chat"))
-	require.NotNil(t, s.FindEntryOverride("openai", "m", ""))
-	assert.Equal(t, "all", s.FindEntryOverride("openai", "m", "").ID)
+	assert.Nil(t, s.findEntryOverride("openai", "m", "chat"))
+	require.NotNil(t, s.findEntryOverride("openai", "m", ""))
+	assert.Equal(t, "all", s.findEntryOverride("openai", "m", "").ID)
 }
 
 // Concurrent saves for different targets all stay applied in memory.
@@ -560,7 +560,7 @@ func TestEntryOverride_ConcurrentUpsertsKeepEveryOverride(t *testing.T) {
 		}
 		wg.Wait()
 		for i := 0; i < n; i++ {
-			require.NotNil(t, s.FindEntryOverride("openai", fmt.Sprintf("m%d", i), "chat"), "round %d lost override o%d", round, i)
+			require.NotNil(t, s.findEntryOverride("openai", fmt.Sprintf("m%d", i), "chat"), "round %d lost override o%d", round, i)
 		}
 	}
 }
@@ -1096,10 +1096,24 @@ func TestListDatasheetEntries_DoesNotCopyThePricingTable(t *testing.T) {
 		assert.Empty(t, e.DriftedFields, "%s/%s %s", e.Provider, e.Model, e.Mode)
 	}
 
-	perCall := bytesPerCall(10, func() { s.ListDatasheetEntries(DatasheetEntryQuery{Search: "target"}) })
-	// One copy of the 2,010 rows alone would be about 2.6 MB.
-	if perCall > 1<<20 {
-		t.Fatalf("a listing of 10 rows out of 2,010 allocates %d KB per call, want at most 1 MB", perCall>>10)
+	// The ceiling is on growth, not on the total: under -race sync.Pool drops a quarter of its
+	// Puts, so the JSON decoder pool behind each matched row's patch re-allocates a fixed ~10 MB per
+	// call whatever the table size. A listing that copied the table grows with it; walking the key
+	// index barely does.
+	listingBytes := func(noiseRows int) uint64 {
+		big := testStore(t, nil)
+		big.SetPricingRowsForTest(capabilityRows(noiseRows, targetRows("target", 5)...))
+		big.SetEntryOverrides(ctx, modeWideOverrides("target", 5))
+		return bytesPerCall(50, func() { big.ListDatasheetEntries(DatasheetEntryQuery{Search: "target"}) })
+	}
+	small, large := listingBytes(2000), listingBytes(20000)
+	var growth uint64
+	if large > small {
+		growth = large - small
+	}
+	// One copy of the 18,000 extra rows alone would be about 23 MB.
+	if growth > 4<<20 {
+		t.Fatalf("growing the table from 2,010 to 20,010 rows grows a 10-row listing by %d KB per call (%d KB -> %d KB), want at most 4 MB", growth>>10, small>>10, large>>10)
 	}
 }
 
@@ -1137,4 +1151,18 @@ func BenchmarkApplyPricingEntryOverrides(b *testing.B) {
 		s.applyPricingEntryOverridesUnsafe()
 		s.mu.Unlock()
 	}
+}
+
+// findEntryOverride returns the override memory holds for a target, matched ignoring case.
+func (s *Store) findEntryOverride(provider, model, mode string) *configstoreTables.TableDatasheetOverride {
+	s.entryOverridesMu.RLock()
+	defer s.entryOverridesMu.RUnlock()
+	target := entryOverrideTarget(provider, model, mode)
+	for _, o := range s.entryOverrides.load() {
+		if entryOverrideTarget(o.Provider, o.Model, o.Mode) == target {
+			row := o.Row
+			return &row
+		}
+	}
+	return nil
 }

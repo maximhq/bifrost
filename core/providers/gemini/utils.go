@@ -7,12 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/http"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unsafe"
 
 	"github.com/bytedance/sonic"
@@ -1163,6 +1161,24 @@ func geminiResponsesStatus(stopReason string) (*string, *schemas.ResponsesRespon
 		return schemas.Ptr(schemas.ResponsesResponseStatusIncomplete), nil
 	}
 	return &status, details
+}
+
+// geminiToolTurnStopReason converts finishReason, reporting tool_calls for a turn that hands
+// the caller a tool call. Gemini has no tool finish reason and ends such a turn with STOP, as
+// the chat conversion also handles. Only a clean STOP qualifies: error reasons such as
+// MALFORMED_FUNCTION_CALL also convert to "stop" but can leave a half-streamed call in output.
+// Gemini's only tool_search_call is the caller's client tool_search.
+func geminiToolTurnStopReason(finishReason FinishReason, output []schemas.ResponsesMessage) string {
+	stopReason := ConvertGeminiFinishReasonToBifrost(finishReason)
+	if finishReason != FinishReasonStop {
+		return stopReason
+	}
+	for i := range output {
+		if t := output[i].Type; t != nil && (*t == schemas.ResponsesMessageTypeFunctionCall || *t == schemas.ResponsesMessageTypeToolSearchCall) {
+			return string(schemas.BifrostFinishReasonToolCalls)
+		}
+	}
+	return stopReason
 }
 
 // promptBlockError returns the Responses error for a prompt Gemini refused before generating
@@ -3561,38 +3577,16 @@ func encodeBytesToBase64String(bytes []byte) string {
 	return base64str
 }
 
-// downloadImageFromURL downloads an image from a URL and returns the base64-encoded string
+// downloadImageFromURL downloads an image from a URL and returns the base64-encoded string.
+// It goes through the shared resource fetcher, so the download uses the serving
+// provider's proxy, accepts http/https only, connects to public addresses only and
+// is bounded in size and time like every other remote resource Bifrost fetches.
 func downloadImageFromURL(ctx context.Context, imageURL string) (string, error) {
-	client := fasthttp.Client{
-		ReadTimeout: time.Second * 30,
-	}
-	req := fasthttp.AcquireRequest()
-	resp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseRequest(req)
-	defer fasthttp.ReleaseResponse(resp)
-
-	req.SetRequestURI(imageURL)
-	req.Header.SetMethod(http.MethodGet)
-
-	_, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, &client, req, resp)
-	defer wait()
-	if bifrostErr != nil {
-		return "", fmt.Errorf("failed to download image: %v", bifrostErr)
-	}
-
-	if resp.StatusCode() != fasthttp.StatusOK {
-		return "", fmt.Errorf("failed to download image: status=%d", resp.StatusCode())
-	}
-
-	body, err := providerUtils.CheckAndDecodeBody(resp)
+	_, encoded, err := providerUtils.FetchAndEncodeURL(ctx, imageURL)
 	if err != nil {
-		return "", fmt.Errorf("failed to read image data: %w", err)
+		return "", fmt.Errorf("failed to download image: %w", err)
 	}
-
-	// Copy the body to avoid use-after-free
-	imageCopy := append([]byte(nil), body...)
-
-	return encodeBytesToBase64String(imageCopy), nil
+	return encoded, nil
 }
 
 // tokenToBytes converts a token string to its UTF-8 byte representation as []int
@@ -3643,6 +3637,7 @@ func ConvertGeminiLogprobsResultToBifrost(result *LogprobsResult) *schemas.Bifro
 // application/pdf, which sent a lie upstream for non-PDF content; filedata_mime_test.go pins that
 // bug shut. Reading an extension the caller already wrote is not the same as inventing a type, so
 // an extensionless URI - notably the Files API form https://.../v1beta/files/abc - still yields "".
+// The one exception is a YouTube URL, which Gemini only reads as a video: it yields video/mp4.
 //
 // The table is explicit rather than mime.TypeByExtension because that consults the host's
 // /etc/mime.types and appends charset parameters, making the wire format depend on the machine
@@ -3680,19 +3675,54 @@ func mimeTypeFromURI(uri string) string {
 	}
 	// Strip query and fragment first: "report.pdf?sig=abc" must still resolve, and a "." inside a
 	// query value must not be mistaken for the extension.
-	if i := strings.IndexAny(uri, "?#"); i >= 0 {
-		uri = uri[:i]
+	name := uri
+	if i := strings.IndexAny(name, "?#"); i >= 0 {
+		name = name[:i]
 	}
 	// Only the LAST path segment can carry the extension. Without this, a versioned directory such
 	// as "/v1.2/files/abc" would look like an ".2/files/abc" extension.
-	if i := strings.LastIndex(uri, "/"); i >= 0 {
-		uri = uri[i+1:]
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
 	}
-	dot := strings.LastIndex(uri, ".")
-	if dot < 0 {
+	if dot := strings.LastIndex(name, "."); dot >= 0 {
+		if mimeType, ok := uriExtensionMIMETypes[strings.ToLower(name[dot:])]; ok {
+			return mimeType
+		}
+	}
+	if IsYouTubeHost(uriHost(uri)) {
+		return "video/mp4"
+	}
+	return ""
+}
+
+// uriHost returns an absolute URI's host without allocating: the authority after "://", minus any
+// userinfo and port. It returns "" when the URI has no scheme.
+func uriHost(uri string) string {
+	scheme, rest, ok := strings.Cut(uri, "://")
+	if !ok || scheme == "" || strings.ContainsAny(scheme, "/?#") {
 		return ""
 	}
-	return uriExtensionMIMETypes[strings.ToLower(uri[dot:])]
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	if i := strings.LastIndexByte(rest, '@'); i >= 0 {
+		rest = rest[i+1:]
+	}
+	if i := strings.LastIndexByte(rest, ':'); i >= 0 && !strings.HasSuffix(rest, "]") {
+		rest = rest[:i]
+	}
+	return rest
+}
+
+// youTubeHosts are the hosts whose video URLs Gemini and Vertex read themselves from a fileUri.
+var youTubeHosts = map[string]bool{"youtube.com": true, "www.youtube.com": true, "m.youtube.com": true, "youtu.be": true}
+
+// IsYouTubeHost reports whether host is a YouTube host, compared case-insensitively.
+func IsYouTubeHost(host string) bool {
+	if len(host) > len("www.youtube.com") { // the longest entry; skips lowercasing and hashing other hosts
+		return false
+	}
+	return youTubeHosts[strings.ToLower(host)]
 }
 
 // schemaNeedsGeminiNormalization reports whether a raw JSON Schema contains any
