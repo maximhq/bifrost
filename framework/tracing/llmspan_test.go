@@ -1241,6 +1241,37 @@ func TestResponsesReasoningPrefersSummaryOverContentBlocks(t *testing.T) {
 	}
 }
 
+// Several reasoning_text blocks are joined with "\n", as the chat bridge in
+// core/schemas/mux.go and joinReasoningBlocks do, so the trace reads like what
+// the client sees. Empty blocks add no separator.
+func TestResponsesReasoningJoinsContentBlocksWithNewline(t *testing.T) {
+	block := func(text string) schemas.ResponsesMessageContentBlock {
+		return schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr(text)}
+	}
+	tests := []struct {
+		name   string
+		blocks []schemas.ResponsesMessageContentBlock
+		want   string
+	}{
+		{"one block", []schemas.ResponsesMessageContentBlock{block("not prime.")}, "not prime."},
+		{"two blocks", []schemas.ResponsesMessageContentBlock{block("not prime."), block("Next, 223.")}, "not prime.\nNext, 223."},
+		{"empty block skipped", []schemas.ResponsesMessageContentBlock{block("not prime."), block(""), block("Next, 223.")}, "not prime.\nNext, 223."},
+		{"no blocks", nil, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := extractResponsesReasoningItem(&schemas.ResponsesMessage{
+				Type:               schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				Content:            &schemas.ResponsesMessageContent{ContentBlocks: tt.blocks},
+				ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}},
+			})
+			if got != tt.want {
+				t.Fatalf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // responsesReasoningBenchResponse is a Responses output with one reasoning item
 // and one answer message. withSummary sets the reasoning summary as OpenAI
 // does; without it the thinking is only in reasoning_text content blocks, as
@@ -1261,8 +1292,8 @@ func responsesReasoningBenchResponse(withSummary bool) *schemas.BifrostResponse 
 				Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
 				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
 				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
-					{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("221 factors as 13 times 17, ")},
-					{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("so it is not prime.")},
+					{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("221 factors as 13 times 17.")},
+					{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("So it is not prime.")},
 				}},
 				ResponsesReasoning: reasoning,
 			},
