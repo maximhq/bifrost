@@ -318,6 +318,46 @@ func TestRecomputeTraceRollupListsTraceBeforeItsRoot(t *testing.T) {
 	assert.Equal(t, created.UTC(), trace.CreatedAt.UTC(), "the first time the trace was seen is kept")
 }
 
+// TestRecomputeTraceRollupCompletesALangfuseTraceFromItsObservations pins the Langfuse trace
+// container: trace-create stores a root span with the trace's own id and no end time, so the trace
+// ends when every observation under it has ended. An ordinary root with no end time stays open.
+func TestRecomputeTraceRollupCompletesALangfuseTraceFromItsObservations(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	start := time.Now().UTC().Truncate(time.Millisecond)
+	end := start.Add(1100 * time.Millisecond)
+	container := &TraceSpan{ProjectID: "p1", TraceID: "tr-1", SpanID: "tr-1", Name: "chat-app", Kind: TraceSpanKindTask, Source: TraceSourceLangfuse, StartTime: start}
+
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{container,
+		{ProjectID: "p1", TraceID: "tr-1", SpanID: "gen-1", ParentSpanIDsParsed: []string{"tr-1"}, Kind: TraceSpanKindLLM, Source: TraceSourceLangfuse, StartTime: start.Add(100 * time.Millisecond)},
+	}))
+	trace, err := store.RecomputeTraceRollup(ctx, "p1", "tr-1")
+	require.NoError(t, err)
+	assert.True(t, trace.InProgress, "an observation is still running")
+	assert.Nil(t, trace.EndTime)
+
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "tr-1", SpanID: "gen-1", ParentSpanIDsParsed: []string{"tr-1"}, Kind: TraceSpanKindLLM, Source: TraceSourceLangfuse, StartTime: start.Add(100 * time.Millisecond), EndTime: &end},
+	}))
+	trace, err = store.RecomputeTraceRollup(ctx, "p1", "tr-1")
+	require.NoError(t, err)
+	assert.False(t, trace.InProgress, "every observation has ended")
+	require.NotNil(t, trace.EndTime)
+	assert.True(t, end.Equal(*trace.EndTime))
+	require.NotNil(t, trace.DurationMs)
+	assert.InDelta(t, 1100, *trace.DurationMs, 1)
+	assert.Equal(t, "tr-1", trace.RootSpanID)
+
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "t2", SpanID: "root", Kind: TraceSpanKindAgent, Source: TraceSourceOTel, StartTime: start},
+		{ProjectID: "p1", TraceID: "t2", SpanID: "child", ParentSpanIDsParsed: []string{"root"}, Kind: TraceSpanKindLLM, Source: TraceSourceOTel, StartTime: start, EndTime: &end},
+	}))
+	trace, err = store.RecomputeTraceRollup(ctx, "p1", "t2")
+	require.NoError(t, err)
+	assert.True(t, trace.InProgress, "a root span that has not ended keeps its trace open")
+	assert.Nil(t, trace.EndTime)
+}
+
 // TestMarkTracesDirtyAndListDirty pins the recompute queue: a fold, link or score marks its trace,
 // and the delayed pass finds exactly the marked traces.
 func TestMarkTracesDirtyAndListDirty(t *testing.T) {
@@ -1196,6 +1236,48 @@ func TestClearingALinkDropsItsExpiryMark(t *testing.T) {
 	assert.Empty(t, found[0].LinkMethod)
 	assert.Nil(t, found[0].LinkSnapshotParsed)
 	assert.False(t, found[0].LinkedLogExpired)
+}
+
+// A score sent again under another trace moves to that trace, and the trace it left is queued for
+// a rollup, so its stored score aggregate does not keep counting it.
+func TestUpsertTraceScoresQueuesTheTraceAScoreLeaves(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "s", ProjectID: "p1", TraceID: "a", Name: "accuracy", Value: new(1.0), Source: "api"}}))
+	dirty, err := store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Empty(t, dirty, "a new score queues nothing itself")
+
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "s", ProjectID: "p1", TraceID: "b", Name: "accuracy", Value: new(0.5), Source: "api"}}))
+	dirty, err = store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, dirty, 1)
+	assert.Equal(t, TraceKey{ProjectID: "p1", TraceID: "a"}, dirty[0].TraceKey)
+	scores, err := store.ListTraceScores(ctx, "p1", "a")
+	require.NoError(t, err)
+	assert.Empty(t, scores)
+}
+
+// A score that moves is written together with the mark on the trace it left: when the mark cannot
+// be written the move is undone, so the retry still finds the score under the trace it left.
+func TestUpsertTraceScoresMovesAScoreOnlyWithTheMarkOfTheTraceItLeft(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "s", ProjectID: "p1", TraceID: "a", Name: "accuracy", Value: new(1.0), Source: "api"}}))
+	require.NoError(t, store.db.Migrator().DropTable(&TraceDirtyMark{}))
+
+	moved := []*TraceScore{{ID: "s", ProjectID: "p1", TraceID: "b", Name: "accuracy", Value: new(0.5), Source: "api"}}
+	require.Error(t, store.UpsertTraceScores(ctx, moved))
+	scores, err := store.ListTraceScores(ctx, "p1", "a")
+	require.NoError(t, err)
+	assert.Len(t, scores, 1, "the failed write left the score where it was")
+
+	require.NoError(t, store.db.Migrator().CreateTable(&TraceDirtyMark{}))
+	require.NoError(t, store.UpsertTraceScores(ctx, moved))
+	dirty, err := store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, dirty, 1)
+	assert.Equal(t, TraceKey{ProjectID: "p1", TraceID: "a"}, dirty[0].TraceKey)
 }
 
 // An estimated cost is a fallback: it is written only where the span has no cost. A span whose SDK

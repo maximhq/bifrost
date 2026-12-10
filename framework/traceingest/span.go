@@ -20,13 +20,22 @@ import (
 //
 // Every vendor attribute with no field of its own is kept in Attributes, so nothing an SDK sent is
 // dropped by the mapping.
+//
+// IsMerge marks a partial update of a span whose base row is sent separately. Upsert marks a
+// complete row that is laid over the stored span instead of replacing it, such as a Langfuse
+// trace-create, which the SDKs send again to update a trace. DefaultStartTime is the start used
+// only when no part sets StartTime (an event's own time). CompletionStartTime is when the first
+// token arrived; time to first token is computed from it after the parts fold, since it can come in
+// a later update than the start.
 type SpanPart struct {
-	TraceID       string   `json:"trace_id"`
-	SpanID        string   `json:"span_id"`
-	ParentSpanIDs []string `json:"parent_span_ids,omitempty"`
-	RowID         string   `json:"row_id,omitempty"`
-	// IsMerge marks a partial update of a span whose base row is sent separately.
-	IsMerge bool `json:"is_merge,omitempty"`
+	TraceID             string     `json:"trace_id"`
+	SpanID              string     `json:"span_id"`
+	ParentSpanIDs       []string   `json:"parent_span_ids,omitempty"`
+	RowID               string     `json:"row_id,omitempty"`
+	IsMerge             bool       `json:"is_merge,omitempty"`              // a partial update of a span sent whole elsewhere
+	Upsert              bool       `json:"upsert,omitempty"`                // a complete row laid over the stored span
+	DefaultStartTime    *time.Time `json:"default_start_time,omitempty"`    // the start when no part sets StartTime
+	CompletionStartTime *time.Time `json:"completion_start_time,omitempty"` // when the first token arrived
 
 	Name      string     `json:"name,omitempty"`
 	Kind      string     `json:"kind,omitempty"`
@@ -61,13 +70,11 @@ type SpanPart struct {
 	DatasetID          string `json:"dataset_id,omitempty"`
 	ProviderResponseID string `json:"provider_response_id,omitempty"`
 
-	// Scores and Comments sent on the span row. They become rows of their own.
-	Scores   map[string]float64 `json:"scores,omitempty"`
-	Comments []string           `json:"comments,omitempty"`
+	Scores   map[string]float64 `json:"scores,omitempty"`   // sent on the span row; they become rows of their own
+	Comments []string           `json:"comments,omitempty"` // as Scores
 
-	// ReceivedAt and ID are set from the stored part, not from the payload.
-	ReceivedAt time.Time `json:"-"`
-	ID         string    `json:"-"`
+	ReceivedAt time.Time `json:"-"` // set from the stored part, not from the payload
+	ID         string    `json:"-"` // as ReceivedAt
 
 	contentAttributes []string // keys of Attributes that hold content, removed when content is hidden
 	eventsKey         string   // key of Attributes the span events are stored under; empty means "events"

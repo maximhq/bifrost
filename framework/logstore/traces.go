@@ -212,7 +212,8 @@ func (s *TraceSpan) AfterFind(_ *gorm.DB) error {
 }
 
 // SerializeFields writes the parsed fields into their stored columns and derives the columns that
-// follow from others: the tree parent and the duration.
+// follow from others: the tree parent and the duration. An empty parsed field empties its column,
+// so the row always matches the parsed fields, including after a span hook changed them.
 func (s *TraceSpan) SerializeFields() error {
 	if len(s.ParentSpanIDsParsed) > 0 {
 		s.ParentSpanID = s.ParentSpanIDsParsed[0]
@@ -233,6 +234,7 @@ func (s *TraceSpan) SerializeFields() error {
 		{"link snapshot", s.LinkSnapshotParsed == nil, s.LinkSnapshotParsed, &s.LinkSnapshot},
 	} {
 		if column.empty {
+			*column.stored = nil
 			continue
 		}
 		data, err := schemas.MarshalSorted(column.parsed)
@@ -859,11 +861,18 @@ func rollupRank(span *TraceSpan) int {
 	return rank
 }
 
+// isLangfuseTraceContainer reports whether span is the root a Langfuse trace-create stores: it
+// carries the trace's own id as its span id, which no OTLP span does.
+func isLangfuseTraceContainer(span *TraceSpan) bool {
+	return span.Source == TraceSourceLangfuse && span.SpanID == span.TraceID
+}
+
 // buildTraceRollup folds a trace's spans and scores into its rollup row.
 func buildTraceRollup(projectID, traceID string, spans []*TraceSpan, scores []*TraceScore) *Trace {
 	trace := &Trace{ProjectID: projectID, TraceID: traceID, InProgress: true}
 	var root *TraceSpan
 	var lastEnd, expires *time.Time
+	open := 0
 	var cost, estimated float64
 	priced, keptForever := false, false
 	// A wrapper span and its child can both report one provider response id: that is one call, so
@@ -915,6 +924,9 @@ func buildTraceRollup(projectID, traceID string, spans []*TraceSpan, scores []*T
 		}
 		if span.EndTime != nil && (lastEnd == nil || span.EndTime.After(*lastEnd)) {
 			lastEnd = span.EndTime
+		}
+		if span.EndTime == nil || span.Partial {
+			open++
 		}
 		// The trace lives as long as its longest-lived span, and forever when any span has no expiry.
 		switch {
@@ -1017,6 +1029,12 @@ func buildTraceRollup(projectID, traceID string, spans []*TraceSpan, scores []*T
 		trace.TagsParsed = root.TagsParsed
 		trace.EndTime = root.EndTime
 		trace.InProgress = root.EndTime == nil || root.Partial
+		// A Langfuse trace is a container with no end time of its own, stored as a root span under
+		// the trace's id: it ends when it holds observations and every one of them has ended.
+		if isLangfuseTraceContainer(root) && root.EndTime == nil && !root.Partial && trace.SpanCount > 1 && open == 1 {
+			trace.EndTime = lastEnd
+			trace.InProgress = false
+		}
 	} else {
 		trace.EndTime = lastEnd
 		if len(spans) > 0 {
@@ -1200,7 +1218,8 @@ func (s *RDBLogStore) FindTraceSpanLinksByLog(ctx context.Context, logKind strin
 }
 
 // UpsertTraceScores writes scores, replacing any stored score with the same id. A score with no
-// expiry of its own takes its trace's.
+// expiry of its own takes its trace's. A score written under another trace than the stored one
+// moves, and the trace it leaves is marked dirty.
 func (s *RDBLogStore) UpsertTraceScores(ctx context.Context, scores []*TraceScore) error {
 	if len(scores) == 0 {
 		return nil
@@ -1231,7 +1250,45 @@ func (s *RDBLogStore) UpsertTraceScores(ctx context.Context, scores []*TraceScor
 			score.ExpiresAt = expiry[TraceKey{ProjectID: score.ProjectID, TraceID: score.TraceID}]
 		}
 	}
-	return s.traceUpsert(s.db.WithContext(ctx), &TraceScore{}, []string{"project_id", "id"}, "created_at").CreateInBatches(scores, 200).Error
+	left, err := s.tracesScoresLeave(ctx, scores)
+	if err != nil {
+		return err
+	}
+	// The trace a score moved away from no longer holds it: its rollup is rebuilt. The mark is
+	// written with the move, so a failed mark leaves the score where it was and the retry finds
+	// the trace it leaves.
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := s.traceUpsert(tx, &TraceScore{}, []string{"project_id", "id"}, "created_at").CreateInBatches(scores, 200).Error; err != nil {
+			return err
+		}
+		return markTracesDirty(tx, left)
+	})
+}
+
+// tracesScoresLeave returns the traces that stored scores of these ids belong to now, when the
+// write moves the score to another trace.
+func (s *RDBLogStore) tracesScoresLeave(ctx context.Context, scores []*TraceScore) ([]TraceKey, error) {
+	type scoreRef struct{ projectID, id string }
+	next := make(map[scoreRef]string, len(scores)) // the trace each score is written to
+	idsByProject := make(map[string][]string)
+	for _, score := range scores {
+		next[scoreRef{score.ProjectID, score.ID}] = score.TraceID
+		idsByProject[score.ProjectID] = append(idsByProject[score.ProjectID], score.ID)
+	}
+	var left []TraceKey
+	for projectID, ids := range idsByProject {
+		var stored []TraceScore
+		if err := s.db.WithContext(ctx).Select("project_id", "trace_id", "id").
+			Where("project_id = ? AND id IN ?", projectID, ids).Find(&stored).Error; err != nil {
+			return nil, fmt.Errorf("failed to read stored scores: %w", err)
+		}
+		for _, row := range stored {
+			if traceID := next[scoreRef{row.ProjectID, row.ID}]; row.TraceID != traceID {
+				left = append(left, TraceKey{ProjectID: row.ProjectID, TraceID: row.TraceID})
+			}
+		}
+	}
+	return left, nil
 }
 
 // collapseTraceScores keeps one score per project and id, the last one given, in the order each

@@ -124,6 +124,14 @@ func newTraceIngestTestEnv(t *testing.T) *traceIngestTestEnv {
 // newTraceIngestTestEnvWith is newTraceIngestTestEnv with the ingest service's settings.
 func newTraceIngestTestEnvWith(t *testing.T, cfg traceingest.Config) *traceIngestTestEnv {
 	t.Helper()
+	return newTraceIngestTestEnvOver(t, cfg, nil)
+}
+
+// newTraceIngestTestEnvOver is newTraceIngestTestEnvWith with the service reading and writing
+// through wrap(store) when wrap is not nil, so a test can make some store calls fail. env.store
+// stays the store itself.
+func newTraceIngestTestEnvOver(t *testing.T, cfg traceingest.Config, wrap func(logstore.LogStore) logstore.LogStore) *traceIngestTestEnv {
+	t.Helper()
 	ctx := context.Background()
 	store, err := logstore.NewLogStore(ctx, &logstore.Config{Type: logstore.LogStoreTypeSQLite, Config: &logstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "logs.db")}}, logger)
 	require.NoError(t, err)
@@ -131,7 +139,11 @@ func newTraceIngestTestEnvWith(t *testing.T, cfg traceingest.Config) *traceInges
 	key := &tables.TableTracingKey{ID: "k1", Name: "test", ProjectIDs: []string{"p1"}, DefaultProjectID: "p1", LogContent: true, CanCreateProjects: true, Enabled: true}
 	key.SetValue(traceTestKey)
 	config.keys[key.KeyHash] = key
-	service := traceingest.NewService(store, config, cfg, logger)
+	serviceStore := logstore.LogStore(store)
+	if wrap != nil {
+		serviceStore = wrap(store)
+	}
+	service := traceingest.NewService(serviceStore, config, cfg, logger)
 	t.Cleanup(func() {
 		service.Close()
 		_ = store.Close(ctx)
