@@ -34,6 +34,7 @@ import { url, events, item, buildCollection, writeCollection, resolveOutPath } f
 import { scwLibSource, scwNamespaceSuffix } from "./lib/semantic-cache-wiring.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const toLf = (source) => source.replaceAll("\r\n", "\n");
 const DEFAULT_OUT = join(HERE, "..", "collections", "bifrost-semantic-cache-wiring.postman_collection.json");
 
 // --------------------------------------------------------------------------- //
@@ -609,9 +610,9 @@ function folderD() {
     write("D27 OpenAI SDK route write", "openai", sdkChat("D27: reply with one word: ready.", { n: 1 }), [H.key("d27")], { save: "d27" }),
     hit("D27 the same request hits", "openai", sdkChat("D27: reply with one word: ready.", { n: 1 }), [H.key("d27")], { same: "d27" }),
     miss("D27 n changed misses", "openai", sdkChat("D27: reply with one word: ready.", { n: 2 }), [H.key("d27")], { distinct: ["d27"] }),
-    write("D27 OpenAI SDK route stream write", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { save: "d27s", stream: { finalOnly: true } }),
-    hit("D27 the same stream hits", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { same: "d27s", stream: { finalOnly: true } }),
-    miss("D27 the stream with n changed misses", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 2 }), [H.key("d27s")], { distinct: ["d27s"], stream: { finalOnly: true } }),
+    write("D27 OpenAI SDK route stream write", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { save: "d27s", stream: { done: true, finalOnly: true } }),
+    hit("D27 the same stream hits", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { same: "d27s", stream: { done: true, finalOnly: true } }),
+    miss("D27 the stream with n changed misses", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 2 }), [H.key("d27s")], { distinct: ["d27s"], stream: { done: true, finalOnly: true } }),
     putPlugin("D cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -1274,7 +1275,7 @@ function folderS() {
     }),
     hit("S33 the paraphrase stream with the same format is a semantic hit", "responses", responses(p2.paraphrase, { stream: true, text: wordFormat("scw_word") }), [H.key("s33")], {
       ...semanticHit("s33"),
-      stream: { finalOnly: true, sameCount: "s33" },
+      stream: { finalOnly: true, compare: "s33" },
     }),
     miss("S33 the exact prompt stream with another schema body misses", "responses", responses(p2.canonical, { stream: true, text: wordFormat("scw_word", true, "answer") }), [H.key("s33")], {
       distinct: ["s33"],
@@ -1307,25 +1308,25 @@ function folderS() {
     write("S34 OpenAI SDK route stream write", "openai", sdkChat(p5.canonical, { stream: true, n: 1 }), [H.key("s34s")], {
       save: "s34s",
       ...embedded,
-      stream: { finalOnly: true, save: "s34s" },
+      stream: { done: true, finalOnly: true, save: "s34s" },
     }),
     hit("S34 the exact repeat stream is a direct hit", "openai", sdkChat(p5.canonical, { stream: true, n: 1 }), [H.key("s34s")], {
       same: "s34s",
-      stream: { finalOnly: true, compare: "s34s" },
+      stream: { done: true, finalOnly: true, compare: "s34s" },
     }),
     hit("S34 the paraphrase stream with the same n is a semantic hit", "openai", sdkChat(p5.paraphrase, { stream: true, n: 1 }), [H.key("s34s")], {
       ...semanticHit("s34s"),
-      stream: { finalOnly: true, sameCount: "s34s" },
+      stream: { done: true, finalOnly: true, compare: "s34s" },
     }),
     miss("S34 the exact prompt stream with n changed misses", "openai", sdkChat(p5.canonical, { stream: true, n: 2 }), [H.key("s34s")], {
       distinct: ["s34s"],
       ...embedded,
-      stream: { finalOnly: true },
+      stream: { done: true, finalOnly: true },
     }),
     miss("S34 the paraphrase stream with n changed misses", "openai", sdkChat(p5.paraphrase, { stream: true, n: 2 }), [H.key("s34s")], {
       distinct: ["s34s"],
       ...embedded,
-      stream: { finalOnly: true },
+      stream: { done: true, finalOnly: true },
     }),
     putPlugin("S cleanup: semantic baseline", SEMANTIC()),
   ]);
@@ -1406,7 +1407,7 @@ const collection = buildCollection({
   extraVariables: [
     { key: "ns", value: "", type: "string" },
     { key: "setup_token", value: "", type: "string" },
-    { key: "scw_lib", value: scwLibSource(), type: "string" },
+    { key: "scw_lib", value: toLf(scwLibSource()), type: "string" },
   ],
 });
 
@@ -1414,7 +1415,7 @@ const collection = buildCollection({
 // /api call, which the OSS setup lock refuses without it while dashboard auth is off.
 collection.event[0].script.exec.push(
   "if (!pm.collectionVariables.get('ns')) {",
-  `  pm.collectionVariables.set('ns', (${scwNamespaceSuffix.toString()})(pm.collectionVariables.get('run_id')));`,
+  `  pm.collectionVariables.set('ns', (${toLf(scwNamespaceSuffix.toString())})(pm.collectionVariables.get('run_id')));`,
   "}",
   "var setupToken = pm.variables.get('setup_token');",
   "if (setupToken && pm.request.url.getPath().indexOf('/api/') === 0) {",
