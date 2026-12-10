@@ -72,6 +72,36 @@ func TestGetModelsForProvider_VLLMServedName(t *testing.T) {
 	}
 }
 
+func TestGetModelsForProvider_VLLMDatasheetFallbackAfterFiltering(t *testing.T) {
+	pricingPath := filepath.Join(t.TempDir(), "pricing.json")
+	pricingJSON := []byte(`{
+		"old-model": {"provider":"vllm","mode":"chat","base_model":"old-model","is_deprecated":true},
+		"current-model": {"provider":"vllm","mode":"chat","base_model":"current-model"}
+	}`)
+	if err := os.WriteFile(pricingPath, pricingJSON, 0o600); err != nil {
+		t.Fatalf("write pricing testdata: %v", err)
+	}
+	ds := datasheetForTest(t, nil, nil, datasheet.Config{URL: "file://" + pricingPath})
+	if err := ds.LoadFromURLIntoMemory(t.Context()); err != nil {
+		t.Fatalf("load pricing testdata: %v", err)
+	}
+	mc := catalogWithDatasheetForTest(t, ds)
+	mc.SetKeyConfigForProvider(schemas.VLLM, []schemas.Key{
+		{ID: "pinned", Models: schemas.WhiteList{"*"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "current-model"}},
+		{ID: "unrestricted", Models: schemas.WhiteList{"*"}},
+	})
+
+	mc.UpsertLive(schemas.VLLM, "pinned", false, []string{"stale-model"})
+	if got, want := mc.GetModelsForProvider(schemas.VLLM), []string{"current-model", "old-model"}; !slices.Equal(got, want) {
+		t.Errorf("catalog after rejecting all live rows = %v, want %v", got, want)
+	}
+
+	mc.UpsertLive(schemas.VLLM, "unrestricted", false, []string{"live-model", "old-model"})
+	if got, want := mc.GetModelsForProvider(schemas.VLLM), []string{"live-model", "old-model"}; !slices.Equal(got, want) {
+		t.Errorf("catalog with eligible live rows = %v, want %v", got, want)
+	}
+}
+
 func elevenlabsScribeCatalog(tb testing.TB) *ModelCatalog {
 	tb.Helper()
 	path := filepath.Join(tb.TempDir(), "pricing.json")
