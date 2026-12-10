@@ -127,6 +127,36 @@ func TestAccumulatedChatStreamPreservesServiceTierBeforeUsageOnlyChunk(t *testin
 	}
 }
 
+func TestAccumulatedChatStreamPreservesProviderBeforeUsageOnlyChunk(t *testing.T) {
+	accumulator := NewAccumulator(nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	t.Cleanup(accumulator.Cleanup)
+
+	requestID := "chat-openrouter-provider"
+	provider := "DeepInfra"
+	requireNoError := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireNoError(accumulator.addChatStreamChunk(requestID, StreamTypeChat, &ChatStreamChunk{
+		ChunkIndex: 1,
+		Timestamp:  time.Now(),
+		Provider:   &provider,
+	}, false))
+	requireNoError(accumulator.addChatStreamChunk(requestID, StreamTypeChat, &ChatStreamChunk{
+		ChunkIndex: 2,
+		Timestamp:  time.Now(),
+		TokenUsage: &schemas.BifrostLLMUsage{TotalTokens: 1},
+	}, true))
+
+	data, err := accumulator.processAccumulatedChatStreamingChunks(requestID, nil, true)
+	requireNoError(err)
+	if data.Provider == nil || *data.Provider != provider {
+		t.Fatalf("expected provider %q, got %v", provider, data.Provider)
+	}
+}
+
 // TestAccumulatedChatStreamKeepsRawResponseFormat verifies the joined raw keeps the format its chunks declared, so a
 // chunk without a declaration (a synthetic tail) does not clear it.
 func TestAccumulatedChatStreamKeepsRawResponseFormat(t *testing.T) {

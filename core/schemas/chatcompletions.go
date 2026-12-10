@@ -48,6 +48,7 @@ type BifrostChatResponse struct {
 	Model               string                     `json:"model"`
 	Object              string                     `json:"object"` // "chat.completion", "chat.completion.chunk", or Perplexity's passthrough terminal "chat.completion.done"
 	ServiceTier         *BifrostServiceTier        `json:"service_tier,omitempty"`
+	Provider            *string                    `json:"provider,omitempty"`      // OpenRouter's top-level serving provider name (e.g. "Claude Platform on AWS")
 	Speed               *string                    `json:"speed,omitempty"`         // "fast" | "standard" — speed actually served (Anthropic fast mode); drives fast-mode billing
 	InferenceGeo        *string                    `json:"inference_geo,omitempty"` // "us" | "global" — inference geography served (Anthropic data residency); drives the 1.1x US multiplier
 	Diagnostics         *CacheDiagnostics          `json:"diagnostics,omitempty"`   // Anthropic cache diagnostics (cache-diagnosis-2026-04-07); first prompt-cache prefix divergence point
