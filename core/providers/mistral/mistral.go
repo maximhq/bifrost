@@ -345,9 +345,10 @@ func normalizeMistralContentArray(body []byte, container string, strict bool) ([
 	}
 	// A content array is the only shape this function rewrites, and a byte search
 	// over the raw body costs one pass and no parse. A string answer therefore
-	// returns before the choices are touched at all. A body that spaces its JSON
-	// misses this and takes the gjson path, which is correct either way.
-	if !bytes.Contains(body, []byte(`"content":[`)) {
+	// returns before the choices are touched at all. The search has to accept the
+	// whitespace JSON allows around the colon, or a provider that spaces its
+	// response would skip normalization entirely.
+	if !hasMistralContentArray(body) {
 		return body, nil
 	}
 	choices := providerUtils.GetJSONField(body, "choices")
@@ -378,7 +379,15 @@ func normalizeMistralContentArray(body []byte, container string, strict bool) ([
 			rebuilt.WriteByte(',')
 		}
 		choiceBody := []byte(choice.Raw)
-		rewritten, ok, err := flattenMistralChoice(choiceBody, choice.Get(contentField), contentField, reasoningField, choiceIndex, strict)
+		content := choice.Get(contentField)
+		// A choice whose content is a string, null or absent has nothing to
+		// flatten, and the flattener would reject it as a non-object block. Only
+		// array choices are rewritten, so the others are copied byte for byte.
+		if !content.IsArray() {
+			rebuilt.Write(choiceBody)
+			continue
+		}
+		rewritten, ok, err := flattenMistralChoice(choiceBody, content, contentField, reasoningField, choiceIndex, strict)
 		if err != nil {
 			return nil, err
 		}
@@ -393,6 +402,43 @@ func normalizeMistralContentArray(body []byte, container string, strict bool) ([
 		return body, nil
 	}
 	return providerUtils.SetRawJSONField(body, "choices", rebuilt.Bytes())
+}
+
+// hasMistralContentArray reports whether the body carries a content key whose
+// value opens an array. JSON allows whitespace on both sides of the colon, so a
+// search for one literal spelling would report false for a body that is simply
+// spaced differently and skip normalization it still needs.
+func hasMistralContentArray(body []byte) bool {
+	const key = `"content"`
+	for offset := 0; offset < len(body); {
+		index := bytes.Index(body[offset:], []byte(key))
+		if index < 0 {
+			return false
+		}
+		cursor := skipJSONSpace(body, offset+index+len(key))
+		if cursor < len(body) && body[cursor] == ':' {
+			cursor = skipJSONSpace(body, cursor+1)
+			if cursor < len(body) && body[cursor] == '[' {
+				return true
+			}
+		}
+		offset += index + len(key)
+	}
+	return false
+}
+
+// skipJSONSpace returns the index of the first byte at or after cursor that JSON
+// does not treat as whitespace.
+func skipJSONSpace(body []byte, cursor int) int {
+	for cursor < len(body) {
+		switch body[cursor] {
+		case ' ', '\t', '\n', '\r':
+			cursor++
+		default:
+			return cursor
+		}
+	}
+	return cursor
 }
 
 // flattenMistralChoice rewrites one choice's content array into a string content

@@ -123,6 +123,24 @@ func TestMistralContentArray(t *testing.T) {
 			wantReasoning: "Compute 17 times 23.",
 		},
 		{
+			// JSON allows whitespace on both sides of the colon, so a raw byte
+			// search for one spelling must not decide whether this frame is
+			// normalized.
+			name:          "WhitespaceAroundContentArray",
+			deltas:        []string{`{"role":"assistant","content": [ {"type":"thinking","thinking":[{"type":"text","text":"Compute."}]} , {"type":"text","text":"391"} ]}`},
+			wantText:      "391",
+			wantReasoning: "Compute.",
+		},
+		{
+			// One frame can carry a string choice beside an array choice. The
+			// string choice has nothing to flatten and must not be rejected as a
+			// non-object block.
+			name:     "StringChoiceBesideArrayChoice",
+			choices:  `[{"index":0,"delta":{"content":[{"type":"text","text":"first"}]},"finish_reason":null},{"index":1,"delta":{"content":"second"},"finish_reason":null}]`,
+			wantText: "firstsecond",
+			chatOnly: true,
+		},
+		{
 			// zai-glm-5-3 shape: empty string deltas around closed thinking bursts, first answer text shares the last thinking frame.
 			name: "ClosedThinkingWithEmptyDeltas",
 			deltas: []string{
@@ -798,8 +816,8 @@ func TestMistralChatCompletionMixedChoicesContentArray(t *testing.T) {
 	require.Equal(t, []int{0}, untouched.Content.ContentBlocks[1].ReferenceIDs)
 }
 
-// A 200 that is not JSON has to reach the caller as the HTML response error it saw
-// before this handler existed, not as a normalization unmarshal failure.
+// An HTTP 200 whose body is not JSON has to reach the caller as
+// ErrProviderResponseHTML, not as a normalization unmarshal failure.
 func TestMistralChatCompletionNonJSONBody(t *testing.T) {
 	t.Parallel()
 
