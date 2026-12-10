@@ -326,6 +326,12 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 		SendBifrostError(ctx, authErr)
 		return
 	}
+	// Third admission question: a key not granted this provider or model is refused before a
+	// provider key is selected and before the SDP exchange reaches the provider.
+	if modelErr := refuseUngrantedRealtimeModel(bifrostCtx, providerKey, model); modelErr != nil {
+		SendBifrostError(ctx, modelErr)
+		return
+	}
 
 	authKey, selectedKey, err := h.resolveRealtimeWebRTCKeys(bifrostCtx, providerKey, model, inboundToken, mapping, mapped)
 	if err != nil {
@@ -357,6 +363,7 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	// Normal inference computes this inside bifrost.executeRequest, which is bypassed
 	// for realtime WebRTC connections.
 	applyRealtimeRawStorageContext(bifrostCtx, h.client.ComputeRawStorageForProvider(bifrostCtx, providerKey))
+	applyRealtimeRawModeContext(bifrostCtx, h.client.RawErrorsOnlyForProvider(providerKey))
 
 	boundExchange := func(rCtx *schemas.BifrostContext, upstreamOffer string) (string, *schemas.BifrostError) {
 		return exchangeSDP(rCtx, authKey, upstreamOffer, sessionJSON)
@@ -764,6 +771,7 @@ func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.Bifro
 		schemas.BifrostContextKeyDisableContentLogging,
 		schemas.BifrostContextKeyCaptureRawRequest,
 		schemas.BifrostContextKeyCaptureRawResponse,
+		schemas.BifrostContextKeyCaptureRawErrorsOnly,
 		schemas.BifrostContextKeyDropRawRequestFromClient,
 		schemas.BifrostContextKeyDropRawResponseFromClient,
 	} {

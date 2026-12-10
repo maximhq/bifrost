@@ -106,6 +106,23 @@ resource "azurerm_network_security_group" "this" {
     source_address_prefix      = var.allowed_cidr
     destination_address_prefix = "*"
   }
+
+  # AKS does not add Service rules to a custom subnet NSG, so a LoadBalancer
+  # Service on port 80 needs its own inbound rule here.
+  dynamic "security_rule" {
+    for_each = var.service == "aks" && var.service_type == "LoadBalancer" ? [1] : []
+    content {
+      name                       = "allow-bifrost-service-inbound"
+      priority                   = 110
+      direction                  = "Inbound"
+      access                     = "Allow"
+      protocol                   = "Tcp"
+      source_port_range          = "*"
+      destination_port_range     = "80"
+      source_address_prefix      = var.allowed_cidr
+      destination_address_prefix = "*"
+    }
+  }
 }
 
 resource "azurerm_subnet_network_security_group_association" "this" {
@@ -186,6 +203,9 @@ module "aks" {
   source = "./services/aks"
   count  = var.service == "aks" ? 1 : 0
 
+  # Narrows the LoadBalancer Service (loadBalancerSourceRanges) to allowed_cidr.
+  allowed_cidr = var.allowed_cidr
+
   name_prefix                  = var.name_prefix
   region                       = var.region
   resource_group_name          = local.resource_group_name
@@ -211,7 +231,30 @@ module "aks" {
   node_count                   = var.node_count
   node_machine_type            = var.node_machine_type
   volume_size_gb               = var.volume_size_gb
-  identity_id                  = azurerm_user_assigned_identity.this.id
+  # identity_id is the ARM resource path (/subscriptions/…) used in identity_ids.
+  # identity_principal_id is the Object ID (UUID) used in RBAC role assignments.
+  identity_id           = azurerm_user_assigned_identity.this.id
+  identity_principal_id = azurerm_user_assigned_identity.this.principal_id
+  # create_subnet_role is a constant, so the role assignment count never depends
+  # on a subnet list another resource computes. AKS needs Network Contributor on
+  # the subnet whether the network is passed in or created here.
+  create_subnet_role = true
+
+  # Opt-in: changing or removing a policy an existing cluster has replaces it.
+  network_policy = var.network_policy
+
+  # Managed database, generated secrets and exposure
+  extra_environment        = local.managed_environment
+  extra_secret_environment = local.managed_secure_environment
+  service_type             = var.service_type
+
+  # validate_network_inputs comes first so a VNet passed without subnets is
+  # reported by its precondition and the subnet lookups inside never run.
+  depends_on = [
+    terraform_data.validate_network_inputs,
+    azurerm_postgresql_flexible_server_database.bifrost,
+    azurerm_postgresql_flexible_server_firewall_rule.azure_services,
+  ]
 }
 
 # --- ACI (Azure Container Instances) ---
@@ -259,8 +302,9 @@ module "aci" {
 
 locals {
   is_aci           = var.service == "aci"
-  manage_database  = local.is_aci && var.create_database
-  generate_secrets = local.is_aci && var.generate_secrets
+  is_aks           = var.service == "aks"
+  manage_database  = (local.is_aci || local.is_aks) && var.create_database
+  generate_secrets = (local.is_aci || local.is_aks) && var.generate_secrets
 
   database_sku = coalesce(var.database_instance_class, "B_Standard_B1ms")
   # Flexible Server accepts only these storage sizes (MB); round the request up
@@ -288,8 +332,15 @@ locals {
 resource "random_password" "database" {
   count = local.manage_database ? 1 : 0
 
-  length  = 32
-  special = false
+  length      = 32
+  special     = false
+  # Azure Flexible Server requires characters from at least 3 of 4 classes
+  # (uppercase, lowercase, digit, special). With special = false the pool has
+  # exactly 3 classes; pin one character from each so the constraint is met
+  # on every generation, not just with high probability.
+  min_upper   = 1
+  min_lower   = 1
+  min_numeric = 1
 }
 
 resource "random_password" "encryption_key" {

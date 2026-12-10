@@ -86,9 +86,15 @@ variable "autoscaling_cpu_threshold" { default = 80 }
 variable "autoscaling_memory_threshold" { default = 80 }
 variable "domain_name" { default = null }
 variable "certificate_arn" { default = null }
+variable "ecs_enable_https" { default = false }
+variable "ecs_https_hostname" { default = null }
+variable "restrict_load_balancer_egress" { default = false }
 variable "create_cluster" { default = true }
+variable "endpoint_public_access" { default = true }
+variable "public_access_cidrs" { default = null }
 variable "kubernetes_namespace" { default = "bifrost" }
 variable "node_count" { default = 3 }
+variable "network_policy" { default = null }
 variable "node_machine_type" { default = null }
 variable "volume_size_gb" { default = 10 }
 variable "gcp_project_id" { default = null }
@@ -121,3 +127,4 @@ variable "image_registry_credentials" {
   default   = []
   sensitive = true
 }
+variable "service_type" { default = "ClusterIP" }

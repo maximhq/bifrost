@@ -539,7 +539,9 @@ func (c *ClientConnectionChecker) recordSuccess(clientName string, connGeneratio
 // persistent connection) can still complete afterward. Without this guard
 // its state write would land on an entry that has since moved on — e.g.
 // marking Unstable a client that just became per-call and has no connection
-// left to be unstable about.
+// left to be unstable about. The same holds for a client without a
+// connection whose credentials or discovery were replaced during the check:
+// the check describes the credentials it started with.
 //
 // stage and err describe the failure behind a non-Healthy state and are
 // recorded on the client under the same guards as the state itself, on every
@@ -555,7 +557,7 @@ func (c *ClientConnectionChecker) setState(state schemas.MCPConnectionState, con
 	}
 	if clientState.ConnGeneration != connGeneration {
 		c.manager.mu.Unlock()
-		c.logger.Debug("%s Skipping state write for %s: connection was replaced during check", MCPLogPrefix, c.clientID)
+		c.logger.Debug("%s Skipping state write for %s: the connection or the client's credentials were replaced during the check", MCPLogPrefix, c.clientID)
 		return
 	}
 	if clientState.State == schemas.MCPConnectionStateDisabled ||

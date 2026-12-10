@@ -532,11 +532,13 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 	// file types, Anthropic server tools, Anthropic-only tool flags) is still
 	// stripped — OpenRouter is otherwise an OpenAI-format endpoint.
 	keepCacheControl := req.Provider == schemas.OpenRouter
+	// Databricks needs a Gemini tool call's thoughtSignature replayed; no other target knows the field.
+	keepThoughtSignature := req.Provider == schemas.Databricks
 
 	// First pass: check if we need to modify any messages
 	needsCopy := false
 	for _, msg := range req.Messages {
-		if hasFieldsToStripInChatMessage(msg, keepCacheControl) {
+		if hasFieldsToStripInChatMessage(msg, keepCacheControl, keepThoughtSignature) {
 			needsCopy = true
 			break
 		}
@@ -547,7 +549,7 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 	if needsCopy {
 		processedMessages = make([]OpenAIMessage, len(req.Messages))
 		for i, msg := range req.Messages {
-			if !hasFieldsToStripInChatMessage(msg, keepCacheControl) {
+			if !hasFieldsToStripInChatMessage(msg, keepCacheControl, keepThoughtSignature) {
 				// No modification needed, use original
 				processedMessages[i] = msg
 				continue
@@ -568,12 +570,10 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 					}
 				}
 				needsToolCallStrip := false
-				if !keepCacheControl {
-					for _, toolCall := range msg.OpenAIChatAssistantMessage.ToolCalls {
-						if toolCall.CacheControl != nil {
-							needsToolCallStrip = true
-							break
-						}
+				for _, toolCall := range msg.OpenAIChatAssistantMessage.ToolCalls {
+					if (toolCall.CacheControl != nil && !keepCacheControl) || (toolCall.ThoughtSignature != nil && !keepThoughtSignature) {
+						needsToolCallStrip = true
+						break
 					}
 				}
 				if needsAnnotationStrip || needsToolCallStrip {
@@ -589,7 +589,12 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 					if needsToolCallStrip {
 						assistantCopy.ToolCalls = slices.Clone(msg.OpenAIChatAssistantMessage.ToolCalls)
 						for j := range assistantCopy.ToolCalls {
-							assistantCopy.ToolCalls[j].CacheControl = nil
+							if !keepCacheControl {
+								assistantCopy.ToolCalls[j].CacheControl = nil
+							}
+							if !keepThoughtSignature {
+								assistantCopy.ToolCalls[j].ThoughtSignature = nil
+							}
 						}
 					}
 					processedMessages[i].OpenAIChatAssistantMessage = &assistantCopy
@@ -952,13 +957,14 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 						hasContentModification = true
 					}
 
-					needsBlockCopy := block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType)) || (block.ResponsesOutputMessageContentText != nil && len(block.ResponsesOutputMessageContentText.Annotations) > 0)
+					needsBlockCopy := block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || block.VideoMetadata != nil || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType)) || (block.ResponsesOutputMessageContentText != nil && len(block.ResponsesOutputMessageContentText.Annotations) > 0)
 					if needsBlockCopy {
 						hasContentModification = true
 						blockCopy := block
 						blockCopy.CacheControl = nil
 						blockCopy.Citations = nil
 						blockCopy.MediaResolution = nil
+						blockCopy.VideoMetadata = nil
 
 						// Filter out unsupported citation types from annotations
 						if blockCopy.ResponsesOutputMessageContentText != nil && len(blockCopy.ResponsesOutputMessageContentText.Annotations) > 0 {
@@ -1064,7 +1070,7 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 					// Strip CacheControl and FileType from tool message output blocks if needed
 					hasToolModification := hadToolReferences || rewroteFileContent
 					for _, block := range outputBlocks {
-						if block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || responsesBlockHasFileContent(&block) || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType)) {
+						if block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || block.VideoMetadata != nil || responsesBlockHasFileContent(&block) || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType)) {
 							hasToolModification = true
 							break
 						}
@@ -1074,12 +1080,13 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 						outputCopy := *msg.ResponsesToolMessage.Output
 						outputCopy.ResponsesFunctionToolCallOutputBlocks = make([]schemas.ResponsesMessageContentBlock, len(outputBlocks))
 						for j, block := range outputBlocks {
-							needsBlockCopy := block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType))
+							needsBlockCopy := block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || block.VideoMetadata != nil || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType))
 							if needsBlockCopy {
 								blockCopy := block
 								blockCopy.CacheControl = nil
 								blockCopy.Citations = nil
 								blockCopy.MediaResolution = nil
+								blockCopy.VideoMetadata = nil
 								// Strip FileType from file block, folding it into file_data first as for input
 								// messages: bare base64 or a nameless inline file is rejected (openAIWireFile).
 								if blockCopy.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(blockCopy.ResponsesInputMessageContentBlockFile.FileData, blockCopy.ResponsesInputMessageContentBlockFile.Filename, blockCopy.ResponsesInputMessageContentBlockFile.FileType) {
@@ -1277,7 +1284,7 @@ func isAnthropicOnlyResponsesToolType(t schemas.ResponsesTool) bool {
 		t.Type == schemas.ResponsesToolTypeMemory
 }
 
-func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl bool) bool {
+func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl, keepThoughtSignature bool) bool {
 	if msg.Content != nil && msg.Content.ContentBlocks != nil {
 		for _, block := range msg.Content.ContentBlocks {
 			if block.CacheControl != nil && !keepCacheControl {
@@ -1304,11 +1311,9 @@ func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl bool) boo
 				return true
 			}
 		}
-		if !keepCacheControl {
-			for _, toolCall := range msg.OpenAIChatAssistantMessage.ToolCalls {
-				if toolCall.CacheControl != nil {
-					return true
-				}
+		for _, toolCall := range msg.OpenAIChatAssistantMessage.ToolCalls {
+			if (toolCall.CacheControl != nil && !keepCacheControl) || (toolCall.ThoughtSignature != nil && !keepThoughtSignature) {
+				return true
 			}
 		}
 	}
@@ -1329,8 +1334,8 @@ func hasFieldsToStripInResponsesMessage(msg schemas.ResponsesMessage) bool {
 			if block.Citations != nil {
 				return true
 			}
-			// Gemini's per-part media resolution; OpenAI 400s on the unknown parameter.
-			if block.MediaResolution != nil {
+			// Gemini's per-part media resolution and video metadata; OpenAI 400s on the unknown parameters.
+			if block.MediaResolution != nil || block.VideoMetadata != nil {
 				return true
 			}
 			if block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType) {
@@ -1382,7 +1387,7 @@ func hasFieldsToStripInResponsesMessage(msg schemas.ResponsesMessage) bool {
 				if block.Citations != nil {
 					return true
 				}
-				if block.MediaResolution != nil {
+				if block.MediaResolution != nil || block.VideoMetadata != nil {
 					return true
 				}
 				if block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType) {

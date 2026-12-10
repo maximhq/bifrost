@@ -234,3 +234,19 @@ variable "image_registry_credentials" {
     error_message = "Each image_registry_credentials entry needs a non-empty server, username and password; a partial credential would only fail when the container group pulls the image."
   }
 }
+
+variable "service_type" {
+  description = "Kubernetes Service type for AKS (ClusterIP, LoadBalancer, NodePort)."
+  type        = string
+  default     = "ClusterIP"
+}
+
+variable "network_policy" {
+  description = "AKS only. Kubernetes network policy engine for a cluster the module creates: azure or calico. null (the default) sends none. Turning it on for a cluster that has none updates the cluster in place; changing or removing a policy the cluster already has replaces the cluster, with its nodes and workloads, so check the plan before applying."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.network_policy == null ? true : contains(["azure", "calico"], var.network_policy)
+    error_message = "network_policy must be null, \"azure\" or \"calico\"."
+  }
+}

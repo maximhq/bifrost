@@ -135,7 +135,7 @@ A request can match several routes, and Bifrost uses the most specific one, what
 3. Paths with `**` in the middle, such as `/jobs/**/status`.
 4. Paths ending in `/**`, deepest first, so `/**` is tried last.
 
-On the same method and path, a route goes first when it is provably narrower than another, and an exact header value goes before a wildcard that can also match it, so a route with no header matchers comes last. Routes that neither rule separates keep the order they are listed in, except that a route moved ahead of a broader one can also pass a route listed between them. For example, with routes listed as B, X and A, where A is narrower than B, A can end up ahead of X too. To keep X ahead of A, list X above B. A disabled route still takes the requests it matches and answers `404`, so a disabled `/**` only blocks paths that no narrower route matches.
+On the same method and path, a route goes first when it is provably narrower than another, and an exact header value goes before a wildcard that can also match it, so a route with no header matchers comes last. Routes that neither rule separates keep the order they were first added in, which is the order the relay lists them in. Moving an existing route up or down the list when you save does not change it; delete the route and add it again to move it to the end. A route moved ahead of a broader one can also pass a route listed between them. For example, with routes listed as B, X and A, where A is narrower than B, A can end up ahead of X too. To keep X ahead of A, X has to be listed above B. A disabled route still takes the requests it matches and answers `404`, so a disabled `/**` only blocks paths that no narrower route matches.
 
 ---
 
@@ -388,6 +388,38 @@ Switch off **Enabled** in the route table (`enabled: false` in `config.json` and
 </Frame>
 
 A disabled route still matches, so its calls are refused with `404` instead of falling through to a broader route below it. Here, callers can read results with `GET /results/*` but cannot delete them, because `DELETE /results/*` is switched off.
+
+### Route IDs
+
+Every route has a stable `id`, a lowercase UUID that Bifrost assigns when the route is added. [Relay access](/features/governance/virtual-keys#relay-access) names routes by this ID, so a virtual key, access profile or project can be allowed some routes of a relay and not others.
+
+- **Dashboard and API** - [Get relay](/api-reference/relays/get-relay) returns each route's `id`. On [Update relay](/api-reference/relays/update-relay), send a route's `id` back to keep it. A route sent without one keeps the ID of the stored route with the same method, path and headers, as in config.json, and gets a new ID when none matches. An ID that is not one of the relay's routes is refused with `400`.
+- **config.json and Helm** - A route without an `id` keeps the ID of the stored route with the same method, path and headers. Pin an `id` yourself when a grant in the same file needs to name the route:
+
+```json
+{
+  "relays": [
+    {
+      "name": "textract",
+      "base_url": "https://textract.us-east-1.amazonaws.com",
+      "routes": [
+        { "id": "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b", "method": "POST", "path": "/", "headers": { "X-Amz-Target": "Textract.AnalyzeDocument" } }
+      ]
+    }
+  ],
+  "governance": {
+    "virtual_keys": [
+      {
+        "id": "vk-docs",
+        "name": "docs-pipeline",
+        "relay_configs": [{ "relay_name": "textract", "routes": ["6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"] }]
+      }
+    ]
+  }
+}
+```
+
+Deleting a route removes it from every grant that names it. A grant left with no routes is removed.
 
 ---
 
