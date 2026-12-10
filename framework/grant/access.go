@@ -52,6 +52,10 @@ type Access struct {
 	matcher      ModelMatcher
 	keyMatcher   KeyScopedModelMatcher // optional; replaces matcher when set
 	aliasTargets AliasTargets          // optional; what a requested name can become through key aliases
+
+	// candidateMatcher, when set, replaces keyMatcher while ProvidersForModel chooses which
+	// providers may be offered a bare model name. See WithCandidateMatcher.
+	candidateMatcher KeyScopedModelMatcher
 }
 
 // KeyScopedModelMatcher is a ModelMatcher that is also told which of the provider's keys the
@@ -69,6 +73,19 @@ func (a *Access) WithKeyScopedMatcher(f KeyScopedModelMatcher) *Access {
 	return a
 }
 
+// WithCandidateMatcher sets the matcher ProvidersForModel uses in place of the key-scoped matcher,
+// and returns the access. A nil access is left alone.
+//
+// Admitting a request on a provider it already names and offering that provider for a bare model
+// name are different questions. A deployment whose admission is wider than its routing (a provider
+// without keys that admits any model, but must not claim one) gives the narrower answer here.
+func (a *Access) WithCandidateMatcher(f KeyScopedModelMatcher) *Access {
+	if a != nil {
+		a.candidateMatcher = f
+	}
+	return a
+}
+
 // WithModelMatcher returns a copy of the access that matches models through matcher alone, with no
 // key-scoped matcher and no alias-target source: the same permits, levels and modes, read as names
 // that reach the provider as written. A nil access gives nil.
@@ -79,6 +96,7 @@ func (a *Access) WithModelMatcher(matcher ModelMatcher) *Access {
 	literal := *a
 	literal.matcher = matcher
 	literal.keyMatcher = nil
+	literal.candidateMatcher = nil
 	literal.aliasTargets = nil
 	return &literal
 }
@@ -475,6 +493,13 @@ func (a *Access) unionKeysHeldBy(permits []schemas.Permit, provider string, mode
 func (a *Access) ProvidersForModel(model string) []schemas.ProviderCandidate {
 	if a == nil || model == "" {
 		return nil
+	}
+	// Candidacy is decided by the candidate matcher when there is one, over the same permits.
+	if a.candidateMatcher != nil {
+		routing := *a
+		routing.keyMatcher = a.candidateMatcher
+		routing.candidateMatcher = nil
+		return routing.ProvidersForModel(model)
 	}
 
 	candidates := make([]schemas.ProviderCandidate, 0, a.providerPermitCount())

@@ -630,7 +630,8 @@ func refusal(result *EvaluationResult, statusCode int, errorType schemas.ErrorTy
 // selection will for this request: through the model catalog, over the keys that can serve it.
 func (p *GovernancePlugin) newAccess(ctx *schemas.BifrostContext, bases []schemas.Permit, levelMode grant.CompositionMode, scoping schemas.Permit, mode grant.CompositionMode) *grant.Access {
 	return grant.NewAccess(bases, levelMode, scoping, mode, nil).
-		WithKeyScopedMatcher(p.modelMatcher(ctx)).
+		WithKeyScopedMatcher(p.modelMatcher(ctx, true)).
+		WithCandidateMatcher(p.modelMatcher(ctx, false)).
 		WithAliasTargets(p.aliasTargets(ctx))
 }
 
@@ -639,7 +640,12 @@ func (p *GovernancePlugin) newAccess(ctx *schemas.BifrostContext, bases []schema
 // provider-prefixed entries resolve exactly as they do everywhere else. Without a catalog, names
 // are matched as written. A name that only a key alias makes allowed is judged over the keys that
 // can serve this request (see allowedThroughKeys).
-func (p *GovernancePlugin) modelMatcher(ctx *schemas.BifrostContext) grant.KeyScopedModelMatcher {
+//
+// admitting says which question is being asked. true is whether a request may run on a provider it
+// is already bound for, where ["*"] on a provider without keys admits any model
+// (AdmitsAnyModelWithoutKeys). false is whether the provider may be offered a bare model name, where
+// it does not: a provider without keys must not claim models.
+func (p *GovernancePlugin) modelMatcher(ctx *schemas.BifrostContext, admitting bool) grant.KeyScopedModelMatcher {
 	if p.modelCatalog == nil {
 		return nil
 	}
@@ -653,7 +659,10 @@ func (p *GovernancePlugin) modelMatcher(ctx *schemas.BifrostContext) grant.KeySc
 				keys = *list
 			}
 		}
-		return allowedThroughKeys(contextOf(ctx), p.modelCatalog, schemas.ModelProvider(provider), model, providerConfig, keys, allowed, keyIDs)
+		if allowedThroughKeys(contextOf(ctx), p.modelCatalog, schemas.ModelProvider(provider), model, providerConfig, keys, allowed, keyIDs) {
+			return true
+		}
+		return admitting && p.modelCatalog.AdmitsAnyModelWithoutKeys(schemas.ModelProvider(provider), providerConfig, schemas.WhiteList(allowed))
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 )
 
 // TestIsModelAllowedForProvider_ExplicitList pins the explicit-allowlist branch
@@ -367,5 +368,51 @@ func TestKeyAliasTargets(t *testing.T) {
 	}
 	if !HasKeyAliases([]schemas.Key{{Models: anyModel}, {Aliases: sonnet, Models: anyModel}}) {
 		t.Error("HasKeyAliases = false when a key has an alias")
+	}
+}
+
+// TestAdmitsAnyModelWithoutKeys covers a built-in provider that stores no key because every request
+// brings its own credential (a Claude or ChatGPT subscription login forwarded by the gateway). An
+// allowlist that names a model admits it there without asking the catalog; ["*"] asks the catalog,
+// which lists a provider's models only through its keys, so IsModelAllowedForProvider refuses.
+// AdmitsAnyModelWithoutKeys is the separate answer for a request already bound for the provider, and
+// IsModelAllowedForProvider must keep refusing, because routing a bare model name reads it.
+func TestAdmitsAnyModelWithoutKeys(t *testing.T) {
+	mc := catalogForTest(t, map[string]string{"gpt-4o": "gpt-4o"})
+	anyModel := schemas.WhiteList{"*"}
+	off := false
+	configured := &configstore.ProviderConfig{}
+
+	// OpenAI is configured with no keys. Anthropic has one key limited to a single model, and
+	// Gemini has a key that is switched off.
+	mc.SetKeyConfigForProvider(schemas.OpenAI, nil)
+	mc.SetKeyConfigForProvider(schemas.Anthropic, []schemas.Key{{ID: "k1", Models: schemas.WhiteList{"claude-sonnet-4-6"}}})
+	mc.SetKeyConfigForProvider(schemas.Gemini, []schemas.Key{{ID: "k2", Models: anyModel, Enabled: &off}})
+
+	for _, tc := range []struct {
+		name        string
+		provider    schemas.ModelProvider
+		model       string
+		cfg         *configstore.ProviderConfig
+		allowed     schemas.WhiteList
+		wantAllowed bool // IsModelAllowedForProvider: what routing reads
+		wantAdmits  bool // AdmitsAnyModelWithoutKeys
+	}{
+		{"a named model is allowed without keys, by name", schemas.OpenAI, "gpt-new", configured, schemas.WhiteList{"gpt-new"}, true, false},
+		{"a wildcard without keys is admitted but never routable", schemas.OpenAI, "gpt-new", configured, anyModel, false, true},
+		{"an empty allowlist denies", schemas.OpenAI, "gpt-new", configured, schemas.WhiteList{}, false, false},
+		{"a provider that is not configured is not opened", schemas.OpenAI, "gpt-new", nil, anyModel, false, false},
+		{"a provider with a key keeps that key's model list", schemas.Anthropic, "claude-other", configured, anyModel, false, false},
+		{"a provider with a key allows what the key allows", schemas.Anthropic, "claude-sonnet-4-6", configured, anyModel, true, false},
+		{"a provider whose keys are all off has no key to serve with either", schemas.Gemini, "gemini-new", configured, anyModel, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mc.IsModelAllowedForProvider(tc.provider, tc.model, tc.cfg, nil, tc.allowed); got != tc.wantAllowed {
+				t.Errorf("IsModelAllowedForProvider(%s, %q, %v) = %v, want %v", tc.provider, tc.model, tc.allowed, got, tc.wantAllowed)
+			}
+			if got := mc.AdmitsAnyModelWithoutKeys(tc.provider, tc.cfg, tc.allowed); got != tc.wantAdmits {
+				t.Errorf("AdmitsAnyModelWithoutKeys(%s, %v) = %v, want %v", tc.provider, tc.allowed, got, tc.wantAdmits)
+			}
+		})
 	}
 }

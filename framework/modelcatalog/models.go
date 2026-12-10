@@ -417,6 +417,22 @@ func (mc *ModelCatalog) IsModelAllowedForProvider(provider schemas.ModelProvider
 		mc.aliasesResolveToAllowed(provider, model, keys, allKeyIDs, allowedModels)
 }
 
+// AdmitsAnyModelWithoutKeys reports whether allowedModels admits every model on provider because
+// the list is ["*"] and the provider is configured with no routable key.
+//
+// IsModelAllowedForProvider answers a wildcard from the catalog, and the catalog lists a provider's
+// models through its keys, so it lists none here. Such a provider serves a request only with a
+// credential the caller brings (an OAuth token the gateway forwards), and no key's model list
+// applies to it. A named entry already admits the model there without the catalog; this lets the
+// wildcard do the same.
+//
+// It is for admitting a request whose provider is already decided. It must not make the provider a
+// candidate when a bare model name is routed: a provider without keys would then claim every model,
+// and a request could be sent to one that cannot serve it.
+func (mc *ModelCatalog) AdmitsAnyModelWithoutKeys(provider schemas.ModelProvider, providerConfig *configstore.ProviderConfig, allowedModels schemas.WhiteList) bool {
+	return allowedModels.IsUnrestricted() && providerConfig != nil && !mc.keyconf.HasProvider(provider)
+}
+
 // allKeyIDs is the key restriction that restricts nothing.
 var allKeyIDs = schemas.WhiteList{"*"}
 
