@@ -121,7 +121,7 @@ func newPgVectorStore(ctx context.Context, config *PgVectorConfig, logger schema
 		return nil, fmt.Errorf("invalid pgvector config: %w", err)
 	}
 	dsn := postgresconn.WithApplicationName(postgresconn.BuildDSN(&config.Config), pgVectorPoolRole)
-	db, err := postgresconn.Open(dsn, &config.Config, gormlogger.Default.LogMode(gormlogger.Silent))
+	db, err := postgresconn.Open(ctx, dsn, &config.Config, gormlogger.Default.LogMode(gormlogger.Silent))
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to the pgvector database: %w", err)
 	}

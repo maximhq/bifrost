@@ -893,7 +893,7 @@ func testPostgresConnConfig() *postgresconn.Config {
 // locking, counting and cleanup, or skips the test when it is unreachable.
 func openTestPostgres(t *testing.T, cfg *postgresconn.Config) *sql.DB {
 	t.Helper()
-	db, err := postgresconn.Open(postgresconn.BuildDSN(cfg), cfg, nil)
+	db, err := postgresconn.Open(t.Context(), postgresconn.BuildDSN(cfg), cfg, nil)
 	if err != nil {
 		t.Skipf("Postgres not available, skipping test: %v", err)
 	}
