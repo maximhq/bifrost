@@ -141,6 +141,9 @@ module "gke" {
   source = "./services/gke"
   count  = var.service == "gke" ? 1 : 0
 
+  # Narrows the LoadBalancer Service (loadBalancerSourceRanges) to allowed_cidr.
+  allowed_cidr = var.allowed_cidr
+
   # Bifrost
   service_name      = local.service_name
   config_json       = var.config_json
@@ -180,6 +183,16 @@ module "gke" {
   autoscaling_cpu_threshold    = var.autoscaling_cpu_threshold
   autoscaling_memory_threshold = var.autoscaling_memory_threshold
   domain_name                  = var.domain_name
+
+  # Managed database, generated secrets and exposure
+  extra_environment        = local.managed_environment_map
+  extra_secret_environment = local.managed_secret_map
+  service_type             = var.service_type
+
+  depends_on = [
+    google_sql_database.bifrost,
+    google_sql_user.bifrost,
+  ]
 }
 
 module "cloud_run" {
@@ -243,44 +256,68 @@ module "cloud_run" {
 
 locals {
   is_cloud_run     = var.service == "cloud-run"
-  manage_database  = local.is_cloud_run && var.create_database
-  generate_secrets = local.is_cloud_run && var.generate_secrets
+  is_gke           = var.service == "gke"
+  manage_database  = (local.is_cloud_run || local.is_gke) && var.create_database
+  generate_secrets = (local.is_cloud_run || local.is_gke) && var.generate_secrets
   # Only generate a setup token when none is supplied; an explicit var.setup_token
   # is already embedded in config_json, so generating a second one would write a
-  # conflicting value to Secret Manager as BIFROST_SETUP_TOKEN.
+  # conflicting value to Secret Manager / the Kubernetes Secret as BIFROST_SETUP_TOKEN.
   # nonsensitive() strips the sensitive mark from the null-check boolean so it can
   # be used as a resource count; the bool itself reveals nothing about the token value.
   generate_setup_token = local.generate_secrets && nonsensitive(var.setup_token == null)
 
+  # Cloud Run reads the runtime values from Secret Manager and reaches the
+  # instance through the connector. GKE gets them through the <name_prefix>-runtime
+  # Kubernetes Secret over private IP, so it needs neither the Secret Manager
+  # copies nor the cloudsql.client binding.
+  cloud_run_database           = local.is_cloud_run && local.manage_database
+  cloud_run_secrets            = local.is_cloud_run && local.generate_secrets
+  cloud_run_generate_setup_token = local.cloud_run_secrets && nonsensitive(var.setup_token == null)
+
   database_tier = coalesce(var.database_instance_class, "db-custom-1-3840")
 
+  # Cloud Run reaches the instance over the connector socket; GKE over the
+  # instance's private IP inside the VPC (TLS on).
   managed_environment = concat(
     local.manage_database ? [
-      { name = "PG_HOST", value = "/cloudsql/${google_sql_database_instance.bifrost[0].connection_name}" },
+      { name = "PG_HOST", value = local.is_gke ? google_sql_database_instance.bifrost[0].private_ip_address : "/cloudsql/${google_sql_database_instance.bifrost[0].connection_name}" },
       { name = "PG_PORT", value = "5432" },
       { name = "PG_USER", value = var.database_user },
       { name = "PG_DATABASE", value = var.database_name },
-      { name = "PG_SSL_MODE", value = "disable" },
-      # Non-sensitive secret version name; forces a new Cloud Run revision when
-      # the database password is replaced, so containers always use current creds.
+      { name = "PG_SSL_MODE", value = local.is_gke ? "require" : "disable" },
+    ] : [],
+    # Non-sensitive secret version names: Cloud Run only. They force a new revision
+    # when the password or key is replaced so containers always read the current value.
+    # GKE pods restart on a Kubernetes Secret update instead.
+    local.cloud_run_database ? [
       { name = "BIFROST_RUNTIME_SECRET_VERSION", value = google_secret_manager_secret_version.database_password[0].name },
     ] : [],
-    local.generate_secrets ? [
-      # Tracks the encryption key version name so Cloud Run creates a new revision
-      # when the key is rotated. Without this, two simultaneous revisions could hold
-      # different key versions and fail to decrypt each other's outputs.
+    local.cloud_run_secrets ? [
+      # Tracks the encryption key version; forces a new Cloud Run revision on key rotation
+      # so two concurrent revisions never hold different key versions.
       { name = "BIFROST_ENCRYPTION_KEY_VERSION", value = google_secret_manager_secret_version.encryption_key[0].name },
     ] : [],
   )
 
+  managed_environment_map = { for e in local.managed_environment : e.name => e.value }
+  managed_secret_map = local.is_gke ? merge(
+    local.manage_database ? { PG_PASSWORD = random_password.database[0].result } : {},
+    local.generate_secrets ? {
+      BIFROST_ENCRYPTION_KEY = random_password.encryption_key[0].result
+    } : {},
+    local.generate_setup_token ? {
+      BIFROST_SETUP_TOKEN = random_password.setup_token[0].result
+    } : {},
+  ) : {}
+
   managed_secret_environment = concat(
-    local.manage_database ? [
+    local.cloud_run_database ? [
       { name = "PG_PASSWORD", secret = google_secret_manager_secret.database_password[0].secret_id },
     ] : [],
-    local.generate_secrets ? [
+    local.cloud_run_secrets ? [
       { name = "BIFROST_ENCRYPTION_KEY", secret = google_secret_manager_secret.encryption_key[0].secret_id },
     ] : [],
-    local.generate_setup_token ? [
+    local.cloud_run_generate_setup_token ? [
       { name = "BIFROST_SETUP_TOKEN", secret = google_secret_manager_secret.setup_token[0].secret_id },
     ] : [],
   )
@@ -315,6 +352,12 @@ resource "random_id" "database_suffix" {
   byte_length = 2
 }
 
+# Cloud Run mode only (an instance with a public address): it is reached
+# through the Cloud SQL connector, which encrypts and authorizes with IAM, and
+# has no authorized networks. GKE mode uses a private IP that refuses plaintext
+# and stays checked.
+#trivy:ignore:GCP-0015[settings.ip_configuration.ipv4_enabled=true]
+#trivy:ignore:GCP-0017[settings.ip_configuration.ipv4_enabled=true]
 resource "google_sql_database_instance" "bifrost" {
   count = local.manage_database ? 1 : 0
 
@@ -324,6 +367,8 @@ resource "google_sql_database_instance" "bifrost" {
   database_version = "POSTGRES_16"
 
   deletion_protection = var.database_deletion_protection
+
+  depends_on = [google_service_networking_connection.private_services]
 
   settings {
     tier              = local.database_tier
@@ -335,10 +380,15 @@ resource "google_sql_database_instance" "bifrost" {
     disk_size         = var.database_storage_gb
     disk_autoresize   = true
 
-    # Public IP with no authorized networks: only connector traffic
-    # (Cloud Run's /cloudsql mount) and IAM-authorized tooling can reach it.
+    # Cloud Run: public IP with no authorized networks, so only connector
+    # traffic (the /cloudsql mount) and IAM-authorized tooling can reach it.
+    # GKE: private IP on the cluster VPC through service networking peering.
     ip_configuration {
-      ipv4_enabled = true
+      ipv4_enabled    = !local.is_gke
+      private_network = local.is_gke ? local.vpc_id : null
+      # GKE connects over the private IP with PG_SSL_MODE=require; make the
+      # server refuse plaintext too. Cloud Run's connector encrypts on its own.
+      ssl_mode = local.is_gke ? "ENCRYPTED_ONLY" : null
     }
 
     backup_configuration {
@@ -348,6 +398,30 @@ resource "google_sql_database_instance" "bifrost" {
 
     user_labels = var.tags
   }
+}
+
+# Private services access for GKE: a reserved range on the VPC peered to the
+# Cloud SQL producer network. The instance must wait for the connection.
+# Set create_private_services_connection = false when the VPC already has a
+# peering to servicenetworking.googleapis.com; GCP allows only one per VPC and
+# returns an error if a second is created.
+resource "google_compute_global_address" "private_services" {
+  count = local.manage_database && local.is_gke && var.create_private_services_connection ? 1 : 0
+
+  name          = "${var.name_prefix}-private-services"
+  project       = var.project_id
+  purpose       = "VPC_PEERING"
+  address_type  = "INTERNAL"
+  prefix_length = 16
+  network       = local.vpc_id
+}
+
+resource "google_service_networking_connection" "private_services" {
+  count = local.manage_database && local.is_gke && var.create_private_services_connection ? 1 : 0
+
+  network                 = local.vpc_id
+  service                 = "servicenetworking.googleapis.com"
+  reserved_peering_ranges = [google_compute_global_address.private_services[0].name]
 }
 
 resource "google_sql_database" "bifrost" {
@@ -374,7 +448,7 @@ resource "google_sql_user" "bifrost" {
 }
 
 resource "google_project_iam_member" "bifrost_cloudsql_client" {
-  count = local.manage_database ? 1 : 0
+  count = local.cloud_run_database ? 1 : 0
 
   project = var.project_id
   role    = "roles/cloudsql.client"
@@ -382,7 +456,7 @@ resource "google_project_iam_member" "bifrost_cloudsql_client" {
 }
 
 resource "google_secret_manager_secret" "database_password" {
-  count = local.manage_database ? 1 : 0
+  count = local.cloud_run_database ? 1 : 0
 
   secret_id = "${var.name_prefix}-db-password"
   project   = var.project_id
@@ -394,14 +468,14 @@ resource "google_secret_manager_secret" "database_password" {
 }
 
 resource "google_secret_manager_secret_version" "database_password" {
-  count = local.manage_database ? 1 : 0
+  count = local.cloud_run_database ? 1 : 0
 
   secret      = google_secret_manager_secret.database_password[0].id
   secret_data = random_password.database[0].result
 }
 
 resource "google_secret_manager_secret" "encryption_key" {
-  count = local.generate_secrets ? 1 : 0
+  count = local.cloud_run_secrets ? 1 : 0
 
   secret_id = "${var.name_prefix}-encryption-key"
   project   = var.project_id
@@ -413,14 +487,14 @@ resource "google_secret_manager_secret" "encryption_key" {
 }
 
 resource "google_secret_manager_secret_version" "encryption_key" {
-  count = local.generate_secrets ? 1 : 0
+  count = local.cloud_run_secrets ? 1 : 0
 
   secret      = google_secret_manager_secret.encryption_key[0].id
   secret_data = random_password.encryption_key[0].result
 }
 
 resource "google_secret_manager_secret" "setup_token" {
-  count = local.generate_setup_token ? 1 : 0
+  count = local.cloud_run_generate_setup_token ? 1 : 0
 
   secret_id = "${var.name_prefix}-setup-token"
   project   = var.project_id
@@ -432,7 +506,7 @@ resource "google_secret_manager_secret" "setup_token" {
 }
 
 resource "google_secret_manager_secret_version" "setup_token" {
-  count = local.generate_setup_token ? 1 : 0
+  count = local.cloud_run_generate_setup_token ? 1 : 0
 
   secret      = google_secret_manager_secret.setup_token[0].id
   secret_data = random_password.setup_token[0].result

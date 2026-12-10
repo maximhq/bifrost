@@ -178,6 +178,8 @@ export interface S3BucketConfig {
 
 export interface BatchS3Config {
 	buckets?: S3BucketConfig[];
+	// With no buckets listed, lets virtual-key callers name any bucket the key's credentials reach.
+	allow_any_bucket?: boolean;
 }
 
 // BedrockEndpoints matching Go's schemas.BedrockEndpoints. Each value is an interface VPC
@@ -703,7 +705,20 @@ export interface PassthroughPolicy {
 	allowed_routes: PassthroughRouteRule[];
 }
 
+// Which requests the raw request/response toggles apply to
+export type RawRequestResponseMode = "all" | "errors_only";
+
 // ProviderConfig matching Go's lib.ProviderConfig
+export interface ProviderModel {
+	provider: string;
+	model: string;
+}
+
+export interface SafeguardsClassifier {
+	classifier: ProviderModel;
+	reviewer: ProviderModel;
+}
+
 export interface ModelProviderConfig {
 	network_config?: NetworkConfig;
 	concurrency_and_buffer_size?: ConcurrencyAndBufferSize;
@@ -712,8 +727,10 @@ export interface ModelProviderConfig {
 	send_back_raw_response?: boolean;
 	store_raw_request_response?: boolean;
 	ignore_provider_cost?: boolean;
+	raw_request_response_mode?: RawRequestResponseMode;
 	custom_provider_config?: CustomProviderConfig;
 	openai_config?: OpenAIConfig;
+	safeguards_classifier?: SafeguardsClassifier | null;
 	prompt_cache?: PromptCacheConfig;
 	injected_tools?: InjectedTool[] | null;
 	passthrough?: PassthroughPolicy | null;
@@ -744,8 +761,10 @@ export interface AddProviderRequest {
 	send_back_raw_response?: boolean;
 	store_raw_request_response?: boolean;
 	ignore_provider_cost?: boolean;
+	raw_request_response_mode?: RawRequestResponseMode;
 	custom_provider_config?: CustomProviderConfig;
 	openai_config?: OpenAIConfig;
+	safeguards_classifier?: SafeguardsClassifier | null;
 	prompt_cache?: PromptCacheConfig;
 	injected_tools?: InjectedTool[] | null;
 	passthrough?: PassthroughPolicy | null;
@@ -760,8 +779,10 @@ export interface UpdateProviderRequest {
 	send_back_raw_response?: boolean;
 	store_raw_request_response?: boolean;
 	ignore_provider_cost?: boolean;
+	raw_request_response_mode?: RawRequestResponseMode;
 	custom_provider_config?: CustomProviderConfig;
 	openai_config?: OpenAIConfig;
+	safeguards_classifier?: SafeguardsClassifier | null;
 	prompt_cache?: PromptCacheConfig;
 	injected_tools?: InjectedTool[] | null;
 	passthrough?: PassthroughPolicy | null;
@@ -893,6 +914,23 @@ export interface PluginSpanFilter {
 	plugins: string[];
 }
 
+export type ObjectStorageTagTable = "logs" | "mcp_logs" | "agent_logs" | "relay_logs";
+
+// One tag on a stored log object: its value comes from a log field, or is the literal or env.VAR in value.
+export interface ObjectStorageTagSpec {
+	key: string;
+	field?: string;
+	value?: SecretVar;
+}
+
+// A table left out keeps its default tags; an empty list writes no tags.
+export type ObjectStorageTags = Partial<Record<ObjectStorageTagTable, ObjectStorageTagSpec[]>>;
+
+export interface ObjectStorageTagCatalogEntry {
+	fields: { name: string; enterprise?: boolean }[];
+	defaults: ObjectStorageTagSpec[];
+}
+
 export interface BifrostConfig {
 	client_config: CoreConfig;
 	framework_config: FrameworkConfig;
@@ -903,6 +941,7 @@ export interface BifrostConfig {
 	is_cache_connected: boolean;
 	is_logs_connected: boolean;
 	is_object_storage_connected?: boolean;
+	object_storage_tag_catalog?: Record<ObjectStorageTagTable, ObjectStorageTagCatalogEntry>;
 	is_git_available: boolean;
 	skills_marketplace_base_url?: string;
 	auth_token?: string;
@@ -946,6 +985,7 @@ export interface CoreConfig {
 	enable_logging: boolean;
 	disable_content_logging: boolean;
 	retain_content_in_object_storage: boolean;
+	object_storage_tags?: ObjectStorageTags;
 	allow_per_request_content_storage_override: boolean;
 	allow_per_request_raw_override: boolean;
 	allow_direct_keys: boolean;
@@ -958,6 +998,7 @@ export interface CoreConfig {
 	log_retention_days: number;
 	enforce_auth_on_inference: boolean;
 	dual_credential_conflict_behavior?: "error" | "prefer_vk" | "prefer_idp";
+	safeguards_classifier?: SafeguardsClassifier | null;
 	extra_fields_placement?: "body" | "headers";
 	allowed_origins: string[];
 	allowed_headers: string[];

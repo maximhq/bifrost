@@ -103,6 +103,18 @@ module "bifrost" {
   node_machine_type    = var.node_machine_type
   volume_size_gb       = var.volume_size_gb
 
+  # AWS ECS HTTPS listener and load balancer egress
+  ecs_enable_https              = var.ecs_enable_https
+  ecs_https_hostname            = var.ecs_https_hostname
+  restrict_load_balancer_egress = var.restrict_load_balancer_egress
+
+  # AKS network policy
+  network_policy = var.network_policy
+
+  # AWS EKS API endpoint access
+  endpoint_public_access = var.endpoint_public_access
+  public_access_cidrs    = var.public_access_cidrs
+
   # Cloud-specific
   gcp_project_id            = var.gcp_project_id
   azure_resource_group_name = var.azure_resource_group_name
@@ -126,4 +138,5 @@ module "bifrost" {
   # Azure-only settings
   key_vault_network_default_action = var.key_vault_network_default_action
   image_registry_credentials       = var.image_registry_credentials
+  service_type                     = var.service_type
 }

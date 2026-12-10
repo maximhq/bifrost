@@ -28,7 +28,22 @@ cat > "$WORK/bin/terraform" <<'STUB'
 echo "terraform $*" >> "$TF_CALLS"
 case "$1" in
   version) echo '{"terraform_version":"1.17.1"}' ;;
-  init|apply) ;;
+  init) [ "${TF_INIT_FAIL:-0}" != 1 ] || { echo "Error: Failed to query available provider packages" >&2; exit 1; } ;;
+  init|plan|apply) ;;
+  state) [ "${TF_STATE_FAIL:-0}" = 1 ] && exit 1
+    # Like Terraform: with no state snapshot, list fails and pull prints nothing.
+    if [ -n "${TF_REMOTE_STATE:-}" ]; then S='{"version": 4, "resources": [{"mode": "managed", "type": "random_id", "name": "suffix"}]}'
+    elif [ -n "${TF_REMOTE_STATE+x}" ]; then S='{"version": 4, "resources": []}'
+    elif [ -f terraform.tfstate ]; then S=$(cat terraform.tfstate)
+    elif [ "$2" = pull ]; then exit 0
+    else echo "No state file was found!" >&2; exit 1; fi
+    if [ "$2" = pull ]; then printf '%s\n' "$S"; elif ! grep -qE '"resources":[[:space:]]*\[[[:space:]]*\]' <<<"$S"; then echo "${TF_REMOTE_STATE:-random_id.suffix}"; fi ;;
+  show)
+    if [ "${TEST_DB_REPLACEMENT:-0}" = "1" ]; then
+      echo '{"resource_changes":[{"address":"azurerm_postgresql_flexible_server.bifrost[0]","type":"azurerm_postgresql_flexible_server","change":{"actions":["delete","create"]}}]}'
+    else
+      echo '{"resource_changes":[]}'
+    fi ;;
   output) case "${3:-}" in service_url) echo http://aci.example ;; setup_token) echo tok-789 ;; esac ;;
   *) echo "unexpected: terraform $*" >&2; exit 1 ;;
 esac
@@ -305,6 +320,448 @@ else
   cat "$WORK/log" >&2; fail "region-display: rerun exited non-zero"
 fi
 rm -f "$EXAMPLE/terraform.tfvars"
+
+# 20. TF_VAR_region is preserved when the missing region is written to a kept tfvars.
+#     An older version of this script (or a manual terraform apply) may have deployed
+#     with TF_VAR_region set but no region line in terraform.tfvars. Writing "eastus"
+#     unconditionally would override TF_VAR_region (tfvars has higher precedence) and
+#     trigger ForceNew replacements on all regional resources. The script must write
+#     the effective region instead.
+printf 'name_prefix = "my-deploy"\nimage_repository = "maximhq/bifrost"\n' > "$EXAMPLE/terraform.tfvars"
+if run TF_VAR_region=westeurope; then
+  grep -q '^region[[:space:]]*=[[:space:]]*"westeurope"' "$EXAMPLE/terraform.tfvars" || \
+    fail "TF_VAR_region: when TF_VAR_region is set and region is absent from kept tfvars, the effective region (westeurope) must be written, not eastus; got: $(grep region "$EXAMPLE/terraform.tfvars" || echo none)"
+else
+  cat "$WORK/log" >&2; fail "TF_VAR_region: script exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+
+# 21. BIFROST_AUTO_APPROVE=1 must stop before applying when the plan would replace
+#     the Flexible Server (e.g. after AzureRM auto-growth increases storage above
+#     the configured size).  A non-replacement plan must still succeed.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if TEST_DB_REPLACEMENT=1 run; then
+  fail "auto-grow: script should exit non-zero when plan shows Flexible Server replacement"
+else
+  grep -qiE "replace|storage|auto.?grow|destroy" "$WORK/log" \
+    || fail "auto-grow: log must explain the Flexible Server would be replaced; got: $(cat "$WORK/log")"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+if run; then : ; else
+  cat "$WORK/log" >&2; fail "auto-grow: normal (no-replacement) plan must succeed"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+
+# 22. When a kept tfvars has no region and TF_VAR_region is set, the displayed
+#     Location must reflect what was written to tfvars, not the AZURE_LOCATION default.
+#     Scenario: a manual first deploy wrote no 'region =' line in tfvars; a rerun with
+#     TF_VAR_region=westeurope should display westeurope (not eastus).
+printf 'name_prefix = "my-deploy"\nimage_repository = "maximhq/bifrost"\n' > "$EXAMPLE/terraform.tfvars"
+if TF_VAR_region=westeurope run; then
+  grep -q 'Location:.*westeurope' "$WORK/log" \
+    || fail "location-var: when TF_VAR_region=westeurope fills a missing region, displayed Location must be westeurope, not eastus; got: $(grep 'Location' "$WORK/log" || echo none)"
+else
+  cat "$WORK/log" >&2; fail "location-var: script exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+
+# 23. The terraform plan file (tfplan) must not be left behind in the example dir
+#     after a successful auto-approve run: it is not gitignored and can expose
+#     sensitive plan values (e.g. registry_password) if committed.  An exit trap
+#     must clean it up unconditionally.
+cat > "$WORK/bin/terraform" <<'PLAN_FILE_STUB'
+#!/usr/bin/env bash
+echo "terraform $*" >> "$TF_CALLS"
+case "$1" in
+  version) echo '{"terraform_version":"1.17.1"}' ;;
+  init) [ "${TF_INIT_FAIL:-0}" != 1 ] || { echo "Error: Failed to query available provider packages" >&2; exit 1; } ;;
+  init) ;;
+  state) [ "${TF_STATE_FAIL:-0}" = 1 ] && exit 1
+    # Like Terraform: with no state snapshot, list fails and pull prints nothing.
+    if [ -n "${TF_REMOTE_STATE:-}" ]; then S='{"version": 4, "resources": [{"mode": "managed", "type": "random_id", "name": "suffix"}]}'
+    elif [ -n "${TF_REMOTE_STATE+x}" ]; then S='{"version": 4, "resources": []}'
+    elif [ -f terraform.tfstate ]; then S=$(cat terraform.tfstate)
+    elif [ "$2" = pull ]; then exit 0
+    else echo "No state file was found!" >&2; exit 1; fi
+    if [ "$2" = pull ]; then printf '%s\n' "$S"; elif ! grep -qE '"resources":[[:space:]]*\[[[:space:]]*\]' <<<"$S"; then echo "${TF_REMOTE_STATE:-random_id.suffix}"; fi ;;
+  plan)
+    # Simulate the binary plan file that terraform plan -out=<path> creates.
+    # Extract the -out= argument so the file lands wherever the script asked.
+    for arg in "$@"; do
+      case "$arg" in -out=*) touch "${arg#-out=}" ;; esac
+    done
+    ;;
+  apply) ;;
+  show) echo '{"resource_changes":[]}' ;;
+  output) case "${3:-}" in service_url) echo http://aci.example ;; setup_token) echo tok-789 ;; esac ;;
+  *) echo "unexpected: terraform $*" >&2; exit 1 ;;
+esac
+PLAN_FILE_STUB
+chmod +x "$WORK/bin/terraform"
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run; then
+  [ -f "$EXAMPLE/tfplan" ] \
+    && fail "tfplan-cleanup: tfplan must not exist in the example dir after a successful run (use a temp file + exit trap)"
+else
+  cat "$WORK/log" >&2; fail "tfplan-cleanup: script exited non-zero on a normal run"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+# Restore normal terraform stub
+cat > "$WORK/bin/terraform" <<'STUB'
+#!/usr/bin/env bash
+echo "terraform $*" >> "$TF_CALLS"
+case "$1" in
+  version) echo '{"terraform_version":"1.17.1"}' ;;
+  init) [ "${TF_INIT_FAIL:-0}" != 1 ] || { echo "Error: Failed to query available provider packages" >&2; exit 1; } ;;
+  init|plan|apply) ;;
+  state) [ "${TF_STATE_FAIL:-0}" = 1 ] && exit 1
+    # Like Terraform: with no state snapshot, list fails and pull prints nothing.
+    if [ -n "${TF_REMOTE_STATE:-}" ]; then S='{"version": 4, "resources": [{"mode": "managed", "type": "random_id", "name": "suffix"}]}'
+    elif [ -n "${TF_REMOTE_STATE+x}" ]; then S='{"version": 4, "resources": []}'
+    elif [ -f terraform.tfstate ]; then S=$(cat terraform.tfstate)
+    elif [ "$2" = pull ]; then exit 0
+    else echo "No state file was found!" >&2; exit 1; fi
+    if [ "$2" = pull ]; then printf '%s\n' "$S"; elif ! grep -qE '"resources":[[:space:]]*\[[[:space:]]*\]' <<<"$S"; then echo "${TF_REMOTE_STATE:-random_id.suffix}"; fi ;;
+  show)
+    if [ "${TEST_DB_REPLACEMENT:-0}" = "1" ]; then
+      echo '{"resource_changes":[{"address":"azurerm_postgresql_flexible_server.bifrost[0]","type":"azurerm_postgresql_flexible_server","change":{"actions":["delete","create"]}}]}'
+    else
+      echo '{"resource_changes":[]}'
+    fi ;;
+  output) case "${3:-}" in service_url) echo http://aci.example ;; setup_token) echo tok-789 ;; esac ;;
+  *) echo "unexpected: terraform $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/bin/terraform"
+
+# 24. When terraform show or Python fails (not a replacement, just an inspection error),
+#     the script must report the inspection failure and exit non-zero, NOT tell the
+#     operator to update storage_mb.  The 2>/dev/null redirect must not hide parse errors.
+cat > "$WORK/bin/terraform" <<'BAD_SHOW_STUB'
+#!/usr/bin/env bash
+echo "terraform $*" >> "$TF_CALLS"
+case "$1" in
+  version) echo '{"terraform_version":"1.17.1"}' ;;
+  init) [ "${TF_INIT_FAIL:-0}" != 1 ] || { echo "Error: Failed to query available provider packages" >&2; exit 1; } ;;
+  init|plan|apply) ;;
+  state) [ "${TF_STATE_FAIL:-0}" = 1 ] && exit 1
+    # Like Terraform: with no state snapshot, list fails and pull prints nothing.
+    if [ -n "${TF_REMOTE_STATE:-}" ]; then S='{"version": 4, "resources": [{"mode": "managed", "type": "random_id", "name": "suffix"}]}'
+    elif [ -n "${TF_REMOTE_STATE+x}" ]; then S='{"version": 4, "resources": []}'
+    elif [ -f terraform.tfstate ]; then S=$(cat terraform.tfstate)
+    elif [ "$2" = pull ]; then exit 0
+    else echo "No state file was found!" >&2; exit 1; fi
+    if [ "$2" = pull ]; then printf '%s\n' "$S"; elif ! grep -qE '"resources":[[:space:]]*\[[[:space:]]*\]' <<<"$S"; then echo "${TF_REMOTE_STATE:-random_id.suffix}"; fi ;;
+  show) echo 'not-valid-json' ;;
+  output) case "${3:-}" in service_url) echo http://aci.example ;; setup_token) echo tok-789 ;; esac ;;
+  *) echo "unexpected: terraform $*" >&2; exit 1 ;;
+esac
+BAD_SHOW_STUB
+chmod +x "$WORK/bin/terraform"
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run; then
+  fail "inspection-error: script must exit non-zero when terraform show output is not valid JSON"
+else
+  grep -qiE "storage.?mb|database_storage_gb|storage_gb|storage in|azure portal|auto.?grow" "$WORK/log" \
+    && fail "inspection-error: script must NOT show storage replacement instructions on a JSON parse failure; got: $(cat "$WORK/log")"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+# Restore normal terraform stub
+cat > "$WORK/bin/terraform" <<'STUB'
+#!/usr/bin/env bash
+echo "terraform $*" >> "$TF_CALLS"
+case "$1" in
+  version) echo '{"terraform_version":"1.17.1"}' ;;
+  init) [ "${TF_INIT_FAIL:-0}" != 1 ] || { echo "Error: Failed to query available provider packages" >&2; exit 1; } ;;
+  init|plan|apply) ;;
+  state) [ "${TF_STATE_FAIL:-0}" = 1 ] && exit 1
+    # Like Terraform: with no state snapshot, list fails and pull prints nothing.
+    if [ -n "${TF_REMOTE_STATE:-}" ]; then S='{"version": 4, "resources": [{"mode": "managed", "type": "random_id", "name": "suffix"}]}'
+    elif [ -n "${TF_REMOTE_STATE+x}" ]; then S='{"version": 4, "resources": []}'
+    elif [ -f terraform.tfstate ]; then S=$(cat terraform.tfstate)
+    elif [ "$2" = pull ]; then exit 0
+    else echo "No state file was found!" >&2; exit 1; fi
+    if [ "$2" = pull ]; then printf '%s\n' "$S"; elif ! grep -qE '"resources":[[:space:]]*\[[[:space:]]*\]' <<<"$S"; then echo "${TF_REMOTE_STATE:-random_id.suffix}"; fi ;;
+  show)
+    if [ "${TEST_DB_REPLACEMENT:-0}" = "1" ]; then
+      echo '{"resource_changes":[{"address":"azurerm_postgresql_flexible_server.bifrost[0]","type":"azurerm_postgresql_flexible_server","change":{"actions":["delete","create"]}}]}'
+    else
+      echo '{"resource_changes":[]}'
+    fi ;;
+  output) case "${3:-}" in service_url) echo http://aci.example ;; setup_token) echo tok-789 ;; esac ;;
+  *) echo "unexpected: terraform $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/bin/terraform"
+
+# 25. When BIFROST_AUTO_APPROVE is blocked because the plan would replace the
+#     Flexible Server, the error message must tell the operator to update
+#     database_storage_gb (the actual variable in the example), not storage_mb
+#     (which is not a variable in the azure-aci-postgres example).
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if TEST_DB_REPLACEMENT=1 run; then
+  fail "storage-variable: script should exit non-zero when plan shows Flexible Server replacement"
+else
+  grep -q 'database_storage_gb' "$WORK/log" \
+    || fail "storage-variable: recovery message must mention database_storage_gb (the terraform variable), not storage_mb; got: $(cat "$WORK/log")"
+  grep -qF 'storage_mb' "$WORK/log" \
+    && fail "storage-variable: recovery message must not say storage_mb; it is not a variable in the azure-aci-postgres example; got: $(cat "$WORK/log")"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+
+# --- Image for a first deploy ---------------------------------------------
+# Order: an explicit BIFROST_IMAGE_TAG; on a rerun the terraform.tfvars the
+# first run wrote, kept as it is; for a first deploy of the default public
+# image (BIFROST_IMAGE_REPOSITORY unset, empty or maximhq/bifrost) the stable
+# tag shipped in deploy/image-tag; a custom repository without a tag keeps
+# latest. A missing or unreadable pin file falls back to latest
+# with a warning that names deploy/image-tag. No online lookup.
+# pin_run VAR=value ...: run the script with these overrides and no others.
+pin_run() { run "$@"; }
+pin_reset() { rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"; }
+pin_tfvar() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$EXAMPLE/terraform.tfvars" | head -n 1; }
+PIN_FILE="$WORK/repo/deploy/image-tag"
+printf 'v9.9.9\n' > "$PIN_FILE"
+
+# AZURE-PIN-1: first deploy of the default image takes the shipped pin.
+pin_reset
+if pin_run; then
+  [[ "$(pin_tfvar image_repository)" == maximhq/bifrost ]] || fail "AZURE-PIN-1: image_repository is '$(pin_tfvar image_repository)'"
+  [[ "$(pin_tfvar image_tag)" == v9.9.9 ]] || fail "AZURE-PIN-1: first deploy must write image_tag = \"v9.9.9\" from deploy/image-tag, got '$(pin_tfvar image_tag)'"
+  grep -q 'maximhq/bifrost:v9.9.9' "$WORK/log" || fail "AZURE-PIN-1: the settings block must show maximhq/bifrost:v9.9.9"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-1: script exited non-zero"
+fi
+
+# AZURE-PIN-2: naming the default repository explicitly still takes the pin.
+pin_reset
+if pin_run BIFROST_IMAGE_REPOSITORY=maximhq/bifrost; then
+  [[ "$(pin_tfvar image_tag)" == v9.9.9 ]] || fail "AZURE-PIN-2: explicit default repository without a tag must take the pin, got '$(pin_tfvar image_tag)'"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-2: script exited non-zero"
+fi
+
+# AZURE-PIN-3: an explicit tag wins over the pin.
+pin_reset
+if pin_run BIFROST_IMAGE_TAG=v1.2.3; then
+  [[ "$(pin_tfvar image_tag)" == v1.2.3 ]] || fail "AZURE-PIN-3: explicit BIFROST_IMAGE_TAG must win, got '$(pin_tfvar image_tag)'"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-3: script exited non-zero"
+fi
+
+# AZURE-PIN-4: a custom repository without a tag uses latest.
+pin_reset
+if pin_run BIFROST_IMAGE_REPOSITORY=registry.example/acme/bifrost; then
+  [[ "$(pin_tfvar image_repository)" == registry.example/acme/bifrost ]] || fail "AZURE-PIN-4: image_repository is '$(pin_tfvar image_repository)'"
+  [[ "$(pin_tfvar image_tag)" == latest ]] || fail "AZURE-PIN-4: custom repository without a tag must keep latest, got '$(pin_tfvar image_tag)'"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-4: script exited non-zero"
+fi
+
+# AZURE-PIN-5: a rerun keeps the saved tag even after the pin file moved, and
+# passes no image override to Terraform.
+pin_reset
+pin_run BIFROST_IMAGE_TAG=v2.7.0 || { cat "$WORK/log" >&2; fail "AZURE-PIN-5: first run exited non-zero"; }
+cp "$EXAMPLE/terraform.tfvars" "$WORK/pin-tfvars.before"
+printf 'v9.9.10\n' > "$PIN_FILE"
+if pin_run; then
+  cmp -s "$EXAMPLE/terraform.tfvars" "$WORK/pin-tfvars.before" || fail "AZURE-PIN-5: a rerun rewrote terraform.tfvars"
+  [[ "$(pin_tfvar image_tag)" == v2.7.0 ]] || fail "AZURE-PIN-5: saved tag changed to '$(pin_tfvar image_tag)'"
+  grep -q 'image_tag' "$WORK/calls" && fail "AZURE-PIN-5: a rerun must not pass image_tag to Terraform: $(grep image_tag "$WORK/calls")"
+  grep -q 'v9.9.10' "$WORK/log" && fail "AZURE-PIN-5: a rerun must not mention the new pin as the image"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-5: rerun exited non-zero"
+fi
+
+# AZURE-PIN-6: on a rerun an explicit tag is still ignored, as documented: the
+# kept terraform.tfvars decides the stack.
+if pin_run BIFROST_IMAGE_TAG=v3.0.0; then
+  cmp -s "$EXAMPLE/terraform.tfvars" "$WORK/pin-tfvars.before" || fail "AZURE-PIN-6: a rerun with BIFROST_IMAGE_TAG rewrote terraform.tfvars"
+  grep -q 'image_tag' "$WORK/calls" && fail "AZURE-PIN-6: a rerun must not pass image_tag to Terraform: $(grep image_tag "$WORK/calls")"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-6: rerun exited non-zero"
+fi
+printf 'v9.9.9\n' > "$PIN_FILE"
+
+# AZURE-PIN-7: without the pin file a first deploy keeps latest and warns.
+pin_reset
+rm -f "$PIN_FILE"
+if pin_run; then
+  [[ "$(pin_tfvar image_tag)" == latest ]] || fail "AZURE-PIN-7: missing pin file must fall back to latest, got '$(pin_tfvar image_tag)'"
+  grep -qi 'warning.*deploy/image-tag' "$WORK/log" || fail "AZURE-PIN-7: no warning naming deploy/image-tag"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-7: script exited non-zero"
+fi
+
+# AZURE-PIN-8: a pin file that is not one stable vX.Y.Z tag is not used.
+for bad in latest v2.6.0-rc1 '' 'v1.2.3 v1.2.4'; do
+  pin_reset
+  printf '%s\n' "$bad" > "$PIN_FILE"
+  if pin_run; then
+    [[ "$(pin_tfvar image_tag)" == latest ]] || fail "AZURE-PIN-8: pin file '$bad' must fall back to latest, got '$(pin_tfvar image_tag)'"
+    grep -qi 'warning.*deploy/image-tag' "$WORK/log" || fail "AZURE-PIN-8: no warning naming deploy/image-tag for pin file '$bad'"
+  else
+    cat "$WORK/log" >&2; fail "AZURE-PIN-8: script exited non-zero for pin file '$bad'"
+  fi
+done
+pin_reset
+rm -f "$PIN_FILE"
+
+# AZURE-PIN-9: a stack whose terraform.tfvars says latest keeps latest on a
+# rerun, with the pin file present.
+printf 'v9.9.9\n' > "$PIN_FILE"
+pin_reset
+pin_run BIFROST_IMAGE_TAG=latest || { cat "$WORK/log" >&2; fail "AZURE-PIN-9: first run exited non-zero"; }
+cp "$EXAMPLE/terraform.tfvars" "$WORK/pin-tfvars.before"
+if pin_run; then
+  cmp -s "$EXAMPLE/terraform.tfvars" "$WORK/pin-tfvars.before" || fail "AZURE-PIN-9: a rerun rewrote terraform.tfvars"
+  [[ "$(pin_tfvar image_tag)" == latest ]] || fail "AZURE-PIN-9: saved latest changed to '$(pin_tfvar image_tag)'"
+  grep -q 'image_tag' "$WORK/calls" && fail "AZURE-PIN-9: a rerun must not pass image_tag to Terraform"
+  grep -q 'v9.9.9' "$WORK/log" && fail "AZURE-PIN-9: a rerun must not mention the pin"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-9: rerun exited non-zero"
+fi
+
+# AZURE-PIN-10: a rerun whose terraform.tfvars has no image_tag line (the
+# operator removed it) keeps the file and passes no image_tag either.
+sed -i.bak '/^image_tag/d' "$EXAMPLE/terraform.tfvars" && rm -f "$EXAMPLE/terraform.tfvars.bak"
+cp "$EXAMPLE/terraform.tfvars" "$WORK/pin-tfvars.before"
+if pin_run; then
+  cmp -s "$EXAMPLE/terraform.tfvars" "$WORK/pin-tfvars.before" || fail "AZURE-PIN-10: a rerun rewrote terraform.tfvars"
+  grep -q 'image_tag' "$WORK/calls" && fail "AZURE-PIN-10: a rerun must not pass image_tag to Terraform"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-10: rerun exited non-zero"
+fi
+
+# AZURE-PIN-11: a custom repository with an explicit tag writes both as given.
+pin_reset
+if pin_run BIFROST_IMAGE_REPOSITORY=registry.example/acme/bifrost BIFROST_IMAGE_TAG=ent-7; then
+  [[ "$(pin_tfvar image_repository)/$(pin_tfvar image_tag)" == registry.example/acme/bifrost/ent-7 ]] \
+    || fail "AZURE-PIN-11: wrote '$(pin_tfvar image_repository)' '$(pin_tfvar image_tag)'"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-11: script exited non-zero"
+fi
+
+# AZURE-PIN-12: an empty BIFROST_IMAGE_TAG counts as unset; with a custom
+# repository that is latest.
+pin_reset
+if pin_run BIFROST_IMAGE_REPOSITORY=registry.example/acme/bifrost BIFROST_IMAGE_TAG=; then
+  [[ "$(pin_tfvar image_tag)" == latest ]] || fail "AZURE-PIN-12: empty tag with a custom repository wrote '$(pin_tfvar image_tag)'"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-12: script exited non-zero"
+fi
+
+# AZURE-PIN-13: an explicit latest still runs latest for the default image.
+pin_reset
+if pin_run BIFROST_IMAGE_TAG=latest; then
+  [[ "$(pin_tfvar image_tag)" == latest ]] || fail "AZURE-PIN-13: explicit latest wrote '$(pin_tfvar image_tag)'"
+  grep -qi 'warning.*deploy/image-tag' "$WORK/log" && fail "AZURE-PIN-13: an explicit tag must not warn about the pin file"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-13: script exited non-zero"
+fi
+
+# AZURE-PIN-14: a rerun does not read the pin file: one that holds no usable
+# tag draws no warning, since the kept terraform.tfvars decides the image.
+pin_reset
+pin_run || { cat "$WORK/log" >&2; fail "AZURE-PIN-14: first run exited non-zero"; }
+for bad in latest v2.6.0-rc1 missing; do
+  if [ "$bad" = missing ]; then rm -f "$PIN_FILE"; else printf '%s\n' "$bad" > "$PIN_FILE"; fi
+  if pin_run; then
+    grep -qi 'deploy/image-tag' "$WORK/log" && fail "AZURE-PIN-14 ($bad): a rerun must not warn about deploy/image-tag: $(grep -i 'deploy/image-tag' "$WORK/log")"
+    [[ "$(pin_tfvar image_tag)" == v9.9.9 ]] || fail "AZURE-PIN-14 ($bad): the saved tag changed to '$(pin_tfvar image_tag)'"
+  else
+    cat "$WORK/log" >&2; fail "AZURE-PIN-14 ($bad): rerun exited non-zero"
+  fi
+done
+# AZURE-PIN-15: a Terraform state that holds resources with no
+# terraform.tfvars next to it is a deployed stack, not a first deploy: the
+# shipped tag is not written or shown for it, whether the script goes on or
+# stops, and the run warns that terraform.tfvars is missing. A state without
+# resources (a destroyed stack) is a first deploy again.
+printf 'v9.9.9\n' > "$PIN_FILE"
+pin_reset
+printf '{\n  "version": 4,\n  "resources": [\n    {"mode": "managed", "type": "random_id", "name": "suffix", "instances": []}\n  ]\n}\n' > "$EXAMPLE/terraform.tfstate"
+state_rc=0
+pin_run || state_rc=$?
+[[ "$(pin_tfvar image_tag)" != v9.9.9 ]] || fail "AZURE-PIN-15: the shipped tag was written for a stack that is already deployed"
+grep -q 'maximhq/bifrost:v9.9.9' "$WORK/log" && fail "AZURE-PIN-15: the shipped tag was shown for a stack that is already deployed"
+grep -q 'image_tag=v9.9.9\|image_tag = "v9.9.9"' "$WORK/calls" 2>/dev/null && fail "AZURE-PIN-15: the shipped tag was passed to Terraform"
+grep -qi 'warning: the Terraform state holds a deployed stack but terraform.tfvars is missing' "$WORK/log" || fail "AZURE-PIN-15: no warning that terraform.tfvars is missing: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+if [ "$state_rc" -eq 0 ]; then
+  [[ "$(pin_tfvar image_tag)" == latest ]] || fail "AZURE-PIN-15: the run went on with image_tag '$(pin_tfvar image_tag)', expected latest"
+fi
+# An explicit tag is still used for it.
+pin_reset
+printf '{\n  "version": 4,\n  "resources": [\n    {"mode": "managed", "type": "random_id", "name": "suffix", "instances": []}\n  ]\n}\n' > "$EXAMPLE/terraform.tfstate"
+if pin_run BIFROST_IMAGE_TAG=v2.7.0; then
+  fail "AZURE-PIN-15: an explicit tag must still stop on a local terraform.tfstate without terraform.tfvars"
+else
+  grep -q 'terraform.tfstate exists but terraform.tfvars is missing' "$WORK/log" || { cat "$WORK/log" >&2; fail "AZURE-PIN-15: the explicit-tag deploy failed for another reason"; }
+fi
+grep -qi 'warning: the Terraform state holds' "$WORK/log" && fail "AZURE-PIN-15: an explicit tag must not draw the missing tfvars warning"
+# A state without resources is a first deploy.
+pin_reset
+printf '{\n  "version": 4,\n  "resources": []\n}\n' > "$EXAMPLE/terraform.tfstate"
+if pin_run; then
+  [[ "$(pin_tfvar image_tag)" == v9.9.9 ]] || fail "AZURE-PIN-15: a state without resources must take the shipped tag, got '$(pin_tfvar image_tag)'"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-15: a state without resources exited non-zero"
+fi
+pin_reset
+rm -f "$PIN_FILE"
+
+# AZURE-PIN-16: the deployed check reads the state through Terraform, so a
+# remote backend that holds resources, with no local terraform.tfstate, is a
+# deployed stack too. A state Terraform cannot read is not taken as empty:
+# the run keeps latest and warns. A remote state without resources is a first
+# deploy.
+printf 'v9.9.9\n' > "$PIN_FILE"
+pin_reset
+state_rc=0
+pin_run TF_REMOTE_STATE=module.bifrost.random_id.suffix || state_rc=$?
+[[ "$(pin_tfvar image_tag)" != v9.9.9 ]] || fail "AZURE-PIN-16: the shipped tag was written for a stack deployed on a remote backend"
+grep -q 'maximhq/bifrost:v9.9.9' "$WORK/log" && fail "AZURE-PIN-16: the shipped tag was shown for a stack deployed on a remote backend"
+grep -qi 'warning: the Terraform state holds a deployed stack but terraform.tfvars is missing' "$WORK/log" || fail "AZURE-PIN-16: no deployed-stack warning for a remote backend: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+grep -q '^terraform state pull$' "$WORK/calls" || fail "AZURE-PIN-16: the state was not read with terraform state pull"
+if [ "$state_rc" -eq 0 ]; then
+  [[ "$(pin_tfvar image_tag)" == latest ]] || fail "AZURE-PIN-16: a remote deployed stack went on with image_tag '$(pin_tfvar image_tag)', expected latest"
+fi
+pin_reset
+state_rc=0
+pin_run TF_STATE_FAIL=1 || state_rc=$?
+[[ "$(pin_tfvar image_tag)" != v9.9.9 ]] || fail "AZURE-PIN-16: the shipped tag was written when the state could not be read"
+grep -q 'maximhq/bifrost:v9.9.9' "$WORK/log" && fail "AZURE-PIN-16: the shipped tag was shown when the state could not be read"
+grep -qi 'warning: could not read the Terraform state' "$WORK/log" || fail "AZURE-PIN-16: no warning for a state that could not be read: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+if [ "$state_rc" -eq 0 ]; then
+  [[ "$(pin_tfvar image_tag)" == latest ]] || fail "AZURE-PIN-16: an unreadable state went on with image_tag '$(pin_tfvar image_tag)', expected latest"
+fi
+pin_reset
+if pin_run TF_REMOTE_STATE=; then
+  [[ "$(pin_tfvar image_tag)" == v9.9.9 ]] || fail "AZURE-PIN-16: an empty remote state must take the shipped tag, got '$(pin_tfvar image_tag)'"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-16: an empty remote state exited non-zero"
+fi
+pin_reset
+rm -f "$PIN_FILE"
+
+# AZURE-PIN-17: a first deploy whose terraform init fails stops before it
+# writes terraform.tfvars, so a retry still takes the shipped tag; a failing
+# init on a rerun leaves the kept terraform.tfvars as it was.
+printf 'v9.9.9\n' > "$PIN_FILE"
+pin_reset
+pin_run TF_INIT_FAIL=1 && fail "AZURE-PIN-17: a failing terraform init must stop the first deploy"
+[ ! -f "$EXAMPLE/terraform.tfvars" ] || fail "AZURE-PIN-17: terraform.tfvars was written although terraform init failed (image_tag '$(pin_tfvar image_tag)')"
+grep -q 'terraform init failed' "$WORK/log" || fail "AZURE-PIN-17: no error naming the failed terraform init: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+if pin_run; then
+  [[ "$(pin_tfvar image_tag)" == v9.9.9 ]] || fail "AZURE-PIN-17: the retry after a failed init must take the shipped tag, got '$(pin_tfvar image_tag)'"
+else
+  cat "$WORK/log" >&2; fail "AZURE-PIN-17: the retry after a failed init exited non-zero"
+fi
+cp "$EXAMPLE/terraform.tfvars" "$WORK/pin-tfvars.before"
+pin_run TF_INIT_FAIL=1 && fail "AZURE-PIN-17: a failing terraform init must stop a rerun"
+cmp -s "$EXAMPLE/terraform.tfvars" "$WORK/pin-tfvars.before" || fail "AZURE-PIN-17: a rerun whose terraform init failed changed terraform.tfvars"
+pin_reset
+rm -f "$PIN_FILE"
 
 if [[ $FAILED -ne 0 ]]; then
   exit 1

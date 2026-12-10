@@ -1374,7 +1374,7 @@ func serveSkillFile(ctx *fasthttp.RequestCtx, file *tables.TableSkillFile, objSt
 		data, err := fetchURLSafe(fetchCtx, *file.SourceURL)
 		cancel()
 		if err != nil {
-			logger.Error("skill %s file %s: failed to fetch from URL %s: %v", skillName, file.Path, redactURLForLog(*file.SourceURL), err)
+			logger.Error("skill %s file %s: failed to fetch from URL source %s", skillName, file.Path, lib.SkillSourceOrigin(*file.SourceURL))
 			SendError(ctx, fasthttp.StatusBadGateway, "failed to fetch file from source URL")
 			return
 		}
@@ -1396,17 +1396,6 @@ func serveSkillFile(ctx *fasthttp.RequestCtx, file *tables.TableSkillFile, objSt
 	default:
 		SendError(ctx, fasthttp.StatusInternalServerError, "unsupported file source type")
 	}
-}
-
-func redactURLForLog(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return "<invalid-url>"
-	}
-	u.User = nil
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String()
 }
 
 // fetchStoredFileContent retrieves file bytes from object storage or DB blob.
@@ -1439,7 +1428,12 @@ func fetchFileContentForArchive(ctx context.Context, file *tables.TableSkillFile
 		if file.SourceURL == nil || *file.SourceURL == "" {
 			return nil, fmt.Errorf("url source has no source_url")
 		}
-		return fetchURLSafe(ctx, *file.SourceURL)
+		data, err := fetchURLSafe(ctx, *file.SourceURL)
+		if err != nil {
+			// Archive handlers log this error. The fetch error may contain a URL.
+			return nil, fmt.Errorf("failed to fetch from URL source %s", lib.SkillSourceOrigin(*file.SourceURL))
+		}
+		return data, nil
 
 	case tables.SkillSourceTypeText, tables.SkillSourceTypeDataURL, tables.SkillSourceTypeUpload:
 		// Handle transient pre-storage content (available at create/update time
