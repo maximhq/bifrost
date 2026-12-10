@@ -97,6 +97,9 @@ type contextTransport struct{}
 // before the final status line.
 const maxInterimResponses = 10
 
+// maxResponseHeaderBufferSize caps the reader readResponseHeaders grows to for a
+// response header block larger than the client's ReadBufferSize; it matches the
+// gateway server's own 64 KB read buffer.
 const maxResponseHeaderBufferSize = 64 * 1024
 
 var errTooManyInterimResponses = errors.New("too many 1xx interim responses")
@@ -286,7 +289,12 @@ func deadlineFor(timeout time.Duration, ctx context.Context) time.Time {
 }
 
 // readResponseHeaders parses the status line and headers, skipping 1xx interim
-// responses the way Response.ReadLimitBody does.
+// responses the way Response.ReadLimitBody does. It returns the reader the body
+// must be read from. When a header block does not fit br's buffer
+// (ErrSmallBuffer), it re-reads the same response through a reader twice the
+// size, doubling up to maxResponseHeaderBufferSize; the bytes already received
+// carry over, so the request is not sent again. br stays owned by the caller and
+// must not be released before the body has been read from the returned reader.
 func readResponseHeaders(resp *fasthttp.Response, br *bufio.Reader) (*bufio.Reader, error) {
 	rd := br
 	read := func() error {
