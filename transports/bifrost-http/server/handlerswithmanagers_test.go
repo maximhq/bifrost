@@ -21,8 +21,8 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// relayListingStore is a config store holding no relays. It counts each time the relays are
-// listed, so a test can tell a rebuild from the startup load.
+// relayListingStore is a config store holding no relays over the database of the store it wraps.
+// It counts each time the relays are listed, so a test can tell a rebuild from the startup load.
 type relayListingStore struct {
 	configstore.ConfigStore
 	lists atomic.Int32
@@ -51,9 +51,17 @@ func routeStatus(r *router.Router, method, path string) int {
 func TestRelaysHandlerIsBuiltWhenTheRelaysLoad(t *testing.T) {
 	SetLogger(noopTestLogger{})
 	t.Cleanup(func() { SetLogger(nil) })
-	store := &relayListingStore{}
-	config := &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
-	require.NoError(t, config.AttachLiveStore(liveStoreForTest(t)))
+	db, err := configstore.NewConfigStore(context.Background(), &configstore.Config{
+		Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+		Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+	}, noopTestLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+	store := &relayListingStore{ConfigStore: db}
+	config := &lib.Config{ConfigStore: store}
+	live := liveStoreForTest(t)
+	require.NoError(t, config.AttachLiveStore(live))
+	require.NoError(t, live.LoadAll(context.Background(), db.DB()))
 	s := &BifrostHTTPServer{
 		Ctx:    schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
 		Config: config,
@@ -63,7 +71,7 @@ func TestRelaysHandlerIsBuiltWhenTheRelaysLoad(t *testing.T) {
 	s.InitializeRelays(context.Background(), nil)
 	require.Equal(t, int32(1), store.lists.Load(), "the relays load once at startup")
 
-	require.NoError(t, s.ReloadProxyConfig(context.Background(), nil))
+	require.NoError(t, s.ReloadProxyConfig(context.Background()))
 	require.Equal(t, int32(2), store.lists.Load(), "a proxy change applied before the routes are registered rebuilds the relays")
 	require.NotNil(t, s.RelaysHandler, "the relays handler is built when the relays load")
 	require.Equal(t, fasthttp.StatusTeapot, routeStatus(s.Router, fasthttp.MethodGet, "/api/relays"), "the management routes are registered by RegisterAPIRoutes")
@@ -87,7 +95,7 @@ func TestSidekiqRoutesWithoutARunnerAnswerUnavailable(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close(context.Background()) })
 
 	live := liveStoreForTest(t)
-	config := &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	config := &lib.Config{ConfigStore: store}
 	require.NoError(t, config.AttachLiveStore(live))
 	config.FeatureFlags, err = featureflags.New(live, featureflags.Config{})
 	require.NoError(t, err)

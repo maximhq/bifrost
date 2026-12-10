@@ -1922,7 +1922,12 @@ func newGateway(t *testing.T, u *gwUpstream, setup gwSetup) *gateway {
 		}
 	}
 	config := providerStore(t, providers, setup.keys)
-	config.ClientConfig = &configstore.ClientConfig{AllowDirectKeys: setup.allowDirectKeys}
+	if err := config.ConfigStore.UpdateClientConfig(ctx, &configstore.ClientConfig{AllowDirectKeys: setup.allowDirectKeys}); err != nil {
+		t.Fatalf("writing the client settings: %v", err)
+	}
+	if err := config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindClientSettings, ID: livestore.SettingsID}}); err != nil {
+		t.Fatalf("refreshing the client settings: %v", err)
+	}
 	storeGovernance(t, config, setup.governance)
 	governancePlugin, err := governance.Init(ctx, &governance.Config{}, logger, nil, config.LiveStore, setup.catalog, nil)
 	if err != nil {
