@@ -156838,7 +156838,7 @@
     },
     {
       "name": "91. Streaming raw_response retains every provider SSE frame (#7144) (raw-stream-frames)",
-      "description": "Issue #7144: with send_back_raw_response enabled, the OpenAI-compatible chat streaming\nloop attached ExtraFields.RawResponse only inside the branch that forwards chunks\ncarrying content/reasoning/audio/tool calls. Role-only, finish-only and usage-only\nframes are documented parts of an OpenAI stream, but none of them reaches that branch,\nso their bytes were discarded before framework/streaming could reconstruct\nraw_response - which it does purely by concatenating chunk.RawResponse. The usage-only\nframe is the provider's authoritative token count and is what Bifrost bills from, so\nthe captured audit trail could not be reconciled against a provider invoice.\n\nThe mirror defect lived on the Responses-over-Chat fallback, where one upstream chat\nframe spreads into several Responses events and each was stamped with the same payload,\nmaking a single frame appear N times.\n\n91.1 pins the usage-only frame surviving on the direct chat path, and that Bifrost still\nreports normalized usage (proving the frame is read, not merely recorded).\n91.2 pins the finish-only frame surviving, captured exactly once.\n91.3 pins the fallback path no longer duplicating frames.\n\nThe refusal/annotation forwarding fix from the same change is not pinned here: a live\nmodel cannot be reliably made to emit delta.refusal, so it is covered by the Go tests\nTestChatStreamForwardsRefusalOnlyDelta / TestChatStreamForwardsAnnotationOnlyDelta.",
+      "description": "Issue #7144: with send_back_raw_response enabled, the OpenAI-compatible chat streaming\nloop attached ExtraFields.RawResponse only inside the branch that forwards chunks\ncarrying content/reasoning/audio/tool calls. Role-only, finish-only and usage-only\nframes are documented parts of an OpenAI stream, but none of them reaches that branch,\nso their bytes were discarded before framework/streaming could reconstruct\nraw_response - which it does purely by concatenating chunk.RawResponse. The usage-only\nframe is the provider's authoritative token count and is what Bifrost bills from, so\nthe captured audit trail could not be reconciled against a provider invoice.\n\nThe mirror defect lived on the Responses-over-Chat fallback, where one upstream chat\nframe spreads into several Responses events and each was stamped with the same payload,\nmaking a single frame appear N times.\n\n91.1 pins the usage-only frame surviving on the direct chat path, and that Bifrost still\nreports normalized usage (proving the frame is read, not merely recorded).\n91.2 pins the finish-only frame surviving, captured exactly once.\n91.3 pins the fallback path no longer duplicating frames.\n\nThe refusal/annotation forwarding fix from the same change is not pinned here: a live\nmodel cannot be reliably made to emit delta.refusal, so it is covered by the Go tests\nTestChatStreamForwardsRefusalOnlyDelta / TestChatStreamForwardsAnnotationOnlyDelta.\n\nThe Anthropic Responses stream handler (Anthropic, Bedrock InvokeModel, Vertex and Azure Claude) had the same gap: off the Anthropic routes message_delta makes no chunk of its own, so its frame (stop_reason, usage, stop_details, safeguard_results) was dropped from raw_response. It is now held and rides ahead of message_stop on the closing chunk, as the Converse stream holds messageStop and metadata. 91.a1 pins it on /v1/responses; red before the fix.",
       "item": [
         {
           "name": "91.1 openai/gpt-4o-mini /v1/chat/completions streaming - raw_response retains the usage-only frame - #7144",
@@ -157221,6 +157221,80 @@
             }
           },
           "response": []
+        },
+        {
+          "name": "91.a1 anthropic/claude-haiku-4-5 /v1/responses streaming - raw_response retains the message_delta event - raw-stream-frames",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-response",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"stream\": true,\n  \"max_output_tokens\": 48,\n  \"input\": \"Say hello in one short sentence.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Off the Anthropic routes the Anthropic stream handler makes no chunk for message_delta (its stop",
+                  "// reason, usage, stop_details and safeguard_results go out on the completion chunk), so its frame was",
+                  "// dropped from raw_response: a logged Claude stream on /v1/responses, /bedrock or the Go SDK lost them.",
+                  "var text = pm.response.text() || '';",
+                  "pm.test('91.a1 streaming request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var rawFrames = [];",
+                  "text.split('\\n').forEach(function (l) {",
+                  "  if (l.indexOf('data: ') !== 0) { return; }",
+                  "  var p = l.slice(6).trim();",
+                  "  if (p === '[DONE]' || !p.length) { return; }",
+                  "  var j; try { j = JSON.parse(p); } catch (e) { return; }",
+                  "  var rr = (j.extra_fields || (j.response && j.response.extra_fields) || {}).raw_response;",
+                  "  if (rr === undefined || rr === null) { return; }",
+                  "  if (typeof rr !== 'string') { rr = JSON.stringify(rr); }",
+                  "  rr.split('\\n\\n').forEach(function (f) { if (f.trim().length) { rawFrames.push(f.trim()); } });",
+                  "});",
+                  "var types = rawFrames.map(function (f) { try { return JSON.parse(f).type; } catch (e) { return '<unparsed>'; } });",
+                  "var dbg = ' | frames=' + types.join(' > ');",
+                  "pm.test('91.a1 raw_response carries exactly one message_delta frame with its stop_reason', function () {",
+                  "  var deltas = rawFrames.filter(function (f, i) { return types[i] === 'message_delta'; });",
+                  "  pm.expect(deltas.length, 'message_delta frames' + dbg).to.eql(1);",
+                  "  pm.expect(JSON.parse(deltas[0]).delta.stop_reason, 'message_delta: ' + deltas[0]).to.be.a('string');",
+                  "});",
+                  "pm.test('91.a1 message_delta sits before message_stop, as Anthropic sent them', function () {",
+                  "  pm.expect(types.filter(function (t) { return t === 'message_stop'; }).length, 'message_stop frames' + dbg).to.eql(1);",
+                  "  var d = types.indexOf('message_delta');",
+                  "  pm.expect(d, 'no message_delta frame' + dbg).to.be.above(-1);",
+                  "  pm.expect(d, 'order' + dbg).to.be.below(types.indexOf('message_stop'));",
+                  "});",
+                  "pm.test('91.a1 no placeholder stands in for an upstream event', function () {",
+                  "  pm.expect(rawFrames.indexOf('{}'), 'a \"{}\" frame was recorded' + dbg).to.eql(-1);",
+                  "});"
+                ]
+              }
+            }
+          ]
         }
       ]
     },

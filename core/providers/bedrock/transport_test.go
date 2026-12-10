@@ -1611,28 +1611,6 @@ func TestConverseStreamRecordsEveryUpstreamEventRaw(t *testing.T) {
 	}
 }
 
-// BenchmarkHeldStreamRawStreamEnd measures what a converse stream with raw responses on now does
-// at its end: hold the three payload-free events (contentBlockStop, messageStop, metadata) and hand
-// them to the four closing chunks. With raw responses off none of this runs.
-func BenchmarkHeldStreamRawStreamEnd(b *testing.B) {
-	events := [][]byte{
-		[]byte(`{"contentBlockIndex":0,"p":"abcdefghij"}`),
-		[]byte(`{"additionalModelResponseFields":{"stop_sequence":"three"},"p":"abcdefghijklmnop","stopReason":"stop_sequence"}`),
-		[]byte(`{"metrics":{"latencyMs":760},"p":"abcdefghijklmnopqrstuvwxyzABCDEF","usage":{"inputTokens":32,"outputTokens":5,"totalTokens":37}}`),
-	}
-	b.ReportAllocs()
-	for b.Loop() {
-		var held heldStreamRaw
-		for _, e := range events {
-			held.hold(e)
-		}
-		for i := 0; i < 4; i++ {
-			var extra schemas.BifrostResponseExtraFields
-			held.attach(&extra, i == 3)
-		}
-	}
-}
-
 // TestConverseSyntheticStructuredOutput_FinishReason pins the bf_so_* path's finish_reason: only a
 // reply whose sole tool call is the synthetic tool becomes "stop"; a caller tool call keeps
 // "tool_calls" so an agent loop runs the tool instead of stopping.
