@@ -18,10 +18,11 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { TruncatedLabel } from "@/components/ui/truncatedLabel";
+import { PIN_SHADOW_RIGHT } from "@/components/table/columnPinning";
+import { LogTimeCell } from "@/app/workspace/logs/views/columns";
 import { useToast } from "@/hooks/use-toast";
 import { useDebouncedValue } from "@/hooks/useDebounce";
-import { getLocale } from "@/lib/i18n";
-import { dateFnsLocale } from "@/lib/i18n/dateLocale";
 import {
 	getErrorMessage,
 	useDeleteEvalRunMutation,
@@ -31,9 +32,9 @@ import {
 } from "@/lib/store";
 import type { Run, RunStatus } from "@/lib/types/evalRuns";
 import { showLoadError } from "@/lib/utils/loadError";
-import { formatDistanceToNow } from "date-fns";
 import { Columns2, Download, FlaskConical, MoreHorizontal, Plus, RotateCw, Search, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { parseAsStringLiteral, useQueryState } from "nuqs";
+import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RunsPagination } from "./runsPagination";
 import { NewRunSheet } from "./newRunSheet";
@@ -47,6 +48,8 @@ import {
 	runPassRate,
 	runProgress,
 	runTrend,
+	type RunTrendSlot,
+	stableSlots,
 	toggleSelected,
 } from "./runUtils";
 import { RunsTrend, trendColor } from "./runsTrend";
@@ -55,6 +58,20 @@ const PAGE_SIZE = 25;
 // How many evaluators get their own column and their own line on the trend chart.
 const MAX_EVALUATOR_COLUMNS = 4;
 const ANY_STATUS = "__any__";
+// Fixed column widths in pixels, so a refetch, a filter or a run's progress never moves a column.
+// A wider table shares the spare room between them in these proportions.
+const COLUMN_WIDTHS = {
+	select: 48,
+	run: 224,
+	target: 224,
+	dataset: 176,
+	status: 160,
+	passed: 144,
+	evaluator: 192,
+	started: 144,
+	duration: 96,
+	actions: 56,
+};
 const STATUSES: RunStatus[] = ["running", "completed", "failed", "stopped", "queued"];
 
 interface RunsListProps {
@@ -87,14 +104,16 @@ export function RunsList({ canCreate, canUpdate, canDelete, onOpen, onCompare }:
 	const { t: tCommon } = useTranslation("common");
 	const { toast } = useToast();
 	const [search, setSearch] = useState("");
-	const [status, setStatus] = useState(ANY_STATUS);
+	// The status filter lives in the URL, so a refresh or a shared link keeps it.
+	const [statusFilter, setStatusFilter] = useQueryState("status", parseAsStringLiteral(STATUSES));
+	const status = statusFilter ?? ANY_STATUS;
 	const [offset, setOffset] = useState(0);
 	const [selected, setSelected] = useState<string[]>([]);
 	const [formOpen, setFormOpen] = useState(false);
 	const [toDelete, setToDelete] = useState<Run | null>(null);
 	const debouncedSearch = useDebouncedValue(search, 300);
 
-	const params = { limit: PAGE_SIZE, offset, search: debouncedSearch || undefined, status: status === ANY_STATUS ? undefined : status };
+	const params = { limit: PAGE_SIZE, offset, search: debouncedSearch || undefined, status: statusFilter ?? undefined };
 	const { data, currentData, error, refetch } = useGetEvalRunsQuery(params);
 	const runs = useMemo(() => data?.runs ?? [], [data]);
 	// The list keeps itself fresh while a run on it is still going.
@@ -106,6 +125,12 @@ export function RunsList({ canCreate, canUpdate, canDelete, onOpen, onCompare }:
 	const [rerunRun] = useRerunEvalRunMutation();
 	const total = data?.total ?? 0;
 	const trend = useMemo(() => runTrend(runs, MAX_EVALUATOR_COLUMNS), [runs]);
+	// What the list has shown so far stays laid out, so an empty or narrow search moves nothing.
+	const slotsRef = useRef<RunTrendSlot[]>([]);
+	slotsRef.current = stableSlots(slotsRef.current, trend.series, MAX_EVALUATOR_COLUMNS);
+	const slots = slotsRef.current;
+	const chartShownRef = useRef(false);
+	chartShownRef.current ||= trend.points.length >= 2;
 	const filtered = Boolean(debouncedSearch) || status !== ANY_STATUS;
 	const now = Date.now();
 
@@ -147,263 +172,304 @@ export function RunsList({ canCreate, canUpdate, canDelete, onOpen, onCompare }:
 	}
 
 	return (
-		<div className="flex h-[calc(var(--app-content-viewport)_-_var(--app-bottom-padding))] flex-col gap-3">
-			<PageTitle title={t("evals.runs.list.title")}>{t("evals.runs.list.description")}</PageTitle>
-			{sheet}
+		<div className="no-padding-parent no-border-parent bg-background h-[calc(var(--app-content-viewport)_-_var(--app-bottom-padding))] w-full">
+			<div className="bg-card flex h-full w-full flex-col gap-3 overflow-hidden rounded-sm border p-4">
+				<PageTitle title={t("evals.runs.list.title")}>{t("evals.runs.list.description")}</PageTitle>
+				{sheet}
 
-			<div className="flex flex-wrap items-center gap-2">
-				<div className="relative">
-					<Search className="text-muted-foreground absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2" />
-					<Input
-						className="h-7.5 w-64 pl-8"
-						value={search}
-						placeholder={t("evals.runs.list.searchPlaceholder")}
-						aria-label={t("evals.runs.list.searchPlaceholder")}
-						onChange={(event) => {
-							setSearch(event.target.value);
+				<div className="flex flex-wrap items-center gap-2">
+					<div className="relative">
+						<Search className="text-muted-foreground absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2" />
+						<Input
+							className="h-8 w-64 pl-8"
+							value={search}
+							placeholder={t("evals.runs.list.searchPlaceholder")}
+							aria-label={t("evals.runs.list.searchPlaceholder")}
+							onChange={(event) => {
+								setSearch(event.target.value);
+								setOffset(0);
+							}}
+							data-testid="runs-search-input"
+						/>
+					</div>
+					<Select
+						value={status}
+						onValueChange={(value) => {
+							void setStatusFilter(STATUSES.find((item) => item === value) ?? null);
 							setOffset(0);
 						}}
-						data-testid="runs-search-input"
-					/>
-				</div>
-				<Select
-					value={status}
-					onValueChange={(value) => {
-						setStatus(value);
-						setOffset(0);
-					}}
-				>
-					<SelectTrigger className="h-7.5 w-40" aria-label={t("evals.runs.list.columns.status")} data-testid="runs-status-filter">
-						<SelectValue />
-					</SelectTrigger>
-					<SelectContent>
-						<SelectItem value={ANY_STATUS}>{t("evals.runs.list.anyStatus")}</SelectItem>
-						{STATUSES.map((item) => (
-							<SelectItem key={item} value={item}>
-								{t(`evals.runs.status.${item}`)}
-							</SelectItem>
-						))}
-					</SelectContent>
-				</Select>
-				<span className="grow" />
-				{selected.length > 0 && (
-					<span className="text-muted-foreground text-sm" data-testid="runs-selected-count">
-						{t("evals.runs.list.selected", { count: selected.length })}
-					</span>
-				)}
-				<Button variant="outline" disabled={selected.length < 2} onClick={() => onCompare(selected)} data-testid="runs-compare-btn">
-					<Columns2 className="h-4 w-4" />
-					{t("evals.runs.list.compare")}
-				</Button>
-				{canCreate && (
-					<Button onClick={() => setFormOpen(true)} data-testid="runs-create-btn">
-						<Plus className="h-4 w-4" />
-						{t("evals.runs.list.newRun")}
-					</Button>
-				)}
-			</div>
-
-			{trend.points.length >= 2 && <RunsTrend points={trend.points} series={trend.series} />}
-
-			<div className="min-h-0 grow overflow-auto rounded-sm border">
-				<Table data-testid="runs-table">
-					<TableHeader>
-						<TableRow>
-							<TableHead className="w-10" />
-							<TableHead>{t("evals.runs.list.columns.run")}</TableHead>
-							<TableHead>{t("evals.runs.list.columns.target")}</TableHead>
-							<TableHead>{t("evals.runs.list.columns.dataset")}</TableHead>
-							<TableHead>{t("evals.runs.list.columns.status")}</TableHead>
-							<TableHead>{t("evals.runs.list.columns.passed")}</TableHead>
-							{trend.series.map((series, index) => (
-								<TableHead key={series.id} className="py-2" data-testid={`runs-evaluator-column-${series.name}`}>
-									<span className="flex items-center gap-1.5">
-										<span className="h-2 w-2 shrink-0 rounded-full" style={{ background: trendColor(index + 1) }} />
-										<span className="max-w-32 truncate">{series.name}</span>
-									</span>
-									<span className="text-muted-foreground font-mono text-xs font-normal">
-										{Math.round(series.average)}% {t("evals.runs.compare.avg")}
-									</span>
-								</TableHead>
+					>
+						<SelectTrigger size="sm" className="w-40" aria-label={t("evals.runs.list.columns.status")} data-testid="runs-status-filter">
+							<SelectValue />
+						</SelectTrigger>
+						<SelectContent>
+							<SelectItem value={ANY_STATUS}>{t("evals.runs.list.anyStatus")}</SelectItem>
+							{STATUSES.map((item) => (
+								<SelectItem key={item} value={item}>
+									{t(`evals.runs.status.${item}`)}
+								</SelectItem>
 							))}
-							<TableHead>{t("evals.runs.list.columns.started")}</TableHead>
-							<TableHead>{t("evals.runs.list.columns.duration")}</TableHead>
-							<TableHead className="w-12" />
-						</TableRow>
-					</TableHeader>
-					<TableBody className={currentData ? undefined : "opacity-60"}>
-						{runs.length === 0 && (
+						</SelectContent>
+					</Select>
+					<span className="grow" />
+					{selected.length > 0 && (
+						<span className="text-muted-foreground text-sm" data-testid="runs-selected-count">
+							{t("evals.runs.list.selected", { count: selected.length })}
+						</span>
+					)}
+					<Button
+						variant="outline"
+						size="sm"
+						disabled={selected.length < 2}
+						onClick={() => onCompare(selected)}
+						data-testid="runs-compare-btn"
+					>
+						<Columns2 className="h-4 w-4" />
+						{t("evals.runs.list.compare")}
+					</Button>
+					{canCreate && (
+						<Button size="sm" onClick={() => setFormOpen(true)} data-testid="runs-create-btn">
+							<Plus className="h-4 w-4" />
+							{t("evals.runs.list.newRun")}
+						</Button>
+					)}
+				</div>
+
+				{chartShownRef.current && <RunsTrend points={trend.points} series={slots} />}
+
+				<div className="min-h-0 grow overflow-hidden rounded-sm border">
+					<Table
+						data-testid="runs-table"
+						// The scroller fills the box, so the sideways scrollbar sits at its foot, not under the last row.
+						containerClassName="h-full overflow-auto"
+						className="table-fixed"
+						style={{
+							minWidth: Object.values(COLUMN_WIDTHS).reduce((sum, width) => sum + width, COLUMN_WIDTHS.evaluator * (slots.length - 1)),
+						}}
+					>
+						<TableHeader>
 							<TableRow>
-								<TableCell colSpan={9 + trend.series.length} className="text-muted-foreground h-24 text-center">
-									{t("evals.runs.list.noResults")}
-								</TableCell>
+								<TableHead style={{ width: COLUMN_WIDTHS.select }} />
+								<TableHead style={{ width: COLUMN_WIDTHS.run }}>{t("evals.runs.list.columns.run")}</TableHead>
+								<TableHead style={{ width: COLUMN_WIDTHS.target }}>{t("evals.runs.list.columns.target")}</TableHead>
+								<TableHead style={{ width: COLUMN_WIDTHS.dataset }}>{t("evals.runs.list.columns.dataset")}</TableHead>
+								<TableHead style={{ width: COLUMN_WIDTHS.status }}>{t("evals.runs.list.columns.status")}</TableHead>
+								<TableHead style={{ width: COLUMN_WIDTHS.passed }}>{t("evals.runs.list.columns.passed")}</TableHead>
+								{slots.map((series, index) => (
+									<TableHead
+										key={series.id}
+										style={{ width: COLUMN_WIDTHS.evaluator }}
+										data-testid={`runs-evaluator-column-${series.name}`}
+									>
+										<span className="flex items-center gap-1.5">
+											<span className="h-2 w-2 shrink-0 rounded-full" style={{ background: trendColor(index + 1) }} />
+											<TruncatedLabel tooltipSide="top">{series.name}</TruncatedLabel>
+											<span className="text-muted-foreground shrink-0 text-xs font-normal tabular-nums">
+												{series.average === undefined ? "–" : `${Math.round(series.average)}%`} {t("evals.runs.compare.avg")}
+											</span>
+										</span>
+									</TableHead>
+								))}
+								<TableHead style={{ width: COLUMN_WIDTHS.started }}>{t("evals.runs.list.columns.started")}</TableHead>
+								<TableHead style={{ width: COLUMN_WIDTHS.duration }}>{t("evals.runs.list.columns.duration")}</TableHead>
+								<TableHead className={`bg-muted sticky right-0 z-10 ${PIN_SHADOW_RIGHT}`} style={{ width: COLUMN_WIDTHS.actions }} />
 							</TableRow>
-						)}
-						{runs.map((run) => {
-							const progress = runProgress(run);
-							const passRate = runPassRate(run);
-							return (
-								<TableRow key={run.id} data-state={selected.includes(run.id) ? "selected" : undefined} data-testid={`run-row-${run.name}`}>
-									<TableCell>
-										<Checkbox
-											checked={selected.includes(run.id)}
-											onCheckedChange={() => setSelected((current) => toggleSelected(current, run.id, MAX_COMPARED_RUNS))}
-											aria-label={t("evals.runs.list.selectRun", { name: run.name })}
-											data-testid={`run-select-${run.name}`}
-										/>
-									</TableCell>
-									<TableCell>
-										<button
-											type="button"
-											className="font-medium hover:underline"
-											onClick={() => onOpen(run.id)}
-											data-testid={`run-link-${run.name}`}
-										>
-											{run.name}
-										</button>
-										<div className="text-muted-foreground text-xs">{t("evals.runs.list.evaluators", { count: run.evaluators.length })}</div>
-									</TableCell>
-									<TableCell>
-										<Badge variant="outline" className="mr-1.5 rounded-sm">
-											{t(`evals.runs.targets.${run.target_type}`)}
-										</Badge>
-										<span className="text-sm">{targetText(run)}</span>
-									</TableCell>
-									<TableCell>
-										{datasetNames.get(run.dataset_id) ?? run.dataset_id}{" "}
-										<span className="text-muted-foreground">v{run.dataset_version}</span>
-									</TableCell>
-									<TableCell>
-										<RunStatusLabel status={run.status} />
-										{isRunActive(run.status) && (
-											<>
-												<div
-													role="progressbar"
-													aria-valuenow={progress.percent}
-													aria-valuemin={0}
-													aria-valuemax={100}
-													className="bg-muted mt-1 h-1 w-36 rounded-full"
-												>
-													<div className="h-1 rounded-full bg-blue-600" style={{ width: `${progress.percent}%` }} />
-												</div>
-												<div className="text-muted-foreground font-mono text-xs">
-													{t("evals.runs.list.progress", { done: progress.done, total: progress.total })}
-												</div>
-											</>
-										)}
-										{run.error && <div className="text-muted-foreground max-w-56 truncate text-xs">{run.error}</div>}
-									</TableCell>
-									<TableCell className="font-mono">
-										{passRate === null ? (
-											<span className="text-muted-foreground font-sans">{t("evals.runs.list.notScored")}</span>
-										) : (
-											<>
-												{passRate}%{" "}
-												<span className="text-muted-foreground">
-													{t("evals.runs.list.passedOf", { passed: run.passed, total: run.counts.completed ?? 0 })}
-												</span>
-											</>
-										)}
-									</TableCell>
-									{trend.series.map((series, index) => {
-										const scored = run.summary?.evaluators.find((item) => item.evaluator_id === series.id && item.scored > 0);
-										return (
-											<TableCell key={series.id} className="font-mono whitespace-nowrap">
-												{scored ? (
-													<>
-														{Math.round(scored.pass_rate)}%
-														{scored.mean !== undefined && (
-															<span className="text-muted-foreground"> · {Math.round(scored.mean * 100) / 100}</span>
-														)}
-														<div className="bg-muted mt-1 h-0.5 w-20 rounded-full" aria-hidden>
-															<div
-																className="h-0.5 rounded-full"
-																style={{ width: `${Math.max(0, Math.min(100, scored.pass_rate))}%`, background: trendColor(index + 1) }}
-															/>
-														</div>
-													</>
-												) : (
-													<span className="text-muted-foreground">–</span>
-												)}
-											</TableCell>
-										);
-									})}
-									<TableCell className="text-muted-foreground whitespace-nowrap">
-										{formatDistanceToNow(new Date(run.created_at), { addSuffix: true, locale: dateFnsLocale(getLocale()) })}
-									</TableCell>
-									<TableCell className="text-muted-foreground font-mono">{formatDuration(runDurationMs(run, now))}</TableCell>
-									<TableCell>
-										<DropdownMenu>
-											<DropdownMenuTrigger asChild>
-												<Button
-													variant="ghost"
-													size="icon"
-													className="size-7.5"
-													aria-label={t("evals.runs.list.actionsFor", { name: run.name })}
-													data-testid={`run-actions-${run.name}`}
-												>
-													<MoreHorizontal className="h-4 w-4" />
-												</Button>
-											</DropdownMenuTrigger>
-											<DropdownMenuContent align="end">
-												{canUpdate && !isRunActive(run.status) && (
-													<DropdownMenuItem
-														onClick={() =>
-															void attempt(() => rerunRun({ id: run.id, scope: "failed" }).unwrap(), t("evals.runs.report.rerunStarted"))
-														}
-													>
-														<RotateCw className="h-4 w-4" />
-														{t("evals.runs.report.rerunFailed")}
-													</DropdownMenuItem>
-												)}
-												<DropdownMenuItem asChild>
-													<a href={runExportUrl(run.id)} download>
-														<Download className="h-4 w-4" />
-														{t("evals.runs.report.exportCsv")}
-													</a>
-												</DropdownMenuItem>
-												{canDelete && !isRunActive(run.status) && (
-													<DropdownMenuItem variant="destructive" onClick={() => setToDelete(run)} data-testid={`run-delete-${run.name}`}>
-														<Trash2 className="h-4 w-4" />
-														{tCommon("delete")}
-													</DropdownMenuItem>
-												)}
-											</DropdownMenuContent>
-										</DropdownMenu>
+						</TableHeader>
+						<TableBody className={currentData ? undefined : "opacity-60"}>
+							{runs.length === 0 && (
+								<TableRow>
+									<TableCell colSpan={9 + slots.length} className="text-muted-foreground h-24 text-center">
+										{t("evals.runs.list.noResults")}
 									</TableCell>
 								</TableRow>
-							);
-						})}
-					</TableBody>
-				</Table>
+							)}
+							{runs.map((run) => {
+								const progress = runProgress(run);
+								const passRate = runPassRate(run);
+								return (
+									<TableRow
+										key={run.id}
+										className="group h-11 cursor-pointer text-xs [&>td]:py-1.5"
+										onClick={() => onOpen(run.id)}
+										data-state={selected.includes(run.id) ? "selected" : undefined}
+										data-testid={`run-row-${run.name}`}
+									>
+										{/* Picking a run or using its menu must not open it. */}
+										<TableCell onClick={(event) => event.stopPropagation()}>
+											<Checkbox
+												checked={selected.includes(run.id)}
+												onCheckedChange={() => setSelected((current) => toggleSelected(current, run.id, MAX_COMPARED_RUNS))}
+												aria-label={t("evals.runs.list.selectRun", { name: run.name })}
+												data-testid={`run-select-${run.name}`}
+											/>
+										</TableCell>
+										<TableCell>
+											{/* No handler of its own: it is the keyboard's way in, and its click reaches the row. */}
+											<button
+												type="button"
+												className="focus-visible:ring-ring flex max-w-full cursor-pointer flex-col rounded-sm text-left leading-tight focus-visible:ring-2 focus-visible:outline-none"
+												data-testid={`run-link-${run.name}`}
+											>
+												<span className="max-w-full truncate font-medium" title={run.name}>
+													{run.name}
+												</span>
+												<span className="text-muted-foreground text-[10.5px]">
+													{t("evals.runs.list.evaluators", { count: run.evaluators.length })}
+												</span>
+											</button>
+										</TableCell>
+										<TableCell className="truncate">
+											<Badge variant="outline" className="mr-1.5 rounded-sm">
+												{t(`evals.runs.targets.${run.target_type}`)}
+											</Badge>
+											<span title={targetText(run)}>{targetText(run)}</span>
+										</TableCell>
+										<TableCell className="truncate" title={datasetNames.get(run.dataset_id) ?? run.dataset_id}>
+											{datasetNames.get(run.dataset_id) ?? run.dataset_id}{" "}
+											<span className="text-muted-foreground">v{run.dataset_version}</span>
+										</TableCell>
+										<TableCell>
+											<div className="flex flex-col leading-tight">
+												<RunStatusLabel status={run.status} />
+												{isRunActive(run.status) && (
+													<span className="flex items-center gap-1.5">
+														<span
+															role="progressbar"
+															aria-valuenow={progress.percent}
+															aria-valuemin={0}
+															aria-valuemax={100}
+															className="bg-muted h-1 w-24 rounded-full"
+														>
+															<span className="block h-1 rounded-full bg-blue-600" style={{ width: `${progress.percent}%` }} />
+														</span>
+														<span className="text-muted-foreground text-[10.5px] tabular-nums">
+															{t("evals.runs.list.progress", { done: progress.done, total: progress.total })}
+														</span>
+													</span>
+												)}
+												{run.error && (
+													<span className="text-muted-foreground truncate text-[10.5px]" title={run.error}>
+														{run.error}
+													</span>
+												)}
+											</div>
+										</TableCell>
+										<TableCell className="truncate tabular-nums">
+											{passRate === null ? (
+												<span className="text-muted-foreground">{t("evals.runs.list.notScored")}</span>
+											) : (
+												<>
+													{passRate}%{" "}
+													<span className="text-muted-foreground">
+														{t("evals.runs.list.passedOf", { passed: run.passed, total: run.counts.completed ?? 0 })}
+													</span>
+												</>
+											)}
+										</TableCell>
+										{slots.map((series, index) => {
+											const scored = run.summary?.evaluators.find((item) => item.evaluator_id === series.id && item.scored > 0);
+											return (
+												<TableCell key={series.id} className="whitespace-nowrap tabular-nums">
+													{scored ? (
+														<>
+															{Math.round(scored.pass_rate)}%
+															{scored.mean !== undefined && (
+																<span className="text-muted-foreground"> · {Math.round(scored.mean * 100) / 100}</span>
+															)}
+															<div className="bg-muted mt-1 h-0.5 w-20 rounded-full" aria-hidden>
+																<div
+																	className="h-0.5 rounded-full"
+																	style={{ width: `${Math.max(0, Math.min(100, scored.pass_rate))}%`, background: trendColor(index + 1) }}
+																/>
+															</div>
+														</>
+													) : (
+														<span className="text-muted-foreground">–</span>
+													)}
+												</TableCell>
+											);
+										})}
+										<TableCell className="whitespace-nowrap">
+											<LogTimeCell timestamp={run.created_at} testId={`run-started-${run.name}`} opensDetails={false} />
+										</TableCell>
+										<TableCell className="text-muted-foreground tabular-nums">{formatDuration(runDurationMs(run, now))}</TableCell>
+										<TableCell
+											// Pinned, so the row's menu stays in view while the table scrolls sideways.
+											className={`group-hover:bg-muted group-data-[state=selected]:bg-muted dark:bg-card dark:group-hover:bg-muted dark:group-data-[state=selected]:bg-muted sticky right-0 z-10 bg-white ${PIN_SHADOW_RIGHT}`}
+											onClick={(event) => event.stopPropagation()}
+										>
+											<DropdownMenu>
+												<DropdownMenuTrigger asChild>
+													<Button
+														variant="ghost"
+														size="icon"
+														className="size-7.5"
+														aria-label={t("evals.runs.list.actionsFor", { name: run.name })}
+														data-testid={`run-actions-${run.name}`}
+													>
+														<MoreHorizontal className="h-4 w-4" />
+													</Button>
+												</DropdownMenuTrigger>
+												<DropdownMenuContent align="end">
+													{canUpdate && !isRunActive(run.status) && (
+														<DropdownMenuItem
+															onClick={() =>
+																void attempt(() => rerunRun({ id: run.id, scope: "failed" }).unwrap(), t("evals.runs.report.rerunStarted"))
+															}
+														>
+															<RotateCw className="h-4 w-4" />
+															{t("evals.runs.report.rerunFailed")}
+														</DropdownMenuItem>
+													)}
+													<DropdownMenuItem asChild>
+														<a href={runExportUrl(run.id)} download>
+															<Download className="h-4 w-4" />
+															{t("evals.runs.report.exportCsv")}
+														</a>
+													</DropdownMenuItem>
+													{canDelete && !isRunActive(run.status) && (
+														<DropdownMenuItem variant="destructive" onClick={() => setToDelete(run)} data-testid={`run-delete-${run.name}`}>
+															<Trash2 className="h-4 w-4" />
+															{tCommon("delete")}
+														</DropdownMenuItem>
+													)}
+												</DropdownMenuContent>
+											</DropdownMenu>
+										</TableCell>
+									</TableRow>
+								);
+							})}
+						</TableBody>
+					</Table>
+				</div>
+
+				<RunsPagination offset={offset} limit={PAGE_SIZE} total={total} onOffsetChange={setOffset} testId="runs" />
+
+				<AlertDialog open={toDelete !== null} onOpenChange={(open) => !open && setToDelete(null)}>
+					<AlertDialogContent>
+						<AlertDialogHeader>
+							<AlertDialogTitle>{t("evals.datasets.list.deleteTitle", { name: toDelete?.name ?? "" })}</AlertDialogTitle>
+							<AlertDialogDescription>{t("evals.runs.list.deleteDescription")}</AlertDialogDescription>
+						</AlertDialogHeader>
+						<AlertDialogFooter>
+							<AlertDialogCancel>{tCommon("cancel")}</AlertDialogCancel>
+							<AlertDialogAction
+								onClick={() => {
+									const run = toDelete;
+									setToDelete(null);
+									if (run) {
+										setSelected((current) => current.filter((id) => id !== run.id));
+										void attempt(() => deleteRun(run.id).unwrap(), t("evals.datasets.list.deleted", { name: run.name }));
+									}
+								}}
+								data-testid="run-delete-confirm-btn"
+							>
+								{tCommon("delete")}
+							</AlertDialogAction>
+						</AlertDialogFooter>
+					</AlertDialogContent>
+				</AlertDialog>
 			</div>
-
-			<RunsPagination offset={offset} limit={PAGE_SIZE} total={total} onOffsetChange={setOffset} testId="runs" />
-
-			<AlertDialog open={toDelete !== null} onOpenChange={(open) => !open && setToDelete(null)}>
-				<AlertDialogContent>
-					<AlertDialogHeader>
-						<AlertDialogTitle>{t("evals.datasets.list.deleteTitle", { name: toDelete?.name ?? "" })}</AlertDialogTitle>
-						<AlertDialogDescription>{t("evals.runs.list.deleteDescription")}</AlertDialogDescription>
-					</AlertDialogHeader>
-					<AlertDialogFooter>
-						<AlertDialogCancel>{tCommon("cancel")}</AlertDialogCancel>
-						<AlertDialogAction
-							onClick={() => {
-								const run = toDelete;
-								setToDelete(null);
-								if (run) {
-									setSelected((current) => current.filter((id) => id !== run.id));
-									void attempt(() => deleteRun(run.id).unwrap(), t("evals.datasets.list.deleted", { name: run.name }));
-								}
-							}}
-							data-testid="run-delete-confirm-btn"
-						>
-							{tCommon("delete")}
-						</AlertDialogAction>
-					</AlertDialogFooter>
-				</AlertDialogContent>
-			</AlertDialog>
 		</div>
 	);
 }

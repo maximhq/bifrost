@@ -12,6 +12,7 @@ import {
 	runPassRate,
 	runProgress,
 	runTrend,
+	stableSlots,
 	scoreDelta,
 	scoreRange,
 	signed,
@@ -189,5 +190,24 @@ describe("signed", () => {
 		expect(signed(1.5)).toBe("+1.5");
 		expect(signed(-0.333)).toBe("-0.33");
 		expect(signed(0)).toBe("0");
+	});
+});
+
+describe("stableSlots", () => {
+	const series = (id: string, average = 50) => ({ id, name: id, average });
+
+	it("keeps every place when nothing is shown", () => {
+		expect(stableSlots([series("a"), series("b")], [], 4)).toEqual([
+			{ id: "a", name: "a" },
+			{ id: "b", name: "b" },
+		]);
+	});
+
+	it("keeps an evaluator in its place and gives a vacated one to a newcomer", () => {
+		expect(stableSlots([series("a"), series("b")], [series("c", 10), series("b", 20)], 4)).toEqual([series("c", 10), series("b", 20)]);
+	});
+
+	it("adds newcomers up to the limit", () => {
+		expect(stableSlots([series("a")], [series("a"), series("b"), series("c")], 2)).toEqual([series("a"), series("b")]);
 	});
 });

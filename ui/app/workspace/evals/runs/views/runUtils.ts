@@ -154,6 +154,21 @@ export function runTrend(runs: Run[], maxSeries: number): { points: RunTrendPoin
 	return { points, series };
 }
 
+// A place for an evaluator in the list: its columns and its trend line. It has no average
+// when none of the runs shown was scored by it.
+export type RunTrendSlot = Omit<RunTrendSeries, "average"> & { average?: number };
+
+// stableSlots lays the evaluators of the runs shown over the places already taken, so a search
+// or a filter never removes a column. An evaluator keeps its place; a new one takes the place of
+// one that is no longer shown, or is added while there is room.
+export function stableSlots(previous: RunTrendSlot[], series: RunTrendSeries[], max: number): RunTrendSlot[] {
+	const shown = new Map(series.map((item) => [item.id, item]));
+	const taken = new Set(previous.map((item) => item.id));
+	const added = series.filter((item) => !taken.has(item.id));
+	const kept = previous.map((item) => shown.get(item.id) ?? added.shift() ?? { id: item.id, name: item.name });
+	return [...kept, ...added].slice(0, max);
+}
+
 // scoreDelta is how far an entry's score for an evaluator moved from the baseline
 // entry's score: positive when it scored higher. Null when either has no numeric score.
 export function scoreDelta(entry: RunEntry | null | undefined, baseline: RunEntry | null | undefined, evaluatorId: string): number | null {
