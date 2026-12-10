@@ -441,8 +441,7 @@ func boundManagementResult(result, inputSchema string) string {
 	if len(paging) > 0 {
 		advice = fmt.Sprintf("Ask for fewer rows with %s, then try again.", strings.Join(paging, " or "))
 	}
-	return fmt.Sprintf(`{"error":%q,"truncated":true}`,
-		fmt.Sprintf("result too large (%d bytes, more than the %d Warp accepts). %s", len(result), MaxToolResultBytes, advice))
+	return truncatedToolErrorResult(fmt.Sprintf("result too large (%d bytes, more than the %d Warp accepts). %s", len(result), MaxToolResultBytes, advice))
 }
 
 // managementPagingParams are the arguments that let a model ask for fewer rows.
