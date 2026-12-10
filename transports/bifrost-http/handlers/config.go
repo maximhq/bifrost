@@ -1021,8 +1021,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		updatedConfig.AsyncJobResultTTL = payload.ClientConfig.AsyncJobResultTTL
 	}
 
-	// Handle RequiredHeaders changes (no restart needed - governance plugin reads via pointer)
-	updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
+	// RequiredHeaders changes only when sent, so a save from another settings page keeps the
+	// header gate; null or [] clears it. No restart needed: the governance plugin reads it via pointer.
+	if _, present := clientConfigFields["required_headers"]; present {
+		updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
+	}
 
 	// Handle LoggingHeaders changes (no restart needed - logging plugin reads via pointer)
 	updatedConfig.LoggingHeaders = payload.ClientConfig.LoggingHeaders

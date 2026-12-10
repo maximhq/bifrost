@@ -2029,6 +2029,56 @@ func TestUpdateConfig_SkillsExternalClientURLPresence(t *testing.T) {
 	assert.Empty(t, persisted.SkillsExternalClientURL.GetValue())
 }
 
+// TestUpdateConfig_RequiredHeadersPresence checks that a save without required_headers keeps
+// the stored list, and that an explicit null or empty list clears it.
+func TestUpdateConfig_RequiredHeadersPresence(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	seed := func() {
+		cfg.ClientConfig.RequiredHeaders = []string{"x-tenant-id"}
+		require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	}
+	seed()
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+
+	requireStored := func(t *testing.T, want []string) {
+		t.Helper()
+		assert.Equal(t, want, cfg.ClientConfig.RequiredHeaders)
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		assert.Equal(t, want, persisted.RequiredHeaders)
+	}
+	requireCleared := func(t *testing.T) {
+		t.Helper()
+		assert.Empty(t, cfg.ClientConfig.RequiredHeaders)
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		assert.Empty(t, persisted.RequiredHeaders)
+	}
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	requireStored(t, []string{"x-tenant-id"})
+
+	replaced := putConfigCtx(`{"client_config":{"log_retention_days":8,"required_headers":["x-team-id"]}}`)
+	h.updateConfig(replaced)
+	require.Equal(t, fasthttp.StatusOK, replaced.Response.StatusCode(), string(replaced.Response.Body()))
+	requireStored(t, []string{"x-team-id"})
+
+	emptied := putConfigCtx(`{"client_config":{"log_retention_days":8,"required_headers":[]}}`)
+	h.updateConfig(emptied)
+	require.Equal(t, fasthttp.StatusOK, emptied.Response.StatusCode(), string(emptied.Response.Body()))
+	requireCleared(t)
+
+	seed()
+	nulled := putConfigCtx(`{"client_config":{"log_retention_days":8,"required_headers":null}}`)
+	h.updateConfig(nulled)
+	require.Equal(t, fasthttp.StatusOK, nulled.Response.StatusCode(), string(nulled.Response.Body()))
+	requireCleared(t)
+}
+
 // TestUpdateConfig_MCPClientMetadataURL pins persistence, partial-update semantics, and validation of the
 // hosted Client ID Metadata Document URL.
 func TestUpdateConfig_MCPClientMetadataURL(t *testing.T) {
