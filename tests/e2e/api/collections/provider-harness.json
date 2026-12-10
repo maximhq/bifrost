@@ -375364,7 +375364,7 @@
                   "    if (t.indexOf('data:') !== 0) { return; }",
                   "    var payload = t.slice(5).trim();",
                   "    if (!payload || payload === '[DONE]') { return; }",
-                  "    try { frames.push(JSON.parse(payload)); } catch (e) {}",
+                  "    try { frames.push(JSON.parse(payload)); } catch (e) { pm.expect.fail('malformed SSE data frame: ' + payload); }",
                   "  });",
                   "  pm.expect(frames.length, 'expected several SSE frames: ' + pm.response.text()).to.be.above(1);",
                   "  var priced = [];",
@@ -375532,7 +375532,7 @@
                   "  pm.expect(pm.response.code, 'request failed: ' + pm.response.text()).to.equal(200);",
                   "  costHeader();",
                   "  var usage = pm.response.json().usage || {};",
-                  "  pm.expect(typeof usage.cost === 'undefined' || typeof usage.cost === 'number', 'usage.cost must stay absent or the provider number, never the Bifrost breakdown: ' + JSON.stringify(usage)).to.equal(true);",
+                  "  pm.expect(usage, 'OpenAI sends no usage.cost, so Bifrost must not add one: ' + JSON.stringify(usage)).to.not.have.property('cost');",
                   "});"
                 ]
               }
