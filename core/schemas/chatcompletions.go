@@ -1435,10 +1435,13 @@ type ChatContentBlock struct {
 	CacheControl *CacheControl `json:"cache_control,omitempty"`
 	Citations    *Citations    `json:"citations,omitempty"`
 
-	// ReferenceIDs is Mistral's reference block payload: the indexes into the
-	// response citations the block points at. Without it the block decodes as a
-	// bare type and the citation payload is lost on the way to the client.
-	ReferenceIDs []int `json:"reference_ids,omitempty"`
+	// ReferenceIDs is Mistral's reference block payload: the entries the block
+	// points at in the response citations. A single array carries both integer
+	// indexes and string source names, so each entry keeps the JSON token it
+	// arrived as instead of forcing one Go type and failing the whole response on
+	// the other. Without it the block decodes as a bare type and the citation
+	// payload is lost on the way to the client.
+	ReferenceIDs []ReferenceID `json:"reference_ids,omitempty"`
 
 	// PromptCacheBreakpoint marks an explicit prompt-cache breakpoint on this block (OpenAI gpt-5.6+).
 	PromptCacheBreakpoint *PromptCacheBreakpoint `json:"prompt_cache_breakpoint,omitempty"`
@@ -1449,6 +1452,40 @@ type ChatContentBlock struct {
 
 	// GuardContent marks this text or image block for selective guardrail evaluation (Bedrock).
 	GuardContent *GuardContent `json:"guard_content,omitempty"`
+}
+
+// ReferenceID is one entry of a Mistral reference block's reference_ids array.
+// Mistral sends both integer citation indexes and string source names in the same
+// array, so a concrete Go type fails the whole response on the other form. The
+// entry keeps the JSON token it arrived as, which lets an integer and a string
+// round trip unchanged.
+type ReferenceID struct {
+	raw json.RawMessage
+}
+
+// UnmarshalJSON stores the token as it arrived instead of forcing it into one type.
+func (r *ReferenceID) UnmarshalJSON(data []byte) error {
+	r.raw = append(r.raw[:0], data...)
+	return nil
+}
+
+// MarshalJSON writes the stored token back unchanged, so the client sees the same
+// integer or string the provider sent.
+func (r ReferenceID) MarshalJSON() ([]byte, error) {
+	if len(r.raw) == 0 {
+		return []byte("null"), nil
+	}
+	return r.raw, nil
+}
+
+// String returns the entry as text: the value itself for a JSON string, and the
+// literal token for a JSON number.
+func (r ReferenceID) String() string {
+	var value string
+	if err := json.Unmarshal(r.raw, &value); err == nil {
+		return value
+	}
+	return string(r.raw)
 }
 
 // UnmarshalJSON normalizes Anthropic-style document content blocks

@@ -741,7 +741,8 @@ func TestMistralChatCompletionCitationContentArray(t *testing.T) {
 	require.NotNil(t, message.Content.ContentBlocks[0].Text)
 	require.Equal(t, "The filings are", *message.Content.ContentBlocks[0].Text)
 	require.Equal(t, schemas.ChatContentBlockType("reference"), message.Content.ContentBlocks[1].Type)
-	require.Equal(t, []int{0}, message.Content.ContentBlocks[1].ReferenceIDs)
+	require.Len(t, message.Content.ContentBlocks[1].ReferenceIDs, 1)
+	require.Equal(t, "0", message.Content.ContentBlocks[1].ReferenceIDs[0].String())
 	require.Equal(t, schemas.ChatContentBlockType("text"), message.Content.ContentBlocks[2].Type)
 	require.NotNil(t, message.Content.ContentBlocks[2].Text)
 	require.Equal(t, " in the annual report.", *message.Content.ContentBlocks[2].Text)
@@ -756,9 +757,9 @@ func TestMistralChatCompletionCitationContentArray(t *testing.T) {
 		Choices []struct {
 			Message struct {
 				Content []struct {
-					Type         string `json:"type"`
-					Text         string `json:"text"`
-					ReferenceIDs []int  `json:"reference_ids"`
+					Type         string            `json:"type"`
+					Text         string            `json:"text"`
+					ReferenceIDs []json.RawMessage `json:"reference_ids"`
 				} `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
@@ -769,14 +770,45 @@ func TestMistralChatCompletionCitationContentArray(t *testing.T) {
 	require.Equal(t, "text", sent.Choices[0].Message.Content[0].Type)
 	require.Equal(t, "The filings are", sent.Choices[0].Message.Content[0].Text)
 	require.Equal(t, "reference", sent.Choices[0].Message.Content[1].Type)
-	require.Equal(t, []int{0}, sent.Choices[0].Message.Content[1].ReferenceIDs)
+	require.Len(t, sent.Choices[0].Message.Content[1].ReferenceIDs, 1)
+	require.Equal(t, "0", string(sent.Choices[0].Message.Content[1].ReferenceIDs[0]))
 	require.Equal(t, "text", sent.Choices[0].Message.Content[2].Type)
 	require.Equal(t, " in the annual report.", sent.Choices[0].Message.Content[2].Text)
 }
 
+// A reference block can carry a string entry next to an integer index. Mistral
+// sends both forms in the same array, so a typed []int field fails the whole
+// response on the string entry and loses the answer with it.
+func TestMistralChatCompletionMixedReferenceIDsContentArray(t *testing.T) {
+	t.Parallel()
+
+	const responseBody = `{"id":"mistral-reference-ids","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"The filings are"},{"type":"reference","reference_ids":[7,"source"]}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13}}`
+
+	response, bifrostErr := mistralChatCompletionAgainstBody(t, responseBody)
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, response)
+	require.Len(t, response.Choices, 1)
+
+	message := response.Choices[0].Message
+	require.NotNil(t, message)
+	require.NotNil(t, message.Content)
+	require.Len(t, message.Content.ContentBlocks, 2)
+	block := message.Content.ContentBlocks[1]
+	require.Equal(t, schemas.ChatContentBlockType("reference"), block.Type)
+	require.Len(t, block.ReferenceIDs, 2)
+	require.Equal(t, "7", block.ReferenceIDs[0].String())
+	require.Equal(t, "source", block.ReferenceIDs[1].String())
+
+	// The client receives the same two tokens, one bare and one quoted.
+	wire, err := json.Marshal(message.Content)
+	require.NoError(t, err)
+	require.Contains(t, string(wire), `"reference_ids":[7,"source"]`)
+}
+
 // A non-streaming answer can interleave text and thinking in an order the flattening
-// cannot express. The remaining blocks must survive untouched instead of failing the
-// whole call.
+// cannot express. The call still succeeds and the blocks keep the type and order they
+// arrived in; schemas.ChatContentBlock has no field for a thinking payload, so this
+// case asserts the block types only.
 func TestMistralChatCompletionTextThenThinkingContentArray(t *testing.T) {
 	t.Parallel()
 
@@ -822,7 +854,8 @@ func TestMistralChatCompletionMixedChoicesContentArray(t *testing.T) {
 	require.Nil(t, untouched.Content.ContentStr)
 	require.Len(t, untouched.Content.ContentBlocks, 2)
 	require.Equal(t, schemas.ChatContentBlockType("reference"), untouched.Content.ContentBlocks[1].Type)
-	require.Equal(t, []int{0}, untouched.Content.ContentBlocks[1].ReferenceIDs)
+	require.Len(t, untouched.Content.ContentBlocks[1].ReferenceIDs, 1)
+	require.Equal(t, "0", untouched.Content.ContentBlocks[1].ReferenceIDs[0].String())
 }
 
 // An HTTP 200 whose body is an HTML error page has to reach the caller as
