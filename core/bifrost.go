@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -1095,7 +1096,7 @@ func (bifrost *Bifrost) ChatCompletionRequest(ctx *schemas.BifrostContext, req *
 	}
 
 	// Check if we should enter agent mode.
-	if bifrost.MCPManager != nil {
+	if bifrost.MCPManager != nil && req.SafeguardStage == 0 {
 		return bifrost.MCPManager.CheckAndExecuteAgentForChatRequest(
 			ctx,
 			req,
@@ -5400,6 +5401,13 @@ func (bifrost *Bifrost) ComputeRawStorageForProvider(ctx *schemas.BifrostContext
 	return effectiveStore
 }
 
+// RawErrorsOnlyForProvider reports whether the provider's raw_request_response_mode is
+// errors_only, for callers that bypass the normal inference path (realtime sessions).
+func (bifrost *Bifrost) RawErrorsOnlyForProvider(providerKey schemas.ModelProvider) bool {
+	config, err := bifrost.account.GetConfigForProvider(providerKey)
+	return err == nil && config != nil && config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly
+}
+
 // WSStreamHooks holds the post-hook runner and cleanup function returned by RunStreamPreHooks.
 // Call PostHookRunner for each streaming chunk, setting StreamEndIndicator on the final chunk.
 // Call Cleanup when done to release the pipeline back to the pool.
@@ -6575,7 +6583,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 
 	// Add MCP tools to request if MCP is configured and requested.
 	// Timed as "miscellaneous": the tool-definition merge sits on no other span.
-	if bifrost.MCPManager != nil {
+	if bifrost.MCPManager != nil && req.SafeguardStage() == 0 {
 		mcpSpan := bifrost.startCoreSpan(ctx, "miscellaneous")
 		req = bifrost.MCPManager.AddToolsToRequest(ctx, req)
 		bifrost.endCoreSpan(mcpSpan)
@@ -8321,6 +8329,8 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	//   send_back_raw_request  — include raw request bytes in the client response.
 	//   send_back_raw_response — include raw response bytes in the client response.
 	//   store_raw_request_response — persist raw bytes in log records (logging plugin only).
+	//   raw_request_response_mode — "errors_only" limits all three to failed provider attempts,
+	//     except a side a per-request override asks for.
 	//
 	// Capture is enabled per-side whenever send-back OR store is requested for that side.
 	// Strip flags tell the response path to remove that side's bytes before the payload
@@ -8367,6 +8377,8 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	// Step 3: write all internal signals explicitly (never touch the user override keys).
 	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, captureReq)
 	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, captureResp)
+	// errors_only: the success helpers skip a captured side unless the request asked for it.
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawRequestFromClient, dropReq)
 	ctx.SetValue(schemas.BifrostContextKeyDropRawResponseFromClient, dropResp)
 	// Tells the logging plugin whether to persist raw bytes in log records.
@@ -8461,10 +8473,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		bifrost.endCoreSpan(workerSetupSpan)
 
 		// Before key acquisition, so a refused route never touches a key or the upstream.
-		if config.Passthrough != nil && (req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest) &&
-			!passthroughRouteAllowed(config.Passthrough, req.BifrostRequest.PassthroughRequest) {
-			bifrost.sendWorkerError(req, newPassthroughRouteNotAllowedError(provider.GetProviderKey(), req.RequestType, req.BifrostRequest.PassthroughRequest))
-			continue
+		// Without a policy, a virtual-key caller on a built-in provider reaches only the
+		// inference routes of the resolved base type.
+		if req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest {
+			if refusal := passthroughGateError(req.Context, provider.GetProviderKey(), config, baseProvider, req.RequestType, req.BifrostRequest.PassthroughRequest); refusal != nil {
+				bifrost.sendWorkerError(req, *refusal)
+				continue
+			}
 		}
 
 		var keys []schemas.Key
@@ -8522,13 +8537,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// Determine if this is a multi-key batch/file/container operation
 				// BatchCreate, FileUpload and ContainerCreate pick one key; other batch/file/container ops, video listing, and calls addressing a stored response, container or video by id, get every key
 				isMultiKeyBatchOp := isBatchRequestType(req.RequestType) && req.RequestType != schemas.BatchCreateRequest
-				isMultiKeyFileOp := isFileRequestType(req.RequestType) && req.RequestType != schemas.FileUploadRequest
-				isMultiKeyContainerOp := isContainerRequestType(req.RequestType) && req.RequestType != schemas.ContainerCreateRequest && req.RequestType != schemas.ContainerFileCreateRequest
-				isMultiKeyCachedContentOp := isCachedContentRequestType(req.RequestType) && req.RequestType != schemas.CachedContentCreateRequest
 				isKeyScopedLookupOp := isKeyScopedLookupRequest(&req.BifrostRequest)
 				isMultiKeyVideoListOp := req.RequestType == schemas.VideoListRequest
 
-				if isMultiKeyBatchOp || isMultiKeyFileOp || isMultiKeyContainerOp || isMultiKeyCachedContentOp || isKeyScopedLookupOp || isMultiKeyVideoListOp {
+				if passesKeyListToProvider(req.RequestType) || isKeyScopedLookupOp || isMultiKeyVideoListOp {
 					var modelPtr *string
 					if model != "" {
 						modelPtr = &model
@@ -8593,6 +8605,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						bifrost.sendWorkerError(req, *placeErr)
 						continue
 					}
+					supportedKeys = narrowCallerStorageKeys(req.Context, provider, &req.BifrostRequest, supportedKeys)
 
 					if len(supportedKeys) == 0 {
 						// SkipKeySelection path — keyProvider stays nil, zero Key is used.
@@ -8629,6 +8642,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					}
 				}
 			}
+		} else if passesKeyListToProvider(req.RequestType) {
+			// A keyless provider builds no pool, but these operations loop over the key list and
+			// an empty one makes no call: give them the single zero key inference already runs with.
+			keys = []schemas.Key{{}}
 		}
 
 		originalModelRequested := model
@@ -9336,6 +9353,16 @@ func chatParamsWithoutResponsesEquivalent(p *schemas.ChatParameters) []string {
 }
 
 func prepareResponsesRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, provider schemas.Provider, key schemas.Key, r *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
+	if r != nil && r.GatewaySafeguardReview && !anthropic.SupportsNativeSafeguards(ctx, provider.GetProviderKey(), r.Model) {
+		// The gateway reviews this attempt instead of the provider.
+		if r.Params != nil {
+			copyReq, params := *r, *r.Params
+			params.ExtraParams = maps.Clone(params.ExtraParams)
+			delete(params.ExtraParams, "safeguards")
+			copyReq.Params = &params
+			r = &copyReq
+		}
+	}
 	r = restoreResponsesBillingHeader(ctx, provider.GetProviderKey(), r)
 	r = promptCacheResponsesRequest(ctx, config, provider.GetProviderKey(), r)
 	if r == nil {
@@ -10056,6 +10083,10 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		fileContentResponse, bifrostError := provider.FileContent(req.Context, keys, req.BifrostRequest.FileContentRequest)
 		if bifrostError != nil {
 			return nil, bifrostError
+		}
+		if fileContentResponse == nil {
+			// Every caller reads the content of a successful response.
+			return nil, providerUtils.NewBifrostOperationError("provider returned no file content", nil)
 		}
 		response.FileContentResponse = fileContentResponse
 	case schemas.LiveContentRequest:
@@ -12007,6 +12038,25 @@ func narrowContinuationKeys(ctx *schemas.BifrostContext, provider schemas.Provid
 		return keys, nil
 	}
 	return placer.ContinuationKeys(ctx, req.ResponsesRequest, keys)
+}
+
+// narrowCallerStorageKeys keeps the keys that allow every storage location a restricted caller
+// names, so the answer does not depend on the pick. A pin, or a pool no key of which allows it, is
+// left for the provider to refuse; a dropped session key rebinds the session. Cost: one ctx read.
+func narrowCallerStorageKeys(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key {
+	if len(keys) < 2 || !schemas.RestrictsCallerStorageLocations(ctx) {
+		return keys
+	}
+	checker, ok := provider.(interface {
+		CallerStorageKeys(ctx *schemas.BifrostContext, request *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key
+	})
+	if !ok {
+		return keys
+	}
+	if allowed := checker.CallerStorageKeys(ctx, req, keys); len(allowed) > 0 {
+		return allowed
+	}
+	return keys
 }
 
 // keySupportsModel reports whether a key's allow list, deny list and vLLM served model admit model.

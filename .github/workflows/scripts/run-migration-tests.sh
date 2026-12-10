@@ -863,6 +863,7 @@ append_dynamic_mcp_clients_insert() {
     append_v250_fixtures "$db_type" "$faker_sql" "$now"
     append_v260_fixtures "$db_type" "$faker_sql" "$now"
     append_v270_fixtures "$db_type" "$faker_sql"
+    append_v280_fixtures "$db_type" "$faker_sql"
   else
     now="datetime('now')"
     future="datetime('now', '+1 hour')"
@@ -894,6 +895,7 @@ append_dynamic_mcp_clients_insert() {
     append_v250_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
     append_v260_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
     append_v270_fixtures "$db_type" "$faker_sql" "$config_db"
+    append_v280_fixtures "$db_type" "$faker_sql" "$config_db"
   fi
 }
 
@@ -1780,6 +1782,23 @@ append_v270_fixtures() {
   fi
 }
 
+# v2.8.0 added the MCP OAuth client identity columns and the Warp virtual key.
+append_v280_fixtures() {
+  local fixture_db_type="$1" fixture_output="$2"
+  local fixture_config_db="${3:-}"
+  local table column value predicate
+  while IFS='|' read -r table column value predicate; do
+    if v200_column_exists "$table" "$column"; then
+      echo "UPDATE $table SET $column = $value WHERE $predicate;" >> "$fixture_output"
+    fi
+  done <<'V280_COLUMNS'
+config_client|mcp_oauth_client_name|'Migration Test MCP Client'|id = 1
+config_client|mcp_oauth_client_uri|'https://example.com/mcp-client'|id = 1
+config_client|mcp_oauth_logo_uri|'https://example.com/mcp-client/logo.png'|id = 1
+warp_config|virtual_key_id|'vk-migration-test-1'|id = 1
+V280_COLUMNS
+}
+
 # v2.6.0 introduced these columns and the model router, routing suggestion and
 # datasheet override tables. Same probing scheme as append_v250_fixtures.
 append_v260_fixtures() {
@@ -1839,9 +1858,9 @@ query|NULL
 priority|0
 simple_medium_boundary|NULL
 medium_complex_boundary|NULL
-simple_phrases_json|NULL
-medium_phrases_json|NULL
-complex_phrases_json|NULL
+simple_phrases_json|'["hello"]'
+medium_phrases_json|'["summarize"]'
+complex_phrases_json|'["design a distributed system"]'
 semantic_provider|NULL
 semantic_embedding_model|NULL
 semantic_timeout_ns|NULL

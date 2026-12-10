@@ -27,12 +27,24 @@ data "aws_region" "current" {}
 resource "terraform_data" "validate_aws_service" {
   lifecycle {
     precondition {
-      condition     = !var.create_database || var.service == "ecs"
-      error_message = "create_database requires service = \"ecs\"; EKS deployments must manage their own database."
+      condition     = !var.create_database || contains(["ecs", "eks"], var.service)
+      error_message = "create_database is supported for service = \"ecs\" and service = \"eks\" only."
     }
     precondition {
-      condition     = !var.generate_secrets || var.service == "ecs"
-      error_message = "generate_secrets requires service = \"ecs\"; EKS deployments must supply encryption_key and setup_token explicitly."
+      condition     = !var.generate_secrets || contains(["ecs", "eks"], var.service)
+      error_message = "generate_secrets is supported for service = \"ecs\" and service = \"eks\" only."
+    }
+    precondition {
+      condition     = !var.ecs_enable_https || (var.service == "ecs" && var.create_load_balancer)
+      error_message = "ecs_enable_https requires service = \"ecs\" and create_load_balancer = true."
+    }
+    precondition {
+      condition     = !var.ecs_enable_https || trimspace(coalesce(var.certificate_arn, " ")) != ""
+      error_message = "ecs_enable_https requires certificate_arn (an ACM certificate in the deployment region); it is missing or blank."
+    }
+    precondition {
+      condition     = !var.ecs_enable_https || var.ecs_https_hostname != null
+      error_message = "ecs_enable_https requires ecs_https_hostname, the name certificate_arn covers and that points at the ALB."
     }
   }
 }
@@ -84,6 +96,10 @@ resource "aws_internet_gateway" "this" {
   })
 }
 
+# The module's own subnets are public: the ALB and, with assign_public_ip, the
+# ECS tasks or EKS nodes run there and reach provider APIs without a NAT
+# gateway. Pass existing_subnet_ids for private subnets.
+#trivy:ignore:AWS-0164
 resource "aws_subnet" "public" {
   count = local.create_subnets ? length(local.azs) : 0
 
@@ -174,17 +190,44 @@ resource "aws_vpc_security_group_ingress_rule" "load_balancer_http" {
   tags = var.tags
 }
 
-resource "aws_vpc_security_group_egress_rule" "load_balancer_all_outbound" {
-  count = local.create_load_balancer_sg ? 1 : 0
+resource "aws_vpc_security_group_ingress_rule" "load_balancer_https" {
+  count = local.create_load_balancer_sg && var.ecs_enable_https ? 1 : 0
 
   security_group_id = aws_security_group.load_balancer[0].id
-  description       = "Allow all outbound traffic"
-  cidr_ipv4         = "0.0.0.0/0"
-  ip_protocol       = "-1"
+  description       = "Allow inbound HTTPS to the load balancer listener"
+  cidr_ipv4         = var.allowed_cidr
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
 
   tags = var.tags
 }
 
+# Open unless restrict_load_balancer_egress is set, which scopes it to the task
+# group on container_port. Switching between the two replaces the rule (a CIDR
+# and a security group destination), so the new rule is created before the old
+# one is deleted and the load balancer keeps an egress rule throughout.
+#trivy:ignore:AWS-0104
+resource "aws_vpc_security_group_egress_rule" "load_balancer_all_outbound" {
+  count = local.create_load_balancer_sg ? 1 : 0
+
+  security_group_id            = aws_security_group.load_balancer[0].id
+  description                  = var.restrict_load_balancer_egress ? "Allow the load balancer to reach the container port" : "Allow all outbound traffic"
+  cidr_ipv4                    = var.restrict_load_balancer_egress ? null : "0.0.0.0/0"
+  referenced_security_group_id = var.restrict_load_balancer_egress ? aws_security_group.this[0].id : null
+  ip_protocol                  = var.restrict_load_balancer_egress ? "tcp" : "-1"
+  from_port                    = var.restrict_load_balancer_egress ? var.container_port : null
+  to_port                      = var.restrict_load_balancer_egress ? var.container_port : null
+
+  tags = var.tags
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+# The gateway calls provider APIs at addresses it cannot know in advance.
+#trivy:ignore:AWS-0104
 resource "aws_vpc_security_group_egress_rule" "all_outbound" {
   count = local.create_security_groups ? 1 : 0
 
@@ -341,6 +384,18 @@ module "ecs" {
   autoscaling_cpu_threshold    = var.autoscaling_cpu_threshold
   autoscaling_memory_threshold = var.autoscaling_memory_threshold
 
+  # HTTPS on the ALB (opt-in). Only the flag decides which resources exist, so
+  # a certificate created in the same apply is fine. The certificate is read
+  # only when HTTPS is on, and through validate_aws_service: everything that
+  # uses it waits for that check, so a missing or blank certificate is reported
+  # once, by its precondition (at apply for a value not known earlier).
+  enable_https    = var.ecs_enable_https
+  https_hostname  = var.ecs_https_hostname
+  certificate_arn = var.ecs_enable_https && terraform_data.validate_aws_service.input == null ? var.certificate_arn : null
+
+  # The HTTPS listener, and the port 80 redirect behind it, wait for these.
+  https_ingress_rule_ids = aws_vpc_security_group_ingress_rule.load_balancer_https[*].id
+
   # The task reads the runtime secret through valueFrom at start. Only the
   # secret ARN flows in through local.managed_secrets, so wait explicitly for
   # the JSON version and the execution-role policy that reads it; otherwise the
@@ -355,6 +410,9 @@ module "ecs" {
 module "eks" {
   source = "./services/eks"
   count  = var.service == "eks" ? 1 : 0
+
+  # Narrows the LoadBalancer Service (loadBalancerSourceRanges) to allowed_cidr.
+  allowed_cidr = var.allowed_cidr
 
   # Container
   image             = var.image
@@ -383,12 +441,21 @@ module "eks" {
   domain_name     = var.domain_name
   certificate_arn = var.certificate_arn
 
+  # Managed database, generated secrets and exposure
+  extra_environment        = local.managed_environment_map
+  extra_secret_environment = local.managed_secret_map
+  service_type             = var.service_type
+
   # K8s-specific
   create_cluster       = var.create_cluster
   kubernetes_namespace = var.kubernetes_namespace
   node_count           = var.node_count
   node_machine_type    = var.node_machine_type
   volume_size_gb       = var.volume_size_gb
+
+  # API endpoint access of a managed cluster
+  endpoint_public_access = var.endpoint_public_access
+  public_access_cidrs    = var.public_access_cidrs
 
   # Features
   create_load_balancer         = var.create_load_balancer
@@ -409,15 +476,17 @@ module "eks" {
 # =============================================================================
 
 locals {
-  manage_database       = local.is_ecs && var.create_database
-  generate_secrets      = local.is_ecs && var.generate_secrets
+  is_eks           = var.service == "eks"
+  manage_database  = (local.is_ecs || local.is_eks) && var.create_database
+  generate_secrets = (local.is_ecs || local.is_eks) && var.generate_secrets
   # Only generate a setup token when none is supplied; an explicit var.setup_token
   # is already embedded in config_json, so generating a second one would write a
   # conflicting value to Secrets Manager as BIFROST_SETUP_TOKEN.
   # nonsensitive() strips the sensitive mark from the null-check boolean so it can
   # be used as a resource count; the bool itself reveals nothing about the token value.
   generate_setup_token  = local.generate_secrets && nonsensitive(var.setup_token == null)
-  create_runtime_secret = local.manage_database || local.generate_secrets
+  # Secrets Manager is the ECS delivery path; EKS gets a Kubernetes Secret.
+  create_runtime_secret = local.is_ecs && (local.manage_database || local.generate_secrets)
 
   database_instance_class = coalesce(var.database_instance_class, "db.t4g.small")
 
@@ -445,23 +514,98 @@ locals {
     # a rolling replacement. Without it, running tasks would keep the old
     # credential until the next manual redeploy.
     local.create_runtime_secret ? [
-      { name = "BIFROST_RUNTIME_SECRET_HASH", value = sha256(aws_secretsmanager_secret_version.runtime[0].secret_string) },
+      # try() guards the [0] index: Terraform can evaluate both branches of a
+      # conditional for type inference even when the condition is statically false,
+      # which triggers "Invalid index" when the resource count is 0 (e.g. EKS).
+      { name = "BIFROST_RUNTIME_SECRET_HASH", value = sha256(try(aws_secretsmanager_secret_version.runtime[0].secret_string, "")) },
     ] : [],
   )
 
   # Secret environment for the task: "<secret arn>:<json key>::" selects one
   # key of the JSON secret.
   managed_secrets = concat(
-    local.manage_database ? [
+    local.manage_database && local.is_ecs ? [
       { name = "PG_PASSWORD", valueFrom = "${aws_secretsmanager_secret.runtime[0].arn}:PG_PASSWORD::" },
     ] : [],
-    local.generate_secrets ? [
+    local.generate_secrets && local.is_ecs ? [
       { name = "BIFROST_ENCRYPTION_KEY", valueFrom = "${aws_secretsmanager_secret.runtime[0].arn}:BIFROST_ENCRYPTION_KEY::" },
     ] : [],
-    local.generate_setup_token ? [
+    local.generate_setup_token && local.is_ecs ? [
       { name = "BIFROST_SETUP_TOKEN", valueFrom = "${aws_secretsmanager_secret.runtime[0].arn}:BIFROST_SETUP_TOKEN::" },
     ] : [],
   )
+
+  # Map forms for the EKS Deployment (plain env and a Kubernetes Secret).
+  managed_environment_map = { for e in local.managed_environment : e.name => e.value }
+  managed_secret_map      = local.is_eks ? local.runtime_secret_payload : {}
+}
+
+# When this module creates subnets inside an existing VPC (create_subnets &&
+# !create_vpc), neither the per-subnet data lookup (IDs are unknown at plan)
+# nor the aws_vpc.this[0] CIDR (the resource has count=0) can supply the
+# security group rule.  The existing VPC's own CIDR covers the created subnets.
+data "aws_vpc" "existing" {
+  count = local.manage_database && local.is_eks && local.create_subnets && !local.create_vpc ? 1 : 0
+  id    = var.existing_vpc_id
+}
+
+# EKS nodes carry the cluster security group, not the service groups, so the
+# database admits each subnet CIDR individually. Using the VPC cidr_block
+# would only cover the primary IPv4 CIDR and miss nodes on secondary ranges.
+data "aws_subnet" "selected" {
+  # Only look up subnet CIDRs when subnets already exist (IDs are known at plan).
+  # When this module creates the subnets their IDs are unknown until apply, and
+  # Terraform rejects an unknown for_each key.  The VPC CIDR fallback below covers
+  # that case.
+  for_each = local.manage_database && local.is_eks && !local.create_subnets ? toset(local.subnet_ids) : toset([])
+
+  id = each.value
+}
+
+resource "aws_vpc_security_group_ingress_rule" "database_from_subnet" {
+  for_each = data.aws_subnet.selected
+
+  security_group_id = aws_security_group.database[0].id
+  description       = "PostgreSQL from EKS subnet ${each.value.id}"
+  cidr_ipv4         = each.value.cidr_block
+  from_port         = 5432
+  to_port           = 5432
+  ip_protocol       = "tcp"
+
+  tags = var.tags
+}
+
+resource "aws_vpc_security_group_ingress_rule" "database_from_vpc" {
+  # When this module creates both VPC and subnets (IDs unknown at plan), use the
+  # VPC CIDR so a single rule covers all pods.  Guarding on create_vpc prevents a
+  # plan-time index error when an existing VPC is supplied (aws_vpc.this[0] would
+  # not exist).  For pre-existing subnets, per-subnet rules above are preferred.
+  count = local.manage_database && local.is_eks && local.create_subnets && local.create_vpc ? 1 : 0
+
+  security_group_id = aws_security_group.database[0].id
+  description       = "PostgreSQL from VPC CIDR (EKS with module-managed subnets)"
+  cidr_ipv4         = aws_vpc.this[0].cidr_block
+  from_port         = 5432
+  to_port           = 5432
+  ip_protocol       = "tcp"
+
+  tags = var.tags
+}
+
+resource "aws_vpc_security_group_ingress_rule" "database_from_existing_vpc" {
+  # Covers the case where the caller supplies an existing VPC (create_vpc=false)
+  # but lets the module create subnets (create_subnets=true).  The subnet IDs
+  # are unknown at plan so individual lookups are not possible; use the VPC CIDR.
+  count = local.manage_database && local.is_eks && local.create_subnets && !local.create_vpc ? 1 : 0
+
+  security_group_id = aws_security_group.database[0].id
+  description       = "PostgreSQL from existing VPC CIDR (EKS with module-managed subnets)"
+  cidr_ipv4         = data.aws_vpc.existing[0].cidr_block
+  from_port         = 5432
+  to_port           = 5432
+  ip_protocol       = "tcp"
+
+  tags = var.tags
 }
 
 resource "random_password" "database" {
@@ -548,7 +692,7 @@ resource "aws_security_group" "database" {
 # One rule per service security group. count (not for_each) because the
 # created group's id is unknown until apply, while the list length is known.
 resource "aws_vpc_security_group_ingress_rule" "database_from_service" {
-  count = local.manage_database ? length(local.security_group_ids) : 0
+  count = local.manage_database && local.is_ecs ? length(local.security_group_ids) : 0
 
   security_group_id            = aws_security_group.database[0].id
   description                  = "PostgreSQL from Bifrost service"

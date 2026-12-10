@@ -14,7 +14,7 @@
 #   AZURE_SUBSCRIPTION_ID      Subscription (defaults to the az CLI's current one)
 #   BIFROST_NAME_PREFIX        Resource name prefix and DNS label (default: bifrost-<4 random hex>)
 #   BIFROST_IMAGE_REPOSITORY   Image repository               (default: maximhq/bifrost)
-#   BIFROST_IMAGE_TAG          Image tag                      (default: latest)
+#   BIFROST_IMAGE_TAG          Image tag                      (default: deploy/image-tag for maximhq/bifrost, else latest)
 #   BIFROST_AUTO_APPROVE=1     Skip the terraform apply confirmation
 # =============================================================================
 set -euo pipefail
@@ -51,7 +51,34 @@ if [ -n "${BIFROST_NAME_PREFIX:-}" ] && [ -n "$EXISTING_PREFIX" ] && [ "$BIFROST
 fi
 NAME_PREFIX="${BIFROST_NAME_PREFIX:-${EXISTING_PREFIX:-bifrost-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')}}"
 IMAGE_REPOSITORY="${BIFROST_IMAGE_REPOSITORY:-maximhq/bifrost}"
-IMAGE_TAG="${BIFROST_IMAGE_TAG:-latest}"
+# The tag: an explicit BIFROST_IMAGE_TAG; for a first deploy of the default
+# public image, the stable tag shipped in deploy/image-tag (moved by every
+# release); otherwise latest. A rerun keeps the tag saved in terraform.tfvars.
+# A state with resources (local or remote backend, read by terraform state
+# pull; no snapshot is a fresh workspace) is a deployed stack even without
+# terraform.tfvars; a state that cannot be read keeps latest, with a warning.
+DEPLOYED_STATE=0
+if [ -z "${BIFROST_IMAGE_TAG:-}" ] && [ "$IMAGE_REPOSITORY" = "maximhq/bifrost" ] && [ ! -f "$EXAMPLE_DIR/terraform.tfvars" ]; then
+  (cd "$EXAMPLE_DIR" && terraform init -input=false >/dev/null) || die "terraform init failed in $EXAMPLE_DIR; nothing was written, so fix it and rerun."
+  STATE=$(cd "$EXAMPLE_DIR" && terraform state pull 2>/dev/null) || DEPLOYED_STATE=unknown
+  [[ "${STATE//[[:space:]]/}" != *'"resources":[{'* ]] || DEPLOYED_STATE=1
+fi
+if [ -n "${BIFROST_IMAGE_TAG:-}" ]; then
+  IMAGE_TAG="$BIFROST_IMAGE_TAG"
+elif [ "$IMAGE_REPOSITORY" = "maximhq/bifrost" ] && [ ! -f "$EXAMPLE_DIR/terraform.tfvars" ] && [ "$DEPLOYED_STATE" = 0 ]; then
+  IMAGE_TAG="$(cat "$SCRIPT_DIR/../image-tag" 2>/dev/null || true)"
+  if ! [[ "$IMAGE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Warning: deploy/image-tag is missing or does not hold one vX.Y.Z tag; using latest." >&2
+    IMAGE_TAG="latest"
+  fi
+else
+  IMAGE_TAG="latest"
+  if [ "$DEPLOYED_STATE" = 1 ]; then
+    echo "Warning: the Terraform state holds a deployed stack but terraform.tfvars is missing; the release tag in deploy/image-tag is not applied to it. Set BIFROST_IMAGE_TAG to choose the tag." >&2
+  elif [ "$DEPLOYED_STATE" = unknown ]; then
+    echo "Warning: could not read the Terraform state (terraform state pull failed), so this may be a deployed stack; using latest instead of the release tag in deploy/image-tag. Set BIFROST_IMAGE_TAG to choose the tag." >&2
+  fi
+fi
 
 log "Registering resource providers (no-op when already registered)"
 for ns in Microsoft.ContainerInstance Microsoft.DBforPostgreSQL Microsoft.KeyVault Microsoft.ManagedIdentity Microsoft.Network; do
@@ -89,12 +116,12 @@ if [ -f terraform.tfvars ]; then
   if ! sed 's|/\*.*\*/||g; /\/\*/,/\*\//d; s|//.*||; s|#.*||' terraform.tfvars | grep > /dev/null '^[[:space:]]*region[[:space:]]*='; then
     # The existing stack has no explicit region: it deployed with the Terraform
     # variable default (eastus).  Write that same default so future applies are
-    # explicit without changing the effective region.  Never write $LOCATION
-    # here: a different AZURE_LOCATION would change the region and replace all
-    # regional resources (Flexible Server, container group, VNet) on the next
-    # apply.  To move a stack to a different region, edit the file manually.
-    printf '\nregion           = "eastus"\n' >> terraform.tfvars
-    echo "Added region = \"eastus\" to terraform.tfvars (preserving the existing stack's default region)."
+    # explicit without changing the effective region.  TF_VAR_region takes
+    # precedence when set (it was used at deploy time).  Sync LOCATION so the
+    # displayed settings match what Terraform will actually use on this run.
+    LOCATION="${TF_VAR_region:-eastus}"
+    printf '\nregion           = "%s"\n' "$LOCATION" >> terraform.tfvars
+    echo "Added region = \"$LOCATION\" to terraform.tfvars (preserving the existing stack's default region)."
   fi
 else
   # An existing tfstate without a tfvars means the stack was already deployed by
@@ -138,7 +165,46 @@ terraform init -input=false >/dev/null
 
 log "Creating the stack (the Flexible Server takes about 10 minutes)"
 if [ "${BIFROST_AUTO_APPROVE:-0}" = "1" ]; then
-  terraform apply -input=false -auto-approve
+  # Store the plan in a temp file outside the checkout to avoid committing sensitive
+  # plan data (all resolved variable values, including secrets) with git add -A.
+  TFPLAN=$(mktemp)
+  trap 'rm -f "$TFPLAN"' EXIT
+  terraform plan -input=false -out="$TFPLAN"
+  # AzureRM 4.30+ can plan a replacement when the Flexible Server's storage grew
+  # beyond the configured size. Auto-approving a replacement deletes the populated
+  # server. Inspect the saved plan and abort if that happens; require the operator
+  # to match the configured size to live capacity and re-plan.
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to inspect the Terraform plan. Install python3 and rerun, or run terraform apply manually."
+  INSPECT_ERR=$(mktemp)
+  if terraform show -json "$TFPLAN" | python3 -c "
+import json, sys
+try:
+    plan = json.load(sys.stdin)
+except json.JSONDecodeError as e:
+    print('plan inspection error: failed to parse terraform show output: ' + str(e), file=sys.stderr)
+    sys.exit(2)
+replacements = [
+    r['address'] for r in plan.get('resource_changes', [])
+    if r.get('type') == 'azurerm_postgresql_flexible_server'
+    and any(a in ('delete', 'replace') for a in r.get('change', {}).get('actions', []))
+]
+if replacements:
+    print('\\n'.join(replacements), file=sys.stderr)
+    sys.exit(1)
+" 2>"$INSPECT_ERR"; then
+    rm -f "$INSPECT_ERR"
+    terraform apply -input=false -auto-approve "$TFPLAN"
+  else
+    EXIT_CODE=$?
+    if [ "$EXIT_CODE" = "2" ]; then
+      INSPECT_MSG=$(cat "$INSPECT_ERR")
+      rm -f "$INSPECT_ERR"
+      die "BIFROST_AUTO_APPROVE blocked: could not inspect the Terraform plan. $INSPECT_MSG"
+    fi
+    rm -f "$INSPECT_ERR"
+    die "BIFROST_AUTO_APPROVE blocked: the plan would replace the Flexible Server (possibly because auto-growth increased its storage above the configured size).
+Check the current storage in the Azure portal, update database_storage_gb in terraform/examples/azure-aci-postgres/terraform.tfvars to match, then rerun."
+  fi
 else
   terraform apply
 fi

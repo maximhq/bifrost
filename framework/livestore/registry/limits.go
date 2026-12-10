@@ -17,10 +17,14 @@ import (
 // team, a customer, a model config or a provider holds it, the record names that holder and its
 // IsCalendarAligned is the holder's flag, since a budget's reset window follows its holder's flag.
 // A budget no holder here names is loaded too, with no holder, as every budget row always has been;
-// its flag is on when an owner a build adds (LimitReads) holds it with its own flag on. Its usage columns are what
-// the row held when it was read: the governance store keeps live usage and takes them only for a
-// budget it has not seen. When an owner a build adds with a Parent holds it, the record also names
-// that holder (LimitLink), whatever other holder it has.
+// its flag is on when an owner a build adds (LimitReads) holds it with its own flag on. Its usage
+// columns (CurrentUsage, LastReset, UsageResetEpoch) are what the row held when it was read and
+// never change after: the governance store seeds a budget it has not seen from them and keeps the
+// live values itself. Its override columns (OverrideAmount, OverrideMode, OverrideCyclesRemaining,
+// OverrideCyclesTotal, OverrideAnchorReset) are applied to the governance state on every install of
+// the record, which then owns them. Read a budget's usage and override through the governance
+// store, never off the record. When an owner a build adds with a Parent holds it, the record also
+// names that holder (LimitLink), whatever other holder it has.
 type Budget struct {
 	tables.TableBudget
 	KeyID    string // the virtual key holding it, directly or through one of its provider configs
@@ -33,7 +37,11 @@ type Budget struct {
 // looking for that ID: a virtual key (directly or through one of its provider configs), a team, a
 // customer, a model config or a provider, whose flag becomes its IsCalendarAligned. A rate limit
 // no holder here names is loaded too, with no holder, and its flag set as Budget's is. Its usage
-// columns are treated as Budget's are, and so is a holder an owner a build adds with a Parent.
+// columns (TokenCurrentUsage, TokenLastReset, RequestCurrentUsage, RequestLastReset,
+// TokenUsageResetEpoch, RequestUsageResetEpoch) are what the row held when it was read: the
+// governance store seeds a rate limit it has not seen from them and keeps the live values itself,
+// so read usage through the governance store, never off the record. A holder an owner a build adds
+// with a Parent is named as Budget's is.
 type RateLimit struct {
 	tables.TableRateLimit
 	KeyID, TeamID, CustomerID, ModelConfigID, Provider string
@@ -56,6 +64,29 @@ func BudgetID(b *Budget) string { return b.ID }
 func BudgetHeld(b *Budget) bool {
 	return b.VirtualKeyID != nil || b.ProviderConfigID != nil || b.TeamID != nil ||
 		b.CustomerID != nil || b.ModelConfigID != nil || b.Provider != ""
+}
+
+// SameBudgetHolder reports whether old and cur, two records of one budget, name a holder and the
+// same one: the holder fields BudgetHeld reads and the holder an owner a build adds with a Parent
+// names (LimitLink). A budget no holder names, or one another holder took over, has no same holder.
+// BudgetHeld alone does not answer this: it reads the registry's holders only, since the loader
+// asks it before a build's holder is set.
+func SameBudgetHolder(old, cur *Budget) bool {
+	if old == nil || cur == nil || (!BudgetHeld(old) && old.parent.owner == 0) {
+		return false
+	}
+	return samePtr(old.VirtualKeyID, cur.VirtualKeyID) && samePtr(old.ProviderConfigID, cur.ProviderConfigID) &&
+		samePtr(old.TeamID, cur.TeamID) && samePtr(old.CustomerID, cur.CustomerID) &&
+		samePtr(old.ModelConfigID, cur.ModelConfigID) && old.KeyID == cur.KeyID && old.Provider == cur.Provider &&
+		old.parent == cur.parent
+}
+
+// samePtr reports whether a and b are both nil or point to equal values.
+func samePtr[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // BudgetKeyID is the virtual key holding a budget, "" for another holder.
@@ -189,6 +220,16 @@ func RateLimitID(r *RateLimit) string { return r.ID }
 // budget.
 func RateLimitHeld(r *RateLimit) bool {
 	return r.KeyID != "" || r.TeamID != "" || r.CustomerID != "" || r.ModelConfigID != "" || r.Provider != ""
+}
+
+// SameRateLimitHolder reports whether old and cur, two records of one rate limit, name a holder and
+// the same one, as SameBudgetHolder does for a budget.
+func SameRateLimitHolder(old, cur *RateLimit) bool {
+	if old == nil || cur == nil || (!RateLimitHeld(old) && old.parent.owner == 0) {
+		return false
+	}
+	return old.KeyID == cur.KeyID && old.TeamID == cur.TeamID && old.CustomerID == cur.CustomerID &&
+		old.ModelConfigID == cur.ModelConfigID && old.Provider == cur.Provider && old.parent == cur.parent
 }
 
 // RateLimitKeyID is the virtual key holding a rate limit, "" for another holder.
@@ -450,7 +491,7 @@ func buildParent(found []map[string]limitHolder, owners []LimitOwner, id string)
 		}
 		holderID := h.HolderID
 		if owners[i].NumericHolder {
-			n, err := strconv.ParseUint(holderID, 10, 64)
+			n, err := strconv.ParseUint(holderID, 10, strconv.IntSize)
 			if err != nil {
 				return limitParent{}, fmt.Errorf("holder %q of limit %s is not a number: %w", holderID, id, err)
 			}
@@ -537,7 +578,7 @@ func readChildIDs(ctx context.Context, db *gorm.DB, owners []LimitOwner, parent 
 			if numbers == nil {
 				numbers = make([]uint, 0, len(parentIDs))
 				for _, id := range parentIDs {
-					n, err := strconv.ParseUint(id, 10, 64)
+					n, err := strconv.ParseUint(id, 10, strconv.IntSize)
 					if err != nil {
 						return nil, fmt.Errorf("%s record ID %q is not a number: %w", parent, id, err)
 					}
