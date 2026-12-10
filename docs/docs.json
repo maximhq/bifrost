@@ -456,6 +456,7 @@
               "enterprise/secret-management",
               "enterprise/log-exports",
               "enterprise/clustering",
+              "enterprise/self-healing",
               {
                 "group": "Adaptive Routing",
                 "icon": "brain",
