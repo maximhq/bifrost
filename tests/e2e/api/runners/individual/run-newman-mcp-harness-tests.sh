@@ -246,6 +246,7 @@ write_chaos_seed() {
 {"servers": {
   "alpha": {"tools": [{"name": "echo_tool"}, {"name": "add_tool"}]},
   "beta": {"tools": [{"name": "echo_tool"}, {"name": "add_tool"}]},
+  "gov41": {"tools": [{"name": "echo_tool"}]},
   "auth75": {"tools": [{"name": "echo_tool"}], "auth": {"sigv4": {"region": "us-west-1", "service": "bedrock-agentcore"}}},
   "auth75o": {"tools": [{"name": "echo_tool"}], "auth": {"sigv4": {"region": "us-west-1", "service": "execute-api"}}},
   "library": {"tools": [], "routes": [{"method": "GET", "path": "/catalog.json", "json": {"servers": [
@@ -376,8 +377,19 @@ write_config() {
     { "client_id": "pud68-o", "name": "pud68_o", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud68/mcp", "auth_type": "per_user_oauth", "per_user_discovery": true, "tools_to_execute": ["*"] },
     { "client_id": "auth75-h", "name": "auth75h", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/mcp", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
     { "client_id": "auth75-s", "name": "auth75s", "connection_type": "sse", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/sse", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
-    { "client_id": "auth75-o", "name": "auth75o", "connection_type": "openapi", "openapi_config": { "spec_file": "auth75-pets.json", "base_url": "http://127.0.0.1:$CHAOS_PORT/s/auth75o/rest" }, "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1", "service": "execute-api" }, "tools_to_execute": [] }
+    { "client_id": "auth75-o", "name": "auth75o", "connection_type": "openapi", "openapi_config": { "spec_file": "auth75-pets.json", "base_url": "http://127.0.0.1:$CHAOS_PORT/s/auth75o/rest" }, "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1", "service": "execute-api" }, "tools_to_execute": [] },
+    { "client_id": "gov41", "name": "gov41", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/gov41/mcp", "auth_type": "none", "tools_to_execute": ["*"] }
+  ],
+  "virtual_mcps": [
+    { "name": "GOV-41 boot", "endpoint_slug": "gov41-vm", "tools": [{ "mcp_client_id": "gov41", "tool_names": ["*"] }], "virtual_key_ids": ["gov41-vk"] }
   ] },
+  "governance": {
+    "virtual_keys": [
+      { "id": "gov41-vk", "name": "GOV-41 boot key", "value": "sk-bf-gov41-boot-value", "is_active": true,
+        "provider_configs": [{ "provider": "openai", "allowed_models": ["*"], "key_ids": ["*"], "weight": 1.0 }],
+        "mcp_configs": [{ "mcp_client_name": "gov41", "tools_to_execute": ["*"] }] }
+    ]
+  },
   "providers": {
     "openai": { "keys": [{ "name": "openai-mock", "value": "sk-mock", "models": ["*"], "weight": 1 }],
       "network_config": { "base_url": "http://127.0.0.1:$CHAOS_PORT/s/llm/llm/openai", "max_retries": 0, "default_request_timeout_in_seconds": 30 } },
