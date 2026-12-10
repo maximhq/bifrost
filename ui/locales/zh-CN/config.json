@@ -2426,6 +2426,12 @@
 				"problems": "开始此运行前需要修复的问题:{{count}}",
 				"provides": "运行提供的变量:{{variables}}",
 				"keysNote": "模型调用仅使用评估密钥。",
+				"needs": "请选择数据集和至少一个评估器后开始。",
+				"sections": {
+					"target": "测试对象",
+					"data": "测试数据",
+					"scoring": "评分"
+				},
 				"start": "开始运行",
 				"started": "已开始 {{name}}",
 				"pickPrompt": "选择提示词",

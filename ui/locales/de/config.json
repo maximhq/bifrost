@@ -2460,6 +2460,12 @@
 				"problems": "Zu beheben, bevor dieser Lauf starten kann: {{count}}",
 				"provides": "Der Lauf liefert: {{variables}}",
 				"keysNote": "Modellaufrufe nutzen nur Eval-Schlüssel.",
+				"needs": "Wählen Sie einen Datensatz und mindestens einen Evaluator aus, um zu starten.",
+				"sections": {
+					"target": "Was getestet wird",
+					"data": "Testdaten",
+					"scoring": "Bewertung"
+				},
 				"start": "Lauf starten",
 				"started": "{{name}} gestartet",
 				"pickPrompt": "Prompt auswählen",
