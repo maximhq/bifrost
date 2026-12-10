@@ -2,6 +2,7 @@ package governance
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -9,6 +10,8 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -46,14 +49,29 @@ func vkMCPConfig(clientID, clientName string, tools ...string) configstoreTables
 
 // vkPermit builds the permit a key confers, with the given clients allowed by default. The builder
 // belongs to the store that owns the key data, so tests reach it through one.
-func vkPermit(vk *configstoreTables.TableVirtualKey, openClients map[string]string) *grant.Permit {
-	store := &LocalGovernanceStore{inMemoryStore: &mockInMemoryStore{allowedByDefaultClients: openClients}}
-	return store.permitForVirtualKey(emptyCtx(), vk)
+func vkPermit(t testing.TB, vk *configstoreTables.TableVirtualKey, openClients map[string]string) *grant.Permit {
+	t.Helper()
+	store := fixtureStore(t, &liveFixture{allowedByDefaultClients: openClients})
+	return store.permitForVirtualKey(emptyCtx(), virtualKeyRecord(store.live, vk))
+}
+
+// storedKeyPermit writes vk to a store of its own and returns the store and the permit it builds
+// for the stored key, so the store can answer what funds that permit.
+func storedKeyPermit(t testing.TB, vk *configstoreTables.TableVirtualKey) (*LocalGovernanceStore, *grant.Permit) {
+	t.Helper()
+	gs, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+	}, nil, nil)
+	require.NoError(t, err)
+	rec, ok := gs.GetVirtualKeyByID(context.Background(), vk.ID)
+	require.True(t, ok, "the key is stored")
+	return gs, gs.permitForVirtualKey(emptyCtx(), rec)
 }
 
 // vkAccess is the access a request carrying only vk's permit has.
-func vkAccess(vk *configstoreTables.TableVirtualKey, openClients map[string]string) schemas.Access {
-	return grant.NewAccess([]schemas.Permit{vkPermit(vk, openClients)}, nil, "", nil)
+func vkAccess(t testing.TB, vk *configstoreTables.TableVirtualKey, openClients map[string]string) schemas.Access {
+	t.Helper()
+	return grant.NewAccess([]schemas.Permit{vkPermit(t, vk, openClients)}, "", nil, "", nil)
 }
 
 // A key also answers to where it sits in the organization, so its holder limits carry its team's
@@ -61,35 +79,51 @@ func vkAccess(vk *configstoreTables.TableVirtualKey, openClients map[string]stri
 // rather than the key's preloaded relations, which carry only enough to say which team it is.
 func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 	teamRateLimit, customerRateLimit := "rl-team", "rl-customer"
-	team := &configstoreTables.TableTeam{
-		ID: "team-1", Name: "Platform",
-		RateLimitID: &teamRateLimit,
-		Budgets:     []configstoreTables.TableBudget{{ID: "budget-team"}},
-	}
 	customer := &configstoreTables.TableCustomer{
 		ID: "cust-1", Name: "Acme",
 		RateLimitID: &customerRateLimit,
 		Budgets:     []configstoreTables.TableBudget{{ID: "budget-customer"}},
 	}
+	// The team belongs to the customer on its own row: the store walks the team's record to reach
+	// the customer, not the key's preloaded relation.
+	team := &configstoreTables.TableTeam{
+		ID: "team-1", Name: "Platform",
+		CustomerID:  &customer.ID,
+		RateLimitID: &teamRateLimit,
+		Budgets:     []configstoreTables.TableBudget{{ID: "budget-team"}},
+	}
+	// orgConfig is the team and customer above every key here, with vk and any extra customers.
+	orgConfig := func(vk *configstoreTables.TableVirtualKey, extra ...configstoreTables.TableCustomer) *configstore.GovernanceConfig {
+		return &configstore.GovernanceConfig{
+			Customers:   append([]configstoreTables.TableCustomer{*customer}, extra...),
+			Teams:       []configstoreTables.TableTeam{*team},
+			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		}
+	}
+	// holderLimitsOf asks the store holding the key for what funds it.
+	holderLimitsOf := func(t *testing.T, gs *LocalGovernanceStore, vkID string) ([]schemas.Limit, []schemas.Limit) {
+		t.Helper()
+		ctx := emptyCtx()
+		rec, ok := gs.GetVirtualKeyByID(ctx, vkID)
+		require.True(t, ok, "the key is stored")
+		return gs.HolderLimits(ctx, gs.permitForVirtualKey(ctx, rec))
+	}
 
 	// What funds a key across every provider is answered by HolderLimits, keyed by the permit's
 	// identity: none of it can tell one provider from another, so load balancing has no use for it.
-	storeWith := func(vk *configstoreTables.TableVirtualKey) ([]schemas.Limit, []schemas.Limit) {
-		gs := &LocalGovernanceStore{inMemoryStore: &mockInMemoryStore{}}
-		gs.teams.Store(team.ID, team)
-		gs.customers.Store(customer.ID, customer)
-		gs.virtualKeysByID.Store(vk.ID, vk)
-		ctx := emptyCtx()
-		return gs.HolderLimits(ctx, gs.permitForVirtualKey(ctx, vk))
+	storeWith := func(t *testing.T, vk *configstoreTables.TableVirtualKey) ([]schemas.Limit, []schemas.Limit) {
+		t.Helper()
+		gs, err := newTestGovernanceStore(t, NewMockLogger(), orgConfig(vk), nil, nil)
+		require.NoError(t, err)
+		return holderLimitsOf(t, gs, vk.ID)
 	}
 
 	t.Run("a customer reached through the key's team", func(t *testing.T) {
 		vk := buildVirtualKey("vk-1", "sk-bf-test", "Key", true)
 		vk.Budgets = []configstoreTables.TableBudget{{ID: "budget-key"}}
 		vk.TeamID = &team.ID
-		vk.Team = &configstoreTables.TableTeam{ID: team.ID, Name: team.Name, CustomerID: &customer.ID}
 
-		budgets, rateLimits := storeWith(vk)
+		budgets, rateLimits := storeWith(t, vk)
 
 		require.Len(t, budgets, 3, "the key's own, its team's, and the customer containing that team")
 		assert.Equal(t, []string{"budget-key", "budget-team", "budget-customer"}, limitIDsOf(budgets))
@@ -109,7 +143,7 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		vk := buildVirtualKey("vk-2", "sk-bf-direct", "Direct Key", true)
 		vk.CustomerID = &customer.ID
 
-		budgets, rateLimits := storeWith(vk)
+		budgets, rateLimits := storeWith(t, vk)
 
 		assert.Equal(t, []string{"budget-customer"}, limitIDsOf(budgets), "no team in the chain")
 		assert.Equal(t, []string{"rl-customer"}, limitIDsOf(rateLimits))
@@ -118,18 +152,15 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 	t.Run("a key's own customer wins over its team's", func(t *testing.T) {
 		other := &configstoreTables.TableCustomer{ID: "cust-2", Name: "Other", Budgets: []configstoreTables.TableBudget{{ID: "budget-other"}}}
 		vk := buildVirtualKey("vk-3", "sk-bf-both", "Both Key", true)
-		vk.CustomerID = &other.ID
 		vk.TeamID = &team.ID
-		vk.Team = &configstoreTables.TableTeam{ID: team.ID, Name: team.Name, CustomerID: &customer.ID}
 
-		gs := &LocalGovernanceStore{inMemoryStore: &mockInMemoryStore{}}
-		gs.teams.Store(team.ID, team)
-		gs.customers.Store(customer.ID, customer)
-		gs.customers.Store(other.ID, other)
-
-		gs.virtualKeysByID.Store(vk.ID, vk)
-		ctx := emptyCtx()
-		budgets, _ := gs.HolderLimits(ctx, gs.permitForVirtualKey(ctx, vk))
+		// A key row naming both a team and a customer is refused on save today, so the customer
+		// is set on the stored row directly, the way an older row can still hold it.
+		h := newLiveHarness(t, orgConfig(vk, *other), nil)
+		require.NoError(t, h.db.Model(&configstoreTables.TableVirtualKey{}).Where("id = ?", vk.ID).UpdateColumn("customer_id", other.ID).Error)
+		h.refresh(livestore.Ref{Kind: livestore.KindVirtualKey, ID: vk.ID})
+		gs := h.mustGovernanceStore(NewMockLogger(), nil)
+		budgets, _ := holderLimitsOf(t, gs, vk.ID)
 
 		assert.Equal(t, []string{"budget-team", "budget-other"}, limitIDsOf(budgets),
 			"the customer the key names, not the one its team belongs to")
@@ -139,7 +170,7 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		vk := buildVirtualKey("vk-4", "sk-bf-lonely", "Lonely Key", true)
 		vk.Budgets = []configstoreTables.TableBudget{{ID: "budget-key"}}
 
-		budgets, _ := storeWith(vk)
+		budgets, _ := storeWith(t, vk)
 
 		assert.Equal(t, []string{"budget-key"}, limitIDsOf(budgets))
 	})
@@ -149,14 +180,21 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		vk := buildVirtualKey("vk-5", "sk-bf-stale", "Stale Key", true)
 		vk.TeamID = &missing
 
-		budgets, rateLimits := storeWith(vk)
+		// The key's row names a team the store does not hold: the team is written so the row can
+		// reference it, then its record alone is dropped.
+		cfg := orgConfig(vk)
+		cfg.Teams = append(cfg.Teams, configstoreTables.TableTeam{ID: missing, Name: "Gone", Budgets: []configstoreTables.TableBudget{{ID: "budget-gone"}}})
+		h := newLiveHarness(t, cfg, nil)
+		h.refresh(livestore.Ref{Kind: livestore.KindTeam, ID: missing, Remove: true})
+		gs := h.mustGovernanceStore(NewMockLogger(), nil)
+		budgets, rateLimits := holderLimitsOf(t, gs, vk.ID)
 
 		assert.Empty(t, budgets)
 		assert.Empty(t, rateLimits)
 	})
 
 	t.Run("a permit that is not a key's is funded by nothing here", func(t *testing.T) {
-		gs := &LocalGovernanceStore{inMemoryStore: &mockInMemoryStore{}}
+		gs := fixtureStore(t, nil)
 		budgets, rateLimits := gs.HolderLimits(emptyCtx(), permitWithProviders("other", "o1", "Other", "openai"))
 		assert.Empty(t, budgets)
 		assert.Empty(t, rateLimits)
@@ -171,10 +209,11 @@ func holderKindsOf(limits []schemas.Limit) []string {
 	return kinds
 }
 
+// TestPermitForVirtualKey_Identity checks that a key's permit carries its type, ID, name and state, and that no key gives no permit.
 func TestPermitForVirtualKey_Identity(t *testing.T) {
 	vk := buildVirtualKey("vk-1", "sk-bf-test", "Data Team Key", true)
 
-	permit := vkPermit(vk, nil)
+	permit := vkPermit(t, vk, nil)
 
 	require.NotNil(t, permit)
 	assert.Equal(t, string(grant.PermitVirtualKey), permit.Type())
@@ -183,9 +222,10 @@ func TestPermitForVirtualKey_Identity(t *testing.T) {
 	assert.True(t, permit.IsActive())
 	assert.False(t, permit.IsExpired())
 
-	assert.Nil(t, vkPermit(nil, nil), "no key, no permit")
+	assert.Nil(t, vkPermit(t, nil, nil), "no key, no permit")
 }
 
+// TestPermitForVirtualKey_ProviderPermits checks that each provider config becomes a provider permit carrying its models, keys and weight.
 func TestPermitForVirtualKey_ProviderPermits(t *testing.T) {
 	vk := buildVirtualKey("vk-1", "sk-bf-test", "Key", true)
 	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{
@@ -211,18 +251,18 @@ func TestPermitForVirtualKey_ProviderPermits(t *testing.T) {
 		},
 	}
 
-	permit := vkPermit(vk, nil)
+	permit := vkPermit(t, vk, nil)
 	require.Len(t, permit.ProviderPermits(), 3)
 
 	openai := permit.ProviderPermits()[0]
 	assert.Equal(t, "openai", openai.Provider)
-	assert.Equal(t, []string{"gpt-4o"}, openai.AllowedModels)
-	assert.Equal(t, []string{"gpt-4o-mini"}, openai.BlacklistedModels)
-	assert.Equal(t, []string{"*"}, openai.KeyIDs, "allow-all becomes the wildcard")
+	assert.Equal(t, schemas.WhiteList{"gpt-4o"}, openai.AllowedModels)
+	assert.Equal(t, schemas.BlackList{"gpt-4o-mini"}, openai.BlacklistedModels)
+	assert.Equal(t, schemas.WhiteList{"*"}, openai.KeyIDs, "allow-all becomes the wildcard")
 	assert.Equal(t, schemas.Ptr(0.7), openai.Weight)
 
 	anthropic := permit.ProviderPermits()[1]
-	assert.Equal(t, []string{"key-a", "key-b"}, anthropic.KeyIDs)
+	assert.Equal(t, schemas.WhiteList{"key-a", "key-b"}, anthropic.KeyIDs)
 	assert.Nil(t, anthropic.Weight, "no weight configured stays no weight")
 
 	bedrock := permit.ProviderPermits()[2]
@@ -256,14 +296,12 @@ func TestPermitForVirtualKey_Limits(t *testing.T) {
 		},
 	}
 
-	gs := &LocalGovernanceStore{inMemoryStore: &mockInMemoryStore{}}
-	gs.virtualKeysByID.Store(vk.ID, vk)
+	gs, permit := storedKeyPermit(t, vk)
 	ctx := emptyCtx()
-	permit := gs.permitForVirtualKey(ctx, vk)
 
 	// Each config's limits are answered for that provider, so which provider they answer for is
 	// what was asked rather than something to filter on.
-	openaiBudgets, openaiRateLimits := gs.ProviderLimits(ctx, permit, schemas.OpenAI)
+	openaiBudgets, openaiRateLimits := gs.PermitProviderLimits(ctx, permit, schemas.OpenAI)
 	require.Len(t, openaiBudgets, 1, "the openai config's own")
 	assert.Equal(t, schemas.Limit{
 		ID: "budget-openai", HolderKind: string(grant.LimitHolderVirtualKeyProviderConfig),
@@ -271,11 +309,11 @@ func TestPermitForVirtualKey_Limits(t *testing.T) {
 	}, openaiBudgets[0])
 	assert.Equal(t, []string{"rl-openai"}, limitIDsOf(openaiRateLimits))
 
-	anthropicBudgets, anthropicRateLimits := gs.ProviderLimits(ctx, permit, schemas.Anthropic)
+	anthropicBudgets, anthropicRateLimits := gs.PermitProviderLimits(ctx, permit, schemas.Anthropic)
 	assert.Empty(t, anthropicBudgets, "a config governed by nothing of its own")
 	assert.Empty(t, anthropicRateLimits)
 
-	noProviderBudgets, _ := gs.ProviderLimits(ctx, permit, "")
+	noProviderBudgets, _ := gs.PermitProviderLimits(ctx, permit, "")
 	assert.Empty(t, noProviderBudgets, "and there is no unscoped bucket to find the key's own in")
 
 	// The key's own limits are HolderLimits' to answer.
@@ -311,12 +349,10 @@ func TestPermitForVirtualKey_LimitsOfTwoConfigsForOneProvider(t *testing.T) {
 		},
 	}
 
-	gs := &LocalGovernanceStore{inMemoryStore: &mockInMemoryStore{}}
-	gs.virtualKeysByID.Store(vk.ID, vk)
+	gs, permit := storedKeyPermit(t, vk)
 	ctx := emptyCtx()
-	permit := gs.permitForVirtualKey(ctx, vk)
 
-	budgets, rateLimits := gs.ProviderLimits(ctx, permit, schemas.OpenAI)
+	budgets, rateLimits := gs.PermitProviderLimits(ctx, permit, schemas.OpenAI)
 	require.Len(t, budgets, 2, "both configs govern openai traffic")
 	assert.Equal(t, []string{"budget-first", "budget-second"}, []string{budgets[0].ID, budgets[1].ID})
 	assert.Equal(t, []string{"1", "2"}, []string{budgets[0].HolderID, budgets[1].HolderID},
@@ -326,6 +362,7 @@ func TestPermitForVirtualKey_LimitsOfTwoConfigsForOneProvider(t *testing.T) {
 	assert.Equal(t, []string{"rl-first", "rl-second"}, []string{rateLimits[0].ID, rateLimits[1].ID})
 }
 
+// TestPermitForVirtualKey_MCPPermits checks how a key's MCP configs and the clients open by default become its MCP permits.
 func TestPermitForVirtualKey_MCPPermits(t *testing.T) {
 	t.Run("the key's own configs are carried through", func(t *testing.T) {
 		vk := buildVirtualKey("vk-1", "sk-bf-test", "Key", true)
@@ -334,7 +371,7 @@ func TestPermitForVirtualKey_MCPPermits(t *testing.T) {
 			vkMCPConfig("slack-id", "slack", "*"),
 		}
 
-		permit := vkPermit(vk, nil)
+		permit := vkPermit(t, vk, nil)
 
 		require.Len(t, permit.MCPPermits(), 2)
 		assert.Equal(t, schemas.MCPPermit{Client: "github-id", ClientName: "github", Tools: []string{"read_file"}}, permit.MCPPermits()[0])
@@ -345,27 +382,29 @@ func TestPermitForVirtualKey_MCPPermits(t *testing.T) {
 		vk := buildVirtualKey("vk-1", "sk-bf-test", "Key", true)
 		open := map[string]string{"jira-id": "jira"}
 
-		permit := vkPermit(vk, open)
+		permit := vkPermit(t, vk, open)
 
 		require.Len(t, permit.MCPPermits(), 1)
 		assert.Equal(t, schemas.MCPPermit{Client: "jira-id", ClientName: "jira", Tools: []string{"*"}}, permit.MCPPermits()[0])
 	})
 
-	t.Run("an explicit config owns its client, and is never widened", func(t *testing.T) {
+	t.Run("a config with no tools owns its client: dropped, and not reopened by the default", func(t *testing.T) {
 		vk := buildVirtualKey("vk-1", "sk-bf-test", "Key", true)
 		vk.MCPConfigs = []configstoreTables.TableVirtualKeyMCPConfig{
 			vkMCPConfig("github-id", "github", "read_file"),
-			// Configured with no tool at all: the client is still the key's to decide.
+			// Configured with no tool: no permit, but still the key's to decide, so the default must not reopen it.
 			vkMCPConfig("jira-id", "jira"),
 		}
 		open := map[string]string{"github-id": "github", "jira-id": "jira", "slack-id": "slack"}
 
-		permit := vkPermit(vk, open)
+		permit := vkPermit(t, vk, open)
 
-		require.Len(t, permit.MCPPermits(), 3)
-		assert.Equal(t, []string{"read_file"}, permit.MCPPermits()[0].Tools, "not widened to all tools")
-		assert.Empty(t, permit.MCPPermits()[1].Tools, "an empty config stays empty")
-		assert.Equal(t, "slack-id", permit.MCPPermits()[2].Client, "only the unconfigured client is added")
+		require.Len(t, permit.MCPPermits(), 2)
+		assert.Equal(t, schemas.WhiteList{"read_file"}, permit.MCPPermits()[0].Tools, "not widened to all tools")
+		assert.Equal(t, "slack-id", permit.MCPPermits()[1].Client, "only the unconfigured client is added")
+		for _, mp := range permit.MCPPermits() {
+			assert.NotEqual(t, "jira-id", mp.Client, "a client configured with no tools is dropped, not reopened by the default")
+		}
 	})
 
 	t.Run("open clients are ordered, so the permit is stable", func(t *testing.T) {
@@ -373,7 +412,7 @@ func TestPermitForVirtualKey_MCPPermits(t *testing.T) {
 		open := map[string]string{"c-id": "c", "a-id": "a", "b-id": "b"}
 
 		for range 8 {
-			permit := vkPermit(vk, open)
+			permit := vkPermit(t, vk, open)
 			require.Len(t, permit.MCPPermits(), 3)
 			assert.Equal(t, []string{"a-id", "b-id", "c-id"}, []string{
 				permit.MCPPermits()[0].Client,
@@ -472,26 +511,28 @@ func mcpScenarios() []struct {
 	}
 }
 
+// TestPermitForVirtualKey_MCPToolIncludeList checks the include-tools list a key's access produces for each MCP permit shape.
 func TestPermitForVirtualKey_MCPToolIncludeList(t *testing.T) {
 	// The include-tools list a key produces, across the shapes the MCP permit rules distinguish.
 	// The fold is the only implementation of those rules, so these are the expectations themselves
 	// rather than a comparison against a second one.
 	for _, scenario := range mcpScenarios() {
 		t.Run(scenario.name, func(t *testing.T) {
-			got := vkAccess(scenario.vk, scenario.open).MCPToolIncludeList()
+			got := vkAccess(t, scenario.vk, scenario.open).MCPToolIncludeList()
 
 			assert.ElementsMatch(t, scenario.wantIncludeList, got)
 		})
 	}
 }
 
+// TestPermitForVirtualKey_ToolChecks checks the per-tool decisions a key's access makes for each MCP permit shape.
 func TestPermitForVirtualKey_ToolChecks(t *testing.T) {
 	// Per-tool decisions over the same shapes: an explicit config owns its client and is never
 	// widened by an open client, an unrestricted config grants every tool, an empty one grants
 	// none, and a wildcard pattern asks whether the client is granted anything at all.
 	for _, scenario := range mcpScenarios() {
 		t.Run(scenario.name, func(t *testing.T) {
-			access := vkAccess(scenario.vk, scenario.open)
+			access := vkAccess(t, scenario.vk, scenario.open)
 
 			for pattern, want := range scenario.wantTool {
 				assert.Equal(t, want, access.IsMCPToolAllowed(pattern), "pattern %q", pattern)
@@ -501,6 +542,7 @@ func TestPermitForVirtualKey_ToolChecks(t *testing.T) {
 	}
 }
 
+// TestPermitForVirtualKey_ProviderAndModelRules checks the provider and model rules a key's own permit keeps.
 func TestPermitForVirtualKey_ProviderAndModelRules(t *testing.T) {
 	// The rules the key's own permit must keep: a provider with no config is not permitted, a
 	// configured provider is, a model must be in the allowlist, and a blacklisted model is refused
@@ -511,7 +553,7 @@ func TestPermitForVirtualKey_ProviderAndModelRules(t *testing.T) {
 		{Provider: "anthropic", AllowedModels: schemas.WhiteList{"*"}},
 		{Provider: "bedrock", AllowedModels: schemas.WhiteList{}},
 	}
-	access := vkAccess(vk, nil)
+	access := vkAccess(t, vk, nil)
 
 	assert.True(t, access.IsProviderAllowed("openai"))
 	assert.True(t, access.IsProviderAllowed("anthropic"))
@@ -527,11 +569,12 @@ func TestPermitForVirtualKey_ProviderAndModelRules(t *testing.T) {
 
 	// A key with no provider config at all permits nothing: deny by default.
 	bare := buildVirtualKey("vk-2", "sk-bf-bare", "Bare Key", true)
-	bareAccess := vkAccess(bare, nil)
+	bareAccess := vkAccess(t, bare, nil)
 	assert.False(t, bareAccess.IsProviderAllowed("openai"))
 	assert.False(t, bareAccess.IsModelAllowed("openai", "gpt-4o"))
 }
 
+// TestPermitForVirtualKey_KeysForModel checks that two configs for one provider are read as one when choosing provider keys.
 func TestPermitForVirtualKey_KeysForModel(t *testing.T) {
 	// Two configs for one provider are read as one: a request served by that provider may use any
 	// key either config allows.
@@ -541,7 +584,7 @@ func TestPermitForVirtualKey_KeysForModel(t *testing.T) {
 		{Provider: "openai", AllowedModels: schemas.WhiteList{"*"}, Keys: []configstoreTables.TableKey{{KeyID: "key-us-2"}}},
 		{Provider: "anthropic", AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true},
 	}
-	access := vkAccess(vk, nil)
+	access := vkAccess(t, vk, nil)
 
 	keyIDs, restricted := access.KeysForModel("openai", "gpt-4o")
 	assert.True(t, restricted)
@@ -567,16 +610,19 @@ type permitStore struct {
 	bases   []schemas.Permit
 	scoping schemas.Permit
 	mode    grant.CompositionMode
+	// above is appended to the store's bases; levelMode is returned as is.
+	above     []schemas.Permit
+	levelMode grant.CompositionMode
 	// resolvesNothing makes the store answer with no permit at all, as a store that resolves callers
 	// beyond keys does when the caller it was asked about has no access configured.
 	resolvesNothing bool
 	calls           int
 }
 
-func (s *permitStore) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Permit, schemas.Permit, grant.CompositionMode) {
+func (s *permitStore) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Permit, grant.CompositionMode, schemas.Permit, grant.CompositionMode) {
 	s.calls++
 	if s.resolvesNothing {
-		return nil, nil, ""
+		return nil, "", nil, ""
 	}
 	var bases []schemas.Permit
 	switch {
@@ -585,19 +631,26 @@ func (s *permitStore) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Per
 	case s.baseOverride != nil:
 		bases = []schemas.Permit{s.baseOverride}
 	default:
-		bases, _, _ = s.GovernanceStore.ResolvePermits(ctx)
+		bases, _, _, _ = s.GovernanceStore.ResolvePermits(ctx)
 	}
-	return bases, s.scoping, s.mode
+	return append(bases, s.above...), s.levelMode, s.scoping, s.mode
 }
 
 // newAccessTestPlugin builds a plugin over a store that serves vk, optionally wrapped so the
 // store composes further permits onto every request.
-func newAccessTestPlugin(t *testing.T, vk *configstoreTables.TableVirtualKey, wrap *permitStore) *GovernancePlugin {
+func newAccessTestPlugin(t testing.TB, vk *configstoreTables.TableVirtualKey, wrap *permitStore) *GovernancePlugin {
+	t.Helper()
+	return newAccessTestPluginWithFixture(t, vk, wrap, &liveFixture{})
+}
+
+// newAccessTestPluginWithFixture is newAccessTestPlugin over a gateway also configured with
+// fixture's providers and MCP clients.
+func newAccessTestPluginWithFixture(t testing.TB, vk *configstoreTables.TableVirtualKey, wrap *permitStore, fixture *liveFixture) *GovernancePlugin {
 	t.Helper()
 	logger := NewMockLogger()
-	local, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-	}, nil, &mockInMemoryStore{})
+	}, nil, fixture)
 	require.NoError(t, err)
 
 	var store GovernanceStore = local
@@ -606,8 +659,8 @@ func newAccessTestPlugin(t *testing.T, vk *configstoreTables.TableVirtualKey, wr
 		store = wrap
 	}
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
-		logger, store, nil, nil, nil, nil)
+	plugin, err := InitFromStore(context.Background(), &Config{},
+		logger, store, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	return plugin
@@ -648,6 +701,27 @@ func TestResolveAccess(t *testing.T) {
 		assert.Equal(t, string(grant.Union), access.Mode())
 		assert.True(t, access.IsProviderAllowed("openai"), "the key's own provider")
 		assert.True(t, access.IsProviderAllowed("anthropic"), "the permit scoping the request")
+	})
+
+	t.Run("a store answering with intersecting levels caps the caller's permits", func(t *testing.T) {
+		// The key allows every openai model and the team only one, so only that one is left.
+		team := grant.NewPermit(grant.PermitTeamAccessProfile, "t1", "Team", true, false, []schemas.ProviderPermit{{
+			Provider: "openai", AllowedModels: []string{"gpt-4o-mini"}, KeyIDs: []string{"*"},
+		}}, nil, grant.WithLevel(1))
+		store := &permitStore{above: []schemas.Permit{team}, levelMode: grant.Intersect}
+		plugin := newAccessTestPlugin(t, vk, store)
+
+		access, err := plugin.ResolveAccess(newPreRequestCtx(nil, nil))
+
+		require.NoError(t, err)
+		require.NotNil(t, access)
+		assert.Equal(t, string(grant.Intersect), access.LevelMode())
+		require.Len(t, access.Bases(), 1, "the key grants; the team's profile only caps it")
+		assert.True(t, access.IsModelAllowed("openai", "gpt-4o-mini"))
+		assert.False(t, access.IsModelAllowed("openai", "gpt-4o"))
+		denied := access.DeniedPermitsForModel("openai", "gpt-4o")
+		require.Len(t, denied, 1)
+		assert.Equal(t, "t1", denied[0].ID())
 	})
 
 	t.Run("the store may answer for a caller whose permits are not a key's", func(t *testing.T) {
@@ -773,13 +847,13 @@ func TestResolveAccessCompletesTheIdentity(t *testing.T) {
 	vk.Team = team
 
 	logger := NewMockLogger()
-	local, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Teams:       []configstoreTables.TableTeam{*team},
 		Customers:   []configstoreTables.TableCustomer{*customer},
-	}, nil, &mockInMemoryStore{})
+	}, nil, &liveFixture{})
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, nil)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -805,6 +879,260 @@ func TestResolveAccessCompletesTheIdentity(t *testing.T) {
 	assert.Equal(t, "cust-1", ctx.Value(schemas.BifrostContextKeyGovernanceCustomerID))
 }
 
+// Resolving access publishes the key's content-logging decision for the logging plugin to read:
+// true and false are each stamped as said, and a key that never said anything stamps nothing, so
+// the plugin falls through to the client setting rather than seeing a false it must treat as a
+// decision.
+func TestResolveAccessStampsContentLoggingDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		decision *bool
+	}{
+		{name: "inherit stamps nothing", decision: nil},
+		{name: "off is stamped as true", decision: new(true)},
+		{name: "on is stamped as false", decision: new(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vk := buildVKForMCPStamping(nil)
+			vk.DisableContentLogging = tc.decision
+
+			logger := NewMockLogger()
+			local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+			}, nil, &liveFixture{})
+			require.NoError(t, err)
+			plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+
+			ctx := emptyCtx()
+			ctx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, mcpTestVKValue), nil, nil, nil, nil, nil, nil))
+
+			_, err = plugin.ResolveAccess(ctx)
+			require.NoError(t, err)
+			require.Equal(t, vk.ID, ctx.Value(schemas.BifrostContextKeyGovernanceVirtualKeyID), "the key resolved")
+
+			stamped := ctx.Value(schemas.BifrostContextKeyGovernanceDisableContentLogging)
+			if tc.decision == nil {
+				assert.Nil(t, stamped, "inherit must leave the key absent, not stamp false")
+				return
+			}
+			assert.Equal(t, *tc.decision, stamped)
+		})
+	}
+}
+
+// Resolving access to a virtual key marks the request as one whose caller may not name storage
+// locations a provider key does not list (the bucket rule providers apply before signing). Only
+// the settled grant sets it: an unresolvable credential and a request with no key leave it unset.
+func TestResolveAccessStampsCallerStorageRestriction(t *testing.T) {
+	// Mirrors schemas.BifrostContextKeyRestrictCallerStorageLocations (same string value).
+	restrictKey := schemas.BifrostContextKey("bifrost-restrict-caller-storage-locations")
+
+	t.Run("a resolved virtual key is restricted", func(t *testing.T) {
+		vk := buildVKForMCPStamping(nil)
+		plugin := newAccessTestPlugin(t, vk, &permitStore{})
+		ctx := emptyCtx()
+		ctx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, mcpTestVKValue), nil, nil, nil, nil, nil, nil))
+
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		require.Equal(t, vk.ID, ctx.Value(schemas.BifrostContextKeyGovernanceVirtualKeyID), "the key resolved")
+		assert.Equal(t, true, ctx.Value(restrictKey), "a virtual-key caller must carry the storage restriction")
+	})
+	// Core runs the pre-request hooks, where access is first resolved, with reserved writes
+	// blocked, so the mark must land through that block.
+	t.Run("a resolved virtual key is restricted while reserved writes are blocked", func(t *testing.T) {
+		vk := buildVKForMCPStamping(nil)
+		plugin := newAccessTestPlugin(t, vk, &permitStore{})
+		ctx := emptyCtx()
+		ctx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, mcpTestVKValue), nil, nil, nil, nil, nil, nil))
+		ctx.BlockRestrictedWrites()
+		defer ctx.UnblockRestrictedWrites()
+
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, true, ctx.Value(restrictKey), "the storage restriction was dropped by the reserved-write block")
+	})
+	t.Run("an unresolvable credential is not marked", func(t *testing.T) {
+		plugin := newAccessTestPlugin(t, buildVKForMCPStamping(nil), &permitStore{})
+		ctx := presentCtx("sk-bf-unknown")
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		assert.Nil(t, ctx.Value(restrictKey))
+	})
+	t.Run("a request with no key is not marked", func(t *testing.T) {
+		plugin := newAccessTestPlugin(t, buildVKForMCPStamping(nil), &permitStore{})
+		ctx := emptyCtx()
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		assert.Nil(t, ctx.Value(restrictKey))
+	})
+}
+
+// A key that turns content off also marks the request's root span, which is how connectors that
+// never see the request context (they are handed the finished trace) learn to strip content. The
+// mark is one-directional: a key that keeps content on, or inherits, leaves the span alone so it
+// can never loosen a connector's own disable_content_logging.
+func TestResolveAccessMarksTraceWhenContentLoggingOff(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		decision *bool
+		marked   bool
+	}{
+		{name: "off marks the root span", decision: new(true), marked: true},
+		{name: "on leaves the root span alone", decision: new(false), marked: false},
+		{name: "inherit leaves the root span alone", decision: nil, marked: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vk := buildVKForMCPStamping(nil)
+			vk.DisableContentLogging = tc.decision
+
+			logger := NewMockLogger()
+			local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+			}, nil, &liveFixture{})
+			require.NoError(t, err)
+			plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+
+			// A real tracer with a root span already open, as the HTTP tracing middleware leaves it
+			// before any handler runs.
+			traceStore := tracing.NewTraceStore(time.Minute, nil)
+			t.Cleanup(traceStore.Stop)
+			tracer := tracing.NewTracer(traceStore, nil, nil)
+			t.Cleanup(tracer.Stop)
+			traceID := tracer.CreateTrace("")
+			ctx := emptyCtx()
+			ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+			ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
+			_, handle := tracer.StartSpanID(ctx, "request", schemas.SpanKindHTTPRequest)
+			require.NotNil(t, handle, "root span must open for the trace")
+			ctx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, mcpTestVKValue), nil, nil, nil, nil, nil, nil))
+
+			_, err = plugin.ResolveAccess(ctx)
+			require.NoError(t, err)
+			require.Equal(t, vk.ID, ctx.Value(schemas.BifrostContextKeyGovernanceVirtualKeyID), "the key resolved")
+
+			trace := traceStore.GetTrace(traceID)
+			require.NotNil(t, trace)
+			require.NotNil(t, trace.RootSpan)
+			assert.Equal(t, tc.marked, schemas.ContentLoggingDisabledForTrace(trace))
+			if !tc.marked {
+				_, present := trace.RootSpan.Attributes[schemas.AttrBifrostContentLoggingDisabled]
+				assert.False(t, present, "the mark is never written as false")
+			}
+		})
+	}
+}
+
+// A key under a team carries the team's content-logging decision too. The team is read from its own
+// record, so an edit to the team reaches the very next request once the team is refreshed; and the
+// team outranks the key in both directions.
+func TestResolveAccessStampsTeamContentLogging(t *testing.T) {
+	type setup struct {
+		team *bool
+		vk   *bool
+	}
+	newPlugin := func(t *testing.T, s setup) (*GovernancePlugin, *liveHarness, configstoreTables.TableTeam) {
+		t.Helper()
+		team := configstoreTables.TableTeam{ID: "team-dcl", Name: "team-dcl", DisableContentLogging: s.team}
+		vk := buildVKForMCPStamping(nil)
+		vk.TeamID = &team.ID
+		vk.DisableContentLogging = s.vk
+		logger := NewMockLogger()
+		h := newLiveHarness(t, &configstore.GovernanceConfig{
+			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+			Teams:       []configstoreTables.TableTeam{team},
+		}, &liveFixture{})
+		local := h.mustGovernanceStore(logger, nil)
+		plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+		return plugin, h, team
+	}
+	resolve := func(t *testing.T, plugin *GovernancePlugin) *schemas.BifrostContext {
+		t.Helper()
+		ctx := emptyCtx()
+		ctx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, mcpTestVKValue), nil, nil, nil, nil, nil, nil))
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "team-dcl", ctx.Value(schemas.BifrostContextKeyGovernanceTeamID), "precondition: the key resolved under its team")
+		return ctx
+	}
+
+	t.Run("team off outranks a key that turns content on", func(t *testing.T) {
+		plugin, _, _ := newPlugin(t, setup{team: new(true), vk: new(false)})
+		ctx := resolve(t, plugin)
+		assert.Equal(t, true, ctx.Value(schemas.BifrostContextKeyTeamDisableContentLogging))
+		disabled, decided := schemas.ResolveAdminContentLogging(ctx)
+		assert.True(t, decided)
+		assert.True(t, disabled)
+	})
+
+	t.Run("team on outranks a key that turns content off", func(t *testing.T) {
+		plugin, _, _ := newPlugin(t, setup{team: new(false), vk: new(true)})
+		ctx := resolve(t, plugin)
+		disabled, decided := schemas.ResolveAdminContentLogging(ctx)
+		assert.True(t, decided)
+		assert.False(t, disabled)
+	})
+
+	t.Run("an inheriting team leaves the key to decide", func(t *testing.T) {
+		plugin, _, _ := newPlugin(t, setup{team: nil, vk: new(true)})
+		ctx := resolve(t, plugin)
+		assert.Nil(t, ctx.Value(schemas.BifrostContextKeyTeamDisableContentLogging), "inherit must leave the team layer absent")
+		disabled, decided := schemas.ResolveAdminContentLogging(ctx)
+		assert.True(t, decided)
+		assert.True(t, disabled)
+	})
+
+	t.Run("a team edit reaches the next request", func(t *testing.T) {
+		plugin, h, team := newPlugin(t, setup{team: nil})
+		ctx := resolve(t, plugin)
+		assert.Nil(t, ctx.Value(schemas.BifrostContextKeyTeamDisableContentLogging))
+
+		team.DisableContentLogging = new(true)
+		h.putTeam(&team)
+		ctx = resolve(t, plugin)
+		assert.Equal(t, true, ctx.Value(schemas.BifrostContextKeyTeamDisableContentLogging), "the edited team must be read from its refreshed record")
+	})
+}
+
+// Resolving access is where every store stamps the caller's content-logging layers, so it marks them
+// resolved once the store has answered, whatever it answered: a key that inherits, and a request that
+// presented nothing at all, are resolved too. The logging plugin reads the mark to stop holding
+// content back for a decision that is no longer coming.
+func TestResolveAccessMarksCallerContentLoggingResolved(t *testing.T) {
+	vk := buildVKForMCPStamping(nil)
+	logger := NewMockLogger()
+	local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+	}, nil, &liveFixture{})
+	require.NoError(t, err)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+
+	t.Run("a resolved key", func(t *testing.T) {
+		ctx := emptyCtx()
+		ctx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, mcpTestVKValue), nil, nil, nil, nil, nil, nil))
+		require.False(t, schemas.CallerContentLoggingResolved(ctx), "precondition: nothing resolved yet")
+		_, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		assert.True(t, schemas.CallerContentLoggingResolved(ctx))
+	})
+
+	t.Run("a request that presented nothing", func(t *testing.T) {
+		ctx := emptyCtx()
+		access, err := plugin.ResolveAccess(ctx)
+		require.NoError(t, err)
+		require.Nil(t, access, "precondition: nothing granted this request anything")
+		assert.True(t, schemas.CallerContentLoggingResolved(ctx))
+	})
+}
+
 // The key a request presented is read off the identity the transport settled, and only falls back
 // to the context key for a context nothing settled an identity on.
 func TestPresentedVirtualKey(t *testing.T) {
@@ -821,6 +1149,14 @@ func TestPresentedVirtualKey(t *testing.T) {
 		ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-stale")
 		ctx.Grant().SetIdentity(grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, "sk-bf-settled"), nil, nil, nil, nil, nil, nil))
 		assert.Equal(t, "sk-bf-settled", PresentedVirtualKey(ctx), "what the transport settled, not what else the context carries")
+	})
+
+	t.Run("a context with no grant answers with the key it carries", func(t *testing.T) {
+		// MCP connects and the internal health-check and admin-verification probes build contexts
+		// without a grant: nothing was settled, so the key under its own name is what was presented.
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-ungranted")
+		assert.Equal(t, "sk-bf-ungranted", PresentedVirtualKey(ctx))
 	})
 
 	t.Run("an identity that presented something else presented no key", func(t *testing.T) {
@@ -896,21 +1232,23 @@ func benchVK() *configstoreTables.TableVirtualKey {
 	return vk
 }
 
+// benchStore builds a store holding vk with two MCP clients open to every key, for the benchmarks.
 func benchStore(b *testing.B, vk *configstoreTables.TableVirtualKey) *LocalGovernanceStore {
 	b.Helper()
-	store, err := NewLocalGovernanceStore(context.Background(), NewMockLogger(), nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(b, NewMockLogger(), &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-	}, nil, &mockInMemoryStore{allowedByDefaultClients: map[string]string{"sentry-id": "sentry", "pager-id": "pager"}})
+	}, nil, &liveFixture{allowedByDefaultClients: map[string]string{"sentry-id": "sentry", "pager-id": "pager"}})
 	if err != nil {
 		b.Fatal(err)
 	}
 	return store
 }
 
+// benchPlugin builds a plugin over store for the benchmarks, cleaned up when the benchmark ends.
 func benchPlugin(b *testing.B, store *LocalGovernanceStore) *GovernancePlugin {
 	b.Helper()
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
-		NewMockLogger(), store, nil, nil, nil, store.inMemoryStore)
+	plugin, err := InitFromStore(context.Background(), &Config{},
+		NewMockLogger(), store, nil, nil, nil, store.live)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1183,13 +1521,14 @@ func TestEvaluateRefusesAPresentedCredentialThatGrantsNothing(t *testing.T) {
 func TestMandatoryAuthAcceptsAnAuthenticatedIdentity(t *testing.T) {
 	vk := buildVKForMCPStamping([]string{"read_file"})
 	logger := NewMockLogger()
-	local, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-	}, nil, &mockInMemoryStore{})
+	}, nil, &liveFixture{})
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(true)},
-		logger, local, nil, nil, nil, nil)
+	saveClientSettings(t, local.live, configstore.ClientConfig{EnforceAuthOnInference: true})
+	plugin, err := InitFromStore(context.Background(), &Config{},
+		logger, local, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -1237,6 +1576,70 @@ func TestMandatoryAuthAcceptsAnAuthenticatedIdentity(t *testing.T) {
 		require.NotNil(t, bifrostErr)
 		require.NotNil(t, bifrostErr.Type)
 		assert.Equal(t, string(DecisionAccessNotFound), *bifrostErr.Type, "past mandatory auth, refused by the store instead")
+	})
+}
+
+// A signed-in user nothing grants access to is refused as access not found - unless the caller asked
+// for such a user to be admitted, which Warp does: reaching its chat route already proves the user's
+// role allows it, and on a deployment without access profiles no user ever holds a permit. Admitted
+// means served as a key-less request is, ungoverned; it never widens what a presented key resolves
+// to, and it admits nobody who is not a user.
+func TestEvaluateAdmitsAnUngrantedUserOnlyWhenAsked(t *testing.T) {
+	vk := buildVKForMCPStamping([]string{"read_file"})
+	logger := NewMockLogger()
+	local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+	}, nil, &liveFixture{})
+	require.NoError(t, err)
+
+	plugin, err := InitFromStore(context.Background(), &Config{},
+		logger, local, nil, nil, nil, local.live)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+
+	user := &schemas.UserRef{ID: "user-1"}
+	session := grant.NewCredential(grant.CredentialSessionToken, "user-1")
+	evaluate := func(t *testing.T, admit bool, identity schemas.Identity) (*EvaluationResult, *schemas.BifrostError) {
+		t.Helper()
+		ctx := emptyCtx()
+		ctx.Grant().SetIdentity(identity)
+		if admit {
+			ctx.SetValue(schemas.BifrostContextKeyAdmitUngrantedUser, true)
+		}
+		return plugin.Evaluate(ctx, &EvaluationRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			Provider:    schemas.OpenAI,
+			Model:       "gpt-4o",
+		})
+	}
+
+	t.Run("a user with no access is refused by default", func(t *testing.T) {
+		result, bifrostErr := evaluate(t, false, grant.NewIdentity(session, user, nil, nil, nil, nil, nil))
+
+		require.NotNil(t, bifrostErr)
+		assert.Equal(t, DecisionAccessNotFound, result.Decision)
+	})
+
+	t.Run("the same user is admitted when the caller asks", func(t *testing.T) {
+		result, bifrostErr := evaluate(t, true, grant.NewIdentity(session, user, nil, nil, nil, nil, nil))
+
+		require.Nil(t, bifrostErr)
+		assert.Equal(t, DecisionAllow, result.Decision)
+	})
+
+	t.Run("a presented key that resolves to nothing is still refused", func(t *testing.T) {
+		// The key is what the request goes by, whoever the session names: a dead key is a dead key.
+		result, bifrostErr := evaluate(t, true, grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, "sk-bf-nobody"), user, nil, nil, nil, nil, nil))
+
+		require.NotNil(t, bifrostErr)
+		assert.Equal(t, DecisionAccessNotFound, result.Decision)
+	})
+
+	t.Run("a credential naming no user is not a user", func(t *testing.T) {
+		result, bifrostErr := evaluate(t, true, grant.NewIdentity(session, nil, nil, nil, nil, nil, nil))
+
+		require.NotNil(t, bifrostErr)
+		assert.Equal(t, DecisionAccessNotFound, result.Decision)
 	})
 }
 
@@ -1312,7 +1715,7 @@ func TestPermitFindsItsOwnScopedModelConfigs(t *testing.T) {
 	budget := buildBudget("b-vk-model", 100.0, "1h")
 	modelConfig := buildVKScopedModelConfig("mc-vk", "gpt-4o", nil, vk.ID, budget, nil)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
 		ModelConfigs: []configstoreTables.TableModelConfig{*modelConfig},
 		Budgets:      []configstoreTables.TableBudget{*budget},
@@ -1320,11 +1723,11 @@ func TestPermitFindsItsOwnScopedModelConfigs(t *testing.T) {
 	require.NoError(t, err)
 
 	ctx := resolverCtx(store, "sk-bf-scoped")
-	bases, _, _ := store.ResolvePermits(ctx)
+	bases, _, _, _ := store.ResolvePermits(ctx)
 	require.Len(t, bases, 1)
 	require.Equal(t, string(grant.PermitVirtualKey), bases[0].Type(), "the type production stamps, not a scope name")
 
-	budgets, _ := store.ProviderAndModelLimits(ctx, bases[0], schemas.OpenAI, "gpt-4o")
+	budgets, _ := store.PermitModelLimits(ctx, bases[0], schemas.OpenAI, "gpt-4o")
 
 	assert.Contains(t, limitIDsOf(budgets), "b-vk-model",
 		"a key's own model budget must be found through the permit production builds for it")
@@ -1333,4 +1736,219 @@ func TestPermitFindsItsOwnScopedModelConfigs(t *testing.T) {
 			assert.Equal(t, string(grant.LimitHolderVirtualKeyModelConfig), budget.HolderKind, "attributed to the key's own model config")
 		}
 	}
+}
+
+// TestEvaluateJudgesEveryPermit covers the state check on the permit scoping a request, not just
+// on the ones its caller holds.
+//
+// A scoping permit that has been deactivated or has expired grants nothing, exactly as a base permit
+// in that state does. Nothing in the fold reads either flag (it answers what a permit enumerates,
+// not whether the permit may still be used), so if this step asks only about the bases, a dead
+// scoping permit goes on permitting everything it names, with nothing anywhere to catch it.
+func TestEvaluateJudgesEveryPermit(t *testing.T) {
+	vk := buildVKForMCPStamping([]string{"read_file"})
+	base := permitWithProviders("other", "h1", "Holder", "openai")
+	request := &EvaluationRequest{Provider: schemas.OpenAI, Model: "gpt-4o"}
+
+	scopingIn := func(isActive, isExpired bool) *permitStore {
+		providers := permitWithProviders("scope", "s1", "Scope", "openai").ProviderPermits()
+		scoping := grant.NewPermit("scope", "s1", "Scope", isActive, isExpired, providers, nil)
+		return &permitStore{baseOverride: base, scoping: scoping, mode: grant.Intersect}
+	}
+
+	for name, tc := range map[string]struct {
+		isActive  bool
+		isExpired bool
+		want      string
+	}{
+		"deactivated": {isActive: false, isExpired: false, want: "scope is inactive"},
+		"expired":     {isActive: true, isExpired: true, want: "scope has expired"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plugin := newAccessTestPlugin(t, vk, scopingIn(tc.isActive, tc.isExpired))
+
+			result, bifrostErr := plugin.Evaluate(emptyCtx(), request)
+
+			require.NotNil(t, bifrostErr, "a scoping permit that can no longer be used still scoped the request")
+			assert.Equal(t, DecisionAccessBlocked, result.Decision)
+			assert.Equal(t, tc.want, result.Reason)
+		})
+	}
+
+	t.Run("a scoping permit in good standing is left alone", func(t *testing.T) {
+		plugin := newAccessTestPlugin(t, vk, scopingIn(true, false))
+
+		result, bifrostErr := plugin.Evaluate(emptyCtx(), request)
+
+		assert.Nil(t, bifrostErr)
+		assert.Equal(t, DecisionAllow, result.Decision)
+	})
+}
+
+// TestEvaluateRefusesARequestNothingScoped is the mirror of the credential rule beside it: a
+// request that named a project and ended up scoped by nothing is refused, not served.
+//
+// Dropping the project instead would serve the request against the caller's own access, which is
+// more than they asked for and not what they asked for. The refusal does not say whether the project
+// was missing or merely not theirs, for the same reason the credential one does not distinguish
+// "does not exist" from "has been revoked".
+func TestEvaluateRefusesARequestNothingScoped(t *testing.T) {
+	vk := buildVKForMCPStamping([]string{"read_file"})
+	base := permitWithProviders("other", "h1", "Holder", "openai")
+
+	// A request names a project by header, and whatever resolves it stamps the resolved id once the
+	// project has admitted the caller. Those two facts, and the gap between them, are the whole
+	// mechanism, so the test supplies them the way a request does.
+	newCtx := func(headers map[string]string, resolvedProjectID string) *schemas.BifrostContext {
+		ctx := emptyCtx()
+		if headers != nil {
+			ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, headers)
+		}
+		if resolvedProjectID != "" {
+			ctx.SetValue(schemas.BifrostContextKeyGovernanceProjectID, resolvedProjectID)
+		}
+		return ctx
+	}
+	named := map[string]string{schemas.HeaderGovernanceProjectName: "Atlas"}
+	chat := &EvaluationRequest{Provider: schemas.OpenAI, Model: "gpt-4o"}
+
+	t.Run("named a project and nothing scoped it", func(t *testing.T) {
+		plugin := newAccessTestPlugin(t, vk, &permitStore{baseOverride: base})
+
+		result, bifrostErr := plugin.Evaluate(newCtx(named, ""), chat)
+
+		require.NotNil(t, bifrostErr, "a request whose project went missing was served against the caller's own access")
+		assert.Equal(t, DecisionAccessBlocked, result.Decision)
+		assert.Equal(t, `project "Atlas" not found. It does not exist or does not admit this request.`, result.Reason)
+		require.NotNil(t, bifrostErr.StatusCode)
+		assert.Equal(t, 403, *bifrostErr.StatusCode, "the caller authenticated fine; what they asked for is refused")
+	})
+
+	t.Run("named a project and it scoped the request", func(t *testing.T) {
+		scoping := permitWithProviders(grant.PermitProject, "s1", "Atlas", "openai")
+		plugin := newAccessTestPlugin(t, vk, &permitStore{
+			baseOverride: base, scoping: scoping, mode: grant.Intersect,
+		})
+
+		result, bifrostErr := plugin.Evaluate(newCtx(named, "s1"), chat)
+
+		assert.Nil(t, bifrostErr)
+		assert.Equal(t, DecisionAllow, result.Decision)
+	})
+
+	t.Run("named no project", func(t *testing.T) {
+		// Every ordinary request carries no scoping permit, so the rule must key off having named one
+		// rather than off the empty slot, or it refuses everything.
+		plugin := newAccessTestPlugin(t, vk, &permitStore{baseOverride: base})
+
+		result, bifrostErr := plugin.Evaluate(newCtx(nil, ""), chat)
+
+		assert.Nil(t, bifrostErr)
+		assert.Equal(t, DecisionAllow, result.Decision)
+	})
+
+	t.Run("named a project with an empty header", func(t *testing.T) {
+		// It named no project, so none can be resolved from it. Treating that as not having asked
+		// would serve the request against the caller's own access.
+		plugin := newAccessTestPlugin(t, vk, &permitStore{baseOverride: base})
+
+		result, bifrostErr := plugin.Evaluate(newCtx(map[string]string{schemas.HeaderGovernanceProjectID: ""}, ""), chat)
+
+		require.NotNil(t, bifrostErr)
+		assert.Equal(t, DecisionAccessBlocked, result.Decision)
+	})
+}
+
+// A project fills the scoping slot, and limits are gathered for every permit a request carries, so a
+// project's own per-model limits come off its permit the way any other holder's do. The scope name
+// and the holder kind are the project's, so its per-model spend is looked up where it is stored and
+// attributed to the project rather than to somebody else.
+//
+// The permit is only ever built once a project has been resolved and admitted, so a request that
+// named one it may not use is refused before this ever runs.
+func TestModelConfigScopesIncludeTheProjectScopingARequest(t *testing.T) {
+	scopeNamed := func(scopes []limitScope, name string) (limitScope, bool) {
+		for _, scope := range scopes {
+			if scope.name == name {
+				return scope, true
+			}
+		}
+		return limitScope{}, false
+	}
+
+	t.Run("the project's permit", func(t *testing.T) {
+		project := permitWithProviders(grant.PermitProject, "proj-1", "Atlas", "openai")
+
+		scope, found := scopeNamed(modelConfigScopesFor(project), configstoreTables.ModelConfigScopeProject)
+
+		require.True(t, found, "a request running inside a project answers to none of its per-model limits")
+		assert.Equal(t, "proj-1", scope.id)
+		assert.Equal(t, grant.LimitHolderProjectModelConfig, scope.kind,
+			"a project's per-model spend would be attributed to somebody else")
+	})
+
+	t.Run("a permit that is not a project's", func(t *testing.T) {
+		key := permitWithProviders(grant.PermitVirtualKey, "vk-1", "Key", "openai")
+
+		_, found := scopeNamed(modelConfigScopesFor(key), configstoreTables.ModelConfigScopeProject)
+
+		assert.False(t, found, "a request outside every project was held to a project's per-model limits")
+	})
+}
+
+// settlingErrorStore wraps a real store so GatherLimits fails the way a store composing several
+// possible payers can: the payers could not be settled at all, not a limit being exhausted.
+type settlingErrorStore struct {
+	GovernanceStore
+	err error
+}
+
+func (s *settlingErrorStore) GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) ([]schemas.Limit, []schemas.Limit, error) {
+	return nil, nil, s.err
+}
+
+// newSettlingErrorTestPlugin builds a plugin whose store fails to settle limits with err.
+func newSettlingErrorTestPlugin(t *testing.T, err error) *GovernancePlugin {
+	t.Helper()
+	vk := buildVKForMCPStamping(nil)
+	logger := NewMockLogger()
+	local, localErr := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+	}, nil, &liveFixture{})
+	require.NoError(t, localErr)
+
+	plugin, initErr := InitFromStore(context.Background(), &Config{},
+		logger, &settlingErrorStore{GovernanceStore: local, err: err}, nil, nil, nil, local.live)
+	require.NoError(t, initErr)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+	return plugin
+}
+
+// TestEvaluateSkipsASettlingErrorWhenSpendingChecksAreSkipped covers the store.GatherLimits error
+// path for a request that asked not to be checked against anything it answers to (e.g. a read-only
+// list-models call). LocalGovernanceStore never returns one, but the interface allows a store
+// composing several possible payers to fail this way, and such a request spends nothing, so an
+// unsettled payer list is not something it depends on either.
+func TestEvaluateSkipsASettlingErrorWhenSpendingChecksAreSkipped(t *testing.T) {
+	request := &EvaluationRequest{Provider: schemas.OpenAI, Model: "gpt-4o"}
+
+	t.Run("a settling error still blocks a request that did not skip spending checks", func(t *testing.T) {
+		plugin := newSettlingErrorTestPlugin(t, errors.New("payers unavailable"))
+
+		result, bifrostErr := plugin.Evaluate(emptyCtx(), request)
+
+		require.NotNil(t, bifrostErr, "a request whose payers could not be settled was served anyway")
+		assert.Equal(t, DecisionAccessBlocked, result.Decision)
+	})
+
+	t.Run("a request that skipped spending checks is not blocked by it", func(t *testing.T) {
+		plugin := newSettlingErrorTestPlugin(t, errors.New("payers unavailable"))
+		ctx := emptyCtx()
+		ctx.SetValue(schemas.BifrostContextKeySkipBudgetAndRateLimits, true)
+
+		result, bifrostErr := plugin.Evaluate(ctx, request)
+
+		assert.Nil(t, bifrostErr, "a read-only request was blocked by a settling failure it does not depend on")
+		assert.Equal(t, DecisionAllow, result.Decision)
+	})
 }

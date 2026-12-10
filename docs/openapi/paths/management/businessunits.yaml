@@ -1,10 +1,13 @@
 # Paths for Business Unit management (Enterprise).
 #
-# Business units are organizational groupings above teams (1:N with teams) with
-# their own governance (budget + rate limit). They live entirely under
-# /api/governance/business-units, mirroring the other governance entities; the
-# budget + rate-limit configuration is nested under /{id}/governance. Implemented
-# in bifrost-enterprise/handlers/businessunits.go.
+# Business units are organizational groupings that own governance (budget + rate
+# limit). Membership is a many-to-many relation with users: a user may belong to
+# several business units, and each membership edge carries its own provenance
+# (manual / SCIM / OIDC) so one sync channel never clears another's. They live
+# entirely under /api/governance/business-units, mirroring the other governance
+# entities; the budget + rate-limit configuration is nested under
+# /{id}/governance, and the member roster under /{id}/users. Implemented in
+# bifrost-enterprise/handlers/businessunits.go.
 
 # ---- Business Unit CRUD ----
 
@@ -18,8 +21,17 @@ business-units:
         <Note>
           This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
         </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `BusinessUnits:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: List business units
-    description: Returns a paginated list of business units, each with its team count.
+    description: |
+      Returns a paginated list of business units, each with its user count.
     tags:
       - Governance
     parameters:
@@ -43,17 +55,36 @@ business-units:
         description: Case-insensitive search by business unit name
         schema:
           type: string
+      - name: sort_by
+        in: query
+        description: >-
+          Field to sort by. `budget_used` is the fullest budget's share of its limit plus any active override,
+          `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request
+          windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and
+          `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts
+          read the limits the row shows (an access profile's when one governs it), and rows with nothing to
+          compare come last in either order.
+        schema:
+          type: string
+          enum: [name, created_at, user_count, customer_count, budget_used, budget_spent, budget_limit, rate_limit_used, rate_limit_tokens, rate_limit_requests, rate_limit_token_limit, rate_limit_request_limit]
+      - name: sort_order
+        in: query
+        description: Sort direction
+        schema:
+          type: string
+          enum: [asc, desc]
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
-      '200':
+      "200":
         description: Successful response
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/ListBusinessUnitsResponse'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+              $ref: "../../schemas/management/governance.yaml#/ListBusinessUnitsResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
 
   post:
     operationId: createBusinessUnit
@@ -64,8 +95,17 @@ business-units:
         <Note>
           This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
         </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `BusinessUnits:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Create business unit
-    description: Creates a new business unit. Names must be unique.
+    description: |
+      Creates a new business unit. Names must be unique.
     tags:
       - Governance
     requestBody:
@@ -73,26 +113,27 @@ business-units:
       content:
         application/json:
           schema:
-            $ref: '../../schemas/management/governance.yaml#/CreateBusinessUnitRequest'
+            $ref: "../../schemas/management/governance.yaml#/CreateBusinessUnitRequest"
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
-      '200':
+      "200":
         description: Business unit created successfully
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/BusinessUnitMutationResponse'
-      '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
-      '409':
+              $ref: "../../schemas/management/governance.yaml#/BusinessUnitMutationResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "409":
         description: A business unit with this name already exists
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
 
 business-units-by-id:
   get:
@@ -104,8 +145,17 @@ business-units-by-id:
         <Note>
           This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
         </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `BusinessUnits:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Get business unit
-    description: Returns a specific business unit by ID, including governance and team count.
+    description: |
+      Returns a specific business unit by ID, including governance and user count.
     tags:
       - Governance
     parameters:
@@ -117,21 +167,22 @@ business-units-by-id:
           type: string
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
-      '200':
+      "200":
         description: Successful response
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/BusinessUnitDetailResponse'
-      '404':
+              $ref: "../../schemas/management/governance.yaml#/BusinessUnitDetailResponse"
+      "404":
         description: Business unit not found
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
 
   put:
     operationId: updateBusinessUnit
@@ -142,8 +193,16 @@ business-units-by-id:
         <Note>
           This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
         </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `BusinessUnits:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Update business unit
-    description: Updates the business unit name.
+    description: Updates the business unit's content-logging decision. Renaming a business unit is refused.
     tags:
       - Governance
     parameters:
@@ -158,28 +217,29 @@ business-units-by-id:
       content:
         application/json:
           schema:
-            $ref: '../../schemas/management/governance.yaml#/CreateBusinessUnitRequest'
+            $ref: "../../schemas/management/governance.yaml#/UpdateBusinessUnitRequest"
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
-      '200':
+      "200":
         description: Business unit updated successfully
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/BusinessUnitMutationResponse'
-      '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
-      '404':
-        $ref: '../../openapi.yaml#/components/responses/NotFound'
-      '409':
+              $ref: "../../schemas/management/governance.yaml#/BusinessUnitMutationResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        $ref: "../../openapi.yaml#/components/responses/NotFound"
+      "409":
         description: A business unit with this name already exists
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
 
   delete:
     operationId: deleteBusinessUnit
@@ -190,10 +250,19 @@ business-units-by-id:
         <Note>
           This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
         </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `BusinessUnits:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Delete business unit
     description: |
-      Deletes a business unit. Any teams assigned to it are atomically unassigned
-      as part of the deletion.
+      Deletes a business unit. Every user membership of it is atomically removed as part of the
+      deletion, and each affected user's governance is refreshed so the business unit stops
+      applying to their requests.
     tags:
       - Governance
     parameters:
@@ -205,27 +274,28 @@ business-units-by-id:
           type: string
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
-      '200':
+      "200":
         description: Business unit deleted successfully
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/MessageResponse'
-      '404':
+              $ref: "../../schemas/management/common.yaml#/MessageResponse"
+      "404":
         description: Business unit not found
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
 
-# ---- Business Unit - Team Association ----
+# ---- Business Unit - User Membership (M:N) ----
 
-business-units-teams:
+business-units-users:
   get:
-    operationId: listBusinessUnitTeams
+    operationId: listBusinessUnitUsers
     x-mint:
       metadata:
         tag: Enterprise
@@ -233,8 +303,19 @@ business-units-teams:
         <Note>
           This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
         </Note>
-    summary: List business unit teams
-    description: Returns a paginated list of teams assigned to the business unit.
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `BusinessUnits:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List business unit users
+    description: |
+      Returns a paginated list of users that belong to the business unit, each with the
+      provenance of its membership edge so a caller can tell an admin assignment apart from
+      an identity-provider-synced one.
     tags:
       - Governance
     parameters:
@@ -253,7 +334,7 @@ business-units-teams:
           default: 0
       - name: limit
         in: query
-        description: Maximum number of teams to return (max 100)
+        description: Maximum number of users to return (max 100)
         schema:
           type: integer
           minimum: 1
@@ -261,29 +342,30 @@ business-units-teams:
           default: 20
       - name: search
         in: query
-        description: Case-insensitive search by team name
+        description: Case-insensitive search by user name or email
         schema:
           type: string
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
-      '200':
+      "200":
         description: Successful response
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/BusinessUnitTeamsResponse'
-      '404':
+              $ref: "../../schemas/management/governance.yaml#/BusinessUnitUsersResponse"
+      "404":
         description: Business unit not found
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
 
   post:
-    operationId: assignTeamToBusinessUnit
+    operationId: assignUserToBusinessUnit
     x-mint:
       metadata:
         tag: Enterprise
@@ -291,10 +373,18 @@ business-units-teams:
         <Note>
           This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
         </Note>
-    summary: Assign team to business unit
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `BusinessUnits:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Assign user to business unit
     description: |
-      Assigns an existing team to the business unit. Returns 409 if the team is
-      already assigned to a different business unit.
+      Assigns an existing user to the business unit. Membership is many-to-many, so a user may
+      belong to several business units and there is no conflict to reject.
     tags:
       - Governance
     parameters:
@@ -309,36 +399,31 @@ business-units-teams:
       content:
         application/json:
           schema:
-            $ref: '../../schemas/management/governance.yaml#/AssignTeamToBusinessUnitRequest'
+            $ref: "../../schemas/management/governance.yaml#/AssignUserToBusinessUnitRequest"
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
-      '200':
-        description: Team assigned to business unit
+      "200":
+        description: User assigned to business unit
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/MessageResponse'
-      '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
-      '404':
-        description: Business unit or team not found
+              $ref: "../../schemas/management/common.yaml#/MessageResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        description: Business unit or user not found
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '409':
-        description: Team is already assigned to another business unit
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
 
-business-units-team-by-id:
+business-units-user-by-id:
   delete:
-    operationId: removeTeamFromBusinessUnit
+    operationId: removeUserFromBusinessUnit
     x-mint:
       metadata:
         tag: Enterprise
@@ -346,8 +431,17 @@ business-units-team-by-id:
         <Note>
           This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
         </Note>
-    summary: Remove team from business unit
-    description: Unassigns a team from the business unit.
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `BusinessUnits:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Remove user from business unit
+    description: |
+      Removes a user's membership of the business unit.
     tags:
       - Governance
     parameters:
@@ -357,31 +451,32 @@ business-units-team-by-id:
         description: Business unit ID
         schema:
           type: string
-      - name: team_id
+      - name: user_id
         in: path
         required: true
-        description: Team ID
+        description: User ID
         schema:
           type: string
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
-      '200':
-        description: Team removed from business unit
+      "200":
+        description: User removed from business unit
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/MessageResponse'
-      '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
-      '404':
-        description: Business unit or team not found
+              $ref: "../../schemas/management/common.yaml#/MessageResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        description: Membership not found
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
 
 # ---- Business Unit Governance (budget + rate limit) ----
 
@@ -395,6 +490,14 @@ business-units-governance:
         <Note>
           This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
         </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `BusinessUnits:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Create business unit governance
     description: |
       Configures budget and/or rate limit governance for a business unit. At least
@@ -414,32 +517,33 @@ business-units-governance:
       content:
         application/json:
           schema:
-            $ref: '../../schemas/management/governance.yaml#/CreateBusinessUnitGovernanceRequest'
+            $ref: "../../schemas/management/governance.yaml#/CreateBusinessUnitGovernanceRequest"
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
-      '200':
+      "200":
         description: Business unit governance created successfully
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/BusinessUnitGovernanceResponse'
-      '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
-      '404':
+              $ref: "../../schemas/management/governance.yaml#/BusinessUnitGovernanceResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
         description: Business unit not found
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '409':
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "409":
         description: Business unit already has governance configured
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
 
   put:
     operationId: updateBusinessUnitGovernance
@@ -450,6 +554,14 @@ business-units-governance:
         <Note>
           This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
         </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `BusinessUnits:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Update business unit governance
     description: |
       Updates budget and/or rate limit governance for a business unit. Passing an
@@ -468,26 +580,27 @@ business-units-governance:
       content:
         application/json:
           schema:
-            $ref: '../../schemas/management/governance.yaml#/UpdateBusinessUnitGovernanceRequest'
+            $ref: "../../schemas/management/governance.yaml#/UpdateBusinessUnitGovernanceRequest"
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
-      '200':
+      "200":
         description: Business unit governance updated successfully
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/BusinessUnitGovernanceResponse'
-      '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
-      '404':
+              $ref: "../../schemas/management/governance.yaml#/BusinessUnitGovernanceResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
         description: Business unit not found
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
 
   delete:
     operationId: deleteBusinessUnitGovernance
@@ -498,8 +611,17 @@ business-units-governance:
         <Note>
           This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
         </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `BusinessUnits:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Delete business unit governance
-    description: Removes all budget and rate limit governance from a business unit.
+    description: |
+      Removes all budget and rate limit governance from a business unit.
     tags:
       - Governance
     parameters:
@@ -511,18 +633,19 @@ business-units-governance:
           type: string
     security:
       - ManagementBearerAuth: []
+      - BasicAuth: []
     responses:
-      '200':
+      "200":
         description: Business unit governance deleted successfully
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/MessageResponse'
-      '404':
+              $ref: "../../schemas/management/common.yaml#/MessageResponse"
+      "404":
         description: Business unit not found or has no governance configured
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"

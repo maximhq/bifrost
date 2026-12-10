@@ -3,19 +3,26 @@ package configstore
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/migrator"
+	"github.com/maximhq/bifrost/framework/postgresconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -130,6 +137,7 @@ func TestFindUniqueName_NoCollision(t *testing.T) {
 	client := &tables.TableMCPClient{
 		Name:           "existing_client",
 		ClientID:       "client-1",
+		EndpointSlug:   "client-1",
 		ConnectionType: "stdio",
 		CreatedAt:      time.Now(),
 		UpdatedAt:      time.Now(),
@@ -157,6 +165,7 @@ func TestFindUniqueName_WithCollision(t *testing.T) {
 	client1 := &tables.TableMCPClient{
 		Name:           "my_tool",
 		ClientID:       "client-1",
+		EndpointSlug:   "client-1",
 		ConnectionType: "stdio",
 		CreatedAt:      time.Now(),
 		UpdatedAt:      time.Now(),
@@ -168,6 +177,7 @@ func TestFindUniqueName_WithCollision(t *testing.T) {
 	client2 := &tables.TableMCPClient{
 		Name:           "my_tool1",
 		ClientID:       "client-2",
+		EndpointSlug:   "client-2",
 		ConnectionType: "stdio",
 		CreatedAt:      time.Now(),
 		UpdatedAt:      time.Now(),
@@ -195,6 +205,7 @@ func TestFindUniqueName_MultipleCollisions(t *testing.T) {
 	client1 := &tables.TableMCPClient{
 		Name:           "test_tool",
 		ClientID:       "client-1",
+		EndpointSlug:   "client-1",
 		ConnectionType: "stdio",
 		CreatedAt:      time.Now(),
 		UpdatedAt:      time.Now(),
@@ -205,6 +216,7 @@ func TestFindUniqueName_MultipleCollisions(t *testing.T) {
 	client2 := &tables.TableMCPClient{
 		Name:           "test_tool1",
 		ClientID:       "client-2",
+		EndpointSlug:   "client-2",
 		ConnectionType: "stdio",
 		CreatedAt:      time.Now(),
 		UpdatedAt:      time.Now(),
@@ -215,6 +227,7 @@ func TestFindUniqueName_MultipleCollisions(t *testing.T) {
 	client3 := &tables.TableMCPClient{
 		Name:           "test_tool2",
 		ClientID:       "client-3",
+		EndpointSlug:   "client-3",
 		ConnectionType: "stdio",
 		CreatedAt:      time.Now(),
 		UpdatedAt:      time.Now(),
@@ -241,6 +254,7 @@ func TestFindUniqueName_NormalizationAndCollision(t *testing.T) {
 	client := &tables.TableMCPClient{
 		Name:           "my_tool",
 		ClientID:       "client-1",
+		EndpointSlug:   "client-1",
 		ConnectionType: "stdio",
 		CreatedAt:      time.Now(),
 		UpdatedAt:      time.Now(),
@@ -289,6 +303,7 @@ func TestFindUniqueName_MultipleNormalizationsToSameBase(t *testing.T) {
 		{
 			Name:           "mcp client",
 			ClientID:       "client-1",
+			EndpointSlug:   "client-1",
 			ConnectionType: "stdio",
 			CreatedAt:      time.Now(),
 			UpdatedAt:      time.Now(),
@@ -296,6 +311,7 @@ func TestFindUniqueName_MultipleNormalizationsToSameBase(t *testing.T) {
 		{
 			Name:           "mcp-client",
 			ClientID:       "client-2",
+			EndpointSlug:   "client-2",
 			ConnectionType: "stdio",
 			CreatedAt:      time.Now(),
 			UpdatedAt:      time.Now(),
@@ -303,6 +319,7 @@ func TestFindUniqueName_MultipleNormalizationsToSameBase(t *testing.T) {
 		{
 			Name:           "1mcp-client",
 			ClientID:       "client-3",
+			EndpointSlug:   "client-3",
 			ConnectionType: "stdio",
 			CreatedAt:      time.Now(),
 			UpdatedAt:      time.Now(),
@@ -392,6 +409,7 @@ func TestFindUniqueName_MigrationScenarioWithInMemoryTracking(t *testing.T) {
 		{
 			Name:           "mcp client",
 			ClientID:       "client-1",
+			EndpointSlug:   "client-1",
 			ConnectionType: "stdio",
 			CreatedAt:      time.Now(),
 			UpdatedAt:      time.Now(),
@@ -399,6 +417,7 @@ func TestFindUniqueName_MigrationScenarioWithInMemoryTracking(t *testing.T) {
 		{
 			Name:           "mcp-client",
 			ClientID:       "client-2",
+			EndpointSlug:   "client-2",
 			ConnectionType: "stdio",
 			CreatedAt:      time.Now(),
 			UpdatedAt:      time.Now(),
@@ -406,6 +425,7 @@ func TestFindUniqueName_MigrationScenarioWithInMemoryTracking(t *testing.T) {
 		{
 			Name:           "1mcp-client",
 			ClientID:       "client-3",
+			EndpointSlug:   "client-3",
 			ConnectionType: "stdio",
 			CreatedAt:      time.Now(),
 			UpdatedAt:      time.Now(),
@@ -721,6 +741,54 @@ func setupVKTestDBWithoutRotationColumns(t *testing.T) *gorm.DB {
 	require.NoError(t, err, "Failed to create migrations table")
 
 	return db
+}
+
+func TestMigrationMovePricingOverrideSearchContextToWebSearch(t *testing.T) {
+	db := setupRDBTestStore(t).DB()
+	ctx := context.Background()
+	table := tables.TablePricingOverride{}.TableName()
+	now := time.Now()
+	for id, patch := range map[string]string{
+		"legacy":   `{"input_cost_per_token":0.001,"search_context_cost_per_query":0.02}`,
+		"explicit": `{"search_context_cost_per_query":0.02,"web_search_cost_per_request":0.05}`,
+		"none":     `{"input_cost_per_token":0.001}`,
+	} {
+		require.NoError(t, db.Table(table).Create(map[string]any{
+			"id": id, "name": id, "scope_kind": "global", "match_type": "exact", "pattern": "gpt-4o",
+			"request_types_json": "[]", "pricing_patch_json": patch, "created_at": now, "updated_at": now,
+		}).Error)
+	}
+
+	require.NoError(t, migrationMovePricingOverrideSearchContextToWebSearch(ctx, db, testMigrationLogger))
+
+	patchOf := func(id string) string {
+		var patch string
+		require.NoError(t, db.Table(table).Select("pricing_patch_json").Where("id = ?", id).Scan(&patch).Error)
+		return patch
+	}
+	assert.JSONEq(t, `{"input_cost_per_token":0.001,"web_search_cost_per_request":0.02}`, patchOf("legacy"))
+	assert.JSONEq(t, `{"web_search_cost_per_request":0.05}`, patchOf("explicit"))
+	assert.JSONEq(t, `{"input_cost_per_token":0.001}`, patchOf("none"))
+}
+
+func TestMigrationAddWebSearchCostPerRequestColumn_BackfillsFromSearchContext(t *testing.T) {
+	db := setupRDBTestStore(t).DB()
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableModelPricing{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableModelPricing{}, "web_search_cost_per_request"))
+
+	table := tables.TableModelPricing{}.TableName()
+	require.NoError(t, db.Table(table).Create(map[string]any{"model": "claude-haiku-4-5", "provider": "anthropic", "mode": "chat", "search_context_cost_per_query": 0.01}).Error)
+	require.NoError(t, db.Table(table).Create(map[string]any{"model": "gpt-4o", "provider": "openai", "mode": "chat"}).Error)
+
+	require.NoError(t, migrationAddWebSearchCostPerRequestColumn(ctx, db, testMigrationLogger))
+
+	var got []tables.TableModelPricing
+	require.NoError(t, db.Order("model").Find(&got).Error)
+	require.Len(t, got, 2)
+	require.NotNil(t, got[0].WebSearchCostPerRequest)
+	assert.InDelta(t, 0.01, *got[0].WebSearchCostPerRequest, 1e-12)
+	assert.Nil(t, got[1].WebSearchCostPerRequest)
 }
 
 func TestMigrationAddVKRotationCooldownColumns_CreatesIndex(t *testing.T) {
@@ -1226,6 +1294,9 @@ func TestTriggerMigrations_FreshDB(t *testing.T) {
 		&tables.TableVirtualKeyProviderConfig{},
 		&tables.TableVirtualKeyMCPConfig{},
 		&tables.TableNotification{},
+		&tables.TableWarpConfig{},
+		&tables.TableAgentRegistration{},
+		&tables.TableVirtualKeyAgentGrant{},
 	}
 
 	migrator := db.Migrator()
@@ -1233,6 +1304,34 @@ func TestTriggerMigrations_FreshDB(t *testing.T) {
 		assert.True(t, migrator.HasTable(table), "table should exist: %T", table)
 	}
 	assert.True(t, migrator.HasColumn(&tables.TableModelPricing{}, "is_deprecated"), "model pricing is_deprecated column should exist")
+	assert.False(t, migrator.HasColumn(&tables.TableVirtualKey{}, "agent_grants"), "agent_grants is a has-many association, not a database column")
+}
+
+func TestMigrationAddAgentGatewayTables_UpgradesExistingDatabase(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+
+	// The shipped foundational migration must not create Agent Gateway tables.
+	require.NoError(t, migrationInit(ctx, db, testMigrationLogger))
+	require.False(t, db.Migrator().HasTable(&tables.TableAgentRegistration{}), "init must not create Agent Gateway tables")
+	require.False(t, db.Migrator().HasTable(&tables.TableVirtualKeyAgentGrant{}), "init must not create Agent Gateway tables")
+
+	require.NoError(t, migrationAddAgentGatewayTables(ctx, db, testMigrationLogger))
+	require.True(t, db.Migrator().HasTable(&tables.TableAgentRegistration{}))
+	require.True(t, db.Migrator().HasTable(&tables.TableVirtualKeyAgentGrant{}))
+	require.True(t, db.Migrator().HasTable(&tables.TableAgentPushConfig{}))
+	require.True(t, db.Migrator().HasTable(&tables.TableAgentPushDelivery{}))
+	require.False(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "extension_uris"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "forward_accepted_credential_overrides_auth"))
+
+	var grantDDL string
+	require.NoError(t, db.Raw("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", tables.TableVirtualKeyAgentGrant{}.TableName()).Scan(&grantDDL).Error)
+	assert.Contains(t, grantDDL, "REFERENCES", "grant table should carry foreign key constraints")
+	assert.Contains(t, grantDDL, "ON DELETE CASCADE", "grant table foreign keys should cascade on delete")
+
+	// Re-running is a no-op on an already upgraded database.
+	require.NoError(t, migrationAddAgentGatewayTables(ctx, db, testMigrationLogger))
+	require.True(t, db.Migrator().HasTable(&tables.TableVirtualKeyAgentGrant{}))
 }
 
 func TestTriggerMigrations_Idempotent(t *testing.T) {
@@ -1265,20 +1364,20 @@ func TestFullMigration_ProviderAndKeyCRUD(t *testing.T) {
 	store, db := setupFullMigrationDB(t)
 	ctx := context.Background()
 
-	config := ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:     "key-uuid-1",
-				Name:   "openai-primary",
-				Value:  *schemas.NewSecretVar("sk-test-secret-key-12345"),
-				Models: schemas.WhiteList{"*"},
-				Weight: 1.0,
-			},
+	keys := []schemas.Key{
+		{
+			ID:     "key-uuid-1",
+			Name:   "openai-primary",
+			Value:  *schemas.NewSecretVar("sk-test-secret-key-12345"),
+			Models: schemas.WhiteList{"*"},
+			Weight: 1.0,
 		},
 	}
 
-	err := store.AddProvider(ctx, "openai", config)
-	require.NoError(t, err)
+	require.NoError(t, store.AddProvider(ctx, "openai", ProviderConfig{}))
+	for _, key := range keys {
+		require.NoError(t, store.CreateProviderKey(ctx, "openai", key))
+	}
 
 	// Read back through store (AfterFind hooks decrypt)
 	result, err := store.GetProvidersConfig(ctx)
@@ -1286,10 +1385,11 @@ func TestFullMigration_ProviderAndKeyCRUD(t *testing.T) {
 	require.Len(t, result, 1)
 	require.Contains(t, result, schemas.ModelProvider("openai"))
 
-	openai := result[schemas.ModelProvider("openai")]
-	require.Len(t, openai.Keys, 1)
-	assert.Equal(t, "openai-primary", openai.Keys[0].Name)
-	assert.Equal(t, "sk-test-secret-key-12345", openai.Keys[0].Value.GetValue())
+	openaiKeys, err := store.GetProviderKeys(ctx, "openai")
+	require.NoError(t, err)
+	require.Len(t, openaiKeys, 1)
+	assert.Equal(t, "openai-primary", openaiKeys[0].Name)
+	assert.Equal(t, "sk-test-secret-key-12345", openaiKeys[0].Value.GetValue())
 
 	// Verify encryption at the raw DB level
 	var rawValue string
@@ -1351,6 +1451,8 @@ func TestFullMigration_VirtualKeyCRUD(t *testing.T) {
 	assert.NotEmpty(t, rawHash, "value_hash should be populated")
 }
 
+// TestFullMigration_MCPClientCRUD creates an MCP client on a fully migrated database, reads it back
+// through the store, and checks its connection string is encrypted at rest.
 func TestFullMigration_MCPClientCRUD(t *testing.T) {
 	if !encrypt.IsEnabled() {
 		t.Skip("encryption not enabled")
@@ -1367,7 +1469,7 @@ func TestFullMigration_MCPClientCRUD(t *testing.T) {
 		ToolsToExecute:   schemas.WhiteList{"*"},
 	}
 
-	err := store.CreateMCPClientConfig(ctx, clientConfig)
+	err := store.CreateMCPClientConfig(ctx, clientConfig, nil)
 	require.NoError(t, err)
 
 	// Read back through store
@@ -1464,6 +1566,8 @@ func TestFullMigration_EncryptPlaintextRows(t *testing.T) {
 	assert.Equal(t, "vk-plain-secret", vk.Value.Val)
 }
 
+// TestFullMigration_EndToEnd stores providers with keys, virtual keys and an MCP client on a fully
+// migrated database, reads each back through the store, and checks their secrets are encrypted at rest.
 func TestFullMigration_EndToEnd(t *testing.T) {
 	if !encrypt.IsEnabled() {
 		t.Skip("encryption not enabled")
@@ -1483,16 +1587,14 @@ func TestFullMigration_EndToEnd(t *testing.T) {
 		{"openai", "key-oa-1", "openai-key", "sk-openai-secret"},
 		{"anthropic", "key-ant-1", "anthropic-key", "sk-anthropic-secret"},
 	} {
-		err := store.AddProvider(ctx, schemas.ModelProvider(p.provider), ProviderConfig{
-			Keys: []schemas.Key{{
-				ID:     p.keyID,
-				Name:   p.keyName,
-				Value:  *schemas.NewSecretVar(p.keyValue),
-				Models: schemas.WhiteList{"*"},
-				Weight: 1.0,
-			}},
-		})
-		require.NoError(t, err, "AddProvider %s", p.provider)
+		require.NoError(t, store.AddProvider(ctx, schemas.ModelProvider(p.provider), ProviderConfig{}), "AddProvider %s", p.provider)
+		require.NoError(t, store.CreateProviderKey(ctx, schemas.ModelProvider(p.provider), schemas.Key{
+			ID:     p.keyID,
+			Name:   p.keyName,
+			Value:  *schemas.NewSecretVar(p.keyValue),
+			Models: schemas.WhiteList{"*"},
+			Weight: 1.0,
+		}), "CreateProviderKey %s", p.provider)
 	}
 
 	// Add virtual keys
@@ -1516,7 +1618,7 @@ func TestFullMigration_EndToEnd(t *testing.T) {
 		ConnectionType:   schemas.MCPConnectionTypeSSE,
 		ConnectionString: schemas.NewSecretVar("https://mcp.e2e.test/sse"),
 		ToolsToExecute:   schemas.WhiteList{"*"},
-	})
+	}, nil)
 	require.NoError(t, err)
 
 	// Verify providers
@@ -1525,8 +1627,14 @@ func TestFullMigration_EndToEnd(t *testing.T) {
 	assert.Len(t, providers, 2)
 	assert.Contains(t, providers, schemas.ModelProvider("openai"))
 	assert.Contains(t, providers, schemas.ModelProvider("anthropic"))
-	assert.Equal(t, "sk-openai-secret", providers["openai"].Keys[0].Value.GetValue())
-	assert.Equal(t, "sk-anthropic-secret", providers["anthropic"].Keys[0].Value.GetValue())
+	openaiKeys, err := store.GetProviderKeys(ctx, "openai")
+	require.NoError(t, err)
+	require.NotEmpty(t, openaiKeys)
+	assert.Equal(t, "sk-openai-secret", openaiKeys[0].Value.GetValue())
+	anthropicKeys, err := store.GetProviderKeys(ctx, "anthropic")
+	require.NoError(t, err)
+	require.NotEmpty(t, anthropicKeys)
+	assert.Equal(t, "sk-anthropic-secret", anthropicKeys[0].Value.GetValue())
 
 	// Verify virtual keys
 	vks, err := store.GetVirtualKeys(ctx)
@@ -1861,6 +1969,39 @@ func TestMigrationBackfillEmptyVirtualKeyConfigs(t *testing.T) {
 		Where("id = ?", "vk-backfill-1").Scan(&vkHash).Error
 	require.NoError(t, err)
 	assert.NotEmpty(t, vkHash, "VK config_hash should be recomputed after backfill")
+}
+
+func TestMigrationBackfillVirtualKeyAllowAllProvidersHash(t *testing.T) {
+	_, db := setupFullMigrationDB(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	// Clear the migration tracking so the backfill runs against our seeded row.
+	db.Exec(`DELETE FROM migrations WHERE id = 'backfill_vk_allow_all_providers_hash'`)
+
+	// Existing VK with allow_all_providers=false and a stale config_hash from before the field
+	// joined GenerateVirtualKeyHash.
+	err := db.Exec(`INSERT INTO governance_virtual_keys (id, name, value, is_active, allow_all_providers, config_hash, encryption_status, created_at, updated_at)
+		VALUES ('vk-aap-hash-1', 'aap-vk', 'vk-value', true, false, 'stale_hash', 'plain_text', ?, ?)`, now, now).Error
+	require.NoError(t, err)
+
+	err = migrationBackfillVirtualKeyAllowAllProvidersHash(ctx, db, testMigrationLogger)
+	require.NoError(t, err)
+
+	var vkHash string
+	err = db.Table("governance_virtual_keys").Select("config_hash").
+		Where("id = ?", "vk-aap-hash-1").Scan(&vkHash).Error
+	require.NoError(t, err)
+	assert.NotEqual(t, "stale_hash", vkHash, "config_hash should be recomputed, not the stale value")
+
+	// The recomputed hash must match GenerateVirtualKeyHash for the row as read back.
+	var vk tables.TableVirtualKey
+	err = db.Preload("ProviderConfigs").Preload("ProviderConfigs.Keys").Preload("MCPConfigs").
+		Where("id = ?", "vk-aap-hash-1").First(&vk).Error
+	require.NoError(t, err)
+	expected, err := GenerateVirtualKeyHash(vk)
+	require.NoError(t, err)
+	assert.Equal(t, expected, vkHash, "config_hash should match GenerateVirtualKeyHash output")
 }
 
 func TestTriggerMigrationsAddsVKProviderConfigBlacklistColumnBeforeBackfill(t *testing.T) {
@@ -2208,6 +2349,358 @@ func TestMigrationReplaceEnableLiteLLMWithCompatColumns(t *testing.T) {
 
 	assert.False(t, rows[1].CompatConvertTextToChat, "row with litellm=false should have compat_convert_text_to_chat=false")
 	assert.False(t, rows[1].CompatShouldConvertParams, "compat_should_convert_params should default to false")
+}
+
+func TestMigrationAddCompatAzureDeepseekColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	err = db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error
+	require.NoError(t, err)
+
+	err = db.AutoMigrate(&tables.TableClientConfig{})
+	require.NoError(t, err)
+
+	// Simulate the pre-migration schema
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableClientConfig{}, "compat_azure_deepseek"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "compat_azure_deepseek"))
+
+	now := time.Now()
+	err = db.Exec(`INSERT INTO config_client (created_at, updated_at) VALUES (?, ?)`, now, now).Error
+	require.NoError(t, err)
+
+	require.NoError(t, migrationAddCompatAzureDeepseekColumn(ctx, db, testMigrationLogger))
+
+	assert.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "compat_azure_deepseek"))
+
+	// The conversion was unconditional before the toggle existed, so existing rows are
+	// backfilled to true rather than picking up the column's false default.
+	type row struct {
+		CompatAzureDeepseek bool `gorm:"column:compat_azure_deepseek"`
+	}
+	var rows []row
+	err = db.Table("config_client").Select("compat_azure_deepseek").Order("id").Find(&rows).Error
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.True(t, rows[0].CompatAzureDeepseek, "existing rows must keep the conversion enabled")
+}
+
+func TestMigrationAddMCPCodeModeLimitsClientColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+
+	// Simulate the pre-migration schema
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableClientConfig{}, "mcp_code_mode_limits_json"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "mcp_code_mode_limits_json"))
+
+	require.NoError(t, migrationAddMCPCodeModeLimitsClientColumn(ctx, db, testMigrationLogger))
+	assert.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "mcp_code_mode_limits_json"))
+
+	// Idempotent: a second run on an already-migrated schema is a no-op.
+	require.NoError(t, migrationAddMCPCodeModeLimitsClientColumn(ctx, db, testMigrationLogger))
+}
+
+// TestMigrationAddMCPPerUserDiscoveries pins the upgrade path: the per_user_discovery flag column,
+// the mcp_per_user_discoveries table with its instructions column (a discovery carries the
+// server's instructions alongside its tools) and the count columns a sessions listing reads, the
+// per-mode partial unique indexes that keep one row per (identity, client) binding, and the
+// (client, hash) index callers holding the same discovery are grouped by.
+func TestMigrationAddMCPPerUserDiscoveries(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	require.NoError(t, db.AutoMigrate(&tables.TableMCPClient{}))
+
+	// Simulate the pre-migration schema
+	require.NoError(t, mg.DropColumn(&tables.TableMCPClient{}, "per_user_discovery"))
+	require.False(t, mg.HasColumn(&tables.TableMCPClient{}, "per_user_discovery"))
+	require.False(t, mg.HasTable(&tables.TableMCPPerUserDiscovery{}))
+
+	require.NoError(t, migrationAddMCPPerUserDiscoveries(ctx, db, testMigrationLogger))
+
+	assert.True(t, mg.HasColumn(&tables.TableMCPClient{}, "per_user_discovery"))
+	require.True(t, mg.HasTable(&tables.TableMCPPerUserDiscovery{}))
+	for _, column := range []string{"tools_json", "instructions", "discovery_hash", "tool_count", "prompt_count", "resource_count", "discovered_at"} {
+		assert.True(t, mg.HasColumn(&tables.TableMCPPerUserDiscovery{}, column), "%s column should exist after migration", column)
+	}
+	for _, index := range []string{
+		"idx_mcp_per_user_discoveries_user_mcp",
+		"idx_mcp_per_user_discoveries_vk_mcp",
+		"idx_mcp_per_user_discoveries_client_hash",
+	} {
+		assert.True(t, mg.HasIndex(&tables.TableMCPPerUserDiscovery{}, index), "%s should exist after migration", index)
+	}
+	// Only users and virtual keys keep a discovery, so there is no session binding to key one by.
+	assert.False(t, mg.HasColumn(&tables.TableMCPPerUserDiscovery{}, "session_id"))
+	assert.False(t, mg.HasIndex(&tables.TableMCPPerUserDiscovery{}, "idx_mcp_per_user_discoveries_session_mcp"))
+
+	// Idempotent: a re-run on an already-migrated schema is a no-op.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_mcp_per_user_discoveries").Error)
+	require.NoError(t, migrationAddMCPPerUserDiscoveries(ctx, db, testMigrationLogger))
+}
+
+// TestMigrationAddMCPPerUserDiscoveriesBoundsLockWait pins that on postgres the per_user_discovery
+// column's ALTER on config_mcp_clients gives up on a held lock instead of queueing every later query
+// on the table behind it.
+func TestMigrationAddMCPPerUserDiscoveriesBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id SERIAL PRIMARY KEY, client_id VARCHAR(255) NOT NULL UNIQUE)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+	_, err = reader.ExecContext(ctx, "SELECT * FROM config_mcp_clients")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddMCPPerUserDiscoveries(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+// TestMigrationAddMCPClientPendingVerificationColumn backfills the record from
+// the signals it replaces, so no client changes state on upgrade: an OAuth
+// client still carrying its bootstrap stash, and a per_user_headers or
+// token_exchange client over a real upstream that never stored its tools.
+func TestMigrationAddMCPClientPendingVerificationColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	require.NoError(t, db.AutoMigrate(&tables.TableMCPClient{}))
+	require.NoError(t, mg.DropColumn(&tables.TableMCPClient{}, "pending_verification"))
+
+	rows := []struct {
+		name, authType, connectionType string
+		stash, tools                   *string
+		want                           bool
+	}{
+		{name: "oauth_stashed", authType: "oauth", connectionType: "http", stash: schemas.Ptr(`{}`), want: true},
+		{name: "oauth_authorized", authType: "oauth", connectionType: "http"},
+		{name: "oauth_empty_stash", authType: "oauth", connectionType: "http", stash: schemas.Ptr("")},
+		{name: "per_user_oauth_stashed", authType: "per_user_oauth", connectionType: "http", stash: schemas.Ptr(`{}`), want: true},
+		{name: "headers_never_verified", authType: "per_user_headers", connectionType: "http", want: true},
+		{name: "headers_verified_no_tools", authType: "per_user_headers", connectionType: "http", tools: schemas.Ptr(`{}`)},
+		{name: "headers_openapi", authType: "per_user_headers", connectionType: "openapi"},
+		{name: "exchange_blank_tools", authType: "token_exchange", connectionType: "http", tools: schemas.Ptr(""), want: true},
+		{name: "exchange_null_tools", authType: "token_exchange", connectionType: "http", tools: schemas.Ptr("null"), want: true},
+		{name: "exchange_verified", authType: "token_exchange", connectionType: "http", tools: schemas.Ptr(`{"a":{}}`)},
+		{name: "shared_headers", authType: "headers", connectionType: "http"},
+	}
+	now := time.Now()
+	for _, row := range rows {
+		require.NoError(t, db.Exec(
+			`INSERT INTO config_mcp_clients (client_id, name, endpoint_slug, connection_type, auth_type, pending_oauth_config_json, discovered_tools_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			row.name, row.name, row.name, row.connectionType, row.authType, row.stash, row.tools, now, now).Error)
+	}
+
+	require.NoError(t, migrationAddMCPClientPendingVerificationColumn(ctx, db, testMigrationLogger))
+
+	require.True(t, mg.HasColumn(&tables.TableMCPClient{}, "pending_verification"))
+	for _, row := range rows {
+		var pending bool
+		require.NoError(t, db.Table("config_mcp_clients").Select("pending_verification").Where("client_id = ?", row.name).Scan(&pending).Error)
+		assert.Equal(t, row.want, pending, row.name)
+	}
+
+	// Idempotent: a re-run on an already-migrated schema is a no-op.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_mcp_client_pending_verification_column").Error)
+	require.NoError(t, migrationAddMCPClientPendingVerificationColumn(ctx, db, testMigrationLogger))
+}
+
+// TestMigrationAddMCPClientServerTypeOnSlugColumn adds the column with the empty default, so every existing
+// client inherits is_code_mode_client on its slug exactly as before, and re-runs cleanly.
+func TestMigrationAddMCPClientServerTypeOnSlugColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	require.NoError(t, db.AutoMigrate(&tables.TableMCPClient{}))
+	require.NoError(t, mg.DropColumn(&tables.TableMCPClient{}, "server_type_on_slug"))
+	now := time.Now()
+	for _, name := range []string{"code_mode", "direct"} {
+		require.NoError(t, db.Exec(
+			`INSERT INTO config_mcp_clients (client_id, name, endpoint_slug, connection_type, auth_type, is_code_mode_client, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			name, name, name, "http", "headers", name == "code_mode", now, now).Error)
+	}
+
+	require.NoError(t, migrationAddMCPClientServerTypeOnSlugColumn(ctx, db, testMigrationLogger))
+
+	require.True(t, mg.HasColumn(&tables.TableMCPClient{}, "server_type_on_slug"))
+	var rows []tables.TableMCPClient
+	require.NoError(t, db.Find(&rows).Error)
+	require.Len(t, rows, 2)
+	for _, row := range rows {
+		assert.Equal(t, schemas.MCPServerTypeOnSlugInherit, row.ServerTypeOnSlug, "%s: existing rows must inherit", row.Name)
+	}
+
+	// Idempotent: a re-run on an already-migrated schema is a no-op.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_mcp_client_server_type_on_slug_column").Error)
+	require.NoError(t, migrationAddMCPClientServerTypeOnSlugColumn(ctx, db, testMigrationLogger))
+}
+
+// TestMigrationAddMCPClientDescriptionColumn adds the column with the empty default, so every existing
+// client has no description, and re-runs cleanly.
+func TestMigrationAddMCPClientDescriptionColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	require.NoError(t, db.AutoMigrate(&tables.TableMCPClient{}))
+	require.NoError(t, mg.DropColumn(&tables.TableMCPClient{}, "description"))
+	now := time.Now()
+	require.NoError(t, db.Exec(
+		`INSERT INTO config_mcp_clients (client_id, name, endpoint_slug, connection_type, auth_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		"existing", "existing", "existing", "http", "headers", now, now).Error)
+
+	require.NoError(t, migrationAddMCPClientDescriptionColumn(ctx, db, testMigrationLogger))
+
+	require.True(t, mg.HasColumn(&tables.TableMCPClient{}, "description"))
+	var row tables.TableMCPClient
+	require.NoError(t, db.Where("client_id = ?", "existing").First(&row).Error)
+	assert.Empty(t, row.Description, "existing rows must have no description")
+
+	// Idempotent: a re-run on an already-migrated schema is a no-op.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_mcp_client_description_column").Error)
+	require.NoError(t, migrationAddMCPClientDescriptionColumn(ctx, db, testMigrationLogger))
+}
+
+// TestMigrationAddMCPClientPendingVerificationColumnBoundsLockWait pins that on postgres the
+// pending_verification column's ALTER on config_mcp_clients gives up on a held lock instead of
+// queueing every later query on the table behind it.
+func TestMigrationAddMCPClientPendingVerificationColumnBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id SERIAL PRIMARY KEY, client_id VARCHAR(255) NOT NULL UNIQUE)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+	_, err = reader.ExecContext(ctx, "SELECT * FROM config_mcp_clients")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddMCPClientPendingVerificationColumn(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+func TestMigrationAddCompatForceReasoningOnlyModelsToResponsesColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	err = db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+
+	// Simulate the pre-migration schema
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableClientConfig{}, "compat_force_reasoning_only_models_to_responses"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "compat_force_reasoning_only_models_to_responses"))
+
+	now := time.Now()
+	require.NoError(t, db.Exec(`INSERT INTO config_client (created_at, updated_at) VALUES (?, ?)`, now, now).Error)
+
+	require.NoError(t, migrationAddCompatForceReasoningOnlyModelsToResponsesColumn(ctx, db, testMigrationLogger))
+	assert.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "compat_force_reasoning_only_models_to_responses"))
+	require.NoError(t, migrationBackfillCompatForceReasoningOnlyModelsToResponses(ctx, db, testMigrationLogger))
+
+	type row struct {
+		CompatForceReasoningOnlyModelsToResponses bool `gorm:"column:compat_force_reasoning_only_models_to_responses"`
+	}
+	var rows []row
+	require.NoError(t, db.Table("config_client").Select("compat_force_reasoning_only_models_to_responses").Order("id").Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.True(t, rows[0].CompatForceReasoningOnlyModelsToResponses, "existing rows must have the toggle on by default")
+}
+
+func TestMigrationAddCompatConvertDecisionToResponsesColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	err = db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+
+	// Simulate the pre-migration schema
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableClientConfig{}, "compat_convert_decision_to_responses"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "compat_convert_decision_to_responses"))
+
+	now := time.Now()
+	require.NoError(t, db.Exec(`INSERT INTO config_client (created_at, updated_at) VALUES (?, ?)`, now, now).Error)
+
+	require.NoError(t, migrationAddCompatConvertDecisionToResponsesColumn(ctx, db, testMigrationLogger))
+	assert.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "compat_convert_decision_to_responses"))
+
+	type row struct {
+		CompatConvertDecisionToResponses bool `gorm:"column:compat_convert_decision_to_responses"`
+	}
+	var rows []row
+	require.NoError(t, db.Table("config_client").Select("compat_convert_decision_to_responses").Order("id").Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.False(t, rows[0].CompatConvertDecisionToResponses, "existing rows must keep decision emulation off")
 }
 
 // setupCalendarAlignedPreMigrationDB creates a SQLite DB with governance_virtual_keys,
@@ -3036,6 +3529,341 @@ func TestMigrationAddBudgetResetConfigColumn_NonRollbackable(t *testing.T) {
 		"the fiscal quarter definition must survive the refused rollback")
 }
 
+func setupComplexityExemplarMigrationDB(t *testing.T) *gorm.DB {
+	t.Helper()
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&tables.TableGovernanceConfig{}))
+	require.NoError(t, db.Exec(`CREATE TABLE migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	return db
+}
+
+func seedComplexityAnalyzerConfig(t *testing.T, db *gorm.DB, value string) {
+	t.Helper()
+	require.NoError(t, db.Create(&tables.TableGovernanceConfig{
+		Key:   tables.ConfigComplexityAnalyzerConfigKey,
+		Value: value,
+	}).Error)
+}
+
+func seedComplexitySemanticConfig(t *testing.T, db *gorm.DB, value string) {
+	t.Helper()
+	require.NoError(t, db.Create(&tables.TableGovernanceConfig{
+		Key:   tables.ConfigComplexitySemanticConfigKey,
+		Value: value,
+	}).Error)
+}
+
+func readRawComplexityAnalyzerConfig(t *testing.T, db *gorm.DB) string {
+	t.Helper()
+	var entry tables.TableGovernanceConfig
+	require.NoError(t, db.First(&entry, "key = ?", tables.ConfigComplexityAnalyzerConfigKey).Error)
+	return entry.Value
+}
+
+func readRawComplexitySemanticConfig(t *testing.T, db *gorm.DB) string {
+	t.Helper()
+	var entry tables.TableGovernanceConfig
+	require.NoError(t, db.First(&entry, "key = ?", tables.ConfigComplexitySemanticConfigKey).Error)
+	return entry.Value
+}
+
+func TestMigrationBackfillDefaultComplexityExemplars(t *testing.T) {
+	ctx := context.Background()
+	defaults := legacyComplexityExemplarsV2()
+
+	t.Run("backfills defaults without replacing administrator state", func(t *testing.T) {
+		db := setupComplexityExemplarMigrationDB(t)
+		config := testSemanticAnalyzerConfig()
+		config.Keywords = ComplexityEditableKeywordConfig{
+			SimpleKeywords:  []string{"custom simple"},
+			MediumKeywords:  []string{"custom medium", defaults.SimpleKeywords[0]},
+			ComplexKeywords: []string{"custom complex"},
+		}
+		config.ConfigHashes = ComplexityAnalyzerConfigHashes{
+			TierBoundaries:   "tier-hash",
+			SimpleKeywords:   "simple-hash",
+			MediumKeywords:   "medium-hash",
+			ComplexKeywords:  "complex-hash",
+			SemanticSettings: "semantic-hash",
+		}
+		config.EmbeddingFingerprint = "stale-fingerprint"
+
+		raw, err := encodeComplexityAnalyzerConfig(config.Normalized())
+		require.NoError(t, err)
+		seedComplexityAnalyzerConfig(t, db, string(raw))
+		semanticRaw, err := encodeComplexitySemanticConfigRow(config.Normalized())
+		require.NoError(t, err)
+		seedComplexitySemanticConfig(t, db, string(semanticRaw))
+
+		require.NoError(t, migrationBackfillDefaultComplexityExemplars(ctx, db, testMigrationLogger))
+
+		// Exemplars live in the semantic row, so that is where the backfill lands.
+		semanticRow, err := decodeComplexitySemanticConfigRow([]byte(readRawComplexitySemanticConfig(t, db)))
+		require.NoError(t, err)
+		require.NotNil(t, semanticRow)
+		got := &ComplexityAnalyzerConfig{Keywords: semanticRow.Keywords}
+
+		// The semantic settings survive, but the fingerprint recorded against the
+		// old exemplars must not: the exemplars just changed.
+		assert.Equal(t, config.Normalized().Semantic, semanticRow.Semantic)
+		assert.Equal(t, "semantic-hash", semanticRow.ConfigHashes.SemanticSettings)
+		assert.Empty(t, semanticRow.EmbeddingFingerprint, "changed exemplars must invalidate the stored embedding fingerprint")
+
+		// The analyzer row is untouched: it belongs to the lexical classifier,
+		// and nothing about exemplars concerns it.
+		assert.Equal(t, string(raw), readRawComplexityAnalyzerConfig(t, db))
+
+		assert.Contains(t, got.Keywords.SimpleKeywords, "custom simple")
+		assert.Contains(t, got.Keywords.MediumKeywords, "custom medium")
+		assert.Contains(t, got.Keywords.ComplexKeywords, "custom complex")
+
+		// An administrator already assigned this shipped phrase to MEDIUM. The
+		// migration must not duplicate or move it back to its default SIMPLE tier.
+		crossTierDefault := normalizeComplexityExemplarKey(defaults.SimpleKeywords[0])
+		assert.NotContains(t, got.Keywords.SimpleKeywords, crossTierDefault)
+		assert.Contains(t, got.Keywords.MediumKeywords, crossTierDefault)
+
+		for _, phrase := range defaults.SimpleKeywords[1:] {
+			assert.Contains(t, got.Keywords.SimpleKeywords, normalizeComplexityExemplarKey(phrase))
+		}
+		for _, phrase := range defaults.MediumKeywords {
+			assert.Contains(t, got.Keywords.MediumKeywords, normalizeComplexityExemplarKey(phrase))
+		}
+		for _, phrase := range defaults.ComplexKeywords {
+			assert.Contains(t, got.Keywords.ComplexKeywords, normalizeComplexityExemplarKey(phrase))
+		}
+	})
+
+	t.Run("keeps an already complete config byte-for-byte unchanged", func(t *testing.T) {
+		db := setupComplexityExemplarMigrationDB(t)
+		config := testComplexityAnalyzerConfig()
+		config.Keywords = defaults
+		config.EmbeddingFingerprint = "keep-fingerprint"
+		raw, err := encodeComplexityAnalyzerConfig(config.Normalized())
+		require.NoError(t, err)
+		seedComplexityAnalyzerConfig(t, db, string(raw))
+		semanticRaw, err := encodeComplexitySemanticConfigRow(config.Normalized())
+		require.NoError(t, err)
+		seedComplexitySemanticConfig(t, db, string(semanticRaw))
+
+		require.NoError(t, migrationBackfillDefaultComplexityExemplars(ctx, db, testMigrationLogger))
+
+		assert.Equal(t, string(raw), readRawComplexityAnalyzerConfig(t, db))
+		// Nothing was added, so the fingerprint stays valid and untouched.
+		assert.Equal(t, string(semanticRaw), readRawComplexitySemanticConfig(t, db))
+	})
+
+	// A pre-split build of this version kept the semantic block inside the
+	// analyzer row. It has to travel to the semantic row with the exemplars,
+	// otherwise the split itself is what loses it.
+	t.Run("carries a pre-split semantic block into the semantic row", func(t *testing.T) {
+		db := setupComplexityExemplarMigrationDB(t)
+		seedComplexityAnalyzerConfig(t, db, `{
+			"tier_boundaries": {"simple_medium": 0.2, "medium_complex": 0.4},
+			"keywords": {
+				"simple_keywords": ["custom simple"],
+				"medium_keywords": ["custom medium"],
+				"complex_keywords": ["custom complex"]
+			},
+			"semantic": {
+				"provider": "openai",
+				"embedding_model": "text-embedding-3-small",
+				"min_similarity": 0.3
+			},
+			"_config_hashes": {"semantic_settings": "carried-hash"}
+		}`)
+
+		require.NoError(t, migrationBackfillDefaultComplexityExemplars(ctx, db, testMigrationLogger))
+
+		semanticRow, err := decodeComplexitySemanticConfigRow([]byte(readRawComplexitySemanticConfig(t, db)))
+		require.NoError(t, err)
+		require.NotNil(t, semanticRow)
+		require.NotNil(t, semanticRow.Semantic, "the semantic block must survive the split")
+		assert.Equal(t, schemas.ModelProvider("openai"), semanticRow.Semantic.Provider)
+		assert.Equal(t, 0.3, semanticRow.Semantic.MinSimilarity)
+		assert.Equal(t, "carried-hash", semanticRow.ConfigHashes.SemanticSettings)
+		assert.Contains(t, semanticRow.Keywords.SimpleKeywords, "custom simple")
+	})
+
+	// A build further up the stack can write semantic fields this version has no
+	// name for. That must cost the unreadable section, not the whole migration.
+	t.Run("skips an unreadable semantic block without failing", func(t *testing.T) {
+		db := setupComplexityExemplarMigrationDB(t)
+		seedComplexityAnalyzerConfig(t, db, `{
+			"tier_boundaries": {"simple_medium": 0.2, "medium_complex": 0.4},
+			"keywords": {
+				"simple_keywords": ["custom simple"],
+				"medium_keywords": ["custom medium"],
+				"complex_keywords": ["custom complex"]
+			},
+			"semantic": {
+				"provider": "openai",
+				"embedding_model": "text-embedding-3-small",
+				"a_field_from_a_higher_branch": "llm"
+			}
+		}`)
+
+		require.NoError(t, migrationBackfillDefaultComplexityExemplars(ctx, db, testMigrationLogger))
+
+		semanticRow, err := decodeComplexitySemanticConfigRow([]byte(readRawComplexitySemanticConfig(t, db)))
+		require.NoError(t, err)
+		require.NotNil(t, semanticRow)
+		assert.Nil(t, semanticRow.Semantic)
+		// The exemplars still made it across.
+		assert.Contains(t, semanticRow.Keywords.SimpleKeywords, "custom simple")
+	})
+
+	// The fallback selector lives in the semantic block and the classifier it
+	// names lives in the llm block, so an unreadable llm block leaves the
+	// selector pointing at nothing -- which Validate rejects, costing the whole
+	// backfill rather than just the block that could not be read.
+	t.Run("disables the llm fallback when the llm block is unreadable", func(t *testing.T) {
+		db := setupComplexityExemplarMigrationDB(t)
+		seedComplexityAnalyzerConfig(t, db, `{
+			"tier_boundaries": {"simple_medium": 0.2, "medium_complex": 0.4},
+			"keywords": {
+				"simple_keywords": ["custom simple"],
+				"medium_keywords": ["custom medium"],
+				"complex_keywords": ["custom complex"]
+			},
+			"semantic": {
+				"provider": "openai",
+				"embedding_model": "text-embedding-3-small",
+				"min_similarity": 0.3,
+				"fallback": "llm"
+			},
+			"llm": {
+				"provider": "openai",
+				"model": "gpt-4o-mini",
+				"a_field_from_a_higher_branch": true
+			},
+			"_config_hashes": {"semantic_settings": "semantic-hash", "llm_settings": "llm-hash"}
+		}`)
+
+		require.NoError(t, migrationBackfillDefaultComplexityExemplars(ctx, db, testMigrationLogger))
+
+		semanticRow, err := decodeComplexitySemanticConfigRow([]byte(readRawComplexitySemanticConfig(t, db)))
+		require.NoError(t, err)
+		require.NotNil(t, semanticRow)
+		require.NotNil(t, semanticRow.Semantic, "the readable semantic block still carries over")
+		assert.Nil(t, semanticRow.LLM, "an unreadable llm block cannot be carried")
+		assert.Equal(t, ComplexitySemanticFallbackNone, semanticRow.Semantic.Fallback,
+			"the fallback must not name a classifier that was dropped")
+		// Both section hashes go, so a config.json still asking for the llm
+		// fallback re-applies both blocks on the next boot.
+		assert.Empty(t, semanticRow.ConfigHashes.SemanticSettings)
+		assert.Empty(t, semanticRow.ConfigHashes.LLMSettings)
+		// The settings that had nothing to do with the fallback survive.
+		assert.Equal(t, schemas.ModelProvider("openai"), semanticRow.Semantic.Provider)
+		assert.Equal(t, 0.3, semanticRow.Semantic.MinSimilarity)
+		// And the backfill this migration exists for still happened.
+		assert.Contains(t, semanticRow.Keywords.SimpleKeywords, "custom simple")
+		for _, phrase := range defaults.ComplexKeywords {
+			assert.Contains(t, semanticRow.Keywords.ComplexKeywords, normalizeComplexityExemplarKey(phrase))
+		}
+	})
+
+	// The semantic row itself can be unreadable for the same reason: a build
+	// further up the stack writes a field this version has no name for, and
+	// ComplexitySemanticConfig rejects unknown fields. Failing takes every
+	// migration queued behind this one down with it, and rebuilding the row from
+	// the pre-split analyzer row would overwrite content this version simply
+	// cannot see. The backfill is dropped and the row is left byte-for-byte alone.
+	t.Run("leaves an unreadable semantic row untouched without failing", func(t *testing.T) {
+		db := setupComplexityExemplarMigrationDB(t)
+		seedComplexityAnalyzerConfig(t, db, `{
+			"tier_boundaries": {"simple_medium": 0.2, "medium_complex": 0.4},
+			"keywords": {
+				"simple_keywords": ["custom simple"],
+				"medium_keywords": ["custom medium"],
+				"complex_keywords": ["custom complex"]
+			}
+		}`)
+		unreadable := `{"keywords":{"simple_keywords":["from a higher branch"]},` +
+			`"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small","a_field_from_a_higher_branch":"llm"}}`
+		seedComplexitySemanticConfig(t, db, unreadable)
+
+		require.NoError(t, migrationBackfillDefaultComplexityExemplars(ctx, db, testMigrationLogger))
+
+		assert.JSONEq(t, unreadable, readRawComplexitySemanticConfig(t, db),
+			"a row this version cannot decode must not be rewritten from the pre-split analyzer row")
+	})
+
+	// The upgrade path: an installation that predates the split has phrases in
+	// its analyzer row and no semantic row at all. Those phrases are what it has
+	// been routing with, so they seed the semantic row instead of being replaced
+	// by the defaults.
+	t.Run("seeds the semantic row from a pre-split analyzer row", func(t *testing.T) {
+		db := setupComplexityExemplarMigrationDB(t)
+		seedComplexityAnalyzerConfig(t, db, `{
+			"tier_boundaries": {"simple_medium": 0.15, "medium_complex": 0.35, "complex_reasoning": 0.6},
+			"keywords": {
+				"code_keywords": ["function"],
+				"reasoning_keywords": ["step by step"],
+				"technical_keywords": ["architecture"],
+				"simple_keywords": ["hello"]
+			}
+		}`)
+
+		require.NoError(t, migrationBackfillDefaultComplexityExemplars(ctx, db, testMigrationLogger))
+
+		semanticRow, err := decodeComplexitySemanticConfigRow([]byte(readRawComplexitySemanticConfig(t, db)))
+		require.NoError(t, err)
+		require.NotNil(t, semanticRow)
+
+		// The operator's own phrases carry over, mapped onto the three tiers.
+		assert.Nil(t, semanticRow.Semantic, "the seeded row had no semantic block to carry")
+		assert.Contains(t, semanticRow.Keywords.SimpleKeywords, "hello")
+		assert.Contains(t, semanticRow.Keywords.MediumKeywords, "function")
+		assert.Contains(t, semanticRow.Keywords.MediumKeywords, "architecture")
+		assert.Contains(t, semanticRow.Keywords.ComplexKeywords, "step by step")
+
+		// And the curated defaults are appended alongside them.
+		for _, phrase := range defaults.ComplexKeywords {
+			assert.Contains(t, semanticRow.Keywords.ComplexKeywords, normalizeComplexityExemplarKey(phrase))
+		}
+	})
+
+	// The section hashes record which config-file sections have already been
+	// applied. The semantic row owns the keyword sections after the split, so
+	// seeding it has to carry their hashes across too: losing them would make an
+	// unchanged config file look newly applied and reapply its keyword sections
+	// over the phrases this installation has been routing with.
+	t.Run("carries the pre-split section hashes onto the semantic row", func(t *testing.T) {
+		db := setupComplexityExemplarMigrationDB(t)
+		seedComplexityAnalyzerConfig(t, db, `{
+			"tier_boundaries": {"simple_medium": 0.15, "medium_complex": 0.35, "complex_reasoning": 0.6},
+			"keywords": {
+				"simple_keywords": ["hello"],
+				"medium_keywords": ["function"],
+				"complex_keywords": ["step by step"]
+			},
+			"_config_hashes": {
+				"tier_boundaries": "hash-tiers",
+				"simple_keywords": "hash-simple",
+				"medium_keywords": "hash-medium",
+				"complex_keywords": "hash-complex",
+				"semantic_settings": "hash-semantic"
+			}
+		}`)
+
+		require.NoError(t, migrationBackfillDefaultComplexityExemplars(ctx, db, testMigrationLogger))
+
+		semanticRow, err := decodeComplexitySemanticConfigRow([]byte(readRawComplexitySemanticConfig(t, db)))
+		require.NoError(t, err)
+		require.NotNil(t, semanticRow)
+
+		assert.Equal(t, "hash-simple", semanticRow.ConfigHashes.SimpleKeywords)
+		assert.Equal(t, "hash-medium", semanticRow.ConfigHashes.MediumKeywords)
+		assert.Equal(t, "hash-complex", semanticRow.ConfigHashes.ComplexKeywords)
+		assert.Equal(t, "hash-semantic", semanticRow.ConfigHashes.SemanticSettings)
+	})
+}
+
 // TestMigrationAddBatchJobsAttributionColumns verifies the upgrade path: an existing
 // batch_jobs table gains the requester-identity columns without disturbing the rows
 // already in it (which simply have no identity to recover).
@@ -3426,4 +4254,2709 @@ func TestMigrationAddProviderJobKindColumns_Rollback(t *testing.T) {
 			assert.Equal(t, int64(1), count, "rolling back the schema must not drop the batch rows")
 		})
 	}
+}
+
+// TestMigrationClearPluginConfigHashes verifies the migration wipes every stored plugin
+// config hash, including one the released config_hash migration populated from the row.
+// That is what puts the rows in the "no config.json baseline" state startup relies on, so
+// UI/API edits are not reverted on the first boot after upgrade.
+func TestMigrationClearPluginConfigHashes(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&tables.TablePlugin{}))
+
+	ctx := context.Background()
+	require.NoError(t, db.Create(&tables.TablePlugin{
+		Name: "with-hash", Enabled: true, ConfigHash: "hash-from-released-migration",
+	}).Error)
+	require.NoError(t, db.Create(&tables.TablePlugin{
+		Name: "without-hash", Enabled: true,
+	}).Error)
+
+	require.NoError(t, migrationClearPluginConfigHashes(ctx, db, testMigrationLogger))
+
+	var plugins []tables.TablePlugin
+	require.NoError(t, db.Order("name").Find(&plugins).Error)
+	require.Len(t, plugins, 2)
+	for _, plugin := range plugins {
+		require.Empty(t, plugin.ConfigHash, "plugin %s should have no baseline after the migration", plugin.Name)
+	}
+
+	// Running it again must be a no-op rather than an error (gormigrate skips by ID, but the
+	// statement itself has to stay safe to replay).
+	require.NoError(t, migrationClearPluginConfigHashes(ctx, db, testMigrationLogger))
+}
+
+// oauth2PreWidenDDL returns the three OAuth2 AS tables as
+// migrationAddOAuth2IssuanceTables created them before the client-controlled
+// columns were widened to text: state varchar(512), client_name and every scope
+// column varchar(255). Those bounds are the upgrade path the widen migration
+// exists for; everything else matches the structs of that time.
+func oauth2PreWidenDDL(dialect string) []string {
+	ts := "DATETIME"
+	if dialect == "postgres" {
+		ts = "TIMESTAMPTZ"
+	}
+	return []string{
+		`CREATE TABLE oauth2_clients (
+			id VARCHAR(255) PRIMARY KEY,
+			client_id VARCHAR(255) NOT NULL UNIQUE,
+			client_name VARCHAR(255),
+			redirect_uris_json TEXT NOT NULL,
+			grant_types_json TEXT NOT NULL,
+			scope VARCHAR(255),
+			created_at ` + ts + ` NOT NULL
+		)`,
+		`CREATE TABLE oauth2_authorize_requests (
+			id VARCHAR(255) PRIMARY KEY,
+			client_id VARCHAR(255) NOT NULL,
+			redirect_uri TEXT NOT NULL,
+			state VARCHAR(512) NOT NULL,
+			scope VARCHAR(255),
+			resource TEXT NOT NULL,
+			code_challenge VARCHAR(512) NOT NULL,
+			code_challenge_method VARCHAR(10) NOT NULL,
+			status VARCHAR(20) NOT NULL,
+			bf_mode VARCHAR(20),
+			bf_sub VARCHAR(255),
+			code_hash VARCHAR(255) UNIQUE,
+			expires_at ` + ts + ` NOT NULL,
+			created_at ` + ts + ` NOT NULL,
+			updated_at ` + ts + ` NOT NULL
+		)`,
+		`CREATE TABLE oauth2_refresh_tokens (
+			id VARCHAR(255) PRIMARY KEY,
+			token_hash VARCHAR(255) NOT NULL UNIQUE,
+			family_id VARCHAR(255) NOT NULL,
+			client_id VARCHAR(255) NOT NULL,
+			bf_mode VARCHAR(20) NOT NULL,
+			bf_sub VARCHAR(255) NOT NULL,
+			scope VARCHAR(255),
+			resource TEXT NOT NULL,
+			revoked_at ` + ts + `,
+			last_used_at ` + ts + `,
+			created_at ` + ts + ` NOT NULL
+		)`,
+	}
+}
+
+// oauth2WidenedColumns lists every (table, column) the widen migration targets.
+var oauth2WidenedColumns = []struct{ table, column string }{
+	{"oauth2_authorize_requests", "state"},
+	{"oauth2_authorize_requests", "scope"},
+	{"oauth2_clients", "client_name"},
+	{"oauth2_clients", "scope"},
+	{"oauth2_refresh_tokens", "scope"},
+}
+
+// forEachOAuth2PreWidenDB returns the pre-widen tables on every available
+// backend. Postgres is the one that matters: it enforces varchar(n), SQLite does
+// not, so only Postgres can show the bounds and their removal.
+func forEachOAuth2PreWidenDB(t *testing.T) []namedDB {
+	t.Helper()
+	sqliteDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err, "Failed to create test database")
+	for _, stmt := range oauth2PreWidenDDL("sqlite") {
+		require.NoError(t, sqliteDB.Exec(stmt).Error)
+	}
+	dbs := []namedDB{{"sqlite", sqliteDB}}
+
+	pgDB, err := gorm.Open(postgres.Open(postgresDSN), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		return dbs
+	}
+	sqlDB, err := pgDB.DB()
+	if err != nil || sqlDB.Ping() != nil {
+		return dbs
+	}
+	if pgDB.Exec("CREATE SCHEMA IF NOT EXISTS "+pgTestSchema).Error != nil {
+		return dbs
+	}
+	dropAll := func() {
+		pgDB.Exec("DROP TABLE IF EXISTS oauth2_refresh_tokens CASCADE")
+		pgDB.Exec("DROP TABLE IF EXISTS oauth2_authorize_requests CASCADE")
+		pgDB.Exec("DROP TABLE IF EXISTS oauth2_clients CASCADE")
+	}
+	dropAll()
+	pgDB.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`)
+	pgDB.Exec("DELETE FROM migrations")
+	for _, stmt := range oauth2PreWidenDDL("postgres") {
+		if err := pgDB.Exec(stmt).Error; err != nil {
+			return dbs
+		}
+	}
+	t.Cleanup(func() {
+		pgDB.Exec("DELETE FROM migrations")
+		dropAll()
+	})
+	return append(dbs, namedDB{"postgres", pgDB})
+}
+
+// The client_display_name column is added to an existing refresh token table, twice without error, and an
+// existing grant keeps NULL (it lists by its client row).
+func TestMigrationAddOAuth2RefreshTokenClientDisplayNameColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE oauth2_refresh_tokens (id VARCHAR(255) PRIMARY KEY, client_id TEXT)").Error)
+	require.NoError(t, db.Exec("INSERT INTO oauth2_refresh_tokens (id, client_id) VALUES ('existing', 'client-1')").Error)
+	for range 2 {
+		require.NoError(t, migrationAddOAuth2RefreshTokenClientDisplayNameColumn(context.Background(), db, testMigrationLogger))
+	}
+	require.True(t, db.Migrator().HasColumn(&tables.TableOAuth2RefreshToken{}, "client_display_name"))
+	var name *string
+	require.NoError(t, db.Raw("SELECT client_display_name FROM oauth2_refresh_tokens WHERE id = 'existing'").Scan(&name).Error)
+	assert.Nil(t, name)
+}
+
+// TestMigrationAddOAuth2RefreshTokenClientDisplayNameColumnBoundsLockWait pins that on postgres the
+// migration gives up on a held oauth2_refresh_tokens lock (lock_not_available, which the startup retry
+// handles) instead of queueing every later token read behind it.
+func TestMigrationAddOAuth2RefreshTokenClientDisplayNameColumnBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE oauth2_refresh_tokens (id VARCHAR(255) PRIMARY KEY)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+	_, err = reader.ExecContext(ctx, "SELECT * FROM oauth2_refresh_tokens")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddOAuth2RefreshTokenClientDisplayNameColumn(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+// The origin column is added to an existing mcp_oauth_flows table, twice without error, and a
+// flow started before it gets "", so its callback returns to the default page.
+func TestMigrationAddMCPOauthFlowOriginColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE mcp_oauth_flows (id VARCHAR(255) PRIMARY KEY, state VARCHAR(255))").Error)
+	require.NoError(t, db.Exec("INSERT INTO mcp_oauth_flows (id, state) VALUES ('existing', 'state-1')").Error)
+	for range 2 {
+		require.NoError(t, migrationAddMCPOauthFlowOriginColumn(context.Background(), db, testMigrationLogger))
+	}
+	require.True(t, db.Migrator().HasColumn(&tables.TableMCPOauthFlow{}, "origin"))
+	var origin *string
+	require.NoError(t, db.Raw("SELECT origin FROM mcp_oauth_flows WHERE id = 'existing'").Scan(&origin).Error)
+	require.NotNil(t, origin)
+	assert.Equal(t, "", *origin)
+}
+
+// TestMigrationAddMCPOauthFlowOriginColumnBoundsLockWait pins that on postgres the migration
+// gives up on a held mcp_oauth_flows lock (lock_not_available, which the startup retry handles)
+// instead of queueing every OAuth callback behind it.
+func TestMigrationAddMCPOauthFlowOriginColumnBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE mcp_oauth_flows (id VARCHAR(255) PRIMARY KEY)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+	_, err = reader.ExecContext(ctx, "SELECT * FROM mcp_oauth_flows")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddMCPOauthFlowOriginColumn(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+// TestMigrationWidenOAuth2ClientControlledColumns verifies the upgrade path: an
+// existing deployment whose client-controlled OAuth2 columns are still varchar
+// accepts arbitrarily long values in each once the migration has run. On
+// Postgres every pre-migration insert is required to fail first, so the
+// post-migration success is proof of the widening rather than of a bound that
+// was never enforced.
+func TestMigrationWidenOAuth2ClientControlledColumns(t *testing.T) {
+	ctx := context.Background()
+	logr := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	long := strings.Repeat("s", 4096)
+	insertClient := func(db *gorm.DB, id string) error {
+		return db.Exec(`
+			INSERT INTO oauth2_clients (id, client_id, client_name, redirect_uris_json, grant_types_json, scope, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			id, id, long, `["https://client.example/cb"]`, `["authorization_code"]`, long, time.Now()).Error
+	}
+	insertRequest := func(db *gorm.DB, id string) error {
+		now := time.Now()
+		return db.Exec(`
+			INSERT INTO oauth2_authorize_requests (id, client_id, redirect_uri, state, scope, resource, code_challenge, code_challenge_method, status, expires_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, "client-1", "https://client.example/cb", long, long, "https://bifrost.test/mcp",
+			"challenge", "S256", "pending", now.Add(time.Minute), now, now).Error
+	}
+	insertRefreshToken := func(db *gorm.DB, id string) error {
+		return db.Exec(`
+			INSERT INTO oauth2_refresh_tokens (id, token_hash, family_id, client_id, bf_mode, bf_sub, scope, resource, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, "hash-"+id, "req-1", "client-1", "vk", "vk-1", long, "https://bifrost.test/mcp", time.Now()).Error
+	}
+
+	for _, backend := range forEachOAuth2PreWidenDB(t) {
+		t.Run(backend.name, func(t *testing.T) {
+			db := backend.db
+			if backend.name == "postgres" {
+				require.Error(t, insertClient(db, "pre-widen"), "varchar(255) must reject the long client_name/scope before migration")
+				require.Error(t, insertRequest(db, "pre-widen"), "varchar(512) must reject the long state before migration")
+				require.Error(t, insertRefreshToken(db, "pre-widen"), "varchar(255) must reject the long scope before migration")
+			}
+
+			require.NoError(t, migrationWidenOAuth2ClientControlledColumns(ctx, db, logr))
+
+			require.NoError(t, insertClient(db, "post-widen"))
+			require.NoError(t, insertRequest(db, "post-widen"))
+			require.NoError(t, insertRefreshToken(db, "post-widen"))
+			var got string
+			require.NoError(t, db.Raw("SELECT state FROM oauth2_authorize_requests WHERE id = ?", "post-widen").Scan(&got).Error)
+			assert.Equal(t, long, got)
+			require.NoError(t, db.Raw("SELECT client_name FROM oauth2_clients WHERE id = ?", "post-widen").Scan(&got).Error)
+			assert.Equal(t, long, got)
+			require.NoError(t, db.Raw("SELECT scope FROM oauth2_refresh_tokens WHERE id = ?", "post-widen").Scan(&got).Error)
+			assert.Equal(t, long, got)
+
+			if backend.name == "postgres" {
+				for _, c := range oauth2WidenedColumns {
+					var dataType string
+					require.NoError(t, db.Raw(`SELECT data_type FROM information_schema.columns
+						WHERE table_schema = ? AND table_name = ? AND column_name = ?`, pgTestSchema, c.table, c.column).Scan(&dataType).Error)
+					assert.Equalf(t, "text", dataType, "%s.%s", c.table, c.column)
+				}
+			}
+
+			// Re-running is a no-op: the migrator has recorded the ID.
+			require.NoError(t, migrationWidenOAuth2ClientControlledColumns(ctx, db, logr))
+		})
+	}
+}
+
+// TestMigrationWidenOAuth2ClientIDColumns verifies that the client_id columns holding a downstream
+// client's id accept a Client ID Metadata Document URL of any length once migrated. On Postgres
+// both the varchar(255) bound and the btree index size limit must reject it first.
+func TestMigrationWidenOAuth2ClientIDColumns(t *testing.T) {
+	ctx := context.Background()
+	logr := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	// Incompressible, so Postgres cannot squeeze it under the btree entry limit.
+	random := make([]byte, 4096)
+	_, err := rand.Read(random)
+	require.NoError(t, err)
+	clientID := "https://client.example/" + hex.EncodeToString(random) + "/client.json"
+
+	insertRequest := func(db *gorm.DB, id string) error {
+		now := time.Now()
+		return db.Exec(`
+			INSERT INTO oauth2_authorize_requests (id, client_id, redirect_uri, state, scope, resource, code_challenge, code_challenge_method, status, expires_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, clientID, "https://client.example/cb", "state", "mcp", "https://bifrost.test/mcp",
+			"challenge", "S256", "pending", now.Add(time.Minute), now, now).Error
+	}
+	insertRefreshToken := func(db *gorm.DB, id string) error {
+		return db.Exec(`
+			INSERT INTO oauth2_refresh_tokens (id, token_hash, family_id, client_id, bf_mode, bf_sub, scope, resource, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, "hash-"+id, "req-1", clientID, "vk", "vk-1", "mcp", "https://bifrost.test/mcp", time.Now()).Error
+	}
+
+	for _, backend := range forEachOAuth2PreWidenDB(t) {
+		t.Run(backend.name, func(t *testing.T) {
+			db := backend.db
+			for _, c := range oauth2ClientIDColumns {
+				require.NoError(t, db.Exec(fmt.Sprintf("CREATE INDEX idx_%s_client_id ON %s (client_id)", c.table, c.table)).Error)
+			}
+			if backend.name == "postgres" {
+				require.NoError(t, db.Exec("ALTER TABLE oauth2_authorize_requests ALTER COLUMN client_id TYPE TEXT").Error)
+				require.Error(t, insertRequest(db, "btree"), "the btree index must reject the long client_id")
+				require.NoError(t, db.Exec("ALTER TABLE oauth2_authorize_requests ALTER COLUMN client_id TYPE VARCHAR(255)").Error)
+				require.Error(t, insertRequest(db, "pre-widen"), "varchar(255) must reject the long client_id before migration")
+				require.Error(t, insertRefreshToken(db, "pre-widen"), "varchar(255) must reject the long client_id before migration")
+			}
+
+			require.NoError(t, migrationWidenOAuth2ClientIDColumns(ctx, db, logr))
+
+			require.NoError(t, insertRequest(db, "post-widen"))
+			require.NoError(t, insertRefreshToken(db, "post-widen"))
+			for _, c := range oauth2ClientIDColumns {
+				var got string
+				require.NoError(t, db.Raw(fmt.Sprintf("SELECT client_id FROM %s WHERE client_id = ?", c.table), clientID).Scan(&got).Error)
+				assert.Equal(t, clientID, got, c.table)
+			}
+
+			if backend.name == "postgres" {
+				for _, c := range oauth2ClientIDColumns {
+					var dataType, indexDef string
+					require.NoError(t, db.Raw(`SELECT data_type FROM information_schema.columns
+						WHERE table_schema = ? AND table_name = ? AND column_name = 'client_id'`, pgTestSchema, c.table).Scan(&dataType).Error)
+					assert.Equalf(t, "text", dataType, "%s.client_id", c.table)
+					require.NoError(t, db.Raw(`SELECT indexdef FROM pg_indexes WHERE schemaname = ? AND indexname = ?`,
+						pgTestSchema, "idx_"+c.table+"_client_id").Scan(&indexDef).Error)
+					assert.Containsf(t, indexDef, "USING hash", "%s.client_id stays indexed, without a size limit", c.table)
+				}
+			}
+
+			// Re-running is a no-op: the migrator has recorded the ID.
+			require.NoError(t, migrationWidenOAuth2ClientIDColumns(ctx, db, logr))
+		})
+	}
+}
+
+// The widen migration builds its hash indexes concurrently beside the old btree and swaps them in,
+// so an attempt interrupted after the build is finished by the next run: the hash index takes the
+// name the model declares and no duplicate is left behind.
+func TestMigrationWidenOAuth2ClientIDColumns_RollbackRefuses(t *testing.T) {
+	m := widenOAuth2ClientIDColumnsMigration(context.Background(), "widen_oauth2_client_id_columns")
+	err := m.Rollback(nil)
+	require.Error(t, err, "an irreversible migration must refuse to roll back")
+	require.Contains(t, err.Error(), "non-rollbackable")
+}
+
+func TestMigrationWidenOAuth2ClientIDColumns_ResumesInterruptedBuild(t *testing.T) {
+	forceConcurrentIndexBuilds(t)
+	ctx := context.Background()
+	for _, backend := range forEachOAuth2PreWidenDB(t) {
+		if backend.name != "postgres" {
+			continue
+		}
+		db := backend.db
+		for _, c := range oauth2ClientIDColumns {
+			require.NoError(t, db.Exec(fmt.Sprintf("CREATE INDEX idx_%s_client_id ON %s (client_id)", c.table, c.table)).Error)
+		}
+		// The interrupted attempt built the authorize-request hash index and stopped.
+		require.NoError(t, db.Exec("CREATE INDEX idx_oauth2_authorize_requests_client_id_hash ON oauth2_authorize_requests USING hash (client_id)").Error)
+
+		require.NoError(t, migrationWidenOAuth2ClientIDColumns(ctx, db, testMigrationLogger))
+
+		for _, c := range oauth2ClientIDColumns {
+			var defs []string
+			require.NoError(t, db.Raw(`SELECT indexdef FROM pg_indexes WHERE schemaname = ? AND tablename = ? AND indexdef LIKE '%client_id)%'`, pgTestSchema, c.table).Scan(&defs).Error)
+			require.Lenf(t, defs, 1, "%s keeps exactly one client_id index: %v", c.table, defs)
+			assert.Containsf(t, defs[0], "idx_"+c.table+"_client_id ", "%s: the hash index has the declared name", c.table)
+			assert.Containsf(t, defs[0], "USING hash", "%s", c.table)
+		}
+		return
+	}
+	t.Skip("postgres is not available")
+}
+
+// oauth2ClientIDColumns lists the tables whose client_id the client_id widen migration targets.
+var oauth2ClientIDColumns = []struct{ table string }{
+	{"oauth2_authorize_requests"},
+	{"oauth2_refresh_tokens"},
+}
+
+// TestMigrationAddVirtualKeyBusinessUnitColumn covers the upgrade path for business-unit key
+// ownership: an installation whose governance_virtual_keys predates the column gets it and its
+// index, and a re-run over an already-migrated table is a no-op rather than an error.
+func TestMigrationAddVirtualKeyBusinessUnitColumn(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.False(t, mg.HasColumn(&tables.TableVirtualKey{}, "business_unit_id"),
+		"business_unit_id must not exist before the migration")
+
+	require.NoError(t, migrationAddVirtualKeyBusinessUnitColumn(ctx, db, testMigrationLogger))
+
+	assert.True(t, mg.HasColumn(&tables.TableVirtualKey{}, "business_unit_id"),
+		"business_unit_id column should exist after migration")
+	assert.True(t, mg.HasIndex(&tables.TableVirtualKey{}, "idx_governance_virtual_keys_business_unit_id"),
+		"business_unit_id must be indexed: it is walked per request to find the key's owner")
+
+	// Idempotent: the column and index already being there is the normal case on every pod that
+	// is not the one that ran the migration first.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id IN (?, ?)",
+		"add_virtual_key_business_unit_column", "add_virtual_key_business_unit_column_index").Error)
+	require.NoError(t, migrationAddVirtualKeyBusinessUnitColumn(ctx, db, testMigrationLogger))
+
+	// A key owned by a business unit hashes that owner, and config synchronization compares the hash
+	// it stores against the one it computes. Seeded here so the two cannot drift apart and report a
+	// business-unit-owned key as changed on every sync.
+	// This fixture's table is the pre-migration skeleton; fill in the rest of the columns the
+	// struct declares so a row can be written through it.
+	require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}))
+	buID := "bu-1"
+	vk := tables.TableVirtualKey{
+		ID: "vk-bu-hash", Name: "vk-bu-hash", Value: *schemas.NewSecretVar("sk-bf-vk-bu-hash"), BusinessUnitID: &buID,
+	}
+	hash, err := GenerateVirtualKeyHash(vk)
+	require.NoError(t, err)
+	vk.ConfigHash = hash
+	require.NoError(t, db.Create(&vk).Error)
+
+	var stored tables.TableVirtualKey
+	require.NoError(t, db.First(&stored, "id = ?", vk.ID).Error)
+	require.NotNil(t, stored.BusinessUnitID)
+	assert.Equal(t, buID, *stored.BusinessUnitID)
+	recomputed, err := GenerateVirtualKeyHash(stored)
+	require.NoError(t, err)
+	assert.Equal(t, stored.ConfigHash, recomputed, "the stored hash must match what synchronization recomputes")
+}
+
+// TestMigrationAddVirtualKeyDisableContentLoggingColumn pins the tri-state column: the migration
+// adds it and is idempotent, NULL survives a write and a read (it means "inherit"), and the config
+// hash only moves when the key actually says something, so every pre-existing key keeps the hash
+// synchronization already stored for it.
+func TestMigrationAddVirtualKeyDisableContentLoggingColumn(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.False(t, mg.HasColumn(&tables.TableVirtualKey{}, "disable_content_logging"),
+		"disable_content_logging column must not exist before migration")
+
+	require.NoError(t, migrationAddVirtualKeyDisableContentLoggingColumn(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableVirtualKey{}, "disable_content_logging"))
+
+	// Idempotent: a re-run with the column already present must not fail.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_virtual_key_disable_content_logging_column").Error)
+	require.NoError(t, migrationAddVirtualKeyDisableContentLoggingColumn(ctx, db, testMigrationLogger))
+
+	// This fixture's table is the pre-migration skeleton; fill in the rest of the columns the
+	// struct declares so rows can be written through it.
+	require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}))
+
+	inherit := tables.TableVirtualKey{ID: "vk-dcl-inherit", Name: "vk-dcl-inherit", Value: *schemas.NewSecretVar("sk-bf-vk-dcl-inherit")}
+	off := tables.TableVirtualKey{ID: "vk-dcl-off", Name: "vk-dcl-off", Value: *schemas.NewSecretVar("sk-bf-vk-dcl-off"), DisableContentLogging: new(true)}
+	on := tables.TableVirtualKey{ID: "vk-dcl-on", Name: "vk-dcl-on", Value: *schemas.NewSecretVar("sk-bf-vk-dcl-on"), DisableContentLogging: new(false)}
+	for _, vk := range []*tables.TableVirtualKey{&inherit, &off, &on} {
+		hash, err := GenerateVirtualKeyHash(*vk)
+		require.NoError(t, err)
+		vk.ConfigHash = hash
+		require.NoError(t, db.Create(vk).Error)
+	}
+
+	// Fresh destination per read: GORM folds a populated primary key into the WHERE clause.
+	read := func(id string) tables.TableVirtualKey {
+		var stored tables.TableVirtualKey
+		require.NoError(t, db.First(&stored, "id = ?", id).Error)
+		return stored
+	}
+	assert.Nil(t, read(inherit.ID).DisableContentLogging, "a key that never said anything must read back as inherit, not false")
+	storedOff := read(off.ID)
+	require.NotNil(t, storedOff.DisableContentLogging)
+	assert.True(t, *storedOff.DisableContentLogging)
+	storedOn := read(on.ID)
+	require.NotNil(t, storedOn.DisableContentLogging)
+	assert.False(t, *storedOn.DisableContentLogging, "an explicit false is a decision, not an absence")
+
+	// Hash: one key, hashed with each decision and with none, so the only thing that can move the
+	// hash is the field itself. nil contributes nothing, so a key from before the column keeps its
+	// hash; true and false are each a real config change, distinct from inherit and from each other.
+	// Built with a fresh secret: Create encrypts a SecretVar in place, so reusing inherit.Value
+	// here would hash ciphertext against the plaintext hash stored on inherit.
+	same := tables.TableVirtualKey{ID: inherit.ID, Name: inherit.Name, Value: *schemas.NewSecretVar("sk-bf-vk-dcl-inherit")}
+	hashWith := func(decision *bool) string {
+		same.DisableContentLogging = decision
+		hash, err := GenerateVirtualKeyHash(same)
+		require.NoError(t, err)
+		return hash
+	}
+	inheritHash, offHash, onHash := hashWith(nil), hashWith(new(true)), hashWith(new(false))
+	assert.Equal(t, inheritHash, inherit.ConfigHash, "inherit must hash exactly like a key from before the column existed")
+	assert.NotEqual(t, inheritHash, offHash, "forcing content off must change the hash")
+	assert.NotEqual(t, inheritHash, onHash, "forcing content on must change the hash")
+	assert.NotEqual(t, offHash, onHash, "off and on must not collide")
+	recomputed, err := GenerateVirtualKeyHash(storedOff)
+	require.NoError(t, err)
+	assert.Equal(t, storedOff.ConfigHash, recomputed, "the stored hash must match what synchronization recomputes")
+}
+
+func TestNormalizeVirtualKeyIsActive(t *testing.T) {
+	const id = "normalize_virtual_key_is_active"
+	step := configstoreMigrationSteps[migrationStepIndex(t, id)]
+	dbs := []namedDB{{"sqlite", setupTestDB(t)}}
+	if pg := trySetupPostgresSchemaStore(t, "vk_active_"+strconv.FormatInt(time.Now().UnixNano(), 10)); pg != nil {
+		dbs = append(dbs, namedDB{"postgres", pg.DB()})
+	}
+	for _, backend := range dbs {
+		t.Run(backend.name, func(t *testing.T) {
+			db := backend.db
+			require.NoError(t, db.Exec("CREATE TABLE governance_virtual_keys (id TEXT PRIMARY KEY, is_active BOOLEAN)").Error)
+			require.NoError(t, db.Exec("INSERT INTO governance_virtual_keys VALUES ('active', TRUE), ('disabled', FALSE), ('legacy', NULL)").Error)
+			require.NoError(t, step.run(context.Background(), db, testMigrationLogger))
+
+			var rows []struct{ IsActive *bool }
+			require.NoError(t, db.Table("governance_virtual_keys").Order("id").Find(&rows).Error)
+			require.Len(t, rows, 3)
+			assert.Equal(t, schemas.Ptr(true), rows[0].IsActive)
+			assert.Equal(t, schemas.Ptr(false), rows[1].IsActive)
+			assert.Equal(t, schemas.Ptr(true), rows[2].IsActive)
+			var applied int64
+			require.NoError(t, db.Table("migrations").Where("id = ?", id).Count(&applied).Error)
+			assert.EqualValues(t, 1, applied)
+		})
+	}
+}
+
+// TestMigrationAddVirtualKeyMetadataColumn pins the metadata column: the migration adds it and is
+// idempotent, a key without metadata reads back with none, and the config hash only moves when the
+// key has metadata, so every pre-existing key keeps the hash synchronization already stored for it.
+func TestMigrationAddVirtualKeyMetadataColumn(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.False(t, mg.HasColumn(&tables.TableVirtualKey{}, "metadata"), "metadata column must not exist before migration")
+	require.NoError(t, migrationAddVirtualKeyMetadataColumn(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableVirtualKey{}, "metadata"))
+
+	// Idempotent: a re-run with the column already present must not fail.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_virtual_key_metadata_column").Error)
+	require.NoError(t, migrationAddVirtualKeyMetadataColumn(ctx, db, testMigrationLogger))
+
+	require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}))
+	plain := tables.TableVirtualKey{ID: "vk-md-none", Name: "vk-md-none", Value: *schemas.NewSecretVar("sk-bf-vk-md-none")}
+	tagged := tables.TableVirtualKey{ID: "vk-md-tagged", Name: "vk-md-tagged", Value: *schemas.NewSecretVar("sk-bf-vk-md-tagged"), Metadata: map[string]string{"cost_center": "cc-42", "env": "prod"}}
+	for _, vk := range []*tables.TableVirtualKey{&plain, &tagged} {
+		hash, err := GenerateVirtualKeyHash(*vk)
+		require.NoError(t, err)
+		vk.ConfigHash = hash
+		require.NoError(t, db.Create(vk).Error)
+	}
+	read := func(id string) tables.TableVirtualKey {
+		var stored tables.TableVirtualKey
+		require.NoError(t, db.First(&stored, "id = ?", id).Error)
+		return stored
+	}
+	assert.Nil(t, read(plain.ID).Metadata)
+	storedTagged := read(tagged.ID)
+	assert.Equal(t, map[string]string{"cost_center": "cc-42", "env": "prod"}, storedTagged.Metadata)
+	recomputed, err := GenerateVirtualKeyHash(storedTagged)
+	require.NoError(t, err)
+	assert.Equal(t, storedTagged.ConfigHash, recomputed, "the stored hash must match what synchronization recomputes")
+
+	// Hash stability: nil and empty metadata hash like a key from before the column existed, any
+	// metadata moves the hash, and a value change moves it again.
+	same := tables.TableVirtualKey{ID: plain.ID, Name: plain.Name, Value: *schemas.NewSecretVar("sk-bf-vk-md-none")}
+	hashWith := func(md map[string]string) string {
+		same.Metadata = md
+		hash, err := GenerateVirtualKeyHash(same)
+		require.NoError(t, err)
+		return hash
+	}
+	assert.Equal(t, plain.ConfigHash, hashWith(nil), "no metadata must hash exactly like a key from before the column existed")
+	assert.Equal(t, plain.ConfigHash, hashWith(map[string]string{}), "empty metadata must hash like no metadata")
+	withMD := hashWith(map[string]string{"cost_center": "cc-42"})
+	assert.NotEqual(t, plain.ConfigHash, withMD, "adding metadata must change the hash")
+	assert.NotEqual(t, withMD, hashWith(map[string]string{"cost_center": "cc-43"}), "changing a value must change the hash")
+	assert.NotEqual(t, hashWith(map[string]string{"a": "bc"}), hashWith(map[string]string{"ab": "c"}), "key/value boundaries must not be ambiguous")
+	for range 20 {
+		assert.Equal(t, hashWith(map[string]string{"a": "1", "b": "2", "c": "3"}), hashWith(map[string]string{"c": "3", "b": "2", "a": "1"}), "map order must not move the hash")
+	}
+}
+
+// TestMigrationAddVirtualKeyDisableContentLoggingColumn_NonRollbackable pins that rolling the
+// column back is refused rather than performed. The column is the only home for a key's own
+// content-logging decision, and a nil reads as "inherit": dropping it would not merely lose
+// data, it would silently start logging content for every key that had turned it off.
+func TestMigrationAddVirtualKeyDisableContentLoggingColumn_NonRollbackable(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.NoError(t, migrationAddVirtualKeyDisableContentLoggingColumn(ctx, db, testMigrationLogger))
+	require.True(t, mg.HasColumn(&tables.TableVirtualKey{}, "disable_content_logging"))
+	require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}))
+
+	// A key that turned content off is exactly the state a rollback would strand.
+	seed := tables.TableVirtualKey{ID: "vk-dcl-rollback", Name: "vk-dcl-rollback", Value: *schemas.NewSecretVar("sk-bf-vk-dcl-rollback"), DisableContentLogging: new(true)}
+	require.NoError(t, db.Create(&seed).Error)
+
+	var got tables.TableVirtualKey
+	require.NoError(t, db.First(&got, "id = ?", seed.ID).Error)
+	require.NotNil(t, got.DisableContentLogging)
+	assert.True(t, *got.DisableContentLogging, "the surviving decision must be untouched")
+}
+
+func TestMigrationAddAgentGatewayTables_NonRollbackable(t *testing.T) {
+	db := setupTestDB(t)
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+	require.NoError(t, migrationAddAgentGatewayTables(context.Background(), db, testMigrationLogger))
+
+	err := rollbackAgentGatewayTables(db)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	assert.True(t, db.Migrator().HasTable(&tables.TableAgentRegistration{}))
+	assert.True(t, db.Migrator().HasTable(&tables.TableVirtualKeyAgentGrant{}))
+	assert.True(t, db.Migrator().HasTable(&tables.TableAgentPushConfig{}))
+	assert.True(t, db.Migrator().HasTable(&tables.TableAgentPushDelivery{}))
+	assert.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "A2AExternalClientURL"))
+}
+
+// TestMigrationAddWarpAPIKeyIDColumn_NonRollbackable pins that rolling Warp's
+// move to a key reference back is refused rather than performed. The forward
+// migration deliberately NULLs api_key - clearing the credential is the step
+// that matters, since GORM's SQLite driver reports a successful DropColumn
+// without dropping anything. A rollback therefore cannot reconstruct api_key,
+// so dropping api_key_id would leave Warp with neither a usable credential nor
+// the reference that replaced it. The rollback must fail loudly and leave the
+// column in place.
+func TestMigrationAddWarpAPIKeyIDColumn_NonRollbackable(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, db.AutoMigrate(&tables.TableWarpConfig{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableWarpConfig{}, "api_key_id"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableWarpConfig{}, "api_key_id"),
+		"precondition: the column must be absent to reproduce the upgrade path")
+
+	require.NoError(t, migrationAddWarpAPIKeyIDColumn(ctx, db, testMigrationLogger))
+	require.True(t, db.Migrator().HasColumn(&tables.TableWarpConfig{}, "api_key_id"),
+		"migration should have added api_key_id")
+
+	// A configured Warp row is exactly the state a rollback would strand: its
+	// api_key is already gone, so losing api_key_id too leaves no credential.
+	seed := &tables.TableWarpConfig{
+		ID: tables.WarpConfigRowID, Enabled: true, Provider: "openai", Model: "gpt-4o", APIKeyID: "key-abc",
+	}
+	require.NoError(t, db.Create(seed).Error)
+
+	err := rollbackWarpAPIKeyIDColumn(ctx, db, testMigrationLogger)
+	require.Error(t, err, "rollback must refuse: the forward migration destroyed the api_key it replaced")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	assert.True(t, db.Migrator().HasColumn(&tables.TableWarpConfig{}, "api_key_id"),
+		"a refused rollback must leave the column intact")
+
+	var got tables.TableWarpConfig
+	require.NoError(t, db.Where("id = ?", seed.ID).First(&got).Error)
+	assert.Equal(t, "key-abc", got.APIKeyID, "the surviving key reference must be untouched")
+}
+
+// TestMigrationAddWarpHistoryRetentionDaysColumn pins the upgrade path for a
+// deployment whose warp_config row predates the setting.
+//
+// The column has to arrive with a zero, and zero has to keep meaning "not set"
+// all the way through to schemas.WarpConfig.EffectiveHistoryRetentionDays. If
+// it were ever read literally, the first sweep after an upgrade would delete
+// every saved chat on the deployment.
+func TestMigrationAddWarpHistoryRetentionDaysColumn(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, db.AutoMigrate(&tables.TableWarpConfig{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableWarpConfig{}, "history_retention_days"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableWarpConfig{}, "history_retention_days"),
+		"precondition: the column must be absent to reproduce the upgrade path")
+	// Raw SQL, not Create: the model now carries the column this test just
+	// dropped, so GORM would name it in the INSERT and fail before the migration
+	// gets a chance to add it.
+	now := time.Now().UTC()
+	require.NoError(t, db.Exec(
+		"INSERT INTO warp_config (id, enabled, provider, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+		tables.WarpConfigRowID, true, "openai", "gpt-4o", now, now).Error)
+
+	require.NoError(t, migrationAddWarpHistoryRetentionDaysColumn(ctx, db, testMigrationLogger))
+	require.True(t, db.Migrator().HasColumn(&tables.TableWarpConfig{}, "history_retention_days"),
+		"migration should have added history_retention_days")
+
+	var got tables.TableWarpConfig
+	require.NoError(t, db.Where("id = ?", tables.WarpConfigRowID).First(&got).Error)
+	assert.Zero(t, got.HistoryRetentionDays, "an existing row must come back unset, not expired")
+
+	config := schemas.WarpConfig{HistoryRetentionDays: got.HistoryRetentionDays}
+	assert.Equal(t, schemas.WarpDefaultHistoryRetentionDays, config.EffectiveHistoryRetentionDays(),
+		"unset must resolve to the default rather than deleting everything")
+}
+
+// The embedding columns must not arrive NULL on an existing row.
+//
+// migrationAddWarpLogEmbeddingColumns adds them with AutoMigrate, and without a
+// default the existing warp_config row gets NULL. GetWarpConfig scans them into
+// plain Go strings, where database/sql reports "converting NULL to string is
+// unsupported" - so reading the configuration fails outright on any deployment
+// that had Warp set up before this migration.
+func TestMigrationAddWarpLogEmbeddingColumnsBackfillsExistingRows(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, db.AutoMigrate(&tables.TableWarpConfig{}))
+	for _, column := range []string{"embedding_provider", "embedding_model", "embedding_api_key_id", "log_vector_store_namespace"} {
+		require.NoError(t, db.Migrator().DropColumn(&tables.TableWarpConfig{}, column))
+	}
+	now := time.Now().UTC()
+	require.NoError(t, db.Exec(
+		"INSERT INTO warp_config (id, enabled, provider, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+		tables.WarpConfigRowID, true, "openai", "gpt-4o", now, now).Error)
+
+	require.NoError(t, migrationAddWarpLogEmbeddingColumns(ctx, db, testMigrationLogger))
+
+	// The read that used to fail: scanning into non-pointer strings.
+	var got tables.TableWarpConfig
+	require.NoError(t, db.Where("id = ?", tables.WarpConfigRowID).First(&got).Error,
+		"reading the configuration must not fail on a row that predates these columns")
+	require.Empty(t, got.EmbeddingProvider)
+	require.Empty(t, got.LogVectorStoreNamespace)
+
+	// And the columns must hold '' rather than NULL. SQLite will scan a NULL
+	// into a string without complaint, so the assertion above passes either way;
+	// Postgres is where database/sql refuses, and this is the check that would
+	// have caught it.
+	var nulls int64
+	require.NoError(t, db.Raw(`SELECT count(*) FROM warp_config WHERE embedding_provider IS NULL
+		OR embedding_model IS NULL OR embedding_api_key_id IS NULL OR log_vector_store_namespace IS NULL`).Scan(&nulls).Error)
+	require.Zero(t, nulls, "these columns are scanned into plain strings, so NULL breaks the read on Postgres")
+}
+
+func TestMigrationAddClientConfigDeleteExpiredVirtualKeysColumn(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableClientConfig{}, "delete_expired_virtual_keys"))
+	mg := db.Migrator()
+	require.False(t, mg.HasColumn(&tables.TableClientConfig{}, "delete_expired_virtual_keys"))
+
+	require.NoError(t, migrationAddClientConfigDeleteExpiredVirtualKeysColumn(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableClientConfig{}, "delete_expired_virtual_keys"))
+
+	// Idempotent: a re-run with the column already present must not fail.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_client_config_delete_expired_virtual_keys_column").Error)
+	require.NoError(t, migrationAddClientConfigDeleteExpiredVirtualKeysColumn(ctx, db, testMigrationLogger))
+}
+
+// TestMigrationAddClientConfigSkipAccessProfileUserVirtualKeyLifecycleColumns pins that the migration
+// adds both access-profile user-key columns, that existing rows read back as off so an upgrade keeps
+// access profiles managing user keys, and that a re-run is harmless.
+func TestMigrationAddClientConfigSkipAccessProfileUserVirtualKeyLifecycleColumns(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+	require.NoError(t, db.Create(&tables.TableClientConfig{}).Error)
+	mg := db.Migrator()
+	columns := []string{"skip_access_profile_user_virtual_key_creation", "skip_access_profile_user_virtual_key_deletion"}
+	for _, column := range columns {
+		require.NoError(t, mg.DropColumn(&tables.TableClientConfig{}, column))
+		require.False(t, mg.HasColumn(&tables.TableClientConfig{}, column))
+	}
+
+	require.NoError(t, migrationAddClientConfigSkipAccessProfileUserVirtualKeyLifecycleColumns(ctx, db, testMigrationLogger))
+	for _, column := range columns {
+		assert.True(t, mg.HasColumn(&tables.TableClientConfig{}, column), column)
+	}
+
+	var cfg tables.TableClientConfig
+	require.NoError(t, db.First(&cfg).Error)
+	assert.False(t, cfg.SkipAccessProfileUserVirtualKeyCreation)
+	assert.False(t, cfg.SkipAccessProfileUserVirtualKeyDeletion)
+
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_client_config_skip_access_profile_user_virtual_key_lifecycle_columns").Error)
+	require.NoError(t, migrationAddClientConfigSkipAccessProfileUserVirtualKeyLifecycleColumns(ctx, db, testMigrationLogger))
+}
+
+// TestMigrationAddClientConfigEntityAccessProfileModeColumn pins that the migration adds the
+// entity access profile mode column, that existing rows read back as union so an upgrade keeps entity access
+// profiles adding to a caller's access, and that a re-run is harmless.
+func TestMigrationAddClientConfigEntityAccessProfileModeColumn(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+	require.NoError(t, db.Create(&tables.TableClientConfig{}).Error)
+	mg := db.Migrator()
+	require.NoError(t, mg.DropColumn(&tables.TableClientConfig{}, "entity_access_profile_mode"))
+	require.False(t, mg.HasColumn(&tables.TableClientConfig{}, "entity_access_profile_mode"))
+
+	require.NoError(t, migrationAddClientConfigEntityAccessProfileModeColumn(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableClientConfig{}, "entity_access_profile_mode"))
+
+	var cfg tables.TableClientConfig
+	require.NoError(t, db.First(&cfg).Error)
+	assert.Equal(t, tables.EntityAccessProfileModeUnion, cfg.EntityAccessProfileMode)
+
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_client_config_entity_access_profile_mode_column").Error)
+	require.NoError(t, migrationAddClientConfigEntityAccessProfileModeColumn(ctx, db, testMigrationLogger))
+}
+
+func TestMigrationAddClientConfigEnforceVKObjectOwnershipColumn(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+	require.NoError(t, db.Create(&tables.TableClientConfig{}).Error)
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableClientConfig{}, "enforce_vk_object_ownership"))
+	mg := db.Migrator()
+	require.False(t, mg.HasColumn(&tables.TableClientConfig{}, "enforce_vk_object_ownership"))
+
+	require.NoError(t, migrationAddClientConfigEnforceVKObjectOwnershipColumn(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableClientConfig{}, "enforce_vk_object_ownership"))
+
+	// Existing rows read back as on: an upgrade keeps provider objects bound to their creator.
+	var cfg tables.TableClientConfig
+	require.NoError(t, db.First(&cfg).Error)
+	assert.True(t, cfg.EnforceVKObjectOwnership)
+
+	// Idempotent: a re-run with the column already present must not fail.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_client_config_enforce_vk_object_ownership_column").Error)
+	require.NoError(t, migrationAddClientConfigEnforceVKObjectOwnershipColumn(ctx, db, testMigrationLogger))
+}
+
+func TestMigrationAddClientConfigMCPOpenAPIMaxSpecMBColumn(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+	require.NoError(t, db.Create(&tables.TableClientConfig{}).Error)
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableClientConfig{}, "mcp_openapi_max_spec_mb"))
+	mg := db.Migrator()
+	require.False(t, mg.HasColumn(&tables.TableClientConfig{}, "mcp_openapi_max_spec_mb"))
+
+	require.NoError(t, migrationAddClientConfigMCPOpenAPIMaxSpecMBColumn(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableClientConfig{}, "mcp_openapi_max_spec_mb"))
+
+	// Existing rows read back as 0: the built-in limit.
+	var cfg tables.TableClientConfig
+	require.NoError(t, db.First(&cfg).Error)
+	assert.Zero(t, cfg.MCPOpenAPIMaxSpecMB)
+
+	// Idempotent: a re-run with the column already present must not fail.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_client_config_mcp_openapi_max_spec_mb_column").Error)
+	require.NoError(t, migrationAddClientConfigMCPOpenAPIMaxSpecMBColumn(ctx, db, testMigrationLogger))
+}
+
+func TestMigrationAddClientConfigBifrostURLAndBifrostMCPColumns(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+	require.NoError(t, db.Create(&tables.TableClientConfig{}).Error)
+	columns := []string{"bifrost_url", "bifrost_mcp_allow_writes"}
+	mg := db.Migrator()
+	for _, column := range columns {
+		require.NoError(t, mg.DropColumn(&tables.TableClientConfig{}, column))
+		require.False(t, mg.HasColumn(&tables.TableClientConfig{}, column))
+	}
+
+	require.NoError(t, migrationAddClientConfigBifrostURLAndBifrostMCPColumns(ctx, db, testMigrationLogger))
+	for _, column := range columns {
+		assert.True(t, mg.HasColumn(&tables.TableClientConfig{}, column), column)
+	}
+
+	// Existing rows read back unset: no Bifrost URL, writes on.
+	var cfg tables.TableClientConfig
+	require.NoError(t, db.First(&cfg).Error)
+	assert.Empty(t, cfg.BifrostURL)
+	assert.Nil(t, cfg.BifrostMCPAllowWrites)
+
+	// Idempotent: a re-run with the columns already present must not fail.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_client_config_bifrost_url_and_bifrost_mcp_columns").Error)
+	require.NoError(t, migrationAddClientConfigBifrostURLAndBifrostMCPColumns(ctx, db, testMigrationLogger))
+}
+
+func TestMigrationAddFrameworkConfigOpenAPIURLColumn(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableFrameworkConfig{}))
+	require.NoError(t, db.Create(&tables.TableFrameworkConfig{}).Error)
+	mg := db.Migrator()
+	require.NoError(t, mg.DropColumn(&tables.TableFrameworkConfig{}, "openapi_url"))
+	require.False(t, mg.HasColumn(&tables.TableFrameworkConfig{}, "openapi_url"))
+
+	require.NoError(t, migrationAddFrameworkConfigOpenAPIURLColumn(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableFrameworkConfig{}, "openapi_url"))
+
+	// Existing rows read back unset: the build's default spec.
+	var cfg tables.TableFrameworkConfig
+	require.NoError(t, db.First(&cfg).Error)
+	assert.Nil(t, cfg.OpenAPIURL)
+
+	// Idempotent: a re-run with the column already present must not fail.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_framework_config_openapi_url_column").Error)
+	require.NoError(t, migrationAddFrameworkConfigOpenAPIURLColumn(ctx, db, testMigrationLogger))
+}
+
+// TestMigrationAddFrameworkConfigURLPublicOnlyColumns: the three columns are
+// added, an existing row reads back false for each (the config.json rule, so an
+// upgrade changes no fetch), and the values survive a save and a load.
+func TestMigrationAddFrameworkConfigURLPublicOnlyColumns(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableFrameworkConfig{}))
+	mirror := "http://10.0.0.5/pricing.json"
+	require.NoError(t, db.Create(&tables.TableFrameworkConfig{PricingURL: &mirror}).Error)
+	mg := db.Migrator()
+	columns := []string{"pricing_url_public_only", "model_parameters_url_public_only", "mcp_library_url_public_only"}
+	for _, column := range columns {
+		require.NoError(t, mg.DropColumn(&tables.TableFrameworkConfig{}, column))
+		require.False(t, mg.HasColumn(&tables.TableFrameworkConfig{}, column))
+	}
+
+	require.NoError(t, migrationAddFrameworkConfigURLPublicOnlyColumns(ctx, db, testMigrationLogger))
+	for _, column := range columns {
+		assert.True(t, mg.HasColumn(&tables.TableFrameworkConfig{}, column))
+	}
+
+	store := &RDBConfigStore{logger: testMigrationLogger}
+	store.db.Store(db)
+	cfg, err := store.GetFrameworkConfig(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	assert.Equal(t, mirror, *cfg.PricingURL)
+	assert.False(t, cfg.PricingURLPublicOnly)
+	assert.False(t, cfg.ModelParametersURLPublicOnly)
+	assert.False(t, cfg.MCPLibraryURLPublicOnly)
+
+	// Save and load: each flag is stored on its own.
+	cfg.PricingURLPublicOnly = true
+	cfg.MCPLibraryURLPublicOnly = true
+	require.NoError(t, store.UpdateFrameworkConfig(ctx, cfg))
+	loaded, err := store.GetFrameworkConfig(ctx)
+	require.NoError(t, err)
+	assert.True(t, loaded.PricingURLPublicOnly)
+	assert.False(t, loaded.ModelParametersURLPublicOnly)
+	assert.True(t, loaded.MCPLibraryURLPublicOnly)
+	loaded.PricingURLPublicOnly = false
+	require.NoError(t, store.UpdateFrameworkConfig(ctx, loaded))
+	loaded, err = store.GetFrameworkConfig(ctx)
+	require.NoError(t, err)
+	assert.False(t, loaded.PricingURLPublicOnly)
+	assert.True(t, loaded.MCPLibraryURLPublicOnly)
+
+	// The flags are stored state, not part of the config a client reads or sends.
+	loaded.PricingURLPublicOnly = true
+	encoded, err := json.Marshal(loaded)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), "public_only")
+	var decoded tables.TableFrameworkConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"pricing_url_public_only":true,"PricingURLPublicOnly":true}`), &decoded))
+	assert.False(t, decoded.PricingURLPublicOnly)
+
+	// Idempotent: a re-run with the columns already present must not fail.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_framework_config_url_public_only_columns").Error)
+	require.NoError(t, migrationAddFrameworkConfigURLPublicOnlyColumns(ctx, db, testMigrationLogger))
+}
+
+func TestMigrationAddVirtualKeyDeleteAfterExpireColumn(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.False(t, mg.HasColumn(&tables.TableVirtualKey{}, "delete_after_expire"),
+		"delete_after_expire column must not exist before migration")
+
+	require.NoError(t, migrationAddVirtualKeyDeleteAfterExpireColumn(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableVirtualKey{}, "delete_after_expire"),
+		"delete_after_expire column should exist after migration")
+
+	// Idempotent: a re-run with the column already present must not fail.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_virtual_key_delete_after_expire_column").Error)
+	require.NoError(t, migrationAddVirtualKeyDeleteAfterExpireColumn(ctx, db, testMigrationLogger))
+}
+
+// Rolling back add_ignore_provider_cost_column is refused rather than performed:
+// the column holds an operator's per-provider choice, and dropping it would
+// silently send those providers back to trusting their reported usage.cost.
+func TestMigrationAddIgnoreProviderCostColumn_NonRollbackable(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, db.AutoMigrate(&tables.TableProvider{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableProvider{}, "ignore_provider_cost"))
+	require.NoError(t, migrationAddIgnoreProviderCostColumn(ctx, db, testMigrationLogger))
+	require.True(t, db.Migrator().HasColumn(&tables.TableProvider{}, "ignore_provider_cost"))
+
+	require.NoError(t, db.Create(&tables.TableProvider{Name: "cortecs", IgnoreProviderCost: true}).Error)
+
+	err := rollbackIgnoreProviderCostColumn(db, testMigrationLogger)
+	require.Error(t, err, "rollback must refuse: dropping the column discards the operator's setting")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	assert.True(t, db.Migrator().HasColumn(&tables.TableProvider{}, "ignore_provider_cost"),
+		"a refused rollback must leave the column in place")
+}
+
+// add_raw_request_response_mode_column adds the column and leaves existing rows on the default.
+func TestMigrationAddRawRequestResponseModeColumn(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, db.AutoMigrate(&tables.TableProvider{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableProvider{}, "raw_request_response_mode"))
+	require.NoError(t, db.Exec("INSERT INTO config_providers (name, created_at, updated_at) VALUES (?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)", "openai").Error)
+
+	require.NoError(t, migrationAddRawRequestResponseModeColumn(ctx, db, testMigrationLogger))
+	require.True(t, db.Migrator().HasColumn(&tables.TableProvider{}, "raw_request_response_mode"))
+
+	var provider tables.TableProvider
+	require.NoError(t, db.Where("name = ?", "openai").First(&provider).Error)
+	assert.Empty(t, provider.RawRequestResponseMode, "existing providers stay on the default (all)")
+}
+
+// Directly owned virtual key limits move onto the key's model config tiers.
+func TestMigrationMoveConfigJSONVKLimitsToModelConfigs(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}, &tables.TableVirtualKeyProviderConfig{},
+		&tables.TableBudget{}, &tables.TableRateLimit{}, &tables.TableModelConfig{}))
+
+	tokenMax, tokenDur := int64(100), "1d"
+	rateLimit := func(id string) *tables.TableRateLimit {
+		return &tables.TableRateLimit{ID: id, TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}
+	}
+	for _, id := range []string{"rl-key", "rl-pc", "rl-file", "rl-tier"} {
+		require.NoError(t, db.Create(rateLimit(id)).Error)
+	}
+
+	// The shape config.json reconciliation wrote.
+	require.NoError(t, db.Create(&tables.TableVirtualKey{
+		ID: "vk-cal", Name: "vk-cal", Value: *schemas.NewSecretVar("sk-bf-cal"),
+		CalendarAligned: true, RateLimitID: schemas.Ptr("rl-key"),
+	}).Error)
+	providerConfig := &tables.TableVirtualKeyProviderConfig{
+		VirtualKeyID: "vk-cal", Provider: "openai", RateLimitID: schemas.Ptr("rl-pc"),
+	}
+	require.NoError(t, db.Create(providerConfig).Error)
+
+	// Tier already holds an API-set rate limit while the key still references the file's.
+	require.NoError(t, db.Create(&tables.TableVirtualKey{
+		ID: "vk-tiered", Name: "vk-tiered", Value: *schemas.NewSecretVar("sk-bf-tiered"),
+		RateLimitID: schemas.Ptr("rl-file"),
+	}).Error)
+	require.NoError(t, db.Create(&tables.TableModelConfig{
+		ID: "mc-tiered", ModelName: tables.ModelConfigAllModels, Scope: tables.ModelConfigScopeVirtualKey,
+		ScopeID: schemas.Ptr("vk-tiered"), RateLimitID: schemas.Ptr("rl-tier"),
+	}).Error)
+
+	lastReset := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Second)
+	require.NoError(t, db.Create(&tables.TableBudget{
+		ID: "b-key", MaxLimit: 10, ResetDuration: "1M", CurrentUsage: 7, LastReset: lastReset,
+		VirtualKeyID: schemas.Ptr("vk-cal"),
+	}).Error)
+	require.NoError(t, db.Create(&tables.TableBudget{
+		ID: "b-pc", MaxLimit: 20, ResetDuration: "1M", CurrentUsage: 3, LastReset: lastReset,
+		ProviderConfigID: &providerConfig.ID,
+	}).Error)
+	// Already on a model config.
+	require.NoError(t, db.Create(&tables.TableModelConfig{
+		ID: "mc-done", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("vk-cal"),
+	}).Error)
+	require.NoError(t, db.Create(&tables.TableBudget{
+		ID: "b-done", MaxLimit: 5, ResetDuration: "1d", ModelConfigID: schemas.Ptr("mc-done"),
+	}).Error)
+	// Orphan: its key is gone.
+	require.NoError(t, db.Exec(
+		`INSERT INTO governance_budgets (id, max_limit, reset_duration, virtual_key_id, created_at, updated_at)
+		 VALUES ('b-orphan', 1, '1d', 'vk-gone', ?, ?)`, time.Now(), time.Now()).Error)
+
+	require.NoError(t, migrationMoveConfigJSONVKLimitsToModelConfigs(ctx, db, testMigrationLogger))
+
+	tier := func(vkID string, provider *string) tables.TableModelConfig {
+		t.Helper()
+		q := db.Where("scope = ? AND scope_id = ? AND model_name = ?",
+			tables.ModelConfigScopeVirtualKey, vkID, tables.ModelConfigAllModels)
+		if provider == nil {
+			q = q.Where("provider IS NULL")
+		} else {
+			q = q.Where("provider = ?", *provider)
+		}
+		var rows []tables.TableModelConfig
+		require.NoError(t, q.Find(&rows).Error)
+		require.Len(t, rows, 1, "expected exactly one all-models tier for %s provider %v", vkID, provider)
+		return rows[0]
+	}
+	budget := func(id string) tables.TableBudget {
+		t.Helper()
+		var b tables.TableBudget
+		require.NoError(t, db.First(&b, "id = ?", id).Error)
+		return b
+	}
+
+	openai := "openai"
+	keyTier, providerTier := tier("vk-cal", nil), tier("vk-cal", &openai)
+
+	// Only the owning FK moves.
+	moved := budget("b-key")
+	require.NotNil(t, moved.ModelConfigID)
+	assert.Equal(t, keyTier.ID, *moved.ModelConfigID)
+	assert.Nil(t, moved.VirtualKeyID)
+	assert.EqualValues(t, 7, moved.CurrentUsage)
+	assert.WithinDuration(t, lastReset, moved.LastReset, time.Second)
+
+	movedPC := budget("b-pc")
+	require.NotNil(t, movedPC.ModelConfigID, "a budget owned by a provider config was never migrated before")
+	assert.Equal(t, providerTier.ID, *movedPC.ModelConfigID)
+	assert.Nil(t, movedPC.ProviderConfigID)
+	assert.EqualValues(t, 3, movedPC.CurrentUsage)
+
+	// The tiers carry the key's calendar alignment.
+	assert.True(t, keyTier.CalendarAligned)
+	assert.True(t, providerTier.CalendarAligned)
+
+	// Rate limits move to their tier; direct references dropped.
+	require.NotNil(t, keyTier.RateLimitID)
+	assert.Equal(t, "rl-key", *keyTier.RateLimitID)
+	require.NotNil(t, providerTier.RateLimitID)
+	assert.Equal(t, "rl-pc", *providerTier.RateLimitID)
+	var vkCal tables.TableVirtualKey
+	require.NoError(t, db.Select("id", "rate_limit_id").First(&vkCal, "id = ?", "vk-cal").Error)
+	assert.Nil(t, vkCal.RateLimitID)
+	var reloadedPC tables.TableVirtualKeyProviderConfig
+	require.NoError(t, db.First(&reloadedPC, "id = ?", providerConfig.ID).Error)
+	assert.Nil(t, reloadedPC.RateLimitID)
+
+	// A tier with a rate limit keeps it, and the key keeps the reference this migration did not move.
+	tiered := tier("vk-tiered", nil)
+	require.NotNil(t, tiered.RateLimitID)
+	assert.Equal(t, "rl-tier", *tiered.RateLimitID, "the tier's own rate limit is the one in force")
+	var vkTiered tables.TableVirtualKey
+	require.NoError(t, db.Select("id", "rate_limit_id").First(&vkTiered, "id = ?", "vk-tiered").Error)
+	require.NotNil(t, vkTiered.RateLimitID, "a reference the migration did not relocate was dropped, orphaning the row")
+	assert.Equal(t, "rl-file", *vkTiered.RateLimitID)
+
+	// Untouched.
+	done := budget("b-done")
+	require.NotNil(t, done.ModelConfigID)
+	assert.Equal(t, "mc-done", *done.ModelConfigID)
+	orphan := budget("b-orphan")
+	assert.Nil(t, orphan.ModelConfigID, "a budget whose key is gone was moved onto a model config")
+	var orphanTiers int64
+	require.NoError(t, db.Model(&tables.TableModelConfig{}).Where("scope_id = ?", "vk-gone").Count(&orphanTiers).Error)
+	assert.Zero(t, orphanTiers, "a model config was minted for a key that no longer exists")
+
+	// Idempotent.
+	var tiersBefore int64
+	require.NoError(t, db.Model(&tables.TableModelConfig{}).Count(&tiersBefore).Error)
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "move_config_json_vk_limits_to_model_configs").Error)
+	require.NoError(t, migrationMoveConfigJSONVKLimitsToModelConfigs(ctx, db, testMigrationLogger))
+	var tiersAfter int64
+	require.NoError(t, db.Model(&tables.TableModelConfig{}).Count(&tiersAfter).Error)
+	assert.Equal(t, tiersBefore, tiersAfter, "a re-run created another tier")
+}
+
+// TestEnsureVKLimitModelConfigSkipsAMissingKey: the tier is scoped to the key by a column with no
+// foreign key, so a key that is gone must yield no tier rather than an orphan the delete cannot reach.
+func TestEnsureVKLimitModelConfigSkipsAMissingKey(t *testing.T) {
+	db := setupTestDB(t)
+	require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}, &tables.TableModelConfig{}))
+
+	for _, provider := range []*string{nil, schemas.Ptr("openai")} {
+		mcID, err := ensureVKLimitModelConfig(db, "vk-gone", provider)
+		require.NoError(t, err, "a missing key is not an error, it is nothing to move")
+		assert.Empty(t, mcID, "a tier was minted for a key that does not exist")
+	}
+	var tiers int64
+	require.NoError(t, db.Model(&tables.TableModelConfig{}).Where("scope_id = ?", "vk-gone").Count(&tiers).Error)
+	assert.Zero(t, tiers, "an orphaned tier was left behind")
+}
+
+// TestMigrationAddOAuthKeyConfigColumns_BoundsTheLockWait pins the rolling-upgrade behaviour
+// of the oauth column-add on Postgres: ADD COLUMN takes ACCESS EXCLUSIVE on config_keys, so
+// while another session holds the table the migration must fail fast with lock_not_available
+// and leave the step unapplied, instead of parking at the head of the lock queue where every
+// later read and write on the table waits behind it. Skips when Postgres is not reachable.
+func TestMigrationAddOAuthKeyConfigColumns_BoundsTheLockWait(t *testing.T) {
+	const schema = pgTestSchema + "_oauth_lockwait"
+	dsn := strings.Replace(postgresDSN, "search_path="+pgTestSchema, "search_path="+schema, 1)
+	pgDB, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Skipf("postgres unavailable: %v", err)
+	}
+	sqlDB, err := pgDB.DB()
+	require.NoError(t, err)
+	if err := sqlDB.Ping(); err != nil {
+		t.Skipf("postgres unavailable: %v", err)
+	}
+	require.NoError(t, pgDB.Exec("DROP SCHEMA IF EXISTS "+schema+" CASCADE").Error)
+	require.NoError(t, pgDB.Exec("CREATE SCHEMA "+schema).Error)
+	t.Cleanup(func() { pgDB.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE") })
+	// The pre-upgrade shape: a key table without any oauth_* column, and an empty ledger.
+	require.NoError(t, pgDB.Exec(`CREATE TABLE config_keys (id VARCHAR(255) PRIMARY KEY)`).Error)
+	require.NoError(t, pgDB.Exec(`CREATE TABLE migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+
+	// A second session holds the table, as a long transaction would during a rolling upgrade.
+	ctx := context.Background()
+	holder, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	holderTx, err := holder.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	_, err = holderTx.ExecContext(ctx, "LOCK TABLE config_keys IN ACCESS EXCLUSIVE MODE")
+	require.NoError(t, err)
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			_ = holderTx.Rollback()
+			_ = holder.Close()
+		}
+	}
+	t.Cleanup(release)
+
+	migrationCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = migrationAddOAuthKeyConfigColumns(migrationCtx, pgDB, testMigrationLogger)
+	waited := time.Since(start)
+	require.Error(t, err, "the migration must not succeed while config_keys is locked")
+	var pgErr *pgconn.PgError
+	require.True(t, errors.As(err, &pgErr), "expected a lock_not_available failure, got %v after %s", err, waited)
+	assert.Equal(t, "55P03", pgErr.Code, "expected SQLSTATE 55P03 lock_not_available, got %s: %s", pgErr.Code, pgErr.Message)
+	assert.Less(t, waited, 15*time.Second, "the lock wait must be bounded, took %s", waited)
+
+	// Nothing was recorded for the failed attempt, so the next boot retries and succeeds.
+	var applied int64
+	require.NoError(t, pgDB.Table("migrations").Where("id = ?", "add_oauth_key_config_columns").Count(&applied).Error)
+	assert.Zero(t, applied, "a failed column-add must not be recorded as applied")
+	release()
+	require.NoError(t, migrationAddOAuthKeyConfigColumns(ctx, pgDB, testMigrationLogger))
+	for _, column := range oauthKeyConfigColumns {
+		assert.True(t, pgDB.Migrator().HasColumn(&tables.TableKey{}, column), "column %s missing after the retry", column)
+	}
+}
+
+// TestMigrationAddMCPMaxProtocolVersionColumns: a deployment that already has MCP clients keeps
+// them on 2025-06-18, the version they used before the setting existed, through the global cap;
+// one with no MCP clients starts uncapped. Re-running is a no-op.
+func TestMigrationAddMCPMaxProtocolVersionColumns(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mcpClients int
+		want       string
+	}{
+		{"existing MCP clients", 1, "2025-06-18"},
+		{"no MCP clients", 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+			require.NoError(t, err)
+			require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+			require.NoError(t, db.Exec("INSERT INTO config_client (id) VALUES (1)").Error)
+			require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id INTEGER PRIMARY KEY AUTOINCREMENT, client_id VARCHAR(255) NOT NULL UNIQUE)").Error)
+			for i := range tc.mcpClients {
+				require.NoError(t, db.Exec("INSERT INTO config_mcp_clients (client_id) VALUES (?)", fmt.Sprintf("client-%d", i)).Error)
+			}
+			for range 2 {
+				require.NoError(t, migrationAddMCPMaxProtocolVersionColumns(context.Background(), db, testMigrationLogger))
+			}
+			require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "mcp_max_protocol_version"))
+			require.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, "max_protocol_version"))
+			var global string
+			require.NoError(t, db.Table("config_client").Select("mcp_max_protocol_version").Where("id = 1").Scan(&global).Error)
+			assert.Equal(t, tc.want, global)
+			var perClient []string
+			require.NoError(t, db.Table("config_mcp_clients").Pluck("max_protocol_version", &perClient).Error)
+			for _, v := range perClient {
+				assert.Empty(t, v, "existing MCP clients follow the global setting")
+			}
+		})
+	}
+}
+
+// TestMigrationAddMCPMaxProtocolVersionColumns_RollbackRefuses: dropping the columns would delete every
+// configured global and per-server protocol cap, so the rollback refuses and keeps them.
+func TestMigrationAddMCPMaxProtocolVersionColumns_RollbackRefuses(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY, mcp_max_protocol_version VARCHAR(32))").Error)
+	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id INTEGER PRIMARY KEY, client_id VARCHAR(255), max_protocol_version VARCHAR(32))").Error)
+	migration := mcpMaxProtocolVersionColumnsMigration(context.Background(), "add_mcp_max_protocol_version_columns", testMigrationLogger)
+	require.Error(t, migration.Rollback(db), "the rollback must refuse")
+	assert.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "mcp_max_protocol_version"), "the global cap column is kept")
+	assert.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, "max_protocol_version"), "the per-server cap column is kept")
+}
+
+// TestMigrationAddMCPMaxProtocolVersionColumnsBoundsLockWait pins that on postgres the migration gives
+// up on a held config_mcp_clients lock (lock_not_available, which the startup retry handles) instead
+// of queueing every later query on the table behind it.
+func TestMigrationAddMCPMaxProtocolVersionColumnsBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id SERIAL PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id SERIAL PRIMARY KEY, client_id VARCHAR(255) NOT NULL UNIQUE)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+	_, err = reader.ExecContext(ctx, "SELECT * FROM config_mcp_clients")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddMCPMaxProtocolVersionColumns(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+// TestMigrationAddMCPClientDiscoveredResourcesPromptsColumns adds the columns on a table created
+// without them, keeps existing rows, and is a no-op on a re-run.
+func TestMigrationAddMCPClientDiscoveredResourcesPromptsColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id INTEGER PRIMARY KEY AUTOINCREMENT, client_id VARCHAR(255) NOT NULL UNIQUE)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_mcp_clients (client_id) VALUES ('existing')").Error)
+	for range 2 {
+		require.NoError(t, migrationAddMCPClientDiscoveredResourcesPromptsColumns(context.Background(), db, testMigrationLogger))
+	}
+	for _, column := range []string{"discovered_resources_json", "discovered_resource_templates_json", "discovered_prompts_json"} {
+		require.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, column), column)
+	}
+	var count int64
+	require.NoError(t, db.Table("config_mcp_clients").Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+}
+
+// TestMigrationAddMCPClientDiscoveredResourcesPromptsColumnsBoundsLockWait pins that on postgres the
+// migration gives up on a held config_mcp_clients lock (lock_not_available, which the startup retry
+// handles) instead of queueing every later MCP client query behind it.
+func TestMigrationAddMCPClientDiscoveredResourcesPromptsColumnsBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id SERIAL PRIMARY KEY, client_id VARCHAR(255) NOT NULL UNIQUE)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+	_, err = reader.ExecContext(ctx, "SELECT * FROM config_mcp_clients")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddMCPClientDiscoveredResourcesPromptsColumns(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+// TestMigrationAddMCPClientExposeListsColumns adds both allow-list columns, leaving existing rows
+// empty (expose all), and is a no-op on a re-run.
+func TestMigrationAddMCPClientExposeListsColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id INTEGER PRIMARY KEY AUTOINCREMENT, client_id VARCHAR(255) NOT NULL UNIQUE)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_mcp_clients (client_id) VALUES ('existing')").Error)
+	for range 2 {
+		require.NoError(t, migrationAddMCPClientExposeListsColumns(context.Background(), db, testMigrationLogger))
+	}
+	for _, column := range []string{"prompts_to_expose_json", "resources_to_expose_json"} {
+		require.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, column))
+		var value *string
+		require.NoError(t, db.Table("config_mcp_clients").Select(column).Where("client_id = 'existing'").Scan(&value).Error)
+		assert.True(t, value == nil || *value == "", "an existing client keeps exposing everything")
+	}
+}
+
+// TestMigrationAddMCPClientExposeListsColumnsBoundsLockWait pins that on postgres the migration gives up
+// on a held config_mcp_clients lock (lock_not_available, which the startup retry handles) instead of
+// queueing every later MCP client query behind it.
+func TestMigrationAddMCPClientExposeListsColumnsBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id SERIAL PRIMARY KEY, client_id VARCHAR(255) NOT NULL UNIQUE)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+	_, err = reader.ExecContext(ctx, "SELECT * FROM config_mcp_clients")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddMCPClientExposeListsColumns(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+// TestMigrationAddOAuthIssuerBindingColumns adds the issuer columns to tables created without them,
+// keeps existing rows unbound, and is a no-op on a re-run.
+func TestMigrationAddOAuthIssuerBindingColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE oauth_configs (id VARCHAR(255) PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("CREATE TABLE mcp_oauth_flows (id VARCHAR(255) PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("INSERT INTO oauth_configs (id) VALUES ('existing')").Error)
+	for range 2 {
+		require.NoError(t, migrationAddOAuthIssuerBindingColumns(context.Background(), db, testMigrationLogger))
+	}
+	for _, column := range []string{"issuer", "iss_parameter_supported", "dynamically_registered"} {
+		require.True(t, db.Migrator().HasColumn(&tables.TableOauthConfig{}, column), column)
+	}
+	for _, column := range []string{"issuer", "iss_parameter_supported"} {
+		require.True(t, db.Migrator().HasColumn(&tables.TableMCPOauthFlow{}, column), column)
+	}
+	var issuer *string
+	require.NoError(t, db.Table("oauth_configs").Select("issuer").Where("id = ?", "existing").Scan(&issuer).Error)
+	assert.True(t, issuer == nil || *issuer == "", "an existing config stays unbound")
+}
+
+// TestMigrationAddMCPClientMetadataURLColumns adds both columns, keeps existing rows unmarked, and is a
+// no-op on a re-run.
+func TestMigrationAddMCPClientMetadataURLColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("CREATE TABLE oauth_configs (id VARCHAR(255) PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("INSERT INTO oauth_configs (id) VALUES ('existing')").Error)
+	for range 2 {
+		require.NoError(t, migrationAddMCPClientMetadataURLColumns(context.Background(), db, testMigrationLogger))
+	}
+	require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "mcp_client_metadata_url"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableOauthConfig{}, "client_metadata_document"))
+	var marked *bool
+	require.NoError(t, db.Table("oauth_configs").Select("client_metadata_document").Where("id = ?", "existing").Scan(&marked).Error)
+	assert.True(t, marked == nil || !*marked, "an existing config stays unmarked")
+}
+
+// TestMigrationAddClientConfigMCPOAuthClientIdentityColumns adds the three columns, leaves an existing row
+// empty, and is a no-op on a re-run.
+func TestMigrationAddClientConfigMCPOAuthClientIdentityColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_client (id) VALUES (1)").Error)
+	for range 2 {
+		require.NoError(t, migrationAddClientConfigMCPOAuthClientIdentityColumns(context.Background(), db, testMigrationLogger))
+	}
+	for _, column := range []string{"mcp_oauth_client_name", "mcp_oauth_client_uri", "mcp_oauth_logo_uri"} {
+		require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, column), column)
+		var value *string
+		require.NoError(t, db.Table("config_client").Select(column).Where("id = ?", 1).Scan(&value).Error)
+		assert.True(t, value == nil || *value == "", "an existing row keeps the default %s", column)
+	}
+}
+
+// TestMigrationAddMCPClientMetadataURLColumnsBoundsLockWait pins that on postgres the migration gives up on
+// a held oauth_configs lock (lock_not_available, which the startup retry handles) instead of queueing every
+// later OAuth query behind it.
+func TestMigrationAddMCPClientMetadataURLColumnsBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("CREATE TABLE oauth_configs (id VARCHAR(255) PRIMARY KEY)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	_, err = reader.ExecContext(ctx, "SELECT * FROM oauth_configs")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddMCPClientMetadataURLColumns(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+// TestMigrationAddOAuthIssuerBindingColumnsBoundsLockWait pins that on postgres the migration gives up
+// on a held oauth_configs lock (lock_not_available, which the startup retry handles) instead of
+// queueing every later OAuth query behind it.
+func TestMigrationAddOAuthIssuerBindingColumnsBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE oauth_configs (id VARCHAR(255) PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("CREATE TABLE mcp_oauth_flows (id VARCHAR(255) PRIMARY KEY)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+	_, err = reader.ExecContext(ctx, "SELECT * FROM oauth_configs")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddOAuthIssuerBindingColumns(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+// TestMigrationAddMCPClientDiscoveredToolDetailsColumn adds the column on a table created without it,
+// keeps existing rows, and is a no-op on a re-run.
+func TestMigrationAddMCPClientDiscoveredToolDetailsColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id INTEGER PRIMARY KEY AUTOINCREMENT, client_id VARCHAR(255) NOT NULL UNIQUE)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_mcp_clients (client_id) VALUES ('existing')").Error)
+	for range 2 {
+		require.NoError(t, migrationAddMCPClientDiscoveredToolDetailsColumn(context.Background(), db, testMigrationLogger))
+	}
+	require.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, "discovered_tool_details_json"))
+	var count int64
+	require.NoError(t, db.Table("config_mcp_clients").Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+}
+
+// TestMigrationAddMCPClientDiscoveredToolDetailsColumnBoundsLockWait pins that on postgres the migration
+// gives up on a held config_mcp_clients lock (lock_not_available, which the startup retry handles)
+// instead of queueing every later MCP client query behind it.
+func TestMigrationAddMCPClientDiscoveredToolDetailsColumnBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE config_mcp_clients (id SERIAL PRIMARY KEY, client_id VARCHAR(255) NOT NULL UNIQUE)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+	_, err = reader.ExecContext(ctx, "SELECT * FROM config_mcp_clients")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddMCPClientDiscoveredToolDetailsColumn(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+// TestA2ARawCaptureSettingMigration defaults existing deployments to capture disabled.
+func TestA2ARawCaptureSettingMigration(t *testing.T) {
+	db := setupTestDB(t)
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_client (id) VALUES (1)").Error)
+	for range 2 {
+		require.NoError(t, migrationAddA2ARawCaptureSetting(context.Background(), db, testMigrationLogger))
+	}
+	require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, "A2AStoreRawRequestResponse"))
+	var enabled bool
+	require.NoError(t, db.Table("config_client").Select("a2a_store_raw_request_response").Where("id = 1").Scan(&enabled).Error)
+	require.False(t, enabled)
+}
+
+// TestMigrationAddMCPClientOpenAPIColumns_RollbackRefuses: the openapi columns
+// hold the only stored copy of a client's spec and its encrypted credentials,
+// so both rollbacks refuse rather than drop them and report success.
+func TestMigrationAddMCPClientOpenAPIColumns_RollbackRefuses(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec(`CREATE TABLE config_mcp_clients (id INTEGER PRIMARY KEY AUTOINCREMENT, client_id VARCHAR(255) NOT NULL UNIQUE)`).Error)
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	ctx := context.Background()
+	require.NoError(t, migrationAddMCPClientOpenAPISpecColumn(ctx, db, testMigrationLogger))
+	require.NoError(t, migrationAddMCPClientOpenAPIConfigJSONColumn(ctx, db, testMigrationLogger))
+
+	for column, rollback := range map[string]func(*gorm.DB) error{
+		"openapi_spec":        rollbackMCPClientOpenAPISpecColumn,
+		"openapi_config_json": rollbackMCPClientOpenAPIConfigJSONColumn,
+	} {
+		err := rollback(db)
+		require.Error(t, err, "rollback of %s must refuse", column)
+		assert.Contains(t, err.Error(), "non-rollbackable")
+		assert.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, column), "a refused rollback must leave %s intact", column)
+	}
+}
+
+// TestMigrationAddMCPClientOpenAPIColumns_Idempotent runs both openapi column
+// migrations against a config_mcp_clients table created without them and again
+// once they exist: both passes succeed, both columns are present, and existing
+// rows are untouched.
+func TestMigrationAddMCPClientOpenAPIColumns_Idempotent(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec(`
+		CREATE TABLE config_mcp_clients (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			client_id VARCHAR(255) NOT NULL UNIQUE,
+			name VARCHAR(255) NOT NULL UNIQUE,
+			connection_type VARCHAR(20) NOT NULL,
+			tools_to_execute_json TEXT,
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL,
+			encryption_status VARCHAR(20) DEFAULT 'plain_text'
+		)`).Error)
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	now := time.Now()
+	require.NoError(t, db.Exec(`INSERT INTO config_mcp_clients (client_id, name, connection_type, tools_to_execute_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)`, "pre-existing", "pre_existing", "http", `["*"]`, now, now).Error)
+
+	ctx := context.Background()
+	for pass := 1; pass <= 2; pass++ {
+		require.NoError(t, migrationAddMCPClientOpenAPISpecColumn(ctx, db, testMigrationLogger), "spec column pass %d", pass)
+		require.NoError(t, migrationAddMCPClientOpenAPIConfigJSONColumn(ctx, db, testMigrationLogger), "config json column pass %d", pass)
+	}
+	assert.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, "openapi_spec"))
+	assert.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, "openapi_config_json"))
+
+	var row struct {
+		Name              string
+		OpenAPISpec       *string
+		OpenAPIConfigJSON *string
+	}
+	require.NoError(t, db.Table("config_mcp_clients").Select("name, openapi_spec, openapi_config_json").Where("client_id = ?", "pre-existing").Scan(&row).Error)
+	assert.Equal(t, "pre_existing", row.Name)
+	assert.True(t, row.OpenAPISpec == nil || *row.OpenAPISpec == "")
+	assert.Nil(t, row.OpenAPIConfigJSON)
+}
+
+// TestMigrationSkillsExternalClientURL copies the current MCP client URL without overwriting explicit skills configuration.
+func TestMigrationSkillsExternalClientURL(t *testing.T) {
+	t.Setenv("BIFROST_URL", "https://bifrost.example.com")
+	for _, legacy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("legacy=%v", legacy), func(t *testing.T) {
+			db := setupTestDB(t)
+			ctx := context.Background()
+			require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+			require.NoError(t, migrationAddSkillsExternalClientURLColumn(ctx, db, testMigrationLogger))
+			require.True(t, db.Migrator().HasColumn("config_client", "skills_external_client_url"))
+			if legacy {
+				require.NoError(t, db.Exec("ALTER TABLE config_client ADD COLUMN mcp_external_client_url VARCHAR(512)").Error)
+				require.NoError(t, db.Exec("INSERT INTO config_client (id, mcp_external_client_url, skills_external_client_url) VALUES (1, ?, NULL), (2, ?, ?), (3, '', NULL)", "env.BIFROST_URL", "https://mcp.example", "https://skills.example").Error)
+			} else {
+				require.NoError(t, db.Exec("INSERT INTO config_client (id) VALUES (1)").Error)
+			}
+			require.NoError(t, migrationAddSkillsExternalClientURLColumn(ctx, db, testMigrationLogger))
+			require.NoError(t, migrationBackfillSkillsExternalClientURL(ctx, db, testMigrationLogger))
+			require.NoError(t, migrationBackfillSkillsExternalClientURL(ctx, db, testMigrationLogger))
+			var rows []struct {
+				ID                      int
+				SkillsExternalClientURL string
+			}
+			require.NoError(t, db.Table("config_client").Order("id").Find(&rows).Error)
+			if legacy {
+				require.Equal(t, "env.BIFROST_URL", rows[0].SkillsExternalClientURL)
+				require.Equal(t, "https://skills.example", rows[1].SkillsExternalClientURL)
+				require.Empty(t, rows[2].SkillsExternalClientURL)
+				var mcpURL string
+				require.NoError(t, db.Table("config_client").Select("mcp_external_client_url").Where("id = 1").Scan(&mcpURL).Error)
+				require.Equal(t, "env.BIFROST_URL", mcpURL)
+			} else {
+				require.Empty(t, rows[0].SkillsExternalClientURL)
+			}
+		})
+	}
+}
+
+// TestMigrationSkillsURLSkipsPrivateComponents preserves MCP credentials without publishing them as marketplace URLs.
+func TestMigrationSkillsURLSkipsPrivateComponents(t *testing.T) {
+	t.Setenv("BIFROST_UNSAFE_MCP_URL", "https://user:password@example.com")
+	db := setupTestDB(t)
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY, mcp_external_client_url TEXT, skills_external_client_url TEXT)").Error)
+	for i, value := range []string{"https://user:password@example.com", "https://example.com?token=private", "https://example.com?", "env.BIFROST_UNSAFE_MCP_URL", "https://safe.example/path"} {
+		require.NoError(t, db.Exec("INSERT INTO config_client (id, mcp_external_client_url) VALUES (?, ?)", i+1, value).Error)
+	}
+	require.NoError(t, migrationBackfillSkillsExternalClientURL(context.Background(), db, testMigrationLogger))
+	var rows []struct {
+		ID                      int
+		SkillsExternalClientURL string
+	}
+	require.NoError(t, db.Table("config_client").Order("id").Find(&rows).Error)
+	for _, row := range rows[:4] {
+		require.Empty(t, row.SkillsExternalClientURL)
+	}
+	require.Equal(t, "https://safe.example/path", rows[4].SkillsExternalClientURL)
+}
+
+// TestMigrationAddAgentDestinationPolicyColumns preserves registrations when upgrading the old table.
+func TestMigrationAddAgentDestinationPolicyColumns(t *testing.T) {
+	db := setupTestDB(t)
+	require.NoError(t, db.Exec("CREATE TABLE config_agent_registrations (name TEXT PRIMARY KEY, agent_card_url TEXT NOT NULL)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_agent_registrations (name, agent_card_url) VALUES (?, ?)", "existing", "https://cards.example.com").Error)
+	require.NoError(t, migrationAddAgentDestinationPolicyColumns(context.Background(), db, testMigrationLogger))
+	require.True(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "credential_origins"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "require_public_target"))
+	var row struct {
+		Name                string
+		RequirePublicTarget bool
+	}
+	require.NoError(t, db.Table("config_agent_registrations").Select("name, require_public_target").First(&row).Error)
+	require.Equal(t, "existing", row.Name)
+	require.False(t, row.RequirePublicTarget)
+	require.NoError(t, migrationAddAgentDestinationPolicyColumns(context.Background(), db, testMigrationLogger))
+}
+
+// TestDropAgentRegistrationOptions preserves registrations and protocol tenants during upgrade.
+func TestDropAgentRegistrationOptions(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableAgentRegistration{}, &tables.TableAgentPushConfig{}))
+	require.NoError(t, db.Exec("ALTER TABLE config_agent_registrations ADD COLUMN tenant TEXT").Error)
+	require.NoError(t, db.Exec("ALTER TABLE config_agent_registrations ADD COLUMN extension_uris TEXT").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_agent_registrations (name, agent_card_url, tenant, extension_uris, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", "fixture", "https://example.com/card", "unused", "[]", time.Now(), time.Now()).Error)
+	require.NoError(t, migrationDropAgentRegistrationOptions(ctx, db, testMigrationLogger))
+	require.False(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "tenant"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "extension_uris"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableAgentPushConfig{}, "tenant"))
+	var row tables.TableAgentRegistration
+	require.NoError(t, db.First(&row, "name = ?", "fixture").Error)
+	require.Equal(t, "https://example.com/card", row.AgentCardURL)
+	require.NoError(t, migrationDropAgentRegistrationOptions(ctx, db, testMigrationLogger))
+}
+
+// TestDropAgentRegistrationOptionsWithoutLegacyColumns covers direct upgrades and fresh installs.
+func TestDropAgentRegistrationOptionsWithoutLegacyColumns(t *testing.T) {
+	db := setupTestDB(t)
+	require.NoError(t, db.AutoMigrate(&tables.TableAgentRegistration{}))
+	require.NoError(t, db.Create(&tables.TableAgentRegistration{Name: "existing", AgentCardURL: "https://example.com/card"}).Error)
+	require.NoError(t, migrationDropAgentRegistrationOptions(context.Background(), db, testMigrationLogger))
+	require.False(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "tenant"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "extension_uris"))
+	var count int64
+	require.NoError(t, db.Model(&tables.TableAgentRegistration{}).Count(&count).Error)
+	require.EqualValues(t, 1, count)
+}
+
+// TestMigrationAddPassthroughJSONColumn_NonRollbackable pins that rolling the passthrough
+// column back is refused. passthrough_json is the only home for a provider's passthrough
+// allowlist, and a provider without one forwards every route, so the rollback must fail
+// loudly and leave the column and its policies in place.
+func TestMigrationAddPassthroughJSONColumn_NonRollbackable(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, db.AutoMigrate(&tables.TableProvider{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableProvider{}, "passthrough_json"))
+	require.NoError(t, migrationAddPassthroughJSONColumn(ctx, db, testMigrationLogger))
+	require.True(t, db.Migrator().HasColumn(&tables.TableProvider{}, "passthrough_json"))
+
+	policy := &schemas.PassthroughPolicy{AllowedRoutes: []schemas.PassthroughRouteRule{{Methods: []string{"POST"}, Path: "/v1/chat/completions"}}}
+	require.NoError(t, db.Create(&tables.TableProvider{Name: "openai", Passthrough: policy}).Error)
+
+	err := rollbackPassthroughJSONColumn(db)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	assert.True(t, db.Migrator().HasColumn(&tables.TableProvider{}, "passthrough_json"), "a refused rollback must leave the column intact")
+
+	var got tables.TableProvider
+	require.NoError(t, db.Where("name = ?", "openai").First(&got).Error)
+	assert.Equal(t, policy, got.Passthrough)
+}
+
+func TestMigrationAddMCPClientExposeListsColumns_RollbackRefuses(t *testing.T) {
+	m := mcpClientExposeListsColumnsMigration(context.Background(), "add_mcp_client_expose_lists_columns", testMigrationLogger)
+	err := m.Rollback(nil)
+	require.Error(t, err, "dropping the allow-lists would serve everything they restrict")
+	require.Contains(t, err.Error(), "non-rollbackable")
+}
+
+func TestMigrationAddVoiceLivePricingColumns(t *testing.T) {
+	s := setupRDBTestStore(t)
+	db := s.DB()
+	ctx := context.Background()
+
+	// A pre-upgrade pricing table: no Voice Live columns.
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS governance_model_pricing (
+		id TEXT PRIMARY KEY, model TEXT, provider TEXT, mode TEXT,
+		input_cost_per_token REAL
+	)`).Error)
+	for _, column := range voiceLivePricingColumns {
+		require.False(t, db.Migrator().HasColumn("governance_model_pricing", column), "column %s should not exist yet", column)
+	}
+
+	require.NoError(t, migrationAddVoiceLivePricingColumns(ctx, db, testMigrationLogger))
+	for _, column := range voiceLivePricingColumns {
+		require.True(t, db.Migrator().HasColumn("governance_model_pricing", column), "column %s missing after migration", column)
+	}
+
+	// Rolling deploys re-run migrations; a second pass must be a no-op.
+	require.NoError(t, migrationAddVoiceLivePricingColumns(ctx, db, testMigrationLogger))
+}
+
+// TestMigrationAddVoiceLivePricingColumns_RollbackRefuses pins the down path: the columns hold
+// operator-set Voice Live rates, so a rollback must refuse instead of dropping them, leaving the
+// schema intact (the same contract as add_video_token_pricing_column).
+func TestMigrationAddVoiceLivePricingColumns_RollbackRefuses(t *testing.T) {
+	s := setupRDBTestStore(t)
+	db := s.DB()
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableModelPricing{}))
+	require.NoError(t, migrationAddVoiceLivePricingColumns(ctx, db, testMigrationLogger))
+
+	err := rollbackVoiceLivePricingColumns(ctx, db, testMigrationLogger)
+	require.Error(t, err, "rollback must refuse: dropping the columns deletes stored Voice Live rates")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	for _, column := range voiceLivePricingColumns {
+		assert.True(t, db.Migrator().HasColumn("governance_model_pricing", column), "a refused rollback must leave column %s intact", column)
+	}
+}
+
+// TestMigrationAddVoiceLivePricingColumns_RunsOnContext pins that the migrator itself runs on ctx (its
+// migration-record insert carries the caller's ctx, not only the column adds) and that the outer
+// error keeps its cause wrapped.
+func TestMigrationAddVoiceLivePricingColumns_RunsOnContext(t *testing.T) {
+	type probeKey struct{}
+	ctx := context.WithValue(context.Background(), probeKey{}, "boot")
+
+	db := setupRDBTestStore(t).DB()
+	require.NoError(t, db.AutoMigrate(&tables.TableModelPricing{}))
+	var recordCtx any
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:record_ctx", func(tx *gorm.DB) {
+		if tx.Statement.Table == "migrations" {
+			recordCtx = tx.Statement.Context.Value(probeKey{})
+		}
+	}))
+	require.NoError(t, migrationAddVoiceLivePricingColumns(ctx, db, testMigrationLogger))
+	assert.Equal(t, "boot", recordCtx, "the migration record must be written on the caller's ctx")
+
+	failing := setupRDBTestStore(t).DB()
+	errProbe := errors.New("probe failure")
+	require.NoError(t, failing.Callback().Raw().Before("gorm:raw").Register("test:fail_exec", func(tx *gorm.DB) {
+		tx.AddError(errProbe)
+	}))
+	require.ErrorIs(t, migrationAddVoiceLivePricingColumns(ctx, failing, testMigrationLogger), errProbe)
+}
+
+// TestMigrationAddAnthropicWorkloadIdentityColumn pins the upgrade path of
+// add_anthropic_workload_identity_column: a config_keys table from before the release gains the
+// column, a replay is a no-op, and a rollback refuses so stored federation configs survive.
+func TestMigrationAddAnthropicWorkloadIdentityColumn(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+	const column = "anthropic_workload_identity_json"
+
+	require.NoError(t, db.AutoMigrate(&tables.TableKey{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableKey{}, column))
+	require.False(t, db.Migrator().HasColumn(&tables.TableKey{}, column), "precondition: the column must be absent")
+
+	require.NoError(t, migrationAddAnthropicWorkloadIdentityColumn(ctx, db, testMigrationLogger))
+	assert.True(t, db.Migrator().HasColumn(&tables.TableKey{}, column))
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_anthropic_workload_identity_column").Error)
+	require.NoError(t, migrationAddAnthropicWorkloadIdentityColumn(ctx, db, testMigrationLogger), "a replay with the column present must not fail")
+
+	seed := tables.TableKey{
+		Name: "anthropic-wif", ProviderID: 1, Provider: "anthropic", KeyID: "anthropic-wif-migration",
+		AnthropicKeyConfig: &schemas.AnthropicKeyConfig{WorkloadIdentity: &schemas.AnthropicWorkloadIdentityConfig{
+			FederationRuleID: *schemas.NewSecretVar("fdrl_01abc"),
+			OrganizationID:   *schemas.NewSecretVar("org-uuid"),
+			ServiceAccountID: *schemas.NewSecretVar("svac_01def"),
+			IdentitySource:   &schemas.IdentitySource{Type: schemas.IdentitySourceFile, Path: schemas.NewSecretVar("/var/run/secrets/anthropic/token")},
+		}},
+	}
+	require.NoError(t, db.Create(&seed).Error)
+
+	err := rollbackAnthropicWorkloadIdentityColumn(db)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	assert.True(t, db.Migrator().HasColumn(&tables.TableKey{}, column), "a refused rollback must leave the column intact")
+	var found tables.TableKey
+	require.NoError(t, db.Where("key_id = ?", seed.KeyID).First(&found).Error)
+	require.True(t, found.AnthropicKeyConfig.HasWorkloadIdentity(), "the stored federation config must survive the refused rollback")
+	assert.Equal(t, "svac_01def", found.AnthropicKeyConfig.WorkloadIdentity.ServiceAccountID.GetValue())
+}
+
+func TestMigrationAddMCPClientClientCredentialsJSONColumn(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+	const column = "client_credentials_json"
+
+	require.NoError(t, db.AutoMigrate(&tables.TableMCPClient{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableMCPClient{}, column))
+	require.False(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, column), "precondition: the column must be absent")
+
+	require.NoError(t, migrationAddMCPClientClientCredentialsJSONColumn(ctx, db, testMigrationLogger))
+	assert.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, column))
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_mcp_client_client_credentials_json_column").Error)
+	require.NoError(t, migrationAddMCPClientClientCredentialsJSONColumn(ctx, db, testMigrationLogger), "a replay with the column present must not fail")
+}
+
+func TestMigrationAddMCPClientAWSSigV4JSONColumn(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+	const column = "aws_sigv4_json"
+
+	require.NoError(t, db.AutoMigrate(&tables.TableMCPClient{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableMCPClient{}, column))
+	require.False(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, column), "precondition: the column must be absent")
+
+	require.NoError(t, migrationAddMCPClientAWSSigV4JSONColumn(ctx, db, testMigrationLogger))
+	assert.True(t, db.Migrator().HasColumn(&tables.TableMCPClient{}, column))
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_mcp_client_aws_sigv4_json_column").Error)
+	require.NoError(t, migrationAddMCPClientAWSSigV4JSONColumn(ctx, db, testMigrationLogger), "a replay with the column present must not fail")
+}
+
+// Postgres silently truncates identifiers past 63 bytes, so a longer column is
+// created under a different name than GORM reads and writes.
+func TestTableModelPricing_ColumnNamesFitPostgresLimit(t *testing.T) {
+	typ := reflect.TypeOf(tables.TableModelPricing{})
+	for i := 0; i < typ.NumField(); i++ {
+		for _, part := range strings.Split(typ.Field(i).Tag.Get("gorm"), ";") {
+			if col, ok := strings.CutPrefix(part, "column:"); ok && len(col) > 63 {
+				t.Errorf("%s: column %q is %d bytes, Postgres limit is 63", typ.Field(i).Name, col, len(col))
+			}
+		}
+	}
+}
+
+// An upgraded install has no governance_datasheet_overrides; the migration
+// creates it, and running it again is a no-op.
+func TestMigrationAddDatasheetOverridesTable(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+
+	require.NoError(t, migrationAddDatasheetOverridesTable(ctx, db, testMigrationLogger))
+	require.True(t, db.Migrator().HasTable(&tables.TableDatasheetOverride{}))
+	require.True(t, db.Migrator().HasIndex(&tables.TableDatasheetOverride{}, "idx_datasheet_override_target"))
+	require.NoError(t, migrationAddDatasheetOverridesTable(ctx, db, testMigrationLogger))
+}
+
+// TestMigrationAddBudgetBusinessUnitIDColumn pins the owner column a business unit's budgets name
+// it from: added where it is missing, left alone where it is there, and never tied to a business
+// unit row by a constraint, since the config loader may write the budget first. The column's index
+// is its own migration (TestMigrationAddBudgetBusinessUnitIDIndex).
+func TestMigrationAddBudgetBusinessUnitIDColumn(t *testing.T) {
+	ctx := context.Background()
+	db := setupCalendarAlignedPreMigrationDB(t)
+	mig := db.Migrator()
+	require.NoError(t, mig.AutoMigrate(&tables.TableBudget{}))
+	require.NoError(t, mig.DropColumn(&tables.TableBudget{}, "BusinessUnitID"))
+	require.False(t, mig.HasColumn(&tables.TableBudget{}, "business_unit_id"))
+
+	require.NoError(t, migrationAddBudgetBusinessUnitIDColumn(ctx, db, testMigrationLogger))
+	assert.True(t, mig.HasColumn(&tables.TableBudget{}, "business_unit_id"))
+	assert.False(t, mig.HasConstraint(&tables.TableBudget{}, "fk_governance_budgets_business_unit"), "no constraint ties the owner column to a business unit row")
+
+	// A budget naming a unit that this store has no row for is accepted: the owner lives elsewhere.
+	buID := "bu-elsewhere"
+	require.NoError(t, db.Create(&tables.TableBudget{ID: "bud-bu", MaxLimit: 10, ResetDuration: "1M", BusinessUnitID: &buID}).Error)
+
+	require.NoError(t, migrationAddBudgetBusinessUnitIDColumn(ctx, db, testMigrationLogger), "running again is a no-op")
+}
+
+// TestMigrationAddModelRoutersTable pins that the migration creates the
+// model_routers table and is safe to run again.
+func TestMigrationAddModelRoutersTable(t *testing.T) {
+	db := setupComplexityExemplarMigrationDB(t)
+	require.NoError(t, migrationAddModelRoutersTable(context.Background(), db, testMigrationLogger))
+	require.NoError(t, migrationAddModelRoutersTable(context.Background(), db, testMigrationLogger), "it runs once")
+	require.True(t, db.Migrator().HasTable(&tables.TableModelRouter{}))
+}
+
+// setupContentLoggingColumnsTestDB creates an in-memory SQLite database holding every table that
+// carries a disable_content_logging column, each in its shape before the column existed. Built by
+// hand because GORM's SQLite DropColumn reports success without dropping anything.
+func setupContentLoggingColumnsTestDB(t *testing.T) *gorm.DB {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	require.NoError(t, db.Exec(`
+		CREATE TABLE governance_teams (
+			id VARCHAR(255) PRIMARY KEY,
+			name VARCHAR(255) NOT NULL,
+			config_hash VARCHAR(255),
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL
+		)
+	`).Error, "Failed to create governance_teams table")
+	require.NoError(t, db.Exec(`
+		CREATE TABLE config_keys (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name VARCHAR(255) NOT NULL,
+			provider_id INTEGER NOT NULL,
+			key_id VARCHAR(255) NOT NULL,
+			value TEXT NOT NULL,
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL
+		)
+	`).Error, "Failed to create config_keys table")
+	return db
+}
+
+// TestMigrationAddTeamDisableContentLoggingColumn pins the team's tri-state column the way the
+// virtual key's is pinned: the migration adds it and is idempotent, NULL survives a round trip as
+// inherit, and the config hash moves only when the team actually says something.
+func TestMigrationAddTeamDisableContentLoggingColumn(t *testing.T) {
+	db := setupContentLoggingColumnsTestDB(t)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.False(t, mg.HasColumn(&tables.TableTeam{}, "disable_content_logging"),
+		"disable_content_logging column must not exist before migration")
+	require.NoError(t, migrationAddDisableContentLoggingColumns(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableTeam{}, "disable_content_logging"))
+
+	require.NoError(t, db.AutoMigrate(&tables.TableTeam{}))
+	inherit := tables.TableTeam{ID: "team-dcl-inherit", Name: "team-dcl-inherit"}
+	off := tables.TableTeam{ID: "team-dcl-off", Name: "team-dcl-off", DisableContentLogging: new(true)}
+	on := tables.TableTeam{ID: "team-dcl-on", Name: "team-dcl-on", DisableContentLogging: new(false)}
+	for _, team := range []*tables.TableTeam{&inherit, &off, &on} {
+		hash, err := GenerateTeamHash(*team)
+		require.NoError(t, err)
+		team.ConfigHash = hash
+		require.NoError(t, db.Create(team).Error)
+	}
+	read := func(id string) tables.TableTeam {
+		var stored tables.TableTeam
+		require.NoError(t, db.First(&stored, "id = ?", id).Error)
+		return stored
+	}
+	assert.Nil(t, read(inherit.ID).DisableContentLogging, "a team that never said anything must read back as inherit, not false")
+	storedOff := read(off.ID)
+	require.NotNil(t, storedOff.DisableContentLogging)
+	assert.True(t, *storedOff.DisableContentLogging)
+	storedOn := read(on.ID)
+	require.NotNil(t, storedOn.DisableContentLogging)
+	assert.False(t, *storedOn.DisableContentLogging, "an explicit false is a decision, not an absence")
+
+	same := tables.TableTeam{ID: inherit.ID, Name: inherit.Name}
+	hashWith := func(decision *bool) string {
+		same.DisableContentLogging = decision
+		hash, err := GenerateTeamHash(same)
+		require.NoError(t, err)
+		return hash
+	}
+	inheritHash, offHash, onHash := hashWith(nil), hashWith(new(true)), hashWith(new(false))
+	assert.Equal(t, inheritHash, inherit.ConfigHash, "inherit must hash exactly like a team from before the column existed")
+	assert.NotEqual(t, inheritHash, offHash, "forcing content off must change the hash")
+	assert.NotEqual(t, inheritHash, onHash, "forcing content on must change the hash")
+	assert.NotEqual(t, offHash, onHash, "off and on must not collide")
+}
+
+// TestMigrationAddDisableContentLoggingColumns_NonRollbackable pins that rolling the columns back is
+// refused rather than performed. Each column is the only home for its layer's content-logging
+// decision, and a nil reads as "inherit": dropping one would not merely lose data, it would silently
+// start logging content for every row that had turned it off.
+func TestMigrationAddDisableContentLoggingColumns_NonRollbackable(t *testing.T) {
+	db := setupContentLoggingColumnsTestDB(t)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.NoError(t, migrationAddDisableContentLoggingColumns(ctx, db, testMigrationLogger))
+	require.True(t, mg.HasColumn(&tables.TableVirtualKey{}, "disable_content_logging"))
+	require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}))
+
+	// A key that turned content off is exactly the state a rollback would strand.
+	seed := tables.TableVirtualKey{ID: "vk-dcl-rollback", Name: "vk-dcl-rollback", Value: *schemas.NewSecretVar("sk-bf-vk-dcl-rollback"), DisableContentLogging: new(true)}
+	require.NoError(t, db.Create(&seed).Error)
+
+	err := rollbackDisableContentLoggingColumns(ctx, db, testMigrationLogger)
+	require.Error(t, err, "rolling the columns back must be refused")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+
+	for _, table := range disableContentLoggingTables {
+		assert.True(t, mg.HasColumn(table, "disable_content_logging"), "a refused rollback must leave %T's column in place", table)
+	}
+
+	var got tables.TableVirtualKey
+	require.NoError(t, db.First(&got, "id = ?", seed.ID).Error)
+	require.NotNil(t, got.DisableContentLogging)
+	assert.True(t, *got.DisableContentLogging, "the surviving decision must be untouched")
+}
+
+// TestMigrationAddDisableContentLoggingColumns_BoundsLockWait pins that the column step fails fast on
+// a held table lock on postgres instead of queueing every query on that table behind its ALTER. The
+// lock sits on the second table, so the bound has to cover the whole loop, not just its first ALTER.
+func TestMigrationAddDisableContentLoggingColumns_BoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE governance_virtual_keys (id VARCHAR(255) PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("CREATE TABLE governance_teams (id VARCHAR(255) PRIMARY KEY)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+	_, err = reader.ExecContext(ctx, "SELECT * FROM governance_teams")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddDisableContentLoggingColumns(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+// TestMigrationAddDisableContentLoggingColumns_AfterVirtualKeyStep pins why the combined step has an
+// ID of its own: a database that already ran the shipped add_virtual_key_disable_content_logging_column
+// step, and so has the virtual key's column, still runs this step and gains every other column.
+func TestMigrationAddDisableContentLoggingColumns_AfterVirtualKeyStep(t *testing.T) {
+	db := setupContentLoggingColumnsTestDB(t)
+	ctx := context.Background()
+	mg := db.Migrator()
+	require.NoError(t, db.Exec(`ALTER TABLE governance_virtual_keys ADD COLUMN disable_content_logging BOOLEAN`).Error)
+	require.NoError(t, db.Exec("INSERT INTO migrations (id) VALUES (?)", "add_virtual_key_disable_content_logging_column").Error)
+
+	require.NoError(t, migrationAddDisableContentLoggingColumns(ctx, db, testMigrationLogger))
+	for _, table := range disableContentLoggingTables {
+		assert.True(t, mg.HasColumn(table, "disable_content_logging"), "every content-logging column must exist after the step")
+	}
+}
+
+// TestMigrationAddKeyDisableContentLoggingColumn_AfterCombinedStep pins why the provider key's column
+// has a migration ID of its own: a database that already recorded add_disable_content_logging_columns
+// skips that step's body, so a table added to it later would never gain its column there. Running
+// every content-logging step in registry order must still leave config_keys with the column.
+func TestMigrationAddKeyDisableContentLoggingColumn_AfterCombinedStep(t *testing.T) {
+	db := setupContentLoggingColumnsTestDB(t)
+	ctx := context.Background()
+	mg := db.Migrator()
+	require.NoError(t, db.Exec(`ALTER TABLE governance_virtual_keys ADD COLUMN disable_content_logging BOOLEAN`).Error)
+	require.NoError(t, db.Exec(`ALTER TABLE governance_teams ADD COLUMN disable_content_logging BOOLEAN`).Error)
+	for _, id := range []string{"add_virtual_key_disable_content_logging_column", "add_disable_content_logging_columns"} {
+		require.NoError(t, db.Exec("INSERT INTO migrations (id) VALUES (?)", id).Error)
+	}
+	require.False(t, mg.HasColumn(&tables.TableKey{}, "disable_content_logging"))
+
+	ran := 0
+	for _, step := range configstoreMigrationSteps {
+		for _, id := range step.IDs {
+			// The client-config column (add_disable_content_logging_column) is not a layer column.
+			if strings.Contains(id, "disable_content_logging") && id != "add_disable_content_logging_column" {
+				require.NoError(t, step.run(ctx, db, testMigrationLogger), "step %s", id)
+				ran++
+				break
+			}
+		}
+	}
+	require.NotZero(t, ran)
+	assert.True(t, mg.HasColumn(&tables.TableKey{}, "disable_content_logging"), "config_keys must gain the column on a database that already ran the combined step")
+}
+
+// TestMigrationAddOllamaSGLConfigColumns_BackfillBeforeLaterKeyColumns pins that the ollama/sgl URL
+// backfill inserts only the columns that existed when it ran. On an upgrade that still needs this
+// step, config_keys lacks every column a later step adds (disable_content_logging,
+// vertex_aws_workload_identity_json, ...), so a full-struct insert would name them and fail the boot.
+func TestMigrationAddOllamaSGLConfigColumns_BackfillBeforeLaterKeyColumns(t *testing.T) {
+	for _, laterColumn := range []string{"disable_content_logging", "vertex_aws_workload_identity_json"} {
+		t.Run(laterColumn, func(t *testing.T) {
+			db, err := gorm.Open(sqlite.Open(t.TempDir()+"/ollama.db"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+			require.NoError(t, err)
+			require.NoError(t, db.AutoMigrate(&tables.TableProvider{}, &tables.TableKey{}))
+			require.NoError(t, db.Exec("ALTER TABLE config_keys DROP COLUMN "+laterColumn).Error)
+			require.NoError(t, db.Create(&tables.TableProvider{Name: "ollama"}).Error)
+			require.NoError(t, db.Exec(`UPDATE config_providers SET network_config_json = ? WHERE name = 'ollama'`, `{"base_url":"http://127.0.0.1:11434"}`).Error)
+
+			require.NoError(t, migrationAddOllamaSGLConfigColumns(context.Background(), db, testMigrationLogger))
+
+			var row struct {
+				ModelsJSON string
+				Weight     *float64
+				Enabled    *bool
+				OllamaURL  string `gorm:"column:ollama_url"`
+				ConfigHash string
+				KeyID      string
+			}
+			require.NoError(t, db.Table("config_keys").Where("name = ?", "Default Ollama Key").Take(&row).Error, "the backfill must create the provider's key")
+			assert.Equal(t, `["*"]`, row.ModelsJSON)
+			require.NotNil(t, row.Weight)
+			assert.Equal(t, 1.0, *row.Weight)
+			require.NotNil(t, row.Enabled)
+			assert.True(t, *row.Enabled)
+			assert.NotEmpty(t, row.OllamaURL)
+			var key tables.TableKey
+			require.NoError(t, db.Where("name = ?", "Default Ollama Key").First(&key).Error)
+			require.NotNil(t, key.OllamaKeyConfig, "the provider's base_url must move onto the key")
+			assert.Equal(t, "http://127.0.0.1:11434", key.OllamaKeyConfig.URL.GetValue())
+			assert.NotEmpty(t, row.ConfigHash)
+			assert.NotEmpty(t, row.KeyID)
+		})
+	}
+}
+
+// TestMigrationAddKeyDisableContentLoggingColumn pins the provider key's tri-state column: the
+// key's own step adds it, and the key hash moves only when the key actually says something, so
+// config.json keys from before the field see no drift.
+func TestMigrationAddKeyDisableContentLoggingColumn(t *testing.T) {
+	db := setupContentLoggingColumnsTestDB(t)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.False(t, mg.HasColumn(&tables.TableKey{}, "disable_content_logging"))
+	require.NoError(t, migrationAddKeyDisableContentLoggingColumn(ctx, db, testMigrationLogger))
+	assert.True(t, mg.HasColumn(&tables.TableKey{}, "disable_content_logging"))
+	require.NoError(t, migrationAddKeyDisableContentLoggingColumn(ctx, db, testMigrationLogger), "re-running is a no-op")
+
+	err := rollbackKeyDisableContentLoggingColumn(ctx, db, testMigrationLogger)
+	require.Error(t, err, "rolling the column back must be refused")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	assert.True(t, mg.HasColumn(&tables.TableKey{}, "disable_content_logging"), "a refused rollback must leave the column in place")
+
+	hashWith := func(decision *bool) string {
+		hash, err := GenerateKeyHash(schemas.Key{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-k1"), DisableContentLogging: decision})
+		require.NoError(t, err)
+		return hash
+	}
+	// GenerateKeyHash for this key as it was before the field existed (dev at 14bdcd288f). A
+	// config.json key that inherits must keep exactly this hash, or every such key would look changed.
+	const hashBeforeTheField = "247515337962d71075e71701cd272888e3a5b7c34ede1d0f6a3fb435d36d3497"
+	inheritHash, offHash, onHash := hashWith(nil), hashWith(new(true)), hashWith(new(false))
+	assert.Equal(t, hashBeforeTheField, inheritHash, "inherit must hash exactly like a key from before the field existed")
+	assert.NotEqual(t, inheritHash, offHash, "forcing content off must change the hash")
+	assert.NotEqual(t, inheritHash, onHash, "forcing content on must change the hash")
+	assert.NotEqual(t, offHash, onHash, "off and on must not collide")
+}
+
+// TestUsageResetEpochMigrationLeavesUnknown proves legacy boundaries are not
+// promoted into evidence, including nonzero calendar-adoption boundaries.
+func TestUsageResetEpochMigrationLeavesUnknown(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableBudget{}, &tables.TableRateLimit{}))
+	boundary := time.Now().UTC().Truncate(time.Second)
+	budget := tables.TableBudget{ID: "legacy-budget", MaxLimit: 100, ResetDuration: "1h", CurrentUsage: 7, LastReset: boundary}
+	rate := tables.TableRateLimit{ID: "legacy-rate", TokenCurrentUsage: 9, RequestCurrentUsage: 3, TokenLastReset: boundary, RequestLastReset: boundary.Add(-time.Hour)}
+	require.NoError(t, db.Create(&budget).Error)
+	require.NoError(t, db.Create(&rate).Error)
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableBudget{}, "UsageResetEpoch"))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableRateLimit{}, "TokenUsageResetEpoch"))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableRateLimit{}, "RequestUsageResetEpoch"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableBudget{}, "UsageResetEpoch"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableRateLimit{}, "TokenUsageResetEpoch"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableRateLimit{}, "RequestUsageResetEpoch"))
+	require.NoError(t, migrationAddGovernanceUsageResetEpochs(ctx, db, testMigrationLogger))
+	require.True(t, db.Migrator().HasColumn(&tables.TableBudget{}, "UsageResetEpoch"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableRateLimit{}, "TokenUsageResetEpoch"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableRateLimit{}, "RequestUsageResetEpoch"))
+	require.NoError(t, migrationAddGovernanceUsageResetEpochs(ctx, db, testMigrationLogger))
+	require.NoError(t, db.First(&budget, "id = ?", budget.ID).Error)
+	require.NoError(t, db.First(&rate, "id = ?", rate.ID).Error)
+	require.Zero(t, budget.UsageResetEpoch)
+	require.Zero(t, rate.TokenUsageResetEpoch)
+	require.Zero(t, rate.RequestUsageResetEpoch)
+	require.Equal(t, 7.0, budget.CurrentUsage)
+	require.Equal(t, int64(9), rate.TokenCurrentUsage)
+	require.Equal(t, int64(3), rate.RequestCurrentUsage)
+	require.True(t, budget.LastReset.Equal(boundary))
+	require.True(t, rate.TokenLastReset.Equal(boundary))
+	require.True(t, rate.RequestLastReset.Equal(boundary.Add(-time.Hour)))
+}
+
+// TestMigrationWidenProviderJobIDColumns pins that a job id of any length fits the row key and
+// batch_id once they are TEXT, on postgres, the only store that enforced varchar lengths.
+func TestMigrationWidenProviderJobIDColumns(t *testing.T) {
+	db, err := gorm.Open(postgres.Open(postgresDSN), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Skip("postgres not available")
+	}
+	if sqlDB, err := db.DB(); err != nil || sqlDB.Ping() != nil {
+		t.Skip("postgres not available")
+	}
+	require.NoError(t, db.Exec("CREATE SCHEMA IF NOT EXISTS "+pgTestSchema).Error)
+	db.Exec("DROP TABLE IF EXISTS batch_jobs CASCADE")
+	t.Cleanup(func() { db.Exec("DROP TABLE IF EXISTS batch_jobs CASCADE") })
+	require.NoError(t, db.Exec(`CREATE TABLE batch_jobs (id VARCHAR(512) PRIMARY KEY, provider VARCHAR(255) NOT NULL, kind VARCHAR(50) NOT NULL DEFAULT 'batch', batch_id VARCHAR(255) NOT NULL)`).Error)
+	require.NoError(t, db.Exec(`CREATE UNIQUE INDEX idx_batch_jobs_identity_v2 ON batch_jobs (provider, kind, batch_id)`).Error)
+	db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`)
+	db.Exec(`DELETE FROM migrations WHERE id = 'widen_batch_jobs_id_and_batch_id'`)
+
+	long := strings.Repeat("j", 1500)
+	insert := `INSERT INTO batch_jobs (id, provider, kind, batch_id) VALUES (?, 'r', 'relay', ?)`
+	require.Error(t, db.Exec(insert, "relay-job:r:"+long, long).Error, "the varchar columns refuse it before the migration")
+	require.NoError(t, migrationWidenProviderJobIDColumns(context.Background(), db, testMigrationLogger))
+	require.NoError(t, db.Exec(insert, "relay-job:r:"+long, long).Error)
+	require.Error(t, db.Exec(insert, "relay-job:r:other", long).Error, "batch_id stays unique per provider and kind")
+	require.NoError(t, migrationWidenProviderJobIDColumns(context.Background(), db, testMigrationLogger), "running it again is a no-op")
+}
+
+func TestMigrationWidenProviderJobColumns(t *testing.T) {
+	db, err := gorm.Open(postgres.Open(postgresDSN), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Skip("postgres not available")
+	}
+	if sqlDB, err := db.DB(); err != nil || sqlDB.Ping() != nil {
+		t.Skip("postgres not available")
+	}
+	require.NoError(t, db.Exec("CREATE SCHEMA IF NOT EXISTS "+pgTestSchema).Error)
+	db.Exec("DROP TABLE IF EXISTS batch_jobs CASCADE")
+	t.Cleanup(func() { db.Exec("DROP TABLE IF EXISTS batch_jobs CASCADE") })
+	require.NoError(t, db.Exec(`CREATE TABLE batch_jobs (id VARCHAR(255) PRIMARY KEY, provider_status VARCHAR(50), endpoint VARCHAR(255))`).Error)
+	db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`)
+	db.Exec(`DELETE FROM migrations WHERE id = 'widen_batch_jobs_provider_status_and_endpoint'`)
+
+	long := strings.Repeat("x", 400)
+	insert := `INSERT INTO batch_jobs (id, provider_status, endpoint) VALUES ('a', ?, ?)`
+	require.Error(t, db.Exec(insert, long, long).Error, "the varchar columns refuse it before the migration")
+	require.NoError(t, migrationWidenProviderJobColumns(context.Background(), db, testMigrationLogger))
+	require.NoError(t, db.Exec(insert, long, long).Error)
+	require.NoError(t, migrationWidenProviderJobColumns(context.Background(), db, testMigrationLogger), "running it again is a no-op")
+}
+
+// The public-only marks are the only record of which catalog URLs were saved through the API.
+// Dropping the columns and adding them back would bring every mark back as false while the
+// URLs stayed, so an API-saved URL would then be fetched as if config.json had set it,
+// private addresses included. The rollback refuses and leaves the marks in place.
+func TestRollbackFrameworkConfigURLPublicOnlyColumnsKeepsTheMarks(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableFrameworkConfig{}))
+	saved := "https://catalog.example.com/pricing.json"
+	require.NoError(t, db.Create(&tables.TableFrameworkConfig{PricingURL: &saved, PricingURLPublicOnly: true}).Error)
+
+	err := rollbackFrameworkConfigURLPublicOnlyColumns(ctx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "non-rollbackable")
+
+	mg := db.Migrator()
+	for _, column := range []string{"pricing_url_public_only", "model_parameters_url_public_only", "mcp_library_url_public_only"} {
+		assert.True(t, mg.HasColumn(&tables.TableFrameworkConfig{}, column), "%s is kept", column)
+	}
+	store := &RDBConfigStore{logger: testMigrationLogger}
+	store.db.Store(db)
+	cfg, err := store.GetFrameworkConfig(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	assert.True(t, cfg.PricingURLPublicOnly, "the mark on the API-saved URL survives")
+}
+
+// TestRateLimitExcludeCachedReadTokensColumnUpgradesAPopulatedDatabase: on a database that already
+// holds a rate limit and has no exclude_cached_read_tokens column, the migration chain adds the
+// column, the existing row reads false with its limits and usage untouched, and running the chain
+// again changes nothing. The column's migration is found by an ID containing "cached_read".
+func TestRateLimitExcludeCachedReadTokensColumnUpgradesAPopulatedDatabase(t *testing.T) {
+	const column = "exclude_cached_read_tokens"
+	for _, ndb := range indexMigrationDBs(t) {
+		t.Run(ndb.name, func(t *testing.T) {
+			db := ndb.db
+			ctx := context.Background()
+			require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+			require.True(t, db.Migrator().HasColumn(&tables.TableRateLimit{}, column), "a fresh install has the column")
+
+			// The database as a build before the column left it: a populated row and no column.
+			seedPopulatedRateLimit(t, db)
+			require.NoError(t, db.Migrator().DropColumn(&tables.TableRateLimit{}, column))
+			require.NoError(t, db.Exec("DELETE FROM migrations WHERE id LIKE ?", "%cached_read%").Error)
+
+			for run := 1; run <= 2; run++ {
+				require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger), "run %d", run)
+				require.True(t, db.Migrator().HasColumn(&tables.TableRateLimit{}, column), "run %d", run)
+				var row struct {
+					Exclude           bool
+					TokenMaxLimit     int64
+					TokenCurrentUsage int64
+				}
+				require.NoError(t, db.Raw("SELECT "+column+" AS exclude, token_max_limit, token_current_usage FROM governance_rate_limits WHERE id = ?", "rl-populated").Scan(&row).Error)
+				assert.False(t, row.Exclude, "an existing limit keeps counting cached reads")
+				assert.Equal(t, int64(5000), row.TokenMaxLimit)
+				assert.Equal(t, int64(1234), row.TokenCurrentUsage)
+			}
+		})
+	}
+}
+
+// TestRateLimitExcludeCachedReadTokensRollbackKeepsReferencingProviderConfigs: on SQLite with
+// foreign keys on, as the store opens it, rolling back add_rate_limit_exclude_cached_read_tokens
+// while a virtual key provider config references a rate limit succeeds, drops the column, and
+// leaves the provider config and the rate limit it points at in place.
+func TestRateLimitExcludeCachedReadTokensRollbackKeepsReferencingProviderConfigs(t *testing.T) {
+	ctx := context.Background()
+	n := time.Now().UnixNano() + testDBCounter
+	testDBCounter++
+	dsn := fmt.Sprintf("file:cachedreadrollback_%d?mode=memory&cache=shared&_foreign_keys=on", n)
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+
+	seedPopulatedRateLimit(t, db)
+	rateLimitID := "rl-populated"
+	vk := tables.TableVirtualKey{ID: "vk-cached-read-rollback", Name: "vk-cached-read-rollback", Value: *schemas.NewSecretVar("sk-bf-vk-cached-read-rollback")}
+	require.NoError(t, db.Create(&vk).Error)
+	pc := tables.TableVirtualKeyProviderConfig{VirtualKeyID: vk.ID, Provider: "openai", RateLimitID: &rateLimitID}
+	require.NoError(t, db.Create(&pc).Error)
+
+	m := rateLimitExcludeCachedReadTokensMigration(ctx, testMigrationLogger)
+	require.NoError(t, migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{m}).RollbackMigration(m))
+
+	assert.False(t, db.Migrator().HasColumn(&tables.TableRateLimit{}, "exclude_cached_read_tokens"), "the rollback drops the column")
+	var got struct{ RateLimitID *string }
+	require.NoError(t, db.Raw("SELECT rate_limit_id FROM governance_virtual_key_provider_configs WHERE id = ?", pc.ID).Scan(&got).Error)
+	require.NotNil(t, got.RateLimitID, "the provider config row is kept")
+	assert.Equal(t, rateLimitID, *got.RateLimitID, "the provider config still points at its rate limit")
+	var limits int64
+	require.NoError(t, db.Table("governance_rate_limits").Where("id = ?", rateLimitID).Count(&limits).Error)
+	assert.Equal(t, int64(1), limits, "the rate limit is kept")
+}
+
+// TestRateLimitRowsSurviveRepeatedMigrations pins what an upgrade must keep for a rate limit that
+// already exists: its limits and usage read back unchanged after the migration chain runs again.
+func TestRateLimitRowsSurviveRepeatedMigrations(t *testing.T) {
+	for _, ndb := range indexMigrationDBs(t) {
+		t.Run(ndb.name, func(t *testing.T) {
+			db := ndb.db
+			ctx := context.Background()
+			require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+			seedPopulatedRateLimit(t, db)
+			require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+
+			var got tables.TableRateLimit
+			require.NoError(t, db.First(&got, "id = ?", "rl-populated").Error)
+			require.NotNil(t, got.TokenMaxLimit)
+			assert.Equal(t, int64(5000), *got.TokenMaxLimit)
+			assert.Equal(t, int64(1234), got.TokenCurrentUsage)
+			require.NotNil(t, got.RequestMaxLimit)
+			assert.Equal(t, int64(50), *got.RequestMaxLimit)
+		})
+	}
+}
+
+// seedPopulatedRateLimit writes one rate limit with limits and usage, naming only the columns every
+// schema version has.
+func seedPopulatedRateLimit(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	now := time.Now().UTC()
+	require.NoError(t, db.Exec(`INSERT INTO governance_rate_limits
+		(id, token_max_limit, token_reset_duration, token_current_usage, token_last_reset,
+		 request_max_limit, request_reset_duration, request_current_usage, request_last_reset, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"rl-populated", 5000, "1h", 1234, now, 50, "1h", 7, now, now, now).Error)
+}
+
+// agentPushSecretStorageMigrationID is the migration that adds the nullable
+// secret_storage column to config_agent_push_configs.
+const agentPushSecretStorageMigrationID = "add_agent_push_config_secret_storage_column"
+
+// agentPushPGSchema is the Postgres schema the agent push migration tests own,
+// so parallel tests that reset the package schema cannot interfere.
+const agentPushPGSchema = "configstore_agentpush_test"
+
+// agentPushMigrationDBs returns a file SQLite database and, when the local test
+// Postgres is reachable, a freshly reset agentPushPGSchema database.
+func agentPushMigrationDBs(t *testing.T) []namedDB {
+	t.Helper()
+	sqliteDB, err := gorm.Open(sqlite.Open(t.TempDir()+"/agentpush.db"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	dbs := []namedDB{{name: "sqlite", db: sqliteDB}}
+	dsn := strings.Replace(postgresDSN, "search_path="+pgTestSchema, "search_path="+agentPushPGSchema, 1)
+	pgDB, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		return dbs
+	}
+	sqlDB, err := pgDB.DB()
+	if err != nil || sqlDB.Ping() != nil {
+		return dbs
+	}
+	t.Cleanup(func() {
+		_ = pgDB.Exec("DROP SCHEMA IF EXISTS " + agentPushPGSchema + " CASCADE").Error
+		_ = sqlDB.Close()
+	})
+	require.NoError(t, pgDB.Exec("DROP SCHEMA IF EXISTS "+agentPushPGSchema+" CASCADE").Error)
+	require.NoError(t, pgDB.Exec("CREATE SCHEMA "+agentPushPGSchema).Error)
+	return append(dbs, namedDB{name: "postgres", db: pgDB})
+}
+
+// agentPushRowSnapshot is every persisted column of one push configuration row
+// that existed before secret_storage, read as raw text.
+type agentPushRowSnapshot struct {
+	ConfigID         string
+	Token            *string
+	AuthCredentials  *string
+	EncryptionStatus string
+	UpdatedAt        time.Time
+}
+
+// populateLegacyAgentPushTable creates the push configuration table as a
+// release without secret_storage had it and fills it with every legacy value
+// shape plus bulk rows, returning the snapshot of all rows.
+func populateLegacyAgentPushTable(t *testing.T, db *gorm.DB) []agentPushRowSnapshot {
+	t.Helper()
+	require.NoError(t, db.AutoMigrate(&tables.TableAgentRegistration{}, &tables.TableAgentPushConfig{}))
+	if db.Migrator().HasColumn(&tables.TableAgentPushConfig{}, "secret_storage") {
+		require.NoError(t, db.Exec("ALTER TABLE config_agent_push_configs DROP COLUMN secret_storage").Error)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	require.NoError(t, db.Exec("INSERT INTO config_agent_registrations (name, agent_card_url, created_at, updated_at) VALUES (?, ?, ?, ?)", "fixture", "https://example.com/card", now, now).Error)
+	shapes := []struct {
+		configID    string
+		token       any
+		credentials any
+		encryption  string
+	}{
+		{"env", "env.GATEWAY_SECRET", "env.GATEWAY_SECRET", "plain_text"},
+		{"vault-shared", "vault.bifrost/config_agent_push_configs/fixture/token", "vault.bifrost/config_agent_push_configs/fixture/auth_credentials", "plain_text"},
+		{"vault-outside", "vault.other/secret", nil, "plain_text"},
+		{"ciphertext", "Y2lwaGVydGV4dA==", "Y2lwaGVydGV4dA==", "encrypted"},
+		{"literal", "plain-token", `"quoted"`, "plain_text"},
+		{"case", "ENV.NOT_A_REFERENCE", "Vault.not-a-reference", "plain_text"},
+		{"empty", "", "", "plain_text"},
+		{"null", nil, nil, "plain_text"},
+	}
+	insert := "INSERT INTO config_agent_push_configs (agent_name, task_id, config_id, url, token, auth_credentials, ingress_token_hash, encryption_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+	for _, shape := range shapes {
+		require.NoError(t, db.Exec(insert, "fixture", "task", shape.configID, "https://client.example/callback", shape.token, shape.credentials, "hash-"+shape.configID, shape.encryption, now, now).Error)
+	}
+	for i := range 500 {
+		id := fmt.Sprintf("bulk-%04d", i)
+		require.NoError(t, db.Exec(insert, "fixture", "task", id, "https://client.example/callback", "token-"+id, "credentials-"+id, "hash-"+id, "plain_text", now, now).Error)
+	}
+	return readAgentPushRowSnapshots(t, db)
+}
+
+// readAgentPushRowSnapshots reads every push configuration row's pre-existing
+// columns as raw text, ordered by config ID.
+func readAgentPushRowSnapshots(t *testing.T, db *gorm.DB) []agentPushRowSnapshot {
+	t.Helper()
+	var rows []agentPushRowSnapshot
+	require.NoError(t, db.Raw("SELECT config_id, token, auth_credentials, encryption_status, updated_at FROM config_agent_push_configs ORDER BY config_id").Scan(&rows).Error)
+	return rows
+}
+
+// TestMigrationAddAgentPushConfigSecretStorageColumn pins the additive
+// migration on SQLite and Postgres with a populated table: it adds a nullable
+// secret_storage column, leaves every existing row's bytes, encryption status
+// and timestamps untouched (no backfill, no rewrite), leaves the new column
+// NULL on every row, and is safe on repeated startup, including a database
+// where the column already exists but the migration was never recorded.
+func TestMigrationAddAgentPushConfigSecretStorageColumn(t *testing.T) {
+	for _, backend := range agentPushMigrationDBs(t) {
+		t.Run(backend.name, func(t *testing.T) {
+			db := backend.db
+			ctx := context.Background()
+			before := populateLegacyAgentPushTable(t, db)
+			var relfileBefore int64
+			if backend.name == "postgres" {
+				require.NoError(t, db.Raw("SELECT relfilenode FROM pg_class WHERE oid = 'config_agent_push_configs'::regclass").Scan(&relfileBefore).Error)
+			}
+			step := configstoreMigrationSteps[migrationStepIndex(t, agentPushSecretStorageMigrationID)]
+			require.NoError(t, step.run(ctx, db, testMigrationLogger))
+			require.True(t, db.Migrator().HasColumn(&tables.TableAgentPushConfig{}, "secret_storage"), "secret_storage must exist after the migration")
+			require.Equal(t, before, readAgentPushRowSnapshots(t, db), "the migration must not rewrite any existing row")
+			var classified int64
+			require.NoError(t, db.Raw("SELECT COUNT(*) FROM config_agent_push_configs WHERE secret_storage IS NOT NULL").Scan(&classified).Error)
+			require.Zero(t, classified, "the migration must not backfill secret_storage; readers classify NULL rows")
+			if backend.name == "postgres" {
+				var relfileAfter int64
+				require.NoError(t, db.Raw("SELECT relfilenode FROM pg_class WHERE oid = 'config_agent_push_configs'::regclass").Scan(&relfileAfter).Error)
+				require.Equal(t, relfileBefore, relfileAfter, "adding a nullable column must not rewrite the table")
+				var nullable string
+				require.NoError(t, db.Raw("SELECT is_nullable FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'config_agent_push_configs' AND column_name = 'secret_storage'").Scan(&nullable).Error)
+				require.Equal(t, "YES", nullable)
+			}
+
+			// Repeated startup: the recorded migration is a no-op.
+			require.NoError(t, step.run(ctx, db, testMigrationLogger))
+			// A node that already has the column but no migration record.
+			require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", agentPushSecretStorageMigrationID).Error)
+			require.NoError(t, step.run(ctx, db, testMigrationLogger))
+			require.Equal(t, before, readAgentPushRowSnapshots(t, db))
+			var applied int64
+			require.NoError(t, db.Table("migrations").Where("id = ?", agentPushSecretStorageMigrationID).Count(&applied).Error)
+			require.EqualValues(t, 1, applied)
+		})
+	}
+}
+
+// TestMigrationAddAgentPushConfigSecretStorageColumnBoundsLockWait pins that on
+// Postgres the ALTER gives up with lock_not_available instead of queueing
+// behind a long reader and blocking every registration read and delivery.
+func TestMigrationAddAgentPushConfigSecretStorageColumnBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, backend := range agentPushMigrationDBs(t) {
+		if backend.name == "postgres" {
+			db = backend.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	populateLegacyAgentPushTable(t, db)
+	step := configstoreMigrationSteps[migrationStepIndex(t, agentPushSecretStorageMigrationID)]
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	_, err = reader.ExecContext(ctx, "SELECT * FROM config_agent_push_configs")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = step.run(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
 }
