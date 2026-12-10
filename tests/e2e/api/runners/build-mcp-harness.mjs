@@ -8064,6 +8064,7 @@ const EP62 = folder("EP-62 Modern OAuth", `Setup: ${FLEET}; the full-access VK (
 const EP63 = folder("EP-63 Modern transport rules and read errors", `Setup: ${FLEET}; no server offers resources or prompts; requests on protocol ${MODERN}.`, [
   ...fleetSetup("EP-63"),
   modernRpc("EP-63", "resources/read without Mcp-Name", "resources/read", { uri: "file:///nope" }, [A.status(400), rpcError(-32020, 'header mismatch: Mcp-Name: missing required header for method "resources/read"')]),
+  rpc("EP-63", "tools/list naming the version only in the body", modernMsg("tools/list"), { headers: [MCP_ACCEPT, { key: "Mcp-Method", value: "tools/list" }], asserts: [A.status(200), toolNamesInList(ALL_TOOLS)] }),
   rpc("EP-63", "an Mcp-Method that disagrees with the body", modernMsg("tools/list"), { headers: modernHeaders("tools/call", "alpha-echo"), asserts: [A.status(400), rpcError(-32020)] }),
   rpc("EP-63", "protocol version 2099-01-01", modernMsg("tools/list", {}, "2099-01-01"), { headers: modernHeaders("tools/list", undefined, [], "2099-01-01"), asserts: [A.status(400), rpcError(-32022)] }),
   request("EP-63", `GET /mcp on ${MODERN}`, "GET", "/mcp", { noAuth: true, headers: [{ key: "Accept", value: "text/event-stream" }, { key: "MCP-Protocol-Version", value: MODERN }], asserts: [A.status(405)] }),
