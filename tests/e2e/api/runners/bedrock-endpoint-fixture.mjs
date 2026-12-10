@@ -147,6 +147,7 @@ const config = {
 			send_back_raw_request: true,
 			keys: [
 				{
+					id: "bedrock-fixture",
 					name: "bedrock-fixture",
 					models: ["*"],
 					weight: 1,
@@ -172,6 +173,7 @@ const config = {
 				// An API-key-only key, for the operations AWS does not accept API keys on. Weight 0 keeps it out of random key
 				// selection; a case picks it by name with x-bf-api-key.
 				{
+					id: "bedrock-api-key-only",
 					name: "bedrock-api-key-only",
 					value: "fixture-bedrock-api-key",
 					models: ["*"],
@@ -180,6 +182,8 @@ const config = {
 						region: "us-west-2",
 						endpoints: { runtime: runtimeHost, control_plane: runtimeHost, mantle: runtimeHost, s3: s3Host, agent_runtime: agentHost },
 					},
+					// The key-restricted virtual key below may use only this key, and blacklists what this alias targets.
+					aliases: { "us.fixture.alias-profile": { model_id: "us.anthropic.claude-sonnet-4-6" } },
 				},
 			],
 			network_config: { max_retries: 0, default_request_timeout_in_seconds: 3, ca_cert_pem: endpoints.caPem, allow_private_network: true },
@@ -200,6 +204,24 @@ const config = {
 						provider: "bedrock",
 						allowed_models: ["us.anthropic.claude-sonnet-4-6", "arn:aws:bedrock:us-west-2:000000000000:application-inference-profile/fixtureprof01"],
 						key_ids: ["*"],
+						weight: 1,
+					},
+				],
+			},
+			// Restricted to the API-key-only key, which authenticates with a bearer token, so a case can tell from
+			// the Authorization header which key served it. It may describe us.fixture.alias-profile, which that key
+			// aliases to a model this virtual key blacklists: the id is checked literally, and so is the key
+			// restriction, so the other key (the only one with a weight) must never serve it.
+			{
+				id: "vk-bedrock-control-plane-keys",
+				name: "bedrock-control-plane-keys-fixture",
+				value: "sk-bf-bedrock-control-plane-keys-fixture",
+				provider_configs: [
+					{
+						provider: "bedrock",
+						allowed_models: ["us.fixture.alias-profile"],
+						blacklisted_models: ["us.anthropic.claude-sonnet-4-6"],
+						key_ids: ["bedrock-api-key-only"],
 						weight: 1,
 					},
 				],

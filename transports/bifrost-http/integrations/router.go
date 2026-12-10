@@ -578,6 +578,9 @@ type PassthroughConfig struct {
 	PathModel     func(path string) string         // optional: the model a provider-shaped path addresses, used for key selection and governance
 	BodyModelKey  func(method, path string) string // optional: a body key that names what the request runs in place of "model" (an agent id)
 	NoPathModel   func(method, path string) bool   // optional: paths that never name a model, so the model comes from the body alone
+	// NoBody, when it reports true, is an operation that takes no body: the request body is never read,
+	// so it names no model, sets no stream flag and is not forwarded.
+	NoBody func(method, path string) bool
 	// ResourceModel, when it returns a name, is the model a request addresses by an identifier in its path
 	// (a Bedrock GetFoundationModel id): it replaces the resolved model for key selection and governance.
 	ResourceModel func(method, path string) string
@@ -3983,15 +3986,27 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	// A multipart upload is passed on as its parsed form and a stream of it, never as bytes:
 	// fasthttp parsed it while reading the request and keeps large files in temp files, and
 	// Body() would rebuild the whole form in memory. Anything else is read as bytes.
-	form, formTypes, bodySource, err := passthroughMultipartBody(ctx)
-	if err != nil {
-		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
-		return
+	//
+	// An operation that takes no body (a Bedrock control-plane GET) is not read at all: a body sent
+	// anyway names no model, sets no stream flag and is never forwarded.
+	noBody := cfg.NoBody != nil && cfg.NoBody(string(ctx.Method()), path)
+	var form *multipart.Form
+	var formTypes map[string][]string
+	var bodySource schemas.BodySource
+	var err error
+	if !noBody {
+		form, formTypes, bodySource, err = passthroughMultipartBody(ctx)
+		if err != nil {
+			g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+			return
+		}
 	}
 	var body []byte
 	var bodyModel string
 	var bodyStream bool
-	if form != nil {
+	if noBody {
+		// Nothing to parse.
+	} else if form != nil {
 		bodyModel, bodyStream, err = multipartFormModelAndStream(form)
 		if err != nil {
 			g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))

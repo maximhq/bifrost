@@ -174,11 +174,14 @@ func (p *GovernancePlugin) filterPassthroughModelList(ctx *schemas.BifrostContex
 		return
 	}
 	resp.Body = body
-	// The upstream ETag names the unfiltered list.
+	// The upstream ETag names the unfiltered list. A filter answers in JSON, so a body it rebuilt from one
+	// it could not read (a Bedrock listing that fails closed) is labelled as JSON, not as the upstream's.
 	for _, headers := range []map[string]string{resp.Headers, resp.ExtraFields.ProviderResponseHeaders} {
-		for k := range headers {
+		for k, v := range headers {
 			if strings.EqualFold(k, "etag") {
 				delete(headers, k)
+			} else if strings.EqualFold(k, "content-type") && !strings.Contains(strings.ToLower(v), "json") {
+				headers[k] = "application/json"
 			}
 		}
 	}

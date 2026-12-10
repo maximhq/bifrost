@@ -276,6 +276,7 @@ func withBedrockControlPlaneAccess(cfg *PassthroughConfig) *PassthroughConfig {
 	cfg.ModelList = bedrock.ControlPlaneListFilter
 	cfg.ResourceModel = bedrock.ControlPlaneResourceModel
 	cfg.NoPathModel = bedrock.IsControlPlaneListingPath
+	cfg.NoBody = bedrock.IsControlPlaneListingPath
 	cfg.LiteralModels = true
 	return cfg
 }

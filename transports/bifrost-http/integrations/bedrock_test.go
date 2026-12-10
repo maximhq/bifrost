@@ -1601,7 +1601,8 @@ func TestBedrockControlPlaneRouterRegistersOnlyTheListings(t *testing.T) {
 // The control-plane operations are governed the same way under /bedrock and /bedrock_passthrough: a list
 // reaches core with the prefix stripped and the query kept, names no model, skips model allowlists and
 // carries the filter that trims it to the caller's access; a get addresses its id as the request's model,
-// so model allowlists apply to it.
+// so model allowlists apply to it. They take no body: one sent anyway names no model, sets no stream flag
+// and is not forwarded.
 func TestBedrockControlPlaneOperationsReachCoreGoverned(t *testing.T) {
 	routers := map[string]func(*bifrost.Bifrost) *PassthroughRouter{
 		"/bedrock": func(c *bifrost.Bifrost) *PassthroughRouter {
@@ -1637,6 +1638,8 @@ func TestBedrockControlPlaneOperationsReachCoreGoverned(t *testing.T) {
 				var ctx fasthttp.RequestCtx
 				ctx.Request.Header.SetMethod(fasthttp.MethodGet)
 				ctx.Request.SetRequestURI(uri)
+				ctx.Request.Header.SetContentType("application/json")
+				ctx.Request.SetBodyString(`{"model":"not-supported","stream":true}`)
 				r.Handler(&ctx)
 
 				require.Equal(t, 403, ctx.Response.StatusCode())
@@ -1647,7 +1650,8 @@ func TestBedrockControlPlaneOperationsReachCoreGoverned(t *testing.T) {
 				require.Equal(t, fasthttp.MethodGet, pt.Method)
 				require.Equal(t, tc.path, pt.Path)
 				require.Equal(t, tc.query, pt.RawQuery)
-				require.Equal(t, tc.wantModel, pt.Model)
+				require.Equal(t, tc.wantModel, pt.Model, "a body never names the model")
+				require.Empty(t, pt.Body, "a control-plane GET forwards no body")
 				require.Equal(t, tc.list, plugin.skipModelCheck, "only a list skips model allowlists")
 				require.Equal(t, tc.list, plugin.modelListFilter != nil, "only a list is trimmed to the caller's access")
 				require.True(t, plugin.literalModel, "the ids are forwarded as written, so key aliases must not widen the check")
