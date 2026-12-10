@@ -64,6 +64,11 @@ func init() {
 	})
 }
 
+// pathUnescape decodes a path segment an SDK escaped: a prompt or dataset name.
+func pathUnescape(segment string) (string, error) {
+	return url.PathUnescape(segment)
+}
+
 // promptMessage is one message of a stored prompt version, in the chat shape SDKs expect. Content
 // is text, or the content parts when the message holds more than text (an image). An assistant
 // message keeps its tool calls and a tool reply the ID of the call it answers.
