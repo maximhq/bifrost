@@ -814,7 +814,10 @@ type BedrockInvokeMessagesResponse struct {
 	Model        string                              `json:"model"`
 	StopReason   string                              `json:"stop_reason,omitempty"`
 	StopSequence *string                             `json:"stop_sequence,omitempty"`
+	StopDetails  *schemas.ResponsesStopDetails       `json:"stop_details,omitempty"` // Refusal detail; set only when stop_reason is "refusal"
 	Usage        *BedrockInvokeMessagesUsage         `json:"usage,omitempty"`
+
+	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"` // Claude Code auto-mode verdicts, forwarded unchanged
 
 	GuardrailAction string          `json:"amazon-bedrock-guardrailAction,omitempty"` // "INTERVENED" or "NONE" when a guardrail applied
 	Trace           json.RawMessage `json:"amazon-bedrock-trace,omitempty"`           // Guardrail trace when the caller enabled it
