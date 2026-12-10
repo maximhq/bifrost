@@ -6175,7 +6175,9 @@ func bedrockDocumentToFileBlock(doc *BedrockDocumentSource) schemas.ResponsesMes
 				fileDataURL = fmt.Sprintf("data:%s;base64,%s", fileType, fileDataURL)
 			}
 			fileBlock.ResponsesInputMessageContentBlockFile.FileData = &fileDataURL
-		} else if doc.Source.S3Location != nil {
+		} else if doc.Source.S3Location != nil && doc.Source.S3Location.URI != "" {
+			// An S3 location without a URI carries no reference, and a custom document can
+			// hold both, so an empty URI falls through to its content below.
 			fileBlock.ResponsesInputMessageContentBlockFile.FileURL = &doc.Source.S3Location.URI
 		} else if doc.Source.Content != nil {
 			// Custom content: the document given as text blocks.
