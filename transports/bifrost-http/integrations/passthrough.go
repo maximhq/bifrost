@@ -70,9 +70,16 @@ func passthroughSafeQuery(baseProvider schemas.ModelProvider, rawQuery string) s
 	return kept.String()
 }
 
-// isKeyQueryParam reports a query parameter named key, its name percent-decoded as the upstream decodes it.
+// maxEncodedKeyName is the longest spelling of the name key, every letter percent-encoded (%6B%65%79).
+const maxEncodedKeyName = len("%6B%65%79")
+
+// isKeyQueryParam reports a query parameter named key, its name percent-decoded as the upstream decodes it. A longer
+// name cannot decode to key, so it is never unescaped (no allocation).
 func isKeyQueryParam(param string) bool {
 	name, _, _ := strings.Cut(param, "=")
+	if len(name) > maxEncodedKeyName {
+		return false
+	}
 	if strings.Contains(name, "%") {
 		if decoded, err := url.QueryUnescape(name); err == nil {
 			name = decoded

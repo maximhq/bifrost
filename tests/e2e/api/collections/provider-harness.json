@@ -197634,6 +197634,61 @@
           ]
         },
         {
+          "name": "148.10d vertex genai passthrough ignores a bogus ?key= beside the key Bifrost appends (passthrough auth strip)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Reply OK.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 16,\n    \"thinkingConfig\": {\n      \"thinkingBudget\": 0\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1beta1/projects/{{vertexProject}}/locations/{{vertexLocation}}/publishers/google/models/gemini-2.5-flash:generateContent?key=bogus-q146",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1beta1",
+                "projects",
+                "{{vertexProject}}",
+                "locations",
+                "{{vertexLocation}}",
+                "publishers",
+                "google",
+                "models",
+                "gemini-2.5-flash:generateContent"
+              ],
+              "query": [
+                {
+                  "key": "key",
+                  "value": "bogus-q146"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 (body on failure)', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) {}",
+                  "pm.test('served by vertex', function () { pm.expect(pm.response.headers.get('x-bifrost-provider'), pm.response.text()).to.equal('vertex'); });",
+                  "pm.test('vertex accepted the gateway credential, not the query key', function () { pm.expect(j.candidates && j.candidates.length, pm.response.text()).to.be.above(0); });",
+                  "pm.test('no credential material is echoed back', function () { pm.expect(pm.response.text().indexOf('bogus-q146'), 'bogus credential leaked in response').to.equal(-1); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "148.11 anthropic passthrough web_search_20260209 server tool (passthrough web search)",
           "request": {
             "method": "POST",

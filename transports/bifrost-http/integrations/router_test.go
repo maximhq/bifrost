@@ -2805,6 +2805,8 @@ func TestPassthroughSafeQuery(t *testing.T) {
 	assert.Equal(t, "", passthroughSafeQuery(schemas.Gemini, "key=caller"))
 	assert.Equal(t, "", passthroughSafeQuery(schemas.Gemini, "key"), "a bare key name is still the credential parameter")
 	assert.Equal(t, "pageSize=5", passthroughSafeQuery(schemas.Gemini, "k%65y=caller&pageSize=5"), "a percent-encoded name is decoded as the upstream decodes it")
+	assert.Equal(t, "pageSize=5", passthroughSafeQuery(schemas.Gemini, "%6B%65%79=caller&pageSize=5"), "the longest spelling of key (every letter encoded) is still the credential parameter")
+	assert.Equal(t, "%6B%65%79%20=caller&pageSize=5", passthroughSafeQuery(schemas.Gemini, "%6B%65%79%20=caller&pageSize=5"), "a longer encoded name is not key")
 	assert.Equal(t, "api_key=x&keys=y&monkey=z", passthroughSafeQuery(schemas.Gemini, "api_key=x&keys=y&monkey=z"))
 	assert.Equal(t, "pageToken=a%26b", passthroughSafeQuery(schemas.Gemini, "pageToken=a%26b"))
 	assert.Equal(t, "key=caller&alt=sse", passthroughSafeQuery(schemas.OpenAI, "key=caller&alt=sse"), "only Google upstreams read ?key= as a credential")
@@ -2825,6 +2827,7 @@ func BenchmarkPassthroughSafeQuery(b *testing.B) {
 		{"gemini without key", schemas.Gemini, "alt=sse"},
 		{"gemini with a key-like name", schemas.Gemini, "alt=sse&monkey=1"},
 		{"gemini with key", schemas.Gemini, "alt=sse&key=sk-bf-caller"},
+		{"gemini with encoded names, no key", schemas.Gemini, strings.Repeat("filter%5Bname%5D=a&", 60) + "alt=sse"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
