@@ -291,8 +291,12 @@ func (provider *BedrockProvider) buildPassthroughRequest(ctx *schemas.BifrostCon
 		return nil, route, providerUtils.NewBifrostBadRequestError("bedrock passthrough only forwards POST InvokeAgent, Retrieve and ApplyGuardrail, and GET ListInferenceProfiles, GetInferenceProfile, ListFoundationModels and GetFoundationModel requests")
 	}
 	// InvokeAgent files name s3Location sources AWS reads on the caller's behalf, and the body
-	// is forwarded as the caller wrote it.
-	if bifrostErr := checkCallerBodyS3Locations(ctx, key, req.Body); bifrostErr != nil {
+	// is forwarded as the caller wrote it. The control-plane operations are bodyless GETs that read no
+	// storage location: nothing is checked for them, and no body is forwarded, so none can be smuggled.
+	body := req.Body
+	if route.service == bedrockServiceControlPlane {
+		body = nil
+	} else if bifrostErr := checkCallerBodyS3Locations(ctx, key, body); bifrostErr != nil {
 		return nil, route, bifrostErr
 	}
 
@@ -309,7 +313,7 @@ func (provider *BedrockProvider) buildPassthroughRequest(ctx *schemas.BifrostCon
 		requestURL += "?" + req.RawQuery
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, req.Method, requestURL, bytes.NewReader(req.Body))
+	httpReq, err := http.NewRequestWithContext(ctx, req.Method, requestURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, route, providerUtils.NewBifrostOperationError("error creating request", err)
 	}
@@ -322,7 +326,7 @@ func (provider *BedrockProvider) buildPassthroughRequest(ctx *schemas.BifrostCon
 			}
 		}
 	}
-	if httpReq.Header.Get("Content-Type") == "" && len(req.Body) > 0 {
+	if httpReq.Header.Get("Content-Type") == "" && len(body) > 0 {
 		httpReq.Header.Set("Content-Type", "application/json")
 	}
 

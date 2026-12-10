@@ -795,3 +795,23 @@ func TestBedrockPassthroughRestrictedCallerS3Locations(t *testing.T) {
 		assert.Len(t, target.requests(), 1)
 	})
 }
+
+// The control-plane operations are bodyless GETs that read no storage location, so a restricted caller
+// (any virtual-key holder) is not refused for having no JSON body to check, and a body sent anyway is not
+// forwarded.
+func TestBedrockPassthroughControlPlaneSkipsStorageLocationCheck(t *testing.T) {
+	for _, path := range []string{"/inference-profiles", "/inference-profiles/us.anthropic.claude-sonnet-4-6", "/foundation-models", "/foundation-models/anthropic.claude-3-haiku-20240307-v1:0"} {
+		t.Run(path, func(t *testing.T) {
+			target := newPassthroughTarget(t, http.StatusOK, `{}`, nil)
+			ctx := passthroughCtx(t)
+			ctx.RestrictCallerStorageLocations()
+			_, bifrostErr := target.provider.Passthrough(ctx, controlPlaneOnly(target.key("")), &schemas.BifrostPassthroughRequest{
+				Method: http.MethodGet, Path: path, Body: []byte(`{"s3Location":{"uri":"s3://caller-bucket/a"}}`),
+			})
+			require.Nil(t, bifrostErr, "%+v", bifrostErr)
+			got := target.requests()
+			require.Len(t, got, 1)
+			assert.Empty(t, got[0].Body, "a control-plane GET forwards no body")
+		})
+	}
+}
