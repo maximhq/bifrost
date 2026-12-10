@@ -274,10 +274,11 @@ func TestVertexCountTokensRejectsUnsupportedModelBeforeDownloadingAudio(t *testi
 	assert.Equal(t, int32(0), audioHits.Load(), "audio URL must not be downloaded for a rejected model")
 }
 
-// TestVertexCountTokensNormalizesPaddedNumericModel pins that CountTokens trims the
-// model the same way the Gemini converter does before its family check: a padded
-// fine-tuned ID such as " 123 " is routed to the numeric countTokens endpoint (which
-// needs a project number) instead of being rejected as an unsupported publisher.
+// TestVertexCountTokensNormalizesPaddedNumericModel pins that CountTokens normalizes
+// the model the same way the Gemini converter does before its family check and
+// endpoint selection, so a fine-tuned numeric ID with surrounding whitespace is
+// routed to the numeric countTokens endpoint (which needs a project number) instead
+// of being rejected as an unsupported publisher.
 func TestVertexCountTokensNormalizesPaddedNumericModel(t *testing.T) {
 	config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 10}}
 	config.CheckAndSetDefaults()

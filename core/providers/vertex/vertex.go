@@ -5757,9 +5757,9 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 		bifrostErr *schemas.BifrostError
 	)
 
-	// The Gemini converter trims the model name, so normalize it before the family
-	// check, GCS forwarding, and endpoint selection all read it: a padded numeric
-	// fine-tuned ID such as " 123 " must still reach the numeric countTokens endpoint.
+	// Normalize the model name the way the Gemini converter does before the family
+	// check, GCS forwarding, and endpoint selection read it, so routing sees the
+	// same model ID the converter sends.
 	if !schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		if normalized := gemini.NormalizeModelName(request.Model); normalized != request.Model {
 			normalizedRequest := *request
