@@ -25,6 +25,8 @@ import (
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/plugins/routing"
+	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
@@ -520,6 +522,7 @@ type fakeOpenAIResponses struct {
 
 	mu         sync.Mutex
 	wsAuth     []string
+	wsEvents   []string
 	httpBodies []string
 }
 
@@ -541,6 +544,7 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			}
 			f.mu.Lock()
 			f.wsAuth = append(f.wsAuth, auth)
+			f.wsEvents = append(f.wsEvents, string(data))
 			f.mu.Unlock()
 			if f.refuseEncrypted && strings.Contains(string(data), "encrypted_content") {
 				_ = c.WriteMessage(websocket.TextMessage, []byte(fakeEncryptedRefusal))
@@ -570,10 +574,18 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 // opens a client session whose relayed messages arrive on the returned channel.
 func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSResponsesHandler, *bfws.Session, <-chan string) {
 	t.Helper()
-	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
-
 	upstreamSrv := httptest.NewServer(fake)
 	t.Cleanup(upstreamSrv.Close)
+	return newWSResponsesHarness(t, wsTwoKeyAccount{baseURL: upstreamSrv.URL}, nil,
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}})
+}
+
+// newWSResponsesHarness wires a WSResponsesHandler to a client over account and plugins, with
+// providers as the handler's provider configs, and opens a client session whose relayed messages
+// arrive on the returned channel.
+func newWSResponsesHarness(t *testing.T, account schemas.Account, plugins []schemas.LLMPlugin, providers map[schemas.ModelProvider]configstore.ProviderConfig) (*WSResponsesHandler, *bfws.Session, <-chan string) {
+	t.Helper()
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
 
 	relayed := make(chan string, 256)
 	clientSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -594,8 +606,9 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 	t.Cleanup(clientSrv.Close)
 
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsTwoKeyAccount{baseURL: upstreamSrv.URL},
-		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+		Account:    account,
+		LLMPlugins: plugins,
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
 	})
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
@@ -605,7 +618,7 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 
 	h := &WSResponsesHandler{
 		client:       client,
-		config:       libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
+		config:       libtest.Config(t, providers, nil),
 		handlerStore: testWSHandlerStore{},
 		pool:         pool,
 		sessions:     bfws.NewSessionManager(10),
@@ -686,17 +699,23 @@ func TestResponsesWSHealsUnverifiableEncryptedReasoning(t *testing.T) {
 	assert.Contains(t, last, "earlier thought", "the retry keeps the reasoning summary")
 }
 
-// wsRoutingChainAccount serves OpenAI (native WebSocket), OpenRouter (HTTP only) and xAI, each
-// from its own base URL, so the provider a turn reaches is visible to the fake behind it.
-type wsRoutingChainAccount struct {
+// wsRoutingAccount serves each provider in baseURLs from its own base URL with one key, so the
+// provider a turn reaches is visible to the fake behind it. A provider listed in custom is a
+// custom provider on that base provider type.
+type wsRoutingAccount struct {
 	baseURLs map[schemas.ModelProvider]string
+	custom   map[schemas.ModelProvider]schemas.ModelProvider
 }
 
-func (a wsRoutingChainAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
-	return []schemas.ModelProvider{schemas.OpenAI, schemas.OpenRouter, schemas.XAI}, nil
+func (a wsRoutingAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	providers := make([]schemas.ModelProvider, 0, len(a.baseURLs))
+	for p := range a.baseURLs {
+		providers = append(providers, p)
+	}
+	return providers, nil
 }
 
-func (a wsRoutingChainAccount) GetKeysForProvider(_ context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
+func (a wsRoutingAccount) GetKeysForProvider(_ context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
 	if _, ok := a.baseURLs[p]; !ok {
 		return nil, nil
 	}
@@ -704,31 +723,35 @@ func (a wsRoutingChainAccount) GetKeysForProvider(_ context.Context, p schemas.M
 	return []schemas.Key{{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-" + id), Models: schemas.WhiteList{"*"}, Weight: 1.0}}, nil
 }
 
-func (a wsRoutingChainAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+func (a wsRoutingAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
 	baseURL, ok := a.baseURLs[p]
 	if !ok {
 		return nil, fmt.Errorf("unsupported provider %s", p)
 	}
 	networkConfig := schemas.DefaultNetworkConfig
 	networkConfig.BaseURL = baseURL
-	return &schemas.ProviderConfig{
+	config := &schemas.ProviderConfig{
 		NetworkConfig:            networkConfig,
 		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
-	}, nil
+	}
+	if base, ok := a.custom[p]; ok {
+		config.CustomProviderConfig = &schemas.CustomProviderConfig{BaseProviderType: base}
+	}
+	return config, nil
 }
 
 // GetConfiguredMCPClients lists no MCP clients: this account configures none.
-func (a wsRoutingChainAccount) GetConfiguredMCPClients() ([]string, error) {
+func (a wsRoutingAccount) GetConfiguredMCPClients() ([]string, error) {
 	return nil, nil
 }
 
 // GetConfigForMCPClient finds no MCP client: this account configures none.
-func (a wsRoutingChainAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+func (a wsRoutingAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
 	return nil, nil
 }
 
 // GetConfigForMCPClientByName finds no MCP client: this account configures none.
-func (a wsRoutingChainAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+func (a wsRoutingAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
 	return nil, nil
 }
 
@@ -776,8 +799,6 @@ func countingServer(t *testing.T, hits *atomic.Int32) *httptest.Server {
 // HTTP bridge, whose inference path must not run them again: the turn reaches B, not C, and the
 // hooks run once.
 func TestResponsesWSRoutesOnceThroughTheHTTPBridge(t *testing.T) {
-	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
-
 	var openAIHits, xAIHits atomic.Int32
 	openAISrv := countingServer(t, &openAIHits)
 	xAISrv := countingServer(t, &xAIHits)
@@ -785,54 +806,16 @@ func TestResponsesWSRoutesOnceThroughTheHTTPBridge(t *testing.T) {
 	openRouterSrv := httptest.NewServer(openRouter)
 	t.Cleanup(openRouterSrv.Close)
 
-	relayed := make(chan string, 256)
-	clientSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		up := newWSTestUpgrader()
-		c, err := up.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		for {
-			_, data, err := c.ReadMessage()
-			if err != nil {
-				return
-			}
-			relayed <- string(data)
-		}
-	}))
-	t.Cleanup(clientSrv.Close)
-
 	plugin := &routingChainPlugin{}
-	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsRoutingChainAccount{baseURLs: map[schemas.ModelProvider]string{
+	h, session, relayed := newWSResponsesHarness(t,
+		wsRoutingAccount{baseURLs: map[schemas.ModelProvider]string{
 			schemas.OpenAI:     openAISrv.URL,
 			schemas.OpenRouter: openRouterSrv.URL,
 			schemas.XAI:        xAISrv.URL,
 		}},
-		LLMPlugins: []schemas.LLMPlugin{plugin},
-		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
-	})
-	require.NoError(t, err)
-	t.Cleanup(client.Shutdown)
-
-	pool := bfws.NewPool(&schemas.WSPoolConfig{})
-	t.Cleanup(pool.Close)
-
-	h := &WSResponsesHandler{
-		client: client,
-		config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-			schemas.OpenAI: {}, schemas.OpenRouter: {}, schemas.XAI: {},
-		}, nil),
-		handlerStore: testWSHandlerStore{},
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(10),
-	}
-
-	clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(clientSrv.URL, "http"), nil)
-	require.NoError(t, err)
-	session := bfws.NewSession(clientConn)
-	t.Cleanup(session.Close)
+		[]schemas.LLMPlugin{plugin},
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}, schemas.OpenRouter: {}, schemas.XAI: {}},
+	)
 
 	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
 	msg := awaitTerminalWSMessage(t, relayed)
@@ -845,6 +828,113 @@ func TestResponsesWSRoutesOnceThroughTheHTTPBridge(t *testing.T) {
 	openRouter.mu.Unlock()
 	assert.Zero(t, openAIHits.Load(), "A was routed away and must not be called")
 	assert.Zero(t, xAIHits.Load(), "a second pass of the rules would have moved the turn on to C")
+}
+
+// TestResponsesWSRoutesTheNativePath covers the case from the bug report: Codex sends a bare
+// model name, which parses to OpenAI, and a routing rule moves the turn to a custom provider on
+// the OpenAI base type, which also speaks native WebSocket. The rule matches on a query parameter
+// of the upgrade request and on the websocket_responses request type, and the target provider
+// disables store. The upstream response.create must reach the target over its native socket with
+// the routed model and store=false. Without the query parameter the turn stays on OpenAI.
+func TestResponsesWSRoutesTheNativePath(t *testing.T) {
+	const gateway = schemas.ModelProvider("ws-team-gateway")
+	t.Cleanup(func() { schemas.UnregisterKnownProvider(gateway) })
+
+	newRoutedHarness := func(t *testing.T, upgradeURI string) (*WSResponsesHandler, *bfws.Session, <-chan string, *sessionHeaders, *fakeOpenAIResponses, *fakeOpenAIResponses) {
+		t.Helper()
+		openAI, team := &fakeOpenAIResponses{}, &fakeOpenAIResponses{}
+		openAISrv, teamSrv := httptest.NewServer(openAI), httptest.NewServer(team)
+		t.Cleanup(openAISrv.Close)
+		t.Cleanup(teamSrv.Close)
+
+		ruleStore, err := rules.NewTestRules(context.Background(), t.TempDir(), rules.NewMockLogger())
+		require.NoError(t, err)
+		t.Cleanup(ruleStore.Close)
+		require.NoError(t, ruleStore.Put(context.Background(), &configstoreTables.TableRoutingRule{
+			ID:            "ws-team",
+			Name:          "Team gateway",
+			CelExpression: `params["team"] == "gateway" && request_type == "websocket_responses"`,
+			Targets: []configstoreTables.TableRoutingTarget{
+				{Provider: schemas.Ptr(string(gateway)), Model: schemas.Ptr("gpt-5.5-team"), Weight: 1.0},
+			},
+			Enabled: schemas.Ptr(true),
+			Scope:   "global",
+		}))
+		router, err := routing.InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, ruleStore.Store, routing.NewMockGovernance())
+		require.NoError(t, err)
+
+		h, session, relayed := newWSResponsesHarness(t,
+			wsRoutingAccount{
+				baseURLs: map[schemas.ModelProvider]string{schemas.OpenAI: openAISrv.URL, gateway: teamSrv.URL},
+				custom:   map[schemas.ModelProvider]schemas.ModelProvider{gateway: schemas.OpenAI},
+			},
+			[]schemas.LLMPlugin{router},
+			map[schemas.ModelProvider]configstore.ProviderConfig{
+				schemas.OpenAI: {},
+				gateway:        {OpenAIConfig: &schemas.OpenAIConfig{DisableStore: true}},
+			},
+		)
+
+		var upgrade fasthttp.Request
+		upgrade.SetRequestURI(upgradeURI)
+		upgradeCtx := &fasthttp.RequestCtx{}
+		upgradeCtx.Init(&upgrade, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, nil)
+		return h, session, relayed, captureSessionHeaders(upgradeCtx), openAI, team
+	}
+
+	const event = `{"type":"response.create","model":"gpt-5.5","input":"hello"}`
+
+	t.Run("rule matches the upgrade query", func(t *testing.T) {
+		h, session, relayed, setup, openAI, team := newRoutedHarness(t, "http://bifrost.test/v1/responses?Team=gateway")
+		h.handleResponseCreate(session, setup, []byte(event))
+		msg := awaitTerminalWSMessage(t, relayed)
+		require.Contains(t, msg, `"response.completed"`, "the routed turn should complete: %s", msg)
+
+		team.mu.Lock()
+		defer team.mu.Unlock()
+		require.Len(t, team.wsEvents, 1, "the turn should reach the routed provider over its native socket")
+		assert.Empty(t, team.httpBodies, "the routed provider speaks native WebSocket, the bridge must not run")
+		assert.Equal(t, "Bearer sk-"+string(gateway)+"-key", team.wsAuth[0])
+		var upstream struct {
+			Type  string `json:"type"`
+			Model string `json:"model"`
+			Store *bool  `json:"store"`
+		}
+		require.NoError(t, sonic.UnmarshalString(team.wsEvents[0], &upstream))
+		assert.Equal(t, "response.create", upstream.Type)
+		assert.Equal(t, "gpt-5.5-team", upstream.Model, "the upstream event must carry the routed model")
+		require.NotNil(t, upstream.Store)
+		assert.False(t, *upstream.Store, "the routed provider disables store")
+
+		openAI.mu.Lock()
+		defer openAI.mu.Unlock()
+		assert.Empty(t, openAI.wsEvents, "OpenAI was routed away")
+		assert.Empty(t, openAI.httpBodies, "OpenAI was routed away")
+	})
+
+	t.Run("rule does not match without the query", func(t *testing.T) {
+		h, session, relayed, setup, openAI, team := newRoutedHarness(t, "http://bifrost.test/v1/responses")
+		h.handleResponseCreate(session, setup, []byte(event))
+		msg := awaitTerminalWSMessage(t, relayed)
+		require.Contains(t, msg, `"response.completed"`, "the turn should complete on OpenAI: %s", msg)
+
+		openAI.mu.Lock()
+		defer openAI.mu.Unlock()
+		require.Len(t, openAI.wsEvents, 1, "the turn should stay on OpenAI's native socket")
+		var upstream struct {
+			Model string `json:"model"`
+			Store *bool  `json:"store"`
+		}
+		require.NoError(t, sonic.UnmarshalString(openAI.wsEvents[0], &upstream))
+		assert.Equal(t, "gpt-5.5", upstream.Model)
+		require.NotNil(t, upstream.Store)
+		assert.True(t, *upstream.Store, "OpenAI keeps the store default")
+
+		team.mu.Lock()
+		defer team.mu.Unlock()
+		assert.Empty(t, team.wsEvents)
+		assert.Empty(t, team.httpBodies)
+	})
 }
 
 func TestEventLoopIgnoresResponseInterrupt(t *testing.T) {
