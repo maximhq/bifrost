@@ -231,6 +231,7 @@ export function settingsRows(config: MCPClientConfig, globals: MCPClientGlobalSe
 
 	// Unset reads as on, as the edit form defaults it.
 	const rows: MCPClientDetailRow[] = [
+		{ key: "description", label: i18n.t("registry.sheet.descriptionLabel", { ns: "mcp" }), value: config.description || notSet() },
 		{ key: "ping", label: i18n.t("registry.view.pingHealthCheck", { ns: "mcp" }), value: onOff(config.is_ping_available !== false) },
 	];
 	if (config.connection_type === "http" && !PER_USER_AUTH_TYPES.has(config.auth_type ?? "")) {
@@ -401,6 +402,9 @@ export function authRows(config: MCPClientConfig, scopeLabel: string): MCPClient
 						: cc?.resource || i18n.t("registry.clientCredentials.resourceDefault", { ns: "mcp" }),
 			},
 		);
+		if (cc?.audience) {
+			rows.push({ key: "client_credentials_audience", label: i18n.t("registry.form.audience", { ns: "mcp" }), value: cc.audience });
+		}
 	}
 	if (config.connection_type === "openapi") {
 		const schemes = Object.keys(config.openapi_config?.security_credentials ?? {});

@@ -127,6 +127,69 @@ options) — mirroring the single-PR `resolve-pr-comments` skill's Step 4 gate. 
 a code change or post a reply unprompted, even mid-pass across many PRs; the gate is
 per-comment, not once per branch or once per stack.
 
+### Fix the theme, not the point
+
+A review comment names one case. The defect is usually a rule that several
+places break, and a point fix leaves the siblings for the next review round:
+the same reviewer comes back with the next member of the class, one push at a
+time. So before proposing any FIX, find the theme and audit it.
+
+1. **Name the theme in one sentence, as a rule the code should obey**, not as
+   the reported symptom. "A destination's identity is what its writer uses",
+   not "strip the prefix slash". If two or more open comments reduce to the
+   same sentence, they are one theme: triage and fix them together.
+2. **Check the theme against earlier rounds.** Read the resolved threads on the
+   PR and on the rest of the stack. A second finding on one function, or one
+   that is the consequence of a fix made in an earlier pass, means the earlier
+   fix was a point fix. Say so plainly when presenting it.
+3. **Enumerate every member of the class** across everything the stack changed,
+   not only the file the comment sits on:
+
+   ```bash
+   git diff <trunk>...<stack tip> --stat          # what the stack touched
+   ```
+
+   Walk the siblings by construction: every caller of the function, every
+   branch of the switch, every store or provider type, every field of the
+   struct, every path that reaches the same state (single and batch, create
+   and update, the excluded and the offloaded path). List each one as
+   affected, not affected (with the line that proves it), or not reachable.
+   Report the ones you checked and cleared too: a claimed sibling that turns
+   out fine is a result, not something to drop silently.
+4. **Present the theme, not the comment.** One row per theme: the rule, the
+   findings it covers, the extra members the audit found, and the class fix.
+   The per-comment gate still applies, asked once per theme with the comments
+   it covers named in the question, and with "fix only the reported case" as
+   an explicit option.
+5. **Pin the class with a test that fails by name for a new member.** Use
+   reflection or a schema walk when the class is "every field" or "every
+   column". A table over the siblings is not enough on its own: a table of
+   cases A and B still passes when a later branch adds case C. So check the
+   table against an authoritative list of the class (the enum's values, the
+   schema's fields, the switch's cases, the registered types) and fail when a
+   member has no row. When no such list exists, say so and name the members
+   the table covers. A point test for the reported case alone does not close
+   a theme.
+6. **Fix each member on the branch that owns it**, bottom-up. A theme often
+   has members on a later branch (the sibling path the later PR added): fix
+   those there, in the same pass, and say which branch got which member.
+
+A theme audit is not license to widen scope. Members of the class are in;
+unrelated cleanups found along the way are still a SKIP for the final summary.
+
+When the audit finds the root cause below the stack (in the trunk), ask
+whether the failure could happen before the stack:
+
+- **Reachable before the stack**: a pre-existing defect. REPLY with the trunk
+  file and line, and the path that reached it before. Do not smuggle the fix
+  into the stack.
+- **Newly reachable because of the stack** (a branch passes the trunk code a
+  new input, calls it from a new path, or turns on a mode it never ran in):
+  the stack introduced the observable regression. That is a FIX, on the
+  branch that opened the path: guard or adapt there, or fix the trunk helper
+  in that branch when that is the smaller and safer change. Present it like
+  any other fix, and name the branch and the path it opened.
+
 ### Every FIX is TDD
 
 Once the user approves a FIX, do not edit production code first. Every approved FIX runs
