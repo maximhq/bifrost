@@ -391314,7 +391314,7 @@
       ]
     },
     {
-      "name": "418. Decision route probe through the registered management route (decision probe)",
+      "name": "474. Decision route probe through the registered management route (decision probe)",
       "description": "Pins POST /api/providers/{provider}/decisions/probe through the registered route and the management middleware (PR #10270). Case 1 reads the id of the opted-in custom provider's key. Case 2 probes kserve-decider through that key: one fixed decision is sent and the probe reports ok with the provider and the model that answered. Case 3 asks for a chat model on openai and is refused with 400 before anything is sent. Case 4 names a key the provider does not have and is refused with 400.",
       "item": [
         {
