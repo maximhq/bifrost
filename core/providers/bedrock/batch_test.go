@@ -1,10 +1,15 @@
 package bedrock
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestToBedrockBatchJobRetrieveResponse_SurfacesFailureMessage verifies the
@@ -106,4 +111,39 @@ func TestToBifrostBatchRequestCounts(t *testing.T) {
 			assert.Equal(t, tt.want, toBifrostBatchRequestCounts(tt.status, &manifest))
 		})
 	}
+}
+
+// TestBatchRetrievePartiallyCompletedJob verifies BatchRetrieve end to end for
+// a job that ended PartiallyCompleted: the job is reported as completed and the
+// request counts read from its output manifest count the records it never
+// reached as failed.
+func TestBatchRetrievePartiallyCompletedJob(t *testing.T) {
+	const jobARN = "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/partial"
+	var manifestReads atomic.Int64
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/model-invocation-job/"):
+			_, _ = w.Write([]byte(`{"jobArn":"` + jobARN + `","status":"PartiallyCompleted",` +
+				`"outputDataConfig":{"s3OutputDataConfig":{"s3Uri":"s3://job-output/out/"}}}`))
+		case strings.HasSuffix(r.URL.Path, "/out/manifest.json.out"):
+			manifestReads.Add(1)
+			_, _ = w.Write([]byte(`{"totalRecordCount":1000,"processedRecordCount":700,"errorRecordCount":20}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(ts.Close)
+	provider := newTestProviderWithServer(t, ts)
+
+	resp, bifrostErr := provider.BatchRetrieve(testBedrockCtx(), []schemas.Key{s3KeyWithBatchConfig(t, "open", "AKIAOPEN", "")}, &schemas.BifrostBatchRetrieveRequest{
+		Provider: schemas.Bedrock,
+		BatchID:  jobARN,
+	})
+	require.Nil(t, bifrostErr, "%+v", bifrostErr)
+	require.NotNil(t, resp)
+	require.EqualValues(t, 1, manifestReads.Load(), "the job's manifest was never read")
+
+	assert.Equal(t, schemas.BatchStatusCompleted, resp.Status)
+	assert.Equal(t, schemas.BatchRequestCounts{Total: 1000, Completed: 680, Failed: 320}, resp.RequestCounts)
 }
