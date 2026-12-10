@@ -139,9 +139,6 @@ func applyCapturedInputToEntry(entry *logstore.Log, captured *InitialLogData) {
 	if len(captured.ResponsesInputHistory) > 0 {
 		entry.ResponsesInputHistoryParsed = captured.ResponsesInputHistory
 	}
-	if len(captured.Tools) > 0 {
-		entry.ToolsParsed = captured.Tools
-	}
 	if len(captured.EmbeddingInput) > 0 {
 		entry.EmbeddingInputParsed = captured.EmbeddingInput
 	}

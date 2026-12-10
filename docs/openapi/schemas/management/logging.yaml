@@ -173,6 +173,11 @@ LogEntry:
       additionalProperties: true
     tools:
       type: array
+      deprecated: true
+      description: |
+        Deprecated. Empty for new logs: a request's tool definitions are recorded once, in
+        `params.tools`, as the client sent them (`params.model_params.tools` for a passthrough
+        log). Logs written by earlier versions still return the tools here, in chat shape.
       items:
         $ref: '../../schemas/inference/chat.yaml#/ChatTool'
     tool_calls:

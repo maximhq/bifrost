@@ -1306,7 +1306,6 @@ type InitialLogData struct {
 	ImageVariationInput    *schemas.ImageVariationInput
 	VideoGenerationInput   *schemas.VideoGenerationInput
 	VideoEditInput         *schemas.VideoEditInput
-	Tools                  []schemas.ChatTool
 	RoutingEngineUsed      []string
 	Metadata               map[string]any
 	AgentCorrelationID     string
@@ -4134,7 +4133,7 @@ func (p *LoggerPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 }
 
 // captureRequestInput records a request's loggable input on data: the conversation (input history
-// or Responses input), params, tools and the per-kind inputs (embedding, speech, transcription,
+// or Responses input), params (which carry the tools) and the per-kind inputs (embedding, speech, transcription,
 // OCR, image and video), trimming media past the large-payload request threshold. PreLLMHook runs
 // it for typed requests; passthrough log parsing runs it for the typed request decoded from a
 // passthrough body, so both rows record the same fields. ctx may be nil (no threshold).
@@ -4147,10 +4146,9 @@ func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *sch
 	case schemas.TextCompletionRequest, schemas.TextCompletionStreamRequest,
 		schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest,
 		schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest:
-		initialData.Params, initialData.Tools = textRequestParamsAndTools(req)
+		initialData.Params = textRequestParams(req)
 	case schemas.RealtimeRequest:
 		if req.ResponsesRequest != nil {
-			// The tools stay in Params only; see textRequestParamsAndTools.
 			initialData.Params = req.ResponsesRequest.Params
 		}
 	case schemas.EmbeddingRequest:
