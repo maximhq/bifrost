@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -426,4 +427,208 @@ func mustTraceIngestHandler(t *testing.T, service *traceingest.Service) *TraceIn
 	h, err := NewTraceIngestHandler(service, nil, logger)
 	require.NoError(t, err)
 	return h
+}
+
+// TestTraceReviewScoresAndComments pins human review: a reviewer's score lands on the trace and in
+// its rollup at once, an edit replaces it, a score from an SDK cannot be overwritten through the
+// review route, the author is never taken from the request body, and comments round-trip.
+func TestTraceReviewScoresAndComments(t *testing.T) {
+	ctx := context.Background()
+	env := newTracesAPITestEnv(t)
+	start := time.Now().UTC().Add(-time.Minute)
+	end := start.Add(time.Second)
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, []*logstore.TraceSpan{{ProjectID: "p1", TraceID: "t1", SpanID: "root", Source: logstore.TraceSourceOTel, Name: "run", Kind: logstore.TraceSpanKindTask, StartTime: start, EndTime: &end}}))
+	require.NoError(t, env.store.UpsertTraceScores(ctx, []*logstore.TraceScore{{ID: "sdk-score", ProjectID: "p1", TraceID: "t1", Name: "auto", Value: new(0.1), Source: logstore.TraceAuthorSDK}}))
+	base := "/api/traces/trace/p1/t1"
+
+	var created struct {
+		Score logstore.TraceScore `json:"score"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", base+"/scores", map[string]any{"name": "correctness", "value": 0.5, "span_id": "root", "author": "someone-else"}, &created))
+	assert.Equal(t, logstore.TraceAuthorHuman, created.Score.Source)
+	assert.Empty(t, created.Score.Author, "the author comes from the signed-in user, never from the body")
+	trace, err := env.store.FindTrace(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Equal(t, 0.5, trace.ScoresParsed["correctness"], "the rollup is rebuilt with the review")
+
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", base+"/scores", map[string]any{"id": created.Score.ID, "name": "correctness", "value": 1}, nil))
+	scores, err := env.store.ListTraceScores(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Len(t, scores, 2, "an edit replaces the score")
+	assert.Equal(t, fasthttp.StatusNotFound, env.call(t, "POST", base+"/scores", map[string]any{"id": "sdk-score", "name": "auto", "value": 1}, nil), "an SDK's score is not editable through review")
+
+	for name, body := range map[string]map[string]any{
+		"no name":      {"value": 1},
+		"no value":     {"name": "x"},
+		"foreign span": {"name": "x", "value": 1, "span_id": "not-in-this-trace"},
+	} {
+		assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "POST", base+"/scores", body, nil), name)
+	}
+	assert.Equal(t, fasthttp.StatusNotFound, env.call(t, "POST", "/api/traces/trace/p1/absent/scores", map[string]any{"name": "x", "value": 1}, nil))
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", base+"/scores", map[string]any{"name": "tone", "string_value": "formal"}, nil))
+
+	var comment struct {
+		Comment logstore.TraceComment `json:"comment"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", base+"/comments", map[string]any{"text": "  check the tool call  ", "span_id": "root"}, &comment))
+	assert.Equal(t, "check the tool call", comment.Comment.Text)
+	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "POST", base+"/comments", map[string]any{"text": " "}, nil))
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "DELETE", base+"/comments/"+comment.Comment.ID, nil, nil))
+	assert.Equal(t, fasthttp.StatusNotFound, env.call(t, "DELETE", base+"/comments/"+comment.Comment.ID, nil, nil))
+
+	// Review deletes only what a reviewer wrote: SDK and evaluator rows are the client's record.
+	require.NoError(t, env.store.CreateTraceComment(ctx, &logstore.TraceComment{ID: "sdk-comment", ProjectID: "p1", TraceID: "t1", Text: "from the SDK", Source: logstore.TraceAuthorSDK}))
+	assert.Equal(t, fasthttp.StatusNotFound, env.call(t, "DELETE", base+"/comments/sdk-comment", nil, nil), "an SDK's comment is not deletable through review")
+	assert.Equal(t, fasthttp.StatusNotFound, env.call(t, "DELETE", base+"/scores/sdk-score", nil, nil), "an SDK's score is not deletable through review")
+	scores, err = env.store.ListTraceScores(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.True(t, slices.ContainsFunc(scores, func(s *logstore.TraceScore) bool { return s.ID == "sdk-score" }), "the SDK score is still stored")
+
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "DELETE", base+"/scores/"+created.Score.ID, nil, nil))
+	trace, err = env.store.FindTrace(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.NotContains(t, trace.ScoresParsed, "correctness")
+}
+
+// failingRollupStore fails every immediate rollup rebuild, as a database that drops for a moment would.
+type failingRollupStore struct {
+	logstore.LogStore
+}
+
+func (failingRollupStore) RecomputeTraceRollup(context.Context, string, string) (*logstore.Trace, error) {
+	return nil, errors.New("database went away")
+}
+
+// slowRollupStore runs every immediate rollup rebuild until its context's deadline passes.
+type slowRollupStore struct {
+	logstore.LogStore
+}
+
+func (slowRollupStore) RecomputeTraceRollup(ctx context.Context, _, _ string) (*logstore.Trace, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A rebuild that runs out its deadline still queues the trace: the fallback gets a deadline of its
+// own instead of the one the rebuild used up.
+func TestTraceReviewQueuesTheTraceWhenTheRollupTimesOut(t *testing.T) {
+	ctx := context.Background()
+	previous := traceStoreTimeout
+	traceStoreTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { traceStoreTimeout = previous })
+	env := newTracesAPITestEnv(t)
+	start := time.Now().UTC().Add(-time.Minute)
+	end := start.Add(time.Second)
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, []*logstore.TraceSpan{{ProjectID: "p1", TraceID: "t1", SpanID: "root", Source: logstore.TraceSourceOTel, Name: "run", StartTime: start, EndTime: &end}}))
+	_, err := env.store.RecomputeTraceRollup(ctx, "p1", "t1")
+	require.NoError(t, err)
+	rt := router.New()
+	tracesHandler, err := NewTracesHandler(slowRollupStore{LogStore: env.store}, env.config, mustTraceIngestHandler(t, env.service), logger)
+	require.NoError(t, err)
+	tracesHandler.RegisterRoutes(rt)
+	slow := &tracesAPITestEnv{router: rt, store: env.store, config: env.config, service: env.service}
+
+	require.Equal(t, fasthttp.StatusOK, slow.call(t, "POST", "/api/traces/trace/p1/t1/scores", map[string]any{"name": "correctness", "value": 0.5}, nil))
+	dirty, err := env.store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, dirty, 1, "the trace is queued for the rollup worker")
+	assert.Equal(t, "t1", dirty[0].TraceID)
+}
+
+// A review whose immediate rollup rebuild fails queues the trace, so the rollup worker rebuilds it
+// and the list shows the score.
+func TestTraceReviewQueuesTheTraceWhenTheRollupFails(t *testing.T) {
+	ctx := context.Background()
+	env := newTracesAPITestEnv(t)
+	start := time.Now().UTC().Add(-time.Minute)
+	end := start.Add(time.Second)
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, []*logstore.TraceSpan{{ProjectID: "p1", TraceID: "t1", SpanID: "root", Source: logstore.TraceSourceOTel, Name: "run", StartTime: start, EndTime: &end}}))
+	_, err := env.store.RecomputeTraceRollup(ctx, "p1", "t1")
+	require.NoError(t, err)
+	rt := router.New()
+	tracesHandler, err := NewTracesHandler(failingRollupStore{LogStore: env.store}, env.config, mustTraceIngestHandler(t, env.service), logger)
+	require.NoError(t, err)
+	tracesHandler.RegisterRoutes(rt)
+	failing := &tracesAPITestEnv{router: rt, store: env.store, config: env.config, service: env.service}
+
+	var created struct {
+		Score logstore.TraceScore `json:"score"`
+	}
+	require.Equal(t, fasthttp.StatusOK, failing.call(t, "POST", "/api/traces/trace/p1/t1/scores", map[string]any{"name": "correctness", "value": 0.5}, &created))
+	require.NoError(t, env.service.FlushRollups(ctx))
+	trace, err := env.store.FindTrace(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Equal(t, 0.5, trace.ScoresParsed["correctness"], "the queued rebuild picked up the score")
+
+	require.Equal(t, fasthttp.StatusOK, failing.call(t, "DELETE", "/api/traces/trace/p1/t1/scores/"+created.Score.ID, nil, nil))
+	require.NoError(t, env.service.FlushRollups(ctx))
+	trace, err = env.store.FindTrace(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.NotContains(t, trace.ScoresParsed, "correctness", "the queued rebuild dropped the deleted score")
+}
+
+// callAs sends a request as a signed-in dashboard user with an email.
+func (e *tracesAPITestEnv) callAs(t *testing.T, user, method, uri string, body any) int {
+	t.Helper()
+	return e.callWithIdentity(t, map[schemas.BifrostContextKey]string{schemas.BifrostContextKeyUserID: "id-" + user, schemas.BifrostContextKeyUserEmail: user}, method, uri, body)
+}
+
+// callWithIdentity sends a request with the user keys the auth middleware stamps on it.
+func (e *tracesAPITestEnv) callWithIdentity(t *testing.T, identity map[schemas.BifrostContextKey]string, method, uri string, body any) int {
+	t.Helper()
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(method)
+	ctx.Request.SetRequestURI(uri)
+	ctx.Request.Header.SetHost("bifrost.test")
+	for key, value := range identity {
+		ctx.SetUserValue(key, value)
+	}
+	if body != nil {
+		data, err := schemas.MarshalSorted(body)
+		require.NoError(t, err)
+		ctx.Request.SetBody(data)
+	}
+	e.router.Handler(ctx)
+	return ctx.Response.StatusCode()
+}
+
+// The reviewer is the user on the request's grant: one with no email is told apart by id, so two
+// signed-in users of a deployment without emails cannot edit each other's reviews.
+func TestTraceReviewAuthorComesFromTheGrant(t *testing.T) {
+	ctx := context.Background()
+	env := newTracesAPITestEnv(t)
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, []*logstore.TraceSpan{{ProjectID: "p1", TraceID: "t1", SpanID: "root", Source: logstore.TraceSourceOTel, Name: "run", StartTime: time.Now().UTC().Add(-time.Minute)}}))
+	as := func(id string) map[schemas.BifrostContextKey]string {
+		return map[schemas.BifrostContextKey]string{schemas.BifrostContextKeyUserID: id}
+	}
+	base := "/api/traces/trace/p1/t1"
+	require.NoError(t, env.store.UpsertTraceScores(ctx, []*logstore.TraceScore{{ID: "s1", ProjectID: "p1", TraceID: "t1", Name: "q", Value: new(1.0), Source: logstore.TraceAuthorHuman, Author: "u-alice"}}))
+	assert.Equal(t, fasthttp.StatusOK, env.callWithIdentity(t, as("u-alice"), "POST", base+"/scores", map[string]any{"id": "s1", "name": "q", "value": 2}))
+	assert.Equal(t, fasthttp.StatusForbidden, env.callWithIdentity(t, as("u-bob"), "POST", base+"/scores", map[string]any{"id": "s1", "name": "q", "value": 0}))
+	assert.Equal(t, fasthttp.StatusForbidden, env.callWithIdentity(t, as("u-bob"), "DELETE", base+"/scores/s1", nil))
+	assert.Equal(t, fasthttp.StatusOK, env.callWithIdentity(t, as("u-alice"), "DELETE", base+"/scores/s1", nil))
+}
+
+// A reviewer edits and deletes only their own scores and comments, never another reviewer's.
+func TestTraceReviewChangesOnlyTheCallersOwnReviews(t *testing.T) {
+	ctx := context.Background()
+	env := newTracesAPITestEnv(t)
+	start := time.Now().UTC().Add(-time.Minute)
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, []*logstore.TraceSpan{{ProjectID: "p1", TraceID: "t1", SpanID: "root", Source: logstore.TraceSourceOTel, Name: "run", StartTime: start}}))
+	require.NoError(t, env.store.UpsertTraceScores(ctx, []*logstore.TraceScore{{ID: "alice-score", ProjectID: "p1", TraceID: "t1", Name: "q", Value: new(1.0), Source: logstore.TraceAuthorHuman, Author: "alice@example.com"}}))
+	require.NoError(t, env.store.CreateTraceComment(ctx, &logstore.TraceComment{ID: "alice-comment", ProjectID: "p1", TraceID: "t1", Text: "mine", Source: logstore.TraceAuthorHuman, Author: "alice@example.com"}))
+	base := "/api/traces/trace/p1/t1"
+
+	assert.Equal(t, fasthttp.StatusForbidden, env.callAs(t, "bob@example.com", "POST", base+"/scores", map[string]any{"id": "alice-score", "name": "q", "value": 0}))
+	assert.Equal(t, fasthttp.StatusForbidden, env.callAs(t, "bob@example.com", "DELETE", base+"/scores/alice-score", nil))
+	assert.Equal(t, fasthttp.StatusForbidden, env.callAs(t, "bob@example.com", "DELETE", base+"/comments/alice-comment", nil))
+	scores, err := env.store.ListTraceScores(ctx, "p1", "t1")
+	require.NoError(t, err)
+	require.Len(t, scores, 1)
+	assert.Equal(t, "alice@example.com", scores[0].Author)
+	assert.Equal(t, 1.0, *scores[0].Value)
+
+	assert.Equal(t, fasthttp.StatusOK, env.callAs(t, "alice@example.com", "POST", base+"/scores", map[string]any{"id": "alice-score", "name": "q", "value": 0}))
+	assert.Equal(t, fasthttp.StatusOK, env.callAs(t, "alice@example.com", "DELETE", base+"/scores/alice-score", nil))
+	assert.Equal(t, fasthttp.StatusOK, env.callAs(t, "alice@example.com", "DELETE", base+"/comments/alice-comment", nil))
 }
