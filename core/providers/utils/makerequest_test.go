@@ -1186,6 +1186,90 @@ func BenchmarkTransport_Streamed_Default(b *testing.B) {
 }
 func BenchmarkTransport_Streamed_Context(b *testing.B) { benchmarkStreamed(b, NewContextTransport()) }
 
+// benchHeaderServer serves the same bodies as benchServer with a Set-Cookie of
+// cookieBytes, so a large value pushes the header block past the 4 KB read buffer.
+func benchHeaderServer(b *testing.B, streamed bool, cookieBytes int) *fasthttputil.InmemoryListener {
+	b.Helper()
+	ln := fasthttputil.NewInmemoryListener()
+	cookie := "edge=" + strings.Repeat("c", cookieBytes) + "; Path=/; Secure"
+	server := &fasthttp.Server{
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Add("Set-Cookie", cookie)
+			if !streamed {
+				ctx.SetContentType("application/json")
+				ctx.SetBodyString(`{"id":"chatcmpl-1","choices":[{"message":{"content":"hello"}}]}`)
+				return
+			}
+			ctx.SetContentType("text/event-stream")
+			ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+				for i := 0; i < 20; i++ {
+					fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"tok%d\"}}]}\n\n", i)
+				}
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			})
+		},
+	}
+	go server.Serve(ln) //nolint:errcheck
+	b.Cleanup(func() { ln.Close() })
+	return ln
+}
+
+// BenchmarkTransport_ResponseHeaders measures the context transport with a
+// normal header block and with one larger than the client's 4 KB read buffer.
+func BenchmarkTransport_ResponseHeaders(b *testing.B) {
+	for _, size := range []struct {
+		name  string
+		bytes int
+	}{{"200B", 200}, {"5KB", 5000}} {
+		for _, streamed := range []bool{false, true} {
+			mode := "buffered"
+			if streamed {
+				mode = "streamed"
+			}
+			b.Run(size.name+"/"+mode, func(b *testing.B) {
+				ln := benchHeaderServer(b, streamed, size.bytes)
+				client := benchClient(ln, NewContextTransport(), streamed)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				buf := make([]byte, 4096)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					req := fasthttp.AcquireRequest()
+					resp := fasthttp.AcquireResponse()
+					req.SetRequestURI("http://bench/")
+					req.Header.SetMethod("POST")
+					if streamed {
+						req.SetBodyString(`{"model":"m","messages":[],"stream":true}`)
+						if err := DoStreamingRequest(ctx, client, req, resp); err != nil {
+							b.Fatalf("DoStreamingRequest: %v", err)
+						}
+						stream := resp.BodyStream()
+						for {
+							if _, err := stream.Read(buf); err != nil {
+								if !errors.Is(err, io.EOF) {
+									b.Fatalf("read: %v", err)
+								}
+								break
+							}
+						}
+						resp.CloseBodyStream() //nolint:errcheck
+					} else {
+						req.SetBodyString(`{"model":"m","messages":[]}`)
+						_, bifrostErr, wait := MakeRequestWithContext(ctx, client, req, resp)
+						wait()
+						if bifrostErr != nil || resp.StatusCode() != 200 {
+							b.Fatalf("request failed: %v", bifrostErr)
+						}
+					}
+					fasthttp.ReleaseRequest(req)
+					fasthttp.ReleaseResponse(resp)
+				}
+			})
+		}
+	}
+}
+
 // TestContextTransport_BufferedLateCancelDoesNotPoisonPool guards the ownership
 // rule on the buffered path: the cancel watcher must be stopped before the
 // connection is returned to the pool. The test hook fires at the release
