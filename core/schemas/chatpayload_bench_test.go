@@ -286,3 +286,35 @@ func BenchmarkChatMessagesUnmarshal(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkDeepCopyChatMessage measures the per-block copy that prompt-cache
+// injection and Bedrock conversion run on the request path. The text+image
+// message is the common case; the video variant covers the video_url branch.
+func BenchmarkDeepCopyChatMessage(b *testing.B) {
+	textImage := ChatMessage{
+		Role: ChatMessageRoleUser,
+		Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{
+			{Type: ChatContentBlockTypeText, Text: Ptr("What is in this picture?")},
+			{Type: ChatContentBlockTypeImage, ImageURLStruct: &ChatInputImage{URL: "https://example.com/cat.png", Detail: Ptr("low")}},
+		}},
+	}
+	b.Run("text_image", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = DeepCopyChatMessage(textImage)
+		}
+	})
+	video := ChatMessage{
+		Role: ChatMessageRoleUser,
+		Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{
+			{Type: ChatContentBlockTypeText, Text: Ptr("Describe the clip.")},
+			{Type: ChatContentBlockTypeVideo, VideoURLStruct: &ChatInputVideo{URL: "https://example.com/clip.mp4"}},
+		}},
+	}
+	b.Run("text_video", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = DeepCopyChatMessage(video)
+		}
+	})
+}

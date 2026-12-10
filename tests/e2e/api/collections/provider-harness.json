@@ -391312,6 +391312,249 @@
           }
         }
       ]
+    },
+    {
+      "name": "450. Chat video_url content part: passthrough and provider gating (PR #5500) (video-url-content-part)",
+      "description": "OpenAI-style `video_url` chat content parts (`{\"type\":\"video_url\",\"video_url\":{\"url\":...}}`) are the vLLM/SGLang/OpenRouter extension; they are not in OpenAI's spec. They used to lose their payload at unmarshal (`ChatContentBlock` had no `video_url` field). Now the payload is kept, and `prepareChatRequest` lets it reach only OpenRouter, vLLM and SGL: for every other provider each `video_url` part becomes a text placeholder, so a video earlier in the history does not fail the request (Bedrock rejected the unknown block; OpenAI rejects the unknown part).\n\nCases 1-3 send a 2-second 96x64 base64 MP4 to `openrouter/google/gemini-2.5-flash` and pin a 200 with assistant content (pre-fix these fail). Cases 4-6 replay the same video as history to OpenAI, Anthropic and Bedrock with a text follow-up and pin a 200 with content.\n\nRoutes covered: native `/v1/chat/completions` (unary + stream) and the `/openai` drop-in. Not covered, by design: `/v1/responses` (Responses input has no `video_url` part type; a chat video converted to Responses becomes the same placeholder) and the `/anthropic`, `/genai`, `/bedrock` drop-ins (no `video_url` construct on those wires).",
+      "item": [
+        {
+          "name": "OpenRouter google/gemini-2.5-flash: /v1/chat/completions video_url content part - unary",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 (video_url payload reached OpenRouter)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('assistant answered about the clip', function () { var j = pm.response.json(); var c = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content; pm.expect(c, 'no content: ' + pm.response.text()).to.be.a('string').and.not.empty; });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openrouter/google/gemini-2.5-flash\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"This is a short synthetic test clip. In one short sentence, describe what you see.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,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\"}}]}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "OpenRouter google/gemini-2.5-flash: /v1/chat/completions video_url content part - stream",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 (video_url payload reached OpenRouter)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var text = pm.response.text();",
+                  "pm.test('no error event in stream', function () { pm.expect(text).to.not.match(/\"error\"\\s*:/); });",
+                  "pm.test('stream carried assistant content and finished', function () { var got = ''; text.split('\\n').forEach(function (l) { if (l.indexOf('data: ') !== 0 || l === 'data: [DONE]') { return; } try { var j = JSON.parse(l.slice(6)); var d = j.choices && j.choices[0] && j.choices[0].delta; if (d && typeof d.content === 'string') { got += d.content; } } catch (e) {} }); pm.expect(got, 'no streamed content: ' + text.slice(0, 500)).to.not.be.empty; pm.expect(text).to.include('[DONE]'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openrouter/google/gemini-2.5-flash\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"This is a short synthetic test clip. In one short sentence, describe what you see.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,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\"}}]}],\"stream\":true}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "OpenRouter google/gemini-2.5-flash: /openai drop-in video_url content part - unary",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 (video_url payload reached OpenRouter)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('assistant answered about the clip', function () { var j = pm.response.json(); var c = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content; pm.expect(c, 'no content: ' + pm.response.text()).to.be.a('string').and.not.empty; });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openrouter/google/gemini-2.5-flash\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"This is a short synthetic test clip. In one short sentence, describe what you see.\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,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\"}}]}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "OpenAI gpt-4o-mini: /v1/chat/completions video_url in history - unary",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 (a video in the history does not fail a OpenAI request)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('assistant answered the follow-up', function () { var j = pm.response.json(); var c = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content; pm.expect(c, 'no content: ' + pm.response.text()).to.be.a('string').and.not.empty; });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"This is a short synthetic test clip. In one short sentence, describe what you see.\"\n        },\n        {\n          \"type\": \"video_url\",\n          \"video_url\": {\n            \"url\": \"data:video/mp4;base64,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\"\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": \"A short synthetic test clip.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word OK.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Anthropic claude-haiku-4-5: /v1/chat/completions video_url in history - unary",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 (a video in the history does not fail a Anthropic request)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('assistant answered the follow-up', function () { var j = pm.response.json(); var c = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content; pm.expect(c, 'no content: ' + pm.response.text()).to.be.a('string').and.not.empty; });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"This is a short synthetic test clip. In one short sentence, describe what you see.\"\n        },\n        {\n          \"type\": \"video_url\",\n          \"video_url\": {\n            \"url\": \"data:video/mp4;base64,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\"\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": \"A short synthetic test clip.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word OK.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Bedrock global.anthropic.claude-haiku-4-5-20251001-v1:0: /v1/chat/completions video_url in history - unary",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200 (a video in the history does not fail a Bedrock request)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('assistant answered the follow-up', function () { var j = pm.response.json(); var c = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content; pm.expect(c, 'no content: ' + pm.response.text()).to.be.a('string').and.not.empty; });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"This is a short synthetic test clip. In one short sentence, describe what you see.\"\n        },\n        {\n          \"type\": \"video_url\",\n          \"video_url\": {\n            \"url\": \"data:video/mp4;base64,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\"\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": \"A short synthetic test clip.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word OK.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

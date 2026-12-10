@@ -12496,3 +12496,126 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
 	}
 }
+
+// videoChatRequest is a chat turn carrying a video_url part, the shape vLLM and OpenRouter accept.
+func videoChatRequest(provider schemas.ModelProvider) *schemas.BifrostChatRequest {
+	return &schemas.BifrostChatRequest{Provider: provider, Model: "some-model", Input: []schemas.ChatMessage{{
+		Role: schemas.ChatMessageRoleUser,
+		Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("what happens in this clip?")},
+			{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: "data:video/mp4;base64,AAAA"}},
+		}},
+	}}}
+}
+
+// videoCaptureStub records the chat request each dispatch hands the provider.
+type videoCaptureStub struct {
+	stubProvider
+	chatReq *schemas.BifrostChatRequest
+}
+
+func (s *videoCaptureStub) ChatCompletion(_ *schemas.BifrostContext, _ schemas.Key, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	s.chatReq = req
+	return &schemas.BifrostChatResponse{}, nil
+}
+
+func (s *videoCaptureStub) ChatCompletionStream(_ *schemas.BifrostContext, _ schemas.PostHookRunner, _ func(context.Context), _ schemas.Key, req *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	s.chatReq = req
+	return nil, nil
+}
+
+// video_url is not in OpenAI's spec: it reaches only the wires that accept it, and a video
+// in the history becomes a placeholder everywhere else instead of failing the request
+// (Bedrock rejects the unknown block, OpenAI rejects the unknown part). vLLM and SGLang
+// accept it on their OpenAI-compatible endpoint only: a key or alias that switches them to
+// the Anthropic-compatible one gets the placeholder, since Messages has no video block.
+func TestDispatchChat_VideoURLOnlyReachesSupportingWires(t *testing.T) {
+	anthropicEndpoints := schemas.Key{UseAnthropicEndpoints: schemas.Ptr(true)}
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		base     schemas.ModelProvider // set for a custom provider
+		key      schemas.Key
+		keeps    bool
+	}{
+		{name: "openrouter", provider: schemas.OpenRouter, keeps: true},
+		{name: "vllm", provider: schemas.VLLM, keeps: true},
+		{name: "sgl", provider: schemas.SGL, keeps: true},
+		{name: "vllm on anthropic endpoints", provider: schemas.VLLM, key: anthropicEndpoints},
+		{name: "sgl on anthropic endpoints", provider: schemas.SGL, key: anthropicEndpoints},
+		{name: "openai", provider: schemas.OpenAI},
+		{name: "anthropic", provider: schemas.Anthropic},
+		{name: "bedrock", provider: schemas.Bedrock},
+		{name: "gemini", provider: schemas.Gemini},
+		{name: "groq", provider: schemas.Groq},
+		{name: "custom provider on openai", provider: "my-gateway", base: schemas.OpenAI},
+	}
+	for _, tc := range cases {
+		for _, stream := range []bool{false, true} {
+			name := tc.name
+			if stream {
+				name += " stream"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				if tc.base != "" {
+					ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, tc.base)
+				}
+				stub := &videoCaptureStub{stubProvider: stubProvider{key: tc.provider}}
+				req := videoChatRequest(tc.provider)
+				if stream {
+					_, bifrostErr := (&Bifrost{}).dispatchChatStream(ctx, stub, &schemas.ProviderConfig{}, tc.key, req, nil, nil)
+					require.Nil(t, bifrostErr)
+				} else {
+					_, bifrostErr := (&Bifrost{}).dispatchChat(ctx, stub, &schemas.ProviderConfig{}, tc.key, req, req)
+					require.Nil(t, bifrostErr)
+				}
+				require.NotNil(t, stub.chatReq)
+				block := stub.chatReq.Input[0].Content.ContentBlocks[1]
+				if tc.keeps {
+					require.NotNil(t, block.VideoURLStruct, "this wire accepts video_url and must receive it")
+					require.Equal(t, "data:video/mp4;base64,AAAA", block.VideoURLStruct.URL)
+					return
+				}
+				require.Equal(t, schemas.ChatContentBlockTypeText, block.Type)
+				require.NotNil(t, block.Text)
+				require.Equal(t, schemas.UnsupportedVideoPlaceholder, *block.Text)
+				require.Nil(t, block.VideoURLStruct)
+				require.NotNil(t, req.Input[0].Content.ContentBlocks[1].VideoURLStruct,
+					"the caller's request must keep its video for a fallback that accepts it")
+			})
+		}
+	}
+}
+
+// BenchmarkChatVideoURLRequest measures the per-attempt video_url gate. A request without
+// video is the common case and pays only the content scan.
+func BenchmarkChatVideoURLRequest(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	imageReq := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "some-model", Input: []schemas.ChatMessage{{
+		Role: schemas.ChatMessageRoleUser,
+		Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("what is in this picture?")},
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.png"}},
+		}},
+	}}}
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		req      *schemas.BifrostChatRequest
+	}{
+		{"openai/text_image", schemas.OpenAI, imageReq},
+		{"openai/text_video", schemas.OpenAI, videoChatRequest(schemas.OpenAI)},
+		{"openrouter/text_video", schemas.OpenRouter, videoChatRequest(schemas.OpenRouter)},
+	}
+	for _, tc := range cases {
+		// Boxed once, as dispatch receives it: converting the struct per call would allocate.
+		var provider schemas.Provider = stubProvider{key: tc.provider}
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = chatVideoURLRequest(ctx, provider, schemas.Key{}, tc.req)
+			}
+		})
+	}
+}

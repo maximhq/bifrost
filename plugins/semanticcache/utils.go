@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -292,10 +293,6 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 		"stream": bifrost.IsStreamRequestType(req.RequestType),
 	}
 
-	if attachments := plugin.extractAttachmentsForCaching(state, req); len(attachments) > 0 {
-		metadata["attachments"] = attachments
-	}
-
 	// request_family separates endpoints whose input and params hash the same,
 	// such as chat and responses (issue #7560). It is set after the params so
 	// extra params cannot override it. Stream variants share a family because
@@ -359,6 +356,15 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 		metadata["request_family"] = schemas.ImageGenerationRequest
 	default:
 		return nil, fmt.Errorf("unsupported request type for semantic caching")
+	}
+
+	// The attachment keys come from the request's messages and are set after the
+	// params. A request body field of the same name is still forwarded to providers
+	// that pass extra params through, so it stays in the key, moved under
+	// forwardedReservedParamsKey where it can neither replace nor imitate them.
+	moveForwardedReservedParams(metadata)
+	if key, attachments := plugin.extractAttachmentsForCaching(state, req); attachments != nil {
+		metadata[key] = attachments
 	}
 
 	// identity_scope keeps entries with the identity that wrote them (see
@@ -533,34 +539,98 @@ func isResponsesToolCallItem(t schemas.ResponsesMessageType) bool {
 	return false
 }
 
-// extractAttachmentsForCaching collects image/file URLs referenced by the
-// request input in document order. Attachments are part of the cache key —
-// two messages with identical text but different images must not collide.
-// Honors ExcludeSystemPrompt via getInputForCaching. Returns nil for
-// request types without attachment-bearing content blocks.
-func (plugin *Plugin) extractAttachmentsForCaching(state *cacheState, req *schemas.BifrostRequest) []string {
+// Metadata keys holding a request's attachments. Chat requests with a video part
+// use typedAttachmentsMetadataKey so each entry says whether it is an image or a
+// video; every other request keeps the bare URL list under attachmentsMetadataKey,
+// so entries written before video support still match.
+const (
+	attachmentsMetadataKey      = "attachments"
+	typedAttachmentsMetadataKey = "typed_attachments"
+)
+
+// forwardedReservedParamsKey holds request body fields named like a key the plugin
+// derives itself (see moveForwardedReservedParams).
+const forwardedReservedParamsKey = "forwarded_reserved_params"
+
+// moveForwardedReservedParams moves extra params named like a plugin-derived key,
+// including forwardedReservedParamsKey itself, into one map under
+// forwardedReservedParamsKey. Their values stay in the hash, and the derived keys
+// and that map can only be written by the plugin.
+func moveForwardedReservedParams(metadata map[string]interface{}) {
+	var forwarded map[string]interface{}
+	for _, name := range [...]string{attachmentsMetadataKey, typedAttachmentsMetadataKey, forwardedReservedParamsKey} {
+		if value, ok := metadata[name]; ok {
+			if forwarded == nil {
+				forwarded = make(map[string]interface{}, 1)
+			}
+			forwarded[name] = value
+			delete(metadata, name)
+		}
+	}
+	if forwarded != nil {
+		metadata[forwardedReservedParamsKey] = forwarded
+	}
+}
+
+// cacheAttachment is one entry of the typed attachment key.
+type cacheAttachment struct {
+	Type schemas.ChatContentBlockType `json:"type"`
+	URL  string                       `json:"url"`
+}
+
+// extractAttachmentsForCaching collects image/video/file URLs referenced by the
+// request input in document order, and returns them with the metadata key they
+// belong under. Attachments are part of the cache key: two messages with identical
+// text but different images or videos must not collide. Honors ExcludeSystemPrompt
+// via getInputForCaching. Returns nil attachments for request types without
+// attachment-bearing content blocks.
+func (plugin *Plugin) extractAttachmentsForCaching(state *cacheState, req *schemas.BifrostRequest) (string, any) {
 	switch req.RequestType {
 	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest:
 		messages, ok := plugin.getInputForCaching(state, req).([]schemas.ChatMessage)
 		if !ok {
-			return nil
+			return "", nil
 		}
-		var attachments []string
+		if !slices.ContainsFunc(messages, chatMessageHasVideo) {
+			var attachments []string
+			for _, msg := range messages {
+				if msg.Content == nil {
+					continue
+				}
+				for _, block := range msg.Content.ContentBlocks {
+					if block.ImageURLStruct != nil && block.ImageURLStruct.URL != "" {
+						attachments = append(attachments, block.ImageURLStruct.URL)
+					}
+				}
+			}
+			if len(attachments) == 0 {
+				return "", nil
+			}
+			return attachmentsMetadataKey, attachments
+		}
+		var typed []cacheAttachment
 		for _, msg := range messages {
-			if msg.Content == nil || msg.Content.ContentBlocks == nil {
+			if msg.Content == nil {
 				continue
 			}
 			for _, block := range msg.Content.ContentBlocks {
 				if block.ImageURLStruct != nil && block.ImageURLStruct.URL != "" {
-					attachments = append(attachments, block.ImageURLStruct.URL)
+					typed = append(typed, cacheAttachment{Type: schemas.ChatContentBlockTypeImage, URL: block.ImageURLStruct.URL})
+				}
+				if isChatVideoBlock(block) {
+					video := cacheAttachment{Type: schemas.ChatContentBlockTypeVideo}
+					if block.VideoURLStruct != nil {
+						video.URL = block.VideoURLStruct.URL
+					}
+					typed = append(typed, video)
 				}
 			}
 		}
-		return attachments
+		return typedAttachmentsMetadataKey, typed
 	case schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest:
 		messages, ok := plugin.getInputForCaching(state, req).([]schemas.ResponsesMessage)
 		if !ok {
-			return nil
+			return "", nil
 		}
 		var attachments []string
 		for _, msg := range messages {
@@ -576,9 +646,23 @@ func (plugin *Plugin) extractAttachmentsForCaching(state *cacheState, req *schem
 				}
 			}
 		}
-		return attachments
+		if len(attachments) == 0 {
+			return "", nil
+		}
+		return attachmentsMetadataKey, attachments
 	}
-	return nil
+	return "", nil
+}
+
+// isChatVideoBlock reports whether block is a video part. Every video part counts,
+// even one with an empty URL or no video_url object: dispatch turns it into a
+// placeholder for providers without video, so it is not a text-only request.
+func isChatVideoBlock(block schemas.ChatContentBlock) bool {
+	return block.Type == schemas.ChatContentBlockTypeVideo || block.VideoURLStruct != nil
+}
+
+func chatMessageHasVideo(msg schemas.ChatMessage) bool {
+	return msg.Content != nil && slices.ContainsFunc(msg.Content.ContentBlocks, isChatVideoBlock)
 }
 
 // extractChatMessageContent flattens a ChatMessage's content (string or

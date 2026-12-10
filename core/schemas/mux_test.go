@@ -3134,3 +3134,24 @@ func TestToolChoiceAllowedTools_CustomEntryNameSurvivesResponses(t *testing.T) {
 		t.Fatalf("chat entry = %+v", back)
 	}
 }
+
+// TestToResponsesMessagesReplacesVideoURL: Responses has no video part, so a chat
+// video_url converted for a Responses wire becomes a placeholder text block rather
+// than an empty block of an unknown type.
+func TestToResponsesMessagesReplacesVideoURL(t *testing.T) {
+	msg := ChatMessage{
+		Role: ChatMessageRoleUser,
+		Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{
+			{Type: ChatContentBlockTypeText, Text: Ptr("describe")},
+			{Type: ChatContentBlockTypeVideo, VideoURLStruct: &ChatInputVideo{URL: "https://example.com/clip.mp4"}},
+		}},
+	}
+	out := msg.ToResponsesMessages()
+	if len(out) != 1 || out[0].Content == nil || len(out[0].Content.ContentBlocks) != 2 {
+		t.Fatalf("unexpected conversion: %+v", out)
+	}
+	got := out[0].Content.ContentBlocks[1]
+	if got.Type != ResponsesInputMessageContentBlockTypeText || got.Text == nil || *got.Text != UnsupportedVideoPlaceholder {
+		t.Fatalf("want placeholder input_text, got type=%q text=%v", got.Type, got.Text)
+	}
+}

@@ -199,6 +199,26 @@ const withImage = (prompt, dataUrl) =>
     },
   ]);
 
+// Two stand-in video data URLs. The suite's chat model takes no video_url, so the gateway
+// replaces the part with a text placeholder before the provider sees it: the video rows
+// check the cache key only, and these bytes never have to decode.
+const videoDataUrl = (label) => "data:video/mp4;base64," + Buffer.from(`scw-${label}-video`).toString("base64");
+const RED_MP4 = videoDataUrl("red");
+const BLUE_MP4 = videoDataUrl("blue");
+const withVideo = (prompt, dataUrl, extra = {}) =>
+  chatMessages(
+    [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: prompt },
+          { type: "video_url", video_url: { url: dataUrl } },
+        ],
+      },
+    ],
+    extra,
+  );
+
 const fn = (name, description, props) => ({
   type: "function",
   function: { name, description, parameters: { type: "object", properties: props, required: Object.keys(props) } },
@@ -556,6 +576,19 @@ function folderD() {
     write("D16 image attachment write", "chat", withImage("D16: what color is this image? One word.", RED_PNG), [H.key("d16")], { save: "d16" }),
     hit("D16 same image hits", "chat", withImage("D16: what color is this image? One word.", RED_PNG), [H.key("d16")], { same: "d16" }),
     miss("D16 another image misses", "chat", withImage("D16: what color is this image? One word.", BLUE_PNG), [H.key("d16")], { distinct: ["d16"] }),
+    // D26: a video_url part keys the entry like an image does, and so does its kind: the same
+    // URL sent as an image is another entry.
+    write("D26 video attachment write", "chat", withVideo("D26: what happens in this clip? One word.", RED_MP4), [H.key("d26")], { save: "d26" }),
+    hit("D26 same video hits", "chat", withVideo("D26: what happens in this clip? One word.", RED_MP4), [H.key("d26")], { same: "d26" }),
+    miss("D26 another video misses", "chat", withVideo("D26: what happens in this clip? One word.", BLUE_MP4), [H.key("d26")], { distinct: ["d26"] }),
+    write("D26 write with a video at an image's URL", "chat", withVideo("D26: what color is this? One word.", RED_PNG), [H.key("d26b")], { save: "d26b" }),
+    hit("D26 that video hits", "chat", withVideo("D26: what color is this? One word.", RED_PNG), [H.key("d26b")], { same: "d26b" }),
+    miss("D26 the same URL as an image misses", "chat", withImage("D26: what color is this? One word.", RED_PNG), [H.key("d26b")], { distinct: ["d26b"] }),
+    // An empty video part still reaches the provider (as a placeholder where video is not
+    // accepted), so it never hits the same text sent without one.
+    write("D26 text-only write", "chat", chat("D26: what is in this message? One word."), [H.key("d26c")], { save: "d26c" }),
+    hit("D26 text-only hits", "chat", chat("D26: what is in this message? One word."), [H.key("d26c")], { same: "d26c" }),
+    miss("D26 the same text with an empty video part misses", "chat", withVideo("D26: what is in this message? One word.", ""), [H.key("d26c")], { distinct: ["d26c"] }),
     d17Items,
     write("D18 write with seed 7", "chat", chat("D18: reply with one word: ready.", { seed: 7 }), [H.key("d18")], { save: "d18" }),
     hit("D18 seed 7 hits", "chat", chat("D18: reply with one word: ready.", { seed: 7 }), [H.key("d18")], { same: "d18" }),
@@ -653,6 +686,18 @@ function folderX() {
     hit("X10 image generation hits with the same image", "image", image(IMAGE_PAIR.canonical), [H.key("x10")], { same: "x10", fingerprint: [{ path: "data.0.b64_json", equals: "x10" }] }),
     write("X11 OpenAI SDK route write", "openai", chat("X11: reply with one word: ready.", { model: "gpt-4o-mini" }), [H.key("x11")], { save: "x11" }),
     hit("X11 OpenAI SDK route hits", "openai", chat("X11: reply with one word: ready.", { model: "gpt-4o-mini" }), [H.key("x11")], { same: "x11" }),
+    // X13: the /openai route builds the same chat request, so a video keys its entry there
+    // too, streamed and not.
+    ...[false, true].flatMap((stream) => {
+      const k = `x13${stream ? "s" : ""}`;
+      const label = `X13 OpenAI SDK route${stream ? " stream" : ""}`;
+      const body = (dataUrl) => withVideo("X13: what happens in this clip? One word.", dataUrl, { model: "gpt-4o-mini", ...(stream ? { max_tokens: 12, stream: true } : {}) });
+      return [
+        write(`${label} video write`, "openai", body(RED_MP4), [H.key(k)], { save: k, ...(stream ? { headersMatch: "stream", stream: { done: true, finalOnly: true, save: k } } : {}) }),
+        hit(`${label} same video hits`, "openai", body(RED_MP4), [H.key(k)], { same: k, ...(stream ? { headersMatch: "stream", stream: { done: true, finalOnly: true, compare: k } } : {}) }),
+        miss(`${label} another video misses`, "openai", body(BLUE_MP4), [H.key(k)], { distinct: [k] }),
+      ];
+    }),
     write("X12 Anthropic SDK route write", "anthropic", anthropicBody, [H.key("x12"), H.anthropicVersion()], { source: "headers", noBodyCacheDebug: true, save: "x12", saveReq: "x12a" }),
     hit("X12 Anthropic SDK route hits", "anthropic", anthropicBody, [H.key("x12"), H.anthropicVersion()], { source: "headers", noBodyCacheDebug: true, same: "x12", saveReq: "x12b" }),
     logRow("X12 the write's log row is a miss", "x12a", { outcome: "miss", same: "x12" }),
@@ -686,6 +731,15 @@ function folderT() {
     write("T6 streamed forced tool call is written", "chat", forced(), [H.key("t6b")], { save: "t6b", stream: { finalOnly: true, save: "t6b" } }),
     hit("T6 streamed forced tool call replays its tool_calls deltas", "chat", forced(), [H.key("t6b")], { same: "t6b", stream: { finalOnly: true, compare: "t6b" } }),
     putPlugin("T6 restore baseline", DIRECT()),
+    write("T8 chat stream with a video write", "chat", withVideo("T8: count to three.", RED_MP4, { max_tokens: 12, stream: true }), [H.key("t8")], {
+      save: "t8",
+      stream: { done: true, finalOnly: true, save: "t8" },
+    }),
+    hit("T8 the same video replays the stream", "chat", withVideo("T8: count to three.", RED_MP4, { max_tokens: 12, stream: true }), [H.key("t8")], {
+      same: "t8",
+      stream: { done: true, finalOnly: true, compare: "t8" },
+    }),
+    miss("T8 another video misses", "chat", withVideo("T8: count to three.", BLUE_MP4, { max_tokens: 12, stream: true }), [H.key("t8")], { distinct: ["t8"] }),
     logRow("T7 the stream hit's log row", "t2", { outcome: "direct", same: "t1", fields: [{ path: "status", eq: "success" }] }),
   ]);
 }
@@ -1010,6 +1064,38 @@ function folderS() {
     write("S19 write with an image", "chat", withImage(p1.canonical, RED_PNG), [H.key("s19")], { save: "s19", ...embedded }),
     hit("S19 the same image hits", "chat", withImage(p1.canonical, RED_PNG), [H.key("s19")], { same: "s19" }),
     miss("S19 a paraphrase with another image misses", "chat", withImage(p1.paraphrase, BLUE_PNG), [H.key("s19")], { distinct: ["s19"] }),
+    // S32: a video is matched like an image (S19), and its kind is part of the key. Semantic
+    // search filters on the params hash alone, so without the kind the same text with the same
+    // URL as an image would be a semantic hit on the video's entry.
+    ...[
+      ["chat", "/v1", {}],
+      ["openai", "/openai", { model: "gpt-4o-mini" }],
+    ].flatMap(([route, routeLabel, routeExtra]) =>
+      [false, true].flatMap((stream) => {
+        const k = `s32${route === "openai" ? "o" : ""}${stream ? "s" : ""}`;
+        const label = `S32 ${routeLabel}${stream ? " stream" : ""}`;
+        const body = (prompt, dataUrl) => withVideo(prompt, dataUrl, { ...routeExtra, ...(stream ? { max_tokens: 12, stream: true } : {}) });
+        return [
+          write(`${label} write with a video`, route, body(p1.canonical, RED_MP4), [H.key(k)], { save: k, ...embedded, ...(stream ? { stream: { finalOnly: true, save: k } } : {}) }),
+          hit(`${label} the same video hits`, route, body(p1.canonical, RED_MP4), [H.key(k)], { same: k, ...(stream ? { stream: { finalOnly: true, compare: k } } : {}) }),
+          hit(
+            `${label} a paraphrase with the same video is a semantic hit`,
+            route,
+            body(p1.paraphrase, RED_MP4),
+            [H.key(k)],
+            stream ? { ...semanticHit(k, { headersMatch: "stream" }), stream: { done: true, finalOnly: true, compare: k } } : semanticHit(k),
+          ),
+          miss(`${label} the same text with another video misses`, route, body(p1.canonical, BLUE_MP4), [H.key(k)], { distinct: [k], ...embedded }),
+          miss(`${label} a paraphrase with another video misses`, route, body(p1.paraphrase, BLUE_MP4), [H.key(k)], { distinct: [k], ...embedded }),
+        ];
+      }),
+    ),
+    write("S32 write with a video at an image's URL", "chat", withVideo(p2.canonical, RED_PNG), [H.key("s32b")], { save: "s32b", ...embedded }),
+    hit("S32 that video hits", "chat", withVideo(p2.canonical, RED_PNG), [H.key("s32b")], { same: "s32b" }),
+    miss("S32 the same text with that URL as an image misses", "chat", withImage(p2.canonical, RED_PNG), [H.key("s32b")], { distinct: ["s32b"], ...embedded }),
+    write("S32 text-only write", "chat", chat(p3.canonical), [H.key("s32c")], { save: "s32c", ...embedded }),
+    hit("S32 text-only hits", "chat", chat(p3.canonical), [H.key("s32c")], { same: "s32c" }),
+    miss("S32 the same text with an empty video part misses", "chat", withVideo(p3.canonical, ""), [H.key("s32c")], { distinct: ["s32c"], ...embedded }),
     write("S20 embeddings write takes the direct path", "embed", embedding("S20: semantic cache wiring"), [H.key("s20")], { save: "s20", embedding: false }),
     hit("S20 embeddings hit direct", "embed", embedding("S20: semantic cache wiring"), [H.key("s20")], { same: "s20" }),
     write("S21 responses write", "responses", responses(p2.canonical), [H.key("s21")], { save: "s21", ...embedded }),

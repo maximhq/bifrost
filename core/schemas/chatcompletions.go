@@ -1420,6 +1420,7 @@ const (
 	ChatContentBlockTypeInputAudio ChatContentBlockType = "input_audio"
 	ChatContentBlockTypeFile       ChatContentBlockType = "file"
 	ChatContentBlockTypeRefusal    ChatContentBlockType = "refusal"
+	ChatContentBlockTypeVideo      ChatContentBlockType = "video_url"
 )
 
 // ChatContentBlock represents a content block in a message.
@@ -1428,6 +1429,7 @@ type ChatContentBlock struct {
 	Text           *string              `json:"text,omitempty"`
 	Refusal        *string              `json:"refusal,omitempty"`
 	ImageURLStruct *ChatInputImage      `json:"image_url,omitempty"`
+	VideoURLStruct *ChatInputVideo      `json:"video_url,omitempty"`
 	InputAudio     *ChatInputAudio      `json:"input_audio,omitempty"`
 	File           *ChatInputFile       `json:"file,omitempty"`
 
@@ -1662,6 +1664,35 @@ type ChatInputImage struct {
 	URL    string  `json:"url,omitempty"`
 	FileID *string `json:"file_id,omitempty"` // Reference to an uploaded file (in place of URL)
 	Detail *string `json:"detail,omitempty"`
+}
+
+// ChatInputVideo represents video data in a message (vLLM/Qwen-style `video_url`
+// content parts). Not part of OpenAI's published schema, but accepted by
+// OpenAI-compatible multimodal backends (vLLM, SGLang, Dashscope).
+type ChatInputVideo struct {
+	URL string `json:"url,omitempty"` // Remote URL, or data: URI with base64-encoded video
+}
+
+// UnsupportedVideoPlaceholder stands in for a video_url content part on a route
+// that cannot carry one, so the turn keeps its place in the history instead of
+// the provider rejecting the request.
+const UnsupportedVideoPlaceholder = "[video omitted: this provider does not accept video input]"
+
+// VideoBlockAsText returns block unchanged unless it is a video_url part, which
+// becomes a text block carrying UnsupportedVideoPlaceholder. Cache markers stay
+// on the replacement so prompt-cache breakpoints do not move.
+func VideoBlockAsText(block ChatContentBlock) ChatContentBlock {
+	if block.Type != ChatContentBlockTypeVideo {
+		return block
+	}
+	placeholder := UnsupportedVideoPlaceholder
+	return ChatContentBlock{
+		Type:                  ChatContentBlockTypeText,
+		Text:                  &placeholder,
+		CacheControl:          block.CacheControl,
+		PromptCacheBreakpoint: block.PromptCacheBreakpoint,
+		CachePoint:            block.CachePoint,
+	}
 }
 
 // ChatInputAudio represents audio data in a message.

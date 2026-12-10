@@ -966,7 +966,7 @@ func extractResponsesMessageText(msg *schemas.ResponsesMessage) string {
 }
 
 // attachmentStrippedPlaceholder replaces attachment payloads (base64 data,
-// image/file URLs, audio data) in the last-user-message preview kept in the
+// image/video/file URLs, audio data) in the last-user-message preview kept in the
 // DB row. The untouched original always lives in object storage.
 const attachmentStrippedPlaceholder = "[attachment stripped]"
 
@@ -986,6 +986,11 @@ func stripChatMessageAttachments(msg *schemas.ChatMessage) schemas.ChatMessage {
 			imgCopy := *img
 			imgCopy.URL = attachmentStrippedPlaceholder
 			blocks[i].ImageURLStruct = &imgCopy
+		}
+		if video := blocks[i].VideoURLStruct; video != nil && video.URL != "" {
+			videoCopy := *video
+			videoCopy.URL = attachmentStrippedPlaceholder
+			blocks[i].VideoURLStruct = &videoCopy
 		}
 		if audio := blocks[i].InputAudio; audio != nil && audio.Data != "" {
 			audioCopy := *audio

@@ -903,6 +903,11 @@ func deepCopyChatContentBlock(original ChatContentBlock) ChatContentBlock {
 		copy.ImageURLStruct = &copyImage
 	}
 
+	if original.VideoURLStruct != nil {
+		copyVideo := *original.VideoURLStruct
+		copy.VideoURLStruct = &copyVideo
+	}
+
 	if original.InputAudio != nil {
 		copyAudio := ChatInputAudio{
 			Data: original.InputAudio.Data,
