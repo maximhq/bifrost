@@ -621,10 +621,15 @@ func (a *Accumulator) processAccumulatedChatStreamingChunks(requestID string, re
 	// chunk, so retain the newest non-nil value rather than reading only the
 	// highest-index chunk.
 	tierChunkIndex := -1
+	providerChunkIndex := -1
 	for _, streamChunk := range accumulator.ChatStreamChunks {
 		if streamChunk.ServiceTier != nil && streamChunk.ChunkIndex > tierChunkIndex {
 			data.ServiceTier = streamChunk.ServiceTier
 			tierChunkIndex = streamChunk.ChunkIndex
+		}
+		if streamChunk.Provider != nil && streamChunk.ChunkIndex > providerChunkIndex {
+			data.Provider = streamChunk.Provider
+			providerChunkIndex = streamChunk.ChunkIndex
 		}
 	}
 	// The highest-index chunk can carry a nil finish_reason (a usage-only chunk,
@@ -738,6 +743,10 @@ func (a *Accumulator) processChatStreamingResponse(ctx *schemas.BifrostContext, 
 		}
 		if result.ChatResponse.ServiceTier != nil {
 			chunk.ServiceTier = new(schemas.BifrostServiceTier(*result.ChatResponse.ServiceTier))
+		}
+		if result.ChatResponse.Provider != nil {
+			p := *result.ChatResponse.Provider
+			chunk.Provider = &p
 		}
 		if result.ChatResponse.ExtraFields.RawResponse != nil {
 			chunk.RawResponse = bifrost.Ptr(fmt.Sprintf("%v", result.ChatResponse.ExtraFields.RawResponse))
