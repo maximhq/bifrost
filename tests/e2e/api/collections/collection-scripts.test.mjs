@@ -1420,6 +1420,39 @@ test("provider-prefix-registration: wrong provider, unexpected status, and non-J
   }
 });
 
+// The streamed replay rows of the responses-required-replay folder, run against a stream body;
+// returns the names of the pm.test blocks that failed.
+const replayFolder = JSON.parse(readFileSync(join(here, "provider-harness.json"), "utf8")).item.find((item) => item.name.includes("(responses-required-replay)"));
+function replayStreamRow(prefix, body) {
+  assert.ok(replayFolder, "the responses-required-replay folder is missing");
+  const row = replayFolder.item.find((item) => item.name.startsWith(prefix));
+  assert.ok(row, `row ${prefix} is missing`);
+  const failures = [];
+  const expect = (actual, message) => {
+    const c = {};
+    c.to = c.be = c.that = c.is = c;
+    c.equal = (want) => assert.strictEqual(actual, want, message);
+    c.eql = (want) => assert.deepStrictEqual(actual, want, message);
+    c.an = (type) => { assert.ok(type === "array" ? Array.isArray(actual) : actual !== null && typeof actual === type, message); return c; };
+    Object.defineProperty(c, "not", { get: () => ({ empty: assert.ok(actual.length > 0, message) }) });
+    return c;
+  };
+  const pm = { response: { code: 200, text: () => body }, expect, test: (name, fn) => { try { fn(); } catch (error) { failures.push(name); } } };
+  new Function("pm", listenScript(row, "test"))(pm);
+  return failures;
+}
+
+test("responses-required-replay: a streamed replay must end with [DONE]", () => {
+  const raw = { input: [], reasoning: { effort: "low" }, tools: [{ type: "function", name: "get_weather" }] };
+  const tool = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: "get_weather", arguments: "" } }] } }], extra_fields: { converted_request_type: "responses" } })}\n\n`;
+  const args = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: "{}" } }] } }], extra_fields: { converted_request_type: "responses", raw_request: raw } })}\n\n`;
+  for (const prefix of ["453.2 ", "453.4 "]) {
+    const tag = prefix.trim();
+    assert.deepStrictEqual(replayStreamRow(prefix, tool + args + "data: [DONE]\n\n\n"), [], `${tag}: a complete stream`);
+    assert.deepStrictEqual(replayStreamRow(prefix, tool + "data: [DONE]\n\n" + args), [`${tag} stream terminates with [DONE]`], `${tag}: a delta after [DONE]`);
+  }
+});
+
 // The opt-in Go fixture supplies this URL after starting the gateway and mock
 // provider. Exercise the exact test scripts with the resulting HTTP responses.
 const streamIdleFixtureURL = process.env.BIFROST_STREAM_IDLE_FIXTURE_URL;
