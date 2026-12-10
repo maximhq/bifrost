@@ -926,6 +926,104 @@
           }
         },
         {
+          "name": "POST /bedrock/model/{modelId}/converse-stream — bedrock metadata carries metrics.latencyMs",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The Converse stream contract marks metadata.metrics and metrics.latencyMs as required.",
+                  "// Bifrost's converse-stream egress used to emit only usage on the metadata event.",
+                  "pm.test('converse-stream bedrock - metadata event carries metrics.latencyMs', function () {",
+                  "  pm.expect(pm.response.code, 'status ' + pm.response.code + ': ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.text() || '';",
+                  "  var at = body.lastIndexOf('{\"usage\":');",
+                  "  pm.expect(at, 'no metadata usage payload in stream: ' + body).to.be.at.least(0);",
+                  "  var m = /\"metrics\":\\{\"latencyMs\":(\\d+)\\}/.exec(body.slice(at));",
+                  "  pm.expect(m, 'metadata event missing metrics.latencyMs: ' + body.slice(at, at + 400)).to.not.equal(null);",
+                  "  pm.expect(parseInt(m[1], 10), 'latencyMs should be positive for a live stream').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [{ \"text\": \"List three planets.\" }]\n    }\n  ],\n  \"inferenceConfig\": { \"maxTokens\": 200 }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/{{bedrockModel}}/converse-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "{{bedrockModel}}",
+                "converse-stream"
+              ]
+            }
+          }
+        },
+        {
+          "name": "POST /bedrock/model/{modelId}/converse-stream — vertex/gemini-2.5-flash metadata carries metrics.latencyMs",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The Converse stream contract marks metadata.metrics and metrics.latencyMs as required.",
+                  "// Bifrost's converse-stream egress used to emit only usage on the metadata event.",
+                  "pm.test('converse-stream vertex/gemini-2.5-flash - metadata event carries metrics.latencyMs', function () {",
+                  "  pm.expect(pm.response.code, 'status ' + pm.response.code + ': ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.text() || '';",
+                  "  var at = body.lastIndexOf('{\"usage\":');",
+                  "  pm.expect(at, 'no metadata usage payload in stream: ' + body).to.be.at.least(0);",
+                  "  var m = /\"metrics\":\\{\"latencyMs\":(\\d+)\\}/.exec(body.slice(at));",
+                  "  pm.expect(m, 'metadata event missing metrics.latencyMs: ' + body.slice(at, at + 400)).to.not.equal(null);",
+                  "  pm.expect(parseInt(m[1], 10), 'latencyMs should be positive for a live stream').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [{ \"text\": \"List three planets.\" }]\n    }\n  ],\n  \"inferenceConfig\": { \"maxTokens\": 200 }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/vertex%2Fgemini-2.5-flash/converse-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "vertex%2Fgemini-2.5-flash",
+                "converse-stream"
+              ]
+            }
+          }
+        },
+        {
           "name": "POST /v1/chat/completions — bedrock streaming (SSE incremental deltas)",
           "event": [
             {
