@@ -950,6 +950,16 @@ func TestListAllModelsLastKnownPassDoesNotShareThePollRequest(t *testing.T) {
 	if initErr != nil {
 		t.Fatalf("Init failed: %v", initErr)
 	}
+	// Release the hung provider before shutting down, also when an assertion below fails, so
+	// Shutdown never waits on the abandoned worker.
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			releaseOnce.Do(func() { close(release) })
+			client.Shutdown()
+		})
+	}
+	t.Cleanup(shutdown)
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	defer ctx.Cancel()
@@ -961,8 +971,7 @@ func TestListAllModelsLastKnownPassDoesNotShareThePollRequest(t *testing.T) {
 		t.Fatalf("last-known models for the timed-out provider missing from aggregate; got %v", modelIDs(resp))
 	}
 	// Let the abandoned worker finish reading its request before the race detector's verdict.
-	releaseOnce.Do(func() { close(release) })
-	client.Shutdown()
+	shutdown()
 }
 
 // errorRetainer keeps the error pointer its post-hook receives, the way the logging plugin keeps
