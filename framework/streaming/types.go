@@ -22,22 +22,24 @@ const (
 
 // AccumulatedData contains the accumulated data for a stream
 type AccumulatedData struct {
-	RequestID             string
-	Model                 string
-	Status                string
-	Stream                bool
-	Latency               int64 // in milliseconds
-	TimeToFirstToken      int64 // Time to first token in milliseconds (streaming only)
-	StartTimestamp        time.Time
-	EndTimestamp          time.Time
-	OutputMessage         *schemas.ChatMessage
-	OutputMessages        []schemas.ResponsesMessage // For responses API
-	ToolCalls             []schemas.ChatAssistantMessageToolCall
-	ErrorDetails          *schemas.BifrostError
-	TokenUsage            *schemas.BifrostLLMUsage
-	ServiceTier           *schemas.BifrostServiceTier
-	CacheDebug            *schemas.BifrostCacheDebug
-	GuardrailDebug        *schemas.BifrostGuardrailDebug
+	RequestID        string
+	Model            string
+	Status           string
+	Stream           bool
+	Latency          int64 // in milliseconds
+	TimeToFirstToken int64 // Time to first token in milliseconds (streaming only)
+	StartTimestamp   time.Time
+	EndTimestamp     time.Time
+	OutputMessage    *schemas.ChatMessage
+	OutputChoices    []schemas.StreamChoiceOutput // Every choice of a chat/text stream with n>1, by index; nil otherwise
+	OutputMessages   []schemas.ResponsesMessage   // For responses API
+	ToolCalls        []schemas.ChatAssistantMessageToolCall
+	ErrorDetails     *schemas.BifrostError
+	TokenUsage       *schemas.BifrostLLMUsage
+	ServiceTier      *schemas.BifrostServiceTier
+	// Debug spelling is retained for the established Go contract.
+	CacheDebug            *schemas.BifrostCacheMetadata
+	GuardrailDebug        *schemas.BifrostGuardrailMetadata
 	Cost                  *float64
 	AudioOutput           *schemas.BifrostSpeechResponse
 	TranscriptionOutput   *schemas.BifrostTranscriptionResponse
@@ -46,6 +48,7 @@ type AccumulatedData struct {
 	FinishReason          *string
 	LogProbs              *schemas.BifrostLogProbs
 	RawResponse           *string
+	RawResponseFormat     schemas.RawResponseFormat // Declared format of RawResponse's frames; empty when no chunk declared one
 }
 
 // AudioStreamChunk represents a single streaming chunk
@@ -54,7 +57,7 @@ type AudioStreamChunk struct {
 	Delta              *schemas.BifrostSpeechStreamResponse // The actual delta content
 	FinishReason       *string                              // If this is the final chunk
 	TokenUsage         *schemas.SpeechUsage                 // Token usage if available
-	SemanticCacheDebug *schemas.BifrostCacheDebug           // Semantic cache debug if available
+	SemanticCacheDebug *schemas.BifrostCacheMetadata        // Semantic cache metadata if available
 	Cost               *float64                             // Cost in dollars from pricing plugin
 	ErrorDetails       *schemas.BifrostError                // Error if any
 	ChunkIndex         int                                  // Index of the chunk in the stream
@@ -67,7 +70,7 @@ type TranscriptionStreamChunk struct {
 	Delta              *schemas.BifrostTranscriptionStreamResponse // The actual delta content
 	FinishReason       *string                                     // If this is the final chunk
 	TokenUsage         *schemas.TranscriptionUsage                 // Token usage if available
-	SemanticCacheDebug *schemas.BifrostCacheDebug                  // Semantic cache debug if available
+	SemanticCacheDebug *schemas.BifrostCacheMetadata               // Semantic cache metadata if available
 	Cost               *float64                                    // Cost in dollars from pricing plugin
 	ErrorDetails       *schemas.BifrostError                       // Error if any
 	ChunkIndex         int                                         // Index of the chunk in the stream
@@ -82,12 +85,15 @@ type ChatStreamChunk struct {
 	LogProbs           *schemas.BifrostLogProbs               // LogProbs if available
 	TokenUsage         *schemas.BifrostLLMUsage               // Token usage if available
 	ServiceTier        *schemas.BifrostServiceTier            // Served OpenAI tier if available
-	SemanticCacheDebug *schemas.BifrostCacheDebug             // Semantic cache debug if available
-	GuardrailDebug     *schemas.BifrostGuardrailDebug         // Guardrail debug if available
+	SemanticCacheDebug *schemas.BifrostCacheMetadata          // Semantic cache metadata if available
+	GuardrailDebug     *schemas.BifrostGuardrailMetadata      // Guardrail metadata if available
 	Cost               *float64                               // Cost in dollars from pricing plugin
 	ErrorDetails       *schemas.BifrostError                  // Error if any
 	ChunkIndex         int                                    // Index of the chunk in the stream
+	ChoiceIndex        int                                    // Index of the choice the delta belongs to
+	ExtraChoices       []ChatStreamChunk                      // Further choices carried by the same event, if any
 	RawResponse        *string                                // Raw response if available
+	RawResponseFormat  schemas.RawResponseFormat              // Declared format of RawResponse, if any
 }
 
 // ResponsesStreamChunk represents a single responses streaming chunk
@@ -97,12 +103,13 @@ type ResponsesStreamChunk struct {
 	FinishReason       *string                                 // If this is the final chunk
 	TokenUsage         *schemas.BifrostLLMUsage                // Token usage if available
 	ServiceTier        *schemas.BifrostServiceTier             // Served OpenAI tier if available
-	SemanticCacheDebug *schemas.BifrostCacheDebug              // Semantic cache debug if available
-	GuardrailDebug     *schemas.BifrostGuardrailDebug          // Guardrail debug if available
+	SemanticCacheDebug *schemas.BifrostCacheMetadata           // Semantic cache metadata if available
+	GuardrailDebug     *schemas.BifrostGuardrailMetadata       // Guardrail metadata if available
 	Cost               *float64                                // Cost in dollars from pricing plugin
 	ErrorDetails       *schemas.BifrostError                   // Error if any
 	ChunkIndex         int                                     // Index of the chunk in the stream
 	RawResponse        *string
+	RawResponseFormat  schemas.RawResponseFormat // Declared format of RawResponse, if any
 }
 
 // ImageStreamChunk represents a single image streaming chunk
@@ -114,7 +121,7 @@ type ImageStreamChunk struct {
 	ImageIndex         int                                           // Index of the image in the stream
 	ErrorDetails       *schemas.BifrostError                         // Error if any
 	Cost               *float64                                      // Cost in dollars from pricing plugin
-	SemanticCacheDebug *schemas.BifrostCacheDebug                    // Semantic cache debug if available
+	SemanticCacheDebug *schemas.BifrostCacheMetadata                 // Semantic cache metadata if available
 	TokenUsage         *schemas.ImageUsage                           // Token usage if available
 	RawResponse        *string                                       // Raw response if available
 }
@@ -150,7 +157,7 @@ type StreamAccumulator struct {
 	TerminalResponseChunkIndex int
 
 	// Passthrough streaming accumulation
-	PassthroughBody       []byte            // Accumulated body bytes from passthrough streaming chunks
+	PassthroughChunks     map[int][]byte    // Body bytes by ChunkIndex, so a chunk fed by several plugins or out of order is kept once
 	PassthroughStatusCode int               // Status code from passthrough response
 	PassthroughHeaders    map[string]string // Headers from passthrough response
 	PassthroughPath       string            // Stripped provider path, e.g. "/v1/chat/completions"
@@ -179,8 +186,8 @@ type StreamAccumulator struct {
 	// buffer and transitions the gate to Ended.
 	gatePendingTerminal     bool
 	gateSeq                 int                              // monotonic, bumped on every GateSend
-	gateReplayBuf           []*schemas.BifrostStreamChunk    // wire-format chunks captured while paused
-	gateReplayBufBytes      int64                            // sum of MarshalJSON sizes of chunks in gateReplayBuf; capped by gateReplayBufMaxBytes
+	gateReplayBuf           []gateReplayEntry                // wire-format chunks captured while paused, each with its MarshalJSON size cached at append
+	gateReplayBufBytes      int64                            // sum of cached sizes in gateReplayBuf; capped by gateReplayBufMaxBytes
 	gateReplayEventInterval time.Duration                    // delay between buffered events after paced resume is armed
 	gateCond                *sync.Cond                       // wakes flusher on Resume / End / append-while-active
 	gateEndError            *schemas.BifrostError            // delivered as terminal chunk if EndStream(err) was called with non-nil
@@ -237,9 +244,14 @@ func (sa *StreamAccumulator) getLastChatChunkLocked() *ChatStreamChunk {
 // finish_reason together with content.
 // MUST be called with sa.mu already held.
 func (sa *StreamAccumulator) getChatFinishReasonLocked() *string {
+	return latestChatFinishReason(sa.ChatStreamChunks)
+}
+
+// latestChatFinishReason returns the finish_reason of the highest-index chunk that carries one.
+func latestChatFinishReason(chunks []*ChatStreamChunk) *string {
 	var finishReason *string
 	maxIdx := -1
-	for _, chunk := range sa.ChatStreamChunks {
+	for _, chunk := range chunks {
 		if chunk.FinishReason != nil && chunk.ChunkIndex > maxIdx {
 			finishReason = chunk.FinishReason
 			maxIdx = chunk.ChunkIndex
@@ -323,6 +335,61 @@ type ProcessedStreamResponse struct {
 	RawRequest     *interface{}
 }
 
+// responseChoices converts the accumulated choices of a chat or text stream into response choices. A single-choice
+// stream has no OutputChoices and yields one choice from the top-level output.
+func (d *AccumulatedData) responseChoices(toResponseChoice func(schemas.StreamChoiceOutput) schemas.BifrostResponseChoice) []schemas.BifrostResponseChoice {
+	if len(d.OutputChoices) == 0 {
+		return []schemas.BifrostResponseChoice{toResponseChoice(schemas.StreamChoiceOutput{
+			Message:      d.OutputMessage,
+			FinishReason: d.FinishReason,
+			LogProbs:     d.LogProbs,
+		})}
+	}
+	choices := make([]schemas.BifrostResponseChoice, 0, len(d.OutputChoices))
+	for _, choice := range d.OutputChoices {
+		choices = append(choices, toResponseChoice(choice))
+	}
+	return choices
+}
+
+// textResponseChoice converts one accumulated choice into a text completion choice.
+func textResponseChoice(choice schemas.StreamChoiceOutput) schemas.BifrostResponseChoice {
+	text := ""
+	if choice.Message != nil && choice.Message.Content != nil && choice.Message.Content.ContentStr != nil {
+		text = *choice.Message.Content.ContentStr
+	}
+	return schemas.BifrostResponseChoice{
+		Index:        choice.Index,
+		FinishReason: choice.FinishReason,
+		LogProbs:     choice.LogProbs,
+		TextCompletionResponseChoice: &schemas.TextCompletionResponseChoice{
+			Text: &text,
+		},
+	}
+}
+
+// chatResponseChoice converts one accumulated choice into a non-streaming chat choice.
+func chatResponseChoice(choice schemas.StreamChoiceOutput) schemas.BifrostResponseChoice {
+	var message *schemas.ChatMessage
+	if choice.Message != nil {
+		message = &schemas.ChatMessage{
+			Role:                 choice.Message.Role,
+			Content:              choice.Message.Content,
+			ChatAssistantMessage: choice.Message.ChatAssistantMessage,
+			ChatToolMessage:      choice.Message.ChatToolMessage,
+			Name:                 choice.Message.Name,
+		}
+	}
+	return schemas.BifrostResponseChoice{
+		Index:        choice.Index,
+		FinishReason: choice.FinishReason,
+		LogProbs:     choice.LogProbs,
+		ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
+			Message: message,
+		},
+	}
+}
+
 // ToBifrostResponse converts a ProcessedStreamResponse to a BifrostResponse
 func (p *ProcessedStreamResponse) ToBifrostResponse() *schemas.BifrostResponse {
 	if p.Data == nil {
@@ -333,25 +400,12 @@ func (p *ProcessedStreamResponse) ToBifrostResponse() *schemas.BifrostResponse {
 
 	switch p.StreamType {
 	case StreamTypeText:
-		text := ""
-		if p.Data.OutputMessage != nil && p.Data.OutputMessage.Content != nil && p.Data.OutputMessage.Content.ContentStr != nil {
-			text = *p.Data.OutputMessage.Content.ContentStr
-		}
 		textResp := &schemas.BifrostTextCompletionResponse{
-			ID:     p.RequestID,
-			Object: "text_completion",
-			Model:  p.RequestedModel,
-			Choices: []schemas.BifrostResponseChoice{
-				{
-					Index:        0,
-					FinishReason: p.Data.FinishReason,
-					LogProbs:     p.Data.LogProbs,
-					TextCompletionResponseChoice: &schemas.TextCompletionResponseChoice{
-						Text: &text,
-					},
-				},
-			},
-			Usage: p.Data.TokenUsage,
+			ID:      p.RequestID,
+			Object:  "text_completion",
+			Model:   p.RequestedModel,
+			Choices: p.Data.responseChoices(textResponseChoice),
+			Usage:   p.Data.TokenUsage,
 		}
 
 		resp.TextCompletionResponse = textResp
@@ -375,16 +429,6 @@ func (p *ProcessedStreamResponse) ToBifrostResponse() *schemas.BifrostResponse {
 			resp.TextCompletionResponse.ExtraFields.GuardrailDebug = p.Data.GuardrailDebug
 		}
 	case StreamTypeChat:
-		var message *schemas.ChatMessage
-		if p.Data.OutputMessage != nil {
-			message = &schemas.ChatMessage{
-				Role:                 p.Data.OutputMessage.Role,
-				Content:              p.Data.OutputMessage.Content,
-				ChatAssistantMessage: p.Data.OutputMessage.ChatAssistantMessage,
-				ChatToolMessage:      p.Data.OutputMessage.ChatToolMessage,
-				Name:                 p.Data.OutputMessage.Name,
-			}
-		}
 		usage := p.Data.TokenUsage
 		if usage == nil && p.Data.Cost != nil && *p.Data.Cost > 0 {
 			usage = &schemas.BifrostLLMUsage{
@@ -396,17 +440,8 @@ func (p *ProcessedStreamResponse) ToBifrostResponse() *schemas.BifrostResponse {
 			Object:  "chat.completion",
 			Model:   p.RequestedModel,
 			Created: int(p.Data.StartTimestamp.Unix()),
-			Choices: []schemas.BifrostResponseChoice{
-				{
-					Index:        0,
-					FinishReason: p.Data.FinishReason,
-					LogProbs:     p.Data.LogProbs,
-					ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
-						Message: message,
-					},
-				},
-			},
-			Usage: usage,
+			Choices: p.Data.responseChoices(chatResponseChoice),
+			Usage:   usage,
 		}
 
 		resp.ChatResponse = chatResp

@@ -15,6 +15,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/stretchr/testify/assert"
 )
@@ -236,9 +237,9 @@ func buildProviderConfigWithRateLimit(provider string, allowedModels []string, r
 func resolverCtx(store GovernanceStore, virtualKeyValue string) *schemas.BifrostContext {
 	ctx := presentCtx(virtualKeyValue)
 	if store != nil {
-		bases, scoping, mode := store.ResolvePermits(ctx)
+		bases, levelMode, scoping, mode := store.ResolvePermits(ctx)
 		if len(bases) > 0 || scoping != nil {
-			ctx.Grant().SetAccess(grant.NewAccess(bases, scoping, mode, nil))
+			ctx.Grant().SetAccess(grant.NewAccess(bases, levelMode, scoping, mode, nil))
 		}
 	}
 	return ctx
@@ -250,7 +251,7 @@ func resolverCtx(store GovernanceStore, virtualKeyValue string) *schemas.Bifrost
 // request), so a test driving the tracker directly has to settle them or nothing is billed.
 func settleLimits(gs GovernanceStore, vkValue string, provider schemas.ModelProvider, model string, update *UsageUpdate) *UsageUpdate {
 	ctx := resolverCtx(gs, vkValue)
-	update.Budgets, update.RateLimits = gatherLimits(ctx, gs, ctx.Grant().Access(), provider, model)
+	update.Budgets, update.RateLimits, _ = gs.GatherLimits(ctx, ctx.Grant().Access(), provider, model)
 	return update
 }
 
@@ -364,14 +365,20 @@ func fetchDatasheetBaseIndex() {
 }
 
 // newTestModelCatalog creates a test ModelCatalog using the fetched datasheet base model index.
-// This provides proper nil-pointer semantics (unlike an interface wrapper).
+// This provides proper nil-pointer semantics (unlike an interface wrapper). The
+// catalog is cleaned up when the test ends.
 func newTestModelCatalog(t *testing.T) *modelcatalog.ModelCatalog {
 	t.Helper()
 	datasheetOnce.Do(fetchDatasheetBaseIndex)
 	if datasheetErr != nil {
 		t.Skipf("skipping: failed to fetch datasheet for test model catalog: %v", datasheetErr)
 	}
-	return modelcatalog.NewTestCatalog(datasheetBaseIndex)
+	catalog, err := modelcatalog.NewTestCatalog(datasheetBaseIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = catalog.Cleanup() })
+	return catalog
 }
 
 // evaluateGrantedRequest runs a request through the two steps the plugin's evaluation funnel runs it
@@ -379,17 +386,36 @@ func newTestModelCatalog(t *testing.T) *modelcatalog.ModelCatalog {
 // test can assert the verdict end to end. It takes the access rather than a key: the funnel composes
 // the same two steps for every request, keyed or not.
 func evaluateGrantedRequest(r *BudgetResolver, ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string, requestType schemas.RequestType) *EvaluationResult {
-	evaluationRequest := &EvaluationRequest{
+	return evaluateGrantedRequestWith(r, ctx, access, &EvaluationRequest{
 		RequestType: requestType,
 		Provider:    provider,
 		Model:       model,
-	}
+	})
+}
+
+// evaluateOpaqueBatch is evaluateGrantedRequest for a batch create defined by an uploaded file or
+// blob, the shape PreLLMHook marks with OpaqueBatchInput.
+func evaluateOpaqueBatch(r *BudgetResolver, ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) *EvaluationResult {
+	return evaluateGrantedRequestWith(r, ctx, ctx.Grant().Access(), &EvaluationRequest{
+		RequestType:      schemas.BatchCreateRequest,
+		Provider:         provider,
+		Model:            model,
+		OpaqueBatchInput: true,
+	})
+}
+
+func evaluateGrantedRequestWith(r *BudgetResolver, ctx *schemas.BifrostContext, access schemas.Access, evaluationRequest *EvaluationRequest) *EvaluationResult {
+	provider, model := evaluationRequest.Provider, evaluationRequest.Model
 	if result := r.evaluateAccess(ctx, evaluationRequest, access); result.Decision != DecisionAllow {
 		return result
 	}
 	// Evaluate settles the limits on the grant before any check runs; a test reaching the resolver
 	// directly has to do the same, or it checks an attempt nothing has been settled for.
-	return r.evaluateLimits(ctx, evaluationRequest, resolveLimits(ctx, r.store, provider, model))
+	limits, err := resolveLimits(ctx, r.store, provider, model)
+	if err != nil {
+		return &EvaluationResult{Decision: DecisionAccessBlocked, Reason: err.Error()}
+	}
+	return r.evaluateLimits(ctx, evaluationRequest, limits)
 }
 
 // evaluateDeploymentLimits runs the limits that apply to every request regardless of what granted
@@ -398,13 +424,20 @@ func evaluateGrantedRequest(r *BudgetResolver, ctx *schemas.BifrostContext, acce
 // nobody granted anything reaches them: no access, with the deployment's limits settled on its grant.
 func evaluateDeploymentLimits(r *BudgetResolver, ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) *EvaluationResult {
 	return r.evaluateLimits(ctx, &EvaluationRequest{Provider: provider, Model: model},
-		resolveLimits(ctx, r.store, provider, model))
+		resolveLimitsForTest(r, ctx, provider, model))
 }
 
 // resolveLimitsForTest settles the limits onto whatever access ctx carries, as Evaluate does, and
 // hands it back for a test that then calls the resolver itself.
 func resolveLimitsForTest(r *BudgetResolver, ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) schemas.Limits {
-	return resolveLimits(ctx, r.store, provider, model)
+	return settleAttemptLimits(ctx, r.store, provider, model)
+}
+
+// settleAttemptLimits is resolveLimits for a test driving a store directly, dropping the settling
+// error: the store under test resolves one permit per credential and never fails to settle.
+func settleAttemptLimits(ctx *schemas.BifrostContext, store GovernanceStore, provider schemas.ModelProvider, model string) schemas.Limits {
+	limits, _ := resolveLimits(ctx, store, provider, model)
+	return limits
 }
 
 // evaluateHolderLimits runs the limits a grant carries, plus the deployment's, through that same
@@ -488,26 +521,28 @@ func settleTestIdentity(ctx *schemas.BifrostContext) {
 // checkDeploymentBudgets checks the limits that apply to every request regardless of what granted
 // it: the provider's own and the global model configs that cover the pair.
 func checkDeploymentBudgets(gs *LocalGovernanceStore, ctx context.Context, provider schemas.ModelProvider, model string, baselines map[string]float64) (Decision, error) {
-	budgets, _ := gs.ProviderAndModelLimits(ctx, nil, provider, model)
-	return gs.CheckBudgets(ctx, budgets, baselines)
+	budgets, _ := gs.GlobalProviderLimits(ctx, provider)
+	modelBudgets, _ := gs.GlobalModelLimits(ctx, provider, model)
+	return gs.CheckBudgets(ctx, append(budgets, modelBudgets...), baselines)
 }
 
 // checkDeploymentRateLimits is checkDeploymentBudgets for rate limits.
 func checkDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, provider schemas.ModelProvider, model string, tokens, requests map[string]int64) (Decision, error) {
-	_, rateLimits := gs.ProviderAndModelLimits(ctx, nil, provider, model)
-	return gs.CheckRateLimits(ctx, rateLimits, tokens, requests)
+	_, rateLimits := gs.GlobalProviderLimits(ctx, provider)
+	_, modelRateLimits := gs.GlobalModelLimits(ctx, provider, model)
+	return gs.CheckRateLimits(ctx, append(rateLimits, modelRateLimits...), tokens, requests)
 }
 
 // checkScopedBudgets checks the model configs a named holder set for its own traffic, which is what
 // a grant of that identity resolves to.
 func checkScopedBudgets(gs *LocalGovernanceStore, ctx context.Context, permitType grant.PermitType, scopeID string, provider schemas.ModelProvider, model string, baselines map[string]float64) (Decision, error) {
-	budgets, _ := gs.ProviderAndModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false, nil, nil), provider, model)
+	budgets, _ := gs.PermitModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false, nil, nil), provider, model)
 	return gs.CheckBudgets(ctx, budgets, baselines)
 }
 
 // checkScopedRateLimits is checkScopedBudgets for rate limits.
 func checkScopedRateLimits(gs *LocalGovernanceStore, ctx context.Context, permitType grant.PermitType, scopeID string, provider schemas.ModelProvider, model string, tokens, requests map[string]int64) (Decision, error) {
-	_, rateLimits := gs.ProviderAndModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false, nil, nil), provider, model)
+	_, rateLimits := gs.PermitModelLimits(ctx, grant.NewPermit(permitType, scopeID, "", true, false, nil, nil), provider, model)
 	return gs.CheckRateLimits(ctx, rateLimits, tokens, requests)
 }
 
@@ -518,13 +553,15 @@ func checkScopedRateLimits(gs *LocalGovernanceStore, ctx context.Context, permit
 // chargeDeploymentBudgets bills a cost to the limits every request to this provider and model
 // answers to regardless of what granted it, and chargeDeploymentRateLimits counts one against them.
 func chargeDeploymentBudgets(gs *LocalGovernanceStore, ctx context.Context, model string, provider schemas.ModelProvider, cost float64) error {
-	budgets, _ := gs.ProviderAndModelLimits(ctx, nil, provider, model)
-	return gs.ChargeBudgets(ctx, budgets, cost)
+	budgets, _ := gs.GlobalProviderLimits(ctx, provider)
+	modelBudgets, _ := gs.GlobalModelLimits(ctx, provider, model)
+	return gs.ChargeBudgets(ctx, append(budgets, modelBudgets...), cost)
 }
 
 func chargeDeploymentRateLimits(gs *LocalGovernanceStore, ctx context.Context, model string, provider schemas.ModelProvider, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
-	_, rateLimits := gs.ProviderAndModelLimits(ctx, nil, provider, model)
-	return gs.ChargeRateLimits(ctx, rateLimits, tokensUsed, shouldUpdateTokens, shouldUpdateRequests)
+	_, rateLimits := gs.GlobalProviderLimits(ctx, provider)
+	_, modelRateLimits := gs.GlobalModelLimits(ctx, provider, model)
+	return gs.ChargeRateLimits(ctx, append(rateLimits, modelRateLimits...), tokensUsed, shouldUpdateTokens, shouldUpdateRequests)
 }
 
 // scopedModelLimits is what one named scope's model configs impose on a request to this provider
@@ -535,12 +572,12 @@ func scopedModelLimits(gs *LocalGovernanceStore, ctx context.Context, scope, sco
 	if providerName != "" {
 		providerArg = &providerName
 	}
-	for _, mc := range gs.collectModelConfigsFor(ctx, scope, scopeID, model, providerArg) {
+	for _, mc := range gs.collectModelConfigsFor(ctx, scope, scopeID, model, providerArg, gs.aliasTargets(ctx, providerArg, model)) {
 		if mc == nil {
 			continue
 		}
-		budgets = append(budgets, grant.LimitsHeldBy(grant.LimitHolderVirtualKeyModelConfig, mc.ID, modelConfigDisplayName(mc), providerName, model, budgetIDsOf(mc.Budgets)...)...)
-		rateLimits = append(rateLimits, grant.LimitsHeldBy(grant.LimitHolderVirtualKeyModelConfig, mc.ID, modelConfigDisplayName(mc), providerName, model, idOrEmpty(mc.RateLimitID)...)...)
+		budgets = append(budgets, grant.LimitsHeldBy(grant.LimitHolderVirtualKeyModelConfig, mc.ID, modelConfigDisplayName(mc), providerName, model, mc.BudgetIDs...)...)
+		rateLimits = append(rateLimits, grant.LimitsHeldBy(grant.LimitHolderVirtualKeyModelConfig, mc.ID, modelConfigDisplayName(mc), providerName, model, idList(mc.RateLimitID)...)...)
 	}
 	return budgets, rateLimits
 }
@@ -560,26 +597,27 @@ func chargeScopedRateLimits(gs *LocalGovernanceStore, ctx context.Context, scope
 // chargeGrantBudgets bills a cost to what a key's permit is funded by: the key's own, its provider
 // configs' for this provider, and the team and customer it belongs to. chargeGrantRateLimits is
 // its rate-limit counterpart.
-func chargeGrantBudgets(gs *LocalGovernanceStore, ctx context.Context, vk *configstoreTables.TableVirtualKey, provider schemas.ModelProvider, cost float64) error {
+func chargeGrantBudgets(gs *LocalGovernanceStore, ctx context.Context, vk *registry.VirtualKey, provider schemas.ModelProvider, cost float64) error {
 	permit := gs.permitForVirtualKey(ctx, vk)
 	heldBudgets, _ := gs.HolderLimits(ctx, permit)
-	providerBudgets, _ := gs.ProviderLimits(ctx, permit, provider)
+	providerBudgets, _ := gs.PermitProviderLimits(ctx, permit, provider)
 	return gs.ChargeBudgets(ctx, append(heldBudgets, providerBudgets...), cost)
 }
 
-func chargeGrantRateLimits(gs *LocalGovernanceStore, ctx context.Context, vk *configstoreTables.TableVirtualKey, provider schemas.ModelProvider, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
+// chargeGrantRateLimits counts usage against the rate limits a key's permit is funded by: its own, its provider configs' for this provider, and its team's and customer's.
+func chargeGrantRateLimits(gs *LocalGovernanceStore, ctx context.Context, vk *registry.VirtualKey, provider schemas.ModelProvider, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
 	permit := gs.permitForVirtualKey(ctx, vk)
 	_, heldRateLimits := gs.HolderLimits(ctx, permit)
-	_, providerRateLimits := gs.ProviderLimits(ctx, permit, provider)
+	_, providerRateLimits := gs.PermitProviderLimits(ctx, permit, provider)
 	return gs.ChargeRateLimits(ctx, append(heldRateLimits, providerRateLimits...), tokensUsed, shouldUpdateTokens, shouldUpdateRequests)
 }
 
 // checkGrantBudgets checks what a key's grant is funded by: the key's own, its provider configs' for
 // this provider, and the team and customer it belongs to. Both halves, since the grant carries only
 // what is per-provider and the rest comes from the store.
-func checkGrantBudgets(gs *LocalGovernanceStore, bifrostCtx *schemas.BifrostContext, vk *configstoreTables.TableVirtualKey, provider schemas.ModelProvider, model string, baselines map[string]float64) (Decision, error) {
+func checkGrantBudgets(gs *LocalGovernanceStore, bifrostCtx *schemas.BifrostContext, vk *registry.VirtualKey, provider schemas.ModelProvider, model string, baselines map[string]float64) (Decision, error) {
 	permit := gs.permitForVirtualKey(bifrostCtx, vk)
 	heldBudgets, _ := gs.HolderLimits(bifrostCtx, permit)
-	providerBudgets, _ := gs.ProviderLimits(bifrostCtx, permit, provider)
+	providerBudgets, _ := gs.PermitProviderLimits(bifrostCtx, permit, provider)
 	return gs.CheckBudgets(bifrostCtx, append(heldBudgets, providerBudgets...), baselines)
 }

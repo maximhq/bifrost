@@ -37,10 +37,10 @@ func providerScopeTestCatalog(t *testing.T) *modelcatalog.ModelCatalog {
 	abs, err := filepath.Abs("../../framework/modelcatalog/datasheet/testdata/pricing.json")
 	require.NoError(t, err)
 
-	ds := datasheet.New(nil, NewMockLogger(), datasheet.Config{URL: "file://" + abs})
+	ds := datasheetForTest(t, nil, NewMockLogger(), datasheet.Config{URL: "file://" + abs})
 	require.NoError(t, ds.LoadFromURLIntoMemory(context.Background()))
 
-	return modelcatalog.NewTestCatalogWithDatasheet(ds)
+	return catalogWithDatasheetForTest(t, ds)
 }
 
 // providerScopeTestProviderConfig gives one of the key's providers a budget and a rate limit of its own,
@@ -85,7 +85,7 @@ func providerScopeTestStore(t *testing.T) *LocalGovernanceStore {
 		providerScopeTestProviderConfig("bedrock", bedrockBudget, bedrockRL),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), NewMockLogger(), nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Teams:       []configstoreTables.TableTeam{*team},
 		Budgets: []configstoreTables.TableBudget{
@@ -163,7 +163,7 @@ func TestProviderScopedLimitsFundOnlyTheirOwnProvider(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := resolverCtx(store, providerScopeTestVKValue)
 
-			settled := resolveLimits(ctx, store, tc.provider, tc.model)
+			settled := settleAttemptLimits(ctx, store, tc.provider, tc.model)
 			require.NotNil(t, settled, "the key resolves, so the request has a grant to settle limits on")
 
 			assert.ElementsMatch(t, tc.budgets, limitIDsOf(settled.Budgets()),
@@ -215,7 +215,7 @@ func TestARequestIsChargedOnlyToTheProviderConfigItUsed(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			store := providerScopeTestStore(t)
-			plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, NewMockLogger(), store, nil, providerScopeTestCatalog(t), nil, nil)
+			plugin, err := InitFromStore(context.Background(), &Config{}, NewMockLogger(), store, nil, providerScopeTestCatalog(t), nil, store.live)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 

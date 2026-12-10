@@ -14,6 +14,44 @@ This is NOT the Go test harness in `core/internal/llmtests/` (that one is run vi
 `make test-core PROVIDER=...`). If the user seems to want Go-level scenario tests,
 confirm before proceeding.
 
+It is not the MCP harness either. MCP behaviour (MCP clients and their auth, `/mcp`, tool
+execution, MCP tools in inference, filtering, Virtual MCPs, per-user discovery, MCP logs)
+is tested in `tests/e2e/api/runners/build-mcp-harness.mjs`: use
+`.claude/skills/mcp-harness/SKILL.md` for those cases. Only a change to how a provider
+converts tool definitions or tool calls belongs here.
+
+Nor is it the semantic cache wiring suite. Semantic cache behaviour (what a request writes,
+hits or misses and what a hit replays, `cache_debug` and the `x-bifrost-cache-*` headers,
+the `x-bf-cache-*` request headers, identity scoping, the cache clear endpoints, the
+plugin's config, the vector stores) is tested in
+`tests/e2e/api/runners/build-semantic-cache-wiring.mjs`: use
+`.claude/skills/semantic-cache-wiring/SKILL.md` for those cases. Only a change to what a
+provider receives or returns on a request the cache does not answer belongs here.
+
+Nor is it the routing harness. Routing behaviour (routing rules, model routers and the
+complexity router, the model catalog and key aliases, virtual key routing and governance
+load balancing, key selection, key pins and direct keys, session affinity, fallbacks and
+retries, `routing_info` and the routing log) is tested in
+`tests/e2e/api/runners/build-routing-wiring.mjs` and `build-model-catalog-wiring.mjs`: use
+`.claude/skills/routing-harness/SKILL.md` for those cases. The routing folders already in
+`provider-harness.json` stay, and a change that alters what one of them pins updates it
+here; add no new routing folders. Only a change to how a provider converts the request it
+was routed to, or the response it returns, belongs here.
+
+Relay changes (`/relay/{name}/{path}`, `/api/relays`, `/api/relay-logs`) do not go in
+`provider-harness.json`. Their cases live in the generated relay harness: add an `item({...})`
+to the topic module in `tests/e2e/api/runners/relay-harness/` (or a row to a table in
+`runners/lib/relay-harness.mjs`), follow the folder's existing cases for the request id,
+fixture checks and status tags, and validate with:
+
+```bash
+node tests/e2e/api/runners/build-relay-harness.mjs --out /tmp/relay-harness.json
+node tests/e2e/api/runners/lib/relay-harness.test.mjs
+```
+
+The live command is `make run-relay-harness-test [FOLDER="<folder>"]`. It boots its own
+gateway and the local relay fixture and calls no third party, so it costs nothing.
+
 ## Step 1 - Resolve the reference
 
 The argument may be a PR number, an issue number, or a GitHub URL.
@@ -103,10 +141,20 @@ Conventions (match the existing collection exactly):
   a streaming variant if the route streams, and where applicable a second route that
   pins the same invariant independently (e.g. native `/v1/responses` alongside the
   converted `/v1/chat/completions` path).
+- **Non-200 expectations**: the collection-level test script asserts HTTP 200 on every
+  request unless the request NAME carries a status tag: `[EXPECT-4XX]` (any 4xx, for
+  "the field reached the provider and it rejected it" pins) or an exact `[EXPECT-<code>]`
+  such as `[EXPECT-422]`. Put the tag in the name of every case that expects a non-200
+  reply, or the run fails on the injected "Status code is 200" assertion.
+- **Run-mode tags** (read by the collection-level prerequest script, matched in the request
+  NAME): `[PREVIEW]` runs only with `--env-var include_preview=1`; `[SKIP]` runs only with
+  `--env-var include_skip=1`; `[COMPAT-SKIP]` is skipped when `compat` is set, for rows that
+  assert a value compat may legitimately drop.
 - **Test scripts** (Postman `event[].script.exec`, plain ES5 JavaScript):
-  - Start with an infra guard so auth/rate/server noise skips instead of false-failing:
-    `if ([401, 403, 429, 500, 502, 503, 504].indexOf(pm.response.code) !== -1) { return; }`
-    Do NOT guard on 400 when a 400 IS the regression signature - that must fail loudly.
+  - Never skip any error status code. Do NOT open the script with an early-return
+    guard like `if ([401, 403, 429, 500, 502, 503, 504].indexOf(pm.response.code) !== -1) { return; }`
+    - every unexpected status (auth failure, rate limit, 5xx) must fail the case
+    loudly instead of silently passing it. Assert the exact status the case expects.
   - Assert the specific failure signature is absent (error substring, param name) AND
     that the happy path succeeded (status below 400, expected fields present).
   - Include the response text in failure messages:
@@ -160,10 +208,13 @@ The augment script only regenerates its own "(generated)" folders, so a new top-
 folder passes through untouched - but run it anyway to catch parse breakage.
 
 Do NOT auto-run the live suite: it starts a gateway and makes paid provider calls.
-Report the run command and offer to execute it:
+Report the run command and offer to execute it. The keyword is descriptive text from the
+case or folder names, never an issue number, and the gateway port is explicit because
+worktrees run side by side (avoid 8080 and 8090, the harness viewer's port, unless free):
 
 ```bash
-make run-provider-harness-test PROVIDER=<provider> FEATURE="<distinctive keyword from your case names>"
+make dev PORT=<port> APP_DIR=$(pwd)/tests/integrations/python
+make run-provider-harness-test PROVIDER=<provider> FEATURE="<distinctive keyword from your case names>" BASE_URL=http://localhost:<port>
 ```
 
 ## Step 7 - Report
