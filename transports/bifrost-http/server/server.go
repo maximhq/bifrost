@@ -3224,8 +3224,15 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		h.RegisterRoutes(s.Router, configRoutes...)
 	}
 	// Without a config store there is nowhere to keep evaluators, so there is no evals API.
-	if evalsService := s.setupEvals(s.Ctx); evalsService != nil {
+	evalsService, evalRunService := s.setupEvals(s.Ctx)
+	if evalsService != nil {
 		if h, ok := CreateHandler(handlers.NewEvalsHandler(evalsService)); ok {
+			h.RegisterRoutes(s.Router, configRoutes...)
+		}
+	}
+	// Without a config store there is no run service and no test runs API.
+	if evalRunService != nil {
+		if h, ok := CreateHandler(handlers.NewEvalsRunsHandler(evalRunService)); ok {
 			h.RegisterRoutes(s.Router, configRoutes...)
 		}
 	}
