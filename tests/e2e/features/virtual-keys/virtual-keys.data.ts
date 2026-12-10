@@ -137,6 +137,10 @@ export const SAMPLE_BUDGETS: Record<string, BudgetConfig> = {
     maxLimit: 5,
     resetDuration: '1m',
   },
+  lifetime: {
+    maxLimit: 500,
+    resetDuration: 'never',
+  },
 }
 
 /**

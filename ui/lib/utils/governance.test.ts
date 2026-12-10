@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import { periodRank, shortPeriod } from "@/lib/budgetOutline";
 import {
 	budgetResetDurationOptions,
+	budgetWindowName,
 	currentQuarterIndex,
 	fiscalQuarterNote,
 	formatQuarterPreview,
+	isNeverResetDuration,
 	nextQuarterReset,
 	quarterRanges,
 	resetDurationLabels,
@@ -14,9 +16,11 @@ import {
 import {
 	actionDisabledReason,
 	budgetSignature,
+	formatRateLimitLines,
 	getBudgetOverrideValidUntil,
 	getEffectiveBudgetLimit,
 	hasActiveBudgetOverride,
+	offersCyclesOverride,
 	parseResetPeriod,
 	validateBudgetOverride,
 } from "./governance";
@@ -109,6 +113,48 @@ describe("quarterly budgets", () => {
 		expect(
 			getBudgetOverrideValidUntil({ max_limit: 100, last_reset: "2026-01-01T00:00:00.000Z", reset_duration: "1Q" }, 1)?.toISOString(),
 		).toBe("2026-04-01T00:00:00.000Z");
+	});
+});
+
+describe("never-resetting windows", () => {
+	it("offers Never last on both the budget and rate-limit lists", () => {
+		expect(budgetResetDurationOptions.at(-1)?.value).toBe("never");
+		expect(resetDurationOptions.at(-1)?.value).toBe("never");
+		expect(resetDurationLabels.never).toBe("Never");
+		expect(isNeverResetDuration("never")).toBe(true);
+		expect(isNeverResetDuration("1M")).toBe(false);
+	});
+
+	it("offers cycles on a never budget only for a cycles override it already holds", () => {
+		expect(offersCyclesOverride({ max_limit: 100, reset_duration: "1M" })).toBe(true);
+		expect(offersCyclesOverride({ max_limit: 100, reset_duration: "never" })).toBe(false);
+		expect(
+			offersCyclesOverride({
+				max_limit: 100,
+				reset_duration: "never",
+				override_amount: 25,
+				override_mode: "cycles",
+				override_cycles_remaining: 2,
+			}),
+		).toBe(true);
+		expect(offersCyclesOverride({ max_limit: 100, reset_duration: "never", override_amount: 25, override_mode: "forever" })).toBe(false);
+	});
+
+	it("names a never window as lifetime in sentences and labels", () => {
+		expect(budgetWindowName("never")).toBe("lifetime");
+		expect(budgetWindowName("1M")).toBe("1M");
+	});
+
+	it("is not calendar-alignable and has no override expiry", () => {
+		expect(supportsCalendarAlignment("never")).toBe(false);
+		expect(getBudgetOverrideValidUntil({ max_limit: 100, last_reset: "2026-01-01T00:00:00.000Z", reset_duration: "never" }, 1)).toBeNull();
+	});
+
+	it("renders and ranks after every finite window", () => {
+		expect(parseResetPeriod("never")).toBe("never");
+		expect(shortPeriod("never")).toBe("lifetime");
+		expect(periodRank("never")).toBeGreaterThan(periodRank("1Y"));
+		expect(formatRateLimitLines({ request_max_limit: 500, request_reset_duration: "never" })).toEqual(["500 req/lifetime"]);
 	});
 });
 

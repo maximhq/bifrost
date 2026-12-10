@@ -379857,6 +379857,388 @@
           }
         }
       ]
+    },
+    {
+      "name": "453. Never-resetting budgets and rate limits (never-reset) [SERIAL]",
+      "description": "reset_duration, token_reset_duration and request_reset_duration accept \"never\" for a lifetime cap that no reset sweep ever clears. The folder creates a virtual key with a never budget and never token and request limits, reads it back, then spends its one allowed request on openai/gpt-4o-mini and checks the next request is refused with a 429 whose message says the limit never resets. A team with the same never limits is created and read back to cover a second owner, and a duration that is neither a window nor never must still answer 400. Red before the change: every create answers 400 because \"never\" does not parse as a duration. The folder deletes everything it creates and makes one small live OpenAI call.",
+      "item": [
+        {
+          "name": "openai never-reset setup: create a virtual key with a never budget and never token and request limits - never-reset",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The run id keeps parallel runs against one server from colliding on names.",
+                  "pm.collectionVariables.set('neverResetRun', 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));",
+                  "pm.collectionVariables.unset('neverResetVkId');",
+                  "pm.collectionVariables.unset('neverResetVkValue');"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('never-reset: virtual key created', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = {};",
+                  "try { vk = pm.response.json().virtual_key || {}; } catch (e) { vk = {}; }",
+                  "// The enforcement steps skip without these, so a create missing either must fail here.",
+                  "pm.test('never-reset: the created key has an id and a value', function () {",
+                  "  pm.expect(vk.id, 'virtual_key.id: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "  pm.expect(vk.value, 'virtual_key.value: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "});",
+                  "if (vk.id) { pm.collectionVariables.set('neverResetVkId', vk.id); }",
+                  "if (vk.value) { pm.collectionVariables.set('neverResetVkValue', vk.value); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness-never-reset-{{neverResetRun}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"openai\",\"key_ids\":[\"*\"],\"allowed_models\":[\"gpt-4o-mini\"]}],\"budgets\":[{\"max_limit\":100,\"reset_duration\":\"never\"}],\"rate_limit\":{\"request_max_limit\":1,\"request_reset_duration\":\"never\",\"token_max_limit\":1000000,\"token_reset_duration\":\"never\"}}"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai never-reset: the virtual key reads back with never on its budget and both counters - never-reset",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('neverResetVkId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('never-reset: virtual key read back', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = {};",
+                  "try { vk = pm.response.json().virtual_key || {}; } catch (e) { vk = {}; }",
+                  "var dump = JSON.stringify({ budgets: vk.budgets, rate_limit: vk.rate_limit }).slice(0, 800);",
+                  "pm.test('never-reset: the budget keeps reset_duration never', function () {",
+                  "  pm.expect((vk.budgets || []).map(function (b) { return b.reset_duration; }), dump).to.eql(['never']);",
+                  "});",
+                  "pm.test('never-reset: the token and request counters keep never', function () {",
+                  "  var rl = vk.rate_limit || {};",
+                  "  pm.expect(rl.token_reset_duration, dump).to.equal('never');",
+                  "  pm.expect(rl.request_reset_duration, dump).to.equal('never');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{neverResetVkId}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai/gpt-4o-mini uses the one request a never request limit allows - never-reset",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('neverResetVkValue')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('never-reset: the first request is admitted under the cap', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var body = {};",
+                  "  try { body = pm.response.json(); } catch (e) { body = {}; }",
+                  "  pm.expect(body.choices, 'no choices: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{neverResetVkValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok\"}],\"max_tokens\":3}"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-429] openai/gpt-4o-mini is refused at a never request limit, which says it never resets - never-reset",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('neverResetVkValue')) {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  // The first request is counted after its response, so wait for the in-memory counter admission reads (up to 5s).",
+                  "  var usageUrl = pm.variables.get('baseUrl') + '/api/governance/virtual-keys/' + encodeURIComponent(pm.collectionVariables.get('neverResetVkId')) + '?from_memory=true';",
+                  "  var waitForCount = function (attempt) {",
+                  "    pm.sendRequest({ url: usageUrl, method: 'GET' }, function (err, res) {",
+                  "      var rl = (!err && res.code === 200) ? ((res.json().virtual_key || {}).rate_limit || {}) : {};",
+                  "      var used = rl.request_current_usage || 0;",
+                  "      if (used < 1 && attempt < 20) { setTimeout(function () { waitForCount(attempt + 1); }, 250); return; }",
+                  "      pm.test('never-reset: the first request is counted before the cap is tested', function () {",
+                  "        pm.expect(used, 'request_current_usage after ' + attempt + ' reads').to.be.at.least(1);",
+                  "      });",
+                  "    });",
+                  "  };",
+                  "  waitForCount(1);",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('never-reset: the request at the cap is refused by governance', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(429);",
+                  "  pm.expect(pm.response.text(), 'not a governance rate-limit refusal: ' + pm.response.text()).to.match(/\"(rate_limited|request_limited)\"/);",
+                  "});",
+                  "pm.test('never-reset: the refusal names the limit as never resetting', function () {",
+                  "  pm.expect(pm.response.text(), pm.response.text()).to.contain('never resets');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{neverResetVkValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok\"}],\"max_tokens\":3}"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai never-reset cleanup: delete the virtual key - never-reset",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('neverResetVkId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('never-reset: virtual key deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code === 200 || pm.response.code === 404) { pm.collectionVariables.unset('neverResetVkId'); pm.collectionVariables.unset('neverResetVkValue'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{neverResetVkId}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai never-reset: a team saves and reads back a never budget and never counters - never-reset",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('never-reset: team created', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var team = {};",
+                  "try { team = pm.response.json().team || {}; } catch (e) { team = {}; }",
+                  "// A create missing the id would leave the team behind, since cleanup skips without it.",
+                  "pm.test('never-reset: the created team has an id', function () {",
+                  "  pm.expect(team.id, 'team.id: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "});",
+                  "if (team.id) { pm.collectionVariables.set('neverResetTeamId', team.id); } else { pm.collectionVariables.unset('neverResetTeamId'); }",
+                  "var dump = JSON.stringify({ budgets: team.budgets, rate_limit: team.rate_limit }).slice(0, 800);",
+                  "pm.test('never-reset: the team budget and both counters keep never', function () {",
+                  "  pm.expect((team.budgets || []).map(function (b) { return b.reset_duration; }), dump).to.eql(['never']);",
+                  "  pm.expect((team.rate_limit || {}).token_reset_duration, dump).to.equal('never');",
+                  "  pm.expect((team.rate_limit || {}).request_reset_duration, dump).to.equal('never');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness-never-reset-{{neverResetRun}} team\",\"budgets\":[{\"max_limit\":100,\"reset_duration\":\"never\"}],\"rate_limit\":{\"request_max_limit\":1,\"request_reset_duration\":\"never\",\"token_max_limit\":1000000,\"token_reset_duration\":\"never\"}}"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai never-reset cleanup: delete the team - never-reset",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('neverResetTeamId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('never-reset: team deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code === 200 || pm.response.code === 404) { pm.collectionVariables.unset('neverResetTeamId'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams/{{neverResetTeamId}}"
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] openai never-reset: an unknown reset duration is still rejected - never-reset",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('never-reset: a duration that is neither a window nor never is refused', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), pm.response.text()).to.contain(\"'never'\");",
+                  "});",
+                  "// Delete the key if the gateway wrongly accepted it, so a red run leaves nothing behind.",
+                  "if (pm.response.code === 200) {",
+                  "  var made = {};",
+                  "  try { made = pm.response.json().virtual_key || {}; } catch (e) { made = {}; }",
+                  "  if (made.id) { pm.sendRequest({ url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/virtual-keys/' + made.id, method: 'DELETE' }, function () {}); }",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness-never-reset-{{neverResetRun}} invalid\",\"rate_limit\":{\"request_max_limit\":1,\"request_reset_duration\":\"forever\"}}"
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

@@ -751,3 +751,43 @@ func TestAdoptCalendarAlignmentOnRateLimits(t *testing.T) {
 		assert.True(t, rl.TokenLastReset.Equal(stale))
 	})
 }
+
+// TestNeverBudgetIsNeverDue verifies a never budget's window stays on LastReset
+// however much time passes, on both the rolling and calendar-aligned paths.
+func TestNeverBudgetIsNeverDue(t *testing.T) {
+	created := time.Date(2026, time.January, 1, 9, 30, 0, 0, time.UTC)
+	for _, aligned := range []bool{false, true} {
+		budget := &TableBudget{
+			ResetDuration:     ResetDurationNever,
+			IsCalendarAligned: aligned,
+			CreatedAt:         created,
+			LastReset:         created,
+		}
+		later := created.AddDate(10, 0, 0)
+		assert.True(t, budget.WindowStart(later).Equal(created), "aligned=%v: window moved off LastReset", aligned)
+		assert.False(t, budget.AdoptCalendarAlignment(later), "aligned=%v: never has no calendar boundary", aligned)
+		assert.Zero(t, budget.WindowsSinceAnchor())
+	}
+}
+
+// TestNeverRateLimitSavesAndKeepsItsCounters verifies a never counter passes
+// validation and is left alone by calendar adoption.
+func TestNeverRateLimitSavesAndKeepsItsCounters(t *testing.T) {
+	stale := time.Date(2026, time.January, 10, 9, 0, 0, 0, time.UTC)
+	never := ResetDurationNever
+	limit := int64(1000)
+	rl := &TableRateLimit{
+		ID:                   "never-rate-limit",
+		TokenMaxLimit:        &limit,
+		TokenResetDuration:   &never,
+		TokenLastReset:       stale,
+		RequestMaxLimit:      &limit,
+		RequestResetDuration: &never,
+		RequestLastReset:     stale,
+		IsCalendarAligned:    true,
+	}
+	require.NoError(t, rl.BeforeSave(nil))
+	assert.False(t, rl.AdoptCalendarAlignment(time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC)))
+	assert.True(t, rl.TokenLastReset.Equal(stale))
+	assert.True(t, rl.RequestLastReset.Equal(stale))
+}
