@@ -40,3 +40,19 @@ output "health_check_url" {
     )
   ) : "http://${kubernetes_service.bifrost.metadata[0].name}.${kubernetes_namespace.this.metadata[0].name}.svc.cluster.local${var.health_check_path}"
 }
+
+output "external_url" {
+  description = "Public URL of the LoadBalancer Service when service_type is LoadBalancer (known after apply)."
+  value = var.service_type == "LoadBalancer" ? try(
+    "http://${coalesce(
+      try(kubernetes_service.bifrost.status[0].load_balancer[0].ingress[0].hostname, ""),
+      try(kubernetes_service.bifrost.status[0].load_balancer[0].ingress[0].ip, ""),
+    )}",
+    null,
+  ) : null
+}
+
+output "cluster_network_policy" {
+  description = "Network policy sent to the managed AKS cluster; null when none is set or create_cluster is false."
+  value       = var.create_cluster ? var.network_policy : null
+}

@@ -32,7 +32,8 @@ type resolvedUsage struct {
 
 // compiledRoute is one routes[] entry with its glob split once at construction.
 type compiledRoute struct {
-	configIndex int // its position in the saved routes[], which matching does not follow
+	configIndex int    // its position in the saved routes[], which matching does not follow
+	id          string // the route's stable ID, which grants name
 	method      string
 	glob        routeGlob
 	headers     []headerMatch // every one must match; nil for a route on method and path alone
@@ -131,8 +132,9 @@ func compileHeaders(headers map[string]string) []headerMatch {
 	return out
 }
 
-// maxGapSegments is the most segments a middle ** takes: as many as the longest job id can hold.
-const maxGapSegments = (maxRelayJobIDLength + 1) / 2
+// maxGapSegments is the most segments a middle ** takes, which bounds the matching work. 80 fits any
+// real job id with slashes (an ARN has a handful); testdata/routeorder.json pins the value.
+const maxGapSegments = 80
 
 // routeGlob is a rooted segment pattern. prefix is set for a trailing /**; tail counts the segments
 // after a middle **, which is not kept in segments.
@@ -256,6 +258,52 @@ func tidyPath(requestPath string) string {
 	return b.String()
 }
 
+// pathVariants are the forms of a request path an upstream may serve as the same resource: tidied
+// slashes and ;params dropped from each segment. Letter case is kept, since URL paths are
+// case-sensitive. A path neither changes has no variants, so ordinary requests allocate nothing here.
+func pathVariants(requestPath string) []string {
+	if !strings.Contains(requestPath, ";") && tidyPath(requestPath) == requestPath {
+		return nil
+	}
+	stripped := stripSegmentParams(requestPath)
+	return []string{tidyPath(requestPath), stripped, tidyPath(stripped)}
+}
+
+// stripSegmentParams drops the ;params from every segment of a path (/a;x/b becomes /a/b).
+func stripSegmentParams(requestPath string) string {
+	if !strings.Contains(requestPath, ";") {
+		return requestPath
+	}
+	segments := strings.Split(requestPath, "/")
+	for i, segment := range segments {
+		if at := strings.IndexByte(segment, ';'); at >= 0 {
+			segments[i] = segment[:at]
+		}
+	}
+	return strings.Join(segments, "/")
+}
+
+// shadowRouteIDs returns the routes, other than matched, that a variant of the path matches. They
+// change nothing about routing; access checks them so a grant on a broad route cannot reach a
+// narrower route through /admin/ or /admin;x.
+func (e *endpoint) shadowRouteIDs(method, requestPath string, headers map[string]string, matched *compiledRoute) []string {
+	if len(e.routes) == 0 {
+		return nil
+	}
+	var out []string
+	for _, variant := range pathVariants(requestPath) {
+		if variant == requestPath {
+			continue
+		}
+		alt := e.matchRoute(method, variant, headers)
+		if alt == nil || alt.id == "" || alt == matched || slices.Contains(out, alt.id) {
+			continue
+		}
+		out = append(out, alt.id)
+	}
+	return out
+}
+
 // hasDotSegment reports a "." or ".." segment in a request path, with or without ;params.
 func hasDotSegment(requestPath string) bool {
 	for segment := range strings.SplitSeq(strings.TrimPrefix(requestPath, "/"), "/") {
@@ -346,6 +394,7 @@ func compileRoutesWithCostPolicy(cfg *schemas.RelayConfig, ignoreUpstreamCost bo
 	for i, route := range cfg.Routes {
 		compiled := compiledRoute{
 			configIndex: i,
+			id:          route.ID,
 			method:      strings.ToUpper(route.Method),
 			glob:        compileGlob(route.Path),
 			headers:     compileHeaders(route.Headers),

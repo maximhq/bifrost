@@ -544,6 +544,49 @@ func DefaultProxyFunc(purpose ClientPurpose) func(*http.Request) (*url.URL, erro
 	}
 }
 
+// ProxyRoute is one request's proxy decision together with the settings it was made
+// under, read in one step so a concurrent UpdateProxyConfig cannot pair one config's
+// proxy with another config's TLS settings.
+type ProxyRoute struct {
+	URL    *url.URL           // the proxy to use; nil connects directly
+	Global *GlobalProxyConfig // the global proxy config URL comes from, read-only; nil for an environment proxy or a direct route
+	Roots  *x509.CertPool     // the system pool plus Global's CA; nil means the system roots
+}
+
+// HopTLS is the TLS config for the hop to an https:// global proxy: Roots, and
+// skip_tls_verify, which covers only that hop. It is nil for a route that is not an
+// https:// proxy (http, socks5, direct) and for an environment proxy, which is verified
+// against the system roots.
+func (r ProxyRoute) HopTLS() *tls.Config {
+	if r.Global == nil || r.URL == nil || r.URL.Scheme != "https" {
+		return nil
+	}
+	return r.Global.proxyTLS(r.Roots)
+}
+
+// DefaultProxyRoute is DefaultProxyFunc returning the whole decision: the registered
+// factory's global proxy for purpose (except no_proxy, local and metadata targets, which
+// connect directly), else the environment proxy. The global proxy's URL, config and CA
+// roots come from one read of the factory.
+func DefaultProxyRoute(purpose ClientPurpose, req *http.Request) (ProxyRoute, error) {
+	if factory := defaultFactory.Load(); factory != nil {
+		factory.mu.RLock()
+		route := ProxyRoute{URL: factory.proxyURLForPurpose(purpose), Global: factory.proxyConfig, Roots: factory.proxyRoots}
+		factory.mu.RUnlock()
+		if route.URL != nil {
+			if connectDirect(req.URL.Hostname(), route.Global) {
+				return ProxyRoute{}, nil
+			}
+			return route, nil
+		}
+	}
+	proxyURL, err := defaultTransportProxy(req)
+	if err != nil || proxyURL == nil {
+		return ProxyRoute{}, err
+	}
+	return ProxyRoute{URL: proxyURL}, nil
+}
+
 // DefaultGRPCDialer is a context dialer for gRPC clients built elsewhere
 // (grpc.WithContextDialer): the registered factory's global proxy for purpose, else the
 // environment's HTTPS proxy the way gRPC reads it, else a direct connection.
@@ -964,8 +1007,7 @@ func (f *HTTPClientFactory) httpsProxyDial(proxyURL *url.URL, direct func(ctx co
 }
 
 // ProxyURLForPurpose returns the global proxy URL that applies to purpose, or nil when
-// the global proxy is off or not enabled for it. Dialers that guard destinations use it
-// to recognise a dial addressed to the proxy itself.
+// the global proxy is off or not enabled for it.
 func (f *HTTPClientFactory) ProxyURLForPurpose(purpose ClientPurpose) *url.URL {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -1157,10 +1199,47 @@ func DialViaProxyTLS(ctx context.Context, proxyURL *url.URL, addr string, proxyT
 	case "http", "":
 		return dialHTTPConnect(ctx, dialer.DialContext, proxyURL, addr, nil)
 	case "https":
-		return dialHTTPConnect(ctx, dialer.DialContext, proxyURL, addr, httpsProxyHopConfig(proxyURL, proxyTLS))
+		return DialHTTPSProxy(ctx, dialer.DialContext, proxyURL, addr, proxyTLS)
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
 	}
+}
+
+// DialHTTPSProxy opens a CONNECT tunnel to addr through the https:// proxy proxyURL,
+// reaching the proxy with dial, so the caller's dial policy applies to the proxy
+// address, then speaking TLS to it with proxyTLS (nil means the system roots; see
+// DialViaProxyTLS). The handshake is bounded by ctx, or by ProxyHandshakeTimeout when
+// ctx has no deadline; the returned connection is not.
+func DialHTTPSProxy(ctx context.Context, dial func(ctx context.Context, netw, addr string) (net.Conn, error), proxyURL *url.URL, addr string, proxyTLS *tls.Config) (net.Conn, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ProxyHandshakeTimeout)
+		defer cancel()
+	}
+	return dialHTTPConnect(ctx, dial, proxyURL, addr, httpsProxyHopConfig(proxyURL, proxyTLS))
+}
+
+// DialTLSProxy opens a TLS connection to the https:// proxy proxyURL, reaching it with
+// dial and verifying it with proxyTLS (nil means the system roots; see DialViaProxyTLS),
+// for a client that then speaks to the proxy itself, such as an absolute-form request for
+// a plain http target. The handshake is bounded by ctx, or by ProxyHandshakeTimeout when
+// ctx has no deadline; the returned connection is not.
+func DialTLSProxy(ctx context.Context, dial func(ctx context.Context, netw, addr string) (net.Conn, error), proxyURL *url.URL, proxyTLS *tls.Config) (net.Conn, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ProxyHandshakeTimeout)
+		defer cancel()
+	}
+	conn, err := dial(ctx, "tcp", proxyDialAddr(proxyURL))
+	if err != nil {
+		return nil, fmt.Errorf("dial proxy: %w", err)
+	}
+	tlsConn := tls.Client(conn, httpsProxyHopConfig(proxyURL, proxyTLS))
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("proxy TLS handshake with %s: %w", proxyDialAddr(proxyURL), err)
+	}
+	return tlsConn, nil
 }
 
 // httpsProxyHopConfig is the TLS config for the hop to an https proxy: a copy of

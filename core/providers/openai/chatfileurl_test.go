@@ -227,6 +227,26 @@ func TestResolveChatFileURLs_ReportsFetchFailure(t *testing.T) {
 		"and locate it in the request, since a message can carry several documents")
 }
 
+// TestResolveChatFileURLs_FetchFailureRedactsTheURL: a signed document URL carries its token in
+// the query string. The fetch error reaches logs and traces, so it names the document without
+// the query string, the same way the shared fetcher reports it.
+func TestResolveChatFileURLs_FetchFailureRedactsTheURL(t *testing.T) {
+	req := &OpenAIChatRequest{Messages: []OpenAIMessage{{
+		Role: schemas.ChatMessageRoleUser,
+		Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{
+				Type: schemas.ChatContentBlockTypeFile,
+				File: &schemas.ChatInputFile{FileURL: schemas.Ptr("https://x.invalid/missing.pdf?X-Amz-Signature=SECRET")},
+			},
+		}},
+	}}}
+
+	err := ResolveChatFileURLs(nil, schemas.OpenAI, req)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "SECRET", "the query string must not reach the error")
+	assert.Contains(t, err.Error(), "missing.pdf", "the error still names the document")
+}
+
 // TestResolveChatFileURLsForwardsUnfetchableSchemes: bifrost inlines only what it can
 // download. A scheme it cannot fetch stays on the block and now survives marshalling, so
 // the provider answers for itself instead of receiving {"type":"file","file":{}} and

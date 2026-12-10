@@ -16,18 +16,21 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
-// InitializeRelays builds the Relays manager from the config store,
-// wires it to the core plugin pipeline (so governance and logging see every call) and to the global
-// proxy, and builds the management handler. Without a config store there is nothing to serve.
-// callbacks is the same object RegisterAPIRoutes receives: it owns relay writes, which a
-// deployment may wrap with its own coordination, and reloads the keys a relay delete touches, as it
-// does for the other governance handlers. nil uses this server.
-func (s *BifrostHTTPServer) InitializeRelays(ctx context.Context, callbacks ServerCallbacks) {
+// InitializeRelays builds the Relays manager from the config store, wires it to the core plugin
+// pipeline (so governance and logging see every call) and to the global proxy, and builds its
+// management handler. The handler is built here, with the manager, because a proxy rebuild or a
+// change applied from another node reaches the relays through it as soon as they load;
+// RegisterAPIRoutes registers its routes later, and RegisterInferenceRoutes builds the gateway
+// handler. A handler that cannot be built is logged and boot continues without it. managers is the
+// same object RegisterAPIRoutes receives: it owns relay writes, which a deployment may wrap with its
+// own coordination, and reloads the keys a relay delete touches, as it does for the other governance
+// handlers; nil uses this server. Without a config store there is nothing to serve.
+func (s *BifrostHTTPServer) InitializeRelays(ctx context.Context, managers Managers) {
 	if s.relays != nil || s.Config == nil || s.Config.ConfigStore == nil {
 		return
 	}
-	if callbacks == nil {
-		callbacks = s
+	if managers == nil {
+		managers = s
 	}
 	manager := relay.NewManager(s.Config.ConfigStore, logger)
 	if s.Client != nil {
@@ -40,14 +43,16 @@ func (s *BifrostHTTPServer) InitializeRelays(ctx context.Context, callbacks Serv
 			},
 		)
 	}
-	manager.SetGlobalProxy(func() (*schemas.ProxyConfig, error) { return lib.InheritedGlobalProxy(s.Config.GetGlobalProxyConfig()) })
+	manager.SetGlobalProxy(func() (*schemas.ProxyConfig, error) { return lib.InheritedGlobalProxy(s.Config.GlobalProxyConfig()) })
 	if err := manager.Reload(ctx); err != nil {
 		logger.Warn("failed to load relays: %v", err)
 	}
 	s.relays = manager
-	s.RelaysHandler = handlers.NewRelaysHandler(manager, callbacks, s.Config, callbacks)
-	// The server resolves redacted keys for the LLM logs filter data; Relay Logs use the same.
-	s.RelaysHandler.SetRedactedKeysManager(s)
+	if h, ok := CreateHandler(handlers.NewRelaysHandler(manager, managers, s.Config, managers)); ok {
+		s.RelaysHandler = h
+		// The server resolves redacted keys for the LLM logs filter data; Relay Logs use the same.
+		h.SetRedactedKeysResolver(s)
+	}
 	if names := manager.Names(); len(names) > 0 {
 		logger.Info("relays initialized: %d endpoint(s)", len(names))
 	}
