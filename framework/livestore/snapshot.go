@@ -82,7 +82,10 @@ func (s *Store) Snapshot(sample int) []StructureStats {
 	for name, t := range s.tables {
 		tables[name] = t
 	}
-	caches := slices.Clone(s.caches)
+	caches := make([]string, 0, len(s.caches))
+	for _, c := range s.caches {
+		caches = append(caches, c.cacheName())
+	}
 	s.tablesMu.RUnlock()
 	slices.Sort(caches)
 
@@ -239,6 +242,9 @@ func (t *Table[K, V]) stats(z *sizer, sample int) StructureStats {
 		if sh.m != nil {
 			structural += mapBytes(len(sh.m), keySize, entrySize)
 		}
+		if sh.labeled != nil && !t.opts.handles {
+			structural += labelIndexBytes(sh.labeled, keySize, per)
+		}
 		taken := 0
 		for k, v := range sh.plain {
 			if taken == per || budget == 0 {
@@ -266,6 +272,24 @@ func (t *Table[K, V]) stats(z *sizer, sample int) StructureStats {
 		walked += z.indirect(reflect.ValueOf(&keys[i]).Elem()) + z.indirect(reflect.ValueOf(&vals[i]).Elem())
 	}
 	return StructureStats{Name: t.name, Entries: n, Bytes: structural + scale(walked, len(keys), n), SizeEstimated: true}
+}
+
+// labelIndexBytes estimates the memory of one shard's label index: its map of labels, and each
+// label's string and the set of keys filed under it, measured on up to sample labels and scaled to
+// the rest, so its cost stays within the snapshot's sample however many labels the shard holds. A
+// key's string data is the entry's, so each set counts only its slots. The caller holds the shard's
+// lock.
+func labelIndexBytes[K comparable](labeled map[string]map[K]struct{}, keySize uintptr, sample int) int64 {
+	var walked int64
+	taken := 0
+	for label, keys := range labeled {
+		if taken == sample {
+			break
+		}
+		walked += classSize(uintptr(len(label))) + mapBytes(len(keys), keySize, 0)
+		taken++
+	}
+	return mapBytes(len(labeled), stringHeader, pointerSize) + scale(walked, taken, len(labeled))
 }
 
 // stats counts the pool's shared copies and estimates their memory.
