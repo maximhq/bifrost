@@ -4410,6 +4410,13 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	// hash is not updated on UI/API edits, so a hash match cannot prove the DB row
 	// is unchanged; forcing the sync reverts UI drift back to the file values.
 	forceFileSync := configData.isConfigJSONSourceOfTruth()
+	// Keys the file dropped leave the snapshot before anything is compared against it, with every
+	// row their delete removes, so what config.json still declares of them is created fresh. The
+	// sync deletes the rows before it writes.
+	virtualKeysToDelete, pruneGuardAnswers := virtualKeysToDeleteBeforeSync(ctx, config, configData, governanceConfig.VirtualKeys)
+	dropVirtualKeysFromSnapshot(governanceConfig, virtualKeysToDelete)
+	// The rows as stored, for the entries below that turn out to name a key with no row.
+	storedBudgets := slices.Clone(governanceConfig.Budgets)
 	// Merge Budgets by ID with hash comparison
 	budgetsToAdd := make([]configstoreTables.TableBudget, 0)
 	budgetsToUpdate := make([]configstoreTables.TableBudget, 0)
@@ -4577,6 +4584,11 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	// update was skipped for the same reason aren't tracked here — their prior DB
 	// row is untouched and still valid, so their ID stays a legitimate reference.
 	skippedNewVirtualKeyIDs := make(map[string]bool)
+	// The keys as stored: the loop below replaces updated ones with the file's version.
+	storedVirtualKeys := make(map[string]configstoreTables.TableVirtualKey, len(governanceConfig.VirtualKeys))
+	for _, vk := range governanceConfig.VirtualKeys {
+		storedVirtualKeys[vk.ID] = vk
+	}
 	for i, newVirtualKey := range configData.Governance.VirtualKeys {
 		fileVKHash, err := configstore.GenerateVirtualKeyHash(newVirtualKey)
 		if err != nil {
@@ -4695,6 +4707,13 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			virtualKeysToAdd = append(virtualKeysToAdd, configData.Governance.VirtualKeys[i])
 		}
 	}
+	// A name or value another key holds, or an entry naming a key with no row, fails the whole
+	// sync and stops startup, so each is left out here with a warning instead.
+	keyOwnerAnswers, keysLeftAsStored := virtualKeyUpdatesLeftAsStored(ctx, virtualKeysToUpdate, forceFileSync)
+	virtualKeysToAdd = resolveVirtualKeyCollisions(storedVirtualKeys, governanceConfig.VirtualKeys, configData.Governance, virtualKeysToAdd, virtualKeysToUpdate, keysLeftAsStored)
+	virtualKeyIDsAfterSync := entityIDSet(governanceConfig.VirtualKeys, func(vk configstoreTables.TableVirtualKey) string { return vk.ID }, virtualKeysToAdd)
+	budgetsToAdd, budgetsToUpdate = dropBudgetsOfMissingVirtualKeys(configData.Governance, governanceConfig.Budgets, storedBudgets, budgetsToAdd, budgetsToUpdate, virtualKeyIDsAfterSync)
+	configData.Governance.ModelConfigs = dropModelConfigsOfMissingVirtualKeys(configData.Governance.ModelConfigs, governanceConfig.ModelConfigs, virtualKeyIDsAfterSync, virtualKeysToDelete)
 	// Build the set of entity IDs each non-global scope may reference, so a routing
 	// rule whose scope_id doesn't resolve (e.g. a name typed in place of an ID) is
 	// rejected here instead of silently matching zero requests at eval time.
@@ -4975,7 +4994,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 		len(rateLimitsToAdd) > 0 || len(rateLimitsToUpdate) > 0 ||
 		len(customersToAdd) > 0 || len(customersToUpdate) > 0 ||
 		len(teamsToAdd) > 0 || len(teamsToUpdate) > 0 ||
-		len(virtualKeysToAdd) > 0 || len(virtualKeysToUpdate) > 0 ||
+		len(virtualKeysToAdd) > 0 || len(virtualKeysToUpdate) > 0 || len(virtualKeysToDelete) > 0 ||
 		len(routingRulesToAdd) > 0 || len(routingRulesToUpdate) > 0 || len(routingRulesToDelete) > 0 ||
 		len(pricingOverridesToAdd) > 0 || len(pricingOverridesToUpdate) > 0 ||
 		len(modelConfigsToAdd) > 0 || len(modelConfigsToUpdate) > 0 ||
@@ -4995,7 +5014,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			rateLimitsToAdd, rateLimitsToUpdate,
 			customersToAdd, customersToUpdate,
 			teamsToAdd, teamsToUpdate,
-			virtualKeysToAdd, virtualKeysToUpdate,
+			virtualKeysToAdd, virtualKeysToUpdate, virtualKeysToDelete,
 			routingRulesToAdd, routingRulesToUpdate, routingRulesToDelete,
 			pricingOverridesToAdd, pricingOverridesToUpdate,
 			modelConfigsToAdd, modelConfigsToUpdate,
@@ -5003,7 +5022,8 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			complexityAnalyzerConfigToUpdate,
 			forceFileSync,
 			declaredBudgetIDs(configData.Governance.Budgets),
-			configData.Governance)
+			configData.Governance,
+			keyOwnerAnswers)
 		if err != nil {
 			logger.Fatal("failed to sync governance config: %v", err)
 		}
@@ -5027,7 +5047,7 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 		}
 	}
 	if configData.isConfigJSONSourceOfTruth() {
-		pruneGovernanceConfigToFile(ctx, config, configData)
+		pruneGovernanceConfigToFile(ctx, config, configData, pruneGuardAnswers)
 	}
 }
 
@@ -5224,6 +5244,349 @@ func virtualKeyPruneCandidates(existing []configstoreTables.TableVirtualKey, con
 		}
 	}
 	return candidates
+}
+
+// virtualKeysToDeleteBeforeSync lists the stored virtual keys a source_of_truth config.json file no
+// longer declares, minus the ones the prune guard keeps. Like obsolete routing rules they are deleted
+// in the sync transaction, before its writes: a replacement key usually reuses the name or value the
+// old one holds, and both are unique. It runs before the merge adopts ids, so a file key without an
+// id keeps the stored key of its name, as the merge will. It also returns the guard's answer for each
+// key it asked about, which the prune reuses.
+func virtualKeysToDeleteBeforeSync(ctx context.Context, config *Config, configData *ConfigData, existing []configstoreTables.TableVirtualKey) ([]string, map[string]bool) {
+	if config.ConfigStore == nil || !configData.isConfigJSONSourceOfTruth() || !configData.governanceSectionPresent("virtual_keys") {
+		return nil, nil
+	}
+	keepIDs := make(map[string]bool, len(configData.Governance.VirtualKeys))
+	keepNames := make(map[string]bool)
+	for _, vk := range configData.Governance.VirtualKeys {
+		if vk.ID != "" {
+			keepIDs[vk.ID] = true
+		} else {
+			keepNames[vk.Name] = true
+		}
+	}
+	candidates := make([]string, 0, len(existing))
+	for _, vk := range existing {
+		if vk.ID != "" && !keepIDs[vk.ID] && !keepNames[vk.Name] {
+			candidates = append(candidates, vk.ID)
+		}
+	}
+	protected := resolveProtectedVirtualKeys(ctx, config.ConfigStore, candidates)
+	toDelete := make([]string, 0, len(candidates))
+	answers := make(map[string]bool, len(candidates))
+	for _, vkID := range candidates {
+		answers[vkID] = protected[vkID]
+		if !protected[vkID] {
+			toDelete = append(toDelete, vkID)
+		}
+	}
+	return toDelete, answers
+}
+
+// dropVirtualKeysFromSnapshot removes from the stored snapshot the virtual keys about to be deleted
+// and every row DeleteVirtualKey removes with them: their model configs, and the budgets and rate
+// limits of the keys, their provider configs and those model configs. The merge compares config.json
+// against the snapshot, so it then creates what the file still declares of them instead of updating
+// rows that are gone. It has to list exactly what that delete removes.
+func dropVirtualKeysFromSnapshot(snapshot *configstore.GovernanceConfig, virtualKeyIDs []string) {
+	if len(virtualKeyIDs) == 0 {
+		return
+	}
+	deleted := make(map[string]bool, len(virtualKeyIDs))
+	for _, vkID := range virtualKeyIDs {
+		deleted[vkID] = true
+	}
+	providerConfigIDs := make(map[uint]bool)
+	modelConfigIDs := make(map[string]bool)
+	budgetIDs := make(map[string]bool)
+	rateLimitIDs := make(map[string]bool)
+
+	keptKeys := make([]configstoreTables.TableVirtualKey, 0, len(snapshot.VirtualKeys))
+	for _, vk := range snapshot.VirtualKeys {
+		if !deleted[vk.ID] {
+			keptKeys = append(keptKeys, vk)
+			continue
+		}
+		if vk.RateLimitID != nil {
+			rateLimitIDs[*vk.RateLimitID] = true
+		}
+		for _, pc := range vk.ProviderConfigs {
+			providerConfigIDs[pc.ID] = true
+			if pc.RateLimitID != nil {
+				rateLimitIDs[*pc.RateLimitID] = true
+			}
+		}
+	}
+	snapshot.VirtualKeys = keptKeys
+
+	keptModelConfigs := make([]configstoreTables.TableModelConfig, 0, len(snapshot.ModelConfigs))
+	for _, mc := range snapshot.ModelConfigs {
+		if mc.Scope != configstoreTables.ModelConfigScopeVirtualKey || mc.ScopeID == nil || !deleted[*mc.ScopeID] {
+			keptModelConfigs = append(keptModelConfigs, mc)
+			continue
+		}
+		modelConfigIDs[mc.ID] = true
+		if mc.BudgetID != nil {
+			budgetIDs[*mc.BudgetID] = true
+		}
+		if mc.RateLimitID != nil {
+			rateLimitIDs[*mc.RateLimitID] = true
+		}
+	}
+	snapshot.ModelConfigs = keptModelConfigs
+
+	keptBudgets := make([]configstoreTables.TableBudget, 0, len(snapshot.Budgets))
+	for _, budget := range snapshot.Budgets {
+		owned := budgetIDs[budget.ID] ||
+			(budget.VirtualKeyID != nil && deleted[*budget.VirtualKeyID]) ||
+			(budget.ProviderConfigID != nil && providerConfigIDs[*budget.ProviderConfigID]) ||
+			(budget.ModelConfigID != nil && modelConfigIDs[*budget.ModelConfigID])
+		if !owned {
+			keptBudgets = append(keptBudgets, budget)
+		}
+	}
+	snapshot.Budgets = keptBudgets
+
+	keptRateLimits := make([]configstoreTables.TableRateLimit, 0, len(snapshot.RateLimits))
+	for _, rateLimit := range snapshot.RateLimits {
+		if !rateLimitIDs[rateLimit.ID] {
+			keptRateLimits = append(keptRateLimits, rateLimit)
+		}
+	}
+	snapshot.RateLimits = keptRateLimits
+}
+
+// virtualKeyUniqueValues lists what the unique indexes compare for a key's value: its hash and, for
+// a value read from env or vault, the reference stored in its place. A stored row is read by the
+// hash it holds, a row about to be written by the hash the save gives it.
+func virtualKeyUniqueValues(vk configstoreTables.TableVirtualKey, stored bool) []string {
+	values := make([]string, 0, 2)
+	hash := vk.ValueHash
+	if !stored || hash == "" {
+		hash = ""
+		if resolved := vk.Value.GetValue(); resolved != "" {
+			hash = encrypt.HashSHA256(resolved)
+		}
+	}
+	if hash != "" {
+		values = append(values, "hash:"+hash)
+	}
+	// A rotated-out value in its grace period is not counted: lookups match live values first, so a
+	// key that takes it owns it, as on main.
+	if vk.Value.IsFromSecret() {
+		values = append(values, "ref:"+vk.Value.GetRawRef())
+	}
+	return values
+}
+
+// virtualKeyUpdatesLeftAsStored finds the updated keys the sync will skip because whether an access
+// profile governs them could not be checked. It returns the guard's answers, for the sync to reuse,
+// and those keys, which keep their stored name and value.
+func virtualKeyUpdatesLeftAsStored(ctx context.Context, toUpdate []configstoreTables.TableVirtualKey, isConfigJSONSourceOfTruth bool) (map[string]string, map[string]bool) {
+	if isConfigJSONSourceOfTruth || len(toUpdate) == 0 {
+		return nil, nil
+	}
+	asked := governedConfigEntities{answers: map[string]string{}}
+	leftAsStored := map[string]bool{}
+	for i := range toUpdate {
+		holderKind, holderID := virtualKeyLegacyLimitHolder(&toUpdate[i])
+		if holderKind != "" && asked.lookup(ctx, holderKind, holderID) == governorUnknown {
+			leftAsStored[toUpdate[i].ID] = true
+		}
+	}
+	return asked.answers, leftAsStored
+}
+
+// resolveVirtualKeyCollisions keeps config.json from giving a virtual key a name or value another
+// key holds, which the unique indexes reject. The usual cause is an entry whose id changed while
+// the key it used to update is kept: outside source_of_truth mode, or under a prune guard.
+//
+// It walks the writes in the order the sync makes them, updates then creates. An updated key keeps
+// the stored name or value it would have taken from another key, with a blank config hash so the
+// next start tries the file's again. A new key that collides is not created and leaves the file's
+// list. leftAsStored are updates the sync will skip, which keep what they hold.
+func resolveVirtualKeyCollisions(
+	storedByID map[string]configstoreTables.TableVirtualKey,
+	snapshot []configstoreTables.TableVirtualKey,
+	file *configstore.GovernanceConfig,
+	toAdd, toUpdate []configstoreTables.TableVirtualKey,
+	leftAsStored map[string]bool,
+) []configstoreTables.TableVirtualKey {
+	if len(toAdd) == 0 && len(toUpdate) == 0 {
+		return toAdd
+	}
+	inFile := make(map[string]bool, len(file.VirtualKeys))
+	for _, vk := range file.VirtualKeys {
+		inFile[vk.ID] = true
+	}
+	nameHolder := make(map[string]string, len(storedByID))
+	valueHolder := make(map[string]string, len(storedByID))
+	claim := func(vk configstoreTables.TableVirtualKey, stored bool) {
+		nameHolder[vk.Name] = vk.ID
+		for _, value := range virtualKeyUniqueValues(vk, stored) {
+			valueHolder[value] = vk.ID
+		}
+	}
+	for _, vk := range storedByID {
+		claim(vk, true)
+	}
+	// clashes returns the other keys holding vk's name and value, empty when free.
+	clashes := func(vk configstoreTables.TableVirtualKey) (byName, byValue string) {
+		if id, ok := nameHolder[vk.Name]; ok && id != vk.ID {
+			byName = id
+		}
+		for _, value := range virtualKeyUniqueValues(vk, false) {
+			if id, ok := valueHolder[value]; ok && id != vk.ID {
+				byValue = id
+				break
+			}
+		}
+		return byName, byValue
+	}
+	warn := func(vk configstoreTables.TableVirtualKey, what, holder, action string) {
+		if inFile[holder] {
+			logger.Warn("virtual key %q (%q) from config.json: its %s is also set on virtual key %q in config.json; %s. Give each virtual key its own %s", vk.ID, vk.Name, what, holder, action, what)
+			return
+		}
+		logger.Warn("virtual key %q (%q) from config.json: its %s is already held by stored virtual key %q, which is not in config.json; %s. Delete virtual key %q, or restore the id the config entry had before, to apply it", vk.ID, vk.Name, what, holder, action, holder)
+	}
+
+	kept := make(map[string]configstoreTables.TableVirtualKey)
+	leftInPlace := make(map[string]configstoreTables.TableVirtualKey)
+	for k := range toUpdate {
+		vk := &toUpdate[k]
+		if leftAsStored[vk.ID] {
+			// Memory follows the row the sync leaves in place.
+			if before, ok := storedByID[vk.ID]; ok {
+				leftInPlace[vk.ID] = before
+			}
+			continue
+		}
+		before := storedByID[vk.ID]
+		byName, byValue := clashes(*vk)
+		if byName != "" {
+			warn(*vk, "name", byName, "keeping its stored name")
+			vk.Name = before.Name
+		}
+		if byValue != "" {
+			warn(*vk, "value", byValue, "keeping its stored value")
+			vk.Value = before.Value
+			vk.PreviousValue = before.PreviousValue
+			vk.PreviousValueHash = before.PreviousValueHash
+			vk.PreviousValueExpiresAt = before.PreviousValueExpiresAt
+			vk.RotatedAt = before.RotatedAt
+		}
+		if byName != "" || byValue != "" {
+			vk.ConfigHash = ""
+			kept[vk.ID] = *vk
+		}
+		if nameHolder[before.Name] == vk.ID {
+			delete(nameHolder, before.Name)
+		}
+		// The key now holds only its new value. One rotated out to its grace slot is free too: lookups
+		// match live values first, so a key that takes it owns it.
+		for value, holder := range valueHolder {
+			if holder == vk.ID {
+				delete(valueHolder, value)
+			}
+		}
+		claim(*vk, false)
+	}
+
+	skipped := make(map[string]bool)
+	for _, vk := range toAdd {
+		byName, byValue := clashes(vk)
+		if byName != "" {
+			warn(vk, "name", byName, "not adding it")
+		}
+		if byValue != "" {
+			warn(vk, "value", byValue, "not adding it")
+		}
+		if byName != "" || byValue != "" {
+			skipped[vk.ID] = true
+			continue
+		}
+		claim(vk, false)
+	}
+
+	// The other copies of an entry follow it: memory and the prune read these, not the change set.
+	for j := range snapshot {
+		if vk, ok := kept[snapshot[j].ID]; ok {
+			snapshot[j] = vk
+		} else if vk, ok := leftInPlace[snapshot[j].ID]; ok {
+			snapshot[j] = vk
+		}
+	}
+	for i := range file.VirtualKeys {
+		if vk, ok := kept[file.VirtualKeys[i].ID]; ok {
+			file.VirtualKeys[i] = vk
+		}
+	}
+	if len(skipped) == 0 {
+		return toAdd
+	}
+	isSkipped := func(vk configstoreTables.TableVirtualKey) bool { return skipped[vk.ID] }
+	file.VirtualKeys = slices.DeleteFunc(file.VirtualKeys, isSkipped)
+	return slices.DeleteFunc(toAdd, isSkipped)
+}
+
+// dropBudgetsOfMissingVirtualKeys removes config.json budgets whose virtual_key_id names a key
+// with no row after the sync, which would fail it. A skipped update gets its stored row back in
+// the snapshot, which stored mirrors index for index.
+func dropBudgetsOfMissingVirtualKeys(
+	file *configstore.GovernanceConfig,
+	snapshot, stored []configstoreTables.TableBudget,
+	toAdd, toUpdate []configstoreTables.TableBudget,
+	virtualKeyIDs map[string]bool,
+) ([]configstoreTables.TableBudget, []configstoreTables.TableBudget) {
+	missing := func(budget configstoreTables.TableBudget) bool {
+		return budget.VirtualKeyID != nil && *budget.VirtualKeyID != "" && !virtualKeyIDs[*budget.VirtualKeyID]
+	}
+	dropped := make(map[string]bool)
+	file.Budgets = slices.DeleteFunc(file.Budgets, func(budget configstoreTables.TableBudget) bool {
+		if !missing(budget) {
+			return false
+		}
+		logger.Warn("budget %q from config.json: virtual key %q has no stored row and config.json does not add one; skipping this budget", budget.ID, *budget.VirtualKeyID)
+		dropped[budget.ID] = true
+		return true
+	})
+	if len(dropped) == 0 {
+		return toAdd, toUpdate
+	}
+	for j := range snapshot {
+		if dropped[snapshot[j].ID] && j < len(stored) {
+			snapshot[j] = stored[j]
+		}
+	}
+	isDropped := func(budget configstoreTables.TableBudget) bool { return dropped[budget.ID] }
+	return slices.DeleteFunc(toAdd, isDropped), slices.DeleteFunc(toUpdate, isDropped)
+}
+
+// dropModelConfigsOfMissingVirtualKeys removes config.json model configs that would be created for a
+// virtual key with no row after the sync, which would fail it. The usual cause is a key removed from
+// the file while its model configs stayed. One that has a row is updated as before, even to a key
+// with no row, which the store allows, unless it moves onto a key this sync deletes: it then goes with
+// that key, as the prune used to take it.
+func dropModelConfigsOfMissingVirtualKeys(modelConfigs, stored []configstoreTables.TableModelConfig, virtualKeyIDs map[string]bool, deleted []string) []configstoreTables.TableModelConfig {
+	hasRow := make(map[string]bool, len(stored))
+	for _, mc := range stored {
+		hasRow[mc.ID] = true
+	}
+	return slices.DeleteFunc(modelConfigs, func(modelConfig configstoreTables.TableModelConfig) bool {
+		if modelConfig.Scope != configstoreTables.ModelConfigScopeVirtualKey || modelConfig.ScopeID == nil || *modelConfig.ScopeID == "" || virtualKeyIDs[*modelConfig.ScopeID] {
+			return false
+		}
+		if slices.Contains(deleted, *modelConfig.ScopeID) {
+			logger.Warn("model config %q from config.json: virtual key %q is removed from config.json and deleted; skipping this model config", modelConfig.ID, *modelConfig.ScopeID)
+			return true
+		}
+		if hasRow[modelConfig.ID] {
+			return false
+		}
+		logger.Warn("model config %q from config.json: virtual key %q has no stored row and config.json does not add one; skipping this model config", modelConfig.ID, *modelConfig.ScopeID)
+		return true
+	})
 }
 
 // fileManagedModelConfigScope reports whether config.json can declare a model config of this scope -
@@ -5829,13 +6192,23 @@ func dropRoutingRulePriorityConflicts(
 }
 
 // pruneGovernanceConfigToFile removes DB-only governance rows for file-present collections.
-func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData *ConfigData) {
+// guardAnswers are the prune guard's answers from earlier in this boot, by key id; those keys are not
+// asked again, so a key the sync kept is not deleted on a second, different answer.
+func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData *ConfigData, guardAnswers map[string]bool) {
 	if config.ConfigStore == nil || config.GovernanceConfig == nil || configData.Governance == nil {
 		return
 	}
 	logger.Debug("source_of_truth=config.json: pruning governance rows not present in config file")
-	protected := resolveProtectedVirtualKeys(ctx, config.ConfigStore,
-		virtualKeyPruneCandidates(config.GovernanceConfig.VirtualKeys, configData))
+	protected := make(map[string]bool)
+	var unasked []string
+	for _, vkID := range virtualKeyPruneCandidates(config.GovernanceConfig.VirtualKeys, configData) {
+		if answer, asked := guardAnswers[vkID]; asked {
+			protected[vkID] = answer
+		} else {
+			unasked = append(unasked, vkID)
+		}
+	}
+	maps.Copy(protected, resolveProtectedVirtualKeys(ctx, config.ConfigStore, unasked))
 	// From the store: the merged entries came from the file, which carries no provider-config ids.
 	tierOfProviderConfig, tiersKnown := providerConfigTiers(ctx, config.ConfigStore)
 	keepBudgets, keepRateLimits := governanceLimitsToKeep(ctx, config.ConfigStore, config.GovernanceConfig, configData, protected, tierOfProviderConfig, tiersKnown)
@@ -5861,6 +6234,8 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					return fmt.Errorf("failed to reconcile associations for virtual key %s: %w", vk.ID, err)
 				}
 			}
+			// Normally only guarded keys are left here: the merge deletes the rest in the sync
+			// transaction and drops them from memory.
 			for _, vkID := range virtualKeyPruneCandidates(config.GovernanceConfig.VirtualKeys, configData) {
 				if protected[vkID] {
 					logger.Debug("keeping virtual key %s absent from config.json: protected by prune guard", vkID)
@@ -6032,6 +6407,7 @@ func updateGovernanceConfigInStore(
 	teamsToUpdate []configstoreTables.TableTeam,
 	virtualKeysToAdd []configstoreTables.TableVirtualKey,
 	virtualKeysToUpdate []configstoreTables.TableVirtualKey,
+	virtualKeysToDelete []string,
 	routingRulesToAdd []configstoreTables.TableRoutingRule,
 	routingRulesToUpdate []configstoreTables.TableRoutingRule,
 	routingRulesToDelete []string,
@@ -6045,9 +6421,21 @@ func updateGovernanceConfigInStore(
 	isConfigJSONSourceOfTruth bool,
 	budgetIDsInConfigJSON map[string]bool,
 	governanceInConfigJSON *configstore.GovernanceConfig,
+	keyOwnerAnswers map[string]string,
 ) error {
 	logger.Debug("updating governance config in store with merged items")
 	err := config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		// Delete before every write below: a replacement key usually reuses the name or value the
+		// obsolete one holds, and the merge already treats what these deletes remove as gone, so
+		// the file's rows for it are creates.
+		for _, vkID := range virtualKeysToDelete {
+			if err := config.ConfigStore.DeleteVirtualKey(ctx, vkID, tx); err != nil {
+				if errors.Is(err, configstore.ErrNotFound) {
+					continue
+				}
+				return fmt.Errorf("failed to delete virtual key %s: %w", vkID, err)
+			}
+		}
 		// Owner-scoped budgets require owner rows to exist first:
 		// - team_id -> governance_teams
 		// - virtual_key_id -> governance_virtual_keys
@@ -6073,7 +6461,8 @@ func updateGovernanceConfigInStore(
 		// to be known before the file's version of it is applied.
 		governed, err := governedEntitiesInConfig(ctx, config, tx, isConfigJSONSourceOfTruth,
 			rateLimitsToAdd, rateLimitsToUpdate, customersToAdd, customersToUpdate, teamsToAdd, teamsToUpdate,
-			governanceInConfigJSON, virtualKeysToAdd, virtualKeysToUpdate, budgetsToAdd, budgetsToUpdate, modelConfigsToAdd, modelConfigsToUpdate)
+			governanceInConfigJSON, virtualKeysToAdd, virtualKeysToUpdate, budgetsToAdd, budgetsToUpdate, modelConfigsToAdd, modelConfigsToUpdate,
+			keyOwnerAnswers)
 		if err != nil {
 			return err
 		}
@@ -6357,6 +6746,44 @@ func updateGovernanceConfigInStore(
 			return storedRelayNames, nil
 		}
 
+		// Update virtual keys (config.json changed). Before the creates: a rename frees the name or
+		// value a new key may take.
+		for _, virtualKey := range virtualKeysToUpdate {
+			if governed.skipKeyUpdate(virtualKey.ID) {
+				continue
+			}
+			if governed.skipKeyLimits(virtualKey.ID) {
+				// The associations are left as they stand - the profile's adopt has already cleared them,
+				// or will - and the save keeps the links the row has, like a governed team's.
+				virtualKey.RateLimitID = governed.rateLimitOfKey[virtualKey.ID]
+				virtualKey.AllowAllProviders = false
+			} else if err := reconcileVirtualKeyAssociations(ctx, config.ConfigStore, tx, virtualKey.ID, virtualKey.Budgets, virtualKey.RateLimitID, virtualKey.CalendarAligned, func(pending virtualKeyTierState) error {
+				pendingVKLimits = append(pendingVKLimits, pending)
+				return nil
+			}, fileModelConfigIDs, fileTiers, fileRateLimitIDs, isConfigJSONSourceOfTruth, virtualKey.ProviderConfigs, virtualKey.MCPConfigs, budgetIDsInConfigJSON); err != nil {
+				return fmt.Errorf("failed to reconcile associations for virtual key %s: %w", virtualKey.ID, err)
+			}
+			if err := config.ConfigStore.UpdateVirtualKey(ctx, &virtualKey, tx); err != nil {
+				return fmt.Errorf("failed to update virtual key %s: %w", virtualKey.ID, err)
+			}
+			// UpdateVirtualKey writes scalar columns only. A key synced from the file takes the file's
+			// declaration as a whole, as its provider and MCP configs do: the grants it lists replace the
+			// stored ones, and a key that lists none is left with none.
+			if !governed.skipKeyLimits(virtualKey.ID) {
+				grants := []configstoreTables.TableVirtualKeyRelayGrant{}
+				if len(virtualKey.RelayConfigs) > 0 {
+					stored, err := relayNamesForGrants()
+					if err != nil {
+						return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
+					}
+					grants = grantableRelayGrants(virtualKey.RelayConfigs, stored, virtualKey.ID, virtualKey.Name)
+				}
+				if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, grants, tx); err != nil {
+					return fmt.Errorf("failed to update relay grants for virtual key %s: %w", virtualKey.ID, err)
+				}
+			}
+		}
+
 		// Create virtual keys with explicit association handling
 		for i := range virtualKeysToAdd {
 			virtualKey := &virtualKeysToAdd[i]
@@ -6450,43 +6877,6 @@ func updateGovernanceConfigInStore(
 
 			virtualKey.ProviderConfigs = providerConfigs
 			virtualKey.MCPConfigs = mcpConfigs
-		}
-
-		// Update virtual keys (config.json changed)
-		for _, virtualKey := range virtualKeysToUpdate {
-			if governed.skipKeyUpdate(virtualKey.ID) {
-				continue
-			}
-			if governed.skipKeyLimits(virtualKey.ID) {
-				// The associations are left as they stand - the profile's adopt has already cleared them,
-				// or will - and the save keeps the links the row has, like a governed team's.
-				virtualKey.RateLimitID = governed.rateLimitOfKey[virtualKey.ID]
-				virtualKey.AllowAllProviders = false
-			} else if err := reconcileVirtualKeyAssociations(ctx, config.ConfigStore, tx, virtualKey.ID, virtualKey.Budgets, virtualKey.RateLimitID, virtualKey.CalendarAligned, func(pending virtualKeyTierState) error {
-				pendingVKLimits = append(pendingVKLimits, pending)
-				return nil
-			}, fileModelConfigIDs, fileTiers, fileRateLimitIDs, isConfigJSONSourceOfTruth, virtualKey.ProviderConfigs, virtualKey.MCPConfigs, budgetIDsInConfigJSON); err != nil {
-				return fmt.Errorf("failed to reconcile associations for virtual key %s: %w", virtualKey.ID, err)
-			}
-			if err := config.ConfigStore.UpdateVirtualKey(ctx, &virtualKey, tx); err != nil {
-				return fmt.Errorf("failed to update virtual key %s: %w", virtualKey.ID, err)
-			}
-			// UpdateVirtualKey writes scalar columns only. A key synced from the file takes the file's
-			// declaration as a whole, as its provider and MCP configs do: the grants it lists replace the
-			// stored ones, and a key that lists none is left with none.
-			if !governed.skipKeyLimits(virtualKey.ID) {
-				grants := []configstoreTables.TableVirtualKeyRelayGrant{}
-				if len(virtualKey.RelayConfigs) > 0 {
-					stored, err := relayNamesForGrants()
-					if err != nil {
-						return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
-					}
-					grants = grantableRelayGrants(virtualKey.RelayConfigs, stored, virtualKey.ID, virtualKey.Name)
-				}
-				if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, grants, tx); err != nil {
-					return fmt.Errorf("failed to update relay grants for virtual key %s: %w", virtualKey.ID, err)
-				}
-			}
 		}
 
 		// virtual_key_id names the key a budget funds; the key's tier owns the row.
@@ -11754,6 +12144,7 @@ func governedEntitiesInConfig(
 	virtualKeysToAdd, virtualKeysToUpdate []configstoreTables.TableVirtualKey,
 	budgetsToAdd, budgetsToUpdate []configstoreTables.TableBudget,
 	modelConfigsToAdd, modelConfigsToUpdate []configstoreTables.TableModelConfig,
+	keyOwnerAnswers map[string]string,
 ) (governedConfigEntities, error) {
 	governed := governedConfigEntities{
 		customers:                 map[string]bool{},
@@ -11774,7 +12165,6 @@ func governedEntitiesInConfig(
 	if isConfigJSONSourceOfTruth {
 		return governed, nil
 	}
-
 	writing := map[string]bool{}
 	for i := range rateLimitsToAdd {
 		writing[rateLimitsToAdd[i].ID] = true
@@ -11813,7 +12203,7 @@ func governedEntitiesInConfig(
 	}
 
 	for id, declaresLimits := range customerCandidates {
-		governedBy, rateLimitID, err := governingAccessProfile(ctx, config.ConfigStore, tx, governance.LegacyLimitHolderCustomer, id, declaresLimits)
+		governedBy, rateLimitID, err := governingAccessProfile(ctx, config.ConfigStore, tx, governance.LegacyLimitHolderCustomer, id, declaresLimits, keyOwnerAnswers)
 		if err != nil {
 			return governedConfigEntities{}, err
 		}
@@ -11829,7 +12219,7 @@ func governedEntitiesInConfig(
 		}
 	}
 	for id, declaresLimits := range teamCandidates {
-		governedBy, rateLimitID, err := governingAccessProfile(ctx, config.ConfigStore, tx, governance.LegacyLimitHolderTeam, id, declaresLimits)
+		governedBy, rateLimitID, err := governingAccessProfile(ctx, config.ConfigStore, tx, governance.LegacyLimitHolderTeam, id, declaresLimits, keyOwnerAnswers)
 		if err != nil {
 			return governedConfigEntities{}, err
 		}
@@ -11844,6 +12234,9 @@ func governedEntitiesInConfig(
 			governed.rateLimits[*rateLimitID] = true
 		}
 	}
+
+	// Keys follow the answers the collision check decided on, as the teams and customers above did.
+	maps.Copy(governed.answers, keyOwnerAnswers)
 
 	var keysInConfigJSON []configstoreTables.TableVirtualKey
 	var modelConfigsInConfigJSON []configstoreTables.TableModelConfig
@@ -12141,10 +12534,13 @@ const governorUnknown = "(unknown: the lookup failed)"
 // A lookup that fails is treated as governed for this boot: the entity's limits are skipped and an
 // error is logged. Writing them could put a second cap beside a profile, and stopping startup over a
 // rare database error would cost more than one boot without a budget edit, which the next restart
-// applies.
-func governingAccessProfile(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, holderKind, id string, warn bool) (governedBy string, rateLimitID *string, err error) {
-	governedBy, err = governance.LegacyLimitsGovernedBy(ctx, holderKind, id)
-	if err != nil {
+// applies. An entity already in asked keeps that answer, so one boot acts on one answer per entity.
+func governingAccessProfile(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, holderKind, id string, warn bool, asked map[string]string) (governedBy string, rateLimitID *string, err error) {
+	if answer, ok := asked[holderKind+":"+id]; ok {
+		// Asked earlier this boot, and decided on: asking again could answer differently.
+		governedBy = answer
+		warn = warn && answer != governorUnknown
+	} else if governedBy, err = governance.LegacyLimitsGovernedBy(ctx, holderKind, id); err != nil {
 		logger.Error("could not check whether %s %s is governed by an access profile, so its limits from config.json are skipped this boot: %v", holderKind, id, err)
 		governedBy = governorUnknown
 		warn = false
