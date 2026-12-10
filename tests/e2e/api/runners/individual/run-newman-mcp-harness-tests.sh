@@ -378,7 +378,7 @@ write_config() {
     { "client_id": "auth75-h", "name": "auth75h", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/mcp", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
     { "client_id": "auth75-s", "name": "auth75s", "connection_type": "sse", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/sse", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
     { "client_id": "auth75-o", "name": "auth75o", "connection_type": "openapi", "openapi_config": { "spec_file": "auth75-pets.json", "base_url": "http://127.0.0.1:$CHAOS_PORT/s/auth75o/rest" }, "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1", "service": "execute-api" }, "tools_to_execute": [] },
-    { "client_id": "gov41", "name": "gov41", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/gov41/mcp", "auth_type": "none", "tools_to_execute": ["*"] }
+    { "client_id": "gov41", "name": "gov41", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/gov41/mcp", "auth_type": "none", "tools_to_execute": [] }
   ],
   "virtual_mcps": [
     { "name": "GOV-41 boot", "endpoint_slug": "gov41-vm", "tools": [{ "mcp_client_id": "gov41", "tool_names": ["*"] }], "virtual_key_ids": ["gov41-vk"] }

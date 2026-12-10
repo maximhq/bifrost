@@ -8072,9 +8072,12 @@ const GOV39 = folder("GOV-39 A VK's reads stay on its granted servers", "Setup: 
 
 // GOV-41 boots from config.json alone: the virtual key and the Virtual MCP it is attached to are
 // declared there, so the link has to exist before any admin call runs. A key that was never
-// attached is refused on /mcp/<slug>, which is what this case pins.
-const GOV41 = folder("GOV-41 Boot config links a Virtual MCP to its virtual key", "Setup: config.json declares the virtual key gov41 (value sk-bf-gov41-boot-value) with a grant on client gov41 and the Virtual MCP gov41-vm over the fleet server gov41; neither is created through the API.", [
+// attached is refused on /mcp/<slug>, which is what this case pins. The client boots with
+// tools_to_execute [] so no other test sees its tools, and this case widens it and deletes it.
+const GOV41 = folder("GOV-41 Boot config links a Virtual MCP to its virtual key", "Setup: config.json declares the client gov41 (tools_to_execute [] so no other test sees its tools), the virtual key gov41 (value sk-bf-gov41-boot-value) with a grant on that client, and the Virtual MCP gov41-vm over it; none of them is created through the API. The test widens the client to every tool, calls the Virtual MCP with the config.json virtual key and deletes the client.", [
+  clientPut("GOV-41", "setup: gov41 exposes every tool", "gov41", { tools_to_execute: ["*"] }, [A.status(200)]),
   list("GOV-41", "/mcp/gov41-vm with the config.json virtual key", "/mcp/gov41-vm", [{ key: "x-bf-vk", value: "sk-bf-gov41-boot-value" }], [A.status(200), toolNamesInList(["gov41-echo_tool"])]),
+  deleteClient("GOV-41", "gov41"),
 ]);
 
 const LOG49 = folder("LOG-49 Reads are logged and counted", "Setup: as GOV-39; one prompts/get (x-request-id log49-p) and one resources/read (x-request-id log49-r) with the VK.", [
