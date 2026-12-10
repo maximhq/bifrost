@@ -28,4 +28,5 @@
 - fix: configstore - config.json MCP clients sync tool_sync_interval and tool_execution_timeout edits on restart (thanks [@ykakade](https://github.com/ykakade)!)
 - fix: jobaccounting - Seedance video settlements record output tokens
 - fix: openapimcp - every tool argument gets a name clients accept
+- fix: modelcatalog - `/v1/models` reports architecture input and output modalities derived from the datasheet's `supports_*` flags, `supported_*modalities` lists and mode
 - chore: upgraded Go to 1.27.4 and core to v1.16.0
