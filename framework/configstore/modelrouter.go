@@ -33,16 +33,23 @@ const (
 // Routers are separate from the Complexity Router page's config, which stays
 // in governance_config and is the one routing rules read complexity_tier from.
 //
-// Mode is set when the router is created and kept by every later save. Targets and Routing are read with the router but written on
-// their own, so saving a classifier never changes where requests go: update
-// and reset leave both alone, and create stores only Routing, or the default
-// routing when it is nil (see defaultModelRouterRouting). A config.json entry
-// that omits either leaves the stored one as it is.
+// Mode and Meta are set when the router is created and kept by every later
+// save. MigratedFromRoutingRules is read-only: it is true for a router the
+// upgrade made from routing rules (Meta names them), set on every read and
+// never stored, so an entry that sets it changes nothing.
+//
+// Targets and Routing are read with the router but written on their own, so
+// saving a classifier never changes where requests go: update and reset leave
+// both alone, and create stores only Routing, or the default routing when it
+// is nil (see defaultModelRouterRouting). A config.json entry that omits
+// either leaves the stored one as it is.
 type ModelRouter struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	Mode        string `json:"mode,omitempty"` // "classifier" (the default) or "conditional"
+	ID                       string                  `json:"id"`
+	Name                     string                  `json:"name"`
+	Description              string                  `json:"description,omitempty"`
+	Mode                     string                  `json:"mode,omitempty"`                        // "classifier" (the default) or "conditional"
+	Meta                     *tables.ModelRouterMeta `json:"-"`                                     // set by the upgrade from routing rules; see tables.ModelRouterMeta
+	MigratedFromRoutingRules bool                    `json:"migrated_from_routing_rules,omitempty"` // read-only, derived from Meta on every read
 	// Classifier settings, flattened into the router's JSON; a conditional router keeps the defaults.
 	ComplexityAnalyzerConfig
 	Targets    []tables.TableModelRouterTarget `json:"targets,omitempty"` // a classifier router's model per tier, or a conditional router's targets; written by SetModelRouterTargets
@@ -149,6 +156,7 @@ func modelRouterToTable(r *ModelRouter) (*tables.TableModelRouter, error) {
 		Name:                  r.Name,
 		Description:           r.Description,
 		Mode:                  tables.NormalizeModelRouterMode(r.Mode),
+		Meta:                  r.Meta,
 		Classifier:            cfg.Classifier,
 		SimpleMediumBoundary:  cfg.TierBoundaries.SimpleMedium,
 		MediumComplexBoundary: cfg.TierBoundaries.MediumComplex,
@@ -247,6 +255,12 @@ func modelRouterToTable(r *ModelRouter) (*tables.TableModelRouter, error) {
 	return row, nil
 }
 
+// migratedFromRoutingRules reports whether a router's meta names the routing
+// rules it was made from, which is what MigratedFromRoutingRules reports.
+func migratedFromRoutingRules(meta *tables.ModelRouterMeta) bool {
+	return meta != nil && len(meta.RoutingRuleIDs) > 0
+}
+
 // modelRouterFromTable reads a row back into a router exactly as stored, with
 // no normalization or validation, routing included and targets left for the
 // caller. A column it cannot decode is reported as ErrConfigUnreadable.
@@ -256,9 +270,11 @@ func modelRouterFromTable(row *tables.TableModelRouter) (*ModelRouter, error) {
 		Name:        row.Name,
 		Description: row.Description,
 		Mode:        tables.NormalizeModelRouterMode(row.Mode),
+		Meta:        row.Meta,
 		Routing:     modelRouterRoutingFromRow(row),
 		ConfigHash:  row.ConfigHash,
 	}
+	r.MigratedFromRoutingRules = migratedFromRoutingRules(row.Meta)
 	cfg := &r.ComplexityAnalyzerConfig
 	cfg.Classifier = row.Classifier
 	cfg.TierBoundaries = ComplexityTierBoundaries{SimpleMedium: row.SimpleMediumBoundary, MediumComplex: row.MediumComplexBoundary}
@@ -795,8 +811,8 @@ func (s *RDBConfigStore) lockModelRouterRow(ctx context.Context, txDB *gorm.DB, 
 // stored bookkeeping this version cannot decode must not stop a valid save.
 //
 // keepIdentity keeps the stored name and description, for saves that only
-// carry a config. The stored mode is always kept, since it is set when the
-// router is created, and so is the stored routing: it is written
+// carry a config. The stored mode and meta are always kept, since both are set
+// when the router is created, and so is the stored routing: it is written
 // only by SetModelRouterRouting. r's config must already be normalized and
 // validated, and txDB must be a transaction.
 func (s *RDBConfigStore) saveModelRouterWithTx(ctx context.Context, txDB *gorm.DB, r ModelRouter, keepIdentity bool) (*ModelRouter, error) {
@@ -815,7 +831,8 @@ func (s *RDBConfigStore) saveModelRouterWithTx(ctx context.Context, txDB *gorm.D
 	} else if r.ConfigHash == "" {
 		r.ConfigHash = existing.ConfigHash
 	}
-	r.Mode = tables.NormalizeModelRouterMode(existing.Mode)
+	r.Mode, r.Meta = tables.NormalizeModelRouterMode(existing.Mode), existing.Meta
+	r.MigratedFromRoutingRules = migratedFromRoutingRules(existing.Meta)
 	r.Routing = modelRouterRoutingFromRow(existing)
 	row, err := modelRouterToTable(&r)
 	if err != nil {

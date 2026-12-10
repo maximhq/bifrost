@@ -924,6 +924,19 @@ func TestModelRouterUpdate(t *testing.T) {
 		assert.Empty(t, manager.reloadedRouting, "an update never serves routing")
 	})
 
+	t.Run("the read-only migrated flag in the body is ignored, not read as a classifier setting", func(t *testing.T) {
+		// The decoder reads a field name in any letter case.
+		for _, flag := range []string{"migrated_from_routing_rules", "MIGRATED_FROM_ROUTING_RULES"} {
+			before := modelRouterRead(t, h, "support")
+			body := modelRouterOK(t, h.updateModelRouter, `{"name":"Support desk","`+flag+`":true}`, modelRouterPath("support"))
+			assert.Equal(t, "Support desk", body["name"], "%s", flag)
+			assert.NotContains(t, body, "migrated_from_routing_rules", "the flag is never stored")
+			before["name"] = "Support desk"
+			assert.Equal(t, before, modelRouterRead(t, h, "support"), "the stored classifier config is kept")
+			modelRouterOK(t, h.updateModelRouter, `{"name":"Support team"}`, modelRouterPath("support"))
+		}
+	})
+
 	t.Run("an empty description clears it", func(t *testing.T) {
 		body := modelRouterOK(t, h.updateModelRouter, `{"description":""}`, modelRouterPath("support"))
 		assert.NotContains(t, body, "description", "a description sent empty is cleared, where an omitted one is kept")
