@@ -693,8 +693,8 @@ function folderX() {
       const label = `X13 OpenAI SDK route${stream ? " stream" : ""}`;
       const body = (dataUrl) => withVideo("X13: what happens in this clip? One word.", dataUrl, { model: "gpt-4o-mini", ...(stream ? { max_tokens: 12, stream: true } : {}) });
       return [
-        write(`${label} video write`, "openai", body(RED_MP4), [H.key(k)], { save: k, ...(stream ? { stream: { done: true, finalOnly: true, save: k } } : {}) }),
-        hit(`${label} same video hits`, "openai", body(RED_MP4), [H.key(k)], { same: k, ...(stream ? { stream: { done: true, finalOnly: true, compare: k } } : {}) }),
+        write(`${label} video write`, "openai", body(RED_MP4), [H.key(k)], { save: k, ...(stream ? { headersMatch: "stream", stream: { done: true, finalOnly: true, save: k } } : {}) }),
+        hit(`${label} same video hits`, "openai", body(RED_MP4), [H.key(k)], { same: k, ...(stream ? { headersMatch: "stream", stream: { done: true, finalOnly: true, compare: k } } : {}) }),
         miss(`${label} another video misses`, "openai", body(BLUE_MP4), [H.key(k)], { distinct: [k] }),
       ];
     }),
@@ -1083,7 +1083,7 @@ function folderS() {
             route,
             body(p1.paraphrase, RED_MP4),
             [H.key(k)],
-            stream ? { ...semanticHit(k, { headersMatch: "stream" }), stream: { done: true, finalOnly: true, sameCount: k } } : semanticHit(k),
+            stream ? { ...semanticHit(k, { headersMatch: "stream" }), stream: { done: true, finalOnly: true, compare: k } } : semanticHit(k),
           ),
           miss(`${label} the same text with another video misses`, route, body(p1.canonical, BLUE_MP4), [H.key(k)], { distinct: [k], ...embedded }),
           miss(`${label} a paraphrase with another video misses`, route, body(p1.paraphrase, BLUE_MP4), [H.key(k)], { distinct: [k], ...embedded }),

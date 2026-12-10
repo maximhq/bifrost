@@ -11594,6 +11594,7 @@
                   "  \"status\": 200,",
                   "  \"outcome\": \"miss\",",
                   "  \"save\": \"x13s\",",
+                  "  \"headersMatch\": \"stream\",",
                   "  \"stream\": {",
                   "    \"done\": true,",
                   "    \"finalOnly\": true,",
@@ -11650,6 +11651,7 @@
                   "  \"outcome\": \"direct\",",
                   "  \"poll\": true,",
                   "  \"same\": \"x13s\",",
+                  "  \"headersMatch\": \"stream\",",
                   "  \"stream\": {",
                   "    \"done\": true,",
                   "    \"finalOnly\": true,",
@@ -24171,7 +24173,7 @@
                   "  \"stream\": {",
                   "    \"done\": true,",
                   "    \"finalOnly\": true,",
-                  "    \"sameCount\": \"s32s\"",
+                  "    \"compare\": \"s32s\"",
                   "  }",
                   "});"
                 ]
@@ -24750,7 +24752,7 @@
                   "  \"stream\": {",
                   "    \"done\": true,",
                   "    \"finalOnly\": true,",
-                  "    \"sameCount\": \"s32os\"",
+                  "    \"compare\": \"s32os\"",
                   "  }",
                   "});"
                 ]
