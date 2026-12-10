@@ -93,9 +93,10 @@ type ClientManager interface {
 // instructions of the clients it can reach. Building it reads each client's
 // discovery for the caller once.
 type CallerDiscovery struct {
-	ToolsPerClient map[string][]schemas.ChatTool
-	ConnectTools   []schemas.ChatTool
-	Instructions   []schemas.MCPServerInstructions
+	ToolsPerClient  map[string][]schemas.ChatTool
+	ConnectTools    []schemas.ChatTool
+	Instructions    []schemas.MCPServerInstructions
+	CodeModeClients []string // Sorted names of the code mode clients with a visible tool, collected with the instructions
 }
 
 // MCPToolExecutor is the per-call executor signature used by the agent loop.
@@ -295,6 +296,8 @@ func (m *ToolsManager) availableTools(ctx *schemas.BifrostContext, callerDiscove
 	// Flatten tools from all clients into a single slice, avoiding duplicates
 	var availableTools []schemas.ChatTool
 	var includeCodeModeTools bool
+	// The code mode clients this caller reaches, for the catalogue in the listToolFiles description
+	var codeModeServers []codeModeServer
 	// Track tool names to prevent duplicates
 	seenToolNames := make(map[string]bool)
 
@@ -315,6 +318,12 @@ func (m *ToolsManager) availableTools(ctx *schemas.BifrostContext, callerDiscove
 		direct, codeMode := codeModeListing(ctx, client.ExecutionConfig)
 		if codeMode {
 			includeCodeModeTools = true
+			if modelVisibleTools(clientTools) > 0 {
+				if codeModeServers == nil {
+					codeModeServers = make([]codeModeServer, 0, len(sortedClients))
+				}
+				codeModeServers = append(codeModeServers, codeModeServer{name: clientName, description: client.ExecutionConfig.Description, tools: clientTools})
+			}
 		}
 		// Add tools from this client, checking for duplicates
 		for _, tool := range clientTools {
@@ -350,10 +359,17 @@ func (m *ToolsManager) availableTools(ctx *schemas.BifrostContext, callerDiscove
 	// Add code mode tools if any client is configured for code mode and we have a CodeMode implementation
 	if includeCodeModeTools && m.codeMode != nil {
 		codeModeTools := m.codeMode.GetTools()
+		var catalogue string
+		if listsCodeModeCatalogue(ctx) {
+			catalogue = codeModeCatalogue(codeModeServers)
+		}
 		// Add code mode tools, checking for duplicates
 		for _, tool := range codeModeTools {
 			if tool.Function != nil && tool.Function.Name != "" {
 				if !seenToolNames[tool.Function.Name] {
+					if catalogue != "" && tool.Function.Name == ToolTypeListToolFiles {
+						tool = withCatalogue(tool, catalogue)
+					}
 					availableTools = append(availableTools, tool)
 					seenToolNames[tool.Function.Name] = true
 				}
@@ -660,7 +676,7 @@ func (m *ToolsManager) ParseAndAddToolsToRequest(ctx *schemas.BifrostContext, re
 		}
 	}
 
-	m.addServerInstructionsToRequest(ctx, req, callerDiscovery.Instructions)
+	m.addServerInstructionsToRequest(ctx, req, callerDiscovery)
 	return req
 }
 
@@ -720,8 +736,11 @@ func serverInstructionsInjected(ctx *schemas.BifrostContext) bool {
 // Only mcp_disable_auto_tool_inject suppresses it, and that drops the tools too; the caps are not
 // an off switch, since InstructionCaps clamps a non-positive value back to the default.
 //
-// parts are the instructions of the request's CallerDiscovery, read with its tools.
-func (m *ToolsManager) addServerInstructionsToRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, parts []schemas.MCPServerInstructions) {
+// The code mode clients are named on a line after the blocks (see codeModePointer): their own
+// instructions ride in their stubs, but the model has to know they exist to open one.
+//
+// callerDiscovery is the request's, read with its tools.
+func (m *ToolsManager) addServerInstructionsToRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, callerDiscovery CallerDiscovery) {
 	// The agent loop re-enters this path once per turn against the same context. Without
 	// this guard the block would be prepended again on every turn, growing the prompt
 	// without bound over a long tool-calling conversation.
@@ -729,7 +748,11 @@ func (m *ToolsManager) addServerInstructionsToRequest(ctx *schemas.BifrostContex
 		return
 	}
 
-	instructions := AggregateServerInstructions(parts, m.instructionCaps())
+	var codeModeClients []string
+	if m.codeMode != nil {
+		codeModeClients = callerDiscovery.CodeModeClients
+	}
+	instructions := aggregateWithCodeModePointer(callerDiscovery.Instructions, m.instructionCaps(), codeModeClients)
 	if instructions == "" {
 		return
 	}
@@ -784,6 +807,16 @@ func (m *ToolsManager) ExecuteTool(
 	clientConn *client.Client,
 	executionConfig *schemas.MCPClientConfig,
 ) (*schemas.BifrostMCPResponse, error) {
+	return m.executeToolWithResolved(ctx, request, clientConn, executionConfig, nil)
+}
+
+func (m *ToolsManager) executeToolWithResolved(
+	ctx *schemas.BifrostContext,
+	request *schemas.BifrostMCPRequest,
+	clientConn *client.Client,
+	executionConfig *schemas.MCPClientConfig,
+	resolvedTool *schemas.ChatTool,
+) (*schemas.BifrostMCPResponse, error) {
 	// Validate request is not nil
 	if request == nil {
 		return nil, fmt.Errorf("request cannot be nil")
@@ -820,7 +853,7 @@ func (m *ToolsManager) ExecuteTool(
 	now := time.Now()
 
 	// Execute the tool in Chat format (internal execution format)
-	chatResult, clientName, originalToolName, err := m.executeToolInternal(ctx, toolCall, clientConn, executionConfig)
+	chatResult, clientName, originalToolName, err := m.executeToolInternal(ctx, toolCall, clientConn, executionConfig, resolvedTool)
 	if err != nil {
 		return nil, err
 	}
@@ -866,6 +899,7 @@ func (m *ToolsManager) executeToolInternal(
 	toolCall *schemas.ChatAssistantMessageToolCall,
 	clientConn *client.Client,
 	executionConfig *schemas.MCPClientConfig,
+	cachedTool *schemas.ChatTool,
 ) (*schemas.ChatMessage, string, string, error) {
 	toolName := *toolCall.Function.Name
 
@@ -925,6 +959,12 @@ func (m *ToolsManager) executeToolInternal(
 			Arguments: arguments,
 		},
 	}
+	if cachedTool == nil && m.clientManager != nil && executionConfig != nil {
+		if t, ok := m.clientManager.GetToolsForClient(ctx, executionConfig.ID)[toolName]; ok {
+			cachedTool = &t
+		}
+	}
+	ApplyParamHeaders(clientConn, &callRequest, cachedTool)
 
 	// ToolCallRetryConfig, not ConnectRetryConfig/PerCallConnectRetryConfig:
 	// unlike a bare connect, this call may not be idempotent, so it only gets
@@ -988,7 +1028,7 @@ func (m *ToolsManager) executeToolInternal(
 			// The background reconnect stays independent of it either way:
 			// triggerBackgroundReconnect runs on context.Background().
 			recoveryCtx := schemas.NewBifrostContext(toolCtx, schemas.NoDeadline)
-			retryResponse, recovered, budgetExhausted := m.attemptCallFailureRecovery(recoveryCtx, toolName, callRequest, executionConfig, toolExecutionTimeout)
+			retryResponse, recovered, budgetExhausted := m.attemptCallFailureRecovery(recoveryCtx, toolName, callRequest, executionConfig, cachedTool, toolExecutionTimeout)
 			recoveryExhaustedBudget = budgetExhausted
 			if recovered {
 				// Mirrors the non-retry success path below, IsError included.
@@ -1088,6 +1128,7 @@ func (m *ToolsManager) attemptCallFailureRecovery(
 	toolName string,
 	callRequest mcp.CallToolRequest,
 	executionConfig *schemas.MCPClientConfig,
+	cachedTool *schemas.ChatTool,
 	toolExecutionTimeout time.Duration,
 ) (*mcp.CallToolResult, bool, bool) {
 	state, stateDiscovery := m.clientManager.GetClientForTool(ctx, toolName)
@@ -1104,8 +1145,10 @@ func (m *ToolsManager) attemptCallFailureRecovery(
 	// to retry would auto-retry an actually-destructive tool whose server
 	// simply never set the hint.
 	retryOptedOut := false
+	retryTool := cachedTool
 	if state != nil {
 		if tool, ok := stateDiscovery.GetTools()[toolName]; ok {
+			retryTool = &tool
 			readOnly := false
 			destructive := true
 			idempotent := false
@@ -1130,10 +1173,15 @@ func (m *ToolsManager) attemptCallFailureRecovery(
 	var retryResponse *mcp.CallToolResult
 	recovered, budgetExhausted := m.recoverCall(ctx, toolName, state, executionConfig, toolExecutionTimeout, retryOptedOut,
 		func(state *schemas.MCPClientState) bool {
-			_, ok := m.clientManager.GetToolsForClient(ctx, state.ExecutionConfig.ID)[toolName]
-			return ok
+			reconnectedTools := m.clientManager.GetToolsForClient(ctx, state.ExecutionConfig.ID)
+			if updated, ok := reconnectedTools[toolName]; ok {
+				retryTool = &updated
+				return true
+			}
+			return false
 		},
 		func(ctx context.Context, conn *client.Client) error {
+			ApplyParamHeaders(conn, &callRequest, retryTool)
 			var err error
 			retryResponse, err = CallUpstreamTool(ctx, conn, callRequest, true)
 			return err

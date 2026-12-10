@@ -52,7 +52,7 @@ type RelayLog struct {
 	OutputTokens   int      `json:"output_tokens,omitempty"`
 	TotalTokens    int      `json:"total_tokens,omitempty"`
 
-	JobID       *string `gorm:"type:varchar(255);index:idx_relay_logs_job_id" json:"job_id,omitempty"`
+	JobID       *string `gorm:"type:text;index:idx_relay_logs_job_id" json:"job_id,omitempty"`                       // an upstream job id, of any length
 	JobStatus   *string `gorm:"type:text" json:"job_status,omitempty"`                                               // an upstream's own status string, of any length
 	ParentLogID *string `gorm:"type:varchar(255);index:idx_relay_logs_parent_log_id" json:"parent_log_id,omitempty"` // a job row's start call
 	JobDebug    string  `gorm:"type:text" json:"-"`                                                                  // JSON serialized *RelayJobDebug, on job rows
@@ -95,6 +95,7 @@ type RelayLog struct {
 	ContentHidden           bool                  `gorm:"default:false" json:"content_hidden"`
 	PayloadReference        *string               `gorm:"type:varchar(1024)" json:"-"` // object key of the full bodies in hybrid mode
 	HasObject               bool                  `gorm:"default:false" json:"-"`
+	ObjectStoreID           *string               `gorm:"type:varchar(64)" json:"-"` // Which configured object store holds the payload; nil means the local one
 	PluginLogs              string                `gorm:"type:text" json:"plugin_logs,omitempty"`
 	BudgetIDsParsed         []string              `gorm:"-" json:"budget_ids,omitempty"`
 	RateLimitIDsParsed      []string              `gorm:"-" json:"rate_limit_ids,omitempty"`

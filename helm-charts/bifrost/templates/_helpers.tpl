@@ -190,6 +190,63 @@ env.BIFROST_LOGS_POSTGRES_PASSWORD
 {{- end -}}
 {{- end -}}
 
+{{- /*
+  pgvector PostgreSQL helpers. When vectorStore.pgvector.external.enabled is true,
+  pgvector connects to that database; otherwise every helper falls back to the shared
+  bifrost.postgresql.* helpers, the database the config store uses.
+*/ -}}
+{{- define "bifrost.pgvector.host" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.host -}}
+{{- else -}}
+{{- include "bifrost.postgresql.host" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.port" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.port | default 5432 -}}
+{{- else -}}
+{{- include "bifrost.postgresql.port" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.database" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.database -}}
+{{- else -}}
+{{- include "bifrost.postgresql.database" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.username" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.user -}}
+{{- else -}}
+{{- include "bifrost.postgresql.username" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.password" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- if .Values.vectorStore.pgvector.external.existingSecret -}}
+env.BIFROST_PGVECTOR_PASSWORD
+{{- else -}}
+{{- .Values.vectorStore.pgvector.external.password -}}
+{{- end -}}
+{{- else -}}
+{{- include "bifrost.postgresql.password" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.sslMode" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.sslMode | default "require" -}}
+{{- else -}}
+{{- include "bifrost.postgresql.sslMode" . -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "bifrost.weaviate.host" -}}
 {{- if .Values.vectorStore.weaviate.external.enabled }}
 {{- .Values.vectorStore.weaviate.external.host }}
@@ -331,6 +388,8 @@ false
 {{- if .provider }}{{- $_ := set $warp "provider" .provider }}{{- end }}
 {{- if .model }}{{- $_ := set $warp "model" .model }}{{- end }}
 {{- if .apiKeyId }}{{- $_ := set $warp "api_key_id" .apiKeyId }}{{- end }}
+{{- /* An empty string clears the stored key, so render it whenever set. */ -}}
+{{- if hasKey . "virtualKeyId" }}{{- $_ := set $warp "virtual_key_id" .virtualKeyId }}{{- end }}
 {{- if hasKey . "additionalModels" }}
 {{- $models := list }}
 {{- range .additionalModels }}
@@ -420,6 +479,9 @@ false
 {{- end }}
 {{- if hasKey .Values.bifrost.client "retainContentInObjectStorage" }}
 {{- $_ := set $client "retain_content_in_object_storage" .Values.bifrost.client.retainContentInObjectStorage }}
+{{- end }}
+{{- if hasKey .Values.bifrost.client "objectStorageTags" }}
+{{- $_ := set $client "object_storage_tags" .Values.bifrost.client.objectStorageTags }}
 {{- end }}
 {{- if hasKey .Values.bifrost.client "allowPerRequestContentStorageOverride" }}
 {{- $_ := set $client "allow_per_request_content_storage_override" .Values.bifrost.client.allowPerRequestContentStorageOverride }}
@@ -523,6 +585,15 @@ false
 {{- end }}
 {{- if hasKey .Values.bifrost.client "mcpClientMetadataUrl" }}
 {{- $_ := set $client "mcp_client_metadata_url" .Values.bifrost.client.mcpClientMetadataUrl }}
+{{- end }}
+{{- if .Values.bifrost.client.mcpOAuthClientName }}
+{{- $_ := set $client "mcp_oauth_client_name" .Values.bifrost.client.mcpOAuthClientName }}
+{{- end }}
+{{- if .Values.bifrost.client.mcpOAuthClientUri }}
+{{- $_ := set $client "mcp_oauth_client_uri" .Values.bifrost.client.mcpOAuthClientUri }}
+{{- end }}
+{{- if .Values.bifrost.client.mcpOAuthLogoUri }}
+{{- $_ := set $client "mcp_oauth_logo_uri" .Values.bifrost.client.mcpOAuthLogoUri }}
 {{- end }}
 {{- if hasKey .Values.bifrost.client "bifrostUrl" }}
 {{- $_ := set $client "bifrost_url" .Values.bifrost.client.bifrostUrl }}
@@ -799,6 +870,7 @@ false
 {{- if .provider_configs }}{{- $_ := set $vk "provider_configs" .provider_configs }}{{- end }}
 {{- if .mcp_configs }}{{- $_ := set $vk "mcp_configs" .mcp_configs }}{{- end }}
 {{- /* Rendered as declared; [] must survive so the key hash records an explicit empty list. */ -}}
+{{- if hasKey . "relay_configs" }}{{- $_ := set $vk "relay_configs" (default (list) .relay_configs) }}{{- end }}
 {{- if hasKey . "relay_grants" }}{{- $_ := set $vk "relay_grants" (default (list) .relay_grants) }}{{- end }}
 {{- $vks = append $vks $vk }}
 {{- end }}
@@ -1336,6 +1408,9 @@ false
 {{- if and .Values.storage.logsStore.objectStorage .Values.storage.logsStore.objectStorage.enabled }}
 {{- $os := .Values.storage.logsStore.objectStorage }}
 {{- $osConfig := dict "type" $os.type "bucket" $os.bucket }}
+{{- if $os.id }}
+{{- $_ := set $osConfig "id" $os.id }}
+{{- end }}
 {{- if $os.prefix }}
 {{- $_ := set $osConfig "prefix" $os.prefix }}
 {{- end }}
@@ -1405,6 +1480,14 @@ false
 {{- end }}
 {{- end }}
 {{- $_ := set (index $config "logs_store") "object_storage" $osConfig }}
+{{- if .Values.storage.logsStore.objectStoragePeers }}
+{{- if not $os.id }}
+{{- fail "ERROR: storage.logsStore.objectStorage.id is required when storage.logsStore.objectStoragePeers is set, so log rows can name the store that holds their payload." }}
+{{- end }}
+{{- $_ := set (index $config "logs_store") "object_storage_peers" .Values.storage.logsStore.objectStoragePeers }}
+{{- end }}
+{{- else if .Values.storage.logsStore.objectStoragePeers }}
+{{- fail "ERROR: storage.logsStore.objectStoragePeers requires storage.logsStore.objectStorage.enabled: true with an id." }}
 {{- end }}
 {{- if .Values.storage.logsStore.objectStorageExcludeFields }}
 {{- $_ := set (index $config "logs_store") "object_storage_exclude_fields" .Values.storage.logsStore.objectStorageExcludeFields }}
@@ -1535,6 +1618,31 @@ false
 {{- end }}
 {{- end }}
 {{- $_ := set $vectorStore "config" $chromemConfig }}
+{{- else if eq .Values.vectorStore.type "pgvector" }}
+{{- /* pgvector opens its own pool, on its external database or on the chart's shared PostgreSQL */ -}}
+{{- /* dig and default dict: a release upgraded with --reuse-values has no vectorStore.pgvector block */ -}}
+{{- $pgv := .Values.vectorStore.pgvector | default dict }}
+{{- $pgvConfig := dict "host" (include "bifrost.pgvector.host" .) "port" (include "bifrost.pgvector.port" .) "db_name" (include "bifrost.pgvector.database" .) "user" (include "bifrost.pgvector.username" .) "password" (include "bifrost.pgvector.password" .) "ssl_mode" (include "bifrost.pgvector.sslMode" .) }}
+{{- $pgvPasswordCommand := "" }}
+{{- $pgvConnMaxLifetime := "" }}
+{{- if dig "external" "enabled" false $pgv }}
+{{- $pgvPasswordCommand = $pgv.external.passwordCommand }}
+{{- $pgvConnMaxLifetime = $pgv.external.connMaxLifetime }}
+{{- else if .Values.postgresql.external.enabled }}
+{{- $pgvPasswordCommand = .Values.postgresql.external.passwordCommand }}
+{{- $pgvConnMaxLifetime = .Values.postgresql.external.connMaxLifetime }}
+{{- end }}
+{{- if $pgvPasswordCommand }}
+{{- $_ := set $pgvConfig "password_command" $pgvPasswordCommand }}
+{{- $_ := unset $pgvConfig "password" }}
+{{- end }}
+{{- with $pgvConnMaxLifetime }}{{- $_ := set $pgvConfig "conn_max_lifetime" . }}{{- end }}
+{{- with $pgv.maxIdleConns }}{{- $_ := set $pgvConfig "max_idle_conns" (. | int) }}{{- end }}
+{{- with $pgv.maxOpenConns }}{{- $_ := set $pgvConfig "max_open_conns" (. | int) }}{{- end }}
+{{- with $pgv.connMaxIdleTime }}{{- $_ := set $pgvConfig "conn_max_idle_time" . }}{{- end }}
+{{- with $pgv.statementTimeout }}{{- $_ := set $pgvConfig "statement_timeout" (toString .) }}{{- end }}
+{{- with $pgv.idleInTransactionSessionTimeout }}{{- $_ := set $pgvConfig "idle_in_transaction_session_timeout" (toString .) }}{{- end }}
+{{- $_ := set $vectorStore "config" $pgvConfig }}
 {{- end }}
 {{- $_ := set $config "vector_store" $vectorStore }}
 {{- end }}
@@ -1663,6 +1771,7 @@ false
 {{- with $client.clientCredentials.assertionAudience }}{{- $_ := set $ccc "assertion_audience" . }}{{- end }}
 {{- with $client.clientCredentials.scopes }}{{- $_ := set $ccc "scopes" . }}{{- end }}
 {{- if hasKey $client.clientCredentials "resource" }}{{- $_ := set $ccc "resource" $client.clientCredentials.resource }}{{- end }}
+{{- with $client.clientCredentials.audience }}{{- $_ := set $ccc "audience" . }}{{- end }}
 {{- $_ := set $cc "client_credentials" $ccc }}
 {{- end }}
 {{- /* AWS SigV4 signing for auth_type "aws_sigv4": Bifrost signs with its own AWS identity, optionally assuming roleArn. */ -}}
@@ -1727,6 +1836,9 @@ false
 {{- end }}
 {{- if $client.endpointSlug }}
 {{- $_ := set $cc "endpoint_slug" $client.endpointSlug }}
+{{- end }}
+{{- with $client.description }}
+{{- $_ := set $cc "description" . }}
 {{- end }}
 {{- /* Map tlsConfig -> tls_config (only for http/sse/websocket connection types) */ -}}
 {{- if and $client.tlsConfig (or (eq $client.connectionType "http") (eq $client.connectionType "sse") (eq $client.connectionType "websocket")) }}
@@ -2856,6 +2968,19 @@ Call this template at the beginning of deployment/stateful templates
 {{- if not .Values.vectorStore.qdrant.external.host }}
 {{- fail "ERROR: vectorStore.qdrant.external.host is required when using external Qdrant." }}
 {{- end }}
+{{- end }}
+{{- end }}
+
+{{/* Validate pgvector: its external database, or the chart's shared PostgreSQL it falls back to */}}
+{{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "pgvector") }}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore }}
+{{- range $field := list "host" "user" "database" }}
+{{- if not (index $.Values.vectorStore.pgvector.external $field) }}
+{{- fail (printf "ERROR: vectorStore.pgvector.external.%s is required when using an external pgvector database." $field) }}
+{{- end }}
+{{- end }}
+{{- else if not (or .Values.postgresql.external.enabled (and (eq .Values.storage.mode "postgres") .Values.postgresql.enabled)) }}
+{{- fail "ERROR: vectorStore.type pgvector needs a PostgreSQL database. Set vectorStore.pgvector.external.enabled=true with its connection settings, or use the chart's PostgreSQL (postgresql.external.enabled=true, or storage.mode=postgres with postgresql.enabled=true)." }}
 {{- end }}
 {{- end }}
 
