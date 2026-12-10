@@ -4539,3 +4539,118 @@ func TestVertexResponsesInactiveAudioFieldNotForwarded(t *testing.T) {
 		t.Fatalf("part = %#v, want the text", part)
 	}
 }
+
+// A chat content block with Text set can also carry an InputAudio URL (for example a gs:// URI
+// with no extension). Because the Gemini chat converter selects Text first, the audio-forwarding
+// pass and the audio URL resolver must skip the inactive audio while continuing to forward
+// audio-only gs:// blocks.
+func TestVertexChatInactiveAudioFieldNotForwarded(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		blocks      []schemas.ChatContentBlock
+		wantSameReq bool
+		checkParts  func(t *testing.T, parts []*gemini.Part)
+	}{
+		{
+			name: "text block with inactive gs audio url without extension",
+			blocks: []schemas.ChatContentBlock{{
+				Type:       schemas.ChatContentBlockTypeText,
+				Text:       schemas.Ptr("describe the weather"),
+				InputAudio: &schemas.ChatInputAudio{URL: "gs://bucket/clip"},
+			}},
+			wantSameReq: true,
+			checkParts: func(t *testing.T, parts []*gemini.Part) {
+				if len(parts) != 1 || parts[0].Text != "describe the weather" || parts[0].FileData != nil || parts[0].InlineData != nil {
+					t.Fatalf("parts = %#v, want a single text part", parts)
+				}
+			},
+		},
+		{
+			name: "text block with inactive refused https audio url",
+			blocks: []schemas.ChatContentBlock{{
+				Type:       schemas.ChatContentBlockTypeText,
+				Text:       schemas.Ptr("describe the weather"),
+				InputAudio: &schemas.ChatInputAudio{URL: "https://169.254.169.254/latest/audio.wav"},
+			}},
+			wantSameReq: true,
+			checkParts: func(t *testing.T, parts []*gemini.Part) {
+				if len(parts) != 1 || parts[0].Text != "describe the weather" || parts[0].FileData != nil || parts[0].InlineData != nil {
+					t.Fatalf("parts = %#v, want a single text part", parts)
+				}
+			},
+		},
+		{
+			name: "audio-only gs block still forwarded",
+			blocks: []schemas.ChatContentBlock{{
+				Type:       schemas.ChatContentBlockTypeInputAudio,
+				InputAudio: &schemas.ChatInputAudio{URL: "gs://bucket/audio/clip.wav"},
+			}},
+			checkParts: func(t *testing.T, parts []*gemini.Part) {
+				if len(parts) != 1 || parts[0].FileData == nil || parts[0].FileData.FileURI != "gs://bucket/audio/clip.wav" || parts[0].FileData.MIMEType != "audio/wav" {
+					t.Fatalf("parts = %#v, want fileData gs://bucket/audio/clip.wav audio/wav", parts)
+				}
+			},
+		},
+		{
+			name: "text with inactive gs audio alongside audio-only gs block",
+			blocks: []schemas.ChatContentBlock{
+				{
+					Type:       schemas.ChatContentBlockTypeText,
+					Text:       schemas.Ptr("listen"),
+					InputAudio: &schemas.ChatInputAudio{URL: "gs://bucket/clip"},
+				},
+				{
+					Type:       schemas.ChatContentBlockTypeInputAudio,
+					InputAudio: &schemas.ChatInputAudio{URL: "gs://bucket/audio/clip.wav"},
+				},
+			},
+			checkParts: func(t *testing.T, parts []*gemini.Part) {
+				if len(parts) != 2 {
+					t.Fatalf("len(parts) = %d, want 2", len(parts))
+				}
+				if parts[0].Text != "listen" || parts[0].FileData != nil {
+					t.Fatalf("parts[0] = %#v, want text", parts[0])
+				}
+				if parts[1].FileData == nil || parts[1].FileData.FileURI != "gs://bucket/audio/clip.wav" || parts[1].FileData.MIMEType != "audio/wav" {
+					t.Fatalf("parts[1] = %#v, want fileData gs://bucket/audio/clip.wav audio/wav", parts[1])
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			request := &schemas.BifrostChatRequest{
+				Model: "gemini-2.5-flash",
+				Input: []schemas.ChatMessage{{
+					Role:    schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentBlocks: tc.blocks},
+				}},
+			}
+			got, err := forwardGCSAudioChat(ctx, request)
+			if err != nil {
+				t.Fatalf("forwardGCSAudioChat: %v", err)
+			}
+			if tc.wantSameReq && got != request {
+				t.Fatalf("inactive audio block was rewritten: %#v", got.Input[0].Content.ContentBlocks[0])
+			}
+			resolved, err := gemini.ResolveChatAudioURLs(ctx, got)
+			if err != nil {
+				t.Fatalf("ResolveChatAudioURLs: %v", err)
+			}
+			if resolved != got {
+				t.Fatal("ResolveChatAudioURLs attempted to resolve audio that should not be downloaded")
+			}
+			result, err := gemini.ToGeminiChatCompletionRequestWithImageURLSchemes(ctx, resolved, geminiImageURLSchemes...)
+			if err != nil {
+				t.Fatalf("convert: %v", err)
+			}
+			tc.checkParts(t, result.Contents[0].Parts)
+		})
+	}
+}

@@ -687,7 +687,7 @@ func forwardGCSAudioChatMessages(input []schemas.ChatMessage, isAnthropicFamily 
 		msg.Content = &content
 		for bi := range content.ContentBlocks {
 			block := &content.ContentBlocks[bi]
-			audio := block.InputAudio
+			audio := gemini.ActiveChatBlockAudio(block)
 			if audio == nil || audio.Data != "" || audio.URL == "" || !forwardsAudioURLAsFileURI(audio.URL, isAnthropicFamily) {
 				continue
 			}
@@ -791,12 +791,13 @@ func chatMessageForwardsGCSAudio(msg schemas.ChatMessage, isAnthropicFamily bool
 		return false
 	}
 	return msg.Content != nil &&
+		(msg.Content.ContentStr == nil || *msg.Content.ContentStr == "") &&
 		chatBlocksForwardGCSAudio(msg.Content.ContentBlocks, isAnthropicFamily)
 }
 
 func chatBlocksForwardGCSAudio(blocks []schemas.ChatContentBlock, isAnthropicFamily bool) bool {
 	for i := range blocks {
-		audio := blocks[i].InputAudio
+		audio := gemini.ActiveChatBlockAudio(&blocks[i])
 		if audio != nil && audio.Data == "" && audio.URL != "" && forwardsAudioURLAsFileURI(audio.URL, isAnthropicFamily) {
 			return true
 		}

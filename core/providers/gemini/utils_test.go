@@ -173,6 +173,156 @@ func TestResolveChatAudioURLsSkipsSystemMessageAudio(t *testing.T) {
 	}
 }
 
+func TestResolveChatAudioURLsSkipsInactiveBlockAudio(t *testing.T) {
+	cases := []struct {
+		name           string
+		blocks         []schemas.ChatContentBlock
+		wantFetches    int32
+		wantFetchedURL string
+		wantSameReq    bool
+		checkParts     func(t *testing.T, parts []*Part)
+	}{
+		{
+			name: "text block with inactive https audio url",
+			blocks: []schemas.ChatContentBlock{{
+				Type:       schemas.ChatContentBlockTypeText,
+				Text:       schemas.Ptr("describe the weather"),
+				InputAudio: &schemas.ChatInputAudio{URL: "https://audio.example/inactive.wav", Format: schemas.Ptr("wav")},
+			}},
+			wantFetches: 0,
+			wantSameReq: true,
+			checkParts: func(t *testing.T, parts []*Part) {
+				require.Len(t, parts, 1)
+				require.Equal(t, "describe the weather", parts[0].Text)
+				require.Nil(t, parts[0].InlineData)
+				require.Nil(t, parts[0].FileData)
+			},
+		},
+		{
+			name: "text block with inactive gs audio url without extension",
+			blocks: []schemas.ChatContentBlock{{
+				Type:       schemas.ChatContentBlockTypeText,
+				Text:       schemas.Ptr("describe the weather"),
+				InputAudio: &schemas.ChatInputAudio{URL: "gs://bucket/clip"},
+			}},
+			wantFetches: 0,
+			wantSameReq: true,
+			checkParts: func(t *testing.T, parts []*Part) {
+				require.Len(t, parts, 1)
+				require.Equal(t, "describe the weather", parts[0].Text)
+				require.Nil(t, parts[0].InlineData)
+				require.Nil(t, parts[0].FileData)
+			},
+		},
+		{
+			name: "file block with inactive audio url",
+			blocks: []schemas.ChatContentBlock{{
+				Type:       schemas.ChatContentBlockTypeFile,
+				File:       &schemas.ChatInputFile{FileURL: schemas.Ptr("gs://bucket/doc.pdf"), FileType: schemas.Ptr("application/pdf")},
+				InputAudio: &schemas.ChatInputAudio{URL: "https://audio.example/inactive.wav"},
+			}},
+			wantFetches: 0,
+			wantSameReq: true,
+			checkParts: func(t *testing.T, parts []*Part) {
+				require.Len(t, parts, 1)
+				require.NotNil(t, parts[0].FileData)
+				require.Equal(t, "gs://bucket/doc.pdf", parts[0].FileData.FileURI)
+				require.Equal(t, "application/pdf", parts[0].FileData.MIMEType)
+				require.Nil(t, parts[0].InlineData)
+			},
+		},
+		{
+			name: "image block with inactive audio url",
+			blocks: []schemas.ChatContentBlock{{
+				Type:           schemas.ChatContentBlockTypeImage,
+				ImageURLStruct: &schemas.ChatInputImage{URL: "https://images.example/pic.png"},
+				InputAudio:     &schemas.ChatInputAudio{URL: "https://audio.example/inactive.wav"},
+			}},
+			wantFetches: 0,
+			wantSameReq: true,
+			checkParts: func(t *testing.T, parts []*Part) {
+				require.Len(t, parts, 1)
+				require.NotNil(t, parts[0].FileData)
+				require.Equal(t, "https://images.example/pic.png", parts[0].FileData.FileURI)
+				require.Nil(t, parts[0].InlineData)
+			},
+		},
+		{
+			name: "audio-only block still downloaded",
+			blocks: []schemas.ChatContentBlock{{
+				Type:       schemas.ChatContentBlockTypeInputAudio,
+				InputAudio: &schemas.ChatInputAudio{URL: "https://audio.example/sample.wav", Format: schemas.Ptr("wav")},
+			}},
+			wantFetches:    1,
+			wantFetchedURL: "https://audio.example/sample.wav",
+			checkParts: func(t *testing.T, parts []*Part) {
+				require.Len(t, parts, 1)
+				require.NotNil(t, parts[0].InlineData)
+				require.Equal(t, "audio/wav", parts[0].InlineData.MIMEType)
+				require.Equal(t, base64.StdEncoding.EncodeToString([]byte("audio-bytes")), parts[0].InlineData.Data)
+			},
+		},
+		{
+			name: "text with inactive audio alongside active audio block",
+			blocks: []schemas.ChatContentBlock{
+				{
+					Type:       schemas.ChatContentBlockTypeText,
+					Text:       schemas.Ptr("listen"),
+					InputAudio: &schemas.ChatInputAudio{URL: "https://audio.example/inactive.wav"},
+				},
+				{
+					Type:       schemas.ChatContentBlockTypeInputAudio,
+					InputAudio: &schemas.ChatInputAudio{URL: "https://audio.example/sample.wav", Format: schemas.Ptr("wav")},
+				},
+			},
+			wantFetches:    1,
+			wantFetchedURL: "https://audio.example/sample.wav",
+			checkParts: func(t *testing.T, parts []*Part) {
+				require.Len(t, parts, 2)
+				require.Equal(t, "listen", parts[0].Text)
+				require.Nil(t, parts[0].InlineData)
+				require.NotNil(t, parts[1].InlineData)
+				require.Equal(t, "audio/wav", parts[1].InlineData.MIMEType)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var fetchedURL string
+			var fetches atomic.Int32
+			stubAudioFetch(t, func(_ context.Context, rawURL string) (string, string, error) {
+				fetches.Add(1)
+				fetchedURL = rawURL
+				return "audio/wav", base64.StdEncoding.EncodeToString([]byte("audio-bytes")), nil
+			})
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			request := &schemas.BifrostChatRequest{
+				Model: "gemini-2.0-flash",
+				Input: []schemas.ChatMessage{{
+					Role:    schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentBlocks: tc.blocks},
+				}},
+			}
+			resolved, err := ResolveChatAudioURLs(ctx, request)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantFetches, fetches.Load())
+			if tc.wantFetchedURL != "" {
+				require.Equal(t, tc.wantFetchedURL, fetchedURL)
+			}
+			if tc.wantSameReq {
+				require.Same(t, request, resolved)
+			}
+
+			result, err := ToGeminiChatCompletionRequest(ctx, resolved)
+			require.NoError(t, err)
+			require.Len(t, result.Contents, 1)
+			tc.checkParts(t, result.Contents[0].Parts)
+		})
+	}
+}
+
 // A refused URL goes through the real fetcher (core/network SSRF dialer) and must come back as
 // a caller error naming the block, not a conversion fault.
 // The CGNAT and IPv6-transition cases are the ones a stdlib-predicate guard lets through.

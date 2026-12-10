@@ -2503,8 +2503,18 @@ func ResolveChatAudioURLs(ctx context.Context, request *schemas.BifrostChatReque
 	return &resolved, nil
 }
 
+// ActiveChatBlockAudio returns block's InputAudio when convertBifrostMessagesToGemini
+// selects it, and nil when an earlier field in the converter's precedence order
+// (Text, File, ImageURLStruct) wins instead.
+func ActiveChatBlockAudio(block *schemas.ChatContentBlock) *schemas.ChatInputAudio {
+	if block == nil || block.Text != nil || block.File != nil || block.ImageURLStruct != nil {
+		return nil
+	}
+	return block.InputAudio
+}
+
 func chatMessageHasAudioURL(msg schemas.ChatMessage) bool {
-	if msg.Content == nil {
+	if msg.Content == nil || (msg.Content.ContentStr != nil && *msg.Content.ContentStr != "") {
 		return false
 	}
 	// The converter flattens tool result media to text, so that audio is never
@@ -2517,7 +2527,7 @@ func chatMessageHasAudioURL(msg schemas.ChatMessage) bool {
 		return false
 	}
 	for i := range msg.Content.ContentBlocks {
-		if audio := msg.Content.ContentBlocks[i].InputAudio; audio != nil && audio.Data == "" && audio.URL != "" {
+		if audio := ActiveChatBlockAudio(&msg.Content.ContentBlocks[i]); audio != nil && audio.Data == "" && audio.URL != "" {
 			return true
 		}
 	}
@@ -2545,11 +2555,12 @@ func resolveAudioURLs(ctx context.Context, messages []schemas.ChatMessage, budge
 
 		for blockIndex := range content.ContentBlocks {
 			block := &content.ContentBlocks[blockIndex]
-			if block.InputAudio == nil || block.InputAudio.Data != "" || block.InputAudio.URL == "" {
+			activeAudio := ActiveChatBlockAudio(block)
+			if activeAudio == nil || activeAudio.Data != "" || activeAudio.URL == "" {
 				continue
 			}
 
-			audio := *block.InputAudio
+			audio := *activeAudio
 			audioData, audioType, err := budget.fetch(ctx, audio.URL, fmt.Sprintf("messages[%d].content[%d]", msgIndex, blockIndex))
 			if err != nil {
 				return nil, err

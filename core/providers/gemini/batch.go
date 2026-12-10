@@ -110,7 +110,7 @@ func BatchMessagesMayCarryInputAudio(rawMessages interface{}) bool {
 		for i := range messages {
 			if content := messages[i].Content; content != nil {
 				for bi := range content.ContentBlocks {
-					if content.ContentBlocks[bi].InputAudio != nil {
+					if ActiveChatBlockAudio(&content.ContentBlocks[bi]) != nil {
 						return true
 					}
 				}
