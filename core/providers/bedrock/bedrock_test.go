@@ -8745,6 +8745,7 @@ func TestDefaultOutputTokens(t *testing.T) {
 		want  int
 	}{
 		{name: "known", model: "us.anthropic.claude-sonnet-5", want: 128000},
+		{name: "known 5.5", model: "eu.anthropic.claude-haiku-5-5", want: 128000},
 		{name: "explicit", model: "us.anthropic.claude-sonnet-5", limit: schemas.Ptr(512), want: 512},
 		{name: "unknown", model: "unknown-model"},
 	} {
