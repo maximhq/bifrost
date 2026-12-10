@@ -5081,6 +5081,25 @@ func convertChatResponseFormatToAnthropicOutputFormat(responseFormat *interface{
 	return json.RawMessage(result)
 }
 
+// responsesInputHasCitationsEnabled reports whether any input file block asks for
+// citations. The Messages API rejects citations together with output_config.format.
+func responsesInputHasCitationsEnabled(input []schemas.ResponsesMessage) bool {
+	for _, message := range input {
+		if message.Content == nil {
+			continue
+		}
+		for _, block := range message.Content.ContentBlocks {
+			if block.Type == schemas.ResponsesInputMessageContentBlockTypeFile &&
+				block.Citations != nil &&
+				block.Citations.Enabled != nil &&
+				*block.Citations.Enabled {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // convertResponsesTextConfigToAnthropicOutputFormat converts OpenAI Responses API text config
 // to Anthropic's output_format structure.
 //
@@ -5118,38 +5137,24 @@ func convertResponsesTextConfigToAnthropicOutputFormat(textConfig *schemas.Respo
 	}
 
 	if format.JSONSchema != nil {
-		// Convert the schema structure
-		schema := map[string]interface{}{}
-
-		if format.JSONSchema.Type != nil {
-			schema["type"] = *format.JSONSchema.Type
-		}
-
-		if format.JSONSchema.Properties != nil {
-			schema["properties"] = *format.JSONSchema.Properties
-		}
-
-		if len(format.JSONSchema.Required) > 0 {
-			schema["required"] = format.JSONSchema.Required
-		}
-
-		if format.JSONSchema.Defs != nil {
-			schema["$defs"] = *format.JSONSchema.Defs
-		}
-
-		if format.JSONSchema.Definitions != nil {
-			schema["definitions"] = *format.JSONSchema.Definitions
-		}
-
-		if format.JSONSchema.Type != nil && *format.JSONSchema.Type == "object" {
-			schema["additionalProperties"] = false
-		} else if format.JSONSchema.AdditionalProperties != nil {
-			schema["additionalProperties"] = *format.JSONSchema.AdditionalProperties
+		// Send the client's whole schema, as the chat path does, so root keywords such as
+		// $ref, anyOf and description constrain the output too. A boolean schema has no
+		// object form here and goes out as an empty schema.
+		schema := format.JSONSchema.RawSchemaJSON()
+		if !gjson.ParseBytes(schema).IsObject() {
+			schema = json.RawMessage(`{}`)
 		}
 
 		// Normalize the schema to handle type arrays like ["string", "null"]
-		normalizedSchema := normalizeSchemaForAnthropic(schema)
-		outputFormat["schema"] = normalizedSchema
+		schema = NormalizeSchemaForAnthropicRaw(schema)
+
+		// A root object is closed, whatever additionalProperties the client sent.
+		if gjson.GetBytes(schema, "type").String() == "object" {
+			if closed, err := sjson.SetBytes(schema, "additionalProperties", false); err == nil {
+				schema = closed
+			}
+		}
+		outputFormat["schema"] = schema
 	}
 
 	result, err := providerUtils.MarshalSorted(outputFormat)
