@@ -67,6 +67,18 @@ func TestParse(t *testing.T) {
 			check:    checkChatToolCall,
 		},
 		{
+			name:     "vertex meta publisher responses",
+			in:       Input{Provider: schemas.Vertex, Model: "muse-ember-1.1", Method: "POST", Path: "/projects/p/locations/global/publishers/meta/v1/responses", StatusCode: 200, RequestBody: []byte(openAIResponsesRequest), ResponseBody: []byte(openAIResponsesResponse)},
+			wantType: schemas.ResponsesRequest,
+			check:    checkOpenAIResponses,
+		},
+		{
+			name:     "vertex openai publisher responses",
+			in:       Input{Provider: schemas.Vertex, Model: "gpt-6.2-sol", Method: "POST", Path: "/projects/p/locations/global/publishers/openai/v1/responses", StatusCode: 200, RequestBody: []byte(openAIResponsesRequest), ResponseBody: []byte(openAIResponsesResponse)},
+			wantType: schemas.ResponsesRequest,
+			check:    checkOpenAIResponses,
+		},
+		{
 			name:     "openai responses",
 			in:       Input{Provider: schemas.OpenAI, Model: "gpt-5", Method: "POST", Path: "/v1/responses", StatusCode: 200, RequestBody: []byte(openAIResponsesRequest), ResponseBody: []byte(openAIResponsesResponse)},
 			wantType: schemas.ResponsesRequest,

@@ -376039,6 +376039,302 @@
           }
         }
       ]
+    },
+    {
+      "name": "438. Vertex Muse and GPT-6 passthrough usage (vertex publisher passthrough usage)",
+      "description": "Vertex serves Muse (meta publisher) and GPT-6 (openai publisher) from each publisher's OpenAI-compatible Responses API at /publishers/{meta,openai}/v1/responses. Vertex passthrough classified only /publishers/anthropic/, /publishers/mistralai/ and /endpoints/openapi/ as non-Gemini, so these bodies went through the Gemini usage parser, found nothing, and the logs row carried zero tokens and zero cost on both unary and streamed calls. The fix routes both publisher paths to the OpenAI parsers (usage, cache reads and cache writes, and log parsing).\n\nThe usage assertions are made by the dbverify reporter: each row sends x-bf-expect-cost with an x-request-id, and dbverify requires the logs row to have cost>0 and total_tokens>0. The in-script assertions establish that usage was on the wire for the parser to read.\n\nBoth models are served only at the global location, and passthrough swaps in the key's region and project, so {{vertexProject}} needs no override. The harness profile routes muse-ember-1.1 and gpt-6.2-sol to global-region Vertex keys.",
+      "item": [
+        {
+          "name": "vertex muse-ember-1.1 /publishers/meta/v1/responses passthrough records usage and cost - vertex publisher passthrough usage",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "vertex-publisher-passthrough-meta-{{$guid}}"
+              },
+              {
+                "key": "x-bf-expect-cost",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"muse-ember-1.1\",\n  \"reasoning\": {\n    \"effort\": \"minimal\"\n  },\n  \"input\": \"Reply with exactly one word: OK\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1/projects/{{vertexProject}}/locations/global/publishers/meta/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1",
+                "projects",
+                "{{vertexProject}}",
+                "locations",
+                "global",
+                "publishers",
+                "meta",
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Vertex serves this model from the publisher's OpenAI-compatible Responses API. Vertex passthrough used to",
+                  "// read that body with the Gemini parser, which finds no usage, so the logs row had zero tokens and zero cost.",
+                  "// dbverify (x-bf-expect-cost) asserts cost>0 and total_tokens>0 on the row keyed by x-request-id.",
+                  "var body = pm.response.text();",
+                  "pm.test('vertex muse-ember-1.1: 200 - vertex publisher passthrough usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + body).to.eql(200);",
+                  "});",
+                  "var j = {};",
+                  "try { j = JSON.parse(body) || {}; } catch (e) {}",
+                  "pm.test('vertex muse-ember-1.1: Responses body with usage on the wire - vertex publisher passthrough usage', function () {",
+                  "  pm.expect(j.object, body.slice(0, 400)).to.eql('response');",
+                  "  pm.expect(Number(j.usage && j.usage.input_tokens), body.slice(0, 400)).to.be.above(0);",
+                  "  pm.expect(Number(j.usage && j.usage.output_tokens), body.slice(0, 400)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex muse-ember-1.1 /publishers/meta/v1/responses passthrough stream records usage and cost - vertex publisher passthrough usage",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "vertex-publisher-passthrough-meta-stream-{{$guid}}"
+              },
+              {
+                "key": "x-bf-expect-cost",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"muse-ember-1.1\",\n  \"reasoning\": {\n    \"effort\": \"minimal\"\n  },\n  \"input\": \"Reply with exactly one word: OK\",\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1/projects/{{vertexProject}}/locations/global/publishers/meta/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1",
+                "projects",
+                "{{vertexProject}}",
+                "locations",
+                "global",
+                "publishers",
+                "meta",
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Vertex serves this model from the publisher's OpenAI-compatible Responses API. Vertex passthrough used to",
+                  "// read that body with the Gemini parser, which finds no usage, so the logs row had zero tokens and zero cost.",
+                  "// dbverify (x-bf-expect-cost) asserts cost>0 and total_tokens>0 on the row keyed by x-request-id.",
+                  "var body = pm.response.text();",
+                  "pm.test('vertex muse-ember-1.1 stream: 200 - vertex publisher passthrough usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + body).to.eql(200);",
+                  "});",
+                  "var completed = null;",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  try { var ev = JSON.parse(line.slice(5)); if (ev.type === 'response.completed') { completed = ev.response; } } catch (e) {}",
+                  "});",
+                  "pm.test('vertex muse-ember-1.1 stream: stream ends with response.completed carrying usage - vertex publisher passthrough usage', function () {",
+                  "  pm.expect(completed, body.slice(-400)).to.be.an('object');",
+                  "  pm.expect(Number(completed.usage && completed.usage.input_tokens), body.slice(-400)).to.be.above(0);",
+                  "  pm.expect(Number(completed.usage && completed.usage.output_tokens), body.slice(-400)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex gpt-6.2-sol /publishers/openai/v1/responses passthrough records usage and cost - vertex publisher passthrough usage",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "vertex-publisher-passthrough-openai-{{$guid}}"
+              },
+              {
+                "key": "x-bf-expect-cost",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gpt-6.2-sol\",\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"input\": \"Reply with exactly one word: OK\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1/projects/{{vertexProject}}/locations/global/publishers/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1",
+                "projects",
+                "{{vertexProject}}",
+                "locations",
+                "global",
+                "publishers",
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Vertex serves this model from the publisher's OpenAI-compatible Responses API. Vertex passthrough used to",
+                  "// read that body with the Gemini parser, which finds no usage, so the logs row had zero tokens and zero cost.",
+                  "// dbverify (x-bf-expect-cost) asserts cost>0 and total_tokens>0 on the row keyed by x-request-id.",
+                  "var body = pm.response.text();",
+                  "pm.test('vertex gpt-6.2-sol: 200 - vertex publisher passthrough usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + body).to.eql(200);",
+                  "});",
+                  "var j = {};",
+                  "try { j = JSON.parse(body) || {}; } catch (e) {}",
+                  "pm.test('vertex gpt-6.2-sol: Responses body with usage on the wire - vertex publisher passthrough usage', function () {",
+                  "  pm.expect(j.object, body.slice(0, 400)).to.eql('response');",
+                  "  pm.expect(Number(j.usage && j.usage.input_tokens), body.slice(0, 400)).to.be.above(0);",
+                  "  pm.expect(Number(j.usage && j.usage.output_tokens), body.slice(0, 400)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex gpt-6.2-sol /publishers/openai/v1/responses passthrough stream records usage and cost - vertex publisher passthrough usage",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "vertex-publisher-passthrough-openai-stream-{{$guid}}"
+              },
+              {
+                "key": "x-bf-expect-cost",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gpt-6.2-sol\",\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"input\": \"Reply with exactly one word: OK\",\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai_passthrough/v1/projects/{{vertexProject}}/locations/global/publishers/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai_passthrough",
+                "v1",
+                "projects",
+                "{{vertexProject}}",
+                "locations",
+                "global",
+                "publishers",
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Vertex serves this model from the publisher's OpenAI-compatible Responses API. Vertex passthrough used to",
+                  "// read that body with the Gemini parser, which finds no usage, so the logs row had zero tokens and zero cost.",
+                  "// dbverify (x-bf-expect-cost) asserts cost>0 and total_tokens>0 on the row keyed by x-request-id.",
+                  "var body = pm.response.text();",
+                  "pm.test('vertex gpt-6.2-sol stream: 200 - vertex publisher passthrough usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + body).to.eql(200);",
+                  "});",
+                  "var completed = null;",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  try { var ev = JSON.parse(line.slice(5)); if (ev.type === 'response.completed') { completed = ev.response; } } catch (e) {}",
+                  "});",
+                  "pm.test('vertex gpt-6.2-sol stream: stream ends with response.completed carrying usage - vertex publisher passthrough usage', function () {",
+                  "  pm.expect(completed, body.slice(-400)).to.be.an('object');",
+                  "  pm.expect(Number(completed.usage && completed.usage.input_tokens), body.slice(-400)).to.be.above(0);",
+                  "  pm.expect(Number(completed.usage && completed.usage.output_tokens), body.slice(-400)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
