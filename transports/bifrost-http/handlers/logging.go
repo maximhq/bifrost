@@ -1669,8 +1669,8 @@ func parseBucketSizeOverride(raw string, start, end *time.Time) (int64, error) {
 	if end.Before(*start) {
 		return 0, fmt.Errorf("bucket_size requires end_time at or after start_time")
 	}
-	// Counted the way generateBucketTimestamps lays them out: from the aligned start through end.
-	if buckets := (end.Unix()-(start.Unix()/size)*size)/size + 1; buckets > maxBucketSizeOverrideBuckets {
+	// Counted the way generateBucketTimestamps lays them out: from the start rounded down to a boundary through end.
+	if buckets := (end.Unix()-(start.Unix()-((start.Unix()%size)+size)%size))/size + 1; buckets > maxBucketSizeOverrideBuckets {
 		return 0, fmt.Errorf("bucket_size %d gives %d buckets for this window; at most %d are allowed", size, buckets, maxBucketSizeOverrideBuckets)
 	}
 	return size, nil

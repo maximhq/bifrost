@@ -121,12 +121,14 @@ type Service struct {
 
 	requests chan *commitRequest
 	done     chan struct{}
+	exited   chan struct{} // closed when the committer has drained and returned
 	wg       sync.WaitGroup
 	closing  sync.Once
-	// queueMu orders queueing with Close: a request is queued under the read lock, and Close sets
-	// closed under the write lock before it stops the committer, so the drain sees every queued one.
-	queueMu sync.RWMutex
-	closed  bool
+	// sendMu orders sends on requests with Close: a sender holds it for reading while it checks
+	// closed and sends, and Close sets closed under the write lock, so every request accepted
+	// before Close is in the channel when the committer drains it.
+	sendMu sync.RWMutex
+	closed bool
 
 	live     *livestore.Store
 	ownsLive bool
@@ -187,7 +189,7 @@ const (
 func NewService(store logstore.TraceStore, config ConfigStore, cfg Config, logger schemas.Logger) *Service {
 	s := &Service{
 		store: store, config: config, cfg: cfg.withDefaults(), logger: logger, pricer: cfg.Pricer,
-		requests: make(chan *commitRequest, 1024), done: make(chan struct{}),
+		requests: make(chan *commitRequest, 1024), done: make(chan struct{}), exited: make(chan struct{}),
 		live: cfg.Live,
 	}
 	s.initLive()
@@ -273,15 +275,34 @@ func (s *Service) AddSpanHook(hook SpanHook) {
 // Store returns the trace store the service writes to.
 func (s *Service) Store() logstore.TraceStore { return s.store }
 
-// Close stops the workers after the queued requests are written.
+// Close stops the workers after the queued requests are written. No request is accepted once it
+// has started.
 func (s *Service) Close() {
-	s.queueMu.Lock()
-	s.closed = true
-	s.queueMu.Unlock()
-	s.closing.Do(func() { close(s.done) })
+	s.closing.Do(func() {
+		s.sendMu.Lock()
+		s.closed = true
+		s.sendMu.Unlock()
+		close(s.done)
+	})
 	s.wg.Wait()
 	if s.ownsLive {
 		s.live.Close()
+	}
+}
+
+// enqueue hands a request to the committer. It returns ErrClosed once Close has started; a request
+// it accepted is always answered, by a commit or by the drain at shutdown.
+func (s *Service) enqueue(ctx context.Context, request *commitRequest) error {
+	s.sendMu.RLock()
+	defer s.sendMu.RUnlock()
+	if s.closed {
+		return ErrClosed
+	}
+	select {
+	case s.requests <- request:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -569,18 +590,9 @@ func (s *Service) Ingest(ctx context.Context, principal *Principal, project *tab
 		request.parts = append(request.parts, stored)
 		request.spans = append(request.spans, span)
 	}
-	s.queueMu.RLock()
-	if s.closed {
-		s.queueMu.RUnlock()
-		return ErrClosed
+	if err := s.enqueue(ctx, request); err != nil {
+		return err
 	}
-	select {
-	case s.requests <- request:
-	case <-ctx.Done():
-		s.queueMu.RUnlock()
-		return ctx.Err()
-	}
-	s.queueMu.RUnlock()
 	select {
 	case err := <-request.result:
 		return err
@@ -602,6 +614,32 @@ func (s *Service) Expiry(project *tables.TableTraceProject, from time.Time) *tim
 	return s.spanExpiry(project, from)
 }
 
+// Barrier waits until every request queued before it is written. It queues an empty request:
+// the committer writes batches one at a time in arrival order, so once the empty request is
+// answered every earlier one has been written.
+func (s *Service) Barrier(ctx context.Context) error {
+	request := &commitRequest{result: make(chan error, 1)}
+	if err := s.enqueue(ctx, request); err != nil {
+		if !errors.Is(err, ErrClosed) {
+			return err
+		}
+		// The service is closing: ErrClosed is returned once the committer has written every
+		// request accepted before Close, so it too means that everything earlier is written.
+		select {
+		case <-s.exited:
+			return ErrClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	select {
+	case err := <-request.result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // spanExpiry is when a span of the project stops being kept, nil for never.
 func (s *Service) spanExpiry(project *tables.TableTraceProject, from time.Time) *time.Time {
 	days := 0
@@ -619,6 +657,7 @@ func (s *Service) spanExpiry(project *tables.TableTraceProject, from time.Time) 
 // commitLoop is the group commit: requests that arrive within one commit window share one write.
 func (s *Service) commitLoop() {
 	defer s.wg.Done()
+	defer close(s.exited)
 	for {
 		var batch []*commitRequest
 		select {
@@ -665,6 +704,11 @@ func (s *Service) commit(batch []*commitRequest) {
 		s.logger.Error("traceingest: failed to commit %d requests: %v", len(batch), err)
 	}
 	for _, request := range batch {
+		// A request with nothing to store, such as a barrier, wrote nothing that could fail.
+		if len(request.parts) == 0 {
+			request.result <- nil
+			continue
+		}
 		request.result <- err
 	}
 }
@@ -727,6 +771,10 @@ func (s *Service) write(ctx context.Context, batch []*commitRequest) error {
 				source[ref] = request.parts[i].Source
 			}
 		}
+	}
+	// A batch of barriers only has to be answered.
+	if len(parts) == 0 {
+		return nil
 	}
 	if _, err := s.store.BatchCreateTraceSpanParts(ctx, parts); err != nil {
 		return fmt.Errorf("failed to store span parts: %w", err)

@@ -4568,6 +4568,25 @@ func (h *HybridLogStore) completionLeftNoReference(ctx context.Context, id, key 
 	return readErr == nil && row.ObjectKey != key
 }
 
+// DeleteProjectTraceUploads removes a project's upload objects, then its upload rows. The objects
+// go first, so a failed delete leaves rows that still name what is left and a retry finds it.
+func (h *HybridLogStore) DeleteProjectTraceUploads(ctx context.Context, projectID string) error {
+	listed, err := h.objects.ListByPrefix(ctx, h.prefix+"/trace-uploads/"+projectID+"/")
+	if err != nil {
+		return fmt.Errorf("objectstore: failed to list the trace uploads of project %s: %w", projectID, err)
+	}
+	if len(listed) > 0 {
+		keys := make([]string, len(listed))
+		for i, object := range listed {
+			keys[i] = object.Key
+		}
+		if err := h.objects.DeleteBatch(ctx, keys); err != nil {
+			return fmt.Errorf("objectstore: failed to delete the trace uploads of project %s: %w", projectID, err)
+		}
+	}
+	return h.TraceStore.DeleteProjectTraceUploads(ctx, projectID)
+}
+
 // ReadTraceUploadBytes loads an upload and its bytes, from the object store when they live there.
 func (h *HybridLogStore) ReadTraceUploadBytes(ctx context.Context, id string) (*TraceUpload, []byte, error) {
 	upload, data, err := h.inner.ReadTraceUploadBytes(ctx, id)

@@ -2808,6 +2808,31 @@ func TestClickHouseTraceStore(t *testing.T) {
 	assert.Equal(t, TraceUploadStatusDone, upload.Status)
 	assert.Equal(t, "traces/u1", upload.ObjectKey)
 
+	// The dashboard's read queries run on ClickHouse SQL too.
+	listed, err := store.SearchTraces(ctx, TraceFilters{ProjectIDs: []string{"p1"}, Search: "AGENT", Tags: []string{"prod"}}, PaginationOptions{})
+	require.NoError(t, err)
+	require.Len(t, listed.Traces, 1)
+	spanPage, err := store.SearchTraceSpans(ctx, TraceFilters{Kinds: []string{TraceSpanKindLLM}}, PaginationOptions{SortBy: "tokens"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), spanPage.Pagination.TotalCount, "the llm span and the estimated span")
+	stats, err := store.GetTraceStats(ctx, TraceFilters{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), stats.TraceCount)
+	assert.Equal(t, int64(30), stats.TotalTokens)
+	histogram, err := store.GetTraceHistogram(ctx, TraceFilters{}, 3600)
+	require.NoError(t, err)
+	require.Len(t, histogram.Buckets, 1)
+	breakdown, err := store.GetTraceBreakdown(ctx, TraceFilters{}, "project")
+	require.NoError(t, err)
+	require.Len(t, breakdown, 1)
+	assert.Equal(t, "p1", breakdown[0].Key)
+	sessions, err := store.SearchTraceSessions(ctx, TraceFilters{}, PaginationOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, sessions.Sessions)
+	filterData, err := store.GetTraceFilterData(ctx, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{TraceSourceBraintrust}, filterData.Sources)
+
 	require.NoError(t, store.DeleteTraceScore(ctx, "p1", "sc1"))
 	scores, err := store.ListTraceScores(ctx, "p1", "t1")
 	require.NoError(t, err)
@@ -3191,4 +3216,36 @@ func TestClickHouseTraceRowVersions(t *testing.T) {
 		require.Len(t, dirty, 1, "the newer mark still asks for a recompute")
 		assert.True(t, dirty[0].MarkedAt.Equal(t2))
 	})
+}
+
+// TestClickHouseTraceTimeBoundsKeepMilliseconds pins the time filters of the trace and span lists
+// on ClickHouse: a bound with a fractional second is compared to the millisecond, not cut to the
+// whole second.
+func TestClickHouseTraceTimeBoundsKeepMilliseconds(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	for _, table := range []string{"trace_spans", "traces"} {
+		require.NoError(t, store.db.Exec("TRUNCATE TABLE "+table).Error)
+	}
+	second := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+	start := second.Add(500 * time.Millisecond)
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: "t1", SpanID: "root", Source: TraceSourceOTel, StartTime: start}}))
+	_, err := store.RecomputeTraceRollup(ctx, "p1", "t1")
+	require.NoError(t, err)
+
+	for name, tc := range map[string]struct {
+		filters TraceFilters
+		want    int
+	}{
+		"upper bound after the start":  {TraceFilters{EndTime: new(second.Add(900 * time.Millisecond))}, 1},
+		"lower bound after the start":  {TraceFilters{StartTime: new(second.Add(700 * time.Millisecond))}, 0},
+		"upper bound before the start": {TraceFilters{EndTime: new(second.Add(300 * time.Millisecond))}, 0},
+	} {
+		traces, err := store.SearchTraces(ctx, tc.filters, PaginationOptions{})
+		require.NoError(t, err, name)
+		assert.Len(t, traces.Traces, tc.want, name)
+		spans, err := store.SearchTraceSpans(ctx, tc.filters, PaginationOptions{})
+		require.NoError(t, err, name)
+		assert.Len(t, spans.Spans, tc.want, name)
+	}
 }

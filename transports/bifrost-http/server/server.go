@@ -2844,12 +2844,24 @@ func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, managers
 // RegisterTraceIngestRoutes starts the trace ingest service and mounts the /tracing routes. It is a
 // no-op without a logs store and a config store: there is nowhere to keep traces or tracing keys.
 func (s *BifrostHTTPServer) RegisterTraceIngestRoutes(middlewares ...schemas.BifrostHTTPMiddleware) {
-	if s.Config.LogsStore == nil || s.Config.ConfigStore == nil {
+	if !s.ensureTraceIngest() {
 		return
+	}
+	s.TraceIngestHandler.RegisterRoutes(s.Router, middlewares...)
+}
+
+// ensureTraceIngest builds the trace ingest service and its handler once. It reports false when
+// tracing cannot run: there is no logs store or no config store.
+func (s *BifrostHTTPServer) ensureTraceIngest() bool {
+	if s.Config.LogsStore == nil || s.Config.ConfigStore == nil {
+		return false
+	}
+	if s.TraceIngest != nil {
+		return true
 	}
 	if s.Config.LiveStore == nil || s.Config.LiveStore.Singletons.ClientSettings.Get() == nil {
 		logger.Error("trace ingest not started: %v", livestore.ErrNoClientSettings)
-		return
+		return false
 	}
 	ingestConfig := traceingest.Config{Live: s.Config.LiveStore}
 	if s.Config.ModelCatalog != nil {
@@ -2863,10 +2875,20 @@ func (s *BifrostHTTPServer) RegisterTraceIngestRoutes(middlewares ...schemas.Bif
 		// No route reaches the service, so its workers are stopped.
 		s.TraceIngest.Close()
 		s.TraceIngest = nil
-		return
+		return false
 	}
 	s.TraceIngestHandler = h
-	h.RegisterRoutes(s.Router, middlewares...)
+	return true
+}
+
+// stopTraceIngest stops the trace ingest service and drops it with its handler, so a boot that
+// fails after the routes were mounted leaves no workers running. It is safe to call with no service.
+func (s *BifrostHTTPServer) stopTraceIngest() {
+	if s.TraceIngest != nil {
+		s.TraceIngest.Close()
+		s.TraceIngest = nil
+	}
+	s.TraceIngestHandler = nil
 }
 
 // RegisterAgentGatewayRoutes registers every route of the Agent Gateway handler InitializeAgentGateway
@@ -3284,6 +3306,12 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		s.RelaysHandler.RegisterRoutes(s.Router, middlewares...)
 		if loggingHandler != nil {
 			s.RelaysHandler.RegisterLogRoutes(s.Router, middlewares...)
+		}
+	}
+	if s.ensureTraceIngest() {
+		// The Tracing dashboard API: trace list and detail, overview, projects and tracing keys.
+		if h, ok := CreateHandler(handlers.NewTracesHandler(s.Config.LogsStore, s.Config.ConfigStore, s.TraceIngestHandler, logger)); ok {
+			h.RegisterRoutes(s.Router, middlewares...)
 		}
 	}
 	// Going ahead with API handlers
@@ -3990,6 +4018,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 			s.TempTokenSweepWorker = nil
 		}
 		s.stopOAuth2Background()
+		s.stopTraceIngest()
 		return fmt.Errorf("failed to initialize routes: %v", err)
 	}
 	// The client takes ownership of the tracer and stops it on shutdown.
@@ -4037,6 +4066,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 			s.TempTokenSweepWorker = nil
 		}
 		s.stopOAuth2Background()
+		s.stopTraceIngest()
 		return fmt.Errorf("failed to initialize inference routes: %v", err)
 	}
 	// Registered before ConnectConfiguredMCPClients so even the very first

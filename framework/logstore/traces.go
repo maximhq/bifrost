@@ -193,6 +193,7 @@ type TraceLinkSnapshot struct {
 }
 
 func (s *TraceSpan) BeforeCreate(_ *gorm.DB) error {
+	s.StartTime = s.StartTime.UTC()
 	now := time.Now().UTC()
 	if s.CreatedAt.IsZero() {
 		s.CreatedAt = now
@@ -329,6 +330,7 @@ type Trace struct {
 func (Trace) TableName() string { return "traces" }
 
 func (t *Trace) BeforeCreate(_ *gorm.DB) error {
+	t.StartTime = t.StartTime.UTC()
 	now := time.Now().UTC()
 	if t.CreatedAt.IsZero() {
 		t.CreatedAt = now
@@ -460,6 +462,7 @@ type DirtyTrace struct {
 
 // TraceStore is the storage surface of the Tracing feature. Every LogStore implements it.
 type TraceStore interface {
+	TraceReadStore
 	BatchCreateTraceSpanParts(ctx context.Context, parts []*TraceSpanPart) (int, error)
 	ListTraceSpanParts(ctx context.Context, projectID, traceID, spanID string) ([]*TraceSpanPart, error)
 	ListTraceSpanPartsForSpans(ctx context.Context, projectID, traceID string, spanIDs []string) ([]*TraceSpanPart, error)
@@ -493,6 +496,8 @@ type TraceStore interface {
 	CompleteTraceUploadRow(ctx context.Context, upload *TraceUpload) error
 	ReadTraceUploadBytes(ctx context.Context, id string) (*TraceUpload, []byte, error)
 	DeleteTraces(ctx context.Context, keys []TraceKey) error
+	// DeleteProjectTraceUploads removes every upload of a project, with the bytes kept for them.
+	DeleteProjectTraceUploads(ctx context.Context, projectID string) error
 	MarkOverdueTraces(ctx context.Context, now time.Time, batchSize int) error
 	// UpdateTraceSpanEnrichment writes what the matcher and the cost resolver add to a span.
 	UpdateTraceSpanEnrichment(ctx context.Context, projectID, traceID, spanID string, enrichment TraceSpanEnrichment) error
@@ -1417,6 +1422,12 @@ var traceChildTables = []string{"trace_span_parts", "trace_spans", "trace_span_l
 // and go by their own expiry.
 func (s *RDBLogStore) DeleteTraces(ctx context.Context, keys []TraceKey) error {
 	_, err := s.deleteTraceRows(ctx, keys)
+	return err
+}
+
+// DeleteProjectTraceUploads removes every upload row of a project, bytes kept on the row included.
+func (s *RDBLogStore) DeleteProjectTraceUploads(ctx context.Context, projectID string) error {
+	_, err := s.traceDelete(ctx, "trace_uploads", "project_id = ?", projectID)
 	return err
 }
 
