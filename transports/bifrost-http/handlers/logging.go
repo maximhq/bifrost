@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/maximhq/bifrost/framework/sidekiq"
@@ -229,6 +230,24 @@ func shouldUseFilterDataCache(ctx context.Context, query string) bool {
 	return strings.TrimSpace(query) == "" && queryscope.FromContext(ctx) == nil
 }
 
+// filterDataLabels files a cached filter-data response under the user it was
+// built for and that user's role, read back from the "who=<user>/<role>|" start
+// of its key (see filterDataCacheIdentity), so removing the user, changing their
+// access or changing the role's permissions clears it with one
+// Store.DeleteByLabel. The shared "anon" partition belongs to no caller.
+func filterDataLabels(key string, _ map[string]interface{}) []string {
+	who, _, _ := strings.Cut(strings.TrimPrefix(key, "who="), "|")
+	slash := strings.LastIndexByte(who, '/')
+	if slash <= 0 {
+		return nil
+	}
+	labels := []string{registry.CallerLabel(schemas.MCPAuthModeUser, who[:slash])}
+	if roleID, err := strconv.ParseUint(who[slash+1:], 10, 0); err == nil && roleID != 0 {
+		labels = append(labels, lib.RoleLabel(uint(roleID)))
+	}
+	return labels
+}
+
 // filterDataCacheIdentity returns the cache-key fragment that partitions
 // filterdata responses per caller.
 //
@@ -373,9 +392,11 @@ type filterDataCacheEntry struct {
 }
 
 // newFilterDataCache creates a filter-data cache whose responses live in the
-// live-store table named name.
+// live-store table named name, labeled with the user and role each was built for
+// (see filterDataLabels).
 func newFilterDataCache(live *livestore.Store, name string) (*filterDataCache, error) {
-	payloads, err := live.NewTable[string, map[string]interface{}](context.Background(), name, livestore.WithTTL(filterDataCacheTTL))
+	// caller-keyed: logs filter data
+	payloads, err := live.NewTable[string, map[string]interface{}](context.Background(), name, livestore.WithTTL(filterDataCacheTTL), livestore.WithLabels(filterDataLabels))
 	if err != nil {
 		return nil, err
 	}
@@ -975,6 +996,11 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 			filters.MissingCostOnly = val
 		}
 	}
+	if classifierOnly := string(ctx.QueryArgs().Peek("safeguard_classifier_only")); classifierOnly != "" {
+		if val, err := strconv.ParseBool(classifierOnly); err == nil {
+			filters.SafeguardClassifierOnly = val
+		}
+	}
 	if cacheHitTypes := string(ctx.QueryArgs().Peek("cache_hit_types")); cacheHitTypes != "" {
 		filters.CacheHitTypes = parseCommaSeparated(cacheHitTypes)
 	}
@@ -1183,6 +1209,7 @@ var logSearchStrictParams = []struct {
 	{"min_tokens", func(v string) error { _, err := strconv.Atoi(v); return err }},
 	{"max_tokens", func(v string) error { _, err := strconv.Atoi(v); return err }},
 	{"missing_cost_only", func(v string) error { _, err := strconv.ParseBool(v); return err }},
+	{"safeguard_classifier_only", func(v string) error { _, err := strconv.ParseBool(v); return err }},
 	// ResolvePeriod returns a nil start only for a period it does not recognise; an
 	// unknown timezone falls back to UTC instead, so it is not checked here.
 	{"period", func(v string) error {
@@ -1221,7 +1248,7 @@ var logSearchParams = map[string]bool{
 	"topic_ids": true, "routing_engine_used": true, "stop_reasons": true, "user_agents": true,
 	"apps": true, "session_id": true, "start_time": true, "end_time": true, "period": true,
 	"timezone": true, "min_latency": true, "max_latency": true, "min_tokens": true,
-	"max_tokens": true, "min_cost": true, "max_cost": true, "missing_cost_only": true,
+	"max_tokens": true, "min_cost": true, "max_cost": true, "missing_cost_only": true, "safeguard_classifier_only": true,
 	"cache_hit_types": true, "content_search": true, "request_id": true,
 	"roots_only": true, "group_sessions": true, "fallback_hops_only": true,
 }
@@ -1497,6 +1524,11 @@ func (h *LoggingHandler) getLogsStats(ctx *fasthttp.RequestCtx) {
 	if missingCost := string(ctx.QueryArgs().Peek("missing_cost_only")); missingCost != "" {
 		if val, err := strconv.ParseBool(missingCost); err == nil {
 			filters.MissingCostOnly = val
+		}
+	}
+	if classifierOnly := string(ctx.QueryArgs().Peek("safeguard_classifier_only")); classifierOnly != "" {
+		if val, err := strconv.ParseBool(classifierOnly); err == nil {
+			filters.SafeguardClassifierOnly = val
 		}
 	}
 	if cacheHitTypes := string(ctx.QueryArgs().Peek("cache_hit_types")); cacheHitTypes != "" {
@@ -1827,6 +1859,11 @@ func parseHistogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
 	if missingCost := string(ctx.QueryArgs().Peek("missing_cost_only")); missingCost != "" {
 		if val, err := strconv.ParseBool(missingCost); err == nil {
 			filters.MissingCostOnly = val
+		}
+	}
+	if classifierOnly := string(ctx.QueryArgs().Peek("safeguard_classifier_only")); classifierOnly != "" {
+		if val, err := strconv.ParseBool(classifierOnly); err == nil {
+			filters.SafeguardClassifierOnly = val
 		}
 	}
 	if cacheHitTypes := string(ctx.QueryArgs().Peek("cache_hit_types")); cacheHitTypes != "" {

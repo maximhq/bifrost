@@ -256,6 +256,7 @@ func TestWarpLogsViewLinkCarriesEveryFilter(t *testing.T) {
 	require.Equal(t, "a,b", values.Get("stop_reasons"))
 	require.Equal(t, `{"app":"web","env":["prod","staging"]}`, values.Get("metadata_filters"))
 	require.Equal(t, "true", values.Get("missing_cost_only"))
+	require.Equal(t, "true", values.Get("safeguard_classifier_only"))
 	require.Equal(t, "7", values.Get("min_tokens"))
 
 	// And a link the builder wrote survives the repair byte for byte.
@@ -594,6 +595,8 @@ func TestWarpLogsLinkPerFilterArgument(t *testing.T) {
 		"guardrail_profile_ids": {arg: []any{"7"}, noLink: true},
 		"guardrail_phases":      {arg: []any{"input"}, noLink: true},
 		"model_router_ids":      {arg: []any{"support"}, want: "support"},
+
+		"safeguard_classifier_only": {arg: true, want: "true"},
 		// Widens the question; the page has no parameter for it.
 		"scope": {arg: "all"},
 	}

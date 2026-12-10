@@ -101,7 +101,9 @@ func readPrompts(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB
 // messages, as the prompts plugin injects it. Records are shared: readers never change them. A
 // version stored in a form this version cannot read fails every read of it with
 // configstore.ErrConfigUnreadable naming it: the boot load and a refresh of the whole kind fail,
-// and a refresh of it or of its prompt by ID fails and keeps the records there.
+// and a refresh of it or of its prompt by ID fails and keeps the records there. Its Prompt and each
+// message's Version are never filled, since no association is read: the version's prompt is the
+// Prompt record under PromptID.
 type PromptVersion struct {
 	tables.TablePromptVersion
 }
