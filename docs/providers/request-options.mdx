@@ -560,6 +560,8 @@ if err == nil && response.ExtraFields.Cost != nil {
 </Tab>
 </Tabs>
 
+In the Go SDK, model costs need a model catalog: set `ModelCatalog` on `schemas.BifrostConfig`. Without one, only MCP tool prices are returned.
+
 ### Store Raw Request/Response
 
 **Context Key:** `BifrostContextKeyStoreRawRequestResponse`  
