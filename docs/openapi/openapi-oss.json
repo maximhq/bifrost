@@ -126401,7 +126401,7 @@
           },
           "reset_duration": {
             "type": "string",
-            "description": "Reset duration (e.g., \"30s\", \"5m\", \"1h\", \"1d\", \"1w\", \"1M\", \"1Q\")"
+            "description": "Reset duration (e.g., \"30s\", \"5m\", \"1h\", \"1d\", \"1w\", \"1M\", \"1Q\"), or \"never\" for no automatic reset"
           },
           "reset_config": {
             "type": "object",

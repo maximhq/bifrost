@@ -98,8 +98,8 @@ ProjectBudget:
       type: string
       description: >-
         Reset window as a number and a unit, for example `30s`, `5m`, `1h`,
-        `1d`, `1w`, `1M`, `1Q`, `1Y`. Only day-or-longer windows can be
-        calendar-aligned.
+        `1d`, `1w`, `1M`, `1Q`, `1Y`, or `never` for no automatic reset.
+        Only day-or-longer windows can be calendar-aligned.
       example: 1M
     reset_config:
       $ref: '#/ProjectBudgetResetConfig'
