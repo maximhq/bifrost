@@ -428,16 +428,26 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 			// A dead session or an auth rejection: reconnect and retry once, as a direct
 			// tool call does, inside what is left of this call's budget.
 			recoveryCtx := schemas.NewBifrostContext(toolCtx, schemas.NoDeadline)
-			if s.recoverToolCall(recoveryCtx, client, conn, effectivePrefixedName, callErr, func(retryCtx context.Context, retryConn *mcpclient.Client) error {
+			recovered, budgetExhausted := s.recoverToolCall(recoveryCtx, client, conn, effectivePrefixedName, callErr, func(retryCtx context.Context, retryConn *mcpclient.Client) error {
 				retryRequest := callRequest
-				codemcp.ApplyParamHeaders(retryConn, &retryRequest, resolvedTool)
+				// Use the bindings published by the reconnect, as the direct recovery path does.
+				retryTool := resolvedTool
+				if s.clientManager != nil && client.ExecutionConfig != nil {
+					if t, ok := s.clientManager.GetToolsForClient(nestedCtx, client.ExecutionConfig.ID)[effectivePrefixedName]; ok {
+						retryTool = &t
+					}
+				}
+				codemcp.ApplyParamHeaders(retryConn, &retryRequest, retryTool)
 				retryResponse, err := codemcp.CallUpstreamTool(retryCtx, retryConn, retryRequest, false)
 				if err == nil {
 					toolResponse = retryResponse
 				}
 				return err
-			}) {
+			})
+			if recovered {
 				callErr = nil
+			} else if budgetExhausted {
+				callErr = fmt.Errorf("MCP tool call timed out after %v: %s", toolExecutionTimeout, effectiveToolName)
 			}
 		}
 		latency := time.Since(startTime).Milliseconds()

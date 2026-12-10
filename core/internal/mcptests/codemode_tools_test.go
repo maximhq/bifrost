@@ -14,6 +14,8 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1270,9 +1272,73 @@ func TestCodeMode_UpstreamNeedsUserInput_ExplainsWhy(t *testing.T) {
 func TestCodeMode_DeadSession_ReconnectsAndRetries(t *testing.T) {
 	t.Parallel()
 
+	manager, restart, calls := setupRestartingCodeModeUpstream(t, "dead-session-codemode", mcpgo.WithReadOnlyHintAnnotation(true))
+	bifrost := setupBifrost(t)
+	bifrost.SetMCPManager(manager)
+
+	value, hasError, errorMsg := ParseCodeModeResponse(t, runRestartingEcho(t, bifrost))
+	require.False(t, hasError, "sanity: the tool works before the restart: %s", errorMsg)
+	require.Equal(t, "ok", value)
+
+	restart()
+
+	reply := runRestartingEcho(t, bifrost)
+	value, hasError, errorMsg = ParseCodeModeResponse(t, reply)
+	require.False(t, hasError, "a dead session must be reconnected and the call retried: %s", errorMsg)
+	assert.Equal(t, "ok", value)
+	assert.NotContains(t, reply, "session terminated")
+	assert.Equal(t, int64(2), calls.Load(), "the retried call runs on the upstream exactly once")
+}
+
+// A code-mode call to a tool that is not safe to replay (unannotated, so the spec defaults make
+// it destructive and non-idempotent, or annotated so) reconnects the client after a dead session
+// but is not retried: the call fails, and the next call runs on the healed connection.
+func TestCodeMode_DeadSession_UnsafeToolReconnectsWithoutReplay(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		opts []mcpgo.ToolOption
+	}{
+		{name: "unannotated"},
+		{name: "destructive", opts: []mcpgo.ToolOption{mcpgo.WithDestructiveHintAnnotation(true), mcpgo.WithIdempotentHintAnnotation(false)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			manager, restart, calls := setupRestartingCodeModeUpstream(t, "dead-session-codemode-"+tc.name, tc.opts...)
+			bifrost := setupBifrost(t)
+			bifrost.SetMCPManager(manager)
+
+			_, hasError, errorMsg := ParseCodeModeResponse(t, runRestartingEcho(t, bifrost))
+			require.False(t, hasError, "sanity: the tool works before the restart: %s", errorMsg)
+
+			restart()
+
+			_, hasError, _ = ParseCodeModeResponse(t, runRestartingEcho(t, bifrost))
+			require.True(t, hasError, "an unsafe tool must not be replayed after a dead session")
+			assert.Equal(t, int64(1), calls.Load(), "the failed call is not replayed on the upstream")
+
+			// The client is still reconnected, so a later call goes through.
+			require.Eventually(t, func() bool {
+				_, hasError, _ := ParseCodeModeResponse(t, runRestartingEcho(t, bifrost))
+				return !hasError
+			}, 10*time.Second, 100*time.Millisecond, "the client must be reconnected in the background")
+			assert.Equal(t, int64(2), calls.Load())
+		})
+	}
+}
+
+// setupRestartingCodeModeUpstream registers a code-mode HTTP client for a stateful upstream with
+// one "echo" tool built with opts. Calling restart makes the upstream forget every session issued
+// so far, answering them with a 404 as a restarted server does. calls counts tool executions.
+func setupRestartingCodeModeUpstream(t *testing.T, id string, opts ...mcpgo.ToolOption) (*mcp.MCPManager, func(), *atomic.Int64) {
+	t.Helper()
+
 	s := server.NewMCPServer("restarting-upstream", "1.0.0", server.WithToolCapabilities(true))
-	var calls atomic.Int64
-	s.AddTool(mcpgo.NewTool("echo", mcpgo.WithReadOnlyHintAnnotation(true)), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+	calls := &atomic.Int64{}
+	s.AddTool(mcpgo.NewTool("echo", opts...), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 		calls.Add(1)
 		return mcpgo.NewToolResultText("ok"), nil
 	})
@@ -1302,7 +1368,7 @@ func TestCodeMode_DeadSession_ReconnectsAndRetries(t *testing.T) {
 	})
 
 	manager := setupMCPManager(t, schemas.MCPClientConfig{
-		ID:                     "dead-session-codemode",
+		ID:                     id,
 		Name:                   "restarting",
 		ConnectionType:         schemas.MCPConnectionTypeHTTP,
 		ConnectionString:       schemas.NewSecretVar(ts.URL),
@@ -1310,34 +1376,24 @@ func TestCodeMode_DeadSession_ReconnectsAndRetries(t *testing.T) {
 		IsCodeModeClient:       true,
 		ToolsToExecute:         []string{"*"},
 	})
-	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
-
-	run := func() string {
-		t.Helper()
-		argsJSON, _ := json.Marshal(map[string]interface{}{"code": "result = restarting.echo()"})
-		result, bifrostErr := bifrost.ExecuteChatMCPTool(createTestContext(), &schemas.ChatAssistantMessageToolCall{
-			ID:       schemas.Ptr("call-dead-session"),
-			Type:     schemas.Ptr("function"),
-			Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("executeToolCode"), Arguments: string(argsJSON)},
-		})
-		require.Nil(t, bifrostErr)
-		require.NotNil(t, result)
-		return *result.Content.ContentStr
+	restart := func() {
+		mu.Lock()
+		restarted = true
+		mu.Unlock()
 	}
+	return manager, restart, calls
+}
 
-	value, hasError, errorMsg := ParseCodeModeResponse(t, run())
-	require.False(t, hasError, "sanity: the tool works before the restart: %s", errorMsg)
-	require.Equal(t, "ok", value)
-
-	mu.Lock()
-	restarted = true
-	mu.Unlock()
-
-	reply := run()
-	value, hasError, errorMsg = ParseCodeModeResponse(t, reply)
-	require.False(t, hasError, "a dead session must be reconnected and the call retried: %s", errorMsg)
-	assert.Equal(t, "ok", value)
-	assert.NotContains(t, reply, "session terminated")
-	assert.Equal(t, int64(2), calls.Load(), "the retried call runs on the upstream exactly once")
+// runRestartingEcho calls restarting.echo through executeToolCode and returns the tool message.
+func runRestartingEcho(t *testing.T, b *bifrost.Bifrost) string {
+	t.Helper()
+	argsJSON, _ := json.Marshal(map[string]interface{}{"code": "result = restarting.echo()"})
+	result, bifrostErr := b.ExecuteChatMCPTool(createTestContext(), &schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-dead-session"),
+		Type:     schemas.Ptr("function"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("executeToolCode"), Arguments: string(argsJSON)},
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, result)
+	return *result.Content.ContentStr
 }
