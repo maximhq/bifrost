@@ -3302,7 +3302,11 @@ func TestHandleOpenAIChatCompletion_PreservesTopLevelProvider(t *testing.T) {
 		}
 		for i, c := range chunks {
 			if c.BifrostChatResponse == nil || c.BifrostChatResponse.Provider == nil || *c.BifrostChatResponse.Provider != wantProvider {
-				t.Fatalf("chunk %d Provider = %v, want %q", i, c.BifrostChatResponse, wantProvider)
+				var got any
+				if c.BifrostChatResponse != nil && c.BifrostChatResponse.Provider != nil {
+					got = *c.BifrostChatResponse.Provider
+				}
+				t.Fatalf("chunk %d Provider = %v, want %q", i, got, wantProvider)
 			}
 		}
 	})

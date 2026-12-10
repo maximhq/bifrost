@@ -37,6 +37,7 @@ type AccumulatedData struct {
 	ErrorDetails     *schemas.BifrostError
 	TokenUsage       *schemas.BifrostLLMUsage
 	ServiceTier      *schemas.BifrostServiceTier
+	Provider         *string
 	// Debug spelling is retained for the established Go contract.
 	CacheDebug            *schemas.BifrostCacheMetadata
 	GuardrailDebug        *schemas.BifrostGuardrailMetadata
@@ -85,6 +86,7 @@ type ChatStreamChunk struct {
 	LogProbs           *schemas.BifrostLogProbs               // LogProbs if available
 	TokenUsage         *schemas.BifrostLLMUsage               // Token usage if available
 	ServiceTier        *schemas.BifrostServiceTier            // Served OpenAI tier if available
+	Provider           *string                                // Upstream serving provider (e.g. OpenRouter) if available
 	SemanticCacheDebug *schemas.BifrostCacheMetadata          // Semantic cache metadata if available
 	GuardrailDebug     *schemas.BifrostGuardrailMetadata      // Guardrail metadata if available
 	Cost               *float64                               // Cost in dollars from pricing plugin
