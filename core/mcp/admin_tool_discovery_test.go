@@ -369,7 +369,7 @@ func TestPerformAdminToolDiscovery_BearerAuthTypes_DeclareTheirCapabilities(t *t
 		t.Run(string(tc.authType), func(t *testing.T) {
 			ts, rec := buildInitializeRecordingServer(t)
 			cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer bearer-token-1"}}}
-			m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+			m := &MCPManager{ctx: context.Background(), credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 			config := &schemas.MCPClientConfig{
 				ID:               "client-bearer",
 				Name:             "bearer-client",
