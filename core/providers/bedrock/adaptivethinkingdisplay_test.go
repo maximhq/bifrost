@@ -812,6 +812,65 @@ func TestConverseDropBlockOnRetry(t *testing.T) {
 	}
 }
 
+// TestConverseDropBlockNoopRecordedOnFirstAttempt pins the verdict the Converse builder leaves
+// for core's drop_block retry: set exactly when the thinking config it built takes no binding,
+// so core returns the binding 400 instead of resending the same body, and cleared otherwise.
+func TestConverseDropBlockNoopRecordedOnFirstAttempt(t *testing.T) {
+	build := func(t *testing.T, model string, thinking *anthropic.AnthropicThinking, stale bool) (bool, string) {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if stale {
+			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockNoop, true)
+		}
+		in := &anthropic.AnthropicMessageRequest{
+			Model:     model,
+			MaxTokens: 4096,
+			Messages:  []anthropic.AnthropicMessage{{Role: anthropic.AnthropicMessageRoleUser, Content: anthropic.AnthropicContent{ContentStr: schemas.Ptr("hi")}}},
+			Thinking:  thinking,
+		}
+		req := in.ToBifrostResponsesRequest(ctx)
+		req.Provider = schemas.Bedrock
+		out, err := ToBedrockResponsesRequest(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent := ""
+		if out.AdditionalModelRequestFields != nil {
+			raw, _ := out.AdditionalModelRequestFields.Get("thinking")
+			fields, _ := raw.(map[string]any)
+			sent, _ = fields["type"].(string)
+		}
+		noop, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockNoop).(bool)
+		return noop, sent
+	}
+	const sonnet55, sonnet46 = "global.anthropic.claude-sonnet-5-5", "global.anthropic.claude-sonnet-4-6"
+	for _, c := range []struct {
+		name     string
+		model    string
+		thinking string
+		wantNoop bool
+	}{
+		{"between_tools", sonnet55, "between_tools", true},
+		{"disabled", sonnet46, "disabled", true},
+		{"adaptive", sonnet55, "adaptive", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			noop, sent := build(t, c.model, &anthropic.AnthropicThinking{Type: c.thinking}, false)
+			if takes := sent == "" || sent == "adaptive" || sent == "enabled"; noop == takes {
+				t.Fatalf("noop = %v for a body sending thinking.type %q", noop, sent)
+			}
+			if noop != c.wantNoop {
+				t.Fatalf("noop = %v, want %v (thinking.type sent %q)", noop, c.wantNoop, sent)
+			}
+		})
+	}
+	t.Run("a verdict left by an earlier attempt is cleared", func(t *testing.T) {
+		if noop, sent := build(t, sonnet55, &anthropic.AnthropicThinking{Type: "adaptive"}, true); noop {
+			t.Fatalf("stale noop kept for a body sending thinking.type %q", sent)
+		}
+	})
+}
+
 // Fable and Mythos think with no thinking config. Their binding 400 needs the retry to send the
 // adaptive default with the binding, since Converse refuses block_binding without thinking.type.
 func TestConverseDropBlockOnRetryWithThinkingOmitted(t *testing.T) {

@@ -349,6 +349,7 @@ const (
 	BifrostContextKeyStructuredOutputToolName            BifrostContextKey = "bifrost-structured-output-tool-name"              // string (to store the name of the structured output tool (set by bifrost))
 	BifrostContextKeyStructuredOutputGrammarRetry        BifrostContextKey = "bifrost-structured-output-grammar-retry"          // string (StructuredOutputGrammarRejected set by a provider, StructuredOutputForceTool set by bifrost)
 	BifrostContextKeyThinkingDropBlockRetry              BifrostContextKey = "bifrost-thinking-drop-block-retry"                // bool (set by bifrost on the retry after a thinking prefix binding 400 - DO NOT SET THIS MANUALLY)
+	BifrostContextKeyThinkingDropBlockNoop               BifrostContextKey = "bifrost-thinking-drop-block-noop"                 // bool (set by provider request builders when the thinking config sent takes no block_binding, so a drop_block retry would resend it unchanged - DO NOT SET THIS MANUALLY)
 	BifrostContextKeyUserAgent                           BifrostContextKey = "bifrost-user-agent"                               // string (set by bifrost)
 	BifrostContextKeyClientIP                            BifrostContextKey = "bifrost-client-ip"                                // string (caller IP: leftmost X-Forwarded-For, else X-Real-IP, else the TCP peer; set by bifrost - DO NOT SET THIS MANUALLY)
 	BifrostContextKeyApp                                 BifrostContextKey = "app"                                              // string (canonical app key such as claude-code; set by plugins)

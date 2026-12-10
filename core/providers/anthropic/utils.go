@@ -1752,10 +1752,17 @@ func ThinkingDropBlockRetry(ctx *schemas.BifrostContext) bool {
 // on a thinking mode that takes the binding and a host that takes its beta, and never replaces
 // a caller's own setting. A model that thinks with no thinking object (Fable, Mythos) gets the
 // adaptive default it already ran, since the binding is refused without thinking.type. The
-// first attempt is left as the caller sent it.
+// first attempt is left as the caller sent it, and records whether that retry could change it.
 func applyDropBlockRetry(ctx *schemas.BifrostContext, req *AnthropicMessageRequest, provider schemas.ModelProvider) {
-	if req == nil || (req.Thinking != nil && (req.Thinking.BlockBinding != nil || !thinkingTypeTakesBlockBinding(req.Thinking.Type))) ||
-		!ProviderFeatures[provider].ThinkingBinding || !ThinkingDropBlockRetry(ctx) {
+	if req == nil || !ProviderFeatures[provider].ThinkingBinding {
+		return
+	}
+	noBindingSlot := req.Thinking != nil && !thinkingTypeTakesBlockBinding(req.Thinking.Type)
+	if !ThinkingDropBlockRetry(ctx) {
+		MarkThinkingDropBlockNoop(ctx, noBindingSlot)
+		return
+	}
+	if noBindingSlot || (req.Thinking != nil && req.Thinking.BlockBinding != nil) {
 		return
 	}
 	if req.Thinking == nil {
@@ -1777,6 +1784,45 @@ func applyRawDropBlockRetry(ctx *schemas.BifrostContext, jsonBody []byte, provid
 		return jsonBody, nil
 	}
 	return providerUtils.SetJSONField(jsonBody, "thinking.block_binding.prefix_mismatch_behavior", AnthropicPrefixMismatchDropBlock)
+}
+
+// MarkThinkingDropBlockNoop records, on a request's first attempt, whether its thinking config
+// takes no block_binding (disabled, between_tools), so core answers a binding 400 without a
+// drop_block retry that would resend the body unchanged. Only that rare case writes; a mark an
+// earlier attempt left (a fallback with another thinking config) is cleared.
+func MarkThinkingDropBlockNoop(ctx *schemas.BifrostContext, noop bool) {
+	if ctx == nil {
+		return
+	}
+	if noop {
+		ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockNoop, true)
+	} else if marked, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockNoop).(bool); marked {
+		ctx.ClearValue(schemas.BifrostContextKeyThinkingDropBlockNoop)
+	}
+}
+
+// ThinkingDropBlockRetryNoop reports whether a drop_block retry would resend the request
+// unchanged because the thinking.type it sent takes no binding (disabled, between_tools). A typed
+// builder marks that on the first attempt. A raw passthrough body is judged here, once its
+// binding 400 lands, by replaying the raw strip the builder ran on it: the strip can change the
+// type (disabled is sent as adaptive on a model that rejects it), and replaying it on the error
+// path keeps a full scan of the body off every request.
+func ThinkingDropBlockRetryNoop(ctx *schemas.BifrostContext, rawBody []byte, provider schemas.ModelProvider, model string) bool {
+	if ctx == nil {
+		return false
+	}
+	if noop, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockNoop).(bool); noop {
+		return true
+	}
+	if useRaw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !useRaw || len(rawBody) == 0 {
+		return false
+	}
+	sent, err := StripUnsupportedFieldsFromRawBody(rawBody, provider, schemas.ResolveCanonicalModel(ctx, model))
+	if err != nil {
+		return false
+	}
+	thinking := providerUtils.GetJSONField(sent, "thinking")
+	return thinking.Exists() && !thinkingTypeTakesBlockBinding(thinking.Get("type").String())
 }
 
 // CallerSetThinkingBlockBinding reports whether the caller set thinking.block_binding itself:

@@ -3620,6 +3620,72 @@ func TestExecuteRequestWithRetries_PrefixBindingMismatchRetriesWithDropBlock(t *
 	}
 }
 
+// TestExecuteRequestWithRetries_DropBlockRetrySkippedWhenItWouldResendUnchanged pins that the
+// binding 400 earns no drop_block retry when the request's thinking config takes no binding
+// (thinking.type disabled or between_tools): the retry would resend the same bytes, fail the
+// same way and log a retry that never happened. The verdict follows the body actually sent: a
+// typed builder records it, and a raw body is judged through the raw strip the builder ran, so a
+// raw disabled that Sonnet 5.5 is sent as adaptive still retries.
+func TestExecuteRequestWithRetries_DropBlockRetrySkippedWhenItWouldResendUnchanged(t *testing.T) {
+	const bindingMessage = "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+	rawBody := func(model, thinking string) []byte {
+		return []byte(`{"model":"` + model + `","max_tokens":1024,"thinking":` + thinking + `,"messages":[` +
+			`{"role":"user","content":"run the tests"},` +
+			`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EsgBsig1"},{"type":"text","text":"On it."}]},` +
+			`{"role":"user","content":"next"}]}`)
+	}
+	input := []schemas.ResponsesMessage{{
+		Role:    new(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: new("next")},
+	}}
+	const sonnet55, sonnet45 = "claude-sonnet-5-5", "claude-sonnet-4-5"
+	for _, c := range []struct {
+		name         string
+		model        string
+		raw          []byte
+		builderNoop  bool
+		wantAttempts int
+	}{
+		{"raw body sending between_tools", sonnet55, rawBody(sonnet55, `{"type":"between_tools"}`), false, 1},
+		{"raw body sending disabled", sonnet45, rawBody(sonnet45, `{"type":"disabled"}`), false, 1},
+		{"typed request its builder sent with no binding slot", sonnet55, nil, true, 1},
+		{"raw disabled sent as adaptive on a model that rejects disabled still retries", sonnet55, rawBody(sonnet55, `{"type":"disabled"}`), false, 2},
+		{"raw body with adaptive thinking still retries", sonnet55, rawBody(sonnet55, `{"type":"adaptive"}`), false, 2},
+		{"typed request with a binding slot still retries", sonnet55, nil, false, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			config := createTestConfig(0, time.Millisecond, time.Millisecond)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			provider := schemas.Anthropic
+			req := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: provider, Model: c.model, Input: input}}
+			if c.raw != nil {
+				provider = schemas.Azure
+				req.ResponsesRequest.Provider = provider
+				req.ResponsesRequest.RawRequestBody = c.raw
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+			}
+			attempts := 0
+			handler := func(_ schemas.Key) (string, *schemas.BifrostError) {
+				attempts++
+				if attempts == 1 && c.builderNoop {
+					// What the typed builder records for a sent thinking config with no binding slot.
+					ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockNoop, true)
+				}
+				return "", &schemas.BifrostError{StatusCode: schemas.Ptr(400), Error: &schemas.ErrorField{Type: schemas.Ptr("invalid_request_error"), Message: bindingMessage}}
+			}
+			_, err := executeRequestWithRetries(ctx, config, handler, nil, schemas.ResponsesRequest, provider, c.model, req, NewDefaultLogger(schemas.LogLevelError))
+			if attempts != c.wantAttempts {
+				t.Fatalf("attempts = %d, want %d", attempts, c.wantAttempts)
+			}
+			if err == nil || err.Error == nil || err.Error.Message != bindingMessage {
+				t.Fatalf("err = %v, want the binding 400", err)
+			}
+		})
+	}
+}
+
 // TestExecuteRequestWithRetries_DropBlockRetryRefusedReturnsTheBindingError pins that when the
 // drop_block retry is itself refused with a 400 (a host that rejects the field or its beta), the
 // caller gets the original "bound to a different conversation" 400, which clients that heal act
