@@ -1698,9 +1698,83 @@ type OpenAIModel struct {
 	// Retirement date announced by the provider, returned by model retrieve
 	ShutdownDate *string `json:"shutdown_date,omitempty"`
 
+	// Catalog metadata OpenAI-compatible gateways publish on list-models rows in the
+	// OpenRouter shape. Each decodes leniently: a value in another shape is dropped
+	// instead of failing the whole model list.
+	Architecture        *OpenAIModelArchitecture `json:"architecture,omitempty"`
+	Pricing             *OpenAIModelPricing      `json:"pricing,omitempty"`
+	SupportedParameters OpenAIModelParameters    `json:"supported_parameters,omitempty"`
+
 	// GROQ specific fields
 	Active        *bool `json:"active,omitempty"`
 	ContextWindow *int  `json:"context_window,omitempty"`
+}
+
+// OpenAIModelPricing is the OpenRouter-style per-token rate card (decimal USD strings) a
+// gateway publishes on a list-models row. Other catalogs reuse the "pricing" key for their
+// own shapes (numeric rates, different keys); those carry no rate Bifrost can read, so they
+// decode as no pricing instead of failing the whole model list.
+type OpenAIModelPricing schemas.Pricing
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (p *OpenAIModelPricing) UnmarshalJSON(data []byte) error {
+	var rates schemas.Pricing
+	if err := sonic.Unmarshal(data, &rates); err != nil {
+		*p = OpenAIModelPricing{}
+		return nil
+	}
+	*p = OpenAIModelPricing(rates)
+	return nil
+}
+
+// bifrostPricing returns the row's rate card, or nil when it names no rate, so a blank or
+// foreign-shaped pricing block never masks the model catalog's pricing.
+func (p *OpenAIModelPricing) bifrostPricing() *schemas.Pricing {
+	if p == nil || *p == (OpenAIModelPricing{}) {
+		return nil
+	}
+	return (*schemas.Pricing)(p)
+}
+
+// OpenAIModelArchitecture is the OpenRouter-style architecture block on a list-models row.
+// A value in another shape (a bare string, a differently typed field) decodes as no
+// architecture instead of failing the whole model list.
+type OpenAIModelArchitecture schemas.Architecture
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (a *OpenAIModelArchitecture) UnmarshalJSON(data []byte) error {
+	var arch schemas.Architecture
+	if err := sonic.Unmarshal(data, &arch); err != nil {
+		*a = OpenAIModelArchitecture{}
+		return nil
+	}
+	*a = OpenAIModelArchitecture(arch)
+	return nil
+}
+
+// bifrostArchitecture returns the row's architecture, or nil when it names nothing, so a
+// blank or foreign-shaped block never masks the model catalog's architecture.
+func (a *OpenAIModelArchitecture) bifrostArchitecture() *schemas.Architecture {
+	if a == nil || (a.Modality == nil && a.Tokenizer == nil && a.InstructType == nil &&
+		len(a.InputModalities) == 0 && len(a.OutputModalities) == 0) {
+		return nil
+	}
+	return (*schemas.Architecture)(a)
+}
+
+// OpenAIModelParameters is the supported_parameters list on a list-models row. Anything
+// but an array of strings decodes as no list instead of failing the whole model list.
+type OpenAIModelParameters []string
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (p *OpenAIModelParameters) UnmarshalJSON(data []byte) error {
+	var params []string
+	if err := sonic.Unmarshal(data, &params); err != nil {
+		*p = nil
+		return nil
+	}
+	*p = params
+	return nil
 }
 
 // OpenAIListModelsResponse represents an OpenAI list models response
