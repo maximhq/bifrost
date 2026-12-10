@@ -1397,8 +1397,10 @@ func toPricingOverrideSummary(o modelcatalog.PricingOverride) ModelPricingOverri
 	}
 }
 
+// supportsDecisions reports whether the listed model serves decisions natively,
+// by the rule the provider's Decision call gates on (see decisionRuleFor).
 func (h *ProviderHandler) supportsDecisions(provider schemas.ModelProvider, model string) bool {
-	return h.config.SupportsDecisions(provider, model)
+	return decisionRuleFor(h.config, provider, model).serves()
 }
 
 // isModelDeprecated reports whether the catalog marks the model as deprecated.
