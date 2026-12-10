@@ -145,7 +145,7 @@ func MapLangfuseEvent(event *LangfuseEvent) (*SpanPart, *LangfuseScore, error) {
 			part.TimeToFirstToken = new(float64(part.CompletionStartTime.Sub(*part.StartTime)) / float64(time.Millisecond))
 		}
 		if parameters, ok := event.Body["modelParameters"].(map[string]any); ok && len(parameters) > 0 {
-			part.Attributes = map[string]any{"langfuse.model_parameters": parameters}
+			part.Attributes = map[string]any{LangfuseModelParametersAttribute: parameters}
 		}
 		return part, nil, nil
 	}
@@ -234,6 +234,9 @@ func (s *Service) AddComments(ctx context.Context, principal *Principal, project
 	}
 	return nil
 }
+
+// LangfuseModelParametersAttribute is the span attribute a generation's modelParameters are kept in.
+const LangfuseModelParametersAttribute = "langfuse.model_parameters"
 
 // TraceScore turns a Langfuse score into a stored score.
 func (score *LangfuseScore) TraceScore(source string) *logstore.TraceScore {
