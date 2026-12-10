@@ -98,9 +98,9 @@ func pricedToolManager(pipeline PluginPipeline, enabled bool) *MCPManager {
 		config.PluginPipelineProvider = func() interface{} { return pipeline }
 		config.ReleasePluginPipeline = func(interface{}) {}
 	}
-	m := NewMCPManager(context.Background(), config, newTestAccount(), nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), config, nil, &MockLogger{}, nil)
 	notes := &schemas.MCPClientConfig{ID: "notes-id", Name: "notes", ToolPricing: map[string]float64{"search": 0.002, "free": 0}}
-	putClient(m, &schemas.MCPClientState{Name: notes.Name, ExecutionConfig: notes, State: schemas.MCPConnectionStateHealthy})
+	m.clientMap[notes.ID] = &schemas.MCPClientState{Name: notes.Name, ExecutionConfig: notes, State: schemas.MCPConnectionStateHealthy}
 	return m
 }
 
@@ -168,7 +168,9 @@ func TestRunWithPluginPipeline_PricesFromTheEditedRecord(t *testing.T) {
 	}
 	require.Equal(t, 0.002, price())
 
-	require.NoError(t, editClient(m, "notes-id", func(c *schemas.MCPClientConfig) { c.ToolPricing = map[string]float64{"search": 0.005} }))
+	edited := *m.clientMap["notes-id"].ExecutionConfig
+	edited.ToolPricing = map[string]float64{"search": 0.005}
+	require.NoError(t, m.UpdateClient("notes-id", &edited))
 	assert.Equal(t, 0.005, price(), "the edited price is the one returned")
 }
 

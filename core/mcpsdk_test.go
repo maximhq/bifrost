@@ -817,7 +817,9 @@ func TestMCPSDKToolCostCapture(t *testing.T) {
 		t.Fatalf("cost = %+v with the setting off, want none", offCapture.Cost)
 	}
 
-	b.UpdateSendBackCost(true)
+	if err := b.ReloadConfig(schemas.BifrostConfig{SendBackCost: true}); err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
 	ctx := newCtx()
 	capture := ctx.CaptureMCPToolCost()
 	echo(ctx)
