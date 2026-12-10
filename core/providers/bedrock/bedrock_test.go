@@ -4144,6 +4144,30 @@ func TestAnthropicReasoningConfigUsesThinkingField(t *testing.T) {
 			expectNoOutputConfig: true,
 		},
 		{
+			// The field paths may also arrive as an ordered map.
+			name:                 "Sonnet4.6_DisplayOnlyWithTopKInOrderedAdditionalFields_StaysDisabled",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			extraParams:          map[string]any{"additionalModelRequestFieldPaths": schemas.NewOrderedMapFromPairs(schemas.Pair{Key: "top_k", Value: 40})},
+			expectedFieldName:    "thinking",
+			expectedType:         "disabled",
+			expectNoOutputConfig: true,
+		},
+		{
+			// A thinking value in additionalModelRequestFieldPaths replaces the one the converter
+			// builds, so it is the caller's own setting and wins: thinking stays as it was and the
+			// structured-output tool stays pinned.
+			name:                      "Sonnet4.6_DisplayOnlyWithThinkingInAdditionalFields_KeepsStructuredOutputToolPinned",
+			model:                     "anthropic.claude-sonnet-4-6",
+			display:                   schemas.Ptr("summarized"),
+			extraParams:               map[string]any{"additionalModelRequestFieldPaths": map[string]any{"thinking": map[string]any{"type": "disabled"}}},
+			syntheticStructuredOutput: true,
+			expectedFieldName:         "thinking",
+			expectedType:              "disabled",
+			expectPinnedTool:          true,
+			expectNoOutputConfig:      true,
+		},
+		{
 			// Converse has no "none": only the pinned structured-output tool keeps the model off
 			// the caller's tools, so thinking stays off and the pin stays.
 			name:                      "Sonnet4.6_DisplayOnlyWithToolChoiceNone_KeepsStructuredOutputToolPinned",

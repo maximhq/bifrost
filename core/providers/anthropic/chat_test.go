@@ -3208,12 +3208,31 @@ func TestToAnthropicChatRequest_DisplayOnly(t *testing.T) {
 		provider         schemas.ModelProvider
 		model            string
 		mutate           func(p *schemas.ChatParameters) // adds the rest of the request
+		passthrough      bool                            // extra params are merged onto the wire
 		expectType       string
 		expectDisplay    bool
 		expectToolChoice string // empty: tool_choice is not checked
 	}{
 		// No effort is sent, so the model keeps its own default effort.
 		{name: "Opus 5.5 is adaptive without effort", model: "claude-opus-5-5", expectType: "adaptive", expectDisplay: true},
+		{
+			// Passthrough merges the caller's native thinking object onto the wire, so it wins
+			// and thinking stays as it was, without a display that disabled thinking rejects.
+			name:        "Sonnet 4.6 with a native disabled thinking through passthrough stays disabled",
+			model:       "claude-sonnet-4-6",
+			passthrough: true,
+			mutate: func(p *schemas.ChatParameters) {
+				p.ExtraParams = map[string]interface{}{"thinking": map[string]interface{}{"type": "disabled"}}
+			},
+			expectType: "disabled",
+		},
+		{
+			name:          "Sonnet 4.6 with passthrough and no native thinking is adaptive",
+			model:         "claude-sonnet-4-6",
+			passthrough:   true,
+			expectType:    "adaptive",
+			expectDisplay: true,
+		},
 		{name: "Sonnet 4.6 is adaptive without effort", model: "claude-sonnet-4-6", expectType: "adaptive", expectDisplay: true},
 		{name: "Opus 4.5 stays disabled", model: "claude-opus-4-5-20251101", expectType: "disabled"},
 		// Thinking rejects a forced tool choice and changed sampling, so either one keeps
@@ -3340,6 +3359,9 @@ func TestToAnthropicChatRequest_DisplayOnly(t *testing.T) {
 
 			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
 			defer cancel()
+			if tt.passthrough {
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+			}
 			result, err := ToAnthropicChatRequest(ctx, bifrostReq)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
@@ -3350,6 +3372,9 @@ func TestToAnthropicChatRequest_DisplayOnly(t *testing.T) {
 			}
 			if tt.expectDisplay && (result.Thinking.Display == nil || *result.Thinking.Display != display) {
 				t.Errorf("expected display %q, got %v", display, result.Thinking.Display)
+			}
+			if !tt.expectDisplay && result.Thinking.Display != nil {
+				t.Errorf("expected no display, got %q", *result.Thinking.Display)
 			}
 			if result.OutputConfig != nil && result.OutputConfig.Effort != nil {
 				t.Errorf("expected no effort, got %q", *result.OutputConfig.Effort)

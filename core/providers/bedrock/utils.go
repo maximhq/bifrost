@@ -686,17 +686,24 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 	}
 
 	// Display without an effort or a budget turns adaptive thinking on, and the model keeps its
-	// own default effort. Converse sends temperature and top_p as given, and top_k only through
-	// additionalModelRequestFieldPaths. Thinking also stays off for tool_choice "none" with caller
-	// tools and the bf_so_* tool: Converse has no "none", so only the pinned tool keeps the model
-	// off the caller's tools, and thinking would unpin it.
+	// own default effort. Converse sends the temperature and top_p of inferenceConfig, and top_k
+	// only through additionalModelRequestFieldPaths. A thinking value in the field paths replaces
+	// the converter's, so it is the caller's own setting and wins. Thinking also stays off for
+	// tool_choice "none" with caller tools and the bf_so_* tool: Converse has no "none", so only
+	// the pinned tool keeps the model off the caller's tools, and thinking would unpin it.
 	params := bifrostReq.Params
-	displayOnlyThinking := params.Reasoning != nil && params.Reasoning.Display != nil &&
-		anthropic.DisplayOnlyThinking(caps, params.Reasoning, params.ToolChoice,
-			anthropic.SentSampling{Temperature: params.Temperature, TopP: params.TopP}) &&
-		!converseSendsTopK(params.ExtraParams) &&
-		(responseFormatTool == nil || len(params.Tools) == 0 || !chatToolChoiceNone(params.ToolChoice)) &&
-		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model)
+	displayOnlyThinking := false
+	if params.Reasoning != nil && params.Reasoning.Display != nil {
+		nativeThinking, topK := converseFieldPaths(params.ExtraParams)
+		sent := anthropic.SentSampling{TopK: topK}
+		if bedrockReq.InferenceConfig != nil {
+			sent.Temperature, sent.TopP = bedrockReq.InferenceConfig.Temperature, bedrockReq.InferenceConfig.TopP
+		}
+		displayOnlyThinking = !nativeThinking &&
+			anthropic.DisplayOnlyThinking(caps, params.Reasoning, params.ToolChoice, sent) &&
+			(responseFormatTool == nil || len(params.Tools) == 0 || !chatToolChoiceNone(params.ToolChoice)) &&
+			schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model)
+	}
 
 	// Filter provider-unsupported server tools once; both convertToolConfig and
 	// collectBedrockServerTools consume the same filtered set, and
@@ -2849,15 +2856,30 @@ func chatToolChoiceNone(tc *schemas.ChatToolChoice) bool {
 			(tc.ChatToolChoiceStruct != nil && tc.ChatToolChoiceStruct.Type == schemas.ChatToolChoiceTypeNone))
 }
 
-// converseSendsTopK reports whether a Converse request sends top_k. Converse has no top_k field
-// and drops the neutral one, so only additionalModelRequestFieldPaths carries it to the model.
-func converseSendsTopK(extraParams map[string]interface{}) bool {
-	fields, ok := schemas.SafeExtractOrderedMap(extraParams["additionalModelRequestFieldPaths"])
-	if !ok {
-		return false
+// converseFieldPaths reports whether additionalModelRequestFieldPaths sets thinking or top_k. A
+// thinking value there replaces the one the converter builds, and the field paths are the only
+// way a Converse request sends top_k, since Converse has no top_k field and drops the neutral one.
+// It accepts the shapes applyBedrockExtraParams merges and reads them in place, without a copy.
+func converseFieldPaths(extraParams map[string]interface{}) (thinking, topK bool) {
+	switch fields := extraParams["additionalModelRequestFieldPaths"].(type) {
+	case map[string]interface{}:
+		_, thinking = fields["thinking"]
+		_, topK = fields["top_k"]
+	case *map[string]interface{}:
+		if fields != nil {
+			_, thinking = (*fields)["thinking"]
+			_, topK = (*fields)["top_k"]
+		}
+	case *schemas.OrderedMap:
+		if fields != nil {
+			_, thinking = fields.Get("thinking")
+			_, topK = fields.Get("top_k")
+		}
+	case schemas.OrderedMap:
+		_, thinking = fields.Get("thinking")
+		_, topK = fields.Get("top_k")
 	}
-	_, ok = fields.Get("top_k")
-	return ok
+	return thinking, topK
 }
 
 // chatNativeOutputConfig returns the native outputConfig for a json_schema response_format, or nil

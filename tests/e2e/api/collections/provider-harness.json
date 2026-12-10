@@ -391315,7 +391315,7 @@
     },
     {
       "name": "468. Display-only reasoning turns on adaptive thinking (display-only-reasoning)",
-      "description": "A chat request whose reasoning carries only a display, with no effort and no budget, asks for thinking at the model's own default effort. Before the fix Bifrost sent thinking {\"type\":\"disabled\"}, or no thinking at all on Opus 5.5, so the display was dropped. On a model with adaptive thinking it now sends {\"type\":\"adaptive\",\"display\":...} with no effort; a model without adaptive thinking keeps thinking off. A request that changes sampling or forces a tool call also keeps thinking off, because thinking rejects both and the request would otherwise fail. Only sampling that reaches the provider counts: Anthropic drops top_p when a temperature is set, and Bedrock Converse drops top_k. On Bedrock, tool_choice \"none\" with a response_format keeps thinking off too, because only the pinned structured-output tool keeps the model off the caller's tools. Each case checks the thinking sent upstream through x-bf-send-back-raw-request.",
+      "description": "A chat request whose reasoning carries only a display, with no effort and no budget, asks for thinking at the model's own default effort. Before the fix Bifrost sent thinking {\"type\":\"disabled\"}, or no thinking at all on Opus 5.5, so the display was dropped. On a model with adaptive thinking it now sends {\"type\":\"adaptive\",\"display\":...} with no effort; a model without adaptive thinking keeps thinking off. A request that changes sampling or forces a tool call also keeps thinking off, because thinking rejects both and the request would otherwise fail. Only sampling that reaches the provider counts: Anthropic drops top_p when a temperature is set, and Bedrock Converse drops top_k. On Bedrock, tool_choice \"none\" with a response_format keeps thinking off too, because only the pinned structured-output tool keeps the model off the caller's tools. A native thinking object from the caller wins over display-only reasoning: sent through passthrough on Anthropic, or in additionalModelRequestFieldPaths on Bedrock, it leaves thinking as the caller set it, with no display on disabled thinking, and the structured-output tool stays pinned. Each case checks the thinking sent upstream through x-bf-send-back-raw-request.",
       "item": [
         {
           "name": "anthropic/claude-sonnet-4-6 /v1/chat/completions reasoning.display only turns on adaptive thinking - display-only-reasoning",
@@ -391761,6 +391761,117 @@
             "body": {
               "mode": "raw",
               "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-4-6\",\n  \"max_completion_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Describe the weather in Berlin today in one short sentence.\"\n    }\n  ],\n  \"reasoning\": {\n    \"display\": \"summarized\"\n  },\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get the current weather for a city.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ]\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"none\",\n  \"response_format\": {\n    \"type\": \"json_schema\",\n    \"json_schema\": {\n      \"name\": \"weather_report\",\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"summary\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"summary\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  },\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-4-6 /v1/chat/completions reasoning.display with a passthrough thinking disabled keeps the caller thinking - display-only-reasoning",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The provider accepts the request', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "var raw = pm.response.json().extra_fields.raw_request;",
+                  "pm.test('The caller thinking is sent as given, without a display', function () {",
+                  "  pm.expect(raw.thinking, JSON.stringify(raw)).to.deep.equal({ type: 'disabled' });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"max_completion_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 times 23? Answer with the number only.\"\n    }\n  ],\n  \"reasoning\": {\n    \"display\": \"summarized\"\n  },\n  \"thinking\": {\n    \"type\": \"disabled\"\n  },\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-4-6 /v1/chat/completions reasoning.display with thinking disabled in additionalModelRequestFieldPaths keeps the structured-output tool pinned - display-only-reasoning",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The provider accepts the request', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "var raw = pm.response.json().extra_fields.raw_request;",
+                  "pm.test('The caller thinking is sent as given', function () {",
+                  "  var fields = raw.additionalModelRequestFields || {};",
+                  "  pm.expect(fields.thinking, JSON.stringify(fields)).to.deep.equal({ type: 'disabled' });",
+                  "});",
+                  "pm.test('The structured-output tool stays pinned', function () {",
+                  "  var choice = raw.toolConfig && raw.toolConfig.toolChoice;",
+                  "  pm.expect(choice && choice.tool && choice.tool.name, JSON.stringify(raw.toolConfig)).to.equal('bf_so_weather_reading');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-4-6\",\n  \"max_completion_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Give the current temperature in Berlin in degrees Celsius as a rough estimate.\"\n    }\n  ],\n  \"reasoning\": {\n    \"display\": \"summarized\"\n  },\n  \"response_format\": {\n    \"type\": \"json_schema\",\n    \"json_schema\": {\n      \"name\": \"weather_reading\",\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"celsius\": {\n            \"type\": \"number\",\n            \"minimum\": -100\n          }\n        },\n        \"required\": [\n          \"celsius\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  },\n  \"additionalModelRequestFieldPaths\": {\n    \"thinking\": {\n      \"type\": \"disabled\"\n    }\n  },\n  \"stream\": false\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",

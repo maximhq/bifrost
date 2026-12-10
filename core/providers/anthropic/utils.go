@@ -1678,22 +1678,6 @@ func DisplayOnlyThinking(caps schemas.ModelCaps, reasoning *schemas.ChatReasonin
 	return !sent.TopK
 }
 
-// anthropicSentSampling is the sampling ToAnthropicChatRequest sends: none to an adaptive-only
-// model, and to any other the temperature, or top_p when there is no temperature. top_k counts
-// when the request sets it, as the neutral field or in extra params.
-func anthropicSentSampling(caps schemas.ModelCaps, params *schemas.ChatParameters) SentSampling {
-	if caps.AdaptiveOnlyThinking(DefaultAdaptiveOnlyThinking(caps.Model())) {
-		return SentSampling{}
-	}
-	sent := SentSampling{Temperature: params.Temperature}
-	if params.Temperature == nil {
-		sent.TopP = params.TopP
-	}
-	_, extraTopK := params.ExtraParams["top_k"]
-	sent.TopK = params.TopK != nil || extraTopK
-	return sent
-}
-
 // DefaultEffortControl: the output_config.effort ladder per family, for rows that publish none.
 // Opus 4.5 takes low/medium/high, Opus/Sonnet 4.6 add max, Opus 4.7+/Sonnet 5+/Haiku 5+/Fable add xhigh.
 func DefaultEffortControl(model string) *schemas.EffortControl {
