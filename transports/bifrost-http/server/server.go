@@ -2851,7 +2851,13 @@ func (s *BifrostHTTPServer) RegisterTraceIngestRoutes(middlewares ...schemas.Bif
 		logger.Error("trace ingest not started: %v", livestore.ErrNoClientSettings)
 		return
 	}
-	s.TraceIngest = traceingest.NewService(s.Config.LogsStore, s.Config.ConfigStore, traceingest.Config{Live: s.Config.LiveStore}, logger)
+	ingestConfig := traceingest.Config{Live: s.Config.LiveStore}
+	if s.Config.ModelCatalog != nil {
+		// Spans the gateway did not serve are priced from the catalog when the SDK sent no cost. A nil
+		// catalog is left out rather than passed as a typed nil, which would not read as unpriced.
+		ingestConfig.Pricer = s.Config.ModelCatalog
+	}
+	s.TraceIngest = traceingest.NewService(s.Config.LogsStore, s.Config.ConfigStore, ingestConfig, logger)
 	h, ok := CreateHandler(handlers.NewTraceIngestHandler(s.TraceIngest, s.Config, logger))
 	if !ok {
 		// No route reaches the service, so its workers are stopped.

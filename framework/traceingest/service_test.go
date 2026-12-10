@@ -721,3 +721,22 @@ func TestIngestRefoldsWhenAnotherWriterStoredPartsMeanWhile(t *testing.T) {
 	require.Len(t, spans, 1)
 	assert.Equal(t, "from the other server", spans[0].Output, "the span holds the part stored while this server folded")
 }
+
+// The fold commit and enrichment write spans one at a time. On ClickHouse an enrichment reads a
+// span, patches it and inserts it again; a commit in between would be replaced by the stale copy.
+func TestCommitWaitsForAnEnrichmentWrite(t *testing.T) {
+	env := newTestEnv(t, Config{})
+	env.service.spanWriteMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- env.service.Ingest(context.Background(), env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t1", SpanID: "s", Kind: logstore.TraceSpanKindLLM, StartTime: at(0)}})
+	}()
+	select {
+	case <-done:
+		env.service.spanWriteMu.Unlock()
+		t.Fatal("the commit wrote while an enrichment held the span write lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	env.service.spanWriteMu.Unlock()
+	require.NoError(t, <-done)
+}
