@@ -46,11 +46,7 @@ type MCPToolManager interface {
 	GetMCPServerInstructions(ctx context.Context) string
 	ExecuteChatMCPTool(ctx context.Context, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError)
 	ExecuteResponsesMCPTool(ctx context.Context, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError)
-}
-
-// MCPToolCostReporter is implemented by an MCPToolManager that returns tool calls' send-back
-// cost. runTool sets up the cost capture only for a call it reports on; without it, no call does.
-type MCPToolCostReporter interface {
+	// SendBackCostEnabled reports whether a tool call made with ctx returns its send-back cost.
 	SendBackCostEnabled(ctx context.Context) bool
 }
 
@@ -569,8 +565,7 @@ func withProgressRelay(ctx context.Context, meta *mcp.Meta) context.Context {
 // child context the executor creates for the call, and the capture. A call that will carry no cost
 // gets ctx unchanged and a nil capture.
 func (h *MCPServerHandler) toolCostCapture(ctx context.Context) (context.Context, *schemas.MCPToolCostCapture) {
-	reporter, ok := h.toolManager.(MCPToolCostReporter)
-	if !ok || !reporter.SendBackCostEnabled(ctx) {
+	if !h.toolManager.SendBackCostEnabled(ctx) {
 		return ctx, nil
 	}
 	return schemas.WithMCPToolCostCapture(ctx)

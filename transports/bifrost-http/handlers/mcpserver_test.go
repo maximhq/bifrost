@@ -130,6 +130,8 @@ func (f *fakeInstructionsToolManager) ExecuteResponsesMCPTool(context.Context, *
 	return nil, nil
 }
 
+func (f *fakeInstructionsToolManager) SendBackCostEnabled(context.Context) bool { return false }
+
 // fakeResultToolManager serves one tool and answers every call with the configured message.
 type fakeResultToolManager struct {
 	fakeInstructionsToolManager
@@ -2204,6 +2206,7 @@ func (c coreGatewayManager) ExecuteChatMCPTool(ctx context.Context, call *schema
 func (c coreGatewayManager) ExecuteResponsesMCPTool(context.Context, *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
 	return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "not used"}}
 }
+func (c coreGatewayManager) SendBackCostEnabled(context.Context) bool { return false }
 func (c coreGatewayManager) GetAvailableMCPPrompts(ctx context.Context) []mcp.Prompt {
 	return c.m.GetAvailablePrompts(ctx)
 }
@@ -2945,22 +2948,15 @@ func TestToolsCallCarriesSendBackCostInMeta(t *testing.T) {
 	assert.False(t, off.sawCapture, "a call with the cost off carries no capture")
 }
 
-// With the cost off, or a tool manager that cannot report it, setting up a call adds nothing.
+// With the cost off, setting up a call adds nothing.
 func BenchmarkToolCostCaptureOff(b *testing.B) {
-	for name, tm := range map[string]MCPToolManager{
-		"reported off": &pricedToolManager{off: true},
-		"no reporter":  &fakeResultToolManager{},
-	} {
-		b.Run(name, func(b *testing.B) {
-			h := &MCPServerHandler{toolManager: tm}
-			ctx := context.Background()
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, capture := h.toolCostCapture(ctx); capture != nil {
-					b.Fatal("a capture was set up with the cost off")
-				}
-			}
-		})
+	h := &MCPServerHandler{toolManager: &pricedToolManager{off: true}}
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, capture := h.toolCostCapture(ctx); capture != nil {
+			b.Fatal("a capture was set up with the cost off")
+		}
 	}
 }
 

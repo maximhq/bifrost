@@ -44,6 +44,11 @@ func (m coreToolManager) ExecuteResponsesMCPTool(ctx context.Context, toolCall *
 	return m.b.ExecuteResponsesMCPTool(schemas.NewBifrostContext(ctx, schemas.NoDeadline), toolCall)
 }
 
+// SendBackCostEnabled reports the core's send-back-cost setting for ctx.
+func (m coreToolManager) SendBackCostEnabled(ctx context.Context) bool {
+	return m.b.SendBackCostEnabled(ctx)
+}
+
 // TestMCPGateway_UpstreamToolChangeReachesListeners follows an upstream tool change all the way
 // through: the upstream announces it, Bifrost re-lists that client on its own, and a client holding
 // a /mcp notification stream is told the tools changed and then finds the new tool, with no admin
