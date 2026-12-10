@@ -2,7 +2,6 @@ package semanticcache
 
 import (
 	"strconv"
-	"strings"
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
@@ -704,8 +703,19 @@ func BenchmarkBuildRequestMetadataForCaching(b *testing.B) {
 		"responses/one_message": responsesTurn(turns[0]),
 		"responses/3_messages":  responsesTurn(turns[:3]...),
 		"responses/21_messages": responsesTurn(turns...),
+		"chat/image":            chatTurn(turns[0]),
+		"chat/image_and_video":  chatTurn(turns[0]),
 	}
-	for _, name := range []string{"embedding/8_inputs", "chat/one_message", "chat/3_messages", "chat/21_messages", "responses/one_message", "responses/3_messages", "responses/21_messages"} {
+	cases["chat/image"].ChatRequest.Input[0].Content = &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+		{Type: schemas.ChatContentBlockTypeText, Text: &turns[0]},
+		{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.png"}},
+	}}
+	cases["chat/image_and_video"].ChatRequest.Input[0].Content = &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+		{Type: schemas.ChatContentBlockTypeText, Text: &turns[0]},
+		{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.png"}},
+		{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: "https://example.com/a.mp4"}},
+	}}
+	for _, name := range []string{"embedding/8_inputs", "chat/one_message", "chat/3_messages", "chat/21_messages", "chat/image", "chat/image_and_video", "responses/one_message", "responses/3_messages", "responses/21_messages"} {
 		req := cases[name]
 		b.Run(name, func(b *testing.B) {
 			state := plugin.createCacheState("req")
@@ -719,44 +729,102 @@ func BenchmarkBuildRequestMetadataForCaching(b *testing.B) {
 	}
 }
 
-// TestVideoURLIsPartOfCacheKey keeps two chat requests that differ only in their
-// video_url part from sharing a cache entry, as two different images already do not.
+// TestVideoURLIsPartOfCacheKey keeps chat requests that differ only in their video_url
+// parts from sharing a cache entry, as two different images already do not. Semantic
+// search filters on this hash alone, so a collision would serve one request's answer
+// to the other.
 func TestVideoURLIsPartOfCacheKey(t *testing.T) {
 	plugin := &Plugin{config: &Config{ExcludeSystemPrompt: bifrost.Ptr(true)}}
-	withVideo := func(url string) *schemas.BifrostRequest {
+	withParts := func(parts ...schemas.ChatContentBlock) *schemas.BifrostRequest {
+		blocks := append([]schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: bifrost.Ptr("What happens in this clip?")}}, parts...)
 		return &schemas.BifrostRequest{
 			RequestType: schemas.ChatCompletionRequest,
 			ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenRouter, Model: "google/gemini-2.5-flash", Input: []schemas.ChatMessage{{
-				Role: schemas.ChatMessageRoleUser,
-				Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
-					{Type: schemas.ChatContentBlockTypeText, Text: bifrost.Ptr("What happens in this clip?")},
-					{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: url}},
-				}},
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentBlocks: blocks},
 			}}},
 		}
 	}
+	video := func(url string) schemas.ChatContentBlock {
+		return schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: url}}
+	}
+	image := func(url string) schemas.ChatContentBlock {
+		return schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: url}}
+	}
 
-	first := withVideo("https://example.com/a.mp4")
-	metadata, err := plugin.buildRequestMetadataForCaching(plugin.createCacheState("req"), first)
+	requests := map[string]*schemas.BifrostRequest{
+		"text only":    withParts(),
+		"video a":      withParts(video("https://example.com/a.mp4")),
+		"video b":      withParts(video("https://example.com/b.mp4")),
+		"image at a":   withParts(image("https://example.com/a.mp4")),
+		"image a":      withParts(image("https://example.com/a.png")),
+		"image, video": withParts(image("https://example.com/a.png"), video("https://example.com/a.mp4")),
+		"video, image": withParts(video("https://example.com/a.mp4"), image("https://example.com/a.png")),
+		// Dispatch turns an empty video part into a placeholder for providers without
+		// video, so it is not the same request as one with no video part at all.
+		"empty video": withParts(video("")),
+		// An image string spelled like a typed video entry is still an image.
+		"image spelled as video": withParts(image("video_url:https://example.com/a.mp4")),
+	}
+	seen := map[string]string{}
+	for name, req := range requests {
+		hash := paramsHashFor(t, plugin, req)
+		if other, ok := seen[hash]; ok {
+			t.Errorf("%q and %q share a cache key", name, other)
+		}
+		seen[hash] = name
+	}
+
+	// A video part without its video_url object is the same empty video.
+	if paramsHashFor(t, plugin, withParts(schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeVideo})) != paramsHashFor(t, plugin, requests["empty video"]) {
+		t.Error("a video part with no video_url object keys differently from one with an empty URL")
+	}
+
+	// Image-only requests keep the key they had before video support, so their
+	// existing entries still hit.
+	metadata, err := plugin.buildRequestMetadataForCaching(plugin.createCacheState("req"), requests["image a"])
 	if err != nil {
 		t.Fatalf("buildRequestMetadataForCaching failed: %v", err)
 	}
-	attachments, _ := metadata["attachments"].([]string)
-	if len(attachments) != 1 || !strings.HasSuffix(attachments[0], "https://example.com/a.mp4") {
-		t.Fatalf("video URL missing from cache-key attachments: %v", metadata["attachments"])
+	if got, _ := metadata["attachments"].([]string); len(got) != 1 || got[0] != "https://example.com/a.png" {
+		t.Fatalf("image-only attachments changed: %v", metadata["attachments"])
 	}
-	if paramsHashFor(t, plugin, first) == paramsHashFor(t, plugin, withVideo("https://example.com/b.mp4")) {
-		t.Fatal("requests with different videos share a cache key")
-	}
+}
 
-	// The same URL sent as an image is another request. Semantic search filters on this hash
-	// and never checks the direct one, so with identical text the two would otherwise share
-	// an entry and an image request could be served the video's answer.
-	asImage := withVideo("https://example.com/a.mp4")
-	asImage.ChatRequest.Input[0].Content.ContentBlocks[1] = schemas.ChatContentBlock{
-		Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.mp4"},
+// TestExtraParamsCannotReplaceAttachments keeps a request body field named like the
+// derived attachment keys from overwriting them: with it, every image or video
+// request would share one key.
+func TestExtraParamsCannotReplaceAttachments(t *testing.T) {
+	plugin := &Plugin{config: &Config{ExcludeSystemPrompt: bifrost.Ptr(true)}}
+	withPart := func(part schemas.ChatContentBlock) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{
+				Provider: schemas.OpenRouter, Model: "google/gemini-2.5-flash",
+				Params: &schemas.ChatParameters{ExtraParams: map[string]interface{}{"attachments": "same", "typed_attachments": "same"}},
+				Input: []schemas.ChatMessage{{
+					Role: schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+						{Type: schemas.ChatContentBlockTypeText, Text: bifrost.Ptr("What is in this?")}, part,
+					}},
+				}},
+			},
+		}
 	}
-	if paramsHashFor(t, plugin, first) == paramsHashFor(t, plugin, asImage) {
-		t.Fatal("a video and an image with the same URL share a cache key")
+	for name, pair := range map[string][2]schemas.ChatContentBlock{
+		"videos": {
+			{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: "https://example.com/a.mp4"}},
+			{Type: schemas.ChatContentBlockTypeVideo, VideoURLStruct: &schemas.ChatInputVideo{URL: "https://example.com/b.mp4"}},
+		},
+		"images": {
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.png"}},
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/b.png"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if paramsHashFor(t, plugin, withPart(pair[0])) == paramsHashFor(t, plugin, withPart(pair[1])) {
+				t.Fatal("an extra param replaced the derived attachments, so different attachments share a cache key")
+			}
+		})
 	}
 }
