@@ -391315,7 +391315,7 @@
     },
     {
       "name": "469. Anonymous model listing is refused once when inference auth is enforced (anonymous-model-listing) (PR #10891) [SERIAL]",
-      "description": "With enforce_auth_on_inference on, a GET /v1/models that presented no credential used to be fanned out to every configured provider and refused by governance once per provider; the client got whichever provider's refusal arrived first (extra_fields.provider set to an arbitrary provider) and the gateway logged one 'failed to list models for provider' warning per provider. The handler now refuses it once, before the fan-out, with the same virtual_key_required 401. Cases: save the client config, turn inference auth on, the anonymous listing is refused with virtual_key_required and no provider attribution, a listing with the harness virtual key is still served, then restore and verify the saved config.",
+      "description": "With enforce_auth_on_inference on, a model listing that presented no credential used to be fanned out to every configured provider and refused by governance once per provider; the client got the 401 virtual_key_required refusal of whichever provider answered first (extra_fields.provider set to that provider, extra_fields.request_type list_models) and the gateway logged one failed to list models for provider warning per provider. GET /v1/models and the drop-in listings (/openai/v1/models, /anthropic/v1/models, /genai/v1beta/models) now refuse it once, before the fan-out, with the same virtual_key_required 401. Cases: save the client config, turn inference auth on, an anonymous GET /v1/models and GET /openai/v1/models are refused with virtual_key_required and no provider attribution, a listing with the harness virtual key is still served, then restore and verify the saved config.",
       "item": [
         {
           "name": "[EXPECT-200] openai anonymous-model-listing read current config - #10891",
@@ -391456,6 +391456,52 @@
                 "{{baseUrl}}"
               ],
               "path": [
+                "v1",
+                "models"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] openai GET /openai/v1/models with no credential is refused once with virtual_key_required - anonymous-model-listing - #10891",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.test('anonymous drop-in listing: 401 virtual_key_required', function () {",
+                  "  pm.expect(pm.response.code, text).to.eql(401);",
+                  "  pm.expect(json.type, text).to.eql('virtual_key_required');",
+                  "});",
+                  "// Refused before the fan-out: no provider was asked, so none is named on the refusal.",
+                  "pm.test('anonymous drop-in listing: the refusal names no provider', function () {",
+                  "  pm.expect((json.extra_fields || {}).provider || '', text).to.eql('');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
                 "v1",
                 "models"
               ]

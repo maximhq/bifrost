@@ -703,7 +703,7 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 	// grant nothing is a different answer, reported by the identity step below; telling a caller who
 	// supplied a key to supply one is not a useful refusal.
 	if !presentedCredentialFor(ctx, evaluationRequest) && p.vkMandatory() {
-		return nil, VirtualKeyRequiredError(p.isEnterprise)
+		return nil, virtualKeyRequiredError(p.isEnterprise)
 	}
 
 	// Step 2: the access itself: may it be used at all? Whether a credential is real, active and

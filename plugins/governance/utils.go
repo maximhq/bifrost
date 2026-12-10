@@ -318,11 +318,25 @@ func PresentedAnyCredential(ctx *schemas.BifrostContext) bool {
 	return presentedGrantBearingCredential(ctx) || hasDirectKeyAuth(ctx)
 }
 
-// VirtualKeyRequiredError is the refusal for a request that presented no credential while auth is
-// enforced on inference. Exported so a transport that refuses such a request before the pipeline
-// runs (the models listing, which the pipeline would otherwise refuse once per provider) answers
-// with the same error.
-func VirtualKeyRequiredError(enterprise bool) *schemas.BifrostError {
+// AnonymousListingRefusal answers a models listing before it fans out: with auth enforced on
+// inference, a listing that presented no credential gets the virtual_key_required refusal once,
+// where the fan-out would have run the pipeline, and been refused, once per configured provider.
+// Nil means the listing may proceed. The native GET /v1/models handler and the drop-in listings
+// (/openai/v1/models, /anthropic/v1/models, /genai/v1beta/models) both ask this, so an anonymous
+// probe gets the same answer on every route.
+func AnonymousListingRefusal(ctx *schemas.BifrostContext, authEnforced bool) *schemas.BifrostError {
+	if !authEnforced || PresentedAnyCredential(ctx) {
+		return nil
+	}
+	enterprise, _ := ctx.Value(schemas.BifrostContextKeyIsEnterprise).(bool)
+	refusal := virtualKeyRequiredError(enterprise)
+	refusal.ExtraFields.RequestType = schemas.ListModelsRequest
+	return refusal
+}
+
+// virtualKeyRequiredError is the refusal for a request that presented no credential while auth is
+// enforced on inference.
+func virtualKeyRequiredError(enterprise bool) *schemas.BifrostError {
 	message := "virtual key is required. Provide a virtual key via the x-bf-vk header."
 	if enterprise {
 		message = "authentication is required. Provide a virtual key (x-bf-vk), API key, or user token."

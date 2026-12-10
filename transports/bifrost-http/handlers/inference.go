@@ -1003,10 +1003,9 @@ func (h *CompletionHandler) listModels(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	// Refuse an anonymous listing once here: past this point governance refuses it again for every
-	// configured provider, which answers a 400 "failed to list models" and logs one error per provider.
-	if h.config.ClientSettings().EnforceAuthOnInference && !governance.PresentedAnyCredential(bifrostCtx) {
-		enterprise, _ := bifrostCtx.Value(schemas.BifrostContextKeyIsEnterprise).(bool)
-		SendBifrostError(ctx, governance.VirtualKeyRequiredError(enterprise))
+	// configured provider and core logs one warning per provider.
+	if refusal := governance.AnonymousListingRefusal(bifrostCtx, h.config.ClientSettings().EnforceAuthOnInference); refusal != nil {
+		SendBifrostError(ctx, refusal)
 		return
 	}
 	if provider == "" {
