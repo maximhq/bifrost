@@ -2198,6 +2198,30 @@ export const mcpOpenAPIConfigSchema = mcpOpenAPIConfigBaseSchema.superRefine((v,
 export type MCPOpenAPIConfigSchema = z.infer<typeof mcpOpenAPIConfigSchema>;
 
 // MCP Client update schema
+// Mirrors the server's MaxMCPClientDescriptionLength: the description is one line of at most this many characters.
+export const MCP_CLIENT_DESCRIPTION_MAX_LENGTH = 200;
+
+// The whitespace the server trims from a description (Go's unicode.IsSpace), which differs from String.prototype.trim.
+const MCP_CLIENT_DESCRIPTION_SPACE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]$/;
+
+/** normalizeMCPClientDescription trims a description the way the server stores it; "" stays "", which clears it. */
+export function normalizeMCPClientDescription(value: string): string {
+	// Scanned inward from both ends, so a long run of spaces inside the text costs one pass.
+	let start = 0;
+	let end = value.length;
+	while (start < end && MCP_CLIENT_DESCRIPTION_SPACE.test(value[start])) start++;
+	while (end > start && MCP_CLIENT_DESCRIPTION_SPACE.test(value[end - 1])) end--;
+	return value.slice(start, end);
+}
+
+/** mcpClientDescriptionIssue is why the server would refuse a description, checked after the same trim, or null. */
+export function mcpClientDescriptionIssue(value: string): "tooLong" | "notOneLine" | null {
+	const normalized = normalizeMCPClientDescription(value);
+	if ([...normalized].length > MCP_CLIENT_DESCRIPTION_MAX_LENGTH) return "tooLong";
+	if (/[\p{Cc}\u2028\u2029]/u.test(normalized)) return "notOneLine";
+	return null;
+}
+
 export const mcpClientUpdateSchema = z
 	.object({
 		is_code_mode_client: z.boolean().optional(),
@@ -2221,6 +2245,16 @@ export const mcpClientUpdateSchema = z
 			.refine((val) => !/^[0-9]/.test(val), {
 				error: () => i18n.t("validation.clientNameCannotStartWithANumber"),
 			}),
+		description: z
+			.string()
+			.overwrite(normalizeMCPClientDescription)
+			.refine((val) => mcpClientDescriptionIssue(val) !== "tooLong", {
+				error: () => i18n.t("validation.descriptionMustBe200CharactersOrFewer"),
+			})
+			.refine((val) => mcpClientDescriptionIssue(val) !== "notOneLine", {
+				error: () => i18n.t("validation.descriptionMustBeASingleLine"),
+			})
+			.optional(), // "" clears it
 		headers: z.record(z.string(), secretVarSchema).optional().nullable(),
 		per_user_header_keys: z
 			.array(z.string().trim().min(1, msg("validation.headerNameCannotBeEmpty")))

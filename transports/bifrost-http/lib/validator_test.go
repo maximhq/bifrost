@@ -5544,3 +5544,43 @@ func TestValidateConfigSchema_AuditLogConnectors(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateConfigSchema_MCPClientDescription: the file takes a one-line MCP client description
+// and refuses one longer than 200 characters or spanning several lines, counted after the
+// surrounding whitespace the loader trims, as the API does.
+func TestValidateConfigSchema_MCPClientDescription(t *testing.T) {
+	for _, tc := range []struct {
+		name, description string
+		valid             bool
+	}{
+		{"one line", "Dashboards, alerts, Prometheus and Loki queries", true},
+		{"too long", strings.Repeat("a", 201), false},
+		{"newline", "Dashboards\nalerts", false},
+		{"line separator", "Dashboards alerts", false},
+		{"200 characters between spaces", " " + strings.Repeat("a", 200) + " ", true},
+		{"200 characters between newlines", "\n" + strings.Repeat("a", 200) + "\r\n", true},
+		{"201 characters between spaces", " " + strings.Repeat("a", 201) + " ", false},
+		{"whitespace only", " \n\t ", true},
+		{"next line around text", "\u0085Dashboards and alerts\u0085", true},
+		{"200 characters between no-break spaces", "\u00a0" + strings.Repeat("a", 200) + "\u00a0", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The schema and the loader's normalization must agree on every case.
+			if _, err := NormalizeMCPClientDescription(tc.description); (err == nil) != tc.valid {
+				t.Fatalf("NormalizeMCPClientDescription(%q) error = %v, want valid %v", tc.description, err, tc.valid)
+			}
+			client, err := json.Marshal(map[string]any{"name": "grafana", "connection_type": "http", "connection_string": "https://example.com/mcp", "description": tc.description})
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := `{"mcp": {"client_configs": [` + string(client) + `]}}`
+			err = ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Fatalf("expected description %q to pass validation: %v", tc.description, err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatalf("expected description %q to fail validation", tc.description)
+			}
+		})
+	}
+}

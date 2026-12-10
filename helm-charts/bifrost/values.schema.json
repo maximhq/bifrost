@@ -10128,6 +10128,11 @@
         "name": {
           "type": "string"
         },
+        "description": {
+          "type": "string",
+          "pattern": "^[\\t\\n\\v\\f\\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*[^\u0000-\u001f\u007f-\u009f\u2028\u2029]{0,200}[\\t\\n\\v\\f\\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$",
+          "description": "One-line summary of what this MCP server is for (e.g. 'Dashboards, alerts, Prometheus and Loki queries'). Models see it in the code mode catalogue. Surrounding whitespace is trimmed; what remains is at most 200 characters, with no newlines, tabs or other control characters. Omit or leave empty for none. Renders into description."
+        },
         "isCodeModeClient": {
           "type": "boolean",
           "description": "Whether this client is a code mode client"

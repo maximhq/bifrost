@@ -771,6 +771,9 @@ bifrost:
       # - name: "example-https-mcp"
       #   connectionType: "http"
       #   connectionString: "https://my-internal-mcp.corp/mcp"
+      #   # One-line summary models see in the code mode catalogue (at most 200 characters,
+      #   # surrounding whitespace trimmed). Omit for none.
+      #   description: "Dashboards, alerts, Prometheus and Loki queries"
       #   # Per-server tool execution timeout override. Go duration string ("30s", "2m")
       #   # or a bare integer treated as seconds. Overrides toolManagerConfig.toolExecutionTimeout
       #   # for this server only. Omit or set to 0 to use the global default.
