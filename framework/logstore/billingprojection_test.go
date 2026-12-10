@@ -59,6 +59,7 @@ func TestListProjectionIncludesBillingScalars(t *testing.T) {
 		"cached_read_tokens",
 		"has_object",
 		"content_hidden",
+		"object_store_id",
 		"service_tier",
 		"speed",
 		"inference_geo",
@@ -153,6 +154,35 @@ func TestDetailOnlyFieldsServedByIDNotByList(t *testing.T) {
 	require.NotNil(t, full.CacheDebugParsed)
 	require.NotNil(t, full.CacheDebugParsed.CacheID)
 	assert.Equal(t, cacheID, *full.CacheDebugParsed.CacheID)
+}
+
+// TestObjectStoreIDRoundTripsThroughListQueries pins that the list projection carries
+// object_store_id: hydration reads it to pick the bucket a row's payload lives in, and a
+// row whose payload is local keeps it NULL.
+func TestObjectStoreIDRoundTripsThroughListQueries(t *testing.T) {
+	ctx := context.Background()
+	store := newProjectionTestStore(t)
+	now := time.Now().UTC()
+	peer := "eu-west"
+
+	remote := &Log{ID: "llm-remote", Timestamp: now, Object: "chat_completion", Provider: "openai", Model: "gpt-4o", Status: "success", HasObject: true, ObjectStoreID: &peer}
+	require.NoError(t, remote.SerializeFields())
+	require.NoError(t, store.Create(ctx, remote))
+	local := &Log{ID: "llm-local", Timestamp: now.Add(-time.Second), Object: "chat_completion", Provider: "openai", Model: "gpt-4o", Status: "success", HasObject: true}
+	require.NoError(t, local.SerializeFields())
+	require.NoError(t, store.Create(ctx, local))
+
+	list, err := store.SearchLogs(ctx, SearchFilters{}, PaginationOptions{Limit: 10})
+	require.NoError(t, err)
+	byID := map[string]Log{}
+	for _, l := range list.Logs {
+		byID[l.ID] = l
+	}
+	require.Contains(t, byID, "llm-remote")
+	require.Contains(t, byID, "llm-local", "a missing row must not pass as a NULL store id")
+	require.NotNil(t, byID["llm-remote"].ObjectStoreID, "the list projection must select object_store_id")
+	assert.Equal(t, peer, *byID["llm-remote"].ObjectStoreID)
+	assert.Nil(t, byID["llm-local"].ObjectStoreID, "a local payload keeps object_store_id NULL")
 }
 
 func TestBillingProjectionSelectsEveryPricingInput(t *testing.T) {

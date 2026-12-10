@@ -312,9 +312,7 @@ func (s *AgentGatewayGRPCServer) authenticate(ctx context.Context) (context.Cont
 	md, _ := metadata.FromIncomingContext(ctx)
 	rawVirtualKey, credentialKey := resolveVirtualKeyFromGRPCMetadata(md)
 
-	s.config.Mu.RLock()
-	enforceAuth := s.config.ClientConfig != nil && s.config.ClientConfig.EnforceAuthOnInference
-	s.config.Mu.RUnlock()
+	enforceAuth := s.config.ClientSettings().EnforceAuthOnInference
 
 	errUnauthenticated := status.Error(codes.Unauthenticated, "authentication required")
 	var userID string
