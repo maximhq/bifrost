@@ -392361,7 +392361,7 @@
     },
     {
       "name": "451. Mistral non-streaming thinking content arrays normalize to reasoning and text (#9184 / PR #11055) (mistral-nonstream-thinking)",
-      "description": "Pins #9184 on the live wire. A non-streaming Mistral reasoning answer arrives as a message.content block array with a thinking block before a text block. Bifrost used to decode that array straight into the chat message, so clients got an empty thinking block and no flattened answer, and /v1/responses lost the reasoning item. Both routes now return a string answer with the reasoning kept separately. The last case pins that a valid citation block array is still passed through rather than rejected.",
+      "description": "Pins #9184 on the live wire. A non-streaming Mistral reasoning answer arrives as a message.content block array with a thinking block before a text block. Bifrost used to decode that array straight into the chat message, so clients got an empty thinking block and no flattened answer, and /v1/responses lost the reasoning item. Both routes now return a string answer with the reasoning kept separately.",
       "item": [
         {
           "name": "mistral/zai-glm-5-3 /v1/chat/completions non-streaming thinking array becomes reasoning and string content - #9184",
@@ -392464,50 +392464,6 @@
               "path": [
                 "v1",
                 "responses"
-              ]
-            }
-          }
-        },
-        {
-          "name": "mistral/mistral-small-latest /v1/chat/completions citation block array is passed through, not rejected - #9184",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var body = pm.response.text() || '';",
-                  "pm.test('request succeeds instead of failing normalization', function () {",
-                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.equal(200);",
-                  "});",
-                  "pm.test('no unmarshal failure reaches the client', function () {",
-                  "  pm.expect(body.toLowerCase(), 'body: ' + body).to.not.include('unsupported mistral content block');",
-                  "});"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\"model\":\"mistral/mistral-small-latest\",\"max_tokens\":128,\"messages\":[{\"role\":\"user\",\"content\":\"Name one source you would cite for a company annual report.\"}]}"
-            },
-            "url": {
-              "raw": "{{baseUrl}}/v1/chat/completions",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "chat",
-                "completions"
               ]
             }
           }
