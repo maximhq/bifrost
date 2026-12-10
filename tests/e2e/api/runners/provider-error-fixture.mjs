@@ -170,6 +170,37 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
+	// Voyage's rerank API returns the ranked list under "data" instead of "results". upstream-rerank-voyage
+	// ranks the request's documents in reverse order, scored 0.9 down, in that shape.
+	if (req.method === "POST" && path === "/v1/rerank") {
+		const chunks = [];
+		req.on("data", (c) => chunks.push(c));
+		req.on("end", () => {
+			let body;
+			try {
+				body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+			} catch {
+				return send(400, {}, errorBody("invalid JSON body", "invalid_request_error", "invalid_json"));
+			}
+			if (body === null || typeof body !== "object" || Array.isArray(body)) {
+				return send(400, {}, errorBody("request body must be a JSON object", "invalid_request_error", "invalid_body"));
+			}
+			// A model that is not a string names no behaviour: it is answered as an unknown model instead of
+			// being used as a key or in a message, which could throw and stop the shared fixture.
+			const model = typeof body.model === "string" ? body.model : "";
+			hits[model] = (hits[model] || 0) + 1;
+			if (req.headers.authorization !== "Bearer test-key") {
+				return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
+			}
+			if (model !== "upstream-rerank-voyage") {
+				return send(404, {}, errorBody(`unknown fixture model ${model}`, "invalid_request_error", "model_not_found"));
+			}
+			const docs = Array.isArray(body.documents) ? body.documents : [];
+			const data = docs.map((_, i) => docs.length - 1 - i).map((index, rank) => ({ index, relevance_score: 0.9 - rank * 0.1 }));
+			return send(200, {}, JSON.stringify({ object: "list", data, model, usage: { total_tokens: 26 } }));
+		});
+		return;
+	}
 	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}

@@ -27,11 +27,11 @@ async function startFixture(t) {
     });
     child.on("exit", (code) => reject(new Error(`the fixture exited (${code}) before it listened: ${output}`)));
   });
-  const post = async (body, path = "/v1/chat/completions") => {
+  const post = async (body, path = "/v1/chat/completions", headers = {}) => {
     try {
       return await fetch(`http://127.0.0.1:${port}${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...headers },
         body: JSON.stringify(body),
       });
     } catch (err) {
@@ -92,4 +92,19 @@ test("upstream-zero-cost reports a zero usage.cost", async (t) => {
     .map((line) => JSON.parse(line.slice(6)))
     .find((chunk) => chunk.usage);
   assert.equal(usage && usage.usage.cost, 0);
+});
+
+// The rerank route keys its hit count and error message on the model. One that is not a string,
+// even an object whose toString is not callable, is an unknown model and the fixture keeps serving.
+test("a rerank model that is not a string is an unknown model and the fixture keeps serving", async (t) => {
+  const post = await startFixture(t);
+  const auth = { Authorization: "Bearer test-key" };
+  for (const model of [{ toString: null }, 1, ["upstream-rerank-voyage"]]) {
+    const res = await post({ model, query: "q", documents: [] }, "/v1/rerank", auth);
+    assert.equal(res.status, 404, `model ${JSON.stringify(model)}`);
+    assert.equal((await res.json()).error.code, "model_not_found", `model ${JSON.stringify(model)}`);
+  }
+  const ok = await post({ model: "upstream-rerank-voyage", query: "q", documents: ["a", "b"] }, "/v1/rerank", auth);
+  assert.equal(ok.status, 200, "a valid rerank after the malformed ones");
+  assert.deepEqual((await ok.json()).data.map((d) => d.index), [1, 0]);
 });
