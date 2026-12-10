@@ -437,7 +437,8 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 		if reasoningParams != nil && reasoningParams.BlockBinding != nil {
 			promotedBlockBinding = anthropicThinkingBlockBinding(reasoningParams.BlockBinding)
 		}
-		if passthrough, ok := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool); !ok || !passthrough {
+		passthrough, _ := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool)
+		if !passthrough {
 			if reasoningParams == nil {
 				reasoningParams, promotedThinking = promoteThinkingFromExtraParams(bifrostReq.Params.ExtraParams["thinking"])
 			}
@@ -447,11 +448,6 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 				}
 			}
 		}
-		// Display without an effort or a budget turns adaptive thinking on, and the model
-		// keeps its own default effort. Only the sampling sent below can clash with thinking.
-		displayOnlyThinking := reasoningParams != nil && reasoningParams.Display != nil &&
-			DisplayOnlyThinking(caps, reasoningParams, bifrostReq.Params.ToolChoice,
-				anthropicSentSampling(caps, bifrostReq.Params))
 
 		if bifrostReq.Params.MaxCompletionTokens != nil {
 			anthropicReq.MaxTokens = clampToModelOutputCeiling(caps, *bifrostReq.Params.MaxCompletionTokens)
@@ -482,6 +478,18 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 				anthropicReq.TopK = topK
 			}
 		}
+
+		// Display without an effort or a budget turns adaptive thinking on, and the model
+		// keeps its own default effort. The sampling set just above is what goes on the
+		// wire, so only it can clash with thinking. A native thinking object merged through
+		// passthrough is the caller's own setting and wins, so thinking stays as it was.
+		displayOnlyThinking := reasoningParams != nil && reasoningParams.Display != nil &&
+			(!passthrough || bifrostReq.Params.ExtraParams["thinking"] == nil) &&
+			DisplayOnlyThinking(caps, reasoningParams, bifrostReq.Params.ToolChoice, SentSampling{
+				Temperature: anthropicReq.Temperature,
+				TopP:        anthropicReq.TopP,
+				TopK:        anthropicReq.TopK != nil,
+			})
 
 		// Speed — prefer neutral field, then ExtraParams.
 		if bifrostReq.Params.Speed != nil {
