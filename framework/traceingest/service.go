@@ -120,6 +120,7 @@ type Service struct {
 	logger schemas.Logger
 	hooks  []SpanHook
 	pricer Pricer
+	evals  *evaluations
 
 	requests chan *commitRequest
 	done     chan struct{}
@@ -426,6 +427,14 @@ type projectCreatedKey struct{}
 // the request can fail.
 func WithProjectCreatedHook(ctx context.Context, hook func(project *tables.TableTraceProject)) context.Context {
 	return context.WithValue(ctx, projectCreatedKey{}, hook)
+}
+
+// cachedProject loads a project by id through the short-lived project cache.
+func (s *Service) cachedProject(ctx context.Context, id string) (*tables.TableTraceProject, error) {
+	return s.projects.Fill(ctx, id, func() (*tables.TableTraceProject, string, error) {
+		project, err := s.config.GetTraceProject(ctx, id)
+		return project, "", err
+	})
 }
 
 // createProject makes the project a key named and binds the key to it.
@@ -1065,12 +1074,14 @@ func (s *Service) flushTrace(ctx context.Context, trace logstore.DirtyTrace) err
 	if err != nil {
 		return err
 	}
-	if _, err := s.store.RecomputeTraceRollup(ctx, trace.ProjectID, trace.TraceID); err != nil {
+	rolled, err := s.store.RecomputeTraceRollup(ctx, trace.ProjectID, trace.TraceID)
+	if err != nil {
 		return err
 	}
 	if err := s.store.ClearTraceDirty(ctx, trace); err != nil {
 		return err
 	}
+	s.evaluateTrace(ctx, rolled)
 	s.scheduleRetry(trace.TraceKey, retry)
 	return nil
 }

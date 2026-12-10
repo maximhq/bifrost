@@ -203,7 +203,7 @@ func (h *TraceIngestHandler) langfuseListObservations(ctx *fasthttp.RequestCtx) 
 	groups := langfuseFieldGroups(string(args.Peek("fields")))
 	storeCtx, cancel := ingestContext()
 	defer cancel()
-	project, err := h.service.ResolveProject(storeCtx, principal, "")
+	project, err := h.runtime.ResolveProject(storeCtx, principal, "")
 	if err != nil {
 		h.fail(ctx, err)
 		return
@@ -215,7 +215,7 @@ func (h *TraceIngestHandler) langfuseListObservations(ctx *fasthttp.RequestCtx) 
 	filters.ProjectIDs = []string{project.ID}
 	// The store serves at most 500 rows a page. Langfuse allows a page shorter than the limit while
 	// a cursor is present, so a larger limit pages through the same rows in steps of 500.
-	result, err := h.service.Store().SearchTraceSpans(storeCtx, filters, logstore.PaginationOptions{Limit: min(limit, 500), Offset: offset})
+	result, err := h.runtime.Store().SearchTraceSpans(storeCtx, filters, logstore.PaginationOptions{Limit: min(limit, 500), Offset: offset})
 	if err != nil {
 		h.fail(ctx, err)
 		return
@@ -369,7 +369,7 @@ func (h *TraceIngestHandler) langfuseListScores(ctx *fasthttp.RequestCtx) {
 	}
 	storeCtx, cancel := ingestContext()
 	defer cancel()
-	project, err := h.service.ResolveProject(storeCtx, principal, "")
+	project, err := h.runtime.ResolveProject(storeCtx, principal, "")
 	if err != nil {
 		h.fail(ctx, err)
 		return
@@ -380,7 +380,7 @@ func (h *TraceIngestHandler) langfuseListScores(ctx *fasthttp.RequestCtx) {
 		SendJSON(ctx, map[string]any{"data": []map[string]any{}, "meta": map[string]any{"limit": limit}})
 		return
 	}
-	scores, err := h.service.Store().SearchTraceScores(storeCtx, filters, limit+1, offset)
+	scores, err := h.runtime.Store().SearchTraceScores(storeCtx, filters, limit+1, offset)
 	if err != nil {
 		h.fail(ctx, err)
 		return
@@ -518,14 +518,14 @@ func (h *TraceIngestHandler) langfuseDeleteTraces(ctx *fasthttp.RequestCtx) {
 	}
 	storeCtx, cancel := ingestContext()
 	defer cancel()
-	project, err := h.service.ResolveProject(storeCtx, principal, "")
+	project, err := h.runtime.ResolveProject(storeCtx, principal, "")
 	if err != nil {
 		h.fail(ctx, err)
 		return
 	}
 	// A commit already queued for these traces can have read their parts and not yet written
 	// the spans; it is waited for, so it does not write them back after the delete.
-	if err := h.service.Barrier(storeCtx); err != nil && !errors.Is(err, traceingest.ErrClosed) {
+	if err := h.runtime.Barrier(storeCtx); err != nil && !errors.Is(err, traceingest.ErrClosed) {
 		h.fail(ctx, err)
 		return
 	}
@@ -533,7 +533,7 @@ func (h *TraceIngestHandler) langfuseDeleteTraces(ctx *fasthttp.RequestCtx) {
 	for i, id := range body.TraceIDs {
 		keys[i] = logstore.TraceKey{ProjectID: project.ID, TraceID: id}
 	}
-	if err := h.service.Store().DeleteTraces(storeCtx, keys); err != nil {
+	if err := h.runtime.Store().DeleteTraces(storeCtx, keys); err != nil {
 		h.fail(ctx, err)
 		return
 	}
@@ -549,12 +549,12 @@ func (h *TraceIngestHandler) langfuseDeleteScore(ctx *fasthttp.RequestCtx) {
 	id, _ := ctx.UserValue("id").(string)
 	storeCtx, cancel := ingestContext()
 	defer cancel()
-	project, err := h.service.ResolveProject(storeCtx, principal, "")
+	project, err := h.runtime.ResolveProject(storeCtx, principal, "")
 	if err != nil {
 		h.fail(ctx, err)
 		return
 	}
-	store := h.service.Store()
+	store := h.runtime.Store()
 	found, err := store.SearchTraceScores(storeCtx, logstore.TraceScoreFilters{ProjectID: project.ID, IDs: []string{id}}, 1, 0)
 	if err != nil {
 		h.fail(ctx, err)
