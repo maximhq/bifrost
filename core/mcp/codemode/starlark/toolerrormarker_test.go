@@ -65,7 +65,7 @@ func TestHandleExecuteToolCodeBudgetResults(t *testing.T) {
 			t.Fatal(err)
 		}
 		call := schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr("budget"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("executeToolCode"), Arguments: string(args)}}
-		msg, err := mode.handleExecuteToolCode(ctx, call)
+		msg, _, err := mode.handleExecuteToolCode(ctx, call)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -104,7 +104,7 @@ func TestHandleExecuteToolCodeMarksSandboxErrors(t *testing.T) {
 		},
 	}
 
-	msg, err := mode.handleExecuteToolCode(ctx, toolCall)
+	msg, _, err := mode.handleExecuteToolCode(ctx, toolCall)
 	if err != nil {
 		t.Fatalf("handleExecuteToolCode returned a transport error: %v", err)
 	}

@@ -15,6 +15,8 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
+var _ mcp.CostReportingCodeMode = (*StarlarkCodeMode)(nil)
+
 // StarlarkCodeMode implements the CodeMode interface using a Starlark interpreter.
 // It provides a sandboxed Python-like execution environment with access to MCP tools.
 type StarlarkCodeMode struct {
@@ -125,10 +127,22 @@ func (s *StarlarkCodeMode) ExecuteTool(ctx *schemas.BifrostContext, toolCall sch
 	case mcp.ToolTypeGetToolDocs:
 		return s.handleGetToolDocs(ctx, toolCall)
 	case mcp.ToolTypeExecuteToolCode:
-		return s.handleExecuteToolCode(ctx, toolCall)
+		msg, _, err := s.handleExecuteToolCode(ctx, toolCall)
+		return msg, err
 	default:
 		return nil, fmt.Errorf("unknown code mode tool: %s", toolName)
 	}
+}
+
+// ExecuteToolWithCost implements mcp.CostReportingCodeMode: it is ExecuteTool, plus the
+// send-back cost of the tool calls an executeToolCode run made (nil for the other code
+// mode tools, or when the gate priced none).
+func (s *StarlarkCodeMode) ExecuteToolWithCost(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost, error) {
+	if toolCall.Function.Name != nil && *toolCall.Function.Name == mcp.ToolTypeExecuteToolCode {
+		return s.handleExecuteToolCode(ctx, toolCall)
+	}
+	msg, err := s.ExecuteTool(ctx, toolCall)
+	return msg, nil, err
 }
 
 // IsCodeModeTool returns true if the given tool name is a code mode tool.
