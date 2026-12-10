@@ -222,6 +222,37 @@ func TestVirtualKeyReloadAndRemoveFollowTheDatabase(t *testing.T) {
 	require.Nil(t, gs.LoadBudget(ctx, "budget-1"), "and its budget went with it")
 }
 
+func TestVirtualKeyMetricRemovedWithGovernanceKey(t *testing.T) {
+	server, _ := governedServer(t)
+	ctx := context.Background()
+	const keyID = "temporary"
+	storeTestVirtualKey(t, server, keyID, "short-lived", "sk-bf-temporary")
+	_, err := server.ReloadVirtualKey(ctx, keyID)
+	require.NoError(t, err)
+
+	plugin, err := loadBuiltinPlugin(ctx, telemetry.PluginName, nil, server.Config)
+	require.NoError(t, err)
+	metrics := plugin.(*telemetry.PrometheusPlugin)
+	t.Cleanup(func() { require.NoError(t, metrics.Cleanup()) })
+	labels := make(prometheus.Labels)
+	for _, name := range schemas.MetricSafeEnrichmentDimNames() {
+		labels[name] = ""
+	}
+	labels["virtual_key_id"] = keyID
+	labels["virtual_key_name"] = "short-lived"
+	metrics.UpstreamRequestsTotal.With(labels).Inc()
+
+	require.NoError(t, server.Config.ConfigStore.DeleteVirtualKey(ctx, keyID))
+	require.NoError(t, server.RemoveVirtualKey(ctx, keyID))
+	// Cleanup stops the plugin's delete worker after a final drain.
+	require.NoError(t, metrics.Cleanup())
+	families, err := metrics.GetRegistry().Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		require.NotEqual(t, "bifrost_upstream_requests_total", family.GetName(), "deleted virtual key still has a metric series")
+	}
+}
+
 // TestVirtualKeyIDAnswersAsyncJobKeyLookups checks the async job executor's key lookup: a key's
 // value resolves to the key's ID, a rotated key's previous value still resolves during its grace
 // period, an unknown value does not, and nothing resolves once the governance plugin is not loaded.
