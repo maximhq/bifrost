@@ -482,6 +482,7 @@
 		"hideFilters": "フィルターを隠す",
 		"reset": "リセット",
 		"noResults": "結果なし",
+		"unassigned": "未割り当て",
 		"search": "検索…",
 		"useValue": "<medium0>「{{value}}」</medium0> を使用",
 		"status": "ステータス",
