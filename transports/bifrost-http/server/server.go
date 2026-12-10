@@ -3229,6 +3229,12 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 			h.RegisterRoutes(s.Router, configRoutes...)
 		}
 	}
+	// Datasets need a config store; without one the dataset API is not served.
+	if service := s.evalDatasetsService(); service != nil {
+		if h, ok := CreateHandler(handlers.NewEvalsDatasetsHandler(service)); ok {
+			h.RegisterRoutes(s.Router, configRoutes...)
+		}
+	}
 	if h, ok := CreateHandler(handlers.NewFeatureFlagsHandler(s.Config.FeatureFlags, s.Config.ConfigStore)); ok {
 		h.RegisterRoutes(s.Router, configRoutes...)
 	}

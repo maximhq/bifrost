@@ -189,6 +189,36 @@ export function executionOutcome(result: EvaluationResult): ExecutionOutcome {
 	return result.pass ? "passed" : "failed";
 }
 
+/** Whether the evaluator reads any variable, which is when a test can load from a dataset. */
+export function readsVariables(variables: string[], optionalVariables: string[]): boolean {
+	return variables.length > 0 || optionalVariables.length > 0;
+}
+
+/**
+ * The dataset batch a test runs on. The dataset control is shown only while the
+ * evaluator reads a variable, so a batch chosen before the variables went away is
+ * not used: Run then makes a single call.
+ */
+export function testBatch<T>(batch: T | null, variables: string[], optionalVariables: string[]): T | null {
+	return readsVariables(variables, optionalVariables) ? batch : null;
+}
+
+/**
+ * The variables a test sends: every required variable, empty or not, since an empty
+ * value is still a value the evaluator can check, and every other variable that holds
+ * a value, so an empty optional one reads as not given. Variables the evaluator does
+ * not declare are kept too, since a template in its config can name them (a
+ * placeholder in a tool call evaluator's expected calls).
+ */
+export function sentVariables(source: Record<string, string>, required: string[] = []): Record<string, string> {
+	const sent: Record<string, string> = {};
+	for (const name of required) sent[name] = source[name] ?? "";
+	for (const [name, value] of Object.entries(source)) {
+		if (value) sent[name] = value;
+	}
+	return sent;
+}
+
 /** A score as text. Empty when the evaluator produced none. */
 export function scoreText(score: EvaluationScore): string {
 	if (score.status !== "ok") return "";
@@ -243,18 +273,6 @@ export function groupByCategory(entries: CatalogEntry[]): [string, CatalogEntry[
 export function pageOffset(value: number): number {
 	return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
-// testVariables builds the variables a test run sends: every required variable, empty or
-// not, since an empty value is still a value the evaluator can check, and each optional
-// variable only when it has a value, so an empty one reads as not given.
-export function testVariables(values: Record<string, string>, variables: string[], optionalVariables: string[]): Record<string, string> {
-	const sent: Record<string, string> = {};
-	for (const name of variables) sent[name] = values[name] ?? "";
-	for (const name of optionalVariables) {
-		if (values[name]) sent[name] = values[name];
-	}
-	return sent;
-}
-
 // numberInputChange reads a number field's text. "keep" means the text is half typed (a
 // lone "-" or "1e") and the held value stays; an empty field clears the value.
 export function numberInputChange(text: string): { value: number | undefined } | "keep" {

@@ -377,12 +377,41 @@ func TestHybrid_FindByID_NoObject(t *testing.T) {
 	assert.NotEmpty(t, found.InputHistory)
 }
 
+// A strict read fails a log whose content fields are stored but cannot be decoded, which
+// the browsing read returns with the field left empty. Absent fields and a hidden log's
+// missing content are not errors, and the browsing read keeps working.
+func TestHybrid_FindByIDStrictRefusesContentItCannotDecode(t *testing.T) {
+	hybrid, inner, _ := newTestHybrid(t)
+	defer hybrid.Close(context.Background())
+	ctx := context.Background()
+	for _, entry := range []*Log{
+		{ID: "bad-output", OutputMessage: `{"role":`, InputHistory: `[{"role":"user","content":"hi"}]`},
+		{ID: "bad-responses", ResponsesOutput: `[{"type":1}]`},
+		{ID: "no-output", InputHistory: `[{"role":"user","content":"hi"}]`},
+	} {
+		entry.Timestamp, entry.Provider, entry.Model, entry.Status, entry.Object = time.Now().UTC(), "openai", "gpt-4", "success", "chat.completion"
+		require.NoError(t, inner.CreateIfNotExists(ctx, entry))
+	}
+
+	for _, id := range []string{"bad-output", "bad-responses"} {
+		_, err := hybrid.FindByIDStrict(ctx, id)
+		require.ErrorIs(t, err, ErrPayloadUnreadable, id)
+		browsed, err := hybrid.FindByID(ctx, id)
+		require.NoError(t, err, "the browsing read still returns %s", id)
+		assert.Equal(t, id, browsed.ID)
+	}
+	found, err := hybrid.FindByIDStrict(ctx, "no-output")
+	require.NoError(t, err, "a log with no output is read")
+	assert.Len(t, found.InputHistoryParsed, 1)
+}
+
 func TestHybrid_FindByID_GracefulDegradation(t *testing.T) {
 	hybrid, inner, objStore := newTestHybrid(t)
 	defer hybrid.Close(context.Background())
 	ctx := context.Background()
 
 	content := "test input"
+	reply := "offloaded reply"
 	entry := &Log{
 		ID:        "degrade-1",
 		Timestamp: time.Now().UTC(),
@@ -393,6 +422,7 @@ func TestHybrid_FindByID_GracefulDegradation(t *testing.T) {
 		InputHistoryParsed: []schemas.ChatMessage{
 			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &content}},
 		},
+		OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &reply}},
 	}
 	require.NoError(t, entry.SerializeFields())
 	require.NoError(t, hybrid.CreateIfNotExists(ctx, entry))
@@ -409,6 +439,21 @@ func TestHybrid_FindByID_GracefulDegradation(t *testing.T) {
 	assert.NotEmpty(t, found.InputHistory, "last message should be retained in DB")
 	// But other payload fields (output_message, params, etc.) should be empty.
 	assert.Empty(t, found.OutputMessage, "output should be empty when S3 fails")
+
+	// A caller that needs the content reads it strictly: the failed fetch is an error.
+	strict, err := hybrid.FindByIDStrict(ctx, "degrade-1")
+	require.ErrorIs(t, err, ErrPayloadUnreadable, "a failed object read is not a log without content")
+	require.ErrorIs(t, err, assert.AnError)
+	assert.Nil(t, strict)
+	_, err = hybrid.FindByIDStrict(ctx, "absent")
+	require.ErrorIs(t, err, ErrNotFound, "a missing row is still not found")
+
+	objStore.GetErr = nil
+	strict, err = hybrid.FindByIDStrict(ctx, "degrade-1")
+	require.NoError(t, err)
+	assert.Contains(t, strict.InputHistory, content, "the strict read hydrates the payload")
+	// The DB keeps the last input message, so only the offloaded output proves the hydration.
+	assert.Contains(t, strict.OutputMessage, reply, "the strict read hydrates the offloaded output")
 }
 
 func TestHybrid_CreateAndFindMCPToolLog(t *testing.T) {

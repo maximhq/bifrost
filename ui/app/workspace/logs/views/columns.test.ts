@@ -6,7 +6,7 @@ import type { LogEntry } from "@/lib/types/logs";
 
 import i18n from "@/lib/i18n";
 
-import { createColumns, getMessage, safeguardStageLabel } from "./columns";
+import { addToDatasetSessionId, createColumns, getMessage, safeguardStageLabel } from "./columns";
 
 describe("metadata cells", () => {
 	it.each([
@@ -390,5 +390,22 @@ describe("safeguard logs", () => {
 	it("adds classifier costs only in the grouped view", () => {
 		expect(renderCell("cost", { safeguards: { requested: true } }, true)).toContain("$3");
 		expect(renderCell("cost", { safeguards: { requested: true } })).toContain("$1");
+	});
+});
+
+describe("addToDatasetSessionId", () => {
+	const log = { id: "req-1", session_id: "sess-1" } as LogEntry;
+
+	it("imports the whole session from a collapsed session row in grouped view", () => {
+		expect(addToDatasetSessionId(log, true)).toBe("sess-1");
+	});
+
+	it("imports only the chosen request from a nested row, even in grouped view", () => {
+		const nested = { ...log, __chainChild: true } as LogEntry;
+		expect(addToDatasetSessionId(nested, true)).toBeUndefined();
+	});
+
+	it("imports only the request outside grouped view", () => {
+		expect(addToDatasetSessionId(log, false)).toBeUndefined();
 	});
 });
