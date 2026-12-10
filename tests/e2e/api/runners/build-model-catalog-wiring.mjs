@@ -494,18 +494,18 @@ const SCENARIOS = [...PROVIDERS.flatMap(scenariosFor), ...GLOBAL_SCENARIOS];
 function vllmServedNamesScenario() {
   const sid = "vllm-served-names";
   const cleanupName = `cleanup: delete provider [${sid}]`;
-  const key = (modelName, options = {}) => ({
-    id: keyId(sid, "k1"),
-    name: keyName(sid, "k1"),
+  const key = (modelName, { keySlot = "k1", ...options } = {}) => ({
+    id: keyId(sid, keySlot),
+    name: keyName(sid, keySlot),
     models: ["*"],
     weight: 1,
     vllm_key_config: { url: "{{vllm_fixture_url}}", model_name: modelName },
     ...options,
   });
   const items = [];
-  const add = (tag, method, path, body, script, query = []) => {
+  const add = (tag, method, path, body, script, query = [], headers = []) => {
     const name = `${tag} [${sid}]`;
-    items.push(item(`catwiring-${sid}-${tag}`, name, request(method, url(path, query), body),
+    items.push(item(`catwiring-${sid}-${tag}`, name, request(method, url(path, query), body, headers),
       events(null, script(name))));
   };
   const assertNames = (tag, path, field, expected, unfiltered = false) => {
@@ -556,17 +556,22 @@ function vllmServedNamesScenario() {
   const allowedAliases = ["exact-b", "Case-B", "case-b", "regex-b"];
   assertNames("key-aliases-in-catalog", ["api", "models"], "models", allowedAliases);
   assertNames("key-aliases-in-details", ["api", "models", "details"], "models", allowedAliases);
-  const route = (tag, model, assertions) => add(tag, "POST", ["v1", "chat", "completions"], {
-    model,
-    messages: [{ role: "user", content: "hello" }],
-    max_tokens: 5,
-  }, (name) => singleTest(name, assertions, cleanupName));
-  const resolved = [
-    ...inferenceAssertLines("alias-b"),
+  const route = (tag, model, assertions, keySlot) => {
+    const headers = keySlot ? [{ key: "x-bf-api-key-id", value: keyId(sid, keySlot) }] : [];
+    add(tag, "POST", ["v1", "chat", "completions"], {
+      model,
+      messages: [{ role: "user", content: "hello" }],
+      max_tokens: 5,
+    }, (name) => singleTest(name, assertions, cleanupName), [], headers);
+  };
+  const resolvedKey = (keySlot, servedName) => [
+    ...inferenceAssertLines(servedName),
     "var routing = (body.extra_fields || {}).routing_info || {};",
-    `var expectedKey = pm.variables.replaceIn(${JSON.stringify(keyName(sid, "k1"))});`,
-    "if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== 'alias-b') { throw new Error('expected vllm key ' + expectedKey + ' and resolved model alias-b, got ' + JSON.stringify(routing)); }",
+    `var expectedKey = pm.variables.replaceIn(${JSON.stringify(keyName(sid, keySlot))});`,
+    `var expectedModel = ${JSON.stringify(servedName)};`,
+    "if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected vllm key ' + expectedKey + ' and resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
   ];
+  const resolved = resolvedKey("k1", "alias-b");
   const unresolved = [
     "if (pm.response.code !== 400) { throw new Error('expected HTTP 400, got ' + pm.response.code + ': ' + pm.response.text()); }",
     "var error = pm.response.json().error || {};",
@@ -591,9 +596,31 @@ function vllmServedNamesScenario() {
   assertNames("deleted-key-in-catalog", ["api", "models"], "models", []);
   assertNames("deleted-key-in-details", ["api", "models", "details"], "models", []);
   route("reject-bare-alias-after-delete", "regex-b", unresolved);
+
+  const sharedAlias = "shared-vllm";
+  // Each key permits its own served name. A sibling's served name appearing
+  // in discovery must not make an alias to that name valid on this key.
+  for (const [keySlot, suffix, servedName, otherServedName] of [
+    ["k1", "a", "alias-a", "alias-b"],
+    ["k2", "b", "alias-b", "alias-a"],
+  ]) {
+    const ownAlias = `only-${suffix}`;
+    const wrongAlias = `wrong-key-${suffix}`;
+    add(`create-sibling-key-${suffix}`, "POST", ["api", "providers", "vllm", "keys"], key(servedName, {
+      keySlot,
+      models: [sharedAlias, ownAlias, wrongAlias],
+      aliases: { [sharedAlias]: servedName, [ownAlias]: servedName, [wrongAlias]: otherServedName },
+    }), (name) => mutationTest(name, [200, 201], cleanupName));
+  }
+  const siblingAliases = ["only-a", "only-b", sharedAlias];
+  assertNames("sibling-keys-in-catalog", ["api", "models"], "models", siblingAliases);
+  assertNames("sibling-keys-in-details", ["api", "models", "details"], "models", siblingAliases);
+  assertNames("sibling-keys-in-inventory", ["v1", "models"], "data", siblingAliases);
+  route("route-shared-alias-on-key-a", sharedAlias, resolvedKey("k1", "alias-a"), "k1");
+  route("route-shared-alias-on-key-b", sharedAlias, resolvedKey("k2", "alias-b"), "k2");
   return {
     name: "vLLM configured served model names (#10831)",
-    description: "The local upstream lists alias-a and alias-b. Filtered discovery follows the configured model_name and alias allow/block lists after key updates. Unfiltered discovery exposes both upstream names.",
+    description: "The local upstream lists alias-a and alias-b. Filtered discovery follows the configured model_name and alias allow/block lists after key updates. Unfiltered discovery exposes both upstream names. Two sibling keys each resolve the shared alias to their own served name.",
     // vLLM is a standard provider only. The runner supplies this URL when it boots a clean gateway.
     event: events(folderPrerequest(["vllm_fixture_url"]), null),
     item: [...items, { name: "Cleanup", item: [item(`catwiring-${sid}-cleanup`, cleanupName,

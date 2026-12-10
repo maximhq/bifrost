@@ -11530,7 +11530,7 @@
     },
     {
       "name": "vLLM configured served model names (#10831)",
-      "description": "The local upstream lists alias-a and alias-b. Filtered discovery follows the configured model_name and alias allow/block lists after key updates. Unfiltered discovery exposes both upstream names.",
+      "description": "The local upstream lists alias-a and alias-b. Filtered discovery follows the configured model_name and alias allow/block lists after key updates. Unfiltered discovery exposes both upstream names. Two sibling keys each resolve the shared alias to their own served name.",
       "event": [
         {
           "listen": "prerequest",
@@ -12340,7 +12340,8 @@
                   "  if (used.indexOf(\"alias-b\") < 0) { throw new Error('expected resolved model alias-b in response.model=' + used); }",
                   "  var routing = (body.extra_fields || {}).routing_info || {};",
                   "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
-                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== 'alias-b') { throw new Error('expected vllm key ' + expectedKey + ' and resolved model alias-b, got ' + JSON.stringify(routing)); }",
+                  "  var expectedModel = \"alias-b\";",
+                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected vllm key ' + expectedKey + ' and resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -12875,7 +12876,8 @@
                   "  if (used.indexOf(\"alias-b\") < 0) { throw new Error('expected resolved model alias-b in response.model=' + used); }",
                   "  var routing = (body.extra_fields || {}).routing_info || {};",
                   "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
-                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== 'alias-b') { throw new Error('expected vllm key ' + expectedKey + ' and resolved model alias-b, got ' + JSON.stringify(routing)); }",
+                  "  var expectedModel = \"alias-b\";",
+                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected vllm key ' + expectedKey + ' and resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -13139,6 +13141,432 @@
             "body": {
               "mode": "raw",
               "raw": "{\"model\":\"regex-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-create-sibling-key-a",
+          "name": "create-sibling-key-a [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"create-sibling-key-a [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/vllm/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "vllm",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"vllm-served-names-k1-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k1-{{run_id}}\",\"models\":[\"shared-vllm\",\"only-a\",\"wrong-key-a\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}\",\"model_name\":\"alias-a\"},\"aliases\":{\"shared-vllm\":\"alias-a\",\"only-a\":\"alias-a\",\"wrong-key-a\":\"alias-b\"}}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-create-sibling-key-b",
+          "name": "create-sibling-key-b [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"create-sibling-key-b [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/vllm/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "vllm",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"vllm-served-names-k2-{{run_id}}\",\"name\":\"catwiring-mc-vllm-served-names-k2-{{run_id}}\",\"models\":[\"shared-vllm\",\"only-b\",\"wrong-key-b\"],\"weight\":1,\"vllm_key_config\":{\"url\":\"{{vllm_fixture_url}}\",\"model_name\":\"alias-b\"},\"aliases\":{\"shared-vllm\":\"alias-b\",\"only-b\":\"alias-b\",\"wrong-key-b\":\"alias-a\"}}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-sibling-keys-in-catalog",
+          "name": "sibling-keys-in-catalog [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"sibling-keys-in-catalog [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  var rows = pm.response.json().models;",
+                  "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var expected = [\"only-a\",\"only-b\",\"shared-vllm\"];",
+                  "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"sibling-keys-in-catalog [vllm-served-names]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"sibling-keys-in-catalog [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=vllm&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vllm"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-sibling-keys-in-details",
+          "name": "sibling-keys-in-details [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"sibling-keys-in-details [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  var rows = pm.response.json().models;",
+                  "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var expected = [\"only-a\",\"only-b\",\"shared-vllm\"];",
+                  "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"sibling-keys-in-details [vllm-served-names]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"sibling-keys-in-details [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=vllm&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vllm"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-sibling-keys-in-inventory",
+          "name": "sibling-keys-in-inventory [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code !== 200) {",
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "pm.test(\"sibling-keys-in-inventory [vllm-served-names]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "} else {",
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  var rows = pm.response.json().data;",
+                  "  if (!Array.isArray(rows)) { throw new Error('missing model list: ' + pm.response.text()); }",
+                  "  var names = rows.map(function (m) { return m.name || m.id.replace(/^vllm\\//, ''); }).sort();",
+                  "  var expected = [\"only-a\",\"only-b\",\"shared-vllm\"];",
+                  "  if (JSON.stringify(names) !== JSON.stringify(expected)) { throw new Error('model names ' + JSON.stringify(names) + ', expected ' + JSON.stringify(expected)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"sibling-keys-in-inventory [vllm-served-names]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"sibling-keys-in-inventory [vllm-served-names]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/models?provider=vllm&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vllm"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-route-shared-alias-on-key-a",
+          "name": "route-shared-alias-on-key-a [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+                  "  var used = body.model || '';",
+                  "  if (used.indexOf(\"alias-a\") < 0) { throw new Error('expected resolved model alias-a in response.model=' + used); }",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k1-{{run_id}}\");",
+                  "  var expectedModel = \"alias-a\";",
+                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected vllm key ' + expectedKey + ' and resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"route-shared-alias-on-key-a [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-api-key-id",
+                "value": "vllm-served-names-k1-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"shared-vllm\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-vllm-served-names-route-shared-alias-on-key-b",
+          "name": "route-shared-alias-on-key-b [vllm-served-names]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [vllm-served-names]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+                  "  var used = body.model || '';",
+                  "  if (used.indexOf(\"alias-b\") < 0) { throw new Error('expected resolved model alias-b in response.model=' + used); }",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  var expectedKey = pm.variables.replaceIn(\"catwiring-mc-vllm-served-names-k2-{{run_id}}\");",
+                  "  var expectedModel = \"alias-b\";",
+                  "  if (routing.provider !== 'vllm' || routing.key !== expectedKey || (routing.resolved_key_alias || {}).model_id !== expectedModel) { throw new Error('expected vllm key ' + expectedKey + ' and resolved model ' + expectedModel + ', got ' + JSON.stringify(routing)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"route-shared-alias-on-key-b [vllm-served-names]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-api-key-id",
+                "value": "vllm-served-names-k2-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"shared-vllm\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":5}"
             }
           }
         },
