@@ -651,3 +651,57 @@ func TestRelayRouteGlobSegmentsMatchTheUI(t *testing.T) {
 		assert.Error(t, validateEndpointRouteGlob("/v1/"+segment), segment)
 	}
 }
+
+// TestMatchRelayRouteIDs covers how a config.json sync keeps route IDs: a pinned ID is kept, a route
+// without one takes an unclaimed stored ID of the same method, path and headers, and the rest are new.
+func TestMatchRelayRouteIDs(t *testing.T) {
+	const (
+		searchID  = "11111111-1111-4111-8111-111111111111"
+		extractID = "22222222-2222-4222-8222-222222222222"
+		dupID     = "33333333-3333-4333-8333-333333333333"
+	)
+	prev := []RelayRouteConfig{
+		{ID: searchID, Method: "POST", Path: "/search"},
+		{ID: extractID, Method: "POST", Path: "/extract", Headers: map[string]string{"X-Mode": "a"}},
+		{ID: dupID, Method: "POST", Path: "/extract", Headers: map[string]string{"X-Mode": "a"}},
+	}
+	next := []RelayRouteConfig{
+		{Method: "POST", Path: "/extract", Headers: map[string]string{"x-mode": "a"}}, // header names match case-insensitively
+		{ID: searchID, Method: "POST", Path: "/search/v2"},                            // edited, pinned ID
+		{Method: "POST", Path: "/extract", Headers: map[string]string{"X-Mode": "a"}}, // the second stored duplicate
+		{Method: "GET", Path: "/usage"},                                               // new
+	}
+	MatchRelayRouteIDs(prev, next)
+
+	assert.Equal(t, extractID, next[0].ID, "an unchanged route keeps its stored ID")
+	assert.Equal(t, searchID, next[1].ID, "a pinned ID is kept")
+	assert.Equal(t, dupID, next[2].ID, "stored duplicates are claimed in order")
+	require.NoError(t, validateRelayRouteID(next[3].ID), "a new route gets a fresh UUID")
+	assert.NotContains(t, []string{searchID, extractID, dupID}, next[3].ID)
+}
+
+// TestCheckRelayRouteIDsExist checks an API update may only send back IDs the relay already has.
+func TestCheckRelayRouteIDsExist(t *testing.T) {
+	const known, other = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	prev := []RelayRouteConfig{{ID: known, Method: "POST", Path: "/search"}}
+	require.NoError(t, CheckRelayRouteIDsExist(prev, []RelayRouteConfig{{ID: known, Method: "POST", Path: "/v2"}, {Method: "GET", Path: "/new"}}))
+	assert.ErrorContains(t, CheckRelayRouteIDsExist(prev, []RelayRouteConfig{{ID: other, Method: "GET", Path: "/x"}}), "is not a route of this relay")
+}
+
+// TestRelayRouteIDValidation refuses route IDs a grant could not match byte for byte.
+func TestRelayRouteIDValidation(t *testing.T) {
+	route := func(id, path string) RelayRouteConfig { return RelayRouteConfig{ID: id, Method: "GET", Path: path} }
+	const id = "4444aaaa-4444-4444-8444-44444444abcd"
+
+	ok := &RelayConfig{Routes: []RelayRouteConfig{route(id, "/a"), route("", "/b")}}
+	require.NoError(t, ok.Validate(), "an empty ID is assigned on save")
+
+	upper := &RelayConfig{Routes: []RelayRouteConfig{route(strings.ToUpper(id), "/a")}}
+	assert.ErrorContains(t, upper.Validate(), "lowercase UUID")
+
+	notUUID := &RelayConfig{Routes: []RelayRouteConfig{route("search", "/a")}}
+	assert.ErrorContains(t, notUUID.Validate(), "lowercase UUID")
+
+	dup := &RelayConfig{Routes: []RelayRouteConfig{route(id, "/a"), route(id, "/b")}}
+	assert.ErrorContains(t, dup.Validate(), "repeats routes[0].id")
+}

@@ -2,7 +2,9 @@ package jobaccounting
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math/bits"
 	"net/http"
 	"strings"
 	"testing"
@@ -11,6 +13,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/stretchr/testify/assert"
@@ -1164,4 +1167,129 @@ func TestRelayRoutesSharingAStatusCheckBillTheirOwnPrice(t *testing.T) {
 		require.NotNil(t, row.Cost, upstreamID)
 		assert.InDelta(t, 10*price, *row.Cost, 1e-12, upstreamID)
 	}
+}
+
+// startRouteStore reads jobs from a fake store, answering ErrNotFound for a missing row as the config
+// store does, and failing reads of failID.
+type startRouteStore struct {
+	*fakeAccountingStore
+	failID string
+}
+
+// GetProviderJob returns the stored job, ErrNotFound when there is none, or an error for failID.
+func (s *startRouteStore) GetProviderJob(_ context.Context, jobID string) (*cstables.TableProviderJob, error) {
+	if jobID == s.failID {
+		return nil, errors.New("connection reset")
+	}
+	job, ok := s.jobs[jobID]
+	if !ok {
+		return nil, configstore.ErrNotFound
+	}
+	return job, nil
+}
+
+// TestRelayJobStartRouteReturnsAFailedLaterRead checks the newest generation's start route wins, and a
+// later generation that fails to read is an error rather than a fallback to an older job's route.
+func TestRelayJobStartRouteReturnsAFailedLaterRead(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeAccountingStore()
+	for gen, routeID := range map[int]string{1: "route-a", 2: "route-b"} {
+		job := seedRelayJobGeneration(t, fake, gen)
+		snap, err := relay.ParseJobSnapshot(*job.Params)
+		require.NoError(t, err)
+		snap.RouteID = routeID
+		params, err := sonic.MarshalString(snap)
+		require.NoError(t, err)
+		job.Params = &params
+	}
+	store := &startRouteStore{fakeAccountingStore: fake}
+	routeID, err := RelayJobStartRoute(ctx, store, "textract", "", "j-1")
+	require.NoError(t, err)
+	assert.Equal(t, "route-b", routeID, "the newest generation decides")
+
+	store.failID, _ = RelayJobRowID("textract", "", "j-1", 2)
+	_, err = RelayJobStartRoute(ctx, store, "textract", "", "j-1")
+	assert.Error(t, err, "a failed read of generation 2 must not fall back to generation 1's route")
+}
+
+// seedRelayJobGenerations records generations 1..n of upstream id j-1, every one but the newest
+// already charged, each started by routeOf(gen), and returns the newest.
+func seedRelayJobGenerations(t *testing.T, store *fakeAccountingStore, n int, routeOf func(gen int) string) *cstables.TableProviderJob {
+	t.Helper()
+	var job *cstables.TableProviderJob
+	for gen := 1; gen <= n; gen++ {
+		job = seedRelayJobGeneration(t, store, gen)
+		if routeOf != nil {
+			snap, err := relay.ParseJobSnapshot(*job.Params)
+			require.NoError(t, err)
+			snap.RouteID = routeOf(gen)
+			params, err := sonic.MarshalString(snap)
+			require.NoError(t, err)
+			job.Params = &params
+		}
+		if gen < n {
+			job.AccountingStatus = cstables.ProviderJobAccountingStatusAccounted
+		}
+	}
+	return job
+}
+
+// An id reused more than 64 times is still authorised by the route that started its newest job, so
+// a key granted only an older job's route cannot read a newer job's results.
+func TestRelayJobStartRouteReadsTheNewestJobPastSixtyFourGenerations(t *testing.T) {
+	store := newFakeAccountingStore()
+	seedRelayJobGenerations(t, store, 65, func(gen int) string {
+		if gen == 65 {
+			return "route-b"
+		}
+		return "route-a"
+	})
+	routeID, err := RelayJobStartRoute(context.Background(), store, "textract", "", "j-1")
+	require.NoError(t, err)
+	assert.Equal(t, "route-b", routeID)
+}
+
+// countingJobStore counts row reads, to bound how many a lookup takes.
+type countingJobStore struct {
+	*fakeAccountingStore
+	reads int
+}
+
+// GetProviderJob counts the read and answers from the fake store.
+func (s *countingJobStore) GetProviderJob(ctx context.Context, jobID string) (*cstables.TableProviderJob, error) {
+	s.reads++
+	return s.fakeAccountingStore.GetProviderJob(ctx, jobID)
+}
+
+// NewestRelayJob finds the newest generation for any count in about 2*log2(n) reads, with no cap.
+func TestNewestRelayJobFindsAnyGenerationInLogarithmicReads(t *testing.T) {
+	for _, n := range []int{0, 1, 2, 3, 7, 8, 9, 63, 64, 65, 300} {
+		fake := newFakeAccountingStore()
+		var want *cstables.TableProviderJob
+		if n > 0 {
+			want = seedRelayJobGenerations(t, fake, n, nil)
+		}
+		store := &countingJobStore{fakeAccountingStore: fake}
+		gen, job, err := NewestRelayJob(context.Background(), store, "textract", "", "j-1")
+		require.NoError(t, err, "n=%d", n)
+		assert.Equal(t, n, gen)
+		if want == nil {
+			assert.Nil(t, job)
+		} else {
+			require.NotNil(t, job, "n=%d", n)
+			assert.Equal(t, want.ID, job.ID)
+		}
+		assert.LessOrEqual(t, store.reads, 2*bits.Len(uint(n))+1, "n=%d", n)
+	}
+}
+
+// A caller's status check settles the open job however many times its id was reused before.
+func TestRelayStatusCheckSettlesAGenerationPastSixtyFour(t *testing.T) {
+	store := newFakeAccountingStore()
+	newest := seedRelayJobGenerations(t, store, 70, nil)
+	out, err := AccountRelayJob(context.Background(), store, newFakeEndpointLogs(), &fakeEndpointReporter{}, donePoller(1), statusCheck(200, `{"status":"SUCCEEDED","pages":1}`))
+	require.NoError(t, err)
+	require.NotNil(t, out, "generation 70 is the open job")
+	assert.Equal(t, newest.ID, out.JobID)
+	assert.Equal(t, cstables.ProviderJobAccountingStatusAccounted, store.jobs[newest.ID].AccountingStatus)
 }
