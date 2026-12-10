@@ -27,9 +27,11 @@ import (
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 )
 
-// ModelRouterTargetsRequest is the body that replaces a router's targets.
+// ModelRouterTargetsRequest is the body that replaces a router's targets, each
+// with its own fallback chain.
 type ModelRouterTargetsRequest struct {
 	Targets []configstoreTables.TableModelRouterTarget `json:"targets"`
 }
@@ -135,17 +137,44 @@ func sendModelRouterLoadError(ctx *fasthttp.RequestCtx, id string, err error) {
 }
 
 // decodeModelRouter reads a router body strictly, like the complexity config
-// endpoint, so a misspelled setting is reported instead of dropped. Targets in
-// the body are ignored: a router's targets are replaced on their own endpoint,
-// so saving its config never changes which model a tier gets. Routing is kept
-// for the caller: create applies it, update ignores it.
+// endpoint, so a misspelled setting is reported instead of dropped. Targets
+// and routing are kept for the caller: create saves them with the router, as
+// creating a routing rule saved its targets, and update ignores them, so
+// saving a router's config never changes where its requests go.
 func decodeModelRouter(ctx *fasthttp.RequestCtx) (*configstore.ModelRouter, bool) {
 	var payload configstore.ModelRouter
 	if !decodeStrictJSON(ctx, &payload) {
 		return nil, false
 	}
-	payload.Targets = nil
 	return &payload, true
+}
+
+// routingSaysEnabled reports whether a router body's routing names enabled.
+// A conditional router is on unless its routing says otherwise, as a routing
+// rule was, and a decoded routing cannot tell false from left out.
+func routingSaysEnabled(body []byte) bool {
+	var sent struct {
+		Routing struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"routing"`
+	}
+	_ = json.Unmarshal(body, &sent)
+	return sent.Routing.Enabled != nil
+}
+
+// validateModelRouterTargetsBody checks what the API takes of a router's
+// targets, whatever the router's mode: a key is named by its id, and every
+// fallback names a known provider.
+func validateModelRouterTargetsBody(targets []configstoreTables.TableModelRouterTarget) error {
+	for i, t := range targets {
+		if t.ProviderKeyName != nil && strings.TrimSpace(*t.ProviderKeyName) != "" {
+			return fmt.Errorf("targets[%d]: provider_key_name is a config.json-only field; send key_id over the API", i)
+		}
+		if err := validateRoutingFallbacks(t.ParsedFallbacks); err != nil {
+			return fmt.Errorf("targets[%d]: %s", i, err.Error())
+		}
+	}
+	return nil
 }
 
 // decodeStrictJSON decodes the body into payload, refusing unknown fields and
@@ -274,11 +303,15 @@ func (h *RoutingHandler) getModelRouter(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, router)
 }
 
-// createModelRouter stores and serves a new router. An omitted id is
-// generated, and an omitted mode makes a classifier router. A body without
-// routing creates the router off, global, and after every other global
-// router, and routing without a priority puts it after every router in its
-// scope. A name another router in the same scope has is refused.
+// createModelRouter stores and serves a new router, with the targets its body
+// carries, each with its own fallbacks, as creating a routing rule took them.
+// An omitted id is generated, and an omitted mode makes a
+// classifier router. A body without routing creates the router global and
+// after every other global router, and routing without a priority puts it
+// after every router in its scope. A conditional router is on unless its
+// routing says enabled is false, as a routing rule was; a classifier router is
+// off unless its routing turns it on. A name another router in the same scope
+// has is refused.
 func (h *RoutingHandler) createModelRouter(ctx *fasthttp.RequestCtx) {
 	router, ok := decodeModelRouter(ctx)
 	if !ok {
@@ -292,6 +325,9 @@ func (h *RoutingHandler) createModelRouter(ctx *fasthttp.RequestCtx) {
 	}
 	if router.Routing != nil {
 		router.Routing.PriorityUnset = !routingSendsPriority(ctx.PostBody())
+		if router.Mode == configstoreTables.ModelRouterModeConditional && !routingSaysEnabled(ctx.PostBody()) {
+			router.Routing.Enabled = true
+		}
 		if !h.prepareModelRouterRouting(ctx, router.Routing, true) {
 			return
 		}
@@ -299,8 +335,28 @@ func (h *RoutingHandler) createModelRouter(ctx *fasthttp.RequestCtx) {
 	if !h.modelRouterNameFree(ctx, router.ID, router.Name, router.Routing) {
 		return
 	}
-	if err := h.configStore.CreateModelRouter(ctx, router); err != nil {
+	targets := router.Targets
+	err := validateModelRouterTargetsBody(targets)
+	if err == nil {
+		err = configstore.ValidateModelRouterTargets(router.Mode, targets)
+	}
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	// The router and its targets are saved together or not at all.
+	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		if err := h.configStore.CreateModelRouter(ctx, router, tx); err != nil {
+			return err
+		}
+		if targets == nil {
+			return nil
+		}
+		return h.configStore.SetModelRouterTargets(ctx, router.ID, targets, tx)
+	}); err != nil {
 		switch {
+		case errors.Is(err, configstore.ErrInvalidModelRouterTargets):
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		case errors.Is(err, configstore.ErrModelRouterPriorityTaken):
 			SendError(ctx, fasthttp.StatusConflict, fmt.Sprintf("%v; use a different priority", err))
 		case errors.Is(err, configstore.ErrAlreadyExists):
@@ -362,7 +418,7 @@ func (h *RoutingHandler) updateModelRouter(ctx *fasthttp.RequestCtx) {
 		router.Mode = before.Mode
 	}
 	router.ID = id
-	router.Routing = nil
+	router.Targets, router.Routing = nil, nil
 	if sentConfig {
 		if !h.prepareModelRouter(ctx, router) {
 			return
@@ -586,7 +642,8 @@ func (h *RoutingHandler) retryModelRouterWarmup(ctx *fasthttp.RequestCtx) {
 	SendJSONWithStatus(ctx, complexityStatusResponse{SemanticStatusInfo: status}, fasthttp.StatusAccepted)
 }
 
-// setModelRouterTargets replaces the model each tier of a router gets.
+// setModelRouterTargets replaces the model each tier of a router gets, or a
+// conditional router's targets, each with its own fallbacks.
 func (h *RoutingHandler) setModelRouterTargets(ctx *fasthttp.RequestCtx) {
 	id := pathID(ctx, "router_id")
 	// Decoded strictly, as the router's other writes are, and targets must be
@@ -601,15 +658,9 @@ func (h *RoutingHandler) setModelRouterTargets(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	targets := req.Targets
-	for i, t := range targets {
-		if t.ProviderKeyName != nil && strings.TrimSpace(*t.ProviderKeyName) != "" {
-			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("targets[%d]: provider_key_name is a config.json-only field; send key_id over the API", i))
-			return
-		}
-		if err := validateRoutingFallbacks(t.ParsedFallbacks); err != nil {
-			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("targets[%d]: %s", i, err.Error()))
-			return
-		}
+	if err := validateModelRouterTargetsBody(targets); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
 	}
 	// Targets this version cannot read make the router unreadable; replacing
 	// them repairs it, as saving or resetting its config does, so that read

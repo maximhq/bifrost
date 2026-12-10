@@ -218,14 +218,16 @@ func checkModelRouterPriorityError(routing ModelRouterRouting) error {
 }
 
 // defaultModelRouterRouting is the routing a router gets when it is created
-// without any: off, global, and after every other global router, so turning
-// it on never puts it ahead of a router already serving.
-func defaultModelRouterRouting(ctx context.Context, txDB *gorm.DB) (ModelRouterRouting, error) {
+// without any: global, and after every other global router, so it is never
+// put ahead of a router already serving. A conditional router is on, as a
+// routing rule that did not say otherwise was; a classifier router is off
+// until it is turned on, since it would classify every request in its scope.
+func defaultModelRouterRouting(ctx context.Context, txDB *gorm.DB, mode string) (ModelRouterRouting, error) {
 	priority, err := nextModelRouterPriority(ctx, txDB, "global", nil)
 	if err != nil {
 		return ModelRouterRouting{}, err
 	}
-	return ModelRouterRouting{Scope: "global", Priority: priority}, nil
+	return ModelRouterRouting{Enabled: tables.NormalizeModelRouterMode(mode) == tables.ModelRouterModeConditional, Scope: "global", Priority: priority}, nil
 }
 
 // nextModelRouterPriority is the priority after every router in a scope: one past the largest,

@@ -405,6 +405,11 @@ func TestValidateModelRouterTargetsConditional(t *testing.T) {
 		"keeping the model":   {testModelRouterTarget("", "", "", "", 1)},
 		"a padded blank tier": {testModelRouterTarget("  ", "openai", "gpt-4o", "", 1)},
 		"no targets":          nil,
+		"a target with its own fallbacks": {func() tables.TableModelRouterTarget {
+			target := testModelRouterTarget("", "openai", "gpt-4o", "", 1)
+			target.ParsedFallbacks = []tables.RoutingFallback{{Fallback: schemas.Fallback{Provider: "anthropic", Model: "claude-sonnet"}}}
+			return target
+		}()},
 	}
 	for name, targets := range valid {
 		t.Run(name, func(t *testing.T) {
@@ -577,6 +582,27 @@ func TestModelRouterTargetFallbacksRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, listed, 1)
 	check(t, listed[0].Targets)
+
+	t.Run("a conditional router's targets each keep their own", func(t *testing.T) {
+		router := testModelRouter("fast-lane", "Fast lane")
+		router.Mode = tables.ModelRouterModeConditional
+		require.NoError(t, store.CreateModelRouter(ctx, router))
+		primary := testModelRouterTarget("", "openai", "gpt-4o", "", 0.7)
+		primary.ParsedFallbacks = []tables.RoutingFallback{{Fallback: unpinned}, {Fallback: pinned}}
+		secondary := testModelRouterTarget("", "anthropic", "claude-sonnet", "", 0.3)
+		secondary.ParsedFallbacks = []tables.RoutingFallback{{Fallback: unpinned}}
+		require.NoError(t, store.SetModelRouterTargets(ctx, "fast-lane", []tables.TableModelRouterTarget{primary, secondary}))
+
+		got, err := store.GetModelRouter(ctx, "fast-lane")
+		require.NoError(t, err)
+		chains := map[string][]schemas.Fallback{}
+		for _, target := range got.Targets {
+			for _, fallback := range target.ParsedFallbacks {
+				chains[*target.Provider] = append(chains[*target.Provider], fallback.Resolved())
+			}
+		}
+		assert.Equal(t, map[string][]schemas.Fallback{"openai": {unpinned, pinned}, "anthropic": {unpinned}}, chains)
+	})
 }
 
 // TestModelRouterResetAndEditKeepTargets pins that the two config writes that
