@@ -55,44 +55,62 @@ func (c InstructionCaps) orDefaults() InstructionCaps {
 // payload cannot contain — see sanitizeInstructionBody — is a boundary only this function can draw.
 func AggregateServerInstructions(parts []schemas.MCPServerInstructions, caps InstructionCaps) string {
 	caps = caps.orDefaults()
-	// whole[i] is each block cut only to its server's own cap, and wholeLen[i] what parts[i:] take
-	// as such blocks with the separators between them. While that fits what is left, every
-	// remaining block is written whole and no room is held back for a notice.
+	// whole[i] is each block cut only to its server's own cap, built on first use: the lookahead
+	// below reads ahead only until the budget runs out, so a long list over the total builds no
+	// block it could never write.
 	whole := make([]string, len(parts))
-	wholeLen := make([]int, len(parts)+1)
-	for i := len(parts) - 1; i >= 0; i-- {
-		text, omitted := truncateInstructions(sanitizeInstructionBody(parts[i].Instructions), perClientLimit(parts[i], caps))
-		whole[i] = instructionBlock(parts[i].ClientName, text, omitted)
-		wholeLen[i] = wholeLen[i+1] + len(whole[i])
-		if i < len(parts)-1 {
-			wholeLen[i] += 2 // the "\n\n" before the next block
+	built := 0
+	wholeBlock := func(i int) string {
+		for ; built <= i; built++ {
+			text, omitted := truncateInstructions(sanitizeInstructionBody(parts[built].Instructions), perClientLimit(parts[built], caps))
+			whole[built] = instructionBlock(parts[built].ClientName, text, omitted)
 		}
+		return whole[i]
+	}
+	// restFits reports whether parts[i:] fit room as whole blocks with the separators between them.
+	restFits := func(i, room int) bool {
+		for j := i; j < len(parts); j++ {
+			if j > i {
+				room -= 2 // the "\n\n" before the next block
+			}
+			if room -= len(wholeBlock(j)); room < 0 {
+				return false
+			}
+		}
+		return true
 	}
 
 	var b strings.Builder
 	remaining := caps.Total
 	written := 0
+	allFit := false // once the rest fits whole, every later block is written as is
 
 	for i, part := range parts {
 		separator := 0
 		if written > 0 {
 			separator = 2 // the "\n\n" between blocks
 		}
-		block := whole[i]
+		block := wholeBlock(i)
 		limit := perClientLimit(part, caps)
 		reserve := 0
-		if separator+wholeLen[i] > remaining {
-			body := sanitizeInstructionBody(part.Instructions)
+		if !allFit && restFits(i, remaining-separator) {
+			allFit = true
+		}
+		if !allFit {
 			// Keep room for the notice that names the servers after this one should they not fit,
 			// so the notice stays inside the total instead of pushing the aggregate past it.
 			if rest := len(parts) - i - 1; rest > 0 {
 				reserve = len(omittedServersNotice(rest))
 			}
-			if avail := remaining - separator - reserve - blockOverhead(part.ClientName, len(body)); avail < limit {
-				limit = avail
+			// Cut this block only when it does not fit whole next to that notice.
+			if separator+len(block)+reserve > remaining {
+				body := sanitizeInstructionBody(part.Instructions)
+				if avail := remaining - separator - reserve - blockOverhead(part.ClientName, len(body)); avail < limit {
+					limit = avail
+				}
+				text, omitted := truncateInstructions(body, max(limit, 0))
+				block = instructionBlock(part.ClientName, text, omitted)
 			}
-			text, omitted := truncateInstructions(body, max(limit, 0))
-			block = instructionBlock(part.ClientName, text, omitted)
 		}
 		if limit <= 0 || separator+len(block)+reserve > remaining {
 			// Out of budget: name what was dropped rather than trailing off silently, so a

@@ -588,6 +588,46 @@ func TestExecuteAgentForResponsesRequest_AnswersCallsThatPointAtCodeMode(t *test
 	}
 }
 
+// A turn that mixes a guided call with a call to the caller's own namespaced function is handed
+// back with the caller's call as the model made it: its namespace survives the synthesized output.
+func TestExecuteAgentForResponsesRequest_GuidedCallKeepsTheCallersNamespace(t *testing.T) {
+	functionCall := func(id, name string, namespace *string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr(id), Name: schemas.Ptr(name), Namespace: namespace, Arguments: schemas.Ptr(`{}`),
+			},
+		}
+	}
+	turn := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{
+		functionCall("call_email", "send_email", schemas.Ptr("search")),
+		functionCall("call_tavily", "tavily", nil),
+	}}
+	req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4", Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
+		Type: schemas.ResponsesToolTypeNamespace, Name: schemas.Ptr("search"),
+		ResponsesToolNamespace: &schemas.ResponsesToolNamespace{Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("send_email")}}},
+	}}}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	executor := &AgentModeExecutor{logger: &MockLogger{}}
+	result, err := executor.ExecuteAgentForResponsesRequest(ctx, 10, req, turn, nil, nil, nil, &codeModeAgentClients{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var handedBack *schemas.ResponsesToolMessage
+	for _, item := range result.Output {
+		if item.ResponsesToolMessage != nil && item.ResponsesToolMessage.CallID != nil && *item.ResponsesToolMessage.CallID == "call_email" {
+			handedBack = item.ResponsesToolMessage
+		}
+	}
+	if handedBack == nil {
+		t.Fatalf("the caller's send_email call is not handed back: %+v", result.Output)
+	}
+	if handedBack.Namespace == nil || *handedBack.Namespace != "search" {
+		t.Errorf("send_email lost its namespace: %v", handedBack.Namespace)
+	}
+}
+
 func TestHasToolCallsForResponsesResponse(t *testing.T) {
 	// Test nil response
 	if hasToolCallsForResponsesResponse(nil) {

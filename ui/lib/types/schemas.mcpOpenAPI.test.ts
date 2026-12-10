@@ -127,6 +127,13 @@ describe("mcpClientUpdateSchema description", () => {
 		expect(normalizeMCPClientDescription(description)).toBe(stored);
 		expect(mcpClientDescriptionIssue(description)).toBeNull();
 	});
+	// A long run of whitespace inside the text is scanned once, not retried from every position.
+	it("trims around a long internal run of whitespace in linear time", () => {
+		const description = "a" + " ".repeat(100_000) + "b";
+		const start = performance.now();
+		expect(normalizeMCPClientDescription(" " + description + " ")).toBe(description);
+		expect(performance.now() - start).toBeLessThan(200);
+	});
 	it("keeps an explicit clear", () => {
 		expect(mcpClientUpdateSchema.parse({ name: "grafana", description: "" }).description).toBe("");
 		expect(mcpClientDescriptionIssue("")).toBeNull();
