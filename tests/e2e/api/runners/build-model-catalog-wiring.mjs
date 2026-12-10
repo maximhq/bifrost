@@ -618,6 +618,8 @@ function vllmServedNamesScenario() {
   assertNames("sibling-keys-in-inventory", ["v1", "models"], "data", siblingAliases);
   route("route-shared-alias-on-key-a", sharedAlias, resolvedKey("k1", "alias-a"), "k1");
   route("route-shared-alias-on-key-b", sharedAlias, resolvedKey("k2", "alias-b"), "k2");
+  route("reject-sibling-served-name-from-key-a", "wrong-key-a", unresolved);
+  route("reject-sibling-served-name-from-key-b", "wrong-key-b", unresolved);
   return {
     name: "vLLM configured served model names (#10831)",
     description: "The local upstream lists alias-a and alias-b. Filtered discovery follows the configured model_name and alias allow/block lists after key updates. Unfiltered discovery exposes both upstream names. Two sibling keys each resolve the shared alias to their own served name.",
