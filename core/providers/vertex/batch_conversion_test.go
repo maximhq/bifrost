@@ -559,6 +559,7 @@ func TestVertexBatchGCSAudioURLForwardedAsFileURI(t *testing.T) {
 		require.Nil(t, bifrostErr)
 		require.Len(t, resolved, 1)
 		assert.Equal(t, audioBody(gcsURI), original, "the caller's batch body must not be modified")
+		assert.Equal(t, audioBody(gcsURI), requests[0].Body, "the caller's batch items must not be modified")
 
 		data, err := vertexConvertRequestsToJSONL(ctx, resolved, "gemini-2.5-flash")
 		require.NoError(t, err)
@@ -591,6 +592,45 @@ func TestVertexBatchGCSAudioURLForwardedAsFileURI(t *testing.T) {
 		resolved, bifrostErr := resolveVertexBatchAudio(ctx, requests, "claude-sonnet-4-5")
 		require.Nil(t, bifrostErr)
 		assert.Equal(t, requests, resolved)
+	})
+
+	t.Run("items with nothing to resolve keep the caller's slice", func(t *testing.T) {
+		inlineAudio := map[string]interface{}{
+			"messages": []interface{}{
+				map[string]interface{}{
+					"role": "user",
+					"content": []interface{}{
+						map[string]interface{}{
+							"type":        "input_audio",
+							"input_audio": map[string]interface{}{"data": "AAAA", "format": "wav"},
+						},
+					},
+				},
+			},
+		}
+		requests := []schemas.BatchRequestItem{
+			{CustomID: "text-1", Body: textOnlyBatchBody()},
+			{CustomID: "inline-audio-1", Params: inlineAudio},
+		}
+		resolved, bifrostErr := resolveVertexBatchAudio(ctx, requests, "gemini-2.5-flash")
+		require.Nil(t, bifrostErr)
+		require.Len(t, resolved, len(requests))
+		assert.Same(t, &requests[0], &resolved[0], "no item changed, so the slice must not be copied")
+	})
+
+	t.Run("a changed item copies the slice and leaves the caller's intact", func(t *testing.T) {
+		text := textOnlyBatchBody()
+		requests := []schemas.BatchRequestItem{
+			{CustomID: "text-1", Body: text},
+			{CustomID: "audio-1", Body: audioBody(gcsURI)},
+		}
+		resolved, bifrostErr := resolveVertexBatchAudio(ctx, requests, "gemini-2.5-flash")
+		require.Nil(t, bifrostErr)
+		require.Len(t, resolved, len(requests))
+		assert.NotSame(t, &requests[0], &resolved[0])
+		assert.Equal(t, textOnlyBatchBody(), resolved[0].Body)
+		assert.Equal(t, audioBody(gcsURI), requests[1].Body, "the caller's batch items must not be modified")
+		assert.NotEqual(t, requests[1].Body, resolved[1].Body)
 	})
 }
 

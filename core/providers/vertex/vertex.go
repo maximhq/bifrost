@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -748,13 +749,15 @@ func forwardGCSAudioBatchBody(body map[string]interface{}, isAnthropicFamily boo
 // gs:// input_audio is forwarded as a file reference first, then any remaining
 // http(s) audio URLs are fetched under one budget shared by the whole batch.
 // Claude-on-Vertex instances do not carry input_audio, so their items pass through.
+// requests is never modified: the slice is copied on the first item that changes, and
+// returned as is when none does.
 func resolveVertexBatchAudio(ctx *schemas.BifrostContext, requests []schemas.BatchRequestItem, model string) ([]schemas.BatchRequestItem, *schemas.BifrostError) {
-	resolved := append([]schemas.BatchRequestItem(nil), requests...)
 	if schemas.IsAnthropicModelFamily(ctx, model) {
-		return resolved, nil
+		return requests, nil
 	}
+	var resolved []schemas.BatchRequestItem
 	audioBudget := gemini.NewAudioURLBudget()
-	for i, item := range resolved {
+	for i, item := range requests {
 		body := item.Body
 		if body == nil {
 			body = item.Params
@@ -767,9 +770,24 @@ func resolveVertexBatchAudio(ctx *schemas.BifrostContext, requests []schemas.Bat
 		if err != nil {
 			return nil, gemini.BatchAudioURLError(i, item.CustomID, err)
 		}
+		if sameBatchBody(resolvedBody, body) {
+			continue
+		}
+		if resolved == nil {
+			resolved = slices.Clone(requests)
+		}
 		resolved[i].Body = resolvedBody
 	}
+	if resolved == nil {
+		return requests, nil
+	}
 	return resolved, nil
+}
+
+// sameBatchBody reports whether a and b are the same map. Both audio passes return
+// their input map itself when nothing in it changed, and a new map otherwise.
+func sameBatchBody(a, b map[string]interface{}) bool {
+	return reflect.ValueOf(a).UnsafePointer() == reflect.ValueOf(b).UnsafePointer()
 }
 
 func chatInputForwardsGCSAudio(input []schemas.ChatMessage, isAnthropicFamily bool) bool {
