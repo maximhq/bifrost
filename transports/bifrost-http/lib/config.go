@@ -2927,7 +2927,10 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 // because tool specs resolve their clients by name and a declaration attaches to the virtual
 // keys it names through an assignment row with a foreign key to the key row.
 func loadVirtualMCPsConfig(ctx context.Context, config *Config, configData *ConfigData) {
-	if configData.MCP == nil {
+	// Without a config store there is nowhere to reconcile to, and the remembered
+	// declarations would never be read: the reader that replays them also returns
+	// early on a nil store.
+	if configData.MCP == nil || config.ConfigStore == nil {
 		return
 	}
 	// forceFileSync makes config.json authoritative for the virtual_mcps subsection.
