@@ -645,7 +645,7 @@ By default each log table writes these tags. A tag whose field is empty on a row
 
 | Table | Default tags |
 |---|---|
-| `logs` | `provider`, `model`, `status`, `object_type`, `virtual_key_id`, `selected_key_id`, `routing_rule_id`, `stream`, `has_error`, `date` |
+| `logs` | `provider`, `model`, `status`, `object_type`, `virtual_key_id`, `selected_key_id`, `model_router_id`, `stream`, `has_error`, `date` |
 | `mcp_logs` | `tool_name`, `server_label`, `status`, `virtual_key_id`, `has_error`, `date` |
 | `agent_logs` | `agent_name`, `operation`, `record_kind`, `status`, `virtual_key_id`, `has_error`, `date` |
 | `relay_logs` | `relay_name`, `kind`, `status`, `virtual_key_id`, `has_error`, `date` |
@@ -680,7 +680,7 @@ Fields each table can use:
 
 | Table | Fields |
 |---|---|
-| `logs` | `provider`, `model`, `status`, `object_type`, `virtual_key_id`, `virtual_key_name`, `selected_key_id`, `selected_key_name`, `routing_rule_id`, `routing_rule_name`, `alias`, `app`, `stream`, `has_error`, `date`, `team_id`, `team_name`, `customer_id`, `customer_name` |
+| `logs` | `provider`, `model`, `status`, `object_type`, `virtual_key_id`, `virtual_key_name`, `selected_key_id`, `selected_key_name`, `routing_rule_id`, `routing_rule_name`, `model_router_id`, `model_router_name`, `alias`, `app`, `stream`, `has_error`, `date`, `team_id`, `team_name`, `customer_id`, `customer_name` |
 | `mcp_logs` | `tool_name`, `server_label`, `status`, `virtual_key_id`, `virtual_key_name`, `app`, `has_error`, `date`, `team_id`, `team_name`, `customer_id`, `customer_name` |
 | `agent_logs` | `agent_name`, `operation`, `record_kind`, `status`, `virtual_key_id`, `virtual_key_name`, `has_error`, `date`, `team_id`, `team_name`, `customer_id`, `customer_name` |
 | `relay_logs` | `relay_name`, `kind`, `status`, `method`, `model`, `app`, `virtual_key_id`, `virtual_key_name`, `has_error`, `date`, `team_id`, `team_name`, `customer_id`, `customer_name` |
