@@ -67,6 +67,14 @@ type RelayLogRetentionManager interface {
 	DeleteRelayLogsBatch(ctx context.Context, cutoff time.Time, batchSize int) (deletedCount int64, err error)
 }
 
+// TraceRetentionManager is implemented by stores that hold trace rows. Trace rows expire on their
+// own expires_at column, because trace retention is set per project, so the pass's cutoff does not
+// apply to them.
+type TraceRetentionManager interface {
+	MarkOverdueTraces(ctx context.Context, now time.Time, batchSize int) error
+	DeleteExpiredTraceRowsBatch(ctx context.Context, now time.Time, batchSize int) (deletedCount int64, err error)
+}
+
 // WarpTopicRetentionManager is implemented by stores that keep Warp's topic
 // rows. Optional for the same reason MCPToolLogRetentionManager is. Both tables
 // hold rows about individual logs, and expire on the log's own created time so
@@ -252,6 +260,20 @@ func (c *LogsCleaner) cleanupOldLogs(ctx context.Context) {
 	}
 	if endpoints, ok := c.manager.(RelayLogRetentionManager); ok {
 		rest = append(rest, expiringTable{"relay logs", endpoints.DeleteRelayLogsBatch})
+	}
+	if traces, ok := c.manager.(TraceRetentionManager); ok {
+		// The overdue traces are queued once, before the first batch: see MarkOverdueTraces.
+		marked := false
+		rest = append(rest, expiringTable{"trace rows", func(ctx context.Context, _ time.Time, batchSize int) (int64, error) {
+			now := time.Now().UTC()
+			if !marked {
+				if err := traces.MarkOverdueTraces(ctx, now, batchSize); err != nil {
+					return 0, err
+				}
+				marked = true
+			}
+			return traces.DeleteExpiredTraceRowsBatch(ctx, now, batchSize)
+		}})
 	}
 	if hasTopics {
 		rest = append(rest,
