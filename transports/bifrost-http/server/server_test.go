@@ -2433,7 +2433,7 @@ func TestReloadClientConfigFromConfigStore_AppliesSendBackCost(t *testing.T) {
 	t.Cleanup(func() { logger = prevLogger })
 
 	store := &clientConfigOnlyStore{}
-	cfg := &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	cfg := &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
 		Account: lib.NewBaseAccount(cfg),
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),

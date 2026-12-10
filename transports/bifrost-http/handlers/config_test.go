@@ -543,7 +543,7 @@ func TestUpdateConfig_EnforceVKObjectOwnershipPresence(t *testing.T) {
 func TestUpdateConfig_SendBackCostPresence(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
-	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
 	cfg.ClientConfig.SendBackCost = true
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
 	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
