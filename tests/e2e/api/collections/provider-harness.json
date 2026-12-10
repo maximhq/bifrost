@@ -391314,18 +391314,18 @@
       ]
     },
     {
-      "name": "418. OpenAI-compatible model routes keep pricing metadata (openai model metadata) (#10770)",
+      "name": "456. OpenAI-compatible model routes keep pricing metadata (openai model metadata) (#10770)",
       "description": "GET /openai/v1/models and /openai/v1/models/{model} converted each model to the OpenAI shape with only id, object, created, owned_by and context_window, so the per-token pricing Bifrost holds for a model (published by an OpenAI-compatible upstream or filled from the model catalog) never reached OpenAI SDK clients. The OpenAI model shape now carries pricing, architecture and supported_parameters; each case asserts the 200 and a decimal pricing.prompt rate on openai/gpt-4o-mini.",
       "item": [
         {
-          "name": "418.1 openai/gpt-4o-mini via /openai/v1/models carries pricing (openai model metadata) - #10770",
+          "name": "456.1 openai/gpt-4o-mini via /openai/v1/models carries pricing (openai model metadata) - #10770",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test(\"418.1 openai/gpt-4o-mini via /openai/v1/models carries pricing (openai model metadata) - #10770 succeeds\", function () {",
+                  "pm.test(\"456.1 openai/gpt-4o-mini via /openai/v1/models carries pricing (openai model metadata) - #10770 succeeds\", function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "if (pm.response.code !== 200) { return; }",
@@ -391367,14 +391367,14 @@
           }
         },
         {
-          "name": "418.2 openai/gpt-4o-mini via /openai/v1/models/{model} retrieve carries pricing (openai model metadata) - #10770",
+          "name": "456.2 openai/gpt-4o-mini via /openai/v1/models/{model} retrieve carries pricing (openai model metadata) - #10770",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test(\"418.2 openai/gpt-4o-mini via /openai/v1/models/{model} retrieve carries pricing (openai model metadata) - #10770 succeeds\", function () {",
+                  "pm.test(\"456.2 openai/gpt-4o-mini via /openai/v1/models/{model} retrieve carries pricing (openai model metadata) - #10770 succeeds\", function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "if (pm.response.code !== 200) { return; }",
