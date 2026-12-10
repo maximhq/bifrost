@@ -391314,11 +391314,11 @@
       ]
     },
     {
-      "name": "418. xAI speech through /v1/tts and transcription through /v1/stt (xai audio) (PR #10265)",
-      "description": "xAI serves text to speech on POST /v1/tts (JSON body with text, language, voice_id and output_format.codec; raw audio back, no model field) and speech to text on POST /v1/stt (OpenAI-shaped multipart with the file field last; JSON back with text, language, duration and words named text). Before this change both operations returned UnsupportedOperationError for xai. The speech cases assert MP3 bytes on the native and OpenAI drop-in routes; the transcription cases send tests/e2e/api/fixtures/sample.mp3 (\"Hello, this is a sample test.\") and assert the transcript and duration usage in seconds. /v1/stt answers JSON only, so response_format text, srt and vtt are refused with a 400 before the request leaves the gateway: the shared OpenAI transcription handler would otherwise copy the JSON body verbatim into the transcript. Streaming speech and transcription stay unsupported (xAI offers them over WebSocket only). Case 418.6 asks for xAI's mulaw codec, which has no container: Bifrost serves it as application/octet-stream named speech.ulaw, not as audio/mpeg speech.mp3.",
+      "name": "458. xAI speech through /v1/tts and transcription through /v1/stt (xai audio) (PR #10265)",
+      "description": "xAI serves text to speech on POST /v1/tts (JSON body with text, language, voice_id and output_format.codec; raw audio back, no model field) and speech to text on POST /v1/stt (OpenAI-shaped multipart with the file field last; JSON back with text, language, duration and words named text). Before this change both operations returned UnsupportedOperationError for xai. The speech cases assert MP3 bytes on the native and OpenAI drop-in routes; the transcription cases send tests/e2e/api/fixtures/sample.mp3 (\"Hello, this is a sample test.\") and assert the transcript and duration usage in seconds. /v1/stt answers JSON only, so response_format text, srt and vtt are refused with a 400 before the request leaves the gateway: the shared OpenAI transcription handler would otherwise copy the JSON body verbatim into the transcript. Streaming speech and transcription stay unsupported (xAI offers them over WebSocket only). Case 458.6 asks for xAI's mulaw codec, which has no container: Bifrost serves it as application/octet-stream named speech.ulaw, not as audio/mpeg speech.mp3.",
       "item": [
         {
-          "name": "418.1 xai/grok-tts native /v1/audio/speech returns mp3 audio from /v1/tts (xai audio) - #10265",
+          "name": "458.1 xai/grok-tts native /v1/audio/speech returns mp3 audio from /v1/tts (xai audio) - #10265",
           "event": [
             {
               "listen": "test",
@@ -391365,7 +391365,7 @@
           }
         },
         {
-          "name": "418.2 xai/grok-tts OpenAI drop-in /openai/v1/audio/speech returns mp3 audio from /v1/tts (xai audio) - #10265",
+          "name": "458.2 xai/grok-tts OpenAI drop-in /openai/v1/audio/speech returns mp3 audio from /v1/tts (xai audio) - #10265",
           "event": [
             {
               "listen": "test",
@@ -391413,7 +391413,7 @@
           }
         },
         {
-          "name": "418.3 xai/grok-voice-transcribe-2.0 native /v1/audio/transcriptions returns the transcript with duration usage (xai audio) - #10265",
+          "name": "458.3 xai/grok-voice-transcribe-2.0 native /v1/audio/transcriptions returns the transcript with duration usage (xai audio) - #10265",
           "event": [
             {
               "listen": "test",
@@ -391466,7 +391466,7 @@
           }
         },
         {
-          "name": "418.4 xai/grok-voice-transcribe-2.0 OpenAI drop-in /openai/v1/audio/transcriptions returns the transcript (xai audio) - #10265",
+          "name": "458.4 xai/grok-voice-transcribe-2.0 OpenAI drop-in /openai/v1/audio/transcriptions returns the transcript (xai audio) - #10265",
           "event": [
             {
               "listen": "test",
@@ -391517,7 +391517,7 @@
           }
         },
         {
-          "name": "[EXPECT-400] 418.5 xai/grok-voice-transcribe-2.0 native /v1/audio/transcriptions response_format text is refused before reaching xAI (xai audio) - #10265",
+          "name": "[EXPECT-400] 458.5 xai/grok-voice-transcribe-2.0 native /v1/audio/transcriptions response_format text is refused before reaching xAI (xai audio) - #10265",
           "event": [
             {
               "listen": "test",
@@ -391570,7 +391570,7 @@
           }
         },
         {
-          "name": "418.6 xai/grok-tts native /v1/audio/speech mulaw returns headerless audio as speech.ulaw (xai audio) - #10265",
+          "name": "458.6 xai/grok-tts native /v1/audio/speech mulaw returns headerless audio as speech.ulaw (xai audio) - #10265",
           "event": [
             {
               "listen": "test",
@@ -391626,11 +391626,11 @@
       ]
     },
     {
-      "name": "419. xAI speech voice handling: the eve default without a voice, a 400 for multi-speaker voices (xai audio) (PR #10265)",
-      "description": "xAI's /v1/tts falls back to the eve voice and ToXAISpeechRequest sends voice_id eve when the request names none, but the /v1/audio/speech handler rejected every voice-less request except ElevenLabs with 'voice is required for speech completion' before it reached the provider. Before the fix 419.1 returned 400; after it, xAI answers with mp3 audio in the default voice. /v1/tts speaks with one voice, so a voice array (multi-speaker config) is refused as an invalid request instead of being read with the default voice: 419.2 and 419.3 send one on the native and OpenAI drop-in routes and expect the exact 400 before any call to xAI (before the fix the request reached xAI and was spoken in the eve voice).",
+      "name": "459. xAI speech voice handling: the eve default without a voice, a 400 for multi-speaker voices (xai audio) (PR #10265)",
+      "description": "xAI's /v1/tts falls back to the eve voice and ToXAISpeechRequest sends voice_id eve when the request names none, but the /v1/audio/speech handler rejected every voice-less request except ElevenLabs with 'voice is required for speech completion' before it reached the provider. Before the fix 459.1 returned 400; after it, xAI answers with mp3 audio in the default voice. /v1/tts speaks with one voice, so a voice array (multi-speaker config) is refused as an invalid request instead of being read with the default voice: 459.2 and 459.3 send one on the native and OpenAI drop-in routes and expect the exact 400 before any call to xAI (before the fix the request reached xAI and was spoken in the eve voice).",
       "item": [
         {
-          "name": "419.1 xai/grok-tts native /v1/audio/speech without voice returns mp3 audio in the default voice (xai audio) - #10265",
+          "name": "459.1 xai/grok-tts native /v1/audio/speech without voice returns mp3 audio in the default voice (xai audio) - #10265",
           "event": [
             {
               "listen": "test",
@@ -391677,7 +391677,7 @@
           }
         },
         {
-          "name": "[EXPECT-400] 419.2 xai/grok-tts native /v1/audio/speech with a multi-speaker voice array is refused with 400 (xai audio) - #10265",
+          "name": "[EXPECT-400] 459.2 xai/grok-tts native /v1/audio/speech with a multi-speaker voice array is refused with 400 (xai audio) - #10265",
           "event": [
             {
               "listen": "test",
@@ -391722,7 +391722,7 @@
           }
         },
         {
-          "name": "[EXPECT-400] 419.3 xai/grok-tts OpenAI drop-in /openai/v1/audio/speech with a multi-speaker voice array is refused with 400 (xai audio) - #10265",
+          "name": "[EXPECT-400] 459.3 xai/grok-tts OpenAI drop-in /openai/v1/audio/speech with a multi-speaker voice array is refused with 400 (xai audio) - #10265",
           "event": [
             {
               "listen": "test",
