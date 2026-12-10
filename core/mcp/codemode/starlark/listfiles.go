@@ -30,9 +30,9 @@ func (s *StarlarkCodeMode) createListToolFilesTool() schemas.ChatTool {
 		description = "Code mode, step 1 of 4. Lists the tools of the connected MCP servers that are reachable only through code mode. " + trigger +
 			"Returns one file per tool: servers/<server>/<tool>.pyi, where <tool> is the exact name to call. Next: readToolFile on the tool you need."
 	}
-	description += " Optional query: a short description of what you want to do (e.g. 'create a github issue'); " +
-		"returns a ranked shortlist of the most relevant files instead of the complete listing, at most limit (1-20, default 8) files. " +
-		"A shortlist is not exhaustive: omit query for the complete listing before concluding a capability is absent."
+	// The query parameter's own description carries the details, so this stays inside the
+	// description budget.
+	description += " Pass query for a ranked shortlist instead."
 
 	return schemas.ChatTool{
 		Type: schemas.ChatToolTypeFunction,
@@ -45,7 +45,7 @@ func (s *StarlarkCodeMode) createListToolFilesTool() schemas.ChatTool {
 					schemas.KV("query", map[string]interface{}{
 						"type":        "string",
 						"maxLength":   discoveryMaxQueryRunes,
-						"description": "Optional. Short intent to rank tools by, e.g. 'search slack messages'. Omit for the complete listing.",
+						"description": "Optional. Short intent to rank files by, e.g. 'create a github issue'. Returns a ranked shortlist of the most relevant files instead of the complete listing. A shortlist is not exhaustive: omit query for the complete listing before concluding a capability is absent.",
 					}),
 					schemas.KV("limit", map[string]interface{}{
 						"type":        "integer",
