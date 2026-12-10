@@ -2895,10 +2895,10 @@ func TestToAnthropicChatRequest_ToolResultKeepsImagesNamesOtherMedia(t *testing.
 		Input: []schemas.ChatMessage{
 			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("plot it")}},
 			{Role: schemas.ChatMessageRoleTool, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr("toolu_1")}, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
-		{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("chart below")},
-		{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64,iVBORw0KGgo="}},
-		{Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{Data: "SUQz", Format: schemas.Ptr("mp3")}},
-	}}},
+				{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("chart below")},
+				{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64,iVBORw0KGgo="}},
+				{Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{Data: "SUQz", Format: schemas.Ptr("mp3")}},
+			}}},
 		},
 	}
 	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
@@ -3196,4 +3196,192 @@ func TestToAnthropicChatRequest_PreservesExplicitEmptyRequired(t *testing.T) {
 	out, err := schemas.MarshalSorted(result.Tools[0].InputSchema)
 	require.NoError(t, err)
 	assert.Contains(t, string(out), `"required":[]`)
+}
+
+func TestToAnthropicChatRequest_DisplayOnly(t *testing.T) {
+	weather := schemas.ChatTool{
+		Type:     schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{Name: "get_weather", Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+	}
+	tests := []struct {
+		name             string
+		provider         schemas.ModelProvider
+		model            string
+		mutate           func(p *schemas.ChatParameters) // adds the rest of the request
+		passthrough      bool                            // extra params are merged onto the wire
+		expectType       string
+		expectDisplay    bool
+		expectToolChoice string // empty: tool_choice is not checked
+	}{
+		// No effort is sent, so the model keeps its own default effort.
+		{name: "Opus 5.5 is adaptive without effort", model: "claude-opus-5-5", expectType: "adaptive", expectDisplay: true},
+		{
+			// Passthrough merges the caller's native thinking object onto the wire, so it wins
+			// and thinking stays as it was, without a display that disabled thinking rejects.
+			name:        "Sonnet 4.6 with a native disabled thinking through passthrough stays disabled",
+			model:       "claude-sonnet-4-6",
+			passthrough: true,
+			mutate: func(p *schemas.ChatParameters) {
+				p.ExtraParams = map[string]interface{}{"thinking": map[string]interface{}{"type": "disabled"}}
+			},
+			expectType: "disabled",
+		},
+		{
+			name:          "Sonnet 4.6 with passthrough and no native thinking is adaptive",
+			model:         "claude-sonnet-4-6",
+			passthrough:   true,
+			expectType:    "adaptive",
+			expectDisplay: true,
+		},
+		{name: "Sonnet 4.6 is adaptive without effort", model: "claude-sonnet-4-6", expectType: "adaptive", expectDisplay: true},
+		{name: "Opus 4.5 stays disabled", model: "claude-opus-4-5-20251101", expectType: "disabled"},
+		// Thinking rejects a forced tool choice and changed sampling, so either one keeps
+		// thinking as it was before display-only reasoning turned it on.
+		{
+			name:  "Sonnet 4.6 with temperature 0 stays disabled",
+			model: "claude-sonnet-4-6",
+			mutate: func(p *schemas.ChatParameters) {
+				p.Temperature = new(0.0)
+			},
+			expectType: "disabled",
+		},
+		{
+			name:  "Sonnet 4.6 with temperature 1 is adaptive",
+			model: "claude-sonnet-4-6",
+			mutate: func(p *schemas.ChatParameters) {
+				p.Temperature = new(1.0)
+			},
+			expectType:    "adaptive",
+			expectDisplay: true,
+		},
+		{
+			name:  "Sonnet 4.6 with top_k stays disabled",
+			model: "claude-sonnet-4-6",
+			mutate: func(p *schemas.ChatParameters) {
+				p.TopK = new(40)
+			},
+			expectType: "disabled",
+		},
+		{
+			// With both set the converter sends the temperature and drops top_p, so
+			// only the temperature can clash with thinking.
+			name:  "Sonnet 4.6 with temperature 1 and top_p 0.5 is adaptive",
+			model: "claude-sonnet-4-6",
+			mutate: func(p *schemas.ChatParameters) {
+				p.Temperature = new(1.0)
+				p.TopP = new(0.5)
+			},
+			expectType:    "adaptive",
+			expectDisplay: true,
+		},
+		{
+			name:  "Sonnet 4.6 with top_p 0.5 stays disabled",
+			model: "claude-sonnet-4-6",
+			mutate: func(p *schemas.ChatParameters) {
+				p.TopP = new(0.5)
+			},
+			expectType: "disabled",
+		},
+		{
+			// Opus 5.5 never receives sampling parameters, so they cannot clash with thinking.
+			name:  "Opus 5.5 with temperature 0 is adaptive",
+			model: "claude-opus-5-5",
+			mutate: func(p *schemas.ChatParameters) {
+				p.Temperature = new(0.0)
+			},
+			expectType:    "adaptive",
+			expectDisplay: true,
+		},
+		{
+			name:  "Sonnet 4.6 with a required tool choice stays disabled",
+			model: "claude-sonnet-4-6",
+			mutate: func(p *schemas.ChatParameters) {
+				p.Tools = []schemas.ChatTool{weather}
+				p.ToolChoice = &schemas.ChatToolChoice{ChatToolChoiceStr: new("required")}
+			},
+			expectType:       "disabled",
+			expectToolChoice: "any",
+		},
+		{
+			name:  "Sonnet 4.6 with an auto tool choice is adaptive",
+			model: "claude-sonnet-4-6",
+			mutate: func(p *schemas.ChatParameters) {
+				p.Tools = []schemas.ChatTool{weather}
+				p.ToolChoice = &schemas.ChatToolChoice{ChatToolChoiceStr: new("auto")}
+			},
+			expectType:       "adaptive",
+			expectDisplay:    true,
+			expectToolChoice: "auto",
+		},
+		{
+			name:  "Sonnet 4.6 with reasoning turned off stays disabled",
+			model: "claude-sonnet-4-6",
+			mutate: func(p *schemas.ChatParameters) {
+				p.Reasoning.Enabled = new(false)
+			},
+			expectType: "disabled",
+		},
+		{
+			// Sonnet 4.6 does not take between_tools, so thinking stays off and the
+			// synthetic structured-output tool stays pinned.
+			name:     "Sonnet 4.6 between_tools keeps the structured-output tool pinned",
+			provider: schemas.Vertex,
+			model:    "claude-sonnet-4-6",
+			mutate: func(p *schemas.ChatParameters) {
+				rf := makeSOResponseFormat("my_schema")
+				p.ResponseFormat = &rf
+				p.Reasoning.Type = new("between_tools")
+			},
+			expectType:       "disabled",
+			expectToolChoice: "tool",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			display := "summarized"
+			provider := tt.provider
+			if provider == "" {
+				provider = schemas.Anthropic
+			}
+			bifrostReq := &schemas.BifrostChatRequest{
+				Provider: provider,
+				Model:    tt.model,
+				Input: []schemas.ChatMessage{
+					{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("think")}},
+				},
+				Params: &schemas.ChatParameters{
+					Reasoning: &schemas.ChatReasoning{Display: &display},
+				},
+			}
+			if tt.mutate != nil {
+				tt.mutate(bifrostReq.Params)
+			}
+
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			if tt.passthrough {
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+			}
+			result, err := ToAnthropicChatRequest(ctx, bifrostReq)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if result.Thinking == nil || result.Thinking.Type != tt.expectType {
+				t.Fatalf("expected thinking type %q, got %+v", tt.expectType, result.Thinking)
+			}
+			if tt.expectDisplay && (result.Thinking.Display == nil || *result.Thinking.Display != display) {
+				t.Errorf("expected display %q, got %v", display, result.Thinking.Display)
+			}
+			if !tt.expectDisplay && result.Thinking.Display != nil {
+				t.Errorf("expected no display, got %q", *result.Thinking.Display)
+			}
+			if result.OutputConfig != nil && result.OutputConfig.Effort != nil {
+				t.Errorf("expected no effort, got %q", *result.OutputConfig.Effort)
+			}
+			if tt.expectToolChoice != "" && (result.ToolChoice == nil || result.ToolChoice.Type != tt.expectToolChoice) {
+				t.Errorf("expected tool_choice %q, got %+v", tt.expectToolChoice, result.ToolChoice)
+			}
+		})
+	}
 }

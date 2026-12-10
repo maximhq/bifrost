@@ -433,7 +433,8 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 		// thinking mode it is taken even when an explicit Reasoning wins: it only
 		// says what to do with stale signed blocks, so it composes with any mode.
 		var promotedBlockBinding *AnthropicThinkingBlockBinding
-		if passthrough, ok := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool); !ok || !passthrough {
+		passthrough, _ := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool)
+		if !passthrough {
 			if reasoningParams == nil {
 				reasoningParams, promotedThinking = promoteThinkingFromExtraParams(bifrostReq.Params.ExtraParams["thinking"])
 			}
@@ -471,6 +472,18 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 				anthropicReq.TopK = topK
 			}
 		}
+
+		// Display without an effort or a budget turns adaptive thinking on, and the model
+		// keeps its own default effort. The sampling set just above is what goes on the
+		// wire, so only it can clash with thinking. A native thinking object merged through
+		// passthrough is the caller's own setting and wins, so thinking stays as it was.
+		displayOnlyThinking := reasoningParams != nil && reasoningParams.Display != nil &&
+			(!passthrough || bifrostReq.Params.ExtraParams["thinking"] == nil) &&
+			DisplayOnlyThinking(caps, reasoningParams, bifrostReq.Params.ToolChoice, SentSampling{
+				Temperature: anthropicReq.Temperature,
+				TopP:        anthropicReq.TopP,
+				TopK:        anthropicReq.TopK != nil,
+			})
 
 		// Speed — prefer neutral field, then ExtraParams.
 		if bifrostReq.Params.Speed != nil {
@@ -646,7 +659,7 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 					anthropicReq.Tools = append(anthropicReq.Tools, *responseFormatTool)
 					// Anthropic rejects forced tool_choice when extended thinking is active.
 					// Skip forcing tool_choice in that case; the model may still call the tool.
-					thinkingEnabled := (reasoningParams != nil &&
+					thinkingEnabled := displayOnlyThinking || (reasoningParams != nil &&
 						(reasoningParams.MaxTokens != nil ||
 							(reasoningParams.Effort != nil && *reasoningParams.Effort != "none"))) ||
 						promotedThinking != nil
@@ -853,6 +866,8 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 						BudgetTokens: schemas.Ptr(budgetTokens),
 					}
 				}
+			} else if displayOnlyThinking {
+				anthropicReq.Thinking = &AnthropicThinking{Type: "adaptive"}
 			} else if caps.CanDisableReasoning(DefaultCanDisableReasoning(capModel)) {
 				// Fable/Mythos reject thinking:{type:"disabled"} with a 400 —
 				// adaptive thinking is always on and cannot be disabled. Omit
