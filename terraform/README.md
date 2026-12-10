@@ -65,7 +65,7 @@ See the [module README](modules/bifrost/README.md#provider-configuration) for pr
 
 ## Testing
 
-The module includes native Terraform tests (requires Terraform >= 1.7) that run with mocked providers -- no cloud credentials needed:
+The module includes native Terraform tests (requires Terraform >= 1.11) that run with mocked providers -- no cloud credentials needed:
 
 ```bash
 cd modules/bifrost

@@ -959,6 +959,7 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 	updateReq := &configstoreTables.TableMCPClient{
 		ClientID:               clientConfig.ID,
 		Name:                   clientConfig.Name,
+		Description:            clientConfig.Description,
 		IsCodeModeClient:       clientConfig.IsCodeModeClient,
 		ServerTypeOnSlug:       clientConfig.ServerTypeOnSlug,
 		ConnectionType:         string(clientConfig.ConnectionType),
@@ -1192,6 +1193,7 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 	updateReq := &configstoreTables.TableMCPClient{
 		ClientID:               clientConfig.ID,
 		Name:                   clientConfig.Name,
+		Description:            clientConfig.Description,
 		IsCodeModeClient:       clientConfig.IsCodeModeClient,
 		ServerTypeOnSlug:       clientConfig.ServerTypeOnSlug,
 		ConnectionType:         string(clientConfig.ConnectionType),
@@ -1292,11 +1294,15 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 // reference metadata passes through intact.
 // oauthBootstrapErrorStatus is the status for a failed OAuth bootstrap: 400 for a request the caller
 // must change, such as discovery refused because the target is a private address the private
-// allowlist does not permit, endpoints discovery could not find, or an authorize URL that is not
-// an absolute http(s) URL, and 500 otherwise.
+// allowlist does not permit, a destination refused before the proxy was contacted, endpoints
+// discovery could not find, or an authorize URL that is not an absolute http(s) URL, and 500
+// otherwise.
 func oauthBootstrapErrorStatus(err error) int {
 	var blocked *network.PrivateTargetNotAllowedError
-	if errors.Is(err, oauth2.ErrClientMetadataDocumentWithClientID) || errors.Is(err, oauth2.ErrClientMetadataDocumentUnavailable) || errors.Is(err, oauth2.ErrOAuthDiscoveryFailed) || errors.Is(err, oauth2.ErrInvalidAuthorizeURL) || errors.As(err, &blocked) {
+	if errors.Is(err, oauth2.ErrProxiedLookupUnavailable) { // checked first: it may be wrapped in a 400 error
+		return fasthttp.StatusInternalServerError
+	}
+	if errors.Is(err, oauth2.ErrClientMetadataDocumentWithClientID) || errors.Is(err, oauth2.ErrClientMetadataDocumentUnavailable) || errors.Is(err, oauth2.ErrOAuthDiscoveryFailed) || errors.Is(err, oauth2.ErrInvalidAuthorizeURL) || errors.Is(err, oauth2.ErrProxiedDestinationBlocked) || errors.As(err, &blocked) {
 		return fasthttp.StatusBadRequest
 	}
 	return fasthttp.StatusInternalServerError
@@ -2069,6 +2075,7 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 		clientConfig := &schemas.MCPClientConfig{
 			ID:                     dbClient.ClientID,
 			Name:                   dbClient.Name,
+			Description:            dbClient.Description,
 			EndpointSlug:           dbClient.EndpointSlug,
 			IsCodeModeClient:       dbClient.IsCodeModeClient,
 			ServerTypeOnSlug:       dbClient.ServerTypeOnSlug,
@@ -2421,6 +2428,7 @@ const maxToolSyncIntervalMinutes = int64(math.MaxInt64) / int64(time.Minute)
 // accepted here; they cannot be changed after creation.
 type MCPClientUpdateRequest struct {
 	Name                   *string                             `json:"name,omitempty"`
+	Description            *string                             `json:"description,omitempty"` // "" clears it
 	Disabled               *bool                               `json:"disabled,omitempty"`
 	AllowByDefault         *bool                               `json:"allow_by_default,omitempty"`
 	IsCodeModeClient       *bool                               `json:"is_code_mode_client,omitempty"`
@@ -2951,6 +2959,11 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "max_instructions_length must not be negative")
 		return
 	}
+	req.Description, err = lib.NormalizeMCPClientDescription(req.Description)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
 	resolvedToolExecutionTimeout := time.Duration(req.ToolExecutionTimeout) * time.Second
 	resolvedMaxInstructionsLength := req.MaxInstructionsLength
 
@@ -3007,6 +3020,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		schemasConfig := &schemas.MCPClientConfig{
 			ID:                     req.ClientID,
 			Name:                   req.Name,
+			Description:            req.Description,
 			EndpointSlug:           req.EndpointSlug,
 			IsCodeModeClient:       req.IsCodeModeClient,
 			ServerTypeOnSlug:       req.ServerTypeOnSlug,
@@ -3168,6 +3182,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		schemasConfig := &schemas.MCPClientConfig{
 			ID:                     req.ClientID,
 			Name:                   req.Name,
+			Description:            req.Description,
 			EndpointSlug:           req.EndpointSlug,
 			IsCodeModeClient:       req.IsCodeModeClient,
 			ServerTypeOnSlug:       req.ServerTypeOnSlug,
@@ -3332,6 +3347,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		pendingConfig := schemas.MCPClientConfig{
 			ID:                     req.ClientID,
 			Name:                   req.Name,
+			Description:            req.Description,
 			EndpointSlug:           req.EndpointSlug,
 			IsCodeModeClient:       req.IsCodeModeClient,
 			ServerTypeOnSlug:       req.ServerTypeOnSlug,
@@ -3423,6 +3439,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		pendingConfig := schemas.MCPClientConfig{
 			ID:                     req.ClientID,
 			Name:                   req.Name,
+			Description:            req.Description,
 			EndpointSlug:           req.EndpointSlug,
 			IsCodeModeClient:       req.IsCodeModeClient,
 			ServerTypeOnSlug:       req.ServerTypeOnSlug,
@@ -3512,6 +3529,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 	schemasConfig := &schemas.MCPClientConfig{
 		ID:                     req.ClientID,
 		Name:                   req.Name,
+		Description:            req.Description,
 		EndpointSlug:           req.EndpointSlug,
 		IsCodeModeClient:       req.IsCodeModeClient,
 		ServerTypeOnSlug:       req.ServerTypeOnSlug,
@@ -3581,7 +3599,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 				return
 			}
 		}
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to connect MCP client: %v", err))
+		SendError(ctx, mcpConnectFailureStatus(err), fmt.Sprintf("Failed to connect MCP client: %v", err))
 		return
 	}
 	h.relinkConfigVirtualMCPs(ctx, schemasConfig.Name)
@@ -3591,6 +3609,17 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		"status":  "success",
 		"message": "MCP client connected successfully",
 	})
+}
+
+// mcpConnectFailureStatus is the status a create answers when the new client could not
+// connect: 400 when the aws_sigv4 signer refused a request the configured server led it to
+// (a message endpoint on another origin, a redirect), which the same configuration repeats
+// on every attempt; 500 for any other failure.
+func mcpConnectFailureStatus(err error) int {
+	if errors.Is(err, mcputils.ErrAWSSigV4OriginMismatch) || errors.Is(err, mcputils.ErrAWSSigV4Redirect) {
+		return fasthttp.StatusBadRequest
+	}
+	return fasthttp.StatusInternalServerError
 }
 
 // storedMCPClientConfig reads MCP client id's stored row and converts it with the live store's
@@ -3690,6 +3719,14 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	name := existingConfig.Name
 	if req.Name != nil {
 		name = *req.Name
+	}
+	description := existingConfig.Description
+	if req.Description != nil {
+		description, err = lib.NormalizeMCPClientDescription(*req.Description)
+		if err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	disabled := existingConfig.Disabled
 	if req.Disabled != nil {
@@ -4300,6 +4337,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	dbUpdateRecord := configstoreTables.TableMCPClient{
 		ClientID:               id,
 		Name:                   name,
+		Description:            description,
 		IsCodeModeClient:       isCodeMode,
 		ServerTypeOnSlug:       serverTypeOnSlug,
 		ConnectionType:         string(existingConfig.ConnectionType),
@@ -4357,6 +4395,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	schemasConfig := &schemas.MCPClientConfig{
 		ID:                     id,
 		Name:                   name,
+		Description:            description,
 		IsCodeModeClient:       isCodeMode,
 		ServerTypeOnSlug:       serverTypeOnSlug,
 		ConnectionType:         existingConfig.ConnectionType,
@@ -5159,6 +5198,7 @@ func (h *MCPHandler) completePerUserOAuthAdminRepair(ctx *fasthttp.RequestCtx, b
 	updateReq := &configstoreTables.TableMCPClient{
 		ClientID:               clientConfig.ID,
 		Name:                   clientConfig.Name,
+		Description:            clientConfig.Description,
 		IsCodeModeClient:       clientConfig.IsCodeModeClient,
 		ServerTypeOnSlug:       clientConfig.ServerTypeOnSlug,
 		ConnectionType:         string(clientConfig.ConnectionType),
@@ -5474,12 +5514,23 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		}
 
 		if isUpdateFlow {
+			// Verification is a call to the upstream, so the description may have been edited since
+			// this request read the client. The stored one is the latest: keep it, in the database,
+			// the rollback copy and the runtime, rather than writing the earlier one back.
+			latest, err := h.store.ConfigStore.GetMCPClientByID(ctx, mcpClientConfig.ID)
+			if err != nil {
+				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get existing mcp client config: %v", err))
+				return
+			}
+			mcpClientConfig.Description = latest.Description
+			existingDBConfig.Description = latest.Description
 			oldDBConfig := *existingDBConfig
 			// per_user_discovery is left unset, keeping the stored value: an
 			// update racing this one may have changed it.
 			updateReq := &configstoreTables.TableMCPClient{
 				ClientID:               mcpClientConfig.ID,
 				Name:                   mcpClientConfig.Name,
+				Description:            mcpClientConfig.Description,
 				IsCodeModeClient:       mcpClientConfig.IsCodeModeClient,
 				ServerTypeOnSlug:       mcpClientConfig.ServerTypeOnSlug,
 				ConnectionType:         string(mcpClientConfig.ConnectionType),
@@ -5675,6 +5726,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		updateReq := &configstoreTables.TableMCPClient{
 			ClientID:               mcpClientConfig.ID,
 			Name:                   mcpClientConfig.Name,
+			Description:            mcpClientConfig.Description,
 			IsCodeModeClient:       mcpClientConfig.IsCodeModeClient,
 			ServerTypeOnSlug:       mcpClientConfig.ServerTypeOnSlug,
 			ConnectionType:         string(mcpClientConfig.ConnectionType),

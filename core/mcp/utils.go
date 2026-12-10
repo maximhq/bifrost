@@ -23,6 +23,7 @@ import (
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -293,9 +294,15 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 			m.logger.Debug("%s Added %d tools for MCP client %s", MCPLogPrefix, len(clientTools), clientName)
 
 			// A client with a visible tool is one the caller can reach, so its
-			// instructions apply. A code mode client's ride in its stub instead
-			// (see GetAggregatedServerInstructions for the scoping rule).
-			if withInstructions && !client.ExecutionConfig.CodeModeFor(ctx) {
+			// instructions apply. A code mode client's ride in its stub instead,
+			// and it is only named (see GetAggregatedServerInstructions for the
+			// scoping rule). clientNames is sorted, so CodeModeClients is too.
+			if withInstructions && client.ExecutionConfig.CodeModeFor(ctx) {
+				// Only a client with a tool code mode can call is worth naming.
+				if modelVisibleTools(clientTools) > 0 {
+					result.CodeModeClients = append(result.CodeModeClients, clientName)
+				}
+			} else if withInstructions {
 				if instructions := discovery.GetInstructions(); instructions != "" {
 					if result.Instructions == nil {
 						result.Instructions = make([]schemas.MCPServerInstructions, 0, len(clientNames))
@@ -415,9 +422,15 @@ func (e misconfiguredError) Unwrap() error { return e.err }
 
 // isPermanentConnectError reports connect failures that no retry can fix: a
 // misconfigured client, an upstream speaking only protocol versions this client
-// does not support, and a server certificate this client does not trust. Each
-// is matched by type, so it holds through any wrapping that keeps the chain.
+// does not support, a server certificate this client does not trust, and an
+// aws_sigv4 signer failure that repeats on every attempt (a refused origin,
+// redirect or signature, or a credential failure that is not retryable; see
+// utils.IsPermanentAWSSigV4Error). Each is matched by type, so it holds through
+// any wrapping that keeps the chain.
 func isPermanentConnectError(err error) bool {
+	if utils.IsPermanentAWSSigV4Error(err) {
+		return true
+	}
 	if _, ok := errors.AsType[misconfiguredError](err); ok {
 		return true
 	}
@@ -490,6 +503,16 @@ func isTransientError(err error) bool {
 	errStr := err.Error()
 	if errors.Is(err, ErrMCPProtocolVersionAboveMax) || isAuthRequiredError(err) || isPermanentConnectError(err) {
 		return false
+	}
+
+	// An aws_sigv4 credential failure has fixed text, so the decision the signer recorded
+	// from the SDK error it carries is final, both ways. It is checked ahead of the context
+	// rule below: a credential fetch's own deadline (the SDK's metadata client times out on
+	// its own) is retryable, while a fetch the request's context stopped (the caller's or a
+	// per-attempt one) is not, and ExecuteWithRetry also stops on the caller's context
+	// before the next attempt and during the backoff.
+	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
+		return credErr.Retryable
 	}
 
 	// Context errors are NEVER retryable - they indicate the operation exceeded its deadline
@@ -656,6 +679,17 @@ var transientErrorSubstrings = []string{
 func isTransientToolCallError(err error) bool {
 	if err == nil {
 		return false
+	}
+	// A later round's failure is never retried from the first round, which the upstream
+	// already processed (see retryUnsentRound).
+	if _, later := errors.AsType[*laterRoundError](err); later {
+		return false
+	}
+	// An aws_sigv4 credential fetch fails in the signer before the request is sent, so
+	// the upstream never saw this round; the signer's typed decision says whether a
+	// later attempt can succeed (its text is fixed and names no cause).
+	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
+		return credErr.Retryable
 	}
 	errStr := strings.ToLower(err.Error())
 	// Auth failures, and any error that reads like one, are checked first,
@@ -1206,6 +1240,9 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 	}
 	for round := 1; ; round++ {
 		result, err := CallToolWithin(ctx, conn, call)
+		if err != nil && round > 1 {
+			result, err = retryUnsentRound(ctx, conn, call, err)
+		}
 		if err != nil || !result.NeedsInput() {
 			return result, err
 		}
@@ -1219,6 +1256,40 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 		call.Params.RequestState = result.RequestState
 	}
 }
+
+// retryUnsentRound handles a failed round after the first. When its aws_sigv4 credential
+// fetch failed (before anything was sent) and a later attempt can succeed, the same round,
+// RequestState included, is sent again, up to ToolCallRetryConfig's retries and backoff. A
+// credential failure that remains is returned as a laterRoundError, so the tool-call retry
+// never starts the call over from its first round, which the upstream already processed.
+// Any other error is returned as it is. It runs only on a failed round.
+func retryUnsentRound(ctx context.Context, conn *client.Client, call mcp.CallToolRequest, err error) (*mcp.CallToolResult, error) {
+	for attempt := 0; attempt < ToolCallRetryConfig.MaxRetries && utils.IsRetryableAWSSigV4CredentialError(err); attempt++ {
+		select {
+		case <-ctx.Done():
+			return nil, &laterRoundError{err: err}
+		case <-time.After(ToolCallRetryConfig.InitialBackoff):
+		}
+		var result *mcp.CallToolResult
+		if result, err = CallToolWithin(ctx, conn, call); err == nil {
+			return result, nil
+		}
+	}
+	if _, credential := errors.AsType[*utils.AWSSigV4CredentialError](err); credential {
+		return nil, &laterRoundError{err: err}
+	}
+	return nil, err
+}
+
+// laterRoundError marks a credential failure of a tool call's later round: the upstream
+// processed an earlier round, so the call is not retried from the start.
+type laterRoundError struct{ err error }
+
+// Error returns the wrapped error's text.
+func (e *laterRoundError) Error() string { return e.err.Error() }
+
+// Unwrap returns the wrapped error.
+func (e *laterRoundError) Unwrap() error { return e.err }
 
 // canAnswer reports whether a caller declaring answerable can answer every request. An empty set asks
 // only for a retry, which any caller can do.

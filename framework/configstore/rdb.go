@@ -23,6 +23,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
+	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -323,6 +324,7 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		LogRetentionDays:                          config.LogRetentionDays,
 		EnforceAuthOnInference:                    config.EnforceAuthOnInference,
 		DualCredentialConflictBehavior:            config.DualCredentialConflictBehavior,
+		SafeguardsClassifier:                      config.SafeguardsClassifier,
 		ExtraFieldsPlacement:                      config.ExtraFieldsPlacement,
 		EnforceGovernanceHeader:                   config.EnforceGovernanceHeader,
 		EnforceSCIMAuth:                           config.EnforceSCIMAuth,
@@ -667,6 +669,7 @@ func ReadClientConfig(ctx context.Context, db *gorm.DB) (*ClientConfig, error) {
 		LogRetentionDays:               dbConfig.LogRetentionDays,
 		EnforceAuthOnInference:         dbConfig.EnforceAuthOnInference,
 		DualCredentialConflictBehavior: dbConfig.DualCredentialConflictBehavior,
+		SafeguardsClassifier:           dbConfig.SafeguardsClassifier,
 		ExtraFieldsPlacement:           dbConfig.ExtraFieldsPlacement,
 		EnforceGovernanceHeader:        dbConfig.EnforceGovernanceHeader,
 		EnforceSCIMAuth:                dbConfig.EnforceSCIMAuth,
@@ -850,6 +853,7 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 			RawRequestResponseMode:   string(providerConfig.RawRequestResponseMode),
 			CustomProviderConfig:     providerConfig.CustomProviderConfig,
 			OpenAIConfig:             providerConfig.OpenAIConfig,
+			SafeguardsClassifier:     providerConfig.SafeguardsClassifier,
 			PromptCache:              providerConfig.PromptCache,
 			InjectedTools:            providerConfig.InjectedTools,
 			Passthrough:              providerConfig.Passthrough,
@@ -997,6 +1001,7 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 				// Update existing key with new data
 				dbKey.ID = existingKey.ID                 // Keep the same database ID
 				dbKey.ProviderID = existingKey.ProviderID // Preserve the existing ProviderID
+				dbKey.Provider = existingKey.Provider     // and the provider name it pairs with, which the live store loads keys by
 				if dbKey.Enabled == nil {
 					dbKey.Enabled = existingKey.Enabled // Keep the stored value unless the file sets enabled
 				}
@@ -1015,6 +1020,9 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 					dbKey.ID = existingKey.ID                 // Keep the same database ID
 					dbKey.KeyID = existingKey.KeyID           // Preserve original KeyID
 					dbKey.ProviderID = existingKey.ProviderID // Preserve the existing ProviderID
+					// Keep the provider name paired with ProviderID: key names are unique across providers, so a
+					// row found by name can belong to another provider, and the live store loads keys by this column.
+					dbKey.Provider = existingKey.Provider
 					if dbKey.Enabled == nil {
 						dbKey.Enabled = existingKey.Enabled // Keep the stored value unless the file sets enabled
 					}
@@ -1133,6 +1141,7 @@ func (s *RDBConfigStore) UpdateProvider(ctx context.Context, provider schemas.Mo
 	dbProvider.RawRequestResponseMode = string(configCopy.RawRequestResponseMode)
 	dbProvider.CustomProviderConfig = configCopy.CustomProviderConfig
 	dbProvider.OpenAIConfig = configCopy.OpenAIConfig
+	dbProvider.SafeguardsClassifier = configCopy.SafeguardsClassifier
 	dbProvider.PromptCache = configCopy.PromptCache
 	dbProvider.InjectedTools = configCopy.InjectedTools
 	dbProvider.Passthrough = configCopy.Passthrough
@@ -1171,6 +1180,7 @@ func (s *RDBConfigStore) AddProvider(ctx context.Context, provider schemas.Model
 		RawRequestResponseMode:   string(configCopy.RawRequestResponseMode),
 		CustomProviderConfig:     configCopy.CustomProviderConfig,
 		OpenAIConfig:             configCopy.OpenAIConfig,
+		SafeguardsClassifier:     configCopy.SafeguardsClassifier,
 		PromptCache:              configCopy.PromptCache,
 		InjectedTools:            configCopy.InjectedTools,
 		Passthrough:              configCopy.Passthrough,
@@ -1286,6 +1296,7 @@ func ProviderConfigFromTable(dbProvider *tables.TableProvider) ProviderConfig {
 		RawRequestResponseMode:   schemas.RawRequestResponseMode(dbProvider.RawRequestResponseMode),
 		CustomProviderConfig:     dbProvider.CustomProviderConfig,
 		OpenAIConfig:             dbProvider.OpenAIConfig,
+		SafeguardsClassifier:     dbProvider.SafeguardsClassifier,
 		PromptCache:              dbProvider.PromptCache,
 		InjectedTools:            dbProvider.InjectedTools,
 		Passthrough:              dbProvider.Passthrough,
@@ -1598,6 +1609,7 @@ func MCPClientConfigFromTable(dbClient *tables.TableMCPClient) schemas.MCPClient
 	return schemas.MCPClientConfig{
 		ID:                     dbClient.ClientID,
 		Name:                   dbClient.Name,
+		Description:            dbClient.Description,
 		EndpointSlug:           dbClient.EndpointSlug,
 		IsCodeModeClient:       dbClient.IsCodeModeClient,
 		ServerTypeOnSlug:       dbClient.ServerTypeOnSlug,
@@ -2213,6 +2225,7 @@ func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig
 		dbClient := tables.TableMCPClient{
 			ClientID:               clientConfigCopy.ID,
 			Name:                   clientConfigCopy.Name,
+			Description:            clientConfigCopy.Description,
 			EndpointSlug:           endpointSlug,
 			IsCodeModeClient:       clientConfigCopy.IsCodeModeClient,
 			ServerTypeOnSlug:       clientConfigCopy.ServerTypeOnSlug,
@@ -2421,7 +2434,7 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 		// path that bypasses GORM hooks for the other virtual fields.
 		perUserHeaderKeysJSON := ""
 		if clientConfig.PerUserHeaderKeys != nil {
-			data, marshalErr := json.Marshal(clientConfig.PerUserHeaderKeys)
+			data, marshalErr := json.Marshal(mcputils.CanonicalizeHeaderKeys(clientConfig.PerUserHeaderKeys))
 			if marshalErr != nil {
 				return fmt.Errorf("failed to marshal per_user_header_keys: %w", marshalErr)
 			}
@@ -2451,6 +2464,7 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 
 		updates := map[string]interface{}{
 			"name":                       clientConfigCopy.Name,
+			"description":                clientConfigCopy.Description,
 			"is_code_mode_client":        clientConfigCopy.IsCodeModeClient,
 			"server_type_on_slug":        clientConfigCopy.ServerTypeOnSlug,
 			"tools_to_execute_json":      string(toolsToExecuteJSON),
@@ -5791,6 +5805,12 @@ func (s *RDBConfigStore) UpdateRateLimit(ctx context.Context, rateLimit *tables.
 		rateLimit.RequestLastReset = existing.RequestLastReset
 		rateLimit.TokenUsageResetEpoch = existing.TokenUsageResetEpoch
 		rateLimit.RequestUsageResetEpoch = existing.RequestUsageResetEpoch
+		// A write whose request left the cached read flag out keeps the stored flag as
+		// read here under the lock, not the copy the caller read before it, so a flag
+		// saved in between survives. Callers passing a full row mean the value they pass.
+		if rateLimit.KeepStoredExcludeCachedReadTokens {
+			rateLimit.ExcludeCachedReadTokens = existing.ExcludeCachedReadTokens
+		}
 		// created_at is immutable: Save writes every column, so a caller passing a row
 		// it didn't read from the DB (e.g. a config.json reload) would zero it out.
 		rateLimit.CreatedAt = existing.CreatedAt

@@ -20,6 +20,7 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	bifrost "github.com/maximhq/bifrost/core"
 	coremcp "github.com/maximhq/bifrost/core/mcp"
+	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -1103,6 +1104,42 @@ func TestUseClientMetadataDocument_ReachesTheProvider(t *testing.T) {
 	assert.True(t, req.UseClientMetadataDocument, "a config.json client's toggle survives to initiate-verification")
 }
 
+// A proxied OAuth bootstrap held back before the proxy answers by what the caller can do: a
+// destination refused by policy is a 400, while a local lookup that runs out of time is a 500
+// carrying the retry guidance, also when a layer wraps it in a discovery failure.
+func TestOAuthBootstrapErrorStatusForAProxiedDestination(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("no bootstrap request may reach the proxy, got %s %s", r.Method, r.URL)
+	}))
+	defer proxy.Close()
+	network.SetDefaultHTTPClientFactory(network.NewHTTPClientFactory(&network.GlobalProxyConfig{
+		Enabled: true, Type: network.GlobalProxyTypeHTTP, URL: proxy.URL, EnableForAPI: true,
+	}, nil))
+	t.Cleanup(func() { network.SetDefaultHTTPClientFactory(nil) })
+	handler := newMCPOAuthHandler(t, newTestOAuthProvider(t, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), &lib.Config{})
+	initiate := func(ctx context.Context, serverURL string) error {
+		t.Helper()
+		_, err := handler.InitiateOAuthFlow(ctx, OAuthInitiationRequest{ServerURL: serverURL, RedirectURI: "https://bifrost.example.com/api/oauth/callback", RequirePublicTarget: true})
+		require.Error(t, err)
+		return err
+	}
+
+	refused := initiate(context.Background(), "http://10.0.0.5/mcp")
+	require.ErrorIs(t, refused, oauth2.ErrProxiedDestinationBlocked)
+	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(refused), refused.Error())
+
+	// A deadline that has already passed makes the local lookup run out of time.
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	outage := initiate(expired, "http://auth.example.com/mcp")
+	require.ErrorIs(t, outage, oauth2.ErrProxiedLookupUnavailable)
+	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(outage), outage.Error())
+	assert.Contains(t, fmt.Sprintf("Failed to initiate OAuth flow: %v", outage), "try again later")
+	assert.NotContains(t, outage.Error(), "manually")
+	wrapped := fmt.Errorf("%w: %w", oauth2.ErrOAuthDiscoveryFailed, oauth2.ErrProxiedLookupUnavailable)
+	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(wrapped), "the outage wins over a discovery failure wrapping it")
+}
+
 // A toggle the caller set wrongly is a 400, not a server error.
 func TestOAuthBootstrapErrorStatus(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrClientMetadataDocumentWithClientID)))
@@ -1110,6 +1147,8 @@ func TestOAuthBootstrapErrorStatus(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", &network.PrivateTargetNotAllowedError{Host: "127.0.0.1", IP: net.ParseIP("127.0.0.1")})))
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrOAuthDiscoveryFailed)), "endpoints the caller has to provide")
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrInvalidAuthorizeURL)), "an authorize_url the caller typed that is not a web address")
+	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrProxiedDestinationBlocked)), "a destination refused before the proxy")
+	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrProxiedLookupUnavailable)), "a lookup outage the caller cannot fix by editing the request")
 	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(errors.New("discovery failed")))
 }
 
@@ -2030,6 +2069,34 @@ func TestAddMCPClient_UnknownAuthTypeIs400(t *testing.T) {
 	assert.ErrorIs(t, err, configstore.ErrNotFound, "no row is stored")
 }
 
+// TestAddMCPClient_SignerRefusalIs400 pins the status of a create whose client could not
+// connect: a request the aws_sigv4 signer refused for its origin or a redirect is the
+// client's own configuration and answers 400, any other connect failure 500; either way no
+// row stays.
+func TestAddMCPClient_SignerRefusalIs400(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"origin mismatch", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", &url.Error{Op: "Post", URL: "http://127.0.0.1:9/mcp", Err: mcputils.ErrAWSSigV4OriginMismatch}), fasthttp.StatusBadRequest},
+		{"redirect refusal", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", mcputils.ErrAWSSigV4Redirect), fasthttp.StatusBadRequest},
+		{"other failure", errors.New("failed to initialize MCP client: transport error: connection refused"), fasthttp.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, mgr := newOpenAPITestHandler(t)
+			mgr.addErr = tc.err
+			name := "signer_" + strings.ReplaceAll(tc.name, " ", "_")
+			body := `{"name":"` + name + `","connection_type":"http","connection_string":"http://127.0.0.1:9/mcp","auth_type":"aws_sigv4","aws_sigv4":{"region":"us-east-1"}}`
+			status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, body, "", false)
+			require.Equal(t, tc.want, status, respBody)
+			assert.Contains(t, respBody, "Failed to connect MCP client: ")
+			_, err := h.store.ConfigStore.GetMCPClientByName(context.Background(), name)
+			assert.ErrorIs(t, err, configstore.ErrNotFound, "the row is removed")
+		})
+	}
+}
+
 // clientCredentialsUpstream is an MCP server whose authorization server issues
 // client_credentials tokens to client "bifrost" with secret "good".
 func clientCredentialsUpstream(t *testing.T) *httptest.Server {
@@ -2434,6 +2501,67 @@ func TestGetMCPClients_ReturnsMaxInstructionsLength(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(respBody), &list), respBody)
 	require.Len(t, list.Clients, 1)
 	assert.Equal(t, 50, list.Clients[0].Config.MaxInstructionsLength)
+}
+
+// TestMCPClientDescription pins the description on create and update, in both the runtime config and
+// the stored row: create trims it; an update that omits it keeps it, one that sends it replaces it,
+// and "" clears it; and a description longer than schemas.MaxMCPClientDescriptionLength characters
+// or not on one line is answered 400 before anything is stored or applied.
+func TestMCPClientDescription(t *testing.T) {
+	invalid := []struct{ name, description, wantErr string }{
+		{"too long", strings.Repeat("é", schemas.MaxMCPClientDescriptionLength+1), "description must be at most 200 characters"},
+		{"control character", "Dashboards\nalerts", "description must be a single line without control characters"},
+		{"line separator", "Dashboards\u2028alerts", "description must be a single line without control characters"},
+	}
+	h, mgr := newOpenAPITestHandler(t)
+	create := func(description string) (int, string) {
+		body, _ := json.Marshal(map[string]any{
+			"name": "petstore", "connection_type": "openapi", "auth_type": "none",
+			"description":      description,
+			"tools_to_execute": []string{"listPets"},
+			"openapi_config":   map[string]any{"spec": petstoreSpecJSON, "base_url": "https://petstore.example.com/v1/"},
+		})
+		return doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(body), "", false)
+	}
+
+	for _, tc := range invalid {
+		status, respBody := create(tc.description)
+		require.Equal(t, fasthttp.StatusBadRequest, status, "create %s: %s", tc.name, respBody)
+		assert.Contains(t, respBody, tc.wantErr, "create %s", tc.name)
+	}
+	require.Empty(t, mgr.added, "a refused create applies nothing")
+
+	status, respBody := create("  Pets: list, adopt and return  ")
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	require.Len(t, mgr.added, 1)
+	id := mgr.added[0].ID
+	stored := func() string {
+		row, err := h.store.ConfigStore.GetMCPClientByID(context.Background(), id)
+		require.NoError(t, err)
+		return row.Description
+	}
+	assert.Equal(t, "Pets: list, adopt and return", mgr.added[0].Description, "create trims the description")
+	assert.Equal(t, "Pets: list, adopt and return", stored(), "create stores the trimmed description")
+
+	for _, tc := range invalid {
+		body, _ := json.Marshal(map[string]any{"description": tc.description})
+		status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, string(body), id, false)
+		require.Equal(t, fasthttp.StatusBadRequest, status, "update %s: %s", tc.name, respBody)
+		assert.Contains(t, respBody, tc.wantErr, "update %s", tc.name)
+	}
+	require.Empty(t, mgr.updated, "a refused update applies nothing")
+	assert.Equal(t, "Pets: list, adopt and return", stored(), "a refused update stores nothing")
+
+	for _, tc := range []struct{ name, body, want string }{
+		{"omitted keeps it", `{"name":"petstore_renamed"}`, "Pets: list, adopt and return"},
+		{"sent replaces it", `{"description":" Pet adoption "}`, "Pet adoption"},
+		{"empty clears it", `{"description":""}`, ""},
+	} {
+		status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, tc.body, id, false)
+		require.Equal(t, fasthttp.StatusOK, status, "%s: %s", tc.name, respBody)
+		assert.Equal(t, tc.want, mgr.updated[len(mgr.updated)-1].Description, "%s: runtime config", tc.name)
+		assert.Equal(t, tc.want, stored(), "%s: stored row", tc.name)
+	}
 }
 
 // dialFailingUpdateManager applies every update and then reports the dial that
@@ -3159,6 +3287,8 @@ type verificationRecorder struct {
 	verified  []string
 	activated []*schemas.MCPClientConfig // configs handed over as recording the verification
 	added     []*schemas.MCPClientConfig
+	updated   []*schemas.MCPClientConfig // configs handed to the runtime as an update
+	onVerify  func()                     // runs while a per-user OAuth verification is in flight
 }
 
 // verifiedDiscovery is what verification finds: a tool, the server's instructions, a resource and
@@ -3178,10 +3308,16 @@ func (r *verificationRecorder) VerifyHeadersConnection(_ context.Context, config
 }
 
 func (r *verificationRecorder) VerifyPerUserOAuthConnection(_ context.Context, config *schemas.MCPClientConfig, _ string) (*schemas.MCPDiscovery, error) {
+	if r.onVerify != nil {
+		r.onVerify()
+	}
 	return r.verifiedDiscovery(config)
 }
 
-func (r *verificationRecorder) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
+func (r *verificationRecorder) UpdateMCPClient(_ context.Context, _ string, config *schemas.MCPClientConfig, _ ...livestore.RefreshOption) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.updated = append(r.updated, config)
 	return nil
 }
 
@@ -4117,6 +4253,42 @@ func TestCompleteMCPClientOAuth_ARepairSignInOfAPerUserDiscoveryClientKeepsNothi
 	require.NoError(t, err)
 	assert.Nil(t, stored.DiscoveredTools)
 	assert.Empty(t, recorder.toolsSet)
+}
+
+// TestCompleteMCPClientOAuth_KeepsADescriptionEditedDuringVerification: verification is a call to
+// the upstream and can take a while. A description edited meanwhile is the latest one, so
+// completing the sign-in must not write the description it read before verifying back over it, in
+// the database or in the runtime.
+func TestCompleteMCPClientOAuth_KeepsADescriptionEditedDuringVerification(t *testing.T) {
+	ctx := context.Background()
+	h, recorder := newVerificationHandler(t, newVerificationRuntime(t))
+	require.NoError(t, h.store.ConfigStore.CreateOauthConfig(ctx, &configtables.TableOauthConfig{
+		ID: "oauth-wiki", ClientID: schemas.NewSecretVar("bifrost"), TokenURL: "https://idp.invalid/token",
+		AuthorizeURL: "https://idp.invalid/authorize", RedirectURI: "http://localhost/api/oauth/callback", Status: "authorized",
+	}))
+	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID: "client-wiki", Name: "wiki", Description: "Wiki search", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: schemas.MCPAuthTypePerUserOauth,
+		OauthConfigID: schemas.Ptr("oauth-wiki"), PendingOAuthConfig: &schemas.OAuth2Config{}, ToolsToExecute: []string{"*"},
+	}, nil))
+	require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
+		ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
+	}))
+	recorder.onVerify = func() {
+		row, err := h.store.ConfigStore.GetMCPClientByID(ctx, "client-wiki")
+		require.NoError(t, err)
+		row.Description = "Edited while verifying"
+		require.NoError(t, h.store.ConfigStore.UpdateMCPClientConfig(ctx, "client-wiki", row))
+	}
+
+	status, body := doMCPRequest(t, h.completeMCPClientOAuth, fasthttp.MethodPost, "", "oauth-wiki", false)
+	require.Equal(t, fasthttp.StatusOK, status, body)
+
+	stored, err := h.store.ConfigStore.GetMCPClientByID(ctx, "client-wiki")
+	require.NoError(t, err)
+	assert.Equal(t, "Edited while verifying", stored.Description)
+	require.Len(t, recorder.updated, 1)
+	assert.Equal(t, "Edited while verifying", recorder.updated[0].Description, "the runtime follows the database")
 }
 
 // reloadFailingToolListStore is the real store whose reads start failing once an MCP client's

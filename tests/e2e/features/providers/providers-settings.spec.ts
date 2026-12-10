@@ -823,6 +823,53 @@ test.describe("Provider Settings", () => {
       }
     });
 
+    test("should keep an explicit every-route rule as Custom and reset it to the default", async ({
+      providersPage,
+      providerSettingsPage,
+    }) => {
+      const page = providerSettingsPage.page;
+      const openTab = async () => {
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("passthrough");
+      };
+      const first = "provider-passthrough-row-0";
+      const description = page.getByTestId("provider-passthrough-mode-description");
+      try {
+        await providerSettingsPage.resetPassthroughToDefault("openai");
+        await providerSettingsPage.selectPassthroughMode("custom");
+        // A custom list governs every caller, virtual key or not.
+        await expect(description).toContainText("The list applies to every caller, with or without a virtual key");
+        await page.getByTestId(`${first}-path-input`).fill("/**");
+        const body = await providerSettingsPage.savePassthrough("openai");
+        expect(body.passthrough).toEqual({ allowed_routes: [{ path: "/**" }] });
+
+        // The explicit rule forwards every route to virtual keys too, so it reopens as Custom with
+        // the rule intact, not as the inference-only default.
+        await page.reload();
+        await openTab();
+        await expect(providerSettingsPage.getPassthroughModeSelect()).toContainText("Custom");
+        await expect(page.getByTestId(`${first}-path-input`)).toHaveValue("/**");
+        await expect(page.getByTestId("provider-passthrough-all-routes-warning")).toHaveCount(0);
+        // The rule opens every route to virtual keys too, so Custom warns about it.
+        await expect(page.getByTestId("provider-passthrough-every-route-rule-warning")).toContainText(
+          "including virtual keys",
+        );
+        await page.getByTestId(`${first}-path-input`).fill("/v1/**");
+        await expect(page.getByTestId("provider-passthrough-every-route-rule-warning")).toHaveCount(0);
+
+        await providerSettingsPage.selectPassthroughMode("all");
+        const reset = await providerSettingsPage.savePassthrough("openai");
+        expect(reset).toHaveProperty("passthrough", null);
+        await page.reload();
+        await openTab();
+        await expect(providerSettingsPage.getPassthroughModeSelect()).toContainText("All routes");
+      } finally {
+        await openTab();
+        await providerSettingsPage.resetPassthroughToDefault("openai");
+      }
+    });
+
     test("should reset to the default by sending null", async ({ providersPage, providerSettingsPage }) => {
       const page = providerSettingsPage.page;
       const openTab = async () => {
@@ -840,6 +887,16 @@ test.describe("Provider Settings", () => {
 
         await providerSettingsPage.selectPassthroughMode("all");
         await expect(warning).toBeVisible();
+        // The default is every route, except that virtual keys reach only inference routes.
+        await expect(warning).toContainText("Virtual keys reach only inference routes");
+        await expect(warning).toContainText("Only the Codex routes sent on a caller's own ChatGPT sign-in token");
+        await expect(page.getByTestId("provider-passthrough-mode-description")).toContainText(
+          "Virtual keys reach only inference routes unless you list routes under Custom.",
+        );
+        // Only the Codex sign-in routes are exempt; every other caller credential gets the default.
+        await expect(page.getByTestId("provider-passthrough-mode-description")).toContainText(
+          "Only the Codex routes sent on a caller's own ChatGPT sign-in token are not restricted.",
+        );
         const body = await providerSettingsPage.savePassthrough("openai");
         expect(body).toHaveProperty("passthrough", null);
 
