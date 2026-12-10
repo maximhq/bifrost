@@ -784,15 +784,18 @@ func (m *ToolsManager) ExecuteTool(
 	clientConn *client.Client,
 	executionConfig *schemas.MCPClientConfig,
 ) (*schemas.BifrostMCPResponse, error) {
-	return m.executeToolWithResolved(ctx, request, clientConn, executionConfig, nil)
+	return m.executeToolWithResolved(ctx, request, clientConn, executionConfig, nil, nil)
 }
 
+// executeToolWithResolved runs request's tool. onCodeModeCost, when non-nil, receives
+// the send-back cost an executeToolCode run adds up from the tool calls its code made.
 func (m *ToolsManager) executeToolWithResolved(
 	ctx *schemas.BifrostContext,
 	request *schemas.BifrostMCPRequest,
 	clientConn *client.Client,
 	executionConfig *schemas.MCPClientConfig,
 	resolvedTool *schemas.ChatTool,
+	onCodeModeCost func(*schemas.BifrostCost),
 ) (*schemas.BifrostMCPResponse, error) {
 	// Validate request is not nil
 	if request == nil {
@@ -830,7 +833,7 @@ func (m *ToolsManager) executeToolWithResolved(
 	now := time.Now()
 
 	// Execute the tool in Chat format (internal execution format)
-	chatResult, clientName, originalToolName, err := m.executeToolInternal(ctx, toolCall, clientConn, executionConfig, resolvedTool)
+	chatResult, clientName, originalToolName, err := m.executeToolInternal(ctx, toolCall, clientConn, executionConfig, resolvedTool, onCodeModeCost)
 	if err != nil {
 		return nil, err
 	}
@@ -870,6 +873,7 @@ func (m *ToolsManager) executeToolWithResolved(
 
 // executeToolInternal is the internal tool executor that works with Chat format.
 // This is used internally by ExecuteTool after format conversion.
+// onCodeModeCost is as for executeToolWithResolved.
 // Returns: (message, clientName, originalToolName, error)
 func (m *ToolsManager) executeToolInternal(
 	ctx *schemas.BifrostContext,
@@ -877,11 +881,17 @@ func (m *ToolsManager) executeToolInternal(
 	clientConn *client.Client,
 	executionConfig *schemas.MCPClientConfig,
 	cachedTool *schemas.ChatTool,
+	onCodeModeCost func(*schemas.BifrostCost),
 ) (*schemas.ChatMessage, string, string, error) {
 	toolName := *toolCall.Function.Name
 
 	// Check if this is a code mode tool and delegate to CodeMode implementation
 	if m.codeMode != nil && m.codeMode.IsCodeModeTool(toolName) {
+		if costExecutor, ok := m.codeMode.(CostReportingCodeMode); ok && onCodeModeCost != nil {
+			msg, cost, err := costExecutor.ExecuteToolWithCost(ctx, *toolCall)
+			onCodeModeCost(cost)
+			return msg, "", toolName, err
+		}
 		msg, err := m.codeMode.ExecuteTool(ctx, *toolCall)
 		return msg, "", toolName, err
 	}

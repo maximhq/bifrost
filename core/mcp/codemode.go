@@ -47,6 +47,15 @@ type CodeMode interface {
 	SetDependencies(deps *CodeModeDependencies)
 }
 
+// CostReportingCodeMode is an optional interface for a CodeMode that adds up the send-back
+// costs the plugin gate returned for the tool calls an executeToolCode run made. Checked via
+// type assertion in place of ExecuteTool; the executeToolCode result then carries the total.
+// A CodeMode that does not implement it still works: its nested calls carry their own cost,
+// and executeToolCode carries none.
+type CostReportingCodeMode interface {
+	ExecuteToolWithCost(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost, error)
+}
+
 // CodeModeConfig holds the configuration for a CodeMode implementation.
 type CodeModeConfig struct {
 	// BindingLevel controls how tools are exposed in the VFS: "server" or "tool"

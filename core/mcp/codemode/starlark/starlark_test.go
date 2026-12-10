@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -35,6 +36,7 @@ type testClientManager struct {
 	instructions       map[string]string            // client ID -> instructions every caller sees
 	callerInstructions map[string]map[string]string // caller -> client ID -> that caller's own instructions
 	acquireConn        func(*schemas.BifrostContext, *schemas.MCPClientState) (*client.Client, func(), error)
+	price              map[string]float64 // tool -> price RunWithPluginPipeline returns, as the gate does
 }
 
 // testCallerKey names the caller on a test context for testClientManager.
@@ -116,6 +118,9 @@ func (m *testClientManager) RunWithPluginPipeline(ctx *schemas.BifrostContext, r
 	resp, err := op(req)
 	if err != nil {
 		return nil, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Message: err.Error()}}
+	}
+	if price := m.price[resp.ExtraFields.ToolName]; price > 0 {
+		resp = resp.WithCost(&schemas.BifrostCost{AdditionalCost: price, AdditionalCostDetails: &schemas.AdditionalCostDetails{MCPCost: price}, TotalCost: price})
 	}
 	return resp, nil
 }
@@ -2839,4 +2844,93 @@ func TestCodeMode_SendsParamHeadersAtModernProtocol(t *testing.T) {
 	if len(seenHeaders) != 1 || seenHeaders[0] != "project.list" {
 		t.Fatalf("expected Mcp-Param-Action=project.list on upstream request, got %v", seenHeaders)
 	}
+}
+
+// executeToolCode returns the send-back cost of every nested call the gate let through, as
+// the gate priced it: one handed to the script as an error value or raised into it still ran,
+// and governance charges it. Unpriced calls add nothing, and a run with none has no cost.
+func TestCodeModeExecuteToolCodeAddsUpNestedCosts(t *testing.T) {
+	upstream := server.NewMCPServer("codemode-cost", "1.0.0", server.WithToolCapabilities(true))
+	answers := map[string]*mcp.CallToolResult{
+		"search": mcp.NewToolResultText("found"),
+		"other":  mcp.NewToolResultText("other"),
+		"broken": mcp.NewToolResultError("boom"),
+		"legacy": mcp.NewToolResultText("Error: legacy failure"),
+	}
+	tools := []schemas.ChatTool{}
+	for name, answer := range answers {
+		upstream.AddTool(mcp.NewTool(name), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return answer, nil
+		})
+		tools = append(tools, schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{
+			Name:       "srv-" + name,
+			Parameters: &schemas.ToolFunctionParameters{Type: "object"},
+		}})
+	}
+	conn, err := client.NewInProcessClient(upstream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.Initialize(context.Background(), mcp.InitializeRequest{Params: mcp.InitializeParams{
+		ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+		ClientInfo:      mcp.Implementation{Name: "codemode-test", Version: "1.0.0"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	mode := NewStarlarkCodeMode(&codemcp.CodeModeConfig{ToolExecutionTimeout: 5 * time.Second}, nil)
+	mode.clientManager = &testClientManager{
+		clients: map[string]*schemas.MCPClientState{"srv": {Name: "srv", ExecutionConfig: &schemas.MCPClientConfig{
+			ID: "srv-id", Name: "srv", IsCodeModeClient: true, ToolsToExecute: []string{"*"},
+		}}},
+		tools: map[string][]schemas.ChatTool{"srv": tools},
+		acquireConn: func(*schemas.BifrostContext, *schemas.MCPClientState) (*client.Client, func(), error) {
+			return conn, func() {}, nil
+		},
+		price: map[string]float64{"search": 0.002, "broken": 0.01, "legacy": 0.1},
+	}
+	run := func(t *testing.T, code string) (*schemas.ChatMessage, *schemas.BifrostCost) {
+		t.Helper()
+		args, err := schemas.MarshalSorted(map[string]string{"code": code})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, cost, err := mode.ExecuteToolWithCost(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.ChatAssistantMessageToolCall{
+			Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(codemcp.ToolTypeExecuteToolCode), Arguments: string(args)},
+		})
+		if err != nil {
+			t.Fatalf("ExecuteToolWithCost failed: %v", err)
+		}
+		return msg, cost
+	}
+
+	t.Run("every priced call that ran is added", func(t *testing.T) {
+		// legacy's "Error: " text is raised into the script and stops it, after it ran.
+		msg, cost := run(t, "a = srv.search()\nb = srv.search()\nc = srv.other()\nd = srv.broken()\nprint(hasattr(d, \"error\"))\ne = srv.legacy()")
+		if msg == nil || msg.IsError == nil || !*msg.IsError {
+			t.Fatalf("expected the raised legacy error to fail the run: %+v", msg)
+		}
+		if cost == nil || math.Abs(cost.TotalCost-0.114) > 1e-12 || cost.AdditionalCostDetails == nil || math.Abs(cost.AdditionalCostDetails.MCPCost-0.114) > 1e-12 {
+			t.Fatalf("cost = %+v, want a total and MCP cost of 0.114", cost)
+		}
+	})
+
+	t.Run("a run with no priced call has no cost", func(t *testing.T) {
+		if _, cost := run(t, "result = srv.other()"); cost != nil {
+			t.Fatalf("cost = %+v, want nil", cost)
+		}
+	})
+
+	t.Run("the other code mode tools have no cost", func(t *testing.T) {
+		_, cost, err := mode.ExecuteToolWithCost(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.ChatAssistantMessageToolCall{
+			Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(codemcp.ToolTypeListToolFiles), Arguments: "{}"},
+		})
+		if err != nil || cost != nil {
+			t.Fatalf("listToolFiles: cost = %+v, err = %v", cost, err)
+		}
+	})
 }

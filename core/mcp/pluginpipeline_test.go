@@ -191,6 +191,7 @@ func TestRunWithPluginPipeline_LeavesUnpricedCallsUnpriced(t *testing.T) {
 		{"price of zero", true, toolCallOn("notes", "free"), toolResult("notes", "free")},
 		{"unknown client", true, toolCallOn("drive", "search"), toolResult("drive", "search")},
 		{"code-mode tool", true, toolCallOn("", ToolTypeListToolFiles), toolResult("", ToolTypeListToolFiles)},
+		{"executeToolCode, whose total executeToolWithHooks attaches", true, toolCallOn("", ToolTypeExecuteToolCode), toolResult("", ToolTypeExecuteToolCode)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp, _ := pricedToolManager(&responseRecordingPipeline{}, tc.enabled).RunWithPluginPipeline(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), tc.req, tc.op)
@@ -201,36 +202,87 @@ func TestRunWithPluginPipeline_LeavesUnpricedCallsUnpriced(t *testing.T) {
 	}
 }
 
-// executeToolCode is not priced itself; it carries the sum of the priced tool
-// calls its code made, each of which runs through the gate on a context
-// derived from the outer call's.
-func TestRunWithPluginPipeline_SumsCodeModeNestedToolCosts(t *testing.T) {
-	m := pricedToolManager(&responseRecordingPipeline{}, true)
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	var nestedCosts []*schemas.BifrostCost
-	runCode := func(*schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
-		for _, tool := range []string{"search", "search", "other"} {
-			nestedCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
-			nested, bErr := m.RunWithPluginPipeline(nestedCtx, toolCallOn("notes", tool), toolResult("notes", tool))
-			require.Nil(t, bErr)
-			nestedCosts = append(nestedCosts, nested.ExtraFields.Cost)
-		}
-		return toolResult("", ToolTypeExecuteToolCode)(nil)
-	}
+// costCodeMode is a CodeMode whose executeToolCode reports total as the send-back cost of
+// the tool calls its code made, as Starlark's ExecuteToolWithCost does.
+type costCodeMode struct {
+	CodeMode
+	total *schemas.BifrostCost
+}
 
-	resp, bErr := m.RunWithPluginPipeline(ctx, toolCallOn("", ToolTypeExecuteToolCode), runCode)
+func (*costCodeMode) IsCodeModeTool(name string) bool { return name == ToolTypeExecuteToolCode }
+
+func (*costCodeMode) ExecuteTool(*schemas.BifrostContext, schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
+	return &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("ran")}}, nil
+}
+
+func (c *costCodeMode) ExecuteToolWithCost(ctx *schemas.BifrostContext, call schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost, error) {
+	msg, err := c.ExecuteTool(ctx, call)
+	return msg, c.total, err
+}
+
+// plainCodeMode is a CodeMode without ExecuteToolWithCost, as a third-party one may be.
+type plainCodeMode struct{ CodeMode }
+
+// mcpCost is a tool cost of price.
+func mcpCost(price float64) *schemas.BifrostCost {
+	return &schemas.BifrostCost{AdditionalCost: price, AdditionalCostDetails: &schemas.AdditionalCostDetails{MCPCost: price}, TotalCost: price}
+}
+
+// replacingPipeline's post-hook hands back a new response in place of the one it was given.
+type replacingPipeline struct{ responseRecordingPipeline }
+
+func (p *replacingPipeline) RunMCPPostHooks(ctx *schemas.BifrostContext, resp *schemas.BifrostMCPResponse, bifrostErr *schemas.BifrostError, n int) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+	resp, bifrostErr = p.responseRecordingPipeline.RunMCPPostHooks(ctx, resp, bifrostErr, n)
+	if resp != nil {
+		resp = &schemas.BifrostMCPResponse{ChatMessage: resp.ChatMessage, ExtraFields: resp.ExtraFields}
+	}
+	return resp, bifrostErr
+}
+
+// executeToolCode is not priced itself; it carries the total its Code Mode added up from the
+// tool calls its code made, attached after the post-hooks on a copy, as the gate prices every
+// other tool, so a post-hook that hands back a new response keeps it too.
+func TestExecuteToolWithHooks_CarriesTheCodeModeTotal(t *testing.T) {
+	pipeline := &responseRecordingPipeline{}
+	m := pricedToolManager(pipeline, true)
+	m.toolsManager.SetCodeMode(&costCodeMode{total: mcpCost(0.004)})
+
+	resp, bErr := m.executeToolWithHooks(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), toolCallOn("", ToolTypeExecuteToolCode), schemas.ChatCompletionRequest)
 	require.Nil(t, bErr)
 	require.NotNil(t, resp.ExtraFields.Cost)
-	assert.InDelta(t, 0.004, resp.ExtraFields.Cost.TotalCost, 1e-12)
-	assert.InDelta(t, 0.004, resp.ExtraFields.Cost.AdditionalCostDetails.MCPCost, 1e-12)
-	assert.NotNil(t, nestedCosts[0], "each nested call still carries its own cost")
-	assert.Nil(t, nestedCosts[2])
-	assert.Nil(t, ctx.Value(codeModeCostSumKey{}), "the sum is removed once the call ends")
+	assert.Equal(t, *mcpCost(0.004), *resp.ExtraFields.Cost)
+	require.NotNil(t, pipeline.seenResponse)
+	assert.NotSame(t, pipeline.seenResponse, resp, "the priced response is a copy")
+	assert.Nil(t, pipeline.seenResponse.ExtraFields.Cost, "the post-hooks never see the total")
 
-	// No priced nested call means no cost on executeToolCode either.
-	resp, bErr = m.RunWithPluginPipeline(ctx, toolCallOn("", ToolTypeExecuteToolCode), toolResult("", ToolTypeExecuteToolCode))
+	m = pricedToolManager(&replacingPipeline{}, true)
+	m.toolsManager.SetCodeMode(&costCodeMode{total: mcpCost(0.004)})
+	resp, bErr = m.executeToolWithHooks(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), toolCallOn("", ToolTypeExecuteToolCode), schemas.ChatCompletionRequest)
 	require.Nil(t, bErr)
-	assert.Nil(t, resp.ExtraFields.Cost)
+	require.NotNil(t, resp.ExtraFields.Cost, "a replaced response still carries the total")
+	assert.Equal(t, 0.004, resp.ExtraFields.Cost.TotalCost)
+}
+
+// executeToolCode carries no cost when nothing its code called was priced (so also when the
+// setting is off), or when its CodeMode does not add costs up.
+func TestExecuteToolWithHooks_CodeModeWithoutATotal(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		codeMode CodeMode
+	}{
+		{"no priced nested call", &costCodeMode{}},
+		{"a total of zero", &costCodeMode{total: mcpCost(0)}},
+		{"a CodeMode without ExecuteToolWithCost", plainCodeMode{&costCodeMode{total: mcpCost(0.004)}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := pricedToolManager(&responseRecordingPipeline{}, true)
+			m.toolsManager.SetCodeMode(tc.codeMode)
+			resp, bErr := m.executeToolWithHooks(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), toolCallOn("", ToolTypeExecuteToolCode), schemas.ChatCompletionRequest)
+			require.Nil(t, bErr)
+			require.NotNil(t, resp.ChatMessage, "the call still runs")
+			assert.Nil(t, resp.ExtraFields.Cost)
+		})
+	}
 }
 
 // With send-back cost off, the gate's tool-cost steps add no allocation. The
@@ -246,55 +298,8 @@ func BenchmarkWithToolCostOff(b *testing.B) {
 	resp, _ := toolResult("notes", "search")(nil)
 	b.ReportAllocs()
 	for b.Loop() {
-		callCtx, endCall := m.codeModeCallContext(ctx, req)
-		sum, end := m.startCodeModeCostSum(callCtx, true, req)
-		_ = m.withToolCost(callCtx, req.RequestType, resp, sum)
-		end()
-		endCall()
+		_ = m.withToolCost(ctx, req.RequestType, resp)
 	}
-}
-
-// An executeToolCode call collects its nested costs on a context of its own: the
-// caller's may be shared (a nil-context SDK call runs on Bifrost's own context),
-// and a sum left there would collect a concurrent call's costs.
-func TestCodeModeCostSumStaysOffTheCallersContext(t *testing.T) {
-	m := pricedToolManager(nil, true)
-	shared := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	req := toolCallOn("", ToolTypeExecuteToolCode)
-
-	callCtx, endCall := m.codeModeCallContext(shared, req)
-	require.NotSame(t, shared, callCtx, "executeToolCode runs on its own child context")
-	sum, end := m.startCodeModeCostSum(callCtx, true, req)
-	require.NotNil(t, sum)
-	assert.Nil(t, shared.Value(codeModeCostSumKey{}), "the shared context never sees the sum")
-	assert.Same(t, sum, schemas.NewBifrostContext(callCtx, schemas.NoDeadline).Value(codeModeCostSumKey{}), "the call's nested contexts do")
-
-	// A concurrent priced call on the shared context is not added to the sum.
-	other, bErr := m.RunWithPluginPipeline(shared, toolCallOn("notes", "search"), toolResult("notes", "search"))
-	require.Nil(t, bErr)
-	require.NotNil(t, other.ExtraFields.Cost)
-	assert.Nil(t, sum.total())
-	end()
-
-	// Other tools, and executeToolCode with the setting off, keep the caller's context.
-	for _, keep := range []struct {
-		m   *MCPManager
-		req *schemas.BifrostMCPRequest
-	}{{m, toolCallOn("notes", "search")}, {pricedToolManager(nil, false), req}} {
-		got, endKept := keep.m.codeModeCallContext(shared, keep.req)
-		assert.Same(t, shared, got)
-		endKept()
-	}
-	require.NoError(t, shared.Err(), "ending a call never cancels the caller's context")
-
-	// The call's own context is cancelled once the call ends, so it leaves nothing running.
-	endCall()
-	select {
-	case <-callCtx.Done():
-	default:
-		t.Fatal("the call's own context is still live after the call ended")
-	}
-	require.NoError(t, shared.Err(), "and the caller's context is not cancelled with it")
 }
 
 // retargetPipeline is a pipeline whose pre-hook sends every call to another tool.
@@ -308,45 +313,19 @@ func (p *retargetPipeline) RunMCPPreHooks(*schemas.BifrostContext, *schemas.Bifr
 }
 
 // A pre-hook may retarget a call. The cost follows the tool that ran: executeToolCode sent
-// to a priced tool carries that tool's price, not an empty code-mode sum, and a priced
-// tool sent to executeToolCode, whose context is not its own, carries no sum.
+// to a priced tool carries that tool's price, and a priced tool sent to executeToolCode
+// carries the total its code added up.
 func TestRunWithPluginPipeline_PricesTheRetargetedTool(t *testing.T) {
 	m := pricedToolManager(&retargetPipeline{to: toolCallOn("notes", "search")}, true)
-	ctx, endCall := m.codeModeCallContext(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), toolCallOn("", ToolTypeExecuteToolCode))
-	defer endCall()
-	resp, bErr := m.RunWithPluginPipeline(ctx, toolCallOn("", ToolTypeExecuteToolCode), toolResult("notes", "search"))
+	resp, bErr := m.RunWithPluginPipeline(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), toolCallOn("", ToolTypeExecuteToolCode), toolResult("notes", "search"))
 	require.Nil(t, bErr)
 	require.NotNil(t, resp.ExtraFields.Cost, "the retargeted tool's price is returned")
 	assert.Equal(t, 0.002, resp.ExtraFields.Cost.TotalCost)
 
-	shared := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	m = pricedToolManager(&retargetPipeline{to: toolCallOn("", ToolTypeExecuteToolCode)}, true)
-	resp, bErr = m.RunWithPluginPipeline(shared, toolCallOn("notes", "search"), toolResult("", ToolTypeExecuteToolCode))
+	m.toolsManager.SetCodeMode(&costCodeMode{total: mcpCost(0.004)})
+	resp, bErr = m.executeToolWithHooks(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), toolCallOn("notes", "search"), schemas.ChatCompletionRequest)
 	require.Nil(t, bErr)
-	assert.Nil(t, resp.ExtraFields.Cost)
-	assert.Nil(t, shared.Value(codeModeCostSumKey{}), "no sum is installed on a context the call does not own")
-
-	// The same when the pre-hook rewrites the request in place rather than returning a new one.
-	inPlace := &inPlaceRetargetPipeline{}
-	m = pricedToolManager(inPlace, true)
-	resp, bErr = m.RunWithPluginPipeline(shared, toolCallOn("notes", "search"), func(*schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
-		inPlace.sumDuringOp = shared.Value(codeModeCostSumKey{})
-		return toolResult("", ToolTypeExecuteToolCode)(nil)
-	})
-	require.Nil(t, bErr)
-	assert.Nil(t, resp.ExtraFields.Cost)
-	assert.Nil(t, inPlace.sumDuringOp, "no sum is installed on a context the call does not own")
-}
-
-// inPlaceRetargetPipeline's pre-hook rewrites the request it is given into an executeToolCode call.
-type inPlaceRetargetPipeline struct {
-	responseRecordingPipeline
-	sumDuringOp any
-}
-
-func (p *inPlaceRetargetPipeline) RunMCPPreHooks(_ *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPRequest, *schemas.MCPPluginShortCircuit, int) {
-	name := ToolTypeExecuteToolCode
-	req.ClientName = ""
-	req.Function.Name = &name
-	return req, nil, 1
+	require.NotNil(t, resp.ExtraFields.Cost, "the code's total is returned, not the original tool's price")
+	assert.Equal(t, 0.004, resp.ExtraFields.Cost.TotalCost)
 }
