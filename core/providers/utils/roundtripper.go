@@ -290,16 +290,17 @@ func deadlineFor(timeout time.Duration, ctx context.Context) time.Time {
 func readResponseHeaders(resp *fasthttp.Response, br *bufio.Reader) (*bufio.Reader, error) {
 	rd := br
 	read := func() error {
-		err := resp.Header.Read(rd)
-		if err == nil || rd.Size() >= maxResponseHeaderBufferSize {
-			return err
+		for {
+			err := resp.Header.Read(rd)
+			if err == nil || rd.Size() >= maxResponseHeaderBufferSize {
+				return err
+			}
+			var small *fasthttp.ErrSmallBuffer
+			if !errors.As(err, &small) {
+				return err
+			}
+			rd = bufio.NewReaderSize(rd, min(2*rd.Size(), maxResponseHeaderBufferSize))
 		}
-		var small *fasthttp.ErrSmallBuffer
-		if !errors.As(err, &small) {
-			return err
-		}
-		rd = bufio.NewReaderSize(rd, maxResponseHeaderBufferSize)
-		return resp.Header.Read(rd)
 	}
 	if err := read(); err != nil {
 		return rd, err
