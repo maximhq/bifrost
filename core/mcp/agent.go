@@ -301,7 +301,9 @@ func (a *AgentModeExecutor) executeAgent(
 			// Execute all auto-executable tool calls parallelly
 			wg := sync.WaitGroup{}
 			wg.Add(len(autoExecutableTools))
-			channelToolResults := make(chan *schemas.ChatMessage, len(autoExecutableTools))
+			// Each result carries the send-back cost the gate attached to its tool, so the
+			// turn is summed while draining, with no state shared between the goroutines.
+			channelToolResults := make(chan agentToolResult, len(autoExecutableTools))
 			var authRequiredErr *schemas.MCPAuthRequiredError
 			var authRequiredOnce sync.Once
 			for _, toolCall := range autoExecutableTools {
@@ -322,6 +324,10 @@ func (a *AgentModeExecutor) executeAgent(
 					}
 
 					mcpResponse, toolErr := executeToolFunc(toolCtx, mcpRequest)
+					var cost *schemas.BifrostCost
+					if mcpResponse != nil {
+						cost = mcpResponse.ExtraFields.Cost
+					}
 					if toolErr != nil {
 						// Check if this is a per-user auth-required error
 						var authErr *schemas.MCPAuthRequiredError
@@ -329,22 +335,29 @@ func (a *AgentModeExecutor) executeAgent(
 							authRequiredOnce.Do(func() {
 								authRequiredErr = authErr
 							})
-							channelToolResults <- createToolResultMessage(toolCall, "", toolErr)
+							channelToolResults <- agentToolResult{message: createToolResultMessage(toolCall, "", toolErr), cost: cost}
 							return
 						}
 						a.logger.Warn("Tool execution failed: %v", toolErr)
-						channelToolResults <- createToolResultMessage(toolCall, "", toolErr)
+						channelToolResults <- agentToolResult{message: createToolResultMessage(toolCall, "", toolErr), cost: cost}
 					} else if mcpResponse != nil && mcpResponse.ChatMessage != nil {
-						channelToolResults <- mcpResponse.ChatMessage
+						channelToolResults <- agentToolResult{message: mcpResponse.ChatMessage, cost: cost}
 					} else {
 						// Fallback: empty result when mcpResponse is missing the chat message
 						// (either nil mcpResponse, missing execute-tool payload, or nil ChatMessage).
-						channelToolResults <- createToolResultMessage(toolCall, "", nil)
+						channelToolResults <- agentToolResult{message: createToolResultMessage(toolCall, "", nil), cost: cost}
 					}
 				}(toolCall)
 			}
 			wg.Wait()
 			close(channelToolResults)
+
+			// Collect tool results and the turn's tool cost
+			executedToolResults = make([]*schemas.ChatMessage, 0, len(autoExecutableTools))
+			for result := range channelToolResults {
+				executedToolResults = append(executedToolResults, result.message)
+				accumulatedCost = accumulatedCost.Add(result.cost)
+			}
 
 			// If any tool required per-user OAuth, stop the agent loop and return the error
 			if authRequiredErr != nil {
@@ -362,12 +375,6 @@ func (a *AgentModeExecutor) executeAgent(
 						Cost:            accumulatedCost, // the turns that already ran
 					},
 				}
-			}
-
-			// Collect tool results
-			executedToolResults = make([]*schemas.ChatMessage, 0, len(autoExecutableTools))
-			for toolResult := range channelToolResults {
-				executedToolResults = append(executedToolResults, toolResult)
 			}
 
 			// Track executed tool results and calls across all iterations
@@ -557,4 +564,11 @@ func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager C
 	}
 
 	return allClientNames, allowedTools
+}
+
+// agentToolResult is one auto-executed tool's message and the send-back cost the
+// plugin gate attached to it, nil when the cost is off or the tool is unpriced.
+type agentToolResult struct {
+	message *schemas.ChatMessage
+	cost    *schemas.BifrostCost
 }

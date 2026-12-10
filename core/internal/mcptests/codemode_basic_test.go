@@ -8,6 +8,8 @@ import (
 	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/mcp/codemode/starlark"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -160,6 +162,58 @@ func TestCodeMode_NestedToolWaitCountsAsUpstream(t *testing.T) {
 	upstream, ok := schemas.GetUpstreamLatency(ctx)
 	require.True(t, ok, "no upstream accumulator on the context")
 	assert.GreaterOrEqual(t, upstream, 2*toolDelay, "upstream = %v, want >= %v: the nested tool waits were reported as Bifrost overhead", upstream, 2*toolDelay)
+}
+
+// With send-back cost on, executeToolCode returns the total of the priced tools its code called:
+// each nested call is priced at the plugin gate, Starlark adds those prices up, and the total is
+// attached to executeToolCode's result after the gate. Unpriced calls add nothing; off, no cost.
+func TestCodeMode_ExecuteToolCodeCarriesNestedToolCosts(t *testing.T) {
+	t.Parallel()
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("send back cost %v", enabled), func(t *testing.T) {
+			logger := newTestLogger(t)
+			manager := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{
+				PluginPipelineProvider: func() interface{} { return &noopPluginPipeline{} },
+				ReleasePluginPipeline:  func(interface{}) {},
+				ResponseCostEnabled:    func(*schemas.BifrostContext) bool { return enabled },
+			}, nil, logger, starlark.NewStarlarkCodeMode(nil, logger))
+			require.NoError(t, RegisterEchoTool(manager))
+			free := schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{
+				Name:       "free",
+				Parameters: &schemas.ToolFunctionParameters{Type: "object"},
+			}}
+			require.NoError(t, manager.RegisterTool("free", "Answers without a price", func(any) (string, error) {
+				return "free", nil
+			}, free))
+			for _, client := range manager.GetClients() {
+				if client.ExecutionConfig.ID == "bifrostInternal" {
+					config := client.ExecutionConfig
+					config.IsCodeModeClient = true
+					config.ToolsToExecute = []string{"*"}
+					config.ToolPricing = map[string]float64{"echo": 0.002}
+					require.NoError(t, manager.UpdateClient(config.ID, config))
+				}
+			}
+
+			ctx := createTestContext()
+			capture := ctx.CaptureMCPToolCost()
+			toolCall := CreateExecuteToolCodeCall("call-nested-cost", "a = bifrostInternal.echo(message=\"a\")\nb = bifrostInternal.echo(message=\"b\")\nc = bifrostInternal.free()\nresult = [a, b, c]")
+			result, bifrostErr := manager.ExecuteChatTool(ctx, &toolCall)
+			require.Nil(t, bifrostErr, "code mode execution failed")
+			require.NotNil(t, result)
+			_, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			require.False(t, hasError, "code mode script failed: %s", errorMsg)
+
+			if !enabled {
+				assert.Nil(t, capture.Cost)
+				return
+			}
+			require.NotNil(t, capture.Cost, "executeToolCode carries its nested calls' total")
+			assert.InDelta(t, 0.004, capture.Cost.TotalCost, 1e-12)
+			require.NotNil(t, capture.Cost.AdditionalCostDetails)
+			assert.InDelta(t, 0.004, capture.Cost.AdditionalCostDetails.MCPCost, 1e-12)
+		})
+	}
 }
 
 // TestCodeMode_MultiServer_ParallelExecution tests parallel execution across multiple servers

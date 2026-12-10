@@ -194,7 +194,7 @@ func (m *MCPManager) RunWithPluginPipeline(
 			}
 			return resp, bErr
 		}
-		return resp, nil
+		return m.withToolCost(ctx, mcpReqType, resp), nil
 	}
 	defer m.ReleasePluginPipeline(pipeline)
 
@@ -273,7 +273,8 @@ func (m *MCPManager) RunWithPluginPipeline(
 	if finalErr != nil {
 		return finalResp, finalErr
 	}
-	return finalResp, nil
+	// Priced after the PostHooks, on a copy: plugins may still hold finalResp.
+	return m.withToolCost(ctx, mcpReqType, finalResp), nil
 }
 
 // MCPConnectOpFunc is the closure each Connect call site provides to

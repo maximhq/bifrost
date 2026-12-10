@@ -98,6 +98,9 @@ func (m *MCPManager) executeToolWithHooks(
 		}
 	}
 
+	// Send back cost: the total an executeToolCode run adds up from the prices the gate gave
+	// its nested tool calls, so it is nil when the setting is off.
+	var codeModeCost *schemas.BifrostCost
 	resp, bErr := m.RunWithPluginPipeline(ctx, request, func(preReq *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
 		// A plugin may have retargeted the request; connect runs only for the
 		// tool it was decided on, and only as the plugins were told it would.
@@ -122,7 +125,7 @@ func (m *MCPManager) executeToolWithHooks(
 			resolvedToolPtr = &resolvedTool
 		}
 
-		result, opErr := m.toolsManager.executeToolWithResolved(ctx, preReq, conn, executionConfig, resolvedToolPtr)
+		result, opErr := m.toolsManager.executeToolWithResolved(ctx, preReq, conn, executionConfig, resolvedToolPtr, func(cost *schemas.BifrostCost) { codeModeCost = cost })
 		if opErr != nil {
 			return nil, opErr
 		}
@@ -135,6 +138,10 @@ func (m *MCPManager) executeToolWithHooks(
 	if bErr != nil {
 		bErr.ExtraFields.RequestType = requestType
 		return nil, bErr
+	}
+	// Attached after the PostHooks on a copy, as the gate prices every other tool.
+	if resp != nil && resp.ExtraFields.Cost == nil && codeModeCost != nil && codeModeCost.TotalCost > 0 {
+		resp = resp.WithCost(codeModeCost)
 	}
 	return resp, nil
 }
@@ -330,6 +337,10 @@ func (m *MCPManager) ExecuteChatTool(ctx *schemas.BifrostContext, toolCall *sche
 		}
 	}
 
+	// A capture reused from an earlier call must not report that call's cost if this one fails.
+	if capture := toolCostCapture(ctx); capture != nil {
+		capture.Cost = nil
+	}
 	mcpRequest := getMCPRequest()
 	mcpRequest.RequestType = schemas.MCPRequestTypeChatToolCall
 	mcpRequest.ChatAssistantMessageToolCall = toolCall
@@ -346,6 +357,7 @@ func (m *MCPManager) ExecuteChatTool(ctx *schemas.BifrostContext, toolCall *sche
 			ExtraFields:    schemas.BifrostErrorExtraFields{RequestType: schemas.ChatCompletionRequest},
 		}
 	}
+	captureToolCost(ctx, result)
 	return result.ChatMessage, nil
 }
 
@@ -360,6 +372,10 @@ func (m *MCPManager) ExecuteResponsesTool(ctx *schemas.BifrostContext, toolCall 
 		}
 	}
 
+	// A capture reused from an earlier call must not report that call's cost if this one fails.
+	if capture := toolCostCapture(ctx); capture != nil {
+		capture.Cost = nil
+	}
 	mcpRequest := getMCPRequest()
 	mcpRequest.RequestType = schemas.MCPRequestTypeResponsesToolCall
 	mcpRequest.ResponsesToolMessage = toolCall
@@ -376,5 +392,6 @@ func (m *MCPManager) ExecuteResponsesTool(ctx *schemas.BifrostContext, toolCall 
 			ExtraFields:    schemas.BifrostErrorExtraFields{RequestType: schemas.ResponsesRequest},
 		}
 	}
+	captureToolCost(ctx, result)
 	return result.ResponsesMessage, nil
 }

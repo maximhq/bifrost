@@ -23,6 +23,7 @@ type ExecutionResult struct {
 	Errors          *ExecutionError      `json:"errors,omitempty"`
 	Environment     ExecutionEnvironment `json:"environment"`
 	FailedToolCalls int                  `json:"failed_tool_calls,omitempty"` // nested calls that returned an error result
+	Cost            *schemas.BifrostCost `json:"-"`                           // send-back cost of the nested calls, nil when none was priced
 }
 
 // ExecutionErrorType represents the type of execution error
@@ -105,8 +106,9 @@ func (s *StarlarkCodeMode) createExecuteToolCodeTool() schemas.ChatTool {
 	}
 }
 
-// handleExecuteToolCode handles the executeToolCode tool call.
-func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
+// handleExecuteToolCode handles the executeToolCode tool call. It also returns the
+// send-back cost of the tool calls the code made, nil when none was priced.
+func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost, error) {
 	toolName := "unknown"
 	if toolCall.Function.Name != nil {
 		toolName = *toolCall.Function.Name
@@ -117,13 +119,13 @@ func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, to
 	var arguments map[string]interface{}
 	if err := sonic.Unmarshal([]byte(toolCall.Function.Arguments), &arguments); err != nil {
 		s.logger.Debug("%s Failed to parse tool arguments: %v", codemcp.CodeModeLogPrefix, err)
-		return nil, fmt.Errorf("failed to parse tool arguments: %v", err)
+		return nil, nil, fmt.Errorf("failed to parse tool arguments: %v", err)
 	}
 
 	code, ok := arguments["code"].(string)
 	if !ok || code == "" {
 		s.logger.Debug("%s Code parameter missing or empty", codemcp.CodeModeLogPrefix)
-		return nil, fmt.Errorf("code parameter is required and must be a non-empty string")
+		return nil, nil, fmt.Errorf("code parameter is required and must be a non-empty string")
 	}
 
 	s.logger.Debug("%s Starting code execution", codemcp.CodeModeLogPrefix)
@@ -200,7 +202,7 @@ func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, to
 	s.logger.Debug("%s Returning tool response message. Execution success: %v", codemcp.CodeModeLogPrefix, executionSuccess)
 	// A failed sandbox run already reports the failure in responseText, but without
 	// the marker the model reads that text as an ordinary result.
-	return createToolResponseMessage(toolCall, responseText, !executionSuccess), nil
+	return createToolResponseMessage(toolCall, responseText, !executionSuccess), result.Cost, nil
 }
 
 // executeCode executes Python (Starlark) code in a sandboxed interpreter with MCP tool bindings.
@@ -227,12 +229,17 @@ func (s *StarlarkCodeMode) executeCode(ctx *schemas.BifrostContext, code string)
 	}
 	timeoutCtx, cancel := context.WithTimeout(ctx, s.getToolExecutionTimeout())
 	defer cancel()
-	// A script's tool calls run one at a time on its thread, so a plain counter is safe.
-	failedCalls := 0
+	// A script's tool calls run one at a time on its thread, so plain counters are safe. They
+	// share one variable so the callback that captures them costs a single allocation.
+	var nested struct {
+		failedCalls int
+		cost        *schemas.BifrostCost
+	}
 	result := runSandbox(timeoutCtx, limits, code, bindings, func(callCtx context.Context, client, tool string, args map[string]interface{}, log func(string)) (interface{}, error) {
-		return s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), client, tool, args, log, func() { failedCalls++ })
+		return s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), client, tool, args, log, func() { nested.failedCalls++ }, func(c *schemas.BifrostCost) { nested.cost = nested.cost.Add(c) })
 	})
-	result.FailedToolCalls = failedCalls
+	result.FailedToolCalls = nested.failedCalls
+	result.Cost = nested.cost
 	return result
 }
 
@@ -250,8 +257,9 @@ func completionLine(failedCalls int) string {
 }
 
 // callMCPTool calls an MCP tool and returns the result. onToolError is called when the tool
-// answers with an error result that is handed to the script rather than raised.
-func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, toolName string, args map[string]interface{}, appendLog func(string), onToolError func()) (interface{}, error) {
+// answers with an error result that is handed to the script rather than raised. onCost
+// receives the call's send-back cost as the plugin gate returned it, nil when unpriced.
+func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, toolName string, args map[string]interface{}, appendLog func(string), onToolError func(), onCost func(*schemas.BifrostCost)) (interface{}, error) {
 	// Get available tools per client
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 
@@ -476,6 +484,12 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 			},
 		}, nil
 	})
+
+	// Counted before the result is checked: a result raised into the script or over a limit
+	// below was still executed, and governance charges it like any other.
+	if finalErr == nil && finalResp != nil {
+		onCost(finalResp.ExtraFields.Cost)
+	}
 
 	if finalErr != nil {
 		// Rejected by the pipeline: its content must not reach the caller via the log.

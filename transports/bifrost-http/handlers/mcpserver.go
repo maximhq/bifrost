@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -508,9 +509,10 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 		},
 	}
 
-	// Execute the tool via tool executor
+	// Execute the tool via tool executor.
 	ctx = withInputResumption(withCallerCapabilities(ctx), request.Params.MultiRoundTripParams)
 	ctx = withProgressRelay(ctx, request.Params.Meta)
+	ctx, costCapture := h.toolCostCapture(ctx)
 	toolMessage, err := h.toolManager.ExecuteChatMCPTool(ctx, &toolCall)
 	if err != nil {
 		logger.Debug("[mcp-server] tool handler error tool=%q error=%s", toolName, bifrost.GetErrorMessage(err))
@@ -522,6 +524,9 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 	logger.Debug("[mcp-server] tool handler success tool=%q", toolName)
 
 	result := gatewayToolResult(toolMessage, declaresOutputSchema)
+	if costCapture != nil && costCapture.Cost != nil {
+		result.Meta = withBifrostCostMeta(result.Meta, costCapture.Cost)
+	}
 	if result.NeedsInput() {
 		// The caller's retry names this call, so its rounds share one id in the MCP logs.
 		result.RequestState = coremcp.WrapRoundTripState(coremcp.CallRoundTripID(ctx), result.RequestState)
@@ -552,6 +557,37 @@ func withProgressRelay(ctx context.Context, meta *mcp.Meta) context.Context {
 			logger.Debug("[mcp-server] progress not relayed: %v", err)
 		}
 	}))
+}
+
+// toolCostCapture returns ctx carrying a capture for the call's send-back cost, found through the
+// child context the executor creates for the call, and the capture. The cost is on when the
+// request's x-bf-send-back-cost override says so, else when client.send_back_cost is set; a call
+// with it off gets ctx unchanged and a nil capture.
+func (h *MCPServerHandler) toolCostCapture(ctx context.Context) (context.Context, *schemas.MCPToolCostCapture) {
+	enabled, overridden := ctx.Value(schemas.BifrostContextKeySendBackCost).(bool)
+	if !overridden {
+		enabled = h.config.ClientConfig != nil && h.config.ClientConfig.SendBackCost
+	}
+	if !enabled {
+		return ctx, nil
+	}
+	return schemas.WithMCPToolCostCapture(ctx)
+}
+
+// bifrostCostMetaKey names the send-back cost in a tools/call result's _meta. Headers cannot carry it:
+// an SSE answer has already sent them, so _meta is the one per-result channel.
+const bifrostCostMetaKey = "bifrost/cost"
+
+// withBifrostCostMeta returns a new _meta holding every field of meta plus the call's send-back cost.
+// gatewayToolResult's copy of an upstream result shares its _meta, so meta itself is never written.
+func withBifrostCostMeta(meta *mcp.Meta, cost *schemas.BifrostCost) *mcp.Meta {
+	out := &mcp.Meta{AdditionalFields: map[string]any{}}
+	if meta != nil {
+		out.ProgressToken = meta.ProgressToken
+		maps.Copy(out.AdditionalFields, meta.AdditionalFields)
+	}
+	out.AdditionalFields[bifrostCostMetaKey] = cost
+	return out
 }
 
 // gatewayTool is the MCP form of a Bifrost tool, as tools/list sends it.

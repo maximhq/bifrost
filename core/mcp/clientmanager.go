@@ -2373,7 +2373,6 @@ func (m *MCPManager) UpdateClient(id string, updatedConfig *schemas.MCPClientCon
 			State:                  client.ExecutionConfig.State,
 			InProcessServer:        client.ExecutionConfig.InProcessServer,
 			ConfigHash:             client.ExecutionConfig.ConfigHash,
-			ToolPricing:            maps.Clone(client.ExecutionConfig.ToolPricing),
 			DiscoveredTools:        rebindToolsToClientName(discoveredTools, updatedConfig.Name),
 			DiscoveredInstructions: discoveredInstructions,
 
@@ -2382,6 +2381,7 @@ func (m *MCPManager) UpdateClient(id string, updatedConfig *schemas.MCPClientCon
 			DiscoveredPrompts:           rebindPromptsToClientName(discovered.DiscoveredPrompts, updatedConfig.Name),
 			// Updatable fields - copy from updated config with proper cloning
 			Name:                   updatedConfig.Name,
+			ToolPricing:            maps.Clone(updatedConfig.ToolPricing), // read by the send-back-cost gate on every priced call
 			IsCodeModeClient:       updatedConfig.IsCodeModeClient,
 			ServerTypeOnSlug:       updatedConfig.ServerTypeOnSlug,
 			Headers:                maps.Clone(updatedConfig.Headers),
