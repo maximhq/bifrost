@@ -119,6 +119,7 @@ func ExtractPayload(l *Log) map[string]string {
 	if l.Metadata != nil && *l.Metadata != "" {
 		m["metadata"] = *l.Metadata
 	}
+	putIfPresent(m, "safeguards", l.Safeguards)
 	m["provider"] = l.Provider
 	m["model"] = l.Model
 	m["status"] = l.Status
