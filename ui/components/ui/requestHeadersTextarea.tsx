@@ -1,14 +1,11 @@
 import { Textarea } from "@/components/ui/textarea";
 import { parseArrayFromText } from "@/lib/utils/array";
-import { useEffect, useRef, useState } from "react";
+import { type ComponentProps, useEffect, useRef, useState } from "react";
 
-interface RequestHeadersTextareaProps {
+// The rest of the textarea props are forwarded, so FormControl's id and aria-* reach the textarea.
+interface RequestHeadersTextareaProps extends Omit<ComponentProps<typeof Textarea>, "value" | "onChange"> {
 	value: string[];
 	onChange: (value: string[]) => void;
-	disabled?: boolean;
-	className?: string;
-	placeholder?: string;
-	"data-testid"?: string;
 }
 
 export function RequestHeadersTextarea({ value, onChange, disabled, className, placeholder, ...rest }: RequestHeadersTextareaProps) {
@@ -24,6 +21,7 @@ export function RequestHeadersTextarea({ value, onChange, disabled, className, p
 
 	return (
 		<Textarea
+			{...rest}
 			className={className}
 			placeholder={placeholder}
 			disabled={disabled}
@@ -32,7 +30,6 @@ export function RequestHeadersTextarea({ value, onChange, disabled, className, p
 				setText(e.target.value);
 				onChange(parseArrayFromText(e.target.value));
 			}}
-			data-testid={rest["data-testid"]}
 		/>
 	);
 }

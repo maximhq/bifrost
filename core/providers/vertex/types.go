@@ -523,7 +523,8 @@ type VertexBatchOutputLine struct {
 type gcsObjectMetadata struct {
 	Name        string            `json:"name"`
 	Bucket      string            `json:"bucket"`
-	Size        string            `json:"size"` // int64 serialised as string by GCS
+	Size        string            `json:"size"`       // int64 serialised as string by GCS
+	Generation  string            `json:"generation"` // the object version, int64 serialised as string by GCS
 	ContentType string            `json:"contentType"`
 	TimeCreated string            `json:"timeCreated"` // RFC3339
 	Updated     string            `json:"updated"`     // RFC3339

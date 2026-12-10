@@ -4,8 +4,8 @@ set -euo pipefail
 # API integrations test: compiles bifrost-http, runs it against PostgreSQL using
 # tests/config.json (with a runtime config_store/logs_store overlay), then runs
 # the api-management newman collection via tests/e2e/api/runners/run-newman-api-tests.sh.
-# The Warp (unless SKIP_WARP=1), routing-wiring and model-catalog-wiring collections follow, each on a
-# server of its own.
+# The Warp (unless SKIP_WARP=1), routing-wiring, model-catalog-wiring and relay harness collections
+# follow, each on a server of its own.
 
 if command -v readlink >/dev/null 2>&1 && readlink -f "$0" >/dev/null 2>&1; then
   SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
@@ -255,6 +255,12 @@ echo "🧪 Running model-catalog-wiring newman collection..."
 echo ""
 echo "🧪 Running semantic cache wiring newman collection (Redis and Weaviate)..."
 "$REPO_ROOT/tests/e2e/api/runners/individual/run-newman-semantic-cache-wiring-tests.sh" --binary "$BIFROST_BINARY" --port "$((PORT + 11))" --store both $REPORT_ARGS
+
+# The relay harness boots a clean server on the python profile's harness-relay-* relays and the
+# local relay upstream fixture, so it calls nothing outside this machine.
+echo ""
+echo "🧪 Running relay harness newman collection..."
+"$REPO_ROOT/tests/e2e/api/runners/individual/run-newman-relay-harness-tests.sh" --binary "$BIFROST_BINARY" --port "$((PORT + 12))" $REPORT_ARGS
 # The log-store matrix boots a clean server per log-store configuration (sqlite, postgres, and
 # the hybrid store over a local fake S3, with and without offload exclusions), because the store
 # is read at boot only, and runs the content-logging matrix (LLM and relay rows) and the relay

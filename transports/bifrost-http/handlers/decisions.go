@@ -45,9 +45,9 @@ type decisionRule struct {
 // provider's name-based fallback (the gpt-6-luna family on OpenAI, a TypeSafe System
 // One model on OpenRouter, a Clef model on Cloudflare, a decider model on Perplexity,
 // a System One model on Ollama, an ai_decide or System One model on Databricks, a
-// decision-models/ slug on Baseten, a Gemini Decision model on Gemini, a Microsoft
-// decision model or the gpt-6-luna family on Azure, which serves it on
-// /openai/v1/decisions). Any other provider hosting gpt-6-luna serves it as a chat
+// decision-models/ slug on Baseten, a Gemini Decision model on Gemini, Rune on
+// Fireworks, a Microsoft decision model or the gpt-6-luna family on Azure, which
+// serves it on /openai/v1/decisions). Any other provider hosting gpt-6-luna serves it as a chat
 // model (OpenRouter serves its decisions under its own id,
 // openai/gpt-6-luna-decisions, marked by its datasheet row).
 //
@@ -114,6 +114,8 @@ func decisionRuleForTarget(config *lib.Config, provider schemas.ModelProvider, l
 		rule.dedicated = schemas.IsBasetenDecisionModel(model)
 	case schemas.Gemini:
 		rule.dedicated = schemas.IsGeminiDecisionModel(model)
+	case schemas.Fireworks:
+		rule.dedicated = schemas.IsFireworksDecisionModel(model)
 	}
 	if provider != schemas.OpenAI && provider != schemas.Azure {
 		rule.fallback = rule.dedicated
