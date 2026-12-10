@@ -318,6 +318,39 @@ func PresentedAnyCredential(ctx *schemas.BifrostContext) bool {
 	return presentedGrantBearingCredential(ctx) || hasDirectKeyAuth(ctx)
 }
 
+// AnonymousListingRefusal answers a models listing before it fans out: with auth enforced on
+// inference, a listing that presented no credential gets the virtual_key_required refusal once,
+// where the fan-out would have run the pipeline, and been refused, once per configured provider.
+// Nil means the listing may proceed. The native GET /v1/models handler and the drop-in listings
+// (/openai/v1/models, /anthropic/v1/models, /genai/v1beta/models) both ask this, so an anonymous
+// probe gets the same answer on every route.
+func AnonymousListingRefusal(ctx *schemas.BifrostContext, authEnforced bool) *schemas.BifrostError {
+	if !authEnforced || PresentedAnyCredential(ctx) {
+		return nil
+	}
+	enterprise, _ := ctx.Value(schemas.BifrostContextKeyIsEnterprise).(bool)
+	refusal := virtualKeyRequiredError(enterprise)
+	refusal.ExtraFields.RequestType = schemas.ListModelsRequest
+	return refusal
+}
+
+// virtualKeyRequiredError is the refusal for a request that presented no credential while auth is
+// enforced on inference.
+func virtualKeyRequiredError(enterprise bool) *schemas.BifrostError {
+	message := "virtual key is required. Provide a virtual key via the x-bf-vk header."
+	if enterprise {
+		message = "authentication is required. Provide a virtual key (x-bf-vk), API key, or user token."
+	}
+	return &schemas.BifrostError{
+		Type:       new("virtual_key_required"),
+		StatusCode: new(401),
+		Error:      &schemas.ErrorField{Message: message},
+		// Declared, like every other refusal here: left to ClassifyErrorType, a bare 401 reads
+		// as the provider rejecting Bifrost's key.
+		ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied},
+	}
+}
+
 // presentedCredentialFor answers Evaluate's first step for one request: did it carry a credential
 // that counts for what it is asking to do? For a model call that is PresentedAnyCredential. A
 // direct key counts there because the caller is supplying the provider credential the call will

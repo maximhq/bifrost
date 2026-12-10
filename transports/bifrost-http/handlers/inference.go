@@ -25,6 +25,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/providers/typesafe"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -999,6 +1000,12 @@ func (h *CompletionHandler) listModels(ctx *fasthttp.RequestCtx) {
 	defer cancel() // Ensure cleanup on function exit
 	if bifrostCtx == nil {
 		SendError(ctx, fasthttp.StatusBadRequest, "Failed to convert context")
+		return
+	}
+	// Refuse an anonymous listing once here: past this point governance refuses it again for every
+	// configured provider and core logs one warning per provider.
+	if refusal := governance.AnonymousListingRefusal(bifrostCtx, h.config.ClientSettings().EnforceAuthOnInference); refusal != nil {
+		SendBifrostError(ctx, refusal)
 		return
 	}
 	if provider == "" {
