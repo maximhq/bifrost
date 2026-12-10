@@ -162,6 +162,7 @@ const PROVIDER_KEYWORDS = {
   replicate: ["replicate", "/replicate", "flux", "black-forest-labs"],
   runware: ["runware", "runware/"],
   machgen: ["machgen", "machgen/"],
+  iteracompute: ["iteracompute", "iteracompute/"],
   typesafe: ["typesafe", "/typesafe", "jev-"],
   // Not a provider: MCP management rows (OAuth discovery, client registration) name no model, so no
   // provider fork selects them. PROVIDER=mcp runs them, together with FEATURE to narrow the set.
@@ -389,6 +390,11 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   const isMachGen = haystack.includes("machgen");
   if (provider === "machgen") return isMachGen;
   if (isMachGen) return false;
+  // IteraCompute is a multi-vendor aggregator ("iteracompute/Auto", "iteracompute/openai/...",
+  // "iteracompute/anthropic/..."), so route its rows exclusively to iteracompute.
+  const isIteraCompute = haystack.includes("iteracompute");
+  if (provider === "iteracompute") return isIteraCompute;
+  if (isIteraCompute) return false;
 
   // Soniox rows on the OpenAI drop-in routes carry the openai keywords in their URL, so route them exclusively to soniox.
   // A Soniox row is known by its model prefix, name, URL or folder; prose in a request body is not identity.

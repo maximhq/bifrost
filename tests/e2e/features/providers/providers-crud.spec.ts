@@ -791,6 +791,39 @@ test.describe("Providers", () => {
       expect(saved, "saved key must be listed").toBeTruthy();
       expect(saved?.models).toEqual(["*"]);
     });
+
+    test("should add IteraCompute from the provider list and save a key", async ({
+      providersPage,
+      page,
+    }) => {
+      if (!(await providersPage.providerExists("iteracompute"))) {
+        await providersPage.addKnownProviderFromDropdown("iteracompute");
+        createdProviders.push("iteracompute");
+      }
+      await expect(providersPage.getProviderItem("iteracompute")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("iteracompute");
+
+      const keyData = createProviderKeyData({
+        name: `IteraCompute-Key-${Date.now()}`,
+        value: "ic-e2e-iteracompute-key",
+        weight: 1.0,
+      });
+      createdKeys.push({ provider: "iteracompute", keyName: keyData.name });
+
+      await providersPage.addKey(keyData);
+      expect(await providersPage.keyExists(keyData.name)).toBe(true);
+
+      const keysResponse = await page.request.get("/api/providers/iteracompute/keys");
+      expect(keysResponse.ok()).toBe(true);
+      const provider = (await keysResponse.json()) as {
+        keys: { name: string; models?: string[] }[];
+      };
+      const saved = provider.keys.find((k) => k.name === keyData.name);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.models).toEqual(["*"]);
+    });
   });
 
   test.describe("Custom Providers", () => {
