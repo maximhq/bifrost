@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/webhooks"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -33,7 +34,7 @@ import (
 // peers so their in-memory copies (read by the submit path and the delivery
 // worker) stay current.
 type WebhookEndpointManager interface {
-	ReloadWebhookEndpoint(ctx context.Context, id string) error
+	ReloadWebhookEndpoint(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveWebhookEndpoint(ctx context.Context, id string) error
 }
 
@@ -46,14 +47,20 @@ type WebhookHandler struct {
 
 // NewWebhookHandler creates a new webhook admin handler. The manager refreshes
 // (and, in a cluster, propagates) the in-memory endpoint store after each
-// mutation. The dispatcher may be nil when delivery is not configured; test
-// deliveries are then refused.
-func NewWebhookHandler(manager WebhookEndpointManager, store *lib.Config, dispatcher *webhooks.Dispatcher) *WebhookHandler {
+// mutation. manager and store are required. The dispatcher may be nil when delivery is not
+// configured; test deliveries are then refused.
+func NewWebhookHandler(manager WebhookEndpointManager, store *lib.Config, dispatcher *webhooks.Dispatcher) (*WebhookHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("webhook", "manager")
+	}
+	if store == nil {
+		return nil, MissingDependency("webhook", "store")
+	}
 	return &WebhookHandler{
 		manager:    manager,
 		store:      store,
 		dispatcher: dispatcher,
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the webhook admin routes.
@@ -265,19 +272,21 @@ func (h *WebhookHandler) createWebhookEndpoint(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to create webhook endpoint: %v", err))
 		return
 	}
-	// Refresh memory so the delivery worker can serve this endpoint.
-	if err := h.manager.ReloadWebhookEndpoint(ctx, endpoint.ID); err != nil {
-		// The row is committed, so record the change even though the in-memory refresh failed.
-		lib.RecordAuditChange(ctx, "webhook.created", "webhook", endpoint.ID, endpoint.Name, nil, auditWebhookEndpoint(endpoint))
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to reload webhook endpoint in memory: %v, please restart bifrost to sync with the database", err))
-		return
-	}
 	lib.RecordAuditChange(ctx, "webhook.created", "webhook", endpoint.ID, endpoint.Name, nil, auditWebhookEndpoint(endpoint))
+	// Refresh memory so the delivery worker can serve this endpoint. The secret is shown only in
+	// this response, so a failed refresh still answers with it and loaded false: the row is saved,
+	// and the endpoint starts delivering once memory reloads it.
+	loaded := true
+	if err := h.manager.ReloadWebhookEndpoint(ctx, endpoint.ID); err != nil {
+		logger.Error("failed to reload webhook endpoint %s after create: %v", endpoint.ID, err)
+		loaded = false
+	}
 	// The store left the plaintext secret on the struct after commit, so this
 	// response can show it exactly once.
 	SendJSONWithStatus(ctx, map[string]any{
 		"endpoint": redactedWebhookEndpoint(endpoint),
 		"secret":   endpoint.Secret.GetValue(),
+		"loaded":   loaded,
 	}, fasthttp.StatusCreated)
 }
 
@@ -295,30 +304,23 @@ func (h *WebhookHandler) updateWebhookEndpoint(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "Invalid request payload")
 		return
 	}
-	// Masked header values round-tripped from a read are placeholders, not
-	// real values — restore the stored value so an edit that touches other
-	// fields cannot corrupt the headers.
-	existing, hasExisting := h.store.WebhookEndpointByID(id)
-	var before json.RawMessage
-	if hasExisting {
-		before = auditWebhookEndpoint(existing)
-	}
-	if len(req.Headers) > 0 && hasExisting {
-		for name, value := range req.Headers {
-			if value.IsMaskedPlaceholder() {
-				if stored, found := existing.Headers[name]; found {
-					req.Headers[name] = stored
-				}
-			}
+	// The stored row, not the live record, is what the update replaces: it gives the audit's
+	// before and the private-network gate. Masked header values round-tripped from a read are
+	// restored from the stored row inside the update's own transaction.
+	existing, err := h.store.ConfigStore.GetWebhookEndpointByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, "Webhook endpoint not found")
+			return
 		}
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to read webhook endpoint: %v", err))
+		return
 	}
+	before := auditWebhookEndpoint(existing)
 	endpoint := req.toTable(id)
 	if err := endpoint.Validate(); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
-	}
-	if !hasExisting {
-		existing = nil
 	}
 	if requireGenuineAuthForPrivateNetworkEndpoint(ctx, existing, endpoint) {
 		return
@@ -340,12 +342,14 @@ func (h *WebhookHandler) updateWebhookEndpoint(ctx *fasthttp.RequestCtx) {
 	// leaves workers on stale config behind a second read that could fail.
 	rec := lib.RecordAuditChange(ctx, "webhook.updated", "webhook", endpoint.ID, endpoint.Name, before, auditWebhookEndpoint(endpoint))
 	if err := h.manager.ReloadWebhookEndpoint(ctx, id); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to reload webhook endpoint in memory: %v, please restart bifrost to sync with the database", err))
+		logger.Error("failed to reload webhook endpoint %s after update: %v", id, err)
+		SendReloadFailure(ctx, "Webhook endpoint updated")
 		return
 	}
 	updated, ok := h.store.WebhookEndpointByID(id)
 	if !ok {
-		SendError(ctx, fasthttp.StatusInternalServerError, "Webhook endpoint missing from memory after reload, please restart bifrost to sync with the database")
+		logger.Error("webhook endpoint %s is missing from memory after its reload", id)
+		SendReloadFailure(ctx, "Webhook endpoint updated")
 		return
 	}
 	rec.SetAfter(auditWebhookEndpoint(updated))
@@ -371,14 +375,16 @@ func (h *WebhookHandler) deleteWebhookEndpoint(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusNotFound, "Webhook endpoint not found")
 			return
 		}
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to delete webhook endpoint: %v", err))
+		logger.Error("failed to delete webhook endpoint %s: %v", id, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete webhook endpoint")
 		return
 	}
-	// Remove from in-memory store via manager callback (non-fatal: DB already updated).
-	if err := h.manager.RemoveWebhookEndpoint(ctx, id); err != nil {
-		logger.Error("failed to remove webhook endpoint from memory: %v", err)
-	}
 	lib.RecordAuditChange(ctx, "webhook.deleted", "webhook", id, targetName, before, nil)
+	if err := h.manager.RemoveWebhookEndpoint(ctx, id); err != nil {
+		logger.Error("failed to remove webhook endpoint %s from memory after its delete: %v", id, err)
+		SendReloadFailure(ctx, "Webhook deleted")
+		return
+	}
 	SendJSON(ctx, map[string]any{"status": "success"})
 }
 
@@ -399,17 +405,19 @@ func (h *WebhookHandler) rotateWebhookEndpointSecret(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to rotate webhook secret: %v", err))
 		return
 	}
-	// Memory must sign with the new secret from this moment on.
-	if err := h.manager.ReloadWebhookEndpoint(ctx, id); err != nil {
-		// The row is committed, so record the change even though the in-memory refresh failed.
-		lib.RecordAuditChange(ctx, "webhook.secret_rotated", "webhook", rotated.ID, rotated.Name, nil, map[string]any{"webhook_id": rotated.ID, "secret_rotated": true})
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to reload webhook endpoint in memory: %v, please restart bifrost to sync with the database", err))
-		return
-	}
 	lib.RecordAuditChange(ctx, "webhook.secret_rotated", "webhook", rotated.ID, rotated.Name, nil, map[string]any{"webhook_id": rotated.ID, "secret_rotated": true})
+	// Memory must sign with the new secret from this moment on. The new secret is shown only in
+	// this response, so a failed refresh still answers with it and loaded false: memory keeps
+	// signing with the previous secret until it reloads the row.
+	loaded := true
+	if err := h.manager.ReloadWebhookEndpoint(ctx, id); err != nil {
+		logger.Error("failed to reload webhook endpoint %s after rotating its secret: %v", id, err)
+		loaded = false
+	}
 	SendJSON(ctx, map[string]any{
 		"endpoint": redactedWebhookEndpoint(rotated),
 		"secret":   rotated.Secret.GetValue(),
+		"loaded":   loaded,
 	})
 }
 

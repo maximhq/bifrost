@@ -445,7 +445,7 @@ A passthrough route forwards the request body as the provider reads it. When a k
 
 ### Relay access
 
-A virtual key can call a [relay](/relays/overview) only after you grant it that relay. A new key has no relay access, and each relay is granted separately. Relay access is separate from provider, MCP and agent access: a key that may call the `web-search` relay gains nothing on `/v1/chat/completions`, and the other way round.
+A virtual key can call a [relay](/relays/overview) only after you grant it that relay. A new key has no relay access, and each relay is granted separately, on all of its [routes](/relays/routes) or only some. Relay access is separate from provider, MCP and agent access: a key that may call the `web-search` relay gains nothing on `/v1/chat/completions`, and the other way round.
 
 <Tabs group="config-method">
 <Tab title="Web UI">
@@ -453,11 +453,31 @@ A virtual key can call a [relay](/relays/overview) only after you grant it that 
 1. Open **Virtual Keys** and create or edit a key.
 2. Find **Relay access**.
 3. Pick each relay the key may call from **Select a relay to add**. Each granted relay appears as a row with its address (`/relay/<name>`), which you can remove again.
-4. Save the key.
+4. In the row's route picker, keep **All routes** or pick only the routes the key may call. Picking a route clears **All routes**, and picking **All routes** clears the routes.
+5. Save the key.
 
-The key's details show the granted relays under **Relay access**, or **No relays granted**.
+The key's details show the granted relays and their routes under **Relay access**, or **No relays granted**.
 
-To grant relay access over the API, send `relay_grants` with [Create virtual key](/api-reference/governance/create-virtual-key) or [Update virtual key](/api-reference/governance/update-virtual-key). On update, `relay_grants` replaces the key's list: leave it out to keep the current grants, or send `[]` to remove them all. A name that matches no relay, or the same relay listed twice, is refused with `400`.
+To grant relay access over the API, send `relay_configs` with [Create virtual key](/api-reference/governance/create-virtual-key) or [Update virtual key](/api-reference/governance/update-virtual-key):
+
+```json
+{
+  "relay_configs": [
+    { "relay_name": "web-search", "routes": ["*"] },
+    { "relay_name": "translate", "routes": ["6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"] }
+  ]
+}
+```
+
+`routes` works like `allowed_models` on a provider config:
+
+| `routes` | The key may call |
+| --- | --- |
+| `["*"]` | every route of the relay, including calls no route matches when the relay has `skip_route_check` on |
+| route IDs | only those routes; a call that matches no route is refused |
+| omitted or `[]` | none of the relay |
+
+Route IDs are the `id` of each entry in the relay's `routes`, returned by [Get relay](/api-reference/relays/get-relay). On update, `relay_configs` replaces the key's list: leave it out to keep the current access, or send `[]` to remove it all. A name that matches no relay, a route ID that is not one of the relay's routes, or the same relay listed twice is refused with `400`.
 
 </Tab>
 <Tab title="config.json">
@@ -470,9 +490,9 @@ To grant relay access over the API, send `relay_grants` with [Create virtual key
         "id": "vk-research",
         "name": "research-assistant",
         "value": "env.RESEARCH_VK",
-        "relay_grants": [
-          { "relay_name": "web-search" },
-          { "relay_name": "translate" }
+        "relay_configs": [
+          { "relay_name": "web-search", "routes": ["*"] },
+          { "relay_name": "translate", "routes": ["6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"] }
         ]
       }
     ]
@@ -480,9 +500,9 @@ To grant relay access over the API, send `relay_grants` with [Create virtual key
 }
 ```
 
-Relays in the same file are loaded before virtual keys, so a key can be granted a relay declared next to it. A grant that names an unknown relay is skipped with a warning; the rest of the key is loaded.
+Relays in the same file are loaded before virtual keys, so a key can be granted a relay declared next to it. To name a route in the file, pin its `id` on the relay's route (see [Routes](/relays/routes#route-ids)). A grant that names an unknown relay is skipped with a warning; the rest of the key is loaded.
 
-When the key's entry is synced from the file, `relay_grants` is its whole list: leaving it out or setting `[]` leaves the key with no relays, and grants made in the dashboard are replaced. An entry is synced when it changes, and on every start when `config.json` is the [source of truth](/deployment-guides/config-json/source-of-truth).
+When the key's entry is synced from the file, `relay_configs` is its whole list: leaving it out or setting `[]` leaves the key with no relays, and grants made in the dashboard are replaced. An entry is synced when it changes, and on every start when `config.json` is the [source of truth](/deployment-guides/config-json/source-of-truth).
 
 </Tab>
 <Tab title="Helm">
@@ -494,9 +514,11 @@ bifrost:
       - id: vk-research
         name: research-assistant
         value: "env.RESEARCH_VK"
-        relay_grants:
+        relay_configs:
           - relay_name: web-search
+            routes: ["*"]
           - relay_name: translate
+            routes: ["6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"]
 
 # Load RESEARCH_VK into the pod from a Kubernetes Secret.
 # The value must start with sk-bf-, for example sk-bf-$(openssl rand -hex 24).
@@ -505,10 +527,14 @@ envFrom:
       name: research-virtual-key
 ```
 
-`relay_grants` follows the same sync rules as `config.json`.
+`relay_configs` follows the same sync rules as `config.json`.
 
 </Tab>
 </Tabs>
+
+<Note>
+`relay_grants` is deprecated but still works everywhere `relay_configs` does: `"relay_grants": [{ "relay_name": "web-search" }]` grants the whole relay, the same as `relay_configs` with `routes: ["*"]`. When a request or file entry has both, `relay_configs` is used and `relay_grants` is ignored. Responses still include `relay_grants`, listing only the relays the key may call on every route. Moving a `config.json` key from `relay_grants` to `relay_configs` with `["*"]` changes nothing, so the key is not synced again.
+</Note>
 
 The key is sent on relay calls the same way as on model calls (`x-bf-vk`, `Authorization: Bearer sk-bf-...` and so on). Bifrost reads it and never forwards it; the relay signs in to the API with its [own credential](/relays/configuration#authentication). See [Relay a POST request](/api-reference/relays/relay-a-post-request) in the API reference.
 
@@ -526,7 +552,7 @@ A key without access is refused before the API is called, with `403` and the typ
 Every call that reaches the API counts as one request against the rate limit, whether or not it is charged. Only [charged calls](/relays/routes#which-calls-are-charged) add their [price](/relays/pricing) to the budgets.
 
 <Note>
-On Bifrost Enterprise, a key whose team, customer or user holds an [access profile](/enterprise/access-profiles#configure-relay-access) takes its relays from that profile, and the key's own `relay_grants` are not used. Grant the relay on the profile instead.
+On Bifrost Enterprise, a key whose team, customer or user holds an [access profile](/enterprise/access-profiles#configure-relay-access) takes its relays from that profile, and the key's own `relay_configs` are not used. Grant the relay on the profile instead.
 </Note>
 
 <Warning>

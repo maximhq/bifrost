@@ -147,6 +147,26 @@ VertexKeyConfig:
       type: boolean
       default: false
       description: Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project.
+    batch_gcs_config:
+      type: object
+      description: >-
+        Cloud Storage buckets this key serves for Vertex file and batch operations. A key that lists
+        buckets serves only those buckets, and only objects inside an entry's prefix when one is set.
+        A key that lists none accepts whichever bucket the request names.
+      properties:
+        buckets:
+          type: array
+          items:
+            type: object
+            properties:
+              bucket_name:
+                type: string
+              prefix:
+                type: string
+                description: GCS object name prefix. Names a folder, so "jobs" and "jobs/" both mean objects under "jobs/".
+            required: [bucket_name]
+            additionalProperties: false
+      additionalProperties: false
     aws_workload_identity:
       type: object
       description: >-
@@ -217,6 +237,9 @@ BedrockKeyConfig:
                 type: string
               is_default:
                 type: boolean
+        allow_any_bucket:
+          type: boolean
+          description: With no buckets listed, let virtual-key callers name any S3 bucket the key's credentials reach. Without it, a key that lists no buckets refuses every caller-named S3 location for virtual-key requests. Has no effect on a key that lists buckets.
 
 SageMakerKeyConfig:
   type: object
@@ -767,6 +790,11 @@ ProviderResponse:
       type: boolean
     ignore_provider_cost:
       type: boolean
+    raw_request_response_mode:
+      type: string
+      enum: [all, errors_only]
+      default: all
+      description: Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success
     custom_provider_config:
       $ref: '#/CustomProviderConfig'
     openai_config:
@@ -822,6 +850,11 @@ AddProviderRequest:
       type: boolean
       default: false
       description: Ignore the provider-reported usage cost and price requests from Bifrost's model catalog instead
+    raw_request_response_mode:
+      type: string
+      enum: [all, errors_only]
+      default: all
+      description: Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success
     custom_provider_config:
       $ref: '#/CustomProviderConfig'
     openai_config:
@@ -929,6 +962,10 @@ UpdateProviderRequest:
     ignore_provider_cost:
       type: boolean
       description: Ignore the provider-reported usage cost and price requests from Bifrost's model catalog instead
+    raw_request_response_mode:
+      type: string
+      enum: [all, errors_only]
+      description: Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success. Omit to keep the provider's current mode
     custom_provider_config:
       description: Send null to remove the custom provider configuration.
       oneOf:
