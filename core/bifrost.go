@@ -767,12 +767,10 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 
 			iterations := 0
 			for {
-				// check for context cancellation
-				select {
-				case <-ctx.Done():
+				// Stop on cancellation, but still send what earlier pages collected.
+				if ctx.Err() != nil {
 					bifrost.logger.Warn("context cancelled for provider %s", providerKey)
-					return
-				default:
+					break
 				}
 
 				iterations++
@@ -804,7 +802,10 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 					break
 				}
 
-				if response == nil || len(response.Data) == 0 {
+				// An empty page does not end the listing: plugins (e.g. governance)
+				// filter each page after the provider paginates, so a page whose
+				// models were all filtered out can still carry a NextPageToken.
+				if response == nil {
 					break
 				}
 

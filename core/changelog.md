@@ -81,6 +81,7 @@
 - fix: openai - streaming speech on `tts-1` and `tts-1-hd` returns a 400
 - fix: gemini - audio `fileData` parts are no longer treated as transcription
 - fix: vertex - model listing on `us` and `eu` keys uses the regional endpoint host, and token errors show the underlying cause
+- fix: model listing keeps paging past pages whose models were all filtered out by governance, so permitted models on later pages are still listed
 - fix: streams cancelled before the upstream's first byte run their terminal post-hooks
 - fix: core - isolate per-request identity and cancellation for nil-context Go SDK calls
   <Warning>
