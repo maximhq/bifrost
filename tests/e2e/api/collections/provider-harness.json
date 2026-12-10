@@ -391314,7 +391314,7 @@
       ]
     },
     {
-      "name": "418. Virtual key quota reports upstream health (vk-quota-upstream-health)",
+      "name": "470. Virtual key quota reports upstream health (vk-quota-upstream-health)",
       "description": "GET /api/governance/virtual-keys/quota adds upstream_health (per provider/model pairs the key can reach that the gateway has recently seen fail upstream) and upstream_health_window_seconds. Pairs that have only succeeded are absent, so the list may be empty on a healthy gateway; each entry it does carry must agree with itself: available is false exactly while cooling down, and a cooling-down pair reports 0 remaining and a cooldown_until.",
       "item": [
         {
