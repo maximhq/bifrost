@@ -41,6 +41,10 @@ ClientConfig:
       type: boolean
       default: false
       description: Allow individual requests to override raw request/response visibility via the x-bf-send-back-raw-request and x-bf-send-back-raw-response headers. When false (default), provider-level settings are authoritative and per-request overrides are ignored.
+    send_back_cost:
+      type: boolean
+      default: false
+      description: Return Bifrost's computed cost of each request to the caller. With extra_fields_placement set to body, native /v1 responses, errors and final stream chunks carry it in extra_fields.cost; with headers, no extra_fields carries it. In both modes the x-bifrost-cost response header carries it on non-streaming responses and on errors that cost something, except an SDK-route error raised while converting the response. POST /v1/mcp/tool/execute returns it only in that header. In body mode a stream carries it only on its final chunk, or on an upstream error chunk that cost something, which ends the stream with no final chunk; on native /v1 streams, a StreamInterceptionError a stream plugin returns to stop the stream carries it, and a plain error carries none; on other routes, neither does. A /mcp tools/call result carries it in _meta["bifrost/cost"] in both modes, only when the call was priced. A cost of zero is never sent, so extra_fields.cost, x-bifrost-cost and _meta["bifrost/cost"] are then omitted. A request can turn it on or off for itself with the x-bf-send-back-cost header, which applies regardless of this setting.
     enforce_auth_on_inference:
       type: boolean
       description: Whether to enforce virtual key authentication on inference requests

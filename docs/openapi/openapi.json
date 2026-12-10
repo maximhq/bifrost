@@ -392,6 +392,12 @@
               "x-bifrost-upstream-latency-ms": {
                 "$ref": "#/components/headers/BifrostUpstreamLatencyMs"
               },
+              "x-bifrost-cost": {
+                "description": "Bifrost's computed cost of the request in USD, the same total as extra_fields.cost.total_cost. Sent when send back cost is on for the request (x-bf-send-back-cost when sent, else client.send_back_cost) and the request cost something; never sent as 0, and not on streams.",
+                "schema": {
+                  "type": "number"
+                }
+              },
               "x-bifrost-cache-hit": {
                 "$ref": "#/components/headers/BifrostCacheHit"
               },
@@ -779,6 +785,12 @@
               "x-bifrost-upstream-latency-ms": {
                 "$ref": "#/components/headers/BifrostUpstreamLatencyMs"
               },
+              "x-bifrost-cost": {
+                "description": "Bifrost's computed cost of the request in USD, the same total as extra_fields.cost.total_cost. Sent when send back cost is on for the request (x-bf-send-back-cost when sent, else client.send_back_cost) and the request cost something; never sent as 0, and not on streams.",
+                "schema": {
+                  "type": "number"
+                }
+              },
               "x-bifrost-cache-hit": {
                 "$ref": "#/components/headers/BifrostCacheHit"
               },
@@ -1162,6 +1174,12 @@
               },
               "x-bifrost-upstream-latency-ms": {
                 "$ref": "#/components/headers/BifrostUpstreamLatencyMs"
+              },
+              "x-bifrost-cost": {
+                "description": "Bifrost's computed cost of the request in USD, the same total as extra_fields.cost.total_cost. Sent when send back cost is on for the request (x-bf-send-back-cost when sent, else client.send_back_cost) and the request cost something; never sent as 0, and not on streams.",
+                "schema": {
+                  "type": "number"
+                }
               },
               "x-bifrost-cache-hit": {
                 "$ref": "#/components/headers/BifrostCacheHit"
@@ -2405,6 +2423,12 @@
               },
               "x-bifrost-upstream-latency-ms": {
                 "$ref": "#/components/headers/BifrostUpstreamLatencyMs"
+              },
+              "x-bifrost-cost": {
+                "description": "Bifrost's computed cost of the request in USD, the same total as extra_fields.cost.total_cost. Sent when send back cost is on for the request (x-bf-send-back-cost when sent, else client.send_back_cost) and the request cost something; never sent as 0, and not on streams.",
+                "schema": {
+                  "type": "number"
+                }
               },
               "x-bifrost-cache-hit": {
                 "$ref": "#/components/headers/BifrostCacheHit"
@@ -133657,6 +133681,12 @@
           },
           "x-bifrost-resolved-model": {
             "$ref": "#/components/headers/BifrostResolvedModel"
+          },
+          "x-bifrost-cost": {
+            "description": "Bifrost's computed cost of the request in USD, the same total as extra_fields.cost.total_cost. Sent when send back cost is on for the request (x-bf-send-back-cost when sent, else client.send_back_cost) and the request cost something; never sent as 0, and not on streams.",
+            "schema": {
+              "type": "number"
+            }
           }
         },
         "content": {
@@ -133726,6 +133756,12 @@
           },
           "x-bifrost-resolved-model": {
             "$ref": "#/components/headers/BifrostResolvedModel"
+          },
+          "x-bifrost-cost": {
+            "description": "Bifrost's computed cost of the request in USD, the same total as extra_fields.cost.total_cost. Sent when send back cost is on for the request (x-bf-send-back-cost when sent, else client.send_back_cost) and the request cost something; never sent as 0, and not on streams.",
+            "schema": {
+              "type": "number"
+            }
           }
         },
         "content": {
@@ -136983,6 +137019,10 @@
           "billed_usage": {
             "$ref": "#/components/schemas/BifrostLLMUsage",
             "description": "Usage the provider reported and billed even though the request failed"
+          },
+          "cost": {
+            "$ref": "#/components/schemas/BifrostCost",
+            "description": "Bifrost's computed cost of the failed request (billed usage plus side calls), sent when send back cost is on and the request cost something."
           }
         }
       },
@@ -137073,6 +137113,10 @@
           },
           "guardrail_debug": {
             "$ref": "#/components/schemas/BifrostGuardrailMetadata"
+          },
+          "cost": {
+            "$ref": "#/components/schemas/BifrostCost",
+            "description": "Bifrost's computed cost of the request, sent when send back cost is on (client.send_back_cost or the x-bf-send-back-cost header) and the request cost something. On a stream, only the final chunk carries it."
           },
           "parse_errors": {
             "type": "array",
@@ -137449,28 +137493,91 @@
       },
       "BifrostCost": {
         "type": "object",
-        "description": "Cost breakdown for the request",
+        "description": "Cost breakdown in USD. total_cost is the cost; when the categories are filled in,\ninput_cost + output_cost + additional_cost add up to it. A provider that reports only a\ntotal (OpenRouter, Runware) gives total_cost alone, and side calls added to such a total\n(guardrails, routing, MCP tools) show only in additional_cost. Zero fields are omitted. On usage.cost it is the provider's own figure (OpenRouter, Perplexity,\nxAI); on extra_fields.cost it is the cost Bifrost computed (send back cost).\n",
         "properties": {
-          "input_tokens_cost": {
+          "input_cost": {
             "type": "number"
           },
-          "output_tokens_cost": {
+          "input_cost_details": {
+            "type": "object",
+            "properties": {
+              "text_cost": {
+                "type": "number"
+              },
+              "audio_cost": {
+                "type": "number"
+              },
+              "image_cost": {
+                "type": "number"
+              },
+              "cached_read_cost": {
+                "type": "number"
+              },
+              "cached_write_cost": {
+                "type": "number"
+              },
+              "request_cost": {
+                "type": "number",
+                "description": "Flat per-request surcharge (also OCR per page, container per session)"
+              }
+            }
+          },
+          "output_cost": {
             "type": "number"
           },
-          "reasoning_tokens_cost": {
-            "type": "number",
-            "description": "Cost for reasoning/thinking tokens (reasoning models)"
+          "output_cost_details": {
+            "type": "object",
+            "properties": {
+              "text_cost": {
+                "type": "number"
+              },
+              "audio_cost": {
+                "type": "number"
+              },
+              "image_cost": {
+                "type": "number"
+              },
+              "reasoning_cost": {
+                "type": "number",
+                "description": "Cost for reasoning/thinking tokens (reasoning models)"
+              },
+              "citation_cost": {
+                "type": "number"
+              },
+              "search_queries_cost": {
+                "type": "number",
+                "description": "Cost for web search queries"
+              },
+              "avatar_cost": {
+                "type": "number",
+                "description": "Realtime avatar time"
+              }
+            }
           },
-          "citation_tokens_cost": {
+          "additional_cost": {
             "type": "number",
-            "description": "Cost for citation tokens"
+            "description": "Side calls with no token category"
           },
-          "search_queries_cost": {
-            "type": "number",
-            "description": "Cost for web search queries"
-          },
-          "request_cost": {
-            "type": "number"
+          "additional_cost_details": {
+            "type": "object",
+            "properties": {
+              "guardrail_cost": {
+                "type": "number",
+                "description": "Guardrail judge calls"
+              },
+              "mcp_cost": {
+                "type": "number",
+                "description": "MCP tool executions priced by the client's tool_pricing"
+              },
+              "semantic_cache_cost": {
+                "type": "number",
+                "description": "The semantic cache's embedding lookup"
+              },
+              "routing_cost": {
+                "type": "number",
+                "description": "Routing classification calls that count toward budgets"
+              }
+            }
           },
           "total_cost": {
             "type": "number"
@@ -151520,6 +151627,11 @@
                 "default": false,
                 "description": "Allow individual requests to override raw request/response visibility via the x-bf-send-back-raw-request and x-bf-send-back-raw-response headers. When false (default), provider-level settings are authoritative and per-request overrides are ignored."
               },
+              "send_back_cost": {
+                "type": "boolean",
+                "default": false,
+                "description": "Return Bifrost's computed cost of each request to the caller. With extra_fields_placement set to body, native /v1 responses, errors and final stream chunks carry it in extra_fields.cost; with headers, no extra_fields carries it. In both modes the x-bifrost-cost response header carries it on non-streaming responses and on errors that cost something, except an SDK-route error raised while converting the response. POST /v1/mcp/tool/execute returns it only in that header. In body mode a stream carries it only on its final chunk, or on an upstream error chunk that cost something, which ends the stream with no final chunk; on native /v1 streams, a StreamInterceptionError a stream plugin returns to stop the stream carries it, and a plain error carries none; on other routes, neither does. A /mcp tools/call result carries it in _meta[\"bifrost/cost\"] in both modes, only when the call was priced. A cost of zero is never sent, so extra_fields.cost, x-bifrost-cost and _meta[\"bifrost/cost\"] are then omitted. A request can turn it on or off for itself with the x-bf-send-back-cost header, which applies regardless of this setting."
+              },
               "enforce_auth_on_inference": {
                 "type": "boolean",
                 "description": "Whether to enforce virtual key authentication on inference requests"
@@ -153085,6 +153197,11 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Allow individual requests to override raw request/response visibility via the x-bf-send-back-raw-request and x-bf-send-back-raw-response headers. When false (default), provider-level settings are authoritative and per-request overrides are ignored."
+              },
+              "send_back_cost": {
+                "type": "boolean",
+                "default": false,
+                "description": "Return Bifrost's computed cost of each request to the caller. With extra_fields_placement set to body, native /v1 responses, errors and final stream chunks carry it in extra_fields.cost; with headers, no extra_fields carries it. In both modes the x-bifrost-cost response header carries it on non-streaming responses and on errors that cost something, except an SDK-route error raised while converting the response. POST /v1/mcp/tool/execute returns it only in that header. In body mode a stream carries it only on its final chunk, or on an upstream error chunk that cost something, which ends the stream with no final chunk; on native /v1 streams, a StreamInterceptionError a stream plugin returns to stop the stream carries it, and a plain error carries none; on other routes, neither does. A /mcp tools/call result carries it in _meta[\"bifrost/cost\"] in both modes, only when the call was priced. A cost of zero is never sent, so extra_fields.cost, x-bifrost-cost and _meta[\"bifrost/cost\"] are then omitted. A request can turn it on or off for itself with the x-bf-send-back-cost header, which applies regardless of this setting."
               },
               "enforce_auth_on_inference": {
                 "type": "boolean",
