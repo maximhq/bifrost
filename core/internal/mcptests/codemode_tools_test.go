@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1259,4 +1262,82 @@ func TestCodeMode_UpstreamNeedsUserInput_ExplainsWhy(t *testing.T) {
 	reply := *result.Content.ContentStr
 	assert.Contains(t, reply, `MCP server "needsInput" asked for input from the user (elicitation), which Bifrost cannot provide`)
 	assert.NotContains(t, reply, "handler configured", "mcp-go's internal wording must not leak")
+}
+
+// A code-mode tool call whose upstream forgot the session (it restarted, so the old
+// Mcp-Session-Id now gets a 404) reconnects the client and retries the call once, as a direct
+// tool call does, instead of failing on every later call until a manual reconnect.
+func TestCodeMode_DeadSession_ReconnectsAndRetries(t *testing.T) {
+	t.Parallel()
+
+	s := server.NewMCPServer("restarting-upstream", "1.0.0", server.WithToolCapabilities(true))
+	var calls atomic.Int64
+	s.AddTool(mcpgo.NewTool("echo", mcpgo.WithReadOnlyHintAnnotation(true)), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		calls.Add(1)
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	streamable := server.NewStreamableHTTPServer(s, server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20251125))
+	// Sessions issued before restarted is set are unknown to the "restarted" upstream.
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	restarted := false
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id := r.Header.Get("Mcp-Session-Id"); id != "" {
+			mu.Lock()
+			dead := restarted && seen[id]
+			if !restarted {
+				seen[id] = true
+			}
+			mu.Unlock()
+			if dead {
+				http.Error(w, "session not found", http.StatusNotFound)
+				return
+			}
+		}
+		streamable.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+
+	manager := setupMCPManager(t, schemas.MCPClientConfig{
+		ID:                     "dead-session-codemode",
+		Name:                   "restarting",
+		ConnectionType:         schemas.MCPConnectionTypeHTTP,
+		ConnectionString:       schemas.NewSecretVar(ts.URL),
+		NeedsSessionStickiness: schemas.Ptr(true),
+		IsCodeModeClient:       true,
+		ToolsToExecute:         []string{"*"},
+	})
+	bifrost := setupBifrost(t)
+	bifrost.SetMCPManager(manager)
+
+	run := func() string {
+		t.Helper()
+		argsJSON, _ := json.Marshal(map[string]interface{}{"code": "result = restarting.echo()"})
+		result, bifrostErr := bifrost.ExecuteChatMCPTool(createTestContext(), &schemas.ChatAssistantMessageToolCall{
+			ID:       schemas.Ptr("call-dead-session"),
+			Type:     schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("executeToolCode"), Arguments: string(argsJSON)},
+		})
+		require.Nil(t, bifrostErr)
+		require.NotNil(t, result)
+		return *result.Content.ContentStr
+	}
+
+	value, hasError, errorMsg := ParseCodeModeResponse(t, run())
+	require.False(t, hasError, "sanity: the tool works before the restart: %s", errorMsg)
+	require.Equal(t, "ok", value)
+
+	mu.Lock()
+	restarted = true
+	mu.Unlock()
+
+	reply := run()
+	value, hasError, errorMsg = ParseCodeModeResponse(t, reply)
+	require.False(t, hasError, "a dead session must be reconnected and the call retried: %s", errorMsg)
+	assert.Equal(t, "ok", value)
+	assert.NotContains(t, reply, "session terminated")
+	assert.Equal(t, int64(2), calls.Load(), "the retried call runs on the upstream exactly once")
 }

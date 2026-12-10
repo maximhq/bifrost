@@ -10,6 +10,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/canonical/starlark/starlark"
+	mcpclient "github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
 
 	codemcp "github.com/maximhq/bifrost/core/mcp"
@@ -423,6 +424,21 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 		toolWait.End()
 		if callErr != nil && toolCtx.Err() == context.DeadlineExceeded {
 			callErr = fmt.Errorf("MCP tool call timed out after %v: %s", toolExecutionTimeout, effectiveToolName)
+		} else if callErr != nil && s.recoverToolCall != nil {
+			// A dead session or an auth rejection: reconnect and retry once, as a direct
+			// tool call does, inside what is left of this call's budget.
+			recoveryCtx := schemas.NewBifrostContext(toolCtx, schemas.NoDeadline)
+			if s.recoverToolCall(recoveryCtx, client, conn, effectivePrefixedName, callErr, func(retryCtx context.Context, retryConn *mcpclient.Client) error {
+				retryRequest := callRequest
+				codemcp.ApplyParamHeaders(retryConn, &retryRequest, resolvedTool)
+				retryResponse, err := codemcp.CallUpstreamTool(retryCtx, retryConn, retryRequest, false)
+				if err == nil {
+					toolResponse = retryResponse
+				}
+				return err
+			}) {
+				callErr = nil
+			}
 		}
 		latency := time.Since(startTime).Milliseconds()
 

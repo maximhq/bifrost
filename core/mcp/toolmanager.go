@@ -266,6 +266,7 @@ func (m *ToolsManager) GetCodeModeDependencies() *CodeModeDependencies {
 		ClientManager:         m.clientManager,
 		FetchNewRequestIDFunc: m.fetchNewRequestIDFunc,
 		CredentialStore:       m.credStore,
+		RecoverToolCall:       m.RecoverCodeModeToolCall,
 	}
 }
 
@@ -1149,21 +1150,7 @@ func (m *ToolsManager) attemptCallFailureRecovery(
 	if state != nil {
 		if tool, ok := stateDiscovery.GetTools()[toolName]; ok {
 			retryTool = &tool
-			readOnly := false
-			destructive := true
-			idempotent := false
-			if tool.Annotations != nil {
-				if tool.Annotations.ReadOnlyHint != nil {
-					readOnly = *tool.Annotations.ReadOnlyHint
-				}
-				if tool.Annotations.DestructiveHint != nil {
-					destructive = *tool.Annotations.DestructiveHint
-				}
-				if tool.Annotations.IdempotentHint != nil {
-					idempotent = *tool.Annotations.IdempotentHint
-				}
-			}
-			if !readOnly && destructive && !idempotent {
+			if !isRetrySafe(tool) {
 				m.logger.Debug("%s Skipping auth-failure auto-retry for destructive, non-idempotent tool %s", MCPLogPrefix, toolName)
 				retryOptedOut = true
 			}
@@ -1190,6 +1177,61 @@ func (m *ToolsManager) attemptCallFailureRecovery(
 		return nil, false, budgetExhausted
 	}
 	return retryResponse, true, false
+}
+
+// isRetrySafe reports whether a failed call to tool may be replayed automatically: a read-only,
+// non-destructive or idempotent tool. Missing hints take the MCP spec's own defaults
+// (destructiveHint true, idempotentHint false), so an unannotated tool is not retried.
+func isRetrySafe(tool schemas.ChatTool) bool {
+	readOnly := false
+	destructive := true
+	idempotent := false
+	if tool.Annotations != nil {
+		if tool.Annotations.ReadOnlyHint != nil {
+			readOnly = *tool.Annotations.ReadOnlyHint
+		}
+		if tool.Annotations.DestructiveHint != nil {
+			destructive = *tool.Annotations.DestructiveHint
+		}
+		if tool.Annotations.IdempotentHint != nil {
+			idempotent = *tool.Annotations.IdempotentHint
+		}
+	}
+	return readOnly || !destructive || idempotent
+}
+
+// RecoverCodeModeToolCall is attemptCallFailureRecovery for a tool call made from code mode,
+// which already holds the client it called (state) and the connection the call failed on
+// (conn). When callErr is a clean upstream auth rejection, or a dead session on a revision
+// with sessions, it heals the client's connection and, when the tool is safe to retry, runs
+// retry once on the fresh connection. ctx bounds the wait and the retry. It reports whether
+// the retry ran and succeeded; on false the caller surfaces callErr.
+func (m *ToolsManager) RecoverCodeModeToolCall(
+	ctx *schemas.BifrostContext,
+	state *schemas.MCPClientState,
+	conn *client.Client,
+	toolName string,
+	callErr error,
+	retry func(context.Context, *client.Client) error,
+) bool {
+	if state == nil || state.ExecutionConfig == nil {
+		return false
+	}
+	if !isAuthFailure(callErr) && !(isDeadSessionError(callErr) && hasProtocolSession(conn)) {
+		return false
+	}
+	executionConfig := state.ExecutionConfig
+	retryOptedOut := false
+	if tool, ok := m.clientManager.GetToolsForClient(ctx, executionConfig.ID)[toolName]; ok && !isRetrySafe(tool) {
+		m.logger.Debug("%s Skipping auto-retry for destructive, non-idempotent tool %s", MCPLogPrefix, toolName)
+		retryOptedOut = true
+	}
+	recovered, _ := m.recoverCall(ctx, toolName, state, executionConfig, m.executionTimeout(executionConfig), retryOptedOut,
+		func(state *schemas.MCPClientState) bool {
+			_, ok := m.clientManager.GetToolsForClient(ctx, state.ExecutionConfig.ID)[toolName]
+			return ok
+		}, retry)
+	return recovered
 }
 
 // recoverCall heals the connection a call failed on and, unless retryOptedOut, runs retry once on a
