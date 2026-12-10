@@ -265,6 +265,7 @@ func TestBedrockPassthroughRejectsEverythingOutsideTheAllowList(t *testing.T) {
 		{"other control plane operations are not allowed", http.MethodGet, "/model-invocation-jobs"},
 		{"custom models are not allowed", http.MethodGet, "/custom-models"},
 		{"inference profile ARN with a slash", http.MethodGet, "/inference-profiles/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.x"},
+		{"identifier with a slash", http.MethodGet, "/inference-profiles/us.x/y"},
 		{"dot-only inference profile id", http.MethodGet, "/inference-profiles/.."},
 		{"dot-only foundation model id", http.MethodGet, "/foundation-models/..."},
 		{"foundation model id that does not start with an alphanumeric", http.MethodGet, "/foundation-models/.:"},
@@ -657,16 +658,51 @@ func TestControlPlaneListAndResourceModel(t *testing.T) {
 	assert.Empty(t, ControlPlaneResourceModel(http.MethodPost, retrievePassthroughPath))
 }
 
-// A filter that cannot read the listing reports it, so governance leaves the body alone rather than
-// returning a broken one.
-func TestControlPlaneListFilterRejectsInvalidJSON(t *testing.T) {
+// A filter that cannot read the listing fails closed: the caller gets an empty listing, never the account's
+// full one with its application inference profiles and account id.
+func TestControlPlaneListFilterFailsClosed(t *testing.T) {
 	filter := ControlPlaneListFilter(http.MethodGet, "/inference-profiles")
 	require.NotNil(t, filter)
-	_, err := filter([]byte(`<html>`), func(string) bool { return true })
-	assert.Error(t, err)
-	body, err := filter([]byte(`{"nextToken":"t"}`), func(string) bool { return false })
+	body, err := filter([]byte(`<html>arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc`), func(string) bool { return true })
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"inferenceProfileSummaries":[]}`, string(body))
+	body, err = filter([]byte(`{"inferenceProfileSummaries":{"inferenceProfileId":"us.x"},"nextToken":"t"}`), func(string) bool { return false })
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"inferenceProfileSummaries":[],"nextToken":"t"}`, string(body))
+	body, err = filter([]byte(`{"nextToken":"t"}`), func(string) bool { return false })
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"nextToken":"t"}`, string(body))
+}
+
+// A control-plane id is forwarded as written, never resolved through a key alias, so an alias that shares its
+// name (and that core installed on the context for this key) does not move the lookup to the alias's region.
+func TestBedrockPassthroughControlPlaneIgnoresAliasRegion(t *testing.T) {
+	target := newPassthroughTarget(t, http.StatusOK, `{}`, nil)
+	ctx := passthroughCtx(t)
+	ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: "us.anthropic.claude-sonnet-4-6", Config: &schemas.AliasConfig{ModelID: "eu.anthropic.claude-sonnet-4-6", Region: schemas.NewSecretVar("eu-west-1")}})
+	_, bifrostErr := target.provider.Passthrough(ctx, controlPlaneOnly(target.key("")), &schemas.BifrostPassthroughRequest{Method: http.MethodGet, Path: "/inference-profiles/us.anthropic.claude-sonnet-4-6"})
+	require.Nil(t, bifrostErr)
+	got := target.requests()
+	require.Len(t, got, 1)
+	assert.Equal(t, "/inference-profiles/us.anthropic.claude-sonnet-4-6", got[0].Path)
+	assert.Contains(t, got[0].Header.Get("Authorization"), "/us-west-2/bedrock/aws4_request", "the key's region, not the alias's")
+}
+
+// The control-plane hooks the HTTP router asks on every /bedrock_passthrough request answer a POST before
+// reading its path, and match a GET without splitting it: neither allocates.
+func TestControlPlaneHooksDoNotAllocate(t *testing.T) {
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, retrievePassthroughPath},
+		{http.MethodGet, "/inference-profiles"},
+		{http.MethodGet, "/foundation-models/anthropic.claude-3-haiku-20240307-v1:0"},
+	} {
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = IsControlPlaneListPath(tc.method, tc.path)
+			_ = IsControlPlaneListingPath(tc.method, tc.path)
+			_ = ControlPlaneResourceModel(tc.method, tc.path)
+		})
+		assert.Zero(t, allocs, "%s %s", tc.method, tc.path)
+	}
 }
 
 // A method no allow-listed operation uses is refused before the path is split, so it allocates nothing.

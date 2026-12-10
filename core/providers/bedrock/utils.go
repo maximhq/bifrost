@@ -84,6 +84,11 @@ func resolveBedrockRegion(ctx *schemas.BifrostContext, key schemas.Key, model st
 			return v
 		}
 	}
+	return bedrockKeyRegion(key)
+}
+
+// bedrockKeyRegion is the key's own region, ignoring the model and any resolved alias, or the default.
+func bedrockKeyRegion(key schemas.Key) string {
 	if key.BedrockKeyConfig != nil && key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
 		return key.BedrockKeyConfig.Region.GetValue()
 	}

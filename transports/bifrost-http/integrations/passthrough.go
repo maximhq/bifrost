@@ -267,8 +267,10 @@ func NewBedrockControlPlaneRouter(client *bifrost.Bifrost, handlerStore lib.Hand
 //     them against the literal access (LiteralModels): an alias of an allowed model does not let a key
 //     describe or list the aliased resource.
 //
-// A list names no model, so each page selects a key on its own. With Bedrock keys in more than one
-// account or region, a nextToken from one page may be presented with a different key on the next.
+// A list names no model, so each page selects a key on its own (within the keys the caller's access
+// allows). With Bedrock keys in more than one account or region, a nextToken from one page may be
+// presented with a different key on the next; a caller that pages through a listing pins one key with
+// x-bf-api-key (or x-bf-api-key-id).
 func withBedrockControlPlaneAccess(cfg *PassthroughConfig) *PassthroughConfig {
 	cfg.ModelFreePath = bedrock.IsControlPlaneListPath
 	cfg.ModelList = bedrock.ControlPlaneListFilter

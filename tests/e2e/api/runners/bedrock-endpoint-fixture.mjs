@@ -90,6 +90,12 @@ const endpoints = createTlsEndpoints({
 		if (req.method === "GET" && pathOnly === "/inference-profiles/us.fixture.missing-v1") {
 			return { status: 404, headers: { "X-Amzn-Errortype": "ResourceNotFoundException:http://internal.amazon.com/coral/", "X-Amzn-Requestid": "req-profile-missing" }, body: JSON.stringify({ message: "inference profile not found" }) };
 		}
+		// type=APPLICATION lists two application inference profiles, which have no identifier but their ARN, so a
+		// virtual-key case can see the listing trimmed to the one its allowlist names.
+		if (req.method === "GET" && pathOnly === "/inference-profiles" && /(^|[?&])type=APPLICATION(&|$)/.test(url.split("?")[1] || "")) {
+			const profile = (id) => ({ inferenceProfileId: id, inferenceProfileArn: "arn:aws:bedrock:us-west-2:000000000000:application-inference-profile/" + id, inferenceProfileName: "fixture " + id, status: "ACTIVE", type: "APPLICATION" });
+			return { status: 200, headers: { "X-Amzn-Requestid": "req-app-profiles" }, body: JSON.stringify({ inferenceProfileSummaries: [profile("fixtureprof01"), profile("fixtureprof02")], nextToken: "fixture-app-next" }) };
+		}
 		if (req.method === "GET" && pathOnly === "/inference-profiles") {
 			return { status: 200, headers: { "X-Amzn-Requestid": "req-profiles" }, body: JSON.stringify({ inferenceProfileSummaries: [{ inferenceProfileId: "us.anthropic.claude-sonnet-4-6", inferenceProfileName: "US Claude Sonnet 4.6", status: "ACTIVE", type: "SYSTEM_DEFINED" }], nextToken: "fixture-next" }) };
 		}
@@ -153,6 +159,9 @@ const config = {
 					aliases: {
 						"gpt-4o-kimi": { model_id: "global.moonshotai.kimi-k3.1", model_name: "global.moonshotai.kimi-k3.1" },
 						"gpt-4o-glm": { model_id: "global.zai.glm-5.3", model_name: "global.zai.glm-5.3" },
+						// A name the control-plane routes forward as written: an alias of an allowed profile must not let a
+						// virtual key describe it.
+						"us.fixture.alias-profile": { model_id: "us.anthropic.claude-sonnet-4-6" },
 						// An application inference profile: the wire model is an opaque ARN, and only model_name says it is Claude.
 						"claude-app-profile": {
 							model_id: "arn:aws:bedrock:us-west-2:000000000000:application-inference-profile/fixtureprof01",
@@ -177,6 +186,25 @@ const config = {
 			// Off by default so no other case changes; a case opts in per request with x-bf-prompt-cache-auto-inject.
 			prompt_cache: { auto_inject: false },
 		},
+	},
+	// A virtual key for the control-plane governance cases: it may use one system-defined profile and one
+	// application inference profile, named by its ARN. Every other case sends no virtual key and is unaffected.
+	governance: {
+		virtual_keys: [
+			{
+				id: "vk-bedrock-control-plane",
+				name: "bedrock-control-plane-fixture",
+				value: "sk-bf-bedrock-control-plane-fixture",
+				provider_configs: [
+					{
+						provider: "bedrock",
+						allowed_models: ["us.anthropic.claude-sonnet-4-6", "arn:aws:bedrock:us-west-2:000000000000:application-inference-profile/fixtureprof01"],
+						key_ids: ["*"],
+						weight: 1,
+					},
+				],
+			},
+		],
 	},
 };
 fs.mkdirSync(appDir, { recursive: true });

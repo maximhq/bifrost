@@ -77,30 +77,65 @@ func isBedrockPassthroughResourceID(s string) bool {
 // operations Bifrost has no native route for, to the service host derived from the key's region.
 // Anything else is refused before a request is built. Knowledge-base and guardrail ARNs are not
 // accepted in place of an id: an ARN contains "/", which would change the shape of the path.
-//
-// The read-only control-plane listings (ListInferenceProfiles, GetInferenceProfile,
-// ListFoundationModels, GetFoundationModel) are allow-listed too: AWS SDK clients pointed at the
-// /bedrock integration (Claude Code in Bedrock mode, for one) call them on the same base URL as the
-// runtime APIs to discover which models they can use.
 var bedrockPassthroughRoutes = []bedrockPassthroughRoute{
 	{method: http.MethodPost, operation: "InvokeAgent", service: bedrockServiceAgentRuntime, streaming: true, segments: []bedrockPassthroughSegment{literal("agents"), param(isBedrockPassthroughAlnum), literal("agentAliases"), param(isBedrockPassthroughAlnum), literal("sessions"), param(isBedrockPassthroughSessionID), literal("text")}},
 	{method: http.MethodPost, operation: "Retrieve", service: bedrockServiceAgentRuntime, segments: []bedrockPassthroughSegment{literal("knowledgebases"), param(isBedrockPassthroughAlnum), literal("retrieve")}},
 	{method: http.MethodPost, operation: "ApplyGuardrail", service: bedrockServiceRuntime, segments: []bedrockPassthroughSegment{literal("guardrail"), param(isBedrockPassthroughAlnum), literal("version"), param(isBedrockPassthroughGuardrailVersion), literal("apply")}},
-	{method: http.MethodGet, operation: "ListInferenceProfiles", service: bedrockServiceControlPlane, segments: []bedrockPassthroughSegment{literal("inference-profiles")}},
-	{method: http.MethodGet, operation: "GetInferenceProfile", service: bedrockServiceControlPlane, segments: []bedrockPassthroughSegment{literal("inference-profiles"), param(isBedrockPassthroughResourceID)}},
-	{method: http.MethodGet, operation: "ListFoundationModels", service: bedrockServiceControlPlane, segments: []bedrockPassthroughSegment{literal("foundation-models")}},
-	{method: http.MethodGet, operation: "GetFoundationModel", service: bedrockServiceControlPlane, segments: []bedrockPassthroughSegment{literal("foundation-models"), param(isBedrockPassthroughResourceID)}},
+}
+
+// The read-only control-plane operations (ListInferenceProfiles, GetInferenceProfile, ListFoundationModels,
+// GetFoundationModel) are allow-listed too: AWS SDK clients pointed at the /bedrock integration (Claude Code
+// in Bedrock mode, for one) call them on the same base URL as the runtime APIs to discover which models they
+// can use. They are the only GET operations, and are matched by matchBedrockControlPlaneRoute without
+// splitting the path. A Get identifier is one path segment: ARNs, which contain "/", are not accepted, the
+// same as the knowledge-base and guardrail rule above.
+var (
+	bedrockListInferenceProfilesRoute = bedrockPassthroughRoute{method: http.MethodGet, operation: "ListInferenceProfiles", service: bedrockServiceControlPlane}
+	bedrockGetInferenceProfileRoute   = bedrockPassthroughRoute{method: http.MethodGet, operation: "GetInferenceProfile", service: bedrockServiceControlPlane}
+	bedrockListFoundationModelsRoute  = bedrockPassthroughRoute{method: http.MethodGet, operation: "ListFoundationModels", service: bedrockServiceControlPlane}
+	bedrockGetFoundationModelRoute    = bedrockPassthroughRoute{method: http.MethodGet, operation: "GetFoundationModel", service: bedrockServiceControlPlane}
+)
+
+// matchBedrockControlPlaneRoute returns the control-plane operation a request is, and for a Get the
+// identifier it addresses. Anything but a GET is answered before the path
+// is read, and nothing is allocated, so the hooks that ask it on every passthrough request cost nothing on the
+// POST operations.
+func matchBedrockControlPlaneRoute(method, path string) (route bedrockPassthroughRoute, id string, ok bool) {
+	if method != http.MethodGet || !strings.HasPrefix(path, "/") {
+		return bedrockPassthroughRoute{}, "", false
+	}
+	collection, id, hasID := strings.Cut(path[1:], "/")
+	var list, get bedrockPassthroughRoute
+	switch collection {
+	case "inference-profiles":
+		list, get = bedrockListInferenceProfilesRoute, bedrockGetInferenceProfileRoute
+	case "foundation-models":
+		list, get = bedrockListFoundationModelsRoute, bedrockGetFoundationModelRoute
+	default:
+		return bedrockPassthroughRoute{}, "", false
+	}
+	if !hasID {
+		return list, "", true
+	}
+	if strings.IndexByte(id, '/') >= 0 || !isBedrockPassthroughResourceID(id) {
+		return bedrockPassthroughRoute{}, "", false
+	}
+	return get, id, true
 }
 
 // matchBedrockPassthroughRoute returns the allow-listed route for a method and stripped path.
 func matchBedrockPassthroughRoute(method, path string) (bedrockPassthroughRoute, bool) {
-	// Every allow-listed operation is a POST or a GET; any other method is refused before the path is split.
-	if path == "" || (method != http.MethodPost && method != http.MethodGet) {
+	if method == http.MethodGet {
+		route, _, ok := matchBedrockControlPlaneRoute(method, path)
+		return route, ok
+	}
+	// Every other allow-listed operation is a POST; any other method is refused before the path is split.
+	if path == "" || method != http.MethodPost {
 		return bedrockPassthroughRoute{}, false
 	}
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 	for _, route := range bedrockPassthroughRoutes {
-		if method != route.method || len(parts) != len(route.segments) {
+		if len(parts) != len(route.segments) {
 			continue
 		}
 		matched := true
@@ -155,27 +190,24 @@ func IsPassthroughRoute(method, path string) bool {
 // (list or get an inference profile or a foundation model). No model is named by their path or body,
 // so the HTTP router does not parse one from either.
 func IsControlPlaneListingPath(method, path string) bool {
-	route, ok := matchBedrockPassthroughRoute(method, path)
-	return ok && route.service == bedrockServiceControlPlane
+	_, _, ok := matchBedrockControlPlaneRoute(method, path)
+	return ok
 }
 
 // IsControlPlaneListPath reports whether a request is ListInferenceProfiles or ListFoundationModels.
 // A list runs no model, so the HTTP router skips model allowlists for it and trims its response to the
 // caller's access instead (see ControlPlaneListFilter).
 func IsControlPlaneListPath(method, path string) bool {
-	route, ok := matchBedrockPassthroughRoute(method, path)
-	return ok && (route.operation == "ListInferenceProfiles" || route.operation == "ListFoundationModels")
+	_, id, ok := matchBedrockControlPlaneRoute(method, path)
+	return ok && id == ""
 }
 
 // ControlPlaneResourceModel returns the inference profile or foundation model a GetInferenceProfile or
 // GetFoundationModel request addresses, and "" for any other request. The HTTP router uses it as the
 // request's model, so a caller can describe only what its access lets it run.
 func ControlPlaneResourceModel(method, path string) string {
-	route, ok := matchBedrockPassthroughRoute(method, path)
-	if !ok || (route.operation != "GetInferenceProfile" && route.operation != "GetFoundationModel") {
-		return ""
-	}
-	return path[strings.LastIndexByte(path, '/')+1:]
+	_, id, _ := matchBedrockControlPlaneRoute(method, path)
+	return id
 }
 
 // ControlPlaneListFilter returns the filter that trims a ListInferenceProfiles or ListFoundationModels
@@ -183,8 +215,8 @@ func ControlPlaneResourceModel(method, path string) string {
 // when the access allows either name a caller can invoke it by: a profile's inferenceProfileId or
 // inferenceProfileArn, a foundation model's modelId or modelArn.
 func ControlPlaneListFilter(method, path string) schemas.PassthroughModelListFilter {
-	route, ok := matchBedrockPassthroughRoute(method, path)
-	if !ok {
+	route, id, ok := matchBedrockControlPlaneRoute(method, path)
+	if !ok || id != "" {
 		return nil
 	}
 	switch route.operation {
@@ -202,13 +234,20 @@ func ControlPlaneListFilter(method, path string) schemas.PassthroughModelListFil
 
 // filterBedrockListing keeps the entries of the array field listField whose idField or arnField keep
 // accepts. The rest of the body (nextToken included) is left as AWS sent it, so pagination keeps working.
+//
+// It fails closed: a body it cannot read is answered with an empty listing rather than passed on, since the
+// account's full listing carries every application inference profile and the account id in its ARNs. A
+// listField that is there but is not an array is emptied the same way.
 func filterBedrockListing(body []byte, listField, idField, arnField string, keep func(model string) bool) ([]byte, error) {
 	if !gjson.ValidBytes(body) {
-		return nil, fmt.Errorf("bedrock %s listing is not valid JSON", listField)
+		return []byte(`{"` + listField + `":[]}`), nil
 	}
 	entries := providerUtils.GetJSONField(body, listField)
-	if !entries.IsArray() {
+	if !entries.Exists() {
 		return body, nil
+	}
+	if !entries.IsArray() {
+		return providerUtils.SetRawJSONField(body, listField, []byte("[]"))
 	}
 	var kept bytes.Buffer
 	kept.WriteByte('[')
@@ -254,6 +293,12 @@ func (provider *BedrockProvider) buildPassthroughRequest(ctx *schemas.BifrostCon
 
 	config := key.BedrockKeyConfig
 	region := resolveBedrockRegion(ctx, key, "")
+	if route.service == bedrockServiceControlPlane {
+		// A control-plane id is forwarded as written and is never resolved through a key alias, so an alias
+		// that happens to share its name does not move the request to the alias's region either: the
+		// lookup stays in the selected key's own region.
+		region = bedrockKeyRegion(key)
+	}
 	requestURL := fmt.Sprintf("https://%s%s", provider.serviceHost(bedrockEndpoints(config), route.service, region), req.Path)
 	if req.RawQuery != "" {
 		requestURL += "?" + req.RawQuery
