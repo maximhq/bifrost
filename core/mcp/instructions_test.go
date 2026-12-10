@@ -251,6 +251,17 @@ func TestAggregateServerInstructionsLowTotalTruncatesRatherThanDropping(t *testi
 	assert.LessOrEqual(t, len(got), 2048)
 }
 
+// When every remaining block fits whole, no room is held back for an omission notice, so a total
+// that fits all of them returns all of them.
+func TestAggregateServerInstructionsReservesNoNoticeWhenEveryBlockFits(t *testing.T) {
+	parts := []schemas.MCPServerInstructions{{ClientName: "a", Instructions: "x"}, {ClientName: "b", Instructions: "y"}}
+
+	got := AggregateServerInstructions(parts, InstructionCaps{PerClient: 100, Total: 110})
+
+	assert.Equal(t, "<mcp_server name=\"a\">\nx\n</mcp_server>\n\n<mcp_server name=\"b\">\ny\n</mcp_server>", got)
+	assert.LessOrEqual(t, len(got), 110)
+}
+
 // A per-client cap above the total is clamped, not left unspendable.
 func TestAggregateServerInstructionsPerClientCapAboveTotalIsClamped(t *testing.T) {
 	parts := []schemas.MCPServerInstructions{{ClientName: "big", Instructions: strings.Repeat("a", 3000)}}

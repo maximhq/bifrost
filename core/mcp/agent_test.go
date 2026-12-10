@@ -411,10 +411,15 @@ func TestExecuteAgentForChatRequest_WithNonAutoExecutableTools(t *testing.T) {
 	}
 }
 
-// codeModeAgentClients serves one code mode client, tavily, with one tool.
-type codeModeAgentClients struct{ MockClientManager }
+// codeModeAgentClients serves one code mode client, tavily, with one tool, and counts the reads of
+// which servers the caller reaches.
+type codeModeAgentClients struct {
+	MockClientManager
+	toolReads int
+}
 
 func (m *codeModeAgentClients) GetToolPerClient(context.Context) map[string][]schemas.ChatTool {
+	m.toolReads++
 	return map[string][]schemas.ChatTool{"tavily": {{Type: "function", Function: &schemas.ChatToolFunction{Name: "tavily-tavily_search"}}}}
 }
 
@@ -475,13 +480,17 @@ func TestExecuteAgentForChatRequest_AnswersCallsThatPointAtCodeMode(t *testing.T
 			}
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			executor := &AgentModeExecutor{logger: &MockLogger{}}
-			result, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, chatToolCallResponse(tc.call), makeReq, nil, nil, &codeModeAgentClients{})
+			clients := &codeModeAgentClients{}
+			result, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, chatToolCallResponse(tc.call), makeReq, nil, nil, clients)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			if !tc.wantContinue {
 				if len(sent) != 0 {
 					t.Fatalf("expected the call handed back without another model call, got %d calls", len(sent))
+				}
+				if len(tc.offered) > 0 && clients.toolReads != 0 {
+					t.Errorf("a call to the caller's own tool read the code mode servers %d time(s)", clients.toolReads)
 				}
 				return
 			}
@@ -504,6 +513,24 @@ func TestExecuteAgentForChatRequest_AnswersCallsThatPointAtCodeMode(t *testing.T
 				t.Errorf("tool result %q does not contain %q", content, tc.wantHint)
 			}
 		})
+	}
+}
+
+// BenchmarkExecuteAgentForChatRequest_CallersOwnTool measures a turn whose call names a tool the
+// caller offered, which is handed back unexecuted: the path every manual tool takes.
+func BenchmarkExecuteAgentForChatRequest_CallersOwnTool(b *testing.B) {
+	req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Params: &schemas.ChatParameters{
+		Tools: []schemas.ChatTool{{Type: "function", Function: &schemas.ChatToolFunction{Name: "send_email"}}},
+	}}
+	response := chatToolCallResponse("send_email")
+	executor := &AgentModeExecutor{logger: &MockLogger{}}
+	clients := &codeModeAgentClients{}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, response, nil, nil, nil, clients); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

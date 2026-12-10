@@ -5561,6 +5561,8 @@ func TestValidateConfigSchema_MCPClientDescription(t *testing.T) {
 		{"200 characters between newlines", "\n" + strings.Repeat("a", 200) + "\r\n", true},
 		{"201 characters between spaces", " " + strings.Repeat("a", 201) + " ", false},
 		{"whitespace only", " \n\t ", true},
+		{"next line around text", "\u0085Dashboards and alerts\u0085", true},
+		{"200 characters between no-break spaces", "\u00a0" + strings.Repeat("a", 200) + "\u00a0", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The schema and the loader's normalization must agree on every case.

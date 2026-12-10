@@ -259244,6 +259244,11 @@
                   "  // only names the server, on the code mode pointer line.",
                   "  var codeModeClient = pm.collectionVariables.get('codeModeInstructionsClient');",
                   "  pm.expect(result.instructions, 'code mode client leaked into the aggregate: ' + result.instructions).to.not.include('<mcp_server name=\\\"' + codeModeClient + '\\\">');",
+                  "  var pointerHead = 'MCP servers available through code mode: ';",
+                  "  var pointerAt = result.instructions.indexOf(pointerHead);",
+                  "  pm.expect(pointerAt, 'no code mode pointer line in the aggregate: ' + result.instructions).to.be.at.least(0);",
+                  "  var named = result.instructions.slice(pointerAt + pointerHead.length).split('. Each one is a server')[0].split(', ');",
+                  "  pm.expect(named, 'the code mode pointer names the code mode client: ' + result.instructions).to.include(codeModeClient);",
                   "});"
                 ]
               }

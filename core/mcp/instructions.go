@@ -55,33 +55,45 @@ func (c InstructionCaps) orDefaults() InstructionCaps {
 // payload cannot contain — see sanitizeInstructionBody — is a boundary only this function can draw.
 func AggregateServerInstructions(parts []schemas.MCPServerInstructions, caps InstructionCaps) string {
 	caps = caps.orDefaults()
+	// whole[i] is each block cut only to its server's own cap, and wholeLen[i] what parts[i:] take
+	// as such blocks with the separators between them. While that fits what is left, every
+	// remaining block is written whole and no room is held back for a notice.
+	whole := make([]string, len(parts))
+	wholeLen := make([]int, len(parts)+1)
+	for i := len(parts) - 1; i >= 0; i-- {
+		text, omitted := truncateInstructions(sanitizeInstructionBody(parts[i].Instructions), perClientLimit(parts[i], caps))
+		whole[i] = instructionBlock(parts[i].ClientName, text, omitted)
+		wholeLen[i] = wholeLen[i+1] + len(whole[i])
+		if i < len(parts)-1 {
+			wholeLen[i] += 2 // the "\n\n" before the next block
+		}
+	}
+
 	var b strings.Builder
 	remaining := caps.Total
 	written := 0
 
 	for i, part := range parts {
-		body := sanitizeInstructionBody(part.Instructions)
 		separator := 0
 		if written > 0 {
 			separator = 2 // the "\n\n" between blocks
 		}
-		// A server's own cap wins over the global one. The remaining-total clamp below still
-		// applies, so an override raises one server's ceiling, never the aggregate's.
-		limit := caps.PerClient
-		if part.MaxLength > 0 {
-			limit = part.MaxLength
-		}
-		// Keep room for the notice that names the servers after this one should they not fit, so
-		// the notice stays inside the total instead of pushing the aggregate past it.
+		block := whole[i]
+		limit := perClientLimit(part, caps)
 		reserve := 0
-		if rest := len(parts) - i - 1; rest > 0 {
-			reserve = len(omittedServersNotice(rest))
+		if separator+wholeLen[i] > remaining {
+			body := sanitizeInstructionBody(part.Instructions)
+			// Keep room for the notice that names the servers after this one should they not fit,
+			// so the notice stays inside the total instead of pushing the aggregate past it.
+			if rest := len(parts) - i - 1; rest > 0 {
+				reserve = len(omittedServersNotice(rest))
+			}
+			if avail := remaining - separator - reserve - blockOverhead(part.ClientName, len(body)); avail < limit {
+				limit = avail
+			}
+			text, omitted := truncateInstructions(body, max(limit, 0))
+			block = instructionBlock(part.ClientName, text, omitted)
 		}
-		if avail := remaining - separator - reserve - blockOverhead(part.ClientName, len(body)); avail < limit {
-			limit = avail
-		}
-		text, omitted := truncateInstructions(body, max(limit, 0))
-		block := instructionBlock(part.ClientName, text, omitted)
 		if limit <= 0 || separator+len(block)+reserve > remaining {
 			// Out of budget: name what was dropped rather than trailing off silently, so a
 			// truncated aggregate never reads like a complete one. The previous block reserved
@@ -99,6 +111,16 @@ func AggregateServerInstructions(parts []schemas.MCPServerInstructions, caps Ins
 		written++
 	}
 	return b.String()
+}
+
+// perClientLimit is the byte cap on one server's text: its own cap when set, which wins over the
+// global one. The total still applies, so an override raises one server's ceiling, never the
+// aggregate's.
+func perClientLimit(part schemas.MCPServerInstructions, caps InstructionCaps) int {
+	if part.MaxLength > 0 {
+		return part.MaxLength
+	}
+	return caps.PerClient
 }
 
 // omittedServersNotice names how many servers the total cap left out.
