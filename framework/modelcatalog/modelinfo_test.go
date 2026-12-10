@@ -507,11 +507,11 @@ func errorPricingCatalog(t testing.TB) *ModelCatalog {
 	if err != nil {
 		t.Fatalf("resolve testdata path: %v", err)
 	}
-	ds := datasheetForTest(t, nil, bifrost.NewNoOpLogger(), datasheet.Config{URL: "file://" + abs})
+	ds := datasheet.New(nil, bifrost.NewNoOpLogger(), datasheet.Config{URL: "file://" + abs})
 	if err := ds.LoadFromURLIntoMemory(t.Context()); err != nil {
 		t.Fatalf("load pricing testdata: %v", err)
 	}
-	return catalogWithDatasheetForTest(t, ds)
+	return NewTestCatalogWithDatasheet(ds)
 }
 
 func billedChatError(requested, resolved string) *schemas.BifrostError {
