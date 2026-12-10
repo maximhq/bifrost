@@ -343,6 +343,13 @@ func normalizeMistralContentArray(body []byte, container string, strict bool) ([
 	if strict && !sonic.Valid(body) {
 		return nil, errors.New("invalid mistral stream response JSON")
 	}
+	// A content array is the only shape this function rewrites, and a byte search
+	// over the raw body costs one pass and no parse. A string answer therefore
+	// returns before the choices are touched at all. A body that spaces its JSON
+	// misses this and takes the gjson path, which is correct either way.
+	if !bytes.Contains(body, []byte(`"content":[`)) {
+		return body, nil
+	}
 	choices := providerUtils.GetJSONField(body, "choices")
 	if !choices.IsArray() {
 		return body, nil
