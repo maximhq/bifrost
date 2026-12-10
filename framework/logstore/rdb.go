@@ -198,6 +198,43 @@ func multiValueDimensionFilterSQL(scalarCol, arrayCol string, ids []string) (str
 	return sql, args
 }
 
+// splitUnassignedID removes UnassignedDimensionID from ids and reports whether
+// it was there. The rollup dimensions (team, customer, business unit, user,
+// virtual key, project) accept it as a filter value meaning "no owner on this
+// dimension", the rows the rankings put in the Unassigned bucket.
+func splitUnassignedID(ids []string) ([]string, bool) {
+	if !slices.Contains(ids, unassignedDimensionID) {
+		return ids, false
+	}
+	rest := make([]string, 0, len(ids)-1)
+	for _, id := range ids {
+		if id != unassignedDimensionID {
+			rest = append(rest, id)
+		}
+	}
+	return rest, true
+}
+
+// emptyColumnSQL matches a NULL or empty id column.
+func emptyColumnSQL(col string) string {
+	return fmt.Sprintf("(%[1]s IS NULL OR %[1]s = '')", col)
+}
+
+// scalarDimensionFilterSQL matches rows whose single-owner dimension column
+// (user, virtual key, project) is one of ids. UnassignedDimensionID in ids
+// also matches rows with the column NULL or empty, the rows bucketedIDExpr
+// ranks as Unassigned. col is an internal constant.
+func scalarDimensionFilterSQL(col string, ids []string) (string, []interface{}) {
+	rest, unassigned := splitUnassignedID(ids)
+	switch {
+	case !unassigned:
+		return col + " IN ?", []interface{}{ids}
+	case len(rest) == 0:
+		return emptyColumnSQL(col), nil
+	}
+	return fmt.Sprintf("(%s IN ? OR %s)", col, emptyColumnSQL(col)), []interface{}{rest}
+}
+
 // dimensionMembershipFilterSQL matches logs whose team, customer or business
 // unit is one of ids, on the scalar column or in the JSON-array column, in the
 // dialect's own terms. It mirrors dimensionFanoutFrom: every backend whose
@@ -207,7 +244,44 @@ func multiValueDimensionFilterSQL(scalarCol, arrayCol string, ids []string) (str
 // both is ranked under its array ids alone. Malformed or non-array JSON counts
 // as no array, as it does in the fan-out. A dialect with no fan-out filters on
 // the scalar column alone, matching its rankings.
+//
+// UnassignedDimensionID in ids also matches the rows the rankings put in the
+// Unassigned bucket: no valid array and a NULL or empty scalar column.
 func dimensionMembershipFilterSQL(dialect, scalarCol, arrayCol string, ids []string) (string, []interface{}) {
+	rest, unassigned := splitUnassignedID(ids)
+	if !unassigned {
+		return dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol, ids)
+	}
+	unassignedSQL := unassignedMembershipFilterSQL(dialect, scalarCol, arrayCol)
+	if len(rest) == 0 {
+		return unassignedSQL, nil
+	}
+	sql, args := dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol, rest)
+	return "(" + sql + " OR " + unassignedSQL + ")", args
+}
+
+// unassignedMembershipFilterSQL matches rows with no owner on a team, customer
+// or business unit dimension: the JSON-array column holds no valid array (the
+// same test dimensionMembershipIDsFilterSQL uses) and the scalar column is
+// NULL or empty. A dialect with no fan-out tests the scalar column alone.
+func unassignedMembershipFilterSQL(dialect, scalarCol, arrayCol string) string {
+	var isArray string
+	switch dialect {
+	case "postgres":
+		isArray = fmt.Sprintf("%[1]s IS NOT NULL AND %[1]s IS JSON ARRAY", arrayCol)
+	case "clickhouse":
+		isArray = fmt.Sprintf("isValidJSON(ifNull(%[1]s, '')) AND JSONType(ifNull(%[1]s, '')) = 'Array'", arrayCol)
+	case "sqlite":
+		isArray = fmt.Sprintf("%[1]s IS NOT NULL AND json_valid(%[1]s) AND json_type(%[1]s) = 'array'", arrayCol)
+	default:
+		return emptyColumnSQL(scalarCol)
+	}
+	return fmt.Sprintf("(%s AND NOT (%s))", emptyColumnSQL(scalarCol), isArray)
+}
+
+// dimensionMembershipIDsFilterSQL is dimensionMembershipFilterSQL for real
+// entity ids only.
+func dimensionMembershipIDsFilterSQL(dialect, scalarCol, arrayCol string, ids []string) (string, []interface{}) {
 	switch dialect {
 	case "postgres":
 		return multiValueDimensionFilterSQL(scalarCol, arrayCol, ids)
@@ -516,7 +590,8 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 		baseQuery = baseQuery.Where("selected_key_id IN ?", filters.SelectedKeyIDs)
 	}
 	if len(filters.VirtualKeyIDs) > 0 {
-		baseQuery = baseQuery.Where("virtual_key_id IN ?", filters.VirtualKeyIDs)
+		sql, args := scalarDimensionFilterSQL("virtual_key_id", filters.VirtualKeyIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.RoutingRuleIDs) > 0 {
 		baseQuery = baseQuery.Where("routing_rule_id IN ?", filters.RoutingRuleIDs)
@@ -530,12 +605,14 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.UserIDs) > 0 {
-		baseQuery = baseQuery.Where("user_id IN ?", filters.UserIDs)
+		sql, args := scalarDimensionFilterSQL("user_id", filters.UserIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	// Scalar, unlike the team, customer and business-unit dimensions: a request is scoped to at most
 	// one project, so there is no array column to OR against.
 	if len(filters.ProjectIDs) > 0 {
-		baseQuery = baseQuery.Where("project_id IN ?", filters.ProjectIDs)
+		sql, args := scalarDimensionFilterSQL("project_id", filters.ProjectIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.TopicIDs) > 0 {
 		baseQuery = applyTopicFilter(baseQuery, filters.TopicIDs)
@@ -5697,7 +5774,8 @@ func (s *RDBLogStore) DeleteLogs(ctx context.Context, ids []string) error {
 // applyMCPFilters applies search filters to a GORM query for MCP tool logs
 func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSearchFilters) *gorm.DB {
 	if len(filters.UserIDs) > 0 {
-		baseQuery = baseQuery.Where("user_id IN ?", filters.UserIDs)
+		sql, args := scalarDimensionFilterSQL("user_id", filters.UserIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	// A call settled under several teams, customers or business units carries them in the JSON-array
 	// columns, often with the scalar left empty, so it matches on any of them, as on logs (applyFilters).
@@ -5714,7 +5792,8 @@ func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSear
 		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.ProjectIDs) > 0 {
-		baseQuery = baseQuery.Where("project_id IN ?", filters.ProjectIDs)
+		sql, args := scalarDimensionFilterSQL("project_id", filters.ProjectIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.DeviceIDs) > 0 {
 		baseQuery = baseQuery.Where("device_id IN ?", filters.DeviceIDs)
@@ -5730,7 +5809,8 @@ func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSear
 		baseQuery = baseQuery.Where("status IN ?", filters.Status)
 	}
 	if len(filters.VirtualKeyIDs) > 0 {
-		baseQuery = baseQuery.Where("virtual_key_id IN ?", filters.VirtualKeyIDs)
+		sql, args := scalarDimensionFilterSQL("virtual_key_id", filters.VirtualKeyIDs)
+		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.LLMRequestIDs) > 0 {
 		baseQuery = baseQuery.Where("llm_request_id IN ?", filters.LLMRequestIDs)
