@@ -153,6 +153,53 @@ var StandardProviders = []ModelProvider{
 	Soniox,
 }
 
+// decisionProviders are the built-in providers whose Decision call can serve a decision request;
+// every other provider's Decision returns unsupported_operation for every model. Keep it in step
+// with the providers' Decision methods (TestProviderServesDecisionsMatchesProviders).
+var decisionProviders = map[ModelProvider]struct{}{
+	OpenAI: {}, Azure: {}, Gemini: {}, Ollama: {}, Perplexity: {}, SGL: {}, OpenRouter: {}, VLLM: {},
+	Fireworks: {}, Sarvam: {}, Databricks: {}, Cloudflare: {}, Typesafe: {}, Baseten: {},
+}
+
+// ProviderServesDecisions reports whether the built-in provider (or custom provider base type)
+// can serve a decision request natively for at least some model. A provider outside this set
+// answers a decision only when compat emulates it through the Responses API.
+func ProviderServesDecisions(provider ModelProvider) bool {
+	_, ok := decisionProviders[provider]
+	return ok
+}
+
+// DecisionEmulated reports whether compat's decision emulation (convert_decision_to_responses)
+// answers a decision for model on provider through the Responses API, that is whether the
+// provider does not serve the model natively. Native is the model's supports_decisions row, or
+// without a row the decision model families the providers recognize by name (gpt-6-luna on
+// OpenAI, Typesafe's typesafe/ models, Clef on Cloudflare, deciders on Perplexity, System One
+// models on Ollama, Microsoft's decision models and gpt-6-luna on Azure, ai_decide and System One
+// models on Databricks, decision-models/ on Baseten, Gemini Decision models on Gemini, Rune on
+// Fireworks). gpt-6-luna is native by name only on OpenAI and Azure (its /openai/v1/decisions
+// route): another provider hosting it (OpenRouter's gpt-6-luna chat models) serves it as a chat
+// model, so it is emulated unless that provider's datasheet row says otherwise (OpenRouter's
+// openai/gpt-6-luna-decisions). Typesafe, vLLM and SGLang serve every model natively, so they are
+// never emulated. Custom providers have no catalog rows and are matched by their own name, so one
+// serving a decisions model (on the Typesafe base, or gpt-6-luna on the OpenAI base) is emulated;
+// the docs ask users to leave the setting off for them. The compat plugin marks requests by this
+// rule and the model-catalog resolver counts a bare decision model's candidates by it.
+func DecisionEmulated(provider ModelProvider, model string) bool {
+	if provider == Typesafe || provider == VLLM || provider == SGL {
+		return false
+	}
+	fallback := (provider == OpenAI && DefaultSupportsDecisions(model)) || IsTypesafeModel(model) ||
+		(provider == Cloudflare && IsClefModel(model)) ||
+		(provider == Perplexity && IsPerplexityDeciderModel(model)) ||
+		(provider == Ollama && IsOllamaDecisionModel(model)) ||
+		(provider == Azure && (IsMicrosoftDecisionModel(model) || DefaultSupportsDecisions(model))) ||
+		(provider == Databricks && IsDatabricksDecisionModel(model)) ||
+		(provider == Baseten && IsBasetenDecisionModel(model)) ||
+		(provider == Gemini && IsGeminiDecisionModel(model)) ||
+		(provider == Fireworks && IsFireworksDecisionModel(model))
+	return !ResolveModelCaps(provider, model).SupportsDecisions(fallback)
+}
+
 // RequestType represents the type of request being made to a provider.
 type RequestType string
 
@@ -510,6 +557,7 @@ const (
 	BifrostContextKeyCompatAzureDeepseek                 BifrostContextKey = "bifrost-compat-azure-deepseek"              // bool (per-request override from x-bf-compat header)
 	BifrostContextKeyCompatForceReasoningOnlyToResponses BifrostContextKey = "bifrost-compat-reasoning-only-to-responses" // bool (per-request override from x-bf-compat header)
 	BifrostContextKeyCompatConvertDecisionToResponses    BifrostContextKey = "bifrost-compat-decision-to-responses"       // bool (per-request override from x-bf-compat header)
+	BifrostContextKeyCompatConfiguredDecisionEmulation   BifrostContextKey = "bifrost-compat-decision-configured"         // bool (set by compat plugin on every decision request - DO NOT SET THIS MANUALLY) - its convert_decision_to_responses setting for this request, kept apart from the caller's override above
 	BifrostContextKeySupportsAssistantPrefill            BifrostContextKey = "bifrost-supports-assistant-prefill"         // bool (set by compat plugin) - if model supports assistant prefill
 	BifrostContextKeyDisableStore                        BifrostContextKey = "bifrost-disable-store"                      // bool (set by the provider for its attempt) - forces store=false on the converted OpenAI-compatible chat or Responses request
 	BifrostContextKeyCompatDroppedParams                 BifrostContextKey = "bifrost-compat-dropped-params"              // []string (set by compat plugin) - params stripped from the request because the model catalog did not allowlist them; read back in PostLLMHook to populate extra_fields.dropped_compat_plugin_params
@@ -875,7 +923,8 @@ type Fallback struct {
 // - ImageGenerationRequest
 // NOTE: Bifrost Request is submitted back to pool after every use so DO NOT keep references to this struct after use, especially in go routines.
 type BifrostRequest struct {
-	RequestType RequestType
+	RequestType             RequestType
+	ProviderResolutionError string `json:"-"` // why a PreRequestHook left the provider unset; see validateRequestAfterPreRequestHooks
 
 	ListModelsRequest            *BifrostListModelsRequest
 	ModelRetrieveRequest         *BifrostModelRetrieveRequest

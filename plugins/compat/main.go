@@ -124,8 +124,15 @@ func (p *CompatPlugin) HTTPTransportStreamChunkHook(ctx *schemas.BifrostContext,
 	return chunk, nil
 }
 
-// PreRequestHook implements schemas.LLMPlugin (no-op — required for plugin indexing).
-func (p *CompatPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+// PreRequestHook makes the configured convert_decision_to_responses visible before PreLLMHook,
+// so the model-catalog resolver, whose PreRequestHook runs later, counts a custom provider that
+// allows only responses as one that can serve an emulated decision. It writes the setting's value
+// for this request to its own context key on every decision request, true or false, so a reused
+// context follows a later config change, and it leaves the caller's x-bf-compat override alone.
+func (p *CompatPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	if ctx != nil && req != nil && req.RequestType == schemas.DecisionRequest {
+		ctx.SetValue(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation, p.config.Load().ConvertDecisionToResponses)
+	}
 	return nil
 }
 
@@ -169,8 +176,15 @@ func (p *CompatPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 		}
 	}
 
-	// Decision → responses emulation
-	if (decisionToResponsesOverrideEnabled && decisionToResponsesOverride) || config.ConvertDecisionToResponses {
+	// Decision → responses emulation. The setting PreRequestHook recorded for this request is the
+	// one the model-catalog resolver chose the provider under, so a config update between the two
+	// hooks cannot convert the request for a provider picked under the other setting; the live
+	// config applies only when nothing was recorded.
+	decisionEmulation := config.ConvertDecisionToResponses
+	if configured, ok := ctx.Value(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation).(bool); ok {
+		decisionEmulation = configured
+	}
+	if (decisionToResponsesOverrideEnabled && decisionToResponsesOverride) || decisionEmulation {
 		if modifiedReq.RequestType == schemas.DecisionRequest && modifiedReq.DecisionRequest != nil {
 			p.markDecisionForEmulation(ctx, modifiedReq.DecisionRequest.Provider, modifiedReq.DecisionRequest.Model)
 		}
@@ -291,35 +305,11 @@ func (p *CompatPlugin) markForConversion(ctx *schemas.BifrostContext, provider s
 }
 
 // markDecisionForEmulation marks a decision request for emulation through the
-// Responses API unless the model catalog lists the model as a native decisions
-// model: its supports_decisions row, or without a row the decisions model
-// families the providers recognize by name (gpt-6-luna on OpenAI, Typesafe's
-// typesafe/ models, Clef on Cloudflare, deciders on Perplexity, System One
-// models on Ollama, Microsoft's decision models and gpt-6-luna on Azure,
-// ai_decide and System One models on Databricks, decision-models/ on Baseten,
-// Gemini Decision models on Gemini, Rune on Fireworks). gpt-6-luna is native by name only on OpenAI and
-// Azure (its /openai/v1/decisions route): another provider hosting it
-// (OpenRouter's gpt-6-luna chat models) serves it as a chat model, so it is
-// emulated unless that provider's datasheet row says otherwise (OpenRouter's
-// openai/gpt-6-luna-decisions).
-// Typesafe, vLLM and SGLang serve every model natively, so they are never marked. Custom
-// providers have no catalog rows and are matched by their own name, so one
-// serving a decisions model (on the Typesafe base, or gpt-6-luna on the OpenAI
-// base) would be emulated; the docs ask users to leave the setting off for them.
+// Responses API unless the provider serves the model natively
+// (schemas.DecisionEmulated, the rule the model-catalog resolver also applies when
+// it counts the candidates of a bare decision model).
 func (p *CompatPlugin) markDecisionForEmulation(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) {
-	if provider == schemas.Typesafe || provider == schemas.VLLM || provider == schemas.SGL {
-		return
-	}
-	fallback := (provider == schemas.OpenAI && schemas.DefaultSupportsDecisions(model)) || schemas.IsTypesafeModel(model) ||
-		(provider == schemas.Cloudflare && schemas.IsClefModel(model)) ||
-		(provider == schemas.Perplexity && schemas.IsPerplexityDeciderModel(model)) ||
-		(provider == schemas.Ollama && schemas.IsOllamaDecisionModel(model)) ||
-		(provider == schemas.Azure && (schemas.IsMicrosoftDecisionModel(model) || schemas.DefaultSupportsDecisions(model))) ||
-		(provider == schemas.Databricks && schemas.IsDatabricksDecisionModel(model)) ||
-		(provider == schemas.Baseten && schemas.IsBasetenDecisionModel(model)) ||
-		(provider == schemas.Gemini && schemas.IsGeminiDecisionModel(model)) ||
-		(provider == schemas.Fireworks && schemas.IsFireworksDecisionModel(model))
-	if schemas.ResolveModelCaps(provider, model).SupportsDecisions(fallback) {
+	if !schemas.DecisionEmulated(provider, model) {
 		return
 	}
 	ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ResponsesRequest)
