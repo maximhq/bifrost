@@ -8,6 +8,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -16,7 +17,9 @@ import (
 func newSessionsHandler(t testing.TB, store *mockOAuth2Store) *OAuth2SessionsHandler {
 	t.Helper()
 	SetLogger(&mockLogger{})
-	return NewOAuth2SessionsHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false))
+	h, err := NewOAuth2SessionsHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false))
+	require.NoError(t, err)
+	return h
 }
 
 func TestListSessions(t *testing.T) {
@@ -39,7 +42,7 @@ func TestListSessions(t *testing.T) {
 
 	t.Run("reports the configured access token TTL", func(t *testing.T) {
 		h := newSessionsHandler(t, &mockOAuth2Store{})
-		h.store.ClientConfig.OAuth2ServerConfig.AccessTokenTTL = 1800
+		libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.AccessTokenTTL = 1800 })
 		ctx := &fasthttp.RequestCtx{}
 		h.listSessions(ctx)
 		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
@@ -53,7 +56,7 @@ func TestListSessions(t *testing.T) {
 
 	t.Run("unset access token TTL reports the default", func(t *testing.T) {
 		h := newSessionsHandler(t, &mockOAuth2Store{})
-		h.store.ClientConfig.OAuth2ServerConfig.AccessTokenTTL = 0
+		libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.AccessTokenTTL = 0 })
 		ctx := &fasthttp.RequestCtx{}
 		h.listSessions(ctx)
 

@@ -21,7 +21,7 @@ interface SentRequest {
 
 const endpoints = governanceApi.endpoints;
 
-describe("model router endpoints", () => {
+describe("governance endpoints", () => {
 	let sent: SentRequest[];
 	// What the gateway answers the next requests with; a 200 with an empty object unless set.
 	let answer: (request: SentRequest) => Response;
@@ -66,7 +66,31 @@ describe("model router endpoints", () => {
 		vi.unstubAllGlobals();
 	});
 
-	describe("reads", () => {
+	test.each([
+		[{}, true],
+		[{ is_active: null }, true],
+		[{ is_active: true }, true],
+		[{ is_active: false }, false],
+	] as const)("returns the effective active state for %j in virtual key list and detail reads", async (status, active) => {
+		const key = { id: "test-key", name: "Test key", ...status };
+		const expected = { ...key, is_active: active };
+		const page = { virtual_keys: [key], count: 1, total_count: 5, limit: 1, offset: 2 };
+		answer = () => json(page);
+		const list = await store.dispatch(endpoints.getVirtualKeys.initiate({ limit: 1, offset: 2 })).unwrap();
+		answer = () => json({ virtual_key: key, virtual_mcp_ids: [42] });
+		const detail = await store.dispatch(endpoints.getVirtualKey.initiate(key.id)).unwrap();
+
+		expect(list).toEqual({ ...page, virtual_keys: [expected] });
+		expect(detail).toEqual({ virtual_key: expected, virtual_mcp_ids: [42] });
+	});
+
+	test("returns an empty virtual key page when the store returns a null list", async () => {
+		const page = { virtual_keys: null, count: 0, total_count: 0, limit: 25, offset: 0 };
+		answer = () => json(page);
+		expect(await store.dispatch(endpoints.getVirtualKeys.initiate()).unwrap()).toEqual({ ...page, virtual_keys: [] });
+	});
+
+	describe("model router reads", () => {
 		test("the list, one router, a new router's defaults and a router's status each have their own address", async () => {
 			await store.dispatch(endpoints.getModelRouters.initiate());
 			await store.dispatch(endpoints.getModelRouter.initiate("support-desk"));

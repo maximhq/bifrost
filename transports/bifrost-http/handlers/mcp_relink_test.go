@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -18,12 +18,12 @@ type flakyVirtualMCPReloader struct {
 }
 
 // ReloadVirtualMCP fails until the configured number of failures has been returned.
-func (f *flakyVirtualMCPReloader) ReloadVirtualMCP(_ context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
+func (f *flakyVirtualMCPReloader) ReloadVirtualMCP(_ context.Context, id uint, opts ...livestore.RefreshOption) error {
 	f.calls++
 	if f.calls <= f.failures {
-		return nil, errors.New("synthetic reload failure")
+		return errors.New("synthetic reload failure")
 	}
-	return &configstoreTables.TableVirtualMCP{ID: id}, nil
+	return nil
 }
 
 // TestReloadVirtualMCPWithRetry verifies a failed cache reload after a re-link is retried rather

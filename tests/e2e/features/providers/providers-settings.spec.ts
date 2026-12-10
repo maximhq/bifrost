@@ -630,6 +630,102 @@ test.describe("Provider Settings", () => {
       );
       await expect(debuggingContent).toBeVisible();
     });
+
+    test("should save the raw mode and hide it when every raw toggle is off", async ({
+      providersPage,
+      providerSettingsPage,
+    }) => {
+      const openTab = async () => {
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("debugging");
+      };
+      await providerSettingsPage.selectConfigTab("debugging");
+      const page = providerSettingsPage.page;
+      const rawRequestSwitch = providerSettingsPage.getRawRequestSwitch();
+      const rawResponseSwitch = providerSettingsPage.getRawResponseSwitch();
+      const storeRawSwitch = page.getByTestId(
+        "provider-debugging-store-raw-request-response-switch",
+      );
+      const rawModeSelect = providerSettingsPage.getRawModeSelect();
+      const switches = [rawRequestSwitch, rawResponseSwitch, storeRawSwitch];
+      const original: boolean[] = [];
+      for (const switchEl of switches) {
+        original.push((await switchEl.getAttribute("data-state")) === "checked");
+      }
+      // Unset until the test has changed nothing worth restoring.
+      let originalMode: "all" | "errors_only" | undefined;
+
+      try {
+        // With every toggle off there is nothing for the mode to apply to.
+        for (const switchEl of switches) {
+          if ((await switchEl.getAttribute("data-state")) === "checked") {
+            await switchEl.click();
+          }
+        }
+        await expect(rawModeSelect).toBeHidden();
+
+        await storeRawSwitch.click();
+        await expect(rawModeSelect).toBeVisible();
+        // The form still holds the saved mode, even when the selector started hidden.
+        originalMode = ((await rawModeSelect.textContent()) ?? "").includes("Failed requests only")
+          ? "errors_only"
+          : "all";
+        await rawModeSelect.click();
+        await page.getByTestId("provider-debugging-raw-mode-option-errors_only").click();
+        // Leave the raw request toggle opposite to its saved value, so the form always differs
+        // from the saved config and Save is enabled whatever the provider started with.
+        if (!original[0]) {
+          await rawRequestSwitch.click();
+        }
+        await providerSettingsPage.saveDebuggingConfig();
+
+        // The saved mode comes back from the server after a reload.
+        await page.reload();
+        await openTab();
+        await expect(rawRequestSwitch).toHaveAttribute(
+          "data-state",
+          original[0] ? "unchecked" : "checked",
+        );
+        await expect(storeRawSwitch).toHaveAttribute("data-state", "checked");
+        await expect(rawModeSelect).toContainText("Failed requests only");
+      } finally {
+        // Restore the provider, also when an assertion above failed.
+        await openTab();
+        // What the server has now. Save only when restoring changes it: Save is disabled on an
+        // unchanged form, and waiting on it here would hide the failure that led to this cleanup.
+        const loaded: boolean[] = [];
+        for (const switchEl of switches) {
+          loaded.push((await switchEl.getAttribute("data-state")) === "checked");
+        }
+        let dirty = loaded.some((checked, index) => checked !== original[index]);
+        // The mode first: restoring the toggles can hide the selector.
+        if (originalMode) {
+          if (!(await rawModeSelect.isVisible())) {
+            await storeRawSwitch.click();
+          }
+          const current = ((await rawModeSelect.textContent()) ?? "").includes(
+            "Failed requests only",
+          )
+            ? "errors_only"
+            : "all";
+          if (current !== originalMode) {
+            await rawModeSelect.click();
+            await page.getByTestId(`provider-debugging-raw-mode-option-${originalMode}`).click();
+            dirty = true;
+          }
+        }
+        for (const [index, switchEl] of switches.entries()) {
+          const checked = (await switchEl.getAttribute("data-state")) === "checked";
+          if (checked !== original[index]) {
+            await switchEl.click();
+          }
+        }
+        if (dirty) {
+          await providerSettingsPage.saveDebuggingConfig();
+        }
+      }
+    });
   });
 
   test.describe("Tools Tab", () => {
@@ -868,6 +964,53 @@ test.describe("Provider Settings", () => {
       }
     });
 
+    test("should keep an explicit every-route rule as Custom and reset it to the default", async ({
+      providersPage,
+      providerSettingsPage,
+    }) => {
+      const page = providerSettingsPage.page;
+      const openTab = async () => {
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("passthrough");
+      };
+      const first = "provider-passthrough-row-0";
+      const description = page.getByTestId("provider-passthrough-mode-description");
+      try {
+        await providerSettingsPage.resetPassthroughToDefault("openai");
+        await providerSettingsPage.selectPassthroughMode("custom");
+        // A custom list governs every caller, virtual key or not.
+        await expect(description).toContainText("The list applies to every caller, with or without a virtual key");
+        await page.getByTestId(`${first}-path-input`).fill("/**");
+        const body = await providerSettingsPage.savePassthrough("openai");
+        expect(body.passthrough).toEqual({ allowed_routes: [{ path: "/**" }] });
+
+        // The explicit rule forwards every route to virtual keys too, so it reopens as Custom with
+        // the rule intact, not as the inference-only default.
+        await page.reload();
+        await openTab();
+        await expect(providerSettingsPage.getPassthroughModeSelect()).toContainText("Custom");
+        await expect(page.getByTestId(`${first}-path-input`)).toHaveValue("/**");
+        await expect(page.getByTestId("provider-passthrough-all-routes-warning")).toHaveCount(0);
+        // The rule opens every route to virtual keys too, so Custom warns about it.
+        await expect(page.getByTestId("provider-passthrough-every-route-rule-warning")).toContainText(
+          "including virtual keys",
+        );
+        await page.getByTestId(`${first}-path-input`).fill("/v1/**");
+        await expect(page.getByTestId("provider-passthrough-every-route-rule-warning")).toHaveCount(0);
+
+        await providerSettingsPage.selectPassthroughMode("all");
+        const reset = await providerSettingsPage.savePassthrough("openai");
+        expect(reset).toHaveProperty("passthrough", null);
+        await page.reload();
+        await openTab();
+        await expect(providerSettingsPage.getPassthroughModeSelect()).toContainText("All routes");
+      } finally {
+        await openTab();
+        await providerSettingsPage.resetPassthroughToDefault("openai");
+      }
+    });
+
     test("should reset to the default by sending null", async ({ providersPage, providerSettingsPage }) => {
       const page = providerSettingsPage.page;
       const openTab = async () => {
@@ -885,6 +1028,16 @@ test.describe("Provider Settings", () => {
 
         await providerSettingsPage.selectPassthroughMode("all");
         await expect(warning).toBeVisible();
+        // The default is every route, except that virtual keys reach only inference routes.
+        await expect(warning).toContainText("Virtual keys reach only inference routes");
+        await expect(warning).toContainText("Only the Codex routes sent on a caller's own ChatGPT sign-in token");
+        await expect(page.getByTestId("provider-passthrough-mode-description")).toContainText(
+          "Virtual keys reach only inference routes unless you list routes under Custom.",
+        );
+        // Only the Codex sign-in routes are exempt; every other caller credential gets the default.
+        await expect(page.getByTestId("provider-passthrough-mode-description")).toContainText(
+          "Only the Codex routes sent on a caller's own ChatGPT sign-in token are not restricted.",
+        );
         const body = await providerSettingsPage.savePassthrough("openai");
         expect(body).toHaveProperty("passthrough", null);
 
