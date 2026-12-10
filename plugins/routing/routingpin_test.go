@@ -47,6 +47,7 @@ func TestApplyRoutingRules_PinnedKeyReachesContext(t *testing.T) {
 
 	plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store.Store, NewMockGovernance())
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
 	req := &schemas.BifrostRequest{
 		RequestType: schemas.ChatCompletionRequest,
@@ -67,6 +68,50 @@ func TestApplyRoutingRules_PinnedKeyReachesContext(t *testing.T) {
 	ctxKeyID, _ := root.Value(schemas.BifrostContextKeyRoutingPinnedAPIKeyID).(string)
 	assert.Equal(t, pinnedKeyID, ctxKeyID,
 		"routing-rule pinned key_id must reach BifrostContextKeyRoutingPinnedAPIKeyID that selectKeyFromProviderForModelWithPool reads")
+}
+
+// TestApplyRoutingRules_LockedPinIsLeftAlone pins that an evaluation call, whose eval key pin
+// is marked locked, is not taken by a matching routing rule: the rule would move it to its own
+// key, outside the eval key's concurrency and possibly onto a production key, and its provider
+// and model rewrite would change what the evaluator asked for.
+func TestApplyRoutingRules_LockedPinIsLeftAlone(t *testing.T) {
+	store, err := rules.NewTestRules(context.Background(), t.TempDir(), rules.NewMockLogger())
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	require.NoError(t, store.Put(context.Background(), &configstoreTables.TableRoutingRule{
+		ID:            "pin-locked",
+		Name:          "Pinned Key Rule",
+		CelExpression: "model == 'gpt-4o'",
+		Targets: []configstoreTables.TableRoutingTarget{
+			{Provider: bifrost.Ptr("azure"), Model: bifrost.Ptr("gpt-4-turbo"), KeyID: bifrost.Ptr("k-prod"), Weight: 1.0},
+		},
+		Enabled:  bifrost.Ptr(true),
+		Scope:    "global",
+		Priority: 0,
+	}))
+	plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store.Store, NewMockGovernance())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o"},
+	}
+	root := schemas.NewBifrostContext(context.Background(), time.Now())
+	root.SetValue(schemas.BifrostContextKeyAPIKeyID, "k-eval")
+	root.SetValue(schemas.BifrostContextKeyAPIKeyPinLocked, true)
+	root.BlockRestrictedWrites()
+	pluginName := PluginName
+	scoped := root.WithPluginScope(&pluginName)
+
+	decision, err := plugin.applyRoutingRules(scoped, req, rules.GovernanceScope{})
+	require.NoError(t, err)
+	assert.Nil(t, decision, "no rule applies to a locked call")
+	provider, model, _ := req.GetRequestFields()
+	assert.Equal(t, schemas.OpenAI, provider, "the provider is left alone")
+	assert.Equal(t, "gpt-4o", model, "the model is left alone")
+	pin, _ := root.Value(schemas.BifrostContextKeyRoutingPinnedAPIKeyID).(string)
+	assert.Empty(t, pin, "the rule's key is not pinned")
 }
 
 // TestApplyRoutingRules_FallbackKeyPinReachesRequest covers the fallback pin, which travels on the request's fallback list because core clears the context per attempt.
@@ -94,6 +139,7 @@ func TestApplyRoutingRules_FallbackKeyPinReachesRequest(t *testing.T) {
 
 	plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store.Store, NewMockGovernance())
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
 	req := &schemas.BifrostRequest{
 		RequestType: schemas.ChatCompletionRequest,
@@ -152,6 +198,7 @@ func TestApplyRoutingRules_CustomProviderFallbackSurvivesRestart(t *testing.T) {
 	require.NoError(t, store.Put(context.Background(), stored))
 	plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store.Store, NewMockGovernance())
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
 	// bifrost.Init now registers the custom provider, after the rules were loaded.
 	schemas.RegisterKnownProvider(customProvider)
@@ -193,6 +240,7 @@ func TestApplyRoutingRules_TTFTTimeoutReachesContextForStreamsOnly(t *testing.T)
 	}))
 	plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store.Store, NewMockGovernance())
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
 	for _, tc := range []struct {
 		requestType schemas.RequestType
@@ -251,6 +299,7 @@ func TestPreRequestHook_MaterializesVirtualKeyRoutingAfterRules(t *testing.T) {
 
 	plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store.Store, governance)
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
 	req := &schemas.BifrostRequest{
 		RequestType: schemas.ChatCompletionRequest,
@@ -304,6 +353,7 @@ func TestPreRequestHook_LargePayloadPublishesAllowlistBeforeRefinement(t *testin
 
 	plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store.Store, governance)
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
 	metadata := &schemas.LargePayloadMetadata{Model: "gpt-4o"}
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
@@ -344,6 +394,7 @@ func fallbackMatrixPlugin(t *testing.T, storedFallbacks *string) *RoutingPlugin 
 	require.NoError(t, store.Put(context.Background(), stored))
 	plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store.Store, NewMockGovernance())
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	return plugin
 }
 
@@ -523,6 +574,7 @@ func TestApplyRoutingRules_SkippedFallbackIsLogged(t *testing.T) {
 			require.NoError(t, store.Put(context.Background(), stored))
 			plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store.Store, NewMockGovernance())
 			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
 			req := &schemas.BifrostRequest{
 				RequestType: schemas.ChatCompletionRequest,
@@ -596,6 +648,7 @@ func TestPreRequestHook_FallbackOutsideAccessIsLogged(t *testing.T) {
 			governance.Access = tc.access
 			plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store.Store, governance)
 			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
 			req := &schemas.BifrostRequest{
 				RequestType: schemas.ChatCompletionRequest,
@@ -645,6 +698,7 @@ func TestPreRequestHook_LargePayloadDoesNotWarnAboutDroppedFallbacks(t *testing.
 	}, nil)}, "", nil, grant.Union, nil)
 	plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store.Store, governance)
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
 	metadata := &schemas.LargePayloadMetadata{Model: "gpt-4o"}
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now())

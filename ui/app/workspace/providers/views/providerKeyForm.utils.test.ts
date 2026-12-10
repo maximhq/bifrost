@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { ProviderFormSchema } from "@/lib/schemas/providerForm";
+import { modelProviderKeySchema } from "@/lib/types/schemas";
 
 import {
 	applyAuthMethod,
+	parseEvalConcurrencyInput,
 	stripAnthropicAuthDiscriminator,
 	stripDatabricksAuthDiscriminator,
 	stripOAuthAuthDiscriminator,
@@ -306,5 +309,38 @@ describe("applyAuthMethod with anthropic_key_config", () => {
 		expect(
 			stripAnthropicAuthDiscriminator({ workload_identity: { ...ids, identity_source: { type: "inline", path: tokenFile } } }),
 		).toBeUndefined();
+	});
+});
+describe("parseEvalConcurrencyInput", () => {
+	it("keeps what was typed, so the form can reject a decimal instead of saving a truncated limit", () => {
+		expect(parseEvalConcurrencyInput("12.5")).toBe(12.5);
+		expect(parseEvalConcurrencyInput("3")).toBe(3);
+	});
+
+	it("reads an empty field as null, which clears the stored value", () => {
+		expect(parseEvalConcurrencyInput("")).toBeNull();
+		expect(parseEvalConcurrencyInput("   ")).toBeNull();
+	});
+
+	it("is refused above the 256 the provider key API accepts, before the form submits", () => {
+		const key = (eval_concurrency: number) => ({
+			id: "k1",
+			name: "k",
+			value: { value: "sk-test", ref: "" },
+			models: ["*"],
+			weight: 1,
+			use_for_evals: true,
+			eval_concurrency,
+		});
+		expect(modelProviderKeySchema.safeParse(key(256)).success).toBe(true);
+		expect(modelProviderKeySchema.safeParse(key(257)).success).toBe(false);
+		const form = (eval_concurrency: number) =>
+			ProviderFormSchema.safeParse({
+				selectedProvider: "openai",
+				isDirty: true,
+				keys: [{ id: "k1", name: "k", value: "sk-test", models: ["*"], weight: 1, use_for_evals: true, eval_concurrency }],
+			});
+		expect(form(256).success).toBe(true);
+		expect(form(257).success).toBe(false);
 	});
 });

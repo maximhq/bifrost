@@ -121,8 +121,8 @@ const MODEL_B = PROVIDERS.openai.model; // gpt-4o-mini
 
 // batchS3Config is a Bedrock key's batch_s3_config (bucket list, allow_any_bucket), merged into the
 // provider's bedrock_key_config.
-function key({ id, models = [], blacklisted = [], enabled = true, aliases = {}, weight, badKey = false, serviceTier, batchS3Config } = {}) {
-  return { id, models, blacklisted, enabled, aliases, weight, badKey, serviceTier, batchS3Config };
+function key({ id, models = [], blacklisted = [], enabled = true, aliases = {}, weight, badKey = false, serviceTier, batchS3Config, useForEvals = false } = {}) {
+  return { id, models, blacklisted, enabled, aliases, weight, badKey, serviceTier, batchS3Config, useForEvals };
 }
 
 // Key names must be unique across all providers, so namespace by scenario + key
@@ -150,6 +150,8 @@ function keyBody(k, name, prov) {
   if (Object.keys(aliases).length) out.aliases = aliases;
   if (k.weight != null) out.weight = k.weight;
   if (k.serviceTier != null) out.service_tier = k.serviceTier;
+  // The key serves evaluation model calls (and no others are sent on it by this scenario).
+  if (k.useForEvals) out.use_for_evals = true;
   return out;
 }
 
@@ -478,7 +480,7 @@ function expandScenario(sc) {
     }
     catalogPending = [];
   };
-  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution"]);
+  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution", "evalExecute"]);
 
   for (const step of sc.steps) {
     if (inferenceSteps.has(step.type) && catalogPending.length) awaitCatalog();
@@ -562,6 +564,32 @@ function expandScenario(sc) {
         ] : null;
         items.push(item(nextId("route"), name, request("POST", url(path), body, headers),
           events(pre, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
+        break;
+      }
+      case "evalExecute": {
+        // One AI evaluator run from an unsaved draft: its judge call names providerRef's provider
+        // and the model, and goes out on an eval key. The answer names the key that served it, which
+        // must be expectKeyId whatever routing rules exist for the model.
+        const name = uniq(step.label);
+        const body = {
+          draft: {
+            type: "ai",
+            config: { instructions: "Is the output the single word ok?", grading_style: "yes_no", provider: nameOf(step.providerRef), model: step.model },
+          },
+          variables: { output: "ok" },
+          wait_ms: 60000,
+        };
+        const lines = [
+          "if (pm.response.code !== 200) { throw new Error('execute status ' + pm.response.code + ' body ' + pm.response.text()); }",
+          "var execution = (pm.response.json() || {}).execution || {};",
+          "if (execution.status !== 'completed') { throw new Error('execution status=' + execution.status + ' body ' + pm.response.text()); }",
+          "var score = ((execution.result || {}).score || {});",
+          "if (score.status !== 'ok') { throw new Error('judge score status=' + score.status + ' body ' + pm.response.text()); }",
+          `var expectedEvalKey = '${step.expectKeyId}-' + pm.variables.get('run_id');`,
+          "if (execution.key_id !== expectedEvalKey) { throw new Error('execution key_id=' + execution.key_id + ' expected ' + expectedEvalKey); }",
+        ];
+        items.push(item(nextId("eval-execute"), name, request("POST", url(["api", "evals", "evaluators", "execute"]), body),
+          events(null, singleTest(name, lines, cleanupTarget))));
         break;
       }
       case "storageRoute": {
@@ -1400,6 +1428,20 @@ const SCENARIOS = [
       { type: "addProvider", keys: [key({ id: "k1", models: ["*"] })] },
       { type: "createVK", providerConfigs: [] },
       { type: "route", model: MODEL_B, expectStatus: 403, expectErrorType: "provider_blocked", expectErrorSubstr: "is not allowed", label: "deny-by-default refuses the request (403 provider_blocked)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "eval-judge-ignores-routing-rules",
+    title: "An evaluator's model call stays on its eval key, provider and model under a matching routing rule",
+    description: "A global routing rule matches this run's own model alias and targets provider B. A control request for the alias confirms the rule moves an ordinary call to B. An AI evaluator run (an unsaved draft naming provider A and the same alias) then makes its judge call: the call is pinned to A's eval key, so the rule must not move it. The execution names A's key, and A's log row for the alias is a success on that key. Model routers apply the same lock but need classifier setup the generator has no step for; the lock is covered for both in the routing plugin's Go tests.",
+    steps: [
+      { type: "addProvider", ref: "self", providerType: "openai", keys: [key({ id: "ke", models: ["catwiring-evj-{{run_id}}"], aliases: { "catwiring-evj-{{run_id}}": MODEL_B }, useForEvals: true })] },
+      { type: "addProvider", ref: "b", providerType: "openai", keys: [key({ id: "kb", models: ["catwiring-evj-{{run_id}}"], aliases: { "catwiring-evj-{{run_id}}": MODEL_B } })] },
+      { type: "createRule", cel: "model == 'catwiring-evj-{{run_id}}'", targets: [{ providerRef: "b", model: "catwiring-evj-{{run_id}}" }], label: "create the rule: the alias goes to B" },
+      { type: "route", model: "catwiring-evj-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["b"], label: "control: an ordinary request for the alias is moved to B by the rule" },
+      { type: "evalExecute", providerRef: "self", model: "catwiring-evj-{{run_id}}", expectKeyId: "ke", label: "the judge call is served on A's eval key" },
+      { type: "assertLog", byVk: false, providerRef: "self", model: "catwiring-evj-{{run_id}}", expectStatus: "success", expectSelectedKeyId: "ke", waitSeconds: 2, label: "A's log row for the alias is the judge call, on the eval key" },
       { type: "cleanup" },
     ],
   },

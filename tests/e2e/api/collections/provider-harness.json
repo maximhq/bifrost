@@ -391312,6 +391312,177 @@
           }
         }
       ]
+    },
+    {
+      "name": "450. Provider keys carry use_for_evals and eval_concurrency (eval-key-fields)",
+      "description": "A provider key can be marked as serving evaluation model calls (use_for_evals) with its own concurrency (eval_concurrency). The key API stores both on create, returns them on read, keeps them when an update leaves them out, applies explicit values (false included), resets either to its default when sent as null, and refuses a concurrency below 1 or above the cap. Nothing here calls a provider. The row runs on a run-scoped OpenAI-backed custom provider that is created by the prerequest script and deleted by the test script; the update and read calls are made from the test script, as in the weight validation folder.",
+      "item": [
+        {
+          "name": "[EXPECT-200] openai custom provider: a key keeps and resets its eval fields - eval-key-fields",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "function call(method, path, body, cb) {",
+                  "  var req = { url: BASE + path, method: method, header: { 'Content-Type': 'application/json' } };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { pm.test(method + ' ' + path + ' reached the gateway', function () { pm.expect.fail(String(err)); }); return cb(null, null); }",
+                  "    var json = null; try { json = res.json(); } catch (e) { json = null; }",
+                  "    cb(res, json);",
+                  "  });",
+                  "}",
+                  "function expectOk(label, res) {",
+                  "  pm.test(label, function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200); });",
+                  "  return !!(res && res.code === 200);",
+                  "}",
+                  "var PREFIX = 'harness-evalkey-';",
+                  "// Providers left by an aborted earlier run carry their run timestamp in their names. Only ones older",
+                  "// than ten minutes are swept, so a parallel shard's live provider is never touched.",
+                  "function isStale(name) {",
+                  "  var m = String(name || '').indexOf(PREFIX) === 0 && String(name).match(/run-(\\d+)/);",
+                  "  return !!(m && (Date.now() - Number(m[1])) > 10 * 60 * 1000);",
+                  "}",
+                  "var provider = PREFIX + 'run-' + Date.now();",
+                  "pm.collectionVariables.set('evalKeyProvider', provider);",
+                  "call('GET', '/api/providers', null, function (res, j) {",
+                  "  var stale = ((j && j.providers) || []).filter(function (p) { return isStale(p.name); });",
+                  "  var i = 0;",
+                  "  (function next() {",
+                  "    if (i < stale.length) { return call('DELETE', '/api/providers/' + encodeURIComponent(stale[i++].name), null, function () { next(); }); }",
+                  "    // The provider never serves a request: the key only carries the eval fields under test.",
+                  "    call('POST', '/api/providers', { provider: provider, custom_provider_config: { base_provider_type: 'openai', is_key_less: false } }, function (r1) {",
+                  "      expectOk('setup: created the run-scoped OpenAI-backed provider', r1);",
+                  "    });",
+                  "  })();",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "function call(method, path, body, cb) {",
+                  "  var req = { url: BASE + path, method: method, header: { 'Content-Type': 'application/json' } };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { pm.test(method + ' ' + path + ' reached the gateway', function () { pm.expect.fail(String(err)); }); return cb(null, null); }",
+                  "    var json = null; try { json = res.json(); } catch (e) { json = null; }",
+                  "    cb(res, json);",
+                  "  });",
+                  "}",
+                  "function expectOk(label, res) {",
+                  "  pm.test(label, function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200); });",
+                  "  return !!(res && res.code === 200);",
+                  "}",
+                  "var mainJson = {}; try { mainJson = pm.response.json() || {}; } catch (e) { mainJson = {}; }",
+                  "var provider = pm.collectionVariables.get('evalKeyProvider');",
+                  "var base = '/api/providers/' + encodeURIComponent(provider) + '/keys';",
+                  "function finish() { call('DELETE', '/api/providers/' + encodeURIComponent(provider), null, function (res) { expectOk('cleanup: deleted the run-scoped provider', res); }); }",
+                  "pm.test('a key created with the eval fields is accepted', function () {",
+                  "  pm.expect(pm.response.code, 'create failed: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "if (pm.response.code !== 200 || !mainJson.id) { finish(); return; }",
+                  "var keyPath = base + '/' + encodeURIComponent(mainJson.id);",
+                  "var keyName = mainJson.name;",
+                  "function stored(label, cb) {",
+                  "  call('GET', keyPath, null, function (res, j) {",
+                  "    pm.test(label + ': the key reads back', function () { pm.expect(res && res.code, res ? res.text() : 'no response').to.eql(200); });",
+                  "    cb(j || {});",
+                  "  });",
+                  "}",
+                  "function update(label, patch, status, cb) {",
+                  "  var body = { name: keyName }; Object.keys(patch).forEach(function (k) { body[k] = patch[k]; });",
+                  "  call('PUT', keyPath, body, function (res) {",
+                  "    pm.test(label + ' answers ' + status, function () { pm.expect(res && res.code, res ? res.text() : 'no response').to.eql(status); });",
+                  "    cb(res);",
+                  "  });",
+                  "}",
+                  "stored('create', function (k) {",
+                  "  pm.test('create stores use_for_evals and eval_concurrency', function () {",
+                  "    pm.expect(k.use_for_evals, JSON.stringify(k)).to.eql(true);",
+                  "    pm.expect(k.eval_concurrency, JSON.stringify(k)).to.eql(3);",
+                  "  });",
+                  "  update('an update that names neither field', { description: 'renamed by the harness' }, 200, function () {",
+                  "    stored('omitted fields', function (k2) {",
+                  "      pm.test('an update that omits the eval fields keeps them', function () {",
+                  "        pm.expect(k2.use_for_evals, JSON.stringify(k2)).to.eql(true);",
+                  "        pm.expect(k2.eval_concurrency, JSON.stringify(k2)).to.eql(3);",
+                  "      });",
+                  "      update('an update that sets both fields', { use_for_evals: false, eval_concurrency: 5 }, 200, function () {",
+                  "        stored('explicit update', function (k3) {",
+                  "          pm.test('an explicit update is applied, including false', function () {",
+                  "            pm.expect(k3.use_for_evals, JSON.stringify(k3)).to.eql(false);",
+                  "            pm.expect(k3.eval_concurrency, JSON.stringify(k3)).to.eql(5);",
+                  "          });",
+                  "          update('an update that sends eval_concurrency as null', { eval_concurrency: null }, 200, function () {",
+                  "            stored('null reset', function (k4) {",
+                  "              pm.test('null clears eval_concurrency back to the default and leaves use_for_evals alone', function () {",
+                  "                pm.expect(k4.eval_concurrency == null, JSON.stringify(k4)).to.eql(true);",
+                  "                pm.expect(k4.use_for_evals, JSON.stringify(k4)).to.eql(false);",
+                  "              });",
+                  "              update('an update that turns the mark on', { use_for_evals: true }, 200, function () {",
+                  "                update('an update that sends use_for_evals as null', { use_for_evals: null }, 200, function () {",
+                  "                  stored('mark reset', function (k5) {",
+                  "                    pm.test('null clears use_for_evals to off', function () { pm.expect(k5.use_for_evals, JSON.stringify(k5)).to.eql(false); });",
+                  "                    update('an update with eval_concurrency 0', { eval_concurrency: 0 }, 400, function (r0) {",
+                  "                      pm.test('the 400 names eval_concurrency', function () { pm.expect(r0 ? r0.text() : '').to.include('eval_concurrency'); });",
+                  "                      update('an update with eval_concurrency above the cap', { eval_concurrency: 100000 }, 400, function () {",
+                  "                        stored('rejected updates', function (k6) {",
+                  "                          pm.test('rejected updates leave the stored value as it was', function () {",
+                  "                            pm.expect(k6.eval_concurrency == null, JSON.stringify(k6)).to.eql(true);",
+                  "                          });",
+                  "                          finish();",
+                  "                        });",
+                  "                      });",
+                  "                    });",
+                  "                  });",
+                  "                });",
+                  "              });",
+                  "            });",
+                  "          });",
+                  "        });",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"{{evalKeyProvider}}-key\",\n  \"value\": \"env.OPENAI_API_KEY\",\n  \"models\": [\n    \"*\"\n  ],\n  \"weight\": 1,\n  \"use_for_evals\": true,\n  \"eval_concurrency\": 3\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/providers/{{evalKeyProvider}}/keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "{{evalKeyProvider}}",
+                "keys"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

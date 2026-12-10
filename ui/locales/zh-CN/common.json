@@ -435,6 +435,7 @@
 		"maxConnectionsMustBeAWholeNumber": "最大连接数必须为整数",
 		"maxConnectionsMustBeAtLeast1": "最大连接数不得少于 1",
 		"maxConnectionsMustBeAtMost10000": "最大连接数不得超过 10000",
+		"evalConcurrencyMustBeAtMost256": "评估并发数不得超过 256",
 		"http2PingIntervalMustBeAWholeNumberOf": "HTTP/2 ping 间隔必须为整数秒",
 		"http2PingIntervalMustBeAtLeast0Seconds": "HTTP/2 ping 间隔不得少于 0 秒",
 		"http2PingIntervalMustBeAtMost3600Seconds": "HTTP/2 ping 间隔不得超过 3600 秒，即 60 分钟",

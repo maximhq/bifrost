@@ -453,6 +453,7 @@
 		"maxConnectionsMustBeAWholeNumber": "Число подключений должно быть целым",
 		"maxConnectionsMustBeAtLeast1": "Число подключений должно быть не меньше 1",
 		"maxConnectionsMustBeAtMost10000": "Число подключений должно быть не больше 10000",
+		"evalConcurrencyMustBeAtMost256": "Параллельность оценок должна быть не больше 256",
 		"http2PingIntervalMustBeAWholeNumberOf": "Интервал ping HTTP/2 должен быть целым числом секунд",
 		"http2PingIntervalMustBeAtLeast0Seconds": "Интервал ping HTTP/2 должен составлять не менее 0 секунд",
 		"http2PingIntervalMustBeAtMost3600Seconds": "Интервал ping HTTP/2 должен составлять не более 3600 секунд, то есть 60 минут",

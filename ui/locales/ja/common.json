@@ -435,6 +435,7 @@
 		"maxConnectionsMustBeAWholeNumber": "最大接続数は整数で指定してください",
 		"maxConnectionsMustBeAtLeast1": "最大接続数は 1 以上にしてください",
 		"maxConnectionsMustBeAtMost10000": "最大接続数は 10000 以下にしてください",
+		"evalConcurrencyMustBeAtMost256": "評価の同時実行数は 256 以下にしてください",
 		"http2PingIntervalMustBeAWholeNumberOf": "HTTP/2 ping 間隔は整数の秒数で指定してください",
 		"http2PingIntervalMustBeAtLeast0Seconds": "HTTP/2 ping 間隔は 0 秒以上にしてください",
 		"http2PingIntervalMustBeAtMost3600Seconds": "HTTP/2 ping 間隔は 3600 秒 (60 分) 以下にしてください",

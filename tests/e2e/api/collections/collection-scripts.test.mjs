@@ -1143,6 +1143,38 @@ test("routing-wiring: a virtual key update builds its provider configs as litera
   }
 });
 
+// The evaluator run of the eval-judge scenario names provider A and the run-scoped alias in an
+// unsaved AI draft, and passes only when the execution completed with an ok score on A's eval key.
+test("routing-wiring: the eval judge step sends a draft and requires a completed run on the eval key", () => {
+  const step = routingWiringRequests().find((item) => item.request.url.raw.includes("/api/evals/evaluators/execute"));
+  assert.ok(step, "no evaluator execute request found");
+  const body = JSON.parse(step.request.body.raw);
+  assert.deepStrictEqual(Object.keys(body), ["draft", "variables", "wait_ms"]);
+  assert.strictEqual(body.draft.type, "ai");
+  assert.deepStrictEqual(Object.keys(body.draft.config), ["instructions", "grading_style", "provider", "model"]);
+  assert.ok(body.draft.config.model.includes("{{run_id}}"), "the judge model is the run-scoped alias");
+  const run = (response) => {
+    let next = null;
+    let failure = null;
+    const pm = {
+      response: { code: response.code, text: () => JSON.stringify(response.body), json: () => response.body },
+      variables: { get: () => "run1" },
+      test: (name, fn) => { try { fn(); } catch (error) { failure = error.message; } },
+      execution: { setNextRequest: (name) => { next = name; } },
+    };
+    new Function("pm", listenScript(step, "test"))(pm);
+    return { failure, next };
+  };
+  const good = { execution: { status: "completed", key_id: "ke-run1", result: { score: { status: "ok" } } } };
+  assert.strictEqual(run({ code: 200, body: good }).failure, null);
+  const moved = run({ code: 200, body: { execution: { ...good.execution, key_id: "kb-run1" } } });
+  assert.match(moved.failure, /execution key_id=kb-run1 expected ke-run1/);
+  assert.ok(moved.next, "a failing check jumps to the teardown");
+  assert.match(run({ code: 202, body: {} }).failure, /execute status 202/);
+  const failed = run({ code: 200, body: { execution: { ...good.execution, result: { score: { status: "error" } } } } });
+  assert.match(failed.failure, /judge score status=error/);
+});
+
 // Every entry of a trail check's expectAbsent is resolved like its expectSubstrings, so an entry
 // naming the run's resources ({{run_id}}) is checked against what the trail really says.
 test("routing-wiring: a trail check resolves run variables in the lines it expects absent", () => {
