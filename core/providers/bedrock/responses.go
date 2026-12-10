@@ -2391,6 +2391,7 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 								Summary: summary,
 							}
 						}
+						bifrostReq.Params.Reasoning.BlockBinding = converseThinkingBlockBinding(reasoningConfigMap["block_binding"])
 					} else if typeStr == "between_tools" {
 						bifrostReq.Params.Reasoning = &schemas.ResponsesParametersReasoning{
 							Type: schemas.Ptr("between_tools"),
@@ -2866,7 +2867,6 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				}
 			}
 		}
-		applyBedrockThinkingBlockBinding(bedrockReq.AdditionalModelRequestFields, anthropic.NativeThinkingBlockBinding(ctx))
 		if bifrostReq.Params.Text != nil {
 			if outputConfig := responsesNativeOutputConfig(ctx, caps, bifrostReq.Model, bifrostReq.Params, bedrockReq.Messages); outputConfig != nil {
 				bedrockReq.OutputConfig = outputConfig
@@ -2897,6 +2897,15 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				bedrockReq.ExtraParams = nil
 			}
 		}
+		// After the merge above, which replaces thinking whole when the caller sends one.
+		var blockBinding *schemas.ReasoningBlockBinding
+		if bifrostReq.Params.Reasoning != nil {
+			blockBinding = bifrostReq.Params.Reasoning.BlockBinding
+		}
+		if blockBinding == nil {
+			blockBinding = (*schemas.ReasoningBlockBinding)(anthropic.NativeThinkingBlockBinding(ctx))
+		}
+		applyBedrockThinkingBlockBinding(bedrockReq.AdditionalModelRequestFields, blockBinding)
 		if bedrockReq.OutputConfig != nil {
 			setNativeStructuredOutputStrict(ctx, bifrostReq.Model, bedrockReq)
 		}

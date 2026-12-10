@@ -335050,7 +335050,7 @@
     },
     {
       "name": "359. Thinking block_binding reaches the provider with its beta (thinking block binding)",
-      "description": "thinking.block_binding.prefix_mismatch_behavior (\"error\" | \"drop_block\", beta thinking-binding-controls-2026-08-01) tells the API to drop, rather than 400 on, a thinking block whose signature is bound to a different conversation (\"The block is bound to a different conversation\"). AnthropicThinking had no field for it, so every typed route dropped it silently: native /anthropic/v1/messages (adaptive thinking is rebuilt from the neutral reasoning shape, never restored) and /v1/chat/completions with an Anthropic thinking object (promoteThinkingFromExtraParams rebuilt it from type+display). The raw Claude Code passthrough kept it, but also forwarded it to hosts that do not take the beta. The fix models the field, records it in the native request witness and reattaches it at egress on a thinking-on mode, derives the beta from the body (SDK clients cannot set anthropic-beta on the neutral routes), and strips it on hosts without ProviderFeatures.ThinkingBinding (Bedrock) on both the typed and raw paths. Cases: native route forwards it (raw_request) and is accepted, which also proves the derived beta (the field 400s without it); the stream variant completes; chat completions forwards it, streaming too (raw_request on the final frame; the native stream case cannot see the outgoing body because Anthropic-shaped SSE has no raw_request echo, so it pins acceptance and the derived beta); chat completions with x-bf-passthrough-extra-params and an explicit reasoning_effort gets the beta derived from the merged body (the typed derivation ran before the merge and missed it); Claude Code passthrough to Vertex forwards it with the derived beta. /v1/responses has no thinking object to carry it (no neutral construct) and is not covered.",
+      "description": "thinking.block_binding.prefix_mismatch_behavior (\"error\" | \"drop_block\", beta thinking-binding-controls-2026-08-01) tells the API to drop, rather than 400 on, a thinking block whose signature is bound to a different conversation (\"The block is bound to a different conversation\"). AnthropicThinking had no field for it, so every typed route dropped it silently: native /anthropic/v1/messages (adaptive thinking is rebuilt from the neutral reasoning shape, never restored) and /v1/chat/completions with an Anthropic thinking object (promoteThinkingFromExtraParams rebuilt it from type+display). The raw Claude Code passthrough kept it, but also forwarded it to hosts that do not take the beta. The fix models the field, records it in the native request witness and reattaches it at egress on a thinking-on mode, derives the beta from the body (SDK clients cannot set anthropic-beta on the neutral routes), and strips it on hosts without ProviderFeatures.ThinkingBinding (Bedrock) on both the typed and raw paths. Cases: native route forwards it (raw_request) and is accepted, which also proves the derived beta (the field 400s without it); the stream variant completes; chat completions forwards it, streaming too (raw_request on the final frame; the native stream case cannot see the outgoing body because Anthropic-shaped SSE has no raw_request echo, so it pins acceptance and the derived beta); chat completions with x-bf-passthrough-extra-params and an explicit reasoning_effort gets the beta derived from the merged body (the typed derivation ran before the merge and missed it); Claude Code passthrough to Vertex forwards it with the derived beta. /v1/responses has no thinking object to carry it (no neutral construct) and is not covered. The OpenAI-shaped routes and the Go SDK carry it as the neutral reasoning.block_binding, which reaches every Anthropic-body host and Bedrock Converse whatever the passthrough setting and is never sent to other providers; a Converse client's own additionalModelRequestFields.thinking.block_binding is carried on that neutral field too. Before it, Bifrost ignored reasoning.block_binding and the Converse ingress dropped the caller's binding with the thinking object it turned into reasoning. The /v1 rows check the raw_request Bifrost sent; the /bedrock rows send a value only the host can reject, so a 400 naming prefix_mismatch_behavior proves it reached AWS. All six are red before that change.",
       "item": [
         {
           "name": "anthropic/claude-sonnet-5-5 /anthropic/v1/messages thinking.block_binding reaches the provider with its derived beta - thinking block binding",
@@ -335425,6 +335425,319 @@
                 "anthropic",
                 "v1",
                 "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses reasoning.block_binding reaches Converse with its beta - thinking block binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses reasoning.block_binding reaches Converse with its beta - thinking block binding: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses reasoning.block_binding reaches Converse with its beta - thinking block binding: block_binding forwarded verbatim', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  var fields = rr.additionalModelRequestFields || {};",
+                  "  pm.expect(fields.thinking, 'additionalModelRequestFields.thinking dropped: ' + JSON.stringify(rr).slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(fields.thinking.block_binding, 'thinking.block_binding dropped on the way to Converse: ' + JSON.stringify(fields.thinking)).to.eql({ prefix_mismatch_behavior: 'drop_block' });",
+                  "  pm.expect(fields.anthropic_beta || [], 'the binding needs its beta in additionalModelRequestFields.anthropic_beta: ' + JSON.stringify(fields)).to.include('thinking-binding-controls-2026-08-01');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"max_output_tokens\": 256,\n  \"reasoning\": {\n    \"effort\": \"low\",\n    \"block_binding\": {\n      \"prefix_mismatch_behavior\": \"drop_block\"\n    }\n  },\n  \"input\": \"Say hello in one word.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions reasoning.block_binding reaches Converse with its beta - thinking block binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions reasoning.block_binding reaches Converse with its beta - thinking block binding: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions reasoning.block_binding reaches Converse with its beta - thinking block binding: block_binding forwarded verbatim', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  var fields = rr.additionalModelRequestFields || {};",
+                  "  pm.expect(fields.thinking, 'additionalModelRequestFields.thinking dropped: ' + JSON.stringify(rr).slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(fields.thinking.block_binding, 'thinking.block_binding dropped on the way to Converse: ' + JSON.stringify(fields.thinking)).to.eql({ prefix_mismatch_behavior: 'drop_block' });",
+                  "  pm.expect(fields.anthropic_beta || [], 'the binding needs its beta in additionalModelRequestFields.anthropic_beta: ' + JSON.stringify(fields)).to.include('thinking-binding-controls-2026-08-01');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5-5\",\n  \"max_tokens\": 256,\n  \"reasoning\": {\n    \"effort\": \"low\",\n    \"block_binding\": {\n      \"prefix_mismatch_behavior\": \"drop_block\"\n    }\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one word.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/responses reasoning.block_binding reaches the provider - thinking block binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses reasoning.block_binding reaches the provider - thinking block binding: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses reasoning.block_binding reaches the provider - thinking block binding: block_binding forwarded verbatim', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(rr.thinking, 'thinking dropped: ' + JSON.stringify(rr).slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(['adaptive', 'enabled'], 'block_binding needs a thinking-on mode').to.include(rr.thinking.type);",
+                  "  pm.expect(rr.thinking.block_binding, 'thinking.block_binding dropped on the way to the provider: ' + JSON.stringify(rr.thinking)).to.eql({ prefix_mismatch_behavior: 'drop_block' });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"max_output_tokens\": 256,\n  \"reasoning\": {\n    \"effort\": \"low\",\n    \"block_binding\": {\n      \"prefix_mismatch_behavior\": \"drop_block\"\n    }\n  },\n  \"input\": \"Say hello in one word.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/responses reasoning.block_binding with passthrough extra params reaches the provider - thinking block binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses reasoning.block_binding with passthrough extra params reaches the provider - thinking block binding: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses reasoning.block_binding with passthrough extra params reaches the provider - thinking block binding: block_binding forwarded verbatim', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(rr.thinking, 'thinking dropped: ' + JSON.stringify(rr).slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(['adaptive', 'enabled'], 'block_binding needs a thinking-on mode').to.include(rr.thinking.type);",
+                  "  pm.expect(rr.thinking.block_binding, 'thinking.block_binding dropped on the way to the provider: ' + JSON.stringify(rr.thinking)).to.eql({ prefix_mismatch_behavior: 'drop_block' });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"max_output_tokens\": 256,\n  \"reasoning\": {\n    \"effort\": \"low\",\n    \"block_binding\": {\n      \"prefix_mismatch_behavior\": \"drop_block\"\n    }\n  },\n  \"input\": \"Say hello in one word.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse caller-set additionalModelRequestFields thinking.block_binding reaches AWS - thinking block binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The caller sends an invalid prefix_mismatch_behavior that only the host can reject. Bifrost used to drop",
+                  "// the caller's block_binding here, so the request succeeded; forwarded, AWS answers 400 naming the field.",
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/converse caller-set additionalModelRequestFields thinking.block_binding reaches AWS - thinking block binding: AWS rejects the forwarded value', function () {",
+                  "  pm.expect(pm.response.code, 'want 400 from the host - a 200 means block_binding was dropped before AWS: ' + txt.slice(0, 400)).to.eql(400);",
+                  "  pm.expect(txt, 'the 400 must name the forwarded field: ' + txt.slice(0, 400)).to.match(/prefix_mismatch_behavior/);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"Say hello in one word.\"\n        }\n      ]\n    }\n  ],\n  \"inferenceConfig\": {\n    \"maxTokens\": 256\n  },\n  \"additionalModelRequestFields\": {\n    \"thinking\": {\n      \"type\": \"adaptive\",\n      \"block_binding\": {\n        \"prefix_mismatch_behavior\": \"not_a_mode\"\n      }\n    },\n    \"anthropic_beta\": [\n      \"thinking-binding-controls-2026-08-01\"\n    ]\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5-5/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5-5",
+                "converse"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke Claude Code thinking.block_binding reaches InvokeModel - thinking block binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The caller sends an invalid prefix_mismatch_behavior that only the host can reject. Bifrost used to drop",
+                  "// the caller's block_binding here, so the request succeeded; forwarded, AWS answers 400 naming the field.",
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('global.anthropic.claude-sonnet-5-5 /bedrock/model/{id}/invoke Claude Code thinking.block_binding reaches InvokeModel - thinking block binding: AWS rejects the forwarded value', function () {",
+                  "  pm.expect(pm.response.code, 'want 400 from the host - a 200 means block_binding was dropped before AWS: ' + txt.slice(0, 400)).to.eql(400);",
+                  "  pm.expect(txt, 'the 400 must name the forwarded field: ' + txt.slice(0, 400)).to.match(/prefix_mismatch_behavior/);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 256,\n  \"thinking\": {\n    \"type\": \"adaptive\",\n    \"block_binding\": {\n      \"prefix_mismatch_behavior\": \"not_a_mode\"\n    }\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one word.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5-5/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5-5",
+                "invoke"
               ]
             }
           }

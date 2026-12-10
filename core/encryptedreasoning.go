@@ -220,23 +220,30 @@ func shouldRetryThinkingWithDropBlock(ctx *schemas.BifrostContext, req *schemas.
 		return false
 	}
 	var rawBody []byte
+	var binding *schemas.ReasoningBlockBinding
 	var extraParams map[string]interface{}
 	var model string
 	switch {
 	case req.ResponsesRequest != nil:
 		rawBody, model = req.ResponsesRequest.RawRequestBody, req.ResponsesRequest.Model
-		if req.ResponsesRequest.Params != nil {
-			extraParams = req.ResponsesRequest.Params.ExtraParams
+		if params := req.ResponsesRequest.Params; params != nil {
+			extraParams = params.ExtraParams
+			if params.Reasoning != nil {
+				binding = params.Reasoning.BlockBinding
+			}
 		}
 	case req.ChatRequest != nil:
 		rawBody, model = req.ChatRequest.RawRequestBody, req.ChatRequest.Model
-		if req.ChatRequest.Params != nil {
-			extraParams = req.ChatRequest.Params.ExtraParams
+		if params := req.ChatRequest.Params; params != nil {
+			extraParams = params.ExtraParams
+			if params.Reasoning != nil {
+				binding = params.Reasoning.BlockBinding
+			}
 		}
 	default:
 		return false
 	}
-	return !anthropic.CallerSetThinkingBlockBinding(ctx, rawBody, extraParams["thinking"]) &&
+	return !anthropic.CallerSetThinkingBlockBinding(ctx, rawBody, binding, extraParams["thinking"]) &&
 		!anthropic.ThinkingDropBlockRetryNoop(ctx, rawBody, baseProvider, model)
 }
 

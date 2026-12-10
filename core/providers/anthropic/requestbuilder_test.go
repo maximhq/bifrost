@@ -2199,6 +2199,36 @@ func TestExplicitNeutralReasoningChangesWin(t *testing.T) {
 	}
 }
 
+// A binding edited after ingress (a plugin) is an instruction like any other reasoning edit, so
+// the native restore must not put the caller's original binding back over it. An untouched native
+// request still keeps its own thinking and binding.
+func TestNativeRestoreKeepsAnEditedBinding(t *testing.T) {
+	thinking := func() *AnthropicThinking {
+		th := enabledWithBudget()
+		th.BlockBinding = &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("error")}
+		return th
+	}
+	for _, c := range []struct {
+		name, wantType, wantBinding string
+		mutate                      func(*schemas.ResponsesParameters)
+	}{
+		{"untouched native request keeps its own", "enabled", "error", nil},
+		{"binding edited downstream is kept", "", "drop_block", func(p *schemas.ResponsesParameters) {
+			p.Reasoning.BlockBinding = &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new("drop_block")}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			body, _ := surfaceProbe{model: "claude-sonnet-5-5", thinking: thinking(), mutateNeutral: c.mutate}.build(t)
+			if got := providerUtils.GetJSONField(body, "thinking.block_binding.prefix_mismatch_behavior").String(); got != c.wantBinding {
+				t.Fatalf("block_binding = %q, want %q; body=%s", got, c.wantBinding, body)
+			}
+			if got := providerUtils.GetJSONField(body, "thinking.type").String(); c.wantType != "" && got != c.wantType {
+				t.Fatalf("thinking.type = %q, want %q; body=%s", got, c.wantType, body)
+			}
+		})
+	}
+}
+
 // Effort is independent of thinking. An effort the caller never sent must not be
 // synthesized from a budget that is now being forwarded; an effort the caller DID
 // send must reach the provider unchanged beside the preserved thinking.
@@ -4282,6 +4312,95 @@ func TestThinkingBlockBindingPassthroughExtraParamsDerivesBeta(t *testing.T) {
 	}
 }
 
+// TestReasoningBlockBindingNeutralField pins the neutral reasoning.block_binding on both
+// converters: it reaches thinking.block_binding with its beta on every Anthropic-body host,
+// whatever the passthrough setting, wins over the thinking extra param, and is filled from a
+// native Anthropic body. A host without the beta, or a thinking mode that takes no binding,
+// gets none.
+func TestReasoningBlockBindingNeutralField(t *testing.T) {
+	const model = "claude-sonnet-5-5"
+	binding := func(v string) *schemas.ReasoningBlockBinding {
+		return &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new(v)}
+	}
+	responses := func(t *testing.T, provider schemas.ModelProvider, passthrough bool, reasoning *schemas.ResponsesParametersReasoning) ([]byte, []string) {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, passthrough)
+		out, err := BuildAnthropicResponsesRequestBody(ctx, &schemas.BifrostResponsesRequest{Provider: provider, Model: model, Input: makeSimpleInput("hi"),
+			Params: &schemas.ResponsesParameters{Reasoning: reasoning}}, AnthropicRequestBuildConfig{Provider: provider, Model: model})
+		if err != nil {
+			t.Fatalf("build: %v", err.Error.Message)
+		}
+		return out, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), provider)
+	}
+	chat := func(t *testing.T, provider schemas.ModelProvider, passthrough bool, params *schemas.ChatParameters) ([]byte, []string) {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, passthrough)
+		out, err := BuildAnthropicChatRequestBody(ctx, &schemas.BifrostChatRequest{Provider: provider, Model: model,
+			Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+			Params: params}, AnthropicRequestBuildConfig{Provider: provider, Model: model})
+		if err != nil {
+			t.Fatalf("build: %v", err.Error.Message)
+		}
+		return out, FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), provider)
+	}
+	check := func(t *testing.T, out []byte, betas []string, want string) {
+		t.Helper()
+		if got := providerUtils.GetJSONField(out, "thinking.block_binding.prefix_mismatch_behavior").String(); got != want {
+			t.Fatalf("prefix_mismatch_behavior = %q, want %q; body=%s", got, want, out)
+		}
+		if has := slices.Contains(betas, AnthropicThinkingBindingControlsBetaHeader); has != (want != "") {
+			t.Errorf("beta %s present = %v, want %v: %v", AnthropicThinkingBindingControlsBetaHeader, has, want != "", betas)
+		}
+	}
+	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Azure, schemas.Vertex, schemas.BedrockMantle, schemas.Bedrock} {
+		for _, passthrough := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s passthrough=%v", provider, passthrough), func(t *testing.T) {
+				out, betas := responses(t, provider, passthrough, &schemas.ResponsesParametersReasoning{Effort: new("high"), BlockBinding: binding("error")})
+				check(t, out, betas, "error")
+				out, betas = chat(t, provider, passthrough, &schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: new("high"), BlockBinding: binding("error")}})
+				check(t, out, betas, "error")
+			})
+		}
+	}
+	t.Run("host without the beta gets none", func(t *testing.T) {
+		out, betas := responses(t, schemas.DeepSeek, false, &schemas.ResponsesParametersReasoning{Effort: new("high"), BlockBinding: binding("error")})
+		check(t, out, betas, "")
+	})
+	t.Run("thinking off gets none", func(t *testing.T) {
+		out, betas := responses(t, schemas.Anthropic, false, &schemas.ResponsesParametersReasoning{Effort: new("none"), BlockBinding: binding("error")})
+		check(t, out, betas, "")
+	})
+	t.Run("chat: the neutral field wins over the thinking extra param", func(t *testing.T) {
+		out, betas := chat(t, schemas.Anthropic, false, &schemas.ChatParameters{
+			Reasoning:   &schemas.ChatReasoning{Effort: new("high"), BlockBinding: binding("error")},
+			ExtraParams: map[string]interface{}{"thinking": map[string]interface{}{"block_binding": map[string]interface{}{"prefix_mismatch_behavior": "drop_block"}}},
+		})
+		check(t, out, betas, "error")
+	})
+	t.Run("native body fills the neutral field", func(t *testing.T) {
+		for thinking, want := range map[string]string{
+			`{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}}`:                "drop_block",
+			`{"type":"enabled","budget_tokens":2048,"block_binding":{"prefix_mismatch_behavior":"error"}}`: "error",
+			`{"type":"adaptive"}`: "",
+			`{"type":"disabled","block_binding":{"prefix_mismatch_behavior":"error"}}`: "",
+		} {
+			var req AnthropicMessageRequest
+			if uerr := schemas.Unmarshal([]byte(`{"model":"`+model+`","max_tokens":4096,"thinking":`+thinking+`,"messages":[{"role":"user","content":"hi"}]}`), &req); uerr != nil {
+				t.Fatalf("unmarshal: %v", uerr)
+			}
+			got := ""
+			if r := req.ToBifrostResponsesRequest(schemas.NewBifrostContext(context.Background(), time.Time{})).Params.Reasoning; r != nil && r.BlockBinding != nil && r.BlockBinding.PrefixMismatchBehavior != nil {
+				got = *r.BlockBinding.PrefixMismatchBehavior
+			}
+			if got != want {
+				t.Errorf("thinking %s: reasoning.block_binding = %q, want %q", thinking, got, want)
+			}
+		}
+	})
+}
+
 // After a "bound to a different conversation" 400, core retries once with the drop-block flag
 // on the context, and the builders then send thinking.block_binding "drop_block" with its beta
 // on every host that takes the binding and every route that reaches it, so the host drops only
@@ -4467,7 +4586,7 @@ func TestThinkingBlockBindingDropBlockOnRetry(t *testing.T) {
 				t.Fatalf("unmarshal: %v", uerr)
 			}
 			req.ToBifrostResponsesRequest(ctx)
-			if got := CallerSetThinkingBlockBinding(ctx, nil, nil); got != c.want {
+			if got := CallerSetThinkingBlockBinding(ctx, nil, nil, nil); got != c.want {
 				t.Errorf("thinking %s: CallerSetThinkingBlockBinding = %v, want %v", c.thinking, got, c.want)
 			}
 		}

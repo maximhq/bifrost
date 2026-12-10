@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -4822,4 +4823,55 @@ func TestAnthropicLongMessageIDStaysStableAcrossStreamEvents(t *testing.T) {
 	if !added || !delta || !done {
 		t.Fatalf("expected the same bounded ID in added, delta, and done events, got %t, %t, %t", added, delta, done)
 	}
+}
+
+// TestNeutralReasoningSnapshotCoversEveryField: native thinking restoration decides from a
+// snapshot of the ingress reasoning whether a later layer (a plugin) changed it. A field left out
+// of the copy or the comparison reads as unchanged, so the restore undoes an edit to it
+// (BlockBinding was). Walks every field, so a field added later fails here by name.
+func TestNeutralReasoningSnapshotCoversEveryField(t *testing.T) {
+	typ := reflect.TypeOf(schemas.ResponsesParametersReasoning{})
+	full := schemas.ResponsesParametersReasoning{}
+	for i := range typ.NumField() {
+		reflect.ValueOf(&full).Elem().Field(i).Set(reasoningFieldValue(t, typ.Field(i), 1))
+	}
+	snapshot := copyResponsesReasoning(&full)
+	if !reflect.DeepEqual(*snapshot, full) {
+		t.Fatalf("copyResponsesReasoning drops a field:\n got  %+v\n want %+v", *snapshot, full)
+	}
+	if !neutralReasoningUnchanged(snapshot, &full) {
+		t.Fatal("an untouched reasoning must compare unchanged")
+	}
+	for i := range typ.NumField() {
+		field := typ.Field(i)
+		t.Run(field.Name, func(t *testing.T) {
+			edited := full
+			reflect.ValueOf(&edited).Elem().Field(i).Set(reasoningFieldValue(t, field, 2))
+			if neutralReasoningUnchanged(snapshot, &edited) {
+				t.Fatalf("an edit to %s compares unchanged, so the native restore would undo it", field.Name)
+			}
+		})
+	}
+	t.Run("an in-place edit after the snapshot", func(t *testing.T) {
+		*full.BlockBinding.PrefixMismatchBehavior = "edited"
+		if neutralReasoningUnchanged(snapshot, &full) {
+			t.Fatal("the snapshot shares the binding with the live request, so an in-place edit reads as unchanged")
+		}
+	})
+}
+
+// reasoningFieldValue builds a set value for one ResponsesParametersReasoning field, different
+// for each variant.
+func reasoningFieldValue(t *testing.T, field reflect.StructField, variant int) reflect.Value {
+	t.Helper()
+	switch field.Type {
+	case reflect.TypeOf((*string)(nil)):
+		return reflect.ValueOf(new(fmt.Sprintf("%s-%d", field.Name, variant)))
+	case reflect.TypeOf((*int)(nil)):
+		return reflect.ValueOf(new(variant))
+	case reflect.TypeOf((*schemas.ReasoningBlockBinding)(nil)):
+		return reflect.ValueOf(&schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new(fmt.Sprintf("binding-%d", variant))})
+	}
+	t.Fatalf("cannot fill %s (%s): add it here, to copyResponsesReasoning and to neutralReasoningUnchanged", field.Name, field.Type)
+	return reflect.Value{}
 }

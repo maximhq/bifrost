@@ -1646,7 +1646,7 @@ func applyBedrockThinkingDisplayUpdates(bedrockReq *BedrockConverseRequest, caps
 // thinking config that can carry it (adaptive or enabled), with its beta in
 // additionalModelRequestFields.anthropic_beta, where Bedrock's edge leaves it for the model.
 // Converse honors the setting but returns no input_transformations.
-func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *anthropic.AnthropicThinkingBlockBinding) {
+func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *schemas.ReasoningBlockBinding) {
 	if fields == nil || binding == nil || binding.PrefixMismatchBehavior == nil || !anthropic.ProviderFeatures[schemas.Bedrock].ThinkingBinding {
 		return
 	}
@@ -1654,14 +1654,54 @@ func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *anthr
 	if !ok {
 		return
 	}
-	thinking, ok := raw.(map[string]any)
-	if !ok || (thinking["type"] != "adaptive" && thinking["type"] != "enabled") {
+	if thinkingType, _ := converseThinkingFields(raw); thinkingType != "adaptive" && thinkingType != "enabled" {
 		return
 	}
-	thinking = maps.Clone(thinking) // the merge copies only the top level; never write into the caller's map
-	thinking["block_binding"] = map[string]any{"prefix_mismatch_behavior": *binding.PrefixMismatchBehavior}
-	fields.Set("thinking", thinking)
+	value := map[string]any{"prefix_mismatch_behavior": *binding.PrefixMismatchBehavior}
+	// The merge copies only the top level, so write into a copy, never the caller's object.
+	switch thinking := raw.(type) {
+	case map[string]any:
+		thinking = maps.Clone(thinking)
+		thinking["block_binding"] = value
+		fields.Set("thinking", thinking)
+	case *schemas.OrderedMap:
+		thinking = thinking.Clone()
+		thinking.Set("block_binding", value)
+		fields.Set("thinking", thinking)
+	}
 	appendAnthropicBetaToFields(fields, anthropic.AnthropicThinkingBindingControlsBetaHeader)
+}
+
+// converseThinkingFields reads a Converse thinking object's type and whether it carries
+// block_binding. It is a plain map when built here or sent as HTTP extra params, and an
+// *OrderedMap when a Go SDK caller passes one in additionalModelRequestFieldPaths.
+func converseThinkingFields(raw any) (thinkingType any, hasBinding bool) {
+	switch thinking := raw.(type) {
+	case map[string]any:
+		_, hasBinding = thinking["block_binding"]
+		return thinking["type"], hasBinding
+	case *schemas.OrderedMap:
+		thinkingType, _ = thinking.Get("type")
+		_, hasBinding = thinking.Get("block_binding")
+		return thinkingType, hasBinding
+	}
+	return nil, false
+}
+
+// converseThinkingBlockBinding reads a Converse thinking.block_binding, which arrives as an
+// *OrderedMap (HTTP unmarshal) or a map (in-process). Nil when absent or not an object.
+func converseThinkingBlockBinding(value interface{}) *schemas.ReasoningBlockBinding {
+	binding, ok := schemas.SafeExtractOrderedMap(value)
+	if !ok || binding == nil {
+		return nil
+	}
+	out := &schemas.ReasoningBlockBinding{}
+	if behavior, set := binding.Get("prefix_mismatch_behavior"); set {
+		if s, ok := schemas.SafeExtractString(behavior); ok {
+			out.PrefixMismatchBehavior = &s
+		}
+	}
+	return out
 }
 
 // applyBedrockDropBlockRetry gives a Converse request, on the retry after a "bound to a
@@ -1678,8 +1718,8 @@ func applyBedrockDropBlockRetry(ctx *schemas.BifrostContext, req *BedrockConvers
 		noBindingSlot := false
 		if req.AdditionalModelRequestFields != nil {
 			if raw, ok := req.AdditionalModelRequestFields.Get("thinking"); ok {
-				thinking, _ := raw.(map[string]any)
-				noBindingSlot = thinking["type"] != "adaptive" && thinking["type"] != "enabled"
+				thinkingType, _ := converseThinkingFields(raw)
+				noBindingSlot = thinkingType != "adaptive" && thinkingType != "enabled"
 			}
 		}
 		anthropic.MarkThinkingDropBlockNoop(ctx, noBindingSlot)
@@ -1694,15 +1734,13 @@ func applyBedrockDropBlockRetry(ctx *schemas.BifrostContext, req *BedrockConvers
 	raw, ok := req.AdditionalModelRequestFields.Get("thinking")
 	if !ok {
 		req.AdditionalModelRequestFields.Set("thinking", map[string]any{"type": "adaptive"})
-	} else if thinking, isMap := raw.(map[string]any); isMap {
-		if _, set := thinking["block_binding"]; set {
-			return
-		}
+	} else if _, set := converseThinkingFields(raw); set {
+		return
 	}
 	applyBedrockThinkingBlockBinding(req.AdditionalModelRequestFields, dropBlockThinkingBinding)
 }
 
-var dropBlockThinkingBinding = &anthropic.AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new(anthropic.AnthropicPrefixMismatchDropBlock)}
+var dropBlockThinkingBinding = &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new(anthropic.AnthropicPrefixMismatchDropBlock)}
 
 // applyBedrockFineGrainedToolStreaming opts a Claude Converse request into
 // fine-grained tool streaming. Without it Claude emits tool input one complete
