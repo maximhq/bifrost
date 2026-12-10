@@ -1,0 +1,69 @@
+---
+title: "Self-Healing"
+description: "Every node checks what it holds in memory against the configuration database on a timer and repairs what differs."
+icon: "heart-pulse"
+---
+
+## Overview
+
+Every Bifrost Enterprise node serves configuration from memory: providers and keys, virtual keys, users, teams, access profiles, MCP clients, routing rules, plugins and settings. A save writes the configuration database, then the node that took it reloads the record and tells the other nodes. Most of the time every node follows at once. When something on the way fails, such as a lost cluster message, a node that was restarting or cut off while the save happened, or a reload that could not read the database, a node can be left serving the previous settings.
+
+**Self-healing** closes that gap. Every node checks, on a timer, which records were saved since it last loaded them, and reloads each one it missed, apart from the records listed under [What it does not repair](#what-it-does-not-repair). It then rebuilds what it runs from those records (provider clients, relays, plugins, agents, model routers, MCP connections) when a previous build failed. Every node heals itself and sends nothing to the other nodes, so a node catches up whatever happened to the cluster messages.
+
+Self-healing runs on every node, with or without [clustering](/enterprise/clustering). It needs no setup.
+
+---
+
+## How it works
+
+### The check
+
+Each node runs a check when it starts, then once every **self-heal check interval** (5 minutes by default). Each node waits up to 10% longer than the interval, by an amount it picks once, so the nodes' checks spread out rather than all landing on the database at the same moment. A record whose reload failed is repaired at the node's next check, and a repair that fails is tried again at every check after it, for up to 24 hours after the record's last change, so the times below are those of the first check that repairs it. When the node failed to read the record into memory, it starts that check within seconds instead of waiting for the interval.
+
+A check finds every record it checks that was saved since this node last loaded it, compares what memory holds with the saved row, and reloads the record when they differ, the same way a save reloads it. A record deleted since is removed.
+
+### What it repairs
+
+| What happened | What the node served | Repaired |
+|---|---|---|
+| A cluster message was lost, or a node was not yet a member when it was sent | The previous record | At the node's next check |
+| A node was starting, restarting or cut off from the other nodes while a save happened | The previous record | At the node's next check, since its checks read the database, not the other nodes; a starting node at its first check |
+| The node that took a save could not reload it (the save answered "saved, not applied") | The previous record, on that node and every other | At each node's next check; that node sooner when it failed to read the record into memory |
+| A node could not apply another node's message, because its reload failed | The previous record | At the node's next check; sooner when it failed to read the record into memory |
+| The node that took a save stopped before it reloaded or told the others | The previous record, on the other nodes | At each node's next check |
+| A record's runtime could not be built from its new settings (a provider client, a relay, a plugin, an agent, a model router, an MCP client's reconnect with new headers or credentials) | The runtime built from the previous settings | Every check builds it again until it succeeds |
+| A runtime still runs for a record that was deleted | The old runtime | Every check stops it |
+
+A repair of a record that fails is tried again at every check, for up to 24 hours after the record's last change. A runtime that cannot be built is built again at every check however long it fails, never stops the checks, and the runtime built from the previous settings keeps serving until a build succeeds. When another operation is changing the same runtime, the check leaves it for the next one.
+
+### What it does not repair
+
+- **Writes made outside Bifrost.** A change made directly in the database, with an SQL console or another tool, is not tracked; a node loads it when it restarts. Make every change through the dashboard or the API.
+- **Records it does not check.** Access profiles (a profile, the copies its users hold and those attached to teams, business units and customers), guardrails, alert channels and rules, identity providers, workload identities, Edge agent policies, feature flags, audit log connectors, synced model prices, the tools discovered for each user and the teams, customers and providers an MCP tool group is attached to are not checked, and neither is an MCP client's reauthorization. A node that misses one of these changes can keep the previous state until the record is saved again or the node restarts. A node that missed the delete of a provider, one of its keys or an MCP client still removes it from every access profile.
+- **Changes saved through an older version.** During a rolling upgrade, a change saved through a node whose version has no self-healing is not tracked. It reaches the other nodes through cluster messages only.
+- **A database restored from a backup.** Restoring an older backup removes the record of the changes made after it, so a running node can keep serving records that were created or edited after the backup was taken. After restoring the database, restart every node.
+- **Facts no saved record holds.** Usage counters, limit tallies, cache evictions and budget resets travel between nodes in their own cluster messages and retries, as before. Self-healing reloads configuration, not usage.
+- **Changes older than 24 hours.** Bifrost keeps track of what each save changed for 24 hours. A node with no successful check in that time may have missed changes that are no longer tracked: its next successful check logs an error naming the time those changes were made in, and the node goes on checking and repairing. A record changed in that time keeps its previous state on that node until it is saved again or the node restarts. A repair that keeps failing for 24 hours after its record's last change is given up until the record is saved or loaded again or the node restarts; the Nodes page counts it as given up. This limit is for reloading records: a runtime that cannot be built is built again at every check, however long it fails, while the runtime built from the previous settings keeps serving.
+- **An MCP client that never connected.** A client that could not connect when it was created or enabled is retried by the MCP connection checks, not by self-healing. Self-healing reconnects a client that is still connected with its previous headers or credentials.
+
+---
+
+## Settings
+
+The interval is on **System Health Settings**, under **Cluster monitoring**, as **Self-heal check interval**. It applies to every node.
+
+| Setting | Default | Range |
+|---|---|---|
+| Self-heal check interval | 300 seconds | 60 to 3600 seconds |
+
+A shorter interval catches a node up sooner and reads the configuration database more often. A node takes a new interval from its next wait, so lowering it can take up to one old wait (the old interval plus up to 10%) to apply on each node.
+
+---
+
+## The Nodes page
+
+The **Nodes** page (System Health) shows each node's self-healing in the **Healing** column: the time since its last successful check, then what it has pending, how many runtimes it runs on previous settings, how many repairs it gave up, and how many repairs it made that day (UTC). A node whose status has not reached the node serving the page yet shows no figure. A user whose role limits their data access sees no figures in this column, since they cover every record.
+
+Click the repaired count (or **recent repairs**, when the node made none that day) to see the node's last 20 repairs since it started, newest first. Each one names the record, what the node did (reloaded it from the database, removed it because the database no longer holds it, or rebuilt its runtime from its current settings), when, and after how many failed checks. The node also logs each record it reloads or removes, as `self-heal: reloaded ...` or `self-heal: removed ...`.
+
+When any node runs a record's runtime on previous settings, the **Runtimes on previous settings** table lists the record with how many nodes run its current settings ("2 of 3 nodes", counting the nodes whose status has reached the node serving the page), which nodes are behind, the last error one of them gave, and since when. Each node publishes its status every 30 seconds and the page refreshes every 30 seconds, so it shows a change on a node within about a minute.

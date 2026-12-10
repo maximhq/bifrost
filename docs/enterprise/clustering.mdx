@@ -1763,6 +1763,10 @@ A diagnostic flow lets administrators verify in-cluster reachability end-to-end.
 
 The diagnostic does not mutate state on any node - the message is purely a round-trip probe. It is admin-only and is invoked from the cluster topology view or the equivalent admin endpoint.
 
+### Self-Healing
+
+Every node checks, on a timer, which records were saved since it last loaded them, and reloads the ones it missed: a lost cluster message, a node that was restarting or cut off during a save, or a reload that failed. It also rebuilds what it runs from those records when a build failed. Each node heals itself, with nothing sent to the other nodes. See [Self-Healing](/enterprise/self-healing) for what it repairs and its interval.
+
 ### Mixed-Version Rollouts
 
 Bifrost negotiates per-peer capabilities so newer and older cluster members can run side-by-side during rolling upgrades. Peers advertise the `ack:v1` capability in their gossip metadata; a node only tracks ACKs from peers that advertise it. Older peers still receive broadcasts but are excluded from the pending-ACK set so they don't trigger false "unacked" metrics or unnecessary retries.
