@@ -323,6 +323,7 @@ func TestWarpDescribeUserLimits(t *testing.T) {
 	models := providers[0]["model_budgets"].([]map[string]any)
 	require.Equal(t, "dbrx", models[0]["model"])
 	require.Contains(t, out["guidance"], "remaining_usd is max_limit_usd minus current_usage_usd")
+	require.Contains(t, out["guidance"], "a budget whose reset_duration is never does not reset")
 
 	// Nobody governs this person at the user level, and the result says so
 	// rather than handing over an empty list to be read as a failed lookup.

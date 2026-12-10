@@ -28713,6 +28713,40 @@ func TestIgnoreBudgetBusinessUnitIDs(t *testing.T) {
 	ignoreBudgetBusinessUnitIDs(&ConfigData{}, func(string, ...any) { t.Fatal("no warning without governance") })
 }
 
+// TestLockNeverBudgetOverrides pins that a config.json cycles override on a never budget is
+// made to last until removed with a warning naming the budget, and every other override is kept.
+func TestLockNeverBudgetOverrides(t *testing.T) {
+	override := func(id, duration string, mode configstoreTables.BudgetOverrideMode) configstoreTables.TableBudget {
+		budget := configstoreTables.TableBudget{ID: id, MaxLimit: 10, ResetDuration: duration, OverrideAmount: 5, OverrideMode: mode}
+		if mode == configstoreTables.BudgetOverrideModeCycles {
+			anchor := time.Now().UTC()
+			budget.OverrideCyclesRemaining, budget.OverrideCyclesTotal, budget.OverrideAnchorReset = 2, 2, &anchor
+		}
+		return budget
+	}
+	cycles, forever := configstoreTables.BudgetOverrideModeCycles, configstoreTables.BudgetOverrideModeForever
+	data := &ConfigData{Governance: &configstore.GovernanceConfig{
+		Budgets:     []configstoreTables.TableBudget{override("top-never", "never", cycles), override("top-monthly", "1M", cycles), override("top-forever", "never", forever)},
+		VirtualKeys: []configstoreTables.TableVirtualKey{{ID: "vk", Budgets: []configstoreTables.TableBudget{override("vk-never", "never", cycles)}}},
+		Teams:       []configstoreTables.TableTeam{{ID: "team", Budgets: []configstoreTables.TableBudget{override("team-never", "never", cycles)}}},
+	}}
+	var warned []string
+	lockNeverBudgetOverrides(data, func(format string, args ...any) { warned = append(warned, args[0].(string)) })
+
+	assert.Equal(t, []string{"top-never", "vk-never", "team-never"}, warned)
+	locked := data.Governance.Budgets[0]
+	assert.Equal(t, forever, locked.OverrideMode)
+	assert.Equal(t, 5.0, locked.OverrideAmount)
+	assert.Zero(t, locked.OverrideCyclesTotal)
+	assert.Nil(t, locked.OverrideAnchorReset)
+	assert.Equal(t, cycles, data.Governance.Budgets[1].OverrideMode, "finite budgets keep their cycles")
+	assert.Equal(t, forever, data.Governance.VirtualKeys[0].Budgets[0].OverrideMode)
+	assert.Equal(t, forever, data.Governance.Teams[0].Budgets[0].OverrideMode)
+
+	lockNeverBudgetOverrides(nil, func(string, ...any) { t.Fatal("no warning for a nil config") })
+	lockNeverBudgetOverrides(&ConfigData{}, func(string, ...any) { t.Fatal("no warning without governance") })
+}
+
 // TestProcessProvider_KeyServiceTier pins that a config.json key tier is checked against the
 // key's base provider at load, so a custom provider takes its base provider's tiers.
 func TestProcessProvider_KeyServiceTier(t *testing.T) {

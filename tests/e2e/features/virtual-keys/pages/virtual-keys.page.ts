@@ -430,6 +430,7 @@ export class VirtualKeysPage extends BasePage {
       "1d": "Daily",
       "1w": "Weekly",
       "1M": "Monthly",
+      never: "Never",
     };
     return labels[value] ?? value;
   }

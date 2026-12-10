@@ -3,6 +3,7 @@ package governance
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -285,6 +286,73 @@ func TestNonPositiveDurationsAreNeverDue(t *testing.T) {
 			}
 			if bumpedBudget := store.LoadBudget(ctx, budgetID); bumpedBudget.CurrentUsage != 6.5 {
 				t.Fatalf("expected budget usage 6.5 after bump, got %f", bumpedBudget.CurrentUsage)
+			}
+		})
+	}
+}
+
+// TestNeverDurationsAreNeverDue verifies "never" budgets and rate limits are
+// skipped by every reset path, keep accumulating usage, and stay enforced
+// years after their last reset.
+func TestNeverDurationsAreNeverDue(t *testing.T) {
+	ctx := context.Background()
+	longAgo := time.Now().AddDate(-5, 0, 0)
+	for _, aligned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("calendar_aligned=%v", aligned), func(t *testing.T) {
+			store := newStandaloneStoreForResetBenchmark()
+			never := configstoreTables.ResetDurationNever
+
+			rateLimit := buildRateLimit("never-rate-limit", 100, 10)
+			rateLimit.TokenResetDuration = &never
+			rateLimit.RequestResetDuration = &never
+			rateLimit.TokenLastReset = longAgo
+			rateLimit.RequestLastReset = longAgo
+			rateLimit.CreatedAt = longAgo
+			rateLimit.IsCalendarAligned = aligned
+			rateLimit.RequestCurrentUsage = 10
+			store.rateLimits.Store(rateLimit.ID, rateLimit)
+
+			tokenTarget, requestTarget := store.rateLimitResetTargets(rateLimit, time.Now())
+			if tokenTarget != nil || requestTarget != nil {
+				t.Fatalf("never counters must not be due (token=%v request=%v)", tokenTarget, requestTarget)
+			}
+			if resets := store.ResetExpiredRateLimitsInMemory(ctx, false, rateLimit.ID); len(resets) != 0 {
+				t.Fatalf("sweep reset a never rate limit: %+v", resets)
+			}
+			decision, err := store.CheckRateLimit(ctx, EntityWiseRateLimits{"virtual_key": {rateLimit}}, nil, nil)
+			if decision != DecisionRequestLimited || err == nil {
+				t.Fatalf("a never request limit at its cap must stay enforced, got %v (%v)", decision, err)
+			}
+			if !strings.Contains(err.Error(), "never resets") {
+				t.Fatalf("violation should say the limit never resets, got %q", err.Error())
+			}
+			if err := store.BumpRateLimitUsage(ctx, rateLimit.ID, 7, true, true); err != nil {
+				t.Fatal(err)
+			}
+			if bumped := store.LoadRateLimit(ctx, rateLimit.ID); bumped.TokenCurrentUsage != 7 || bumped.RequestCurrentUsage != 11 {
+				t.Fatalf("expected usage to accumulate to 7/11, got %d/%d", bumped.TokenCurrentUsage, bumped.RequestCurrentUsage)
+			}
+
+			budget := buildBudgetWithUsage("never-budget", 10, 50, never)
+			budget.CreatedAt = longAgo
+			budget.LastReset = longAgo
+			budget.IsCalendarAligned = aligned
+			store.budgets.Store(budget.ID, budget)
+
+			if target := store.budgetResetTarget(budget, time.Now()); target != nil {
+				t.Fatalf("a never budget must not be due (%v)", target)
+			}
+			if resets := store.ResetExpiredBudgetsInMemory(ctx, false, budget.ID); len(resets) != 0 {
+				t.Fatalf("sweep reset a never budget: %+v", resets)
+			}
+			if decision, err := store.CheckBudget(ctx, EntityWiseBudgets{"virtual_key": {budget}}, nil); decision != DecisionBudgetExceeded || err == nil {
+				t.Fatalf("an over-limit never budget must stay enforced, got %v (%v)", decision, err)
+			}
+			if err := store.BumpBudgetUsage(ctx, budget.ID, 1.5); err != nil {
+				t.Fatal(err)
+			}
+			if bumped := store.LoadBudget(ctx, budget.ID); bumped.CurrentUsage != 51.5 {
+				t.Fatalf("expected budget usage to accumulate to 51.5, got %f", bumped.CurrentUsage)
 			}
 		})
 	}
