@@ -346,6 +346,9 @@ func (h *TracesHandler) listProjects(ctx *fasthttp.RequestCtx) {
 		h.fail(ctx, "list tracing projects", err)
 		return
 	}
+	for _, project := range projects {
+		redactTraceForward(project)
+	}
 	SendJSON(ctx, map[string]any{"projects": projects})
 }
 
@@ -396,6 +399,8 @@ func (h *TracesHandler) createProject(ctx *fasthttp.RequestCtx) {
 		h.fail(ctx, "create tracing project", err)
 		return
 	}
+	// The forward headers are secrets: the audit snapshot and the answer carry them masked.
+	redactTraceForward(project)
 	lib.RecordAuditChange(ctx, "trace_project.created", "trace_project", project.ID, project.Name, nil, project)
 	SendJSON(ctx, map[string]any{"project": project})
 }
@@ -418,12 +423,15 @@ func (h *TracesHandler) updateProject(ctx *fasthttp.RequestCtx) {
 		h.fail(ctx, "update tracing project", err)
 		return
 	}
+	keepStoredForwardSecrets(payload.Forward, project.Forward)
 	before := *project
+	redactTraceForward(&before)
 	payload.apply(project)
 	if err := h.config.UpdateTraceProject(storeCtx, project); err != nil {
 		h.fail(ctx, "update tracing project", err)
 		return
 	}
+	redactTraceForward(project)
 	lib.RecordAuditChange(ctx, "trace_project.updated", "trace_project", project.ID, project.Name, &before, project)
 	h.invalidate()
 	SendJSON(ctx, map[string]any{"project": project})
@@ -489,6 +497,7 @@ func (h *TracesHandler) deleteProject(ctx *fasthttp.RequestCtx) {
 		h.fail(ctx, "delete tracing project", err)
 		return
 	}
+	redactTraceForward(project)
 	lib.RecordAuditChange(ctx, "trace_project.deleted", "trace_project", project.ID, project.Name, project, nil)
 	h.invalidate()
 	// A commit that resolved the project before its row went can still be queued. The barrier
