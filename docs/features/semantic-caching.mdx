@@ -56,6 +56,7 @@ A few things that trip up first-time users — read these before configuring:
 2. **Direct runs before semantic.** When both paths are enabled, a direct hash hit is served first; the semantic search only runs on a direct miss. You can narrow a request to one path with the `x-bf-cache-type` header.
 3. **Writes are asynchronous.** On a cache miss, Bifrost returns the provider's response immediately and stores it in the background, so the *first* request never blocks on a cache write.
 4. **Entries persist across restarts.** Cache entries live in your vector store with a per-entry expiry (`expires_at`). They are **not** purged when Bifrost shuts down — a restart keeps serving warm cache (see [Cache lifecycle](#lifecycle--cleanup)).
+5. **The cache runs before guardrails.** In semantic mode, the request is embedded before any [guardrail](/enterprise/guardrails) inspects it, so the embedding provider receives the request as the client sent it, including content a guardrail then redacts or blocks. Direct-only mode makes no embedding call.
 
 **What gets cached:** chat completions, text completions, the Responses API (including WebSocket), embeddings, transcriptions, speech, and image generation — including their streaming variants.
 
@@ -754,6 +755,8 @@ Expected. The cache is populated *after* the first response is returned (writes 
 
 <Accordion title="Semantic hits stop and logs show &quot;semantic search skipped&quot;">
 The embedding provider failed for those requests: an invalid or missing key, a rate limit, or a provider outage. The request itself still succeeds, and its response is still cached, so an exact repeat is served from cache; only similarity matches are lost until embeddings work again. The plugin records the failure as a warning in the request's plugin logs, visible on the log entry. On stores that require a vector per entry, the entry is stored under a fixed placeholder vector that never matches a similarity search.
+
+When the warning reads `failed to search semantic cache`, the embedding call worked and the vector store refused the search. The usual cause is a `dimension` that differs from the size the embedding model returns: Redis, Qdrant, Pinecone, and pgvector hold vectors of one fixed size and refuse any other. Set `dimension` to the size the model returns and point `vector_store_namespace` at a fresh name; on Pinecone, use an index created at that size (see the [dimension-change warning](#lifecycle--cleanup)).
 </Accordion>
 
 <Accordion title="Semantic mode never hits">
