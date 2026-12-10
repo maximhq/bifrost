@@ -2558,7 +2558,7 @@ func (s *BifrostHTTPServer) ReloadPlugin(ctx context.Context, name string, path 
 	// rolling back. Rebinding first left Warp researching through the new log
 	// manager while the Bifrost client was still running the previous plugin.
 	if loggerPlugin, ok := plugin.(*logging.LoggerPlugin); ok && s.WarpHandler != nil {
-		s.WarpHandler.Service().SetLogReader(handlers.NewWarpLogReader(loggerPlugin.GetPluginLogManager()))
+		s.WarpHandler.Service().SetLogReader(handlers.NewWarpLogReader(loggerPlugin.GetPluginLogManager(), s.Config.LiveStore))
 	}
 	return nil
 }
@@ -3398,19 +3398,6 @@ func (s *BifrostHTTPServer) GetAllRedactedVirtualKeys(ctx context.Context, ids [
 		return nil
 	}
 	return virtualKeys
-}
-
-// GetAllRedactedRoutingRules gets all redacted routing rules from the config store
-func (s *BifrostHTTPServer) GetAllRedactedRoutingRules(ctx context.Context, ids []string) []tables.TableRoutingRule {
-	if s.Config == nil || s.Config.ConfigStore == nil {
-		return nil
-	}
-	routingRules, err := s.Config.ConfigStore.GetRedactedRoutingRules(ctx, ids)
-	if err != nil {
-		logger.Error("failed to get all redacted routing rules: %v", err)
-		return nil
-	}
-	return routingRules
 }
 
 // prometheusHTTPMiddleware records Prometheus HTTP metrics. The plugin is resolved per

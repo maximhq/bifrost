@@ -136,6 +136,28 @@ func TestHighFixesPGRankingNameFallbackWalksIndexPerID(t *testing.T) {
 	assert.Contains(t, plan, "idx_logs_selected_key_ts", "the lookup must walk the (selected_key_id, timestamp) composite; plan:\n%s", plan)
 }
 
+// TestHighFixesPGRouterRankingNamesSkipLogsWalk pins that the model router
+// ranking never walks logs for a name: its id is the ModelRouterOrRuleID
+// expression, which no index serves, so the walk would read logs newest-first
+// until each id's newest row. The handler names every router that still exists
+// from its config, so a name the filter view cannot give is left unset.
+func TestHighFixesPGRouterRankingNamesSkipLogsWalk(t *testing.T) {
+	store, db := setupPerfTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	require.NoError(t, db.Exec(`
+		INSERT INTO logs (id, timestamp, object_type, provider, model, status, created_at, model_router_id, model_router_name)
+		VALUES ('mr-1', ?, 'chat_completion', 'openai', 'gpt-4o', 'success', ?, 'router-1', 'Router one')
+	`, now, now).Error)
+
+	capture := hfCaptureQueries(t, db)
+	names := store.resolveRankingNames(ctx, ModelRouterOrRuleID, ModelRouterOrRuleName, []string{"router-1"})
+	assert.Empty(t, names, "a router's name is not read from logs")
+	for _, st := range capture.snapshot() {
+		assert.NotContains(t, st.sql, "LATERAL", "no per-id walk of logs for router names: %s", st.sql)
+	}
+}
+
 // hfInsertNamedLogWithKey writes one logs row carrying a provider key id and name.
 func hfInsertNamedLogWithKey(t *testing.T, db *gorm.DB, id string, ts time.Time, keyID, keyName string) {
 	t.Helper()
@@ -190,6 +212,48 @@ func TestHighFixesPGOwnerListUsesComposite(t *testing.T) {
 		"SELECT id FROM mcp_tool_logs WHERE virtual_key_id IN (?) AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT 50",
 		"vk-7", start, now)
 	assert.Contains(t, plan, "idx_mcp_logs_vk_ts", "MCP list filtered by virtual key must use the composite; plan:\n%s", plan)
+}
+
+// TestHighFixesPGRouterListUsesComposite checks that a logs list filtered by a model router whose
+// routing rules have no row in the window walks idx_logs_model_router_ts, and that the probe which
+// decides it reads idx_logs_routing_rule_ts rather than the table. Each router has as many rows from
+// before routers (its rule, no router) as since, so the planner counts the rule id as common.
+func TestHighFixesPGRouterListUsesComposite(t *testing.T) {
+	store, db := setupPerfTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	require.NoError(t, db.Exec(`
+		INSERT INTO logs (id, timestamp, object_type, provider, model, status, created_at, model_router_id, routing_rule_id)
+		SELECT 'hfr-' || g, ?::timestamp - (g * 30 || ' seconds')::interval, 'chat_completion', 'openai', 'gpt-4o', 'success', ?::timestamp,
+		       CASE WHEN g <= 25000 THEN 'router-' || (g % 50) END,
+		       CASE WHEN g > 25000 THEN 'router-' || (g % 50) END
+		FROM generate_series(1, 50000) AS g
+	`, now, now).Error)
+	require.NoError(t, db.Exec("ANALYZE logs").Error)
+
+	// Rows since routers cover the last 8.7 days, so a 7-day window holds no rule row.
+	start := now.Add(-7 * 24 * time.Hour)
+	capture := hfCaptureQueries(t, db)
+	_, err := store.SearchLogs(ctx, SearchFilters{StartTime: &start, EndTime: &now, ModelRouterIDs: []string{"router-7"}, RoutingRuleIDs: []string{"router-7"}},
+		PaginationOptions{Limit: 50, SkipCount: true})
+	require.NoError(t, err)
+	var probe, list string
+	for _, s := range capture.snapshot() {
+		switch {
+		case strings.Contains(s.sql, "routing_rule_id DESC"):
+			probe = s.rendered
+		case strings.Contains(s.sql, "ORDER BY timestamp DESC, id DESC"):
+			list = s.rendered
+		}
+	}
+	require.NotEmpty(t, probe, "the router filter runs the probe")
+	require.NotEmpty(t, list, "the list query runs")
+	assert.NotContains(t, list, "routing_rule_id IN", "no rule row in the window: the list filters on the router column alone")
+	plan := hfExplain(t, db, list)
+	assert.Contains(t, plan, "idx_logs_model_router_ts", "list filtered by router must use the composite; plan:\n%s", plan)
+	plan = hfExplain(t, db, probe)
+	assert.Contains(t, plan, "idx_logs_routing_rule_ts", "the probe must read the rule composite; plan:\n%s", plan)
+	assert.NotContains(t, plan, "Seq Scan", "the probe must not scan the table; plan:\n%s", plan)
 }
 
 // hfInsertNamedLog writes one logs row with owner ids and names for ranking tests.
