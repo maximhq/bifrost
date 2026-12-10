@@ -15,8 +15,8 @@ import {
 import { useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
-// The decision-model pickers. Every surface that picks a decision model (the
-// Complexity Router, Prompt Guardrails' decision judge) uses these, so what
+// The decision-model pickers. Every surface that picks a decision model (a
+// model router's classifier, Prompt Guardrails' decision judge) uses these, so what
 // counts as a decision provider and which models it offers stays one decision.
 
 interface DecisionProviderSelectorProps {

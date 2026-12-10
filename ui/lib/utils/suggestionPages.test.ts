@@ -1,4 +1,4 @@
-import type { Suggestion, SuggestionsList } from "@/lib/types/complexityRouter";
+import type { Suggestion, SuggestionsList } from "@/lib/types/modelRouters";
 import { describe, expect, it } from "vitest";
 import { mergeSuggestionPages, nextSuggestionsOffset } from "./suggestionPages";
 

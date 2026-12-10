@@ -1,5 +1,5 @@
 // This file contains the model router endpoints. A model router takes the
-// requests its routing matches, after the routing rules; classifies each into
+// requests its routing matches; classifies each into
 // a complexity tier; and sends it to the model it names for that tier. A
 // router's classifier, targets and routing are saved on separate endpoints,
 // so saving one never changes the others.
@@ -75,7 +75,7 @@ func (h *RoutingHandler) registerModelRouterRoutes(r *router.Router, middlewares
 // router anyway: status, warmup retry, classify and the suggestion routes act
 // on the in-memory router, and delete, reset and add phrases write without
 // reading it first. Any other failed read is answered 500 without running the
-// handler, as getRoutingRule answers it, since it cannot say whether the caller
+// handler, since it cannot say whether the caller
 // may see the router. A router found but stored in a form this version cannot
 // read still reaches the handler, which reports it (an unreadable router can
 // still be deleted). Routes that name no router are returned unchanged.
@@ -137,11 +137,9 @@ func sendModelRouterLoadError(ctx *fasthttp.RequestCtx, id string, err error) {
 	}
 }
 
-// decodeModelRouter reads a router body strictly, like the complexity config
-// endpoint, so a misspelled setting is reported instead of dropped. Targets
-// and routing are kept for the caller: create saves them with the router, as
-// creating a routing rule saved its targets, and update ignores them, so
-// saving a router's config never changes where its requests go.
+// decodeModelRouter reads a router body strictly, so a misspelled setting is reported instead of dropped. Targets
+// and routing are kept for the caller: create saves them with the router, and update ignores them,
+// so saving a router's config never changes where its requests go.
 func decodeModelRouter(ctx *fasthttp.RequestCtx) (*configstore.ModelRouter, bool) {
 	var payload configstore.ModelRouter
 	if !decodeStrictJSON(ctx, &payload) {
@@ -271,9 +269,9 @@ func (h *RoutingHandler) reloadModelRouter(ctx *fasthttp.RequestCtx, id, saved s
 }
 
 // listModelRouters lists the routers the caller may see, oldest first. With limit, offset, search
-// or enabled it returns one page, as the routing rule list did: up to limit routers (25 unless 1 to
-// 100) from offset, matching search on the name, description or id and, with enabled, only the
-// routers on (true) or off (false), with total_count. Without them it returns every router. include_keywords=false leaves each router's classifier keywords out,
+// or enabled it returns one page: up to limit routers (25 unless 1 to 100) from offset, matching
+// search on the name, description or id and, with enabled, only the routers on (true) or off
+// (false), with total_count. Without them it returns every router. include_keywords=false leaves each router's classifier keywords out,
 // for a list that does not show them; GET /api/routing/model-routers/{id} returns them.
 func (h *RoutingHandler) listModelRouters(ctx *fasthttp.RequestCtx) {
 	includeKeywords := true
@@ -386,7 +384,7 @@ func (h *RoutingHandler) getModelRouter(ctx *fasthttp.RequestCtx) {
 // classifier router. A body without routing creates the router global and
 // after every other global router, and routing without a priority puts it
 // after every router in its scope. A conditional router is on unless its
-// routing says enabled is false, as a routing rule was; a classifier router is
+// routing says enabled is false; a classifier router is
 // off unless its routing turns it on. A name another router in the same scope
 // has is refused.
 func (h *RoutingHandler) createModelRouter(ctx *fasthttp.RequestCtx) {
@@ -791,7 +789,7 @@ func (h *RoutingHandler) setModelRouterTargets(ctx *fasthttp.RequestCtx) {
 // prepareModelRouterRouting validates a router's routing for saving: its
 // structure, its condition and, when checkScopeEntity is set, that its scope's
 // entity exists. An update that leaves the scope as stored does not look the
-// entity up again, as a routing rule update does not: a router scoped to a
+// entity up again: a router scoped to a
 // team, customer or virtual key that was deleted since can still be turned
 // off, reordered or given another condition.
 func (h *RoutingHandler) prepareModelRouterRouting(ctx *fasthttp.RequestCtx, routing *configstore.ModelRouterRouting, checkScopeEntity bool) bool {
@@ -813,8 +811,7 @@ func (h *RoutingHandler) prepareModelRouterRouting(ctx *fasthttp.RequestCtx, rou
 }
 
 // modelRouterRoutingUpdate is a routing update body. Each field it sets
-// replaces the stored value; an omitted field keeps it, as in a routing rule
-// update.
+// replaces the stored value; an omitted field keeps it.
 type modelRouterRoutingUpdate struct {
 	Enabled       *bool          `json:"enabled"`
 	Scope         *string        `json:"scope"`

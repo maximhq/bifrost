@@ -49,9 +49,6 @@ const (
 // KindAgent names the agent-gateway registration collection.
 const KindAgent Kind = "agent"
 
-// KindRoutingRule names the routing rule collection.
-const KindRoutingRule Kind = "routing_rule"
-
 // KindModelRouter names the model router collection.
 const KindModelRouter Kind = "model_router"
 
@@ -75,11 +72,10 @@ const KindGrantSet Kind = "grant_set"
 // Settings kinds: each holds one record, under registry.SettingsID, built from the rows the
 // config store keeps the settings in. Client settings carry the MCP settings among their columns.
 const (
-	KindClientSettings     Kind = "client_settings"
-	KindFrameworkSettings  Kind = "framework_settings"
-	KindProxySettings      Kind = "proxy_settings"
-	KindAuthSettings       Kind = "auth_settings"
-	KindComplexitySettings Kind = "complexity_settings"
+	KindClientSettings    Kind = "client_settings"
+	KindFrameworkSettings Kind = "framework_settings"
+	KindProxySettings     Kind = "proxy_settings"
+	KindAuthSettings      Kind = "auth_settings"
 )
 
 // SettingsID is the ID of the one record each settings kind holds.
@@ -101,7 +97,6 @@ type Collections struct {
 	ModelConfigs       *Collection[registry.ModelConfig]
 	VirtualMCPs        *Collection[registry.VirtualMCP]
 	Agents             *Collection[registry.Agent]
-	RoutingRules       *Collection[registry.RoutingRule]
 	ModelRouters       *Collection[registry.ModelRouter]
 	// Folders holds every prompt folder; removing one removes the prompts in it.
 	Folders *Collection[registry.Folder]
@@ -177,11 +172,10 @@ type Singletons struct {
 	// ClientSettings holds the MCP settings too. A running gateway always has a record: boot loads one,
 	// nothing deletes it, and a re-read that finds no row keeps it. A component that reads it refuses a
 	// store without one when it is built (ErrNoClientSettings), so its reads need no nil check.
-	ClientSettings     *Singleton[configstore.ClientConfig]
-	FrameworkSettings  *Singleton[tables.TableFrameworkConfig]
-	ProxySettings      *Singleton[tables.GlobalProxyConfig]
-	AuthSettings       *Singleton[configstore.AuthConfig]
-	ComplexitySettings *Singleton[configstore.ComplexityAnalyzerConfig]
+	ClientSettings    *Singleton[configstore.ClientConfig]
+	FrameworkSettings *Singleton[tables.TableFrameworkConfig]
+	ProxySettings     *Singleton[tables.GlobalProxyConfig]
+	AuthSettings      *Singleton[configstore.AuthConfig]
 }
 
 // New returns a store with a collection registered for each config store table, a singleton for each
@@ -343,16 +337,6 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 	}, MultiIndex(registry.AgentsAllowedByDefault, registry.AgentAllowedByDefault)); err != nil {
 		return nil, err
 	}
-	if c.RoutingRules, err = s.Register(KindRoutingRule, nil, Loader[registry.RoutingRule]{
-		ID:   registry.RoutingRuleID,
-		Page: registry.RoutingRulesPage,
-		ByID: registry.RoutingRulesByID,
-	},
-		MultiIndex(registry.RoutingRuleByScope, registry.RoutingRuleScopes),
-		ReadInBatches[registry.RoutingRule](DefaultReadBatch),
-	); err != nil {
-		return nil, err
-	}
 	if c.ModelRouters, err = s.Register(KindModelRouter, nil, Loader[registry.ModelRouter]{
 		ID:   registry.ModelRouterID,
 		Page: registry.ModelRoutersPage,
@@ -426,9 +410,6 @@ func registerSingletons(s *Store) (*Singletons, error) {
 		return nil, err
 	}
 	if v.AuthSettings, err = s.RegisterSingleton(KindAuthSettings, SettingsLoader(registry.ReadAuthSettings)); err != nil {
-		return nil, err
-	}
-	if v.ComplexitySettings, err = s.RegisterSingleton(KindComplexitySettings, SettingsLoader(registry.ReadComplexitySettings)); err != nil {
 		return nil, err
 	}
 	return v, nil

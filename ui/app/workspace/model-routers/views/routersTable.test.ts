@@ -1,4 +1,4 @@
-import type { ModelRouter } from "@/lib/types/complexityRouter";
+import type { ModelRouter } from "@/lib/types/modelRouters";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, test, vi } from "vitest";

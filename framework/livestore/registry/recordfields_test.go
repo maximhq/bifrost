@@ -450,16 +450,6 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		"Prompt": "the version's prompt is a record of its own (Prompt), found by PromptID",
 	})
 
-	require.NoError(t, store.CreateRoutingRule(ctx, &tables.TableRoutingRule{
-		ID: "rule-1", Name: "to-azure", Description: "send gpt to azure", Enabled: ptr(true), CelExpression: `model == "gpt-4o"`,
-		Targets:         []tables.TableRoutingTarget{{Provider: ptr("azure"), Model: ptr("gpt-4o"), KeyID: ptr("k-azure"), Weight: 1, TTFTTimeoutMs: ptr(500)}},
-		ParsedFallbacks: []tables.RoutingFallback{{Provider: "openai", Model: "gpt-4o"}},
-		ParsedQuery:     map[string]any{"model": "gpt-4o"}, Scope: "team", ScopeID: ptr("team-1"), ChainRule: true, Priority: 1, ConfigHash: "rule-hash",
-	}))
-	rules, err := RoutingRulesByID(ctx, db, []string{"rule-1"})
-	require.NoError(t, err)
-	requireLoaderFillsEveryField(t, "routing rule", rules, nil)
-
 	require.NoError(t, store.CreatePricingOverride(ctx, &tables.TablePricingOverride{
 		ID: "po-1", Name: "discount", ScopeKind: "virtual_key_provider_key", VirtualKeyID: ptr("vk-1"), ProviderID: ptr("openai"), ProviderKeyID: ptr("k-openai"),
 		MatchType: "exact", Pattern: "gpt-4o", RequestTypes: []schemas.RequestType{schemas.ChatCompletionRequest},

@@ -62,7 +62,7 @@ func NewInferenceHandler(accessResolver AccessResolver, client *bifrost.Bifrost,
 
 // resolveModelAndProvider parses the model string. An empty provider is allowed here —
 // the ModelCatalogResolver built-in PreRequestHook plugin fills it in as the last routing
-// layer when no other routing plugin (governance routing rules, governance VK LB, enterprise
+// layer when no other routing plugin (model routers, governance VK LB, enterprise
 // LB) picked one. The empty-provider validation in handleRequest/handleStreamRequest catches
 // the case where catalog resolution also fails.
 func resolveModelAndProvider(_ *fasthttp.RequestCtx, _ *lib.Config, model string) (schemas.ModelProvider, string, error) {

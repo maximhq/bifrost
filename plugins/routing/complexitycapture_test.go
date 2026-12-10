@@ -64,18 +64,24 @@ func newCapturePlugin(t *testing.T, suggestions *configstore.ComplexitySuggestio
 // underneath, but not of Chromem's type, which capture refuses.
 type sharedTestStore struct{ vectorstore.VectorStore }
 
+// newChromemTestStore returns an in-memory Chromem vector store.
+func newChromemTestStore(t testing.TB) vectorstore.VectorStore {
+	t.Helper()
+	store, err := vectorstore.NewVectorStore(context.Background(), &vectorstore.Config{
+		Enabled: true, Type: vectorstore.VectorStoreTypeChromem, Config: vectorstore.ChromemConfig{},
+	}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	return store
+}
+
 // newCapturePluginWithStore builds the capture plugin over an in-memory
 // Chromem store, presented as a shared store when shared is set and as
 // Chromem itself otherwise.
 func newCapturePluginWithStore(t *testing.T, suggestions *configstore.ComplexitySuggestionsConfig, shared bool) *RoutingPlugin {
 	t.Helper()
-	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	p := &RoutingPlugin{logger: logger, semanticClassifier: complexity.NewSemanticClassifier(context.Background(), logger)}
+	p := &RoutingPlugin{logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
 	p.routerMatcher = newTestRouterMatcher(t)
-	store, err := vectorstore.NewVectorStore(context.Background(), &vectorstore.Config{
-		Enabled: true, Type: vectorstore.VectorStoreTypeChromem, Config: vectorstore.ChromemConfig{},
-	}, logger)
-	require.NoError(t, err)
+	store := newChromemTestStore(t)
 	if shared {
 		store = &sharedTestStore{store}
 	}
@@ -244,39 +250,6 @@ func TestComplexityCaptureIsPerRouter(t *testing.T) {
 	require.Len(t, mine, 1)
 	_, err = p.captureStore().GetChunk(context.Background(), mine[0], "theirs-too")
 	assert.Error(t, err, "another router's request is not in this router's namespace")
-}
-
-// The Complexity Router page's config makes no suggestions, so its classifier
-// captures nothing, whatever its suggestions block says.
-func TestComplexityConfigCapturesNothing(t *testing.T) {
-	p := newCapturePlugin(t, nil)
-	p.semanticClassifier.SetEmbeddingFunc(captureTestEmbedding)
-	require.NoError(t, p.storeComplexityAnalyzerConfig(captureTestConfig(&configstore.ComplexitySuggestionsConfig{Enabled: true, SampleRate: 1})))
-	require.Eventually(t, func() bool { return p.semanticClassifier.Status().State == complexity.SemanticStatusReady },
-		2*time.Second, 5*time.Millisecond)
-	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyRequestID, "config-request")
-	_, err := p.semanticClassifier.Classify(ctx, complexity.ComplexityInput{LastUserText: "simple request"})
-	require.NoError(t, err)
-	assert.Zero(t, p.ComplexityCaptureStats().Queued)
-	assert.Empty(t, captureNamespacesOf(t, p))
-}
-
-// A suggestions block stored on the complexity config before suggestions
-// moved to routers is dropped when the config is served, so even an invalid
-// one (on, with no model) cannot send the config to the defaults.
-func TestComplexityConfigDropsStoredSuggestions(t *testing.T) {
-	p := newCapturePlugin(t, nil)
-	stored := captureTestConfig(&configstore.ComplexitySuggestionsConfig{Enabled: true, SampleRate: 1})
-	stored.LLM = nil // enabled suggestions with no model of their own or the llm block's are invalid
-	_, err := complexity.ValidateAndNormalize(stored)
-	require.Error(t, err, "the stored block alone would fail validation")
-
-	require.NoError(t, p.storeComplexityAnalyzerConfig(stored))
-	served := p.complexityConfig.Load()
-	require.NotNil(t, served)
-	assert.Nil(t, served.Suggestions)
-	assert.Equal(t, stored.Keywords.SimpleKeywords, served.Keywords.SimpleKeywords, "the config is served as written, not the defaults")
-	assert.NotNil(t, stored.Suggestions, "the caller's config is not modified")
 }
 
 // Deleting a router drops what it captured, and only that.

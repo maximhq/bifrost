@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { getLocale } from "@/lib/i18n";
 import { getErrorMessage } from "@/lib/store";
 import { useGetComplexitySuggestionQuery } from "@/lib/store/apis/governanceApi";
-import { COMPLEXITY_TIER_VALUES, DecisionTier, Suggestion, UNMATCHED_TIER } from "@/lib/types/complexityRouter";
+import { COMPLEXITY_TIER_VALUES, DecisionTier, Suggestion, UNMATCHED_TIER } from "@/lib/types/modelRouters";
 import { cn } from "@/lib/utils";
 import { ChevronDown, History, LoaderCircle, X } from "lucide-react";
 import { DragEvent, useEffect, useState } from "react";

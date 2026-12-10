@@ -12,7 +12,7 @@ import {
 	MIN_SEMANTIC_MESSAGE_HISTORY,
 	SEMANTIC_FALLBACK_OPTIONS,
 	SEMANTIC_VECTOR_STORE_OPTIONS,
-} from "@/lib/types/complexityRouter";
+} from "@/lib/types/modelRouters";
 import { ModelProvider, ModelProviderName } from "@/lib/types/config";
 import { cn } from "@/lib/utils";
 import { Link } from "@tanstack/react-router";

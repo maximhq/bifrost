@@ -220,9 +220,8 @@ func parseSuggestionWindow(raw string) (time.Duration, error) {
 }
 
 // suggestionSchedule reports whether a router's suggestions are on and when
-// its next scheduled run is, from the model router's own config: suggestions
-// are set per router, never on the global complexity analyzer config. A
-// router that cannot be read reports them off.
+// its next scheduled run is, from the model router's own config. A router that
+// cannot be read reports them off.
 func (h *RoutingHandler) suggestionSchedule(ctx context.Context, routerID string) (bool, *time.Time) {
 	router, err := h.configStore.GetModelRouter(ctx, routerID)
 	if err != nil || router == nil || !router.SuggestionsEnabled() {
