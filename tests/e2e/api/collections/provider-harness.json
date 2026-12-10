@@ -391312,6 +391312,177 @@
           }
         }
       ]
+    },
+    {
+      "name": "469. A thinking budget becomes an effort against the request's max_tokens (budget-effort-max-tokens)",
+      "description": "A thinking budget on /anthropic/v1/messages becomes an effort for every target that takes only an effort: adaptive-only Claude models, which drop the budget, and other providers. Before the fix the effort was the budget's share of the model's maximum output (128000 for Opus 5.5), so budget_tokens 2048 with max_tokens 4096 became \"low\". It is now the budget's share of the request's max_tokens, as on the other ingresses, so the same request asks for \"medium\". Each case checks the effort sent upstream through x-bf-send-back-raw-request.",
+      "item": [
+        {
+          "name": "anthropic/claude-opus-5-5 /anthropic/v1/messages budget_tokens half of max_tokens sends effort medium - budget-effort-max-tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The provider accepts the request', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('The effort sent in output_config is medium, the budget being half of max_tokens', function () {",
+                  "  var effort = raw && raw.output_config && raw.output_config.effort;",
+                  "  pm.expect(effort, JSON.stringify(raw)).to.equal('medium');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-opus-5-5\",\n  \"max_tokens\": 4096,\n  \"thinking\": {\n    \"type\": \"enabled\",\n    \"budget_tokens\": 2048\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 times 23? Answer with the number only.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/us.anthropic.claude-opus-5-5 /anthropic/v1/messages budget_tokens half of max_tokens sends effort medium - budget-effort-max-tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The provider accepts the request', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('The effort sent in additionalModelRequestFields.output_config is medium, the budget being half of max_tokens', function () {",
+                  "  var effort = raw && raw.additionalModelRequestFields && raw.additionalModelRequestFields.output_config && raw.additionalModelRequestFields.output_config.effort;",
+                  "  pm.expect(effort, JSON.stringify(raw)).to.equal('medium');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/us.anthropic.claude-opus-5-5\",\n  \"max_tokens\": 4096,\n  \"thinking\": {\n    \"type\": \"enabled\",\n    \"budget_tokens\": 2048\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 times 23? Answer with the number only.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai/gpt-6-sol /anthropic/v1/messages budget_tokens half of max_tokens sends effort medium - budget-effort-max-tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The provider accepts the request', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('The effort sent in reasoning is medium, the budget being half of max_tokens', function () {",
+                  "  var effort = raw && raw.reasoning && raw.reasoning.effort;",
+                  "  pm.expect(effort, JSON.stringify(raw)).to.equal('medium');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6-sol\",\n  \"max_tokens\": 4096,\n  \"thinking\": {\n    \"type\": \"enabled\",\n    \"budget_tokens\": 2048\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 times 23? Answer with the number only.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

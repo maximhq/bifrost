@@ -1259,6 +1259,73 @@ func TestAnthropicIngress_PerMessageEffortReachesNeutralRequest(t *testing.T) {
 	assertEffortOnlySystemMessage(t, input[1], "low", wire)
 }
 
+// TestAnthropicIngress_BudgetEffortUsesRequestMaxTokens pins that a thinking budget becomes
+// an effort relative to the request's max_tokens, as on every other ingress, and relative to
+// the model's maximum output only when the request has no max_tokens. Adaptive-only models
+// and other providers receive only this effort, because the budget itself is dropped.
+func TestAnthropicIngress_BudgetEffortUsesRequestMaxTokens(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		model     string
+		maxTokens int // 0: the request has no max_tokens
+		budget    int
+		want      string
+	}{
+		{name: "a quarter to half of max_tokens is medium", model: "anthropic/claude-opus-5-5", maxTokens: 4096, budget: 2048, want: "medium"},
+		{name: "nearly all of max_tokens is high", model: "anthropic/claude-opus-5-5", maxTokens: 32000, budget: 31999, want: "high"},
+		{name: "a small share of max_tokens is low", model: "anthropic/claude-opus-5-5", maxTokens: 64000, budget: 8000, want: "low"},
+		{name: "a budget above max_tokens is high", model: "anthropic/claude-opus-5-5", maxTokens: 1024, budget: 4096, want: "high"},
+		{name: "any model uses max_tokens", model: "anthropic/claude-sonnet-4-6", maxTokens: 4096, budget: 2048, want: "medium"},
+		{name: "no max_tokens falls back to the model maximum", model: "anthropic/claude-opus-5-5", budget: 2048, want: "low"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			maxTokens := ""
+			if tt.maxTokens > 0 {
+				maxTokens = fmt.Sprintf(`"max_tokens":%d,`, tt.maxTokens)
+			}
+			body := fmt.Sprintf(`{"model":%q,%s"thinking":{"type":"enabled","budget_tokens":%d},"messages":[{"role":"user","content":"hi"}]}`,
+				tt.model, maxTokens, tt.budget)
+			bifrostReq := decodeAnthropicMessagesBody(t, body).ToBifrostResponsesRequest(effortTestCtx(t))
+			if bifrostReq == nil || bifrostReq.Params == nil || bifrostReq.Params.Reasoning == nil {
+				t.Fatalf("no reasoning on the neutral request: %+v", bifrostReq)
+			}
+			reasoning := bifrostReq.Params.Reasoning
+			got := "<nil>"
+			if reasoning.Effort != nil {
+				got = *reasoning.Effort
+			}
+			if got != tt.want {
+				t.Errorf("effort = %q, want %q", got, tt.want)
+			}
+			if reasoning.MaxTokens == nil || *reasoning.MaxTokens != tt.budget {
+				t.Errorf("budget = %v, want %d", reasoning.MaxTokens, tt.budget)
+			}
+		})
+	}
+}
+
+// BenchmarkAnthropicIngress_BudgetEffort measures the Messages ingress for a request with a
+// thinking budget, the path that turns the budget into an effort.
+func BenchmarkAnthropicIngress_BudgetEffort(b *testing.B) {
+	var req AnthropicMessageRequest
+	body := `{"model":"anthropic/claude-opus-5-5","max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":2048},"messages":[{"role":"user","content":"hi"}]}`
+	if err := schemas.Unmarshal([]byte(body), &req); err != nil {
+		b.Fatal(err)
+	}
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	b.ReportAllocs()
+	for b.Loop() {
+		if out := req.ToBifrostResponsesRequest(ctx); out == nil {
+			b.Fatal("nil neutral request")
+		}
+	}
+}
+
 // TestAnthropicRoundTrip_PerMessageEffortOverrideForwarded is the direct regression for
 // the report: the request Pi sends must leave the gateway with both the top-level effort
 // and the per-message override intact.
