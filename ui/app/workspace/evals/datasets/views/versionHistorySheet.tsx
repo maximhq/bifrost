@@ -13,7 +13,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useToast } from "@/hooks/use-toast";
 import { getLocale } from "@/lib/i18n";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
@@ -27,16 +26,22 @@ import {
 } from "@/lib/store";
 import type { Dataset, DatasetChangeKind, DatasetVersion } from "@/lib/types/evalDatasets";
 import { cn } from "@/lib/utils";
-import { formatDistanceToNow } from "date-fns";
+import { format, formatDistanceToNow } from "date-fns";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { versionLabel } from "./datasetUtils";
+import { changedFields, versionLabel } from "./datasetUtils";
 
-const changeTone: Record<DatasetChangeKind, string> = {
-	added: "bg-green-100 text-green-900 dark:bg-green-950 dark:text-green-200",
-	removed: "bg-red-100 text-red-900 dark:bg-red-950 dark:text-red-200",
-	changed: "bg-blue-100 text-blue-900 dark:bg-blue-950 dark:text-blue-200",
+const changeText: Record<DatasetChangeKind, string> = {
+	added: "text-green-700 dark:text-green-400",
+	removed: "text-red-700 dark:text-red-400",
+	changed: "text-blue-700 dark:text-blue-400",
 };
+
+// DiffValue is one side of a changed field. A long value scrolls in place.
+function DiffValue({ value, tone }: { value?: string; tone: string }) {
+	if (!value) return <span className="text-muted-foreground">-</span>;
+	return <span className={cn("max-h-40 overflow-y-auto rounded-sm px-2 py-0.5 break-words whitespace-pre-wrap", tone)}>{value}</span>;
+}
 
 interface VersionHistorySheetProps {
 	open: boolean;
@@ -135,15 +140,10 @@ export function VersionHistorySheet({
 		}
 	};
 
-	const cellsText = (cells?: Record<string, string>) =>
-		Object.entries(cells ?? {})
-			.map(([columnId, value]) => `${columnNames.get(columnId) ?? columnId}: ${value}`)
-			.join("\n");
-
 	return (
 		<Sheet open={open} onOpenChange={onOpenChange}>
-			<SheetContent className="flex w-full flex-col gap-0 p-0 sm:max-w-5xl" data-testid="dataset-history-sheet">
-				<SheetHeader className="flex-col items-start gap-0.5" headerClassName="mb-0 border-b px-4 py-3">
+			<SheetContent className="flex w-full flex-col gap-0 p-0 pt-4 sm:w-[80vw] sm:max-w-[80vw]" data-testid="dataset-history-sheet">
+				<SheetHeader className="flex-col items-start gap-0.5" headerClassName="mb-0 border-b px-4 pb-3 md:px-8">
 					<SheetTitle>{t("evals.datasets.versions.historyTitle")}</SheetTitle>
 					<SheetDescription>
 						{dataset.max_versions
@@ -152,17 +152,17 @@ export function VersionHistorySheet({
 					</SheetDescription>
 				</SheetHeader>
 				<div className="flex min-h-0 grow">
-					<div className="w-80 shrink-0 overflow-y-auto border-r" role="listbox" aria-label={t("evals.datasets.versions.historyTitle")}>
+					<div className="w-72 shrink-0 overflow-y-auto border-r" role="listbox" aria-label={t("evals.datasets.versions.historyTitle")}>
 						{hasDraft && (
 							<button
 								type="button"
 								role="option"
 								aria-selected={selected === draft}
 								onClick={() => setSelected(draft)}
-								className={cn("w-full border-b px-4 py-3 text-left", selected === draft && "bg-accent")}
+								className={cn("flex w-full cursor-pointer flex-col gap-1 border-b px-4 py-3 text-left", selected === draft && "bg-muted")}
 								data-testid="dataset-history-draft"
 							>
-								<span className="flex items-center gap-2 text-sm font-medium">
+								<span className="flex items-center justify-between gap-2 text-sm font-medium">
 									{t("evals.datasets.versions.draft")}
 									<Badge variant="secondary">{t("evals.datasets.versions.unsaved", { count: dataset.draft_changes })}</Badge>
 								</span>
@@ -179,119 +179,144 @@ export function VersionHistorySheet({
 								role="option"
 								aria-selected={selected === version.number}
 								onClick={() => setSelected(version.number)}
-								className={cn("w-full border-b px-4 py-3 text-left", selected === version.number && "bg-accent")}
+								className={cn(
+									"flex w-full cursor-pointer flex-col gap-1 border-b px-4 py-3 text-left",
+									selected === version.number && "bg-muted",
+								)}
 								data-testid={`dataset-history-version-${version.number}`}
 							>
-								<span className="flex items-baseline justify-between gap-2">
-									<span className="text-sm font-medium">{versionLabel(version)}</span>
-									<span className="text-muted-foreground text-xs whitespace-nowrap">
-										{formatDistanceToNow(new Date(version.created_at), { addSuffix: true, locale: dateFnsLocale(getLocale()) })}
-									</span>
+								<span className="flex items-center justify-between gap-2">
+									<span className="truncate text-sm font-medium">{versionLabel(version)}</span>
+									{version.number === dataset.head_version && (
+										<Badge variant="outline" className="shrink-0 font-normal">
+											{t("evals.datasets.versions.current")}
+										</Badge>
+									)}
 								</span>
-								<span className="text-muted-foreground block text-xs">
-									{[version.description, version.created_by].filter(Boolean).join(" · ")}
+								<span className="text-muted-foreground truncate text-xs">
+									{[
+										formatDistanceToNow(new Date(version.created_at), { addSuffix: true, locale: dateFnsLocale(getLocale()) }),
+										version.created_by,
+									]
+										.filter(Boolean)
+										.join(" · ")}
 								</span>
-								<span className="mt-1.5 flex flex-wrap gap-1 text-xs">
-									{version.rows_added > 0 && (
-										<span className={cn("rounded-sm px-1.5", changeTone.added)}>
-											{t("evals.datasets.versions.added", { count: version.rows_added })}
-										</span>
-									)}
-									{version.rows_changed > 0 && (
-										<span className={cn("rounded-sm px-1.5", changeTone.changed)}>
-											{t("evals.datasets.versions.changed", { count: version.rows_changed })}
-										</span>
-									)}
-									{version.rows_removed > 0 && (
-										<span className={cn("rounded-sm px-1.5", changeTone.removed)}>
-											{t("evals.datasets.versions.removed", { count: version.rows_removed })}
-										</span>
-									)}
-									<span className="bg-muted rounded-sm px-1.5">{t("evals.datasets.versions.rows", { count: version.row_count })}</span>
+								<span className="flex items-center gap-2 text-xs">
+									<span className="text-muted-foreground">{t("evals.datasets.versions.rows", { count: version.row_count })}</span>
+									{(
+										[
+											["added", "+", version.rows_added],
+											["changed", "~", version.rows_changed],
+											["removed", "−", version.rows_removed],
+										] as const
+									)
+										.filter(([, , count]) => count > 0)
+										.map(([kind, sign, count]) => (
+											<span key={kind} className={changeText[kind]} title={t(`evals.datasets.versions.${kind}`, { count })}>
+												{sign}
+												{count.toLocaleString(getLocale())}
+											</span>
+										))}
 								</span>
 							</button>
 						))}
 					</div>
 
-					<div className="flex min-w-0 grow flex-col gap-4 overflow-y-auto p-4">
+					<div className="flex min-w-0 grow flex-col">
 						{selectedVersion && (
-							<div className="flex flex-wrap items-end justify-between gap-3">
-								<div className="flex items-end gap-2">
-									<div className="flex flex-col gap-1">
-										<label htmlFor="version-name" className="text-muted-foreground text-xs">
-											{t("evals.datasets.versions.nameLabel", { number: selectedVersion.number })}
-										</label>
+							<div className="flex flex-col gap-1.5 border-b px-4 py-3">
+								<div className="flex flex-wrap items-center justify-between gap-2">
+									<div className="flex items-center gap-2">
 										<Input
-											id="version-name"
-											className="w-56"
+											className="h-8 w-72"
 											value={name}
 											disabled={!canEdit}
 											placeholder={t("evals.datasets.versions.namePlaceholder")}
+											aria-label={t("evals.datasets.versions.nameLabel", { number: selectedVersion.number })}
 											onChange={(event) => setName(event.target.value)}
 											data-testid="dataset-version-name-input"
 										/>
+										{canEdit && name !== (selectedVersion.name ?? "") && (
+											<Button
+												variant="outline"
+												size="sm"
+												onClick={() =>
+													void run(
+														() =>
+															updateVersion({
+																id: dataset.id,
+																number: selectedVersion.number,
+																name,
+																description: selectedVersion.description,
+															}).unwrap(),
+														t("evals.datasets.versions.renamed"),
+													)
+												}
+												data-testid="dataset-version-rename-btn"
+											>
+												{tCommon("save")}
+											</Button>
+										)}
 									</div>
-									{canEdit && name !== (selectedVersion.name ?? "") && (
+									<div className="flex flex-wrap gap-2">
 										<Button
 											variant="outline"
-											onClick={() =>
-												void run(
-													() =>
-														updateVersion({
-															id: dataset.id,
-															number: selectedVersion.number,
-															name,
-															description: selectedVersion.description,
-														}).unwrap(),
-													t("evals.datasets.versions.renamed"),
-												)
-											}
-											data-testid="dataset-version-rename-btn"
+											size="sm"
+											onClick={() => onViewVersion(selectedVersion.number)}
+											data-testid="dataset-version-open-btn"
 										>
-											{tCommon("save")}
+											{t("evals.datasets.versions.openRows")}
 										</Button>
-									)}
+										{canEdit && (
+											<Button
+												variant="outline"
+												size="sm"
+												disabled={restoring || (selectedVersion.number === dataset.head_version && !hasDraft)}
+												onClick={() => setConfirm({ kind: "restore", version: selectedVersion })}
+												data-testid="dataset-version-restore-btn"
+											>
+												{t("evals.datasets.versions.restore")}
+											</Button>
+										)}
+										{canDelete && selectedVersion.number !== dataset.head_version && (
+											<Button
+												variant="outline"
+												size="sm"
+												className="text-destructive hover:text-destructive"
+												onClick={() => setConfirm({ kind: "delete", version: selectedVersion })}
+												data-testid="dataset-version-delete-btn"
+											>
+												{t("evals.datasets.versions.delete")}
+											</Button>
+										)}
+									</div>
 								</div>
-								<div className="flex flex-wrap gap-2">
-									<Button variant="outline" onClick={() => onViewVersion(selectedVersion.number)} data-testid="dataset-version-open-btn">
-										{t("evals.datasets.versions.openRows")}
-									</Button>
-									{canEdit && (
-										<Button
-											variant="outline"
-											disabled={restoring || (selectedVersion.number === dataset.head_version && !hasDraft)}
-											onClick={() => setConfirm({ kind: "restore", version: selectedVersion })}
-											data-testid="dataset-version-restore-btn"
-										>
-											{t("evals.datasets.versions.restore")}
-										</Button>
-									)}
-									{canDelete && selectedVersion.number !== dataset.head_version && (
-										<Button
-											variant="outline"
-											className="text-destructive"
-											onClick={() => setConfirm({ kind: "delete", version: selectedVersion })}
-											data-testid="dataset-version-delete-btn"
-										>
-											{t("evals.datasets.versions.delete")}
-										</Button>
-									)}
-								</div>
+								<span className="text-muted-foreground text-xs">
+									{[
+										`v${selectedVersion.number}`,
+										format(new Date(selectedVersion.created_at), "PPp", { locale: dateFnsLocale(getLocale()) }),
+										selectedVersion.created_by,
+										selectedVersion.description,
+									]
+										.filter(Boolean)
+										.join(" · ")}
+								</span>
 							</div>
 						)}
 
 						{selected !== null && (
-							<div className="rounded-sm border">
-								<div className="flex flex-wrap items-center justify-between gap-3 border-b p-3">
+							<>
+								<div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-2">
 									<div className="flex items-center gap-2 text-sm">
-										<span className="font-semibold">{t("evals.datasets.versions.compareWith")}</span>
+										<span className="text-muted-foreground">{t("evals.datasets.versions.compareWith")}</span>
 										<Select
 											value={String(against ?? diff?.from ?? 0)}
 											onValueChange={(value) => setAgainst(Number(value))}
 											disabled={earlier.length === 0}
 										>
 											<SelectTrigger
-												className="w-52"
+												size="sm"
+												className="w-56"
 												aria-label={t("evals.datasets.versions.compareWith")}
 												data-testid="dataset-diff-against-select"
 											>
@@ -317,43 +342,46 @@ export function VersionHistorySheet({
 										</span>
 									)}
 								</div>
-								<Table data-testid="dataset-diff-table">
-									<TableHeader>
-										<TableRow>
-											<TableHead className="w-16">#</TableHead>
-											<TableHead className="w-28">{t("evals.datasets.versions.change")}</TableHead>
-											<TableHead>{t("evals.datasets.versions.before")}</TableHead>
-											<TableHead>{t("evals.datasets.versions.after")}</TableHead>
-										</TableRow>
-									</TableHeader>
-									<TableBody className={diffLoading ? "opacity-60" : undefined}>
-										{diff?.rows.length === 0 && (
-											<TableRow>
-												<TableCell colSpan={4} className="text-muted-foreground h-20 text-center">
-													{t("evals.datasets.versions.noRowChanges")}
-												</TableCell>
-											</TableRow>
-										)}
-										{diff?.rows.map((row) => (
-											<TableRow key={row.row_id}>
-												<TableCell className="text-muted-foreground">{row.seq}</TableCell>
-												<TableCell>
-													<span className={cn("rounded-sm px-1.5 py-0.5 text-xs", changeTone[row.change])}>
-														{t(`evals.datasets.versions.kinds.${row.change}`)}
-													</span>
-												</TableCell>
-												<TableCell className="max-w-72 align-top text-xs break-words whitespace-pre-wrap">
-													{cellsText(row.before)}
-												</TableCell>
-												<TableCell className="max-w-72 align-top text-xs break-words whitespace-pre-wrap">{cellsText(row.after)}</TableCell>
-											</TableRow>
-										))}
-									</TableBody>
-								</Table>
-								{diff && diff.next_after > 0 && (
-									<p className="text-muted-foreground border-t p-3 text-xs">{t("evals.datasets.versions.moreChanges")}</p>
-								)}
-							</div>
+								<div
+									className={cn("flex min-h-0 grow flex-col gap-3 overflow-y-auto p-4", diffLoading && "opacity-60")}
+									data-testid="dataset-diff-table"
+								>
+									{diff?.rows.length === 0 && (
+										<p className="text-muted-foreground py-10 text-center text-sm">{t("evals.datasets.versions.noRowChanges")}</p>
+									)}
+									{diff?.rows.map((row) => (
+										<div key={row.row_id} className="shrink-0 overflow-x-auto rounded-sm border">
+											{/* The comparison keeps its width on a narrow screen and scrolls sideways instead of clipping the values. */}
+											<div className="min-w-[32rem]">
+												<div className="bg-muted/40 flex items-center gap-2 border-b px-3 py-1.5 text-sm">
+													<span className="font-medium">{t("evals.datasets.versions.rowNumber", { number: row.seq })}</span>
+													<span className={cn("text-xs", changeText[row.change])}>{t(`evals.datasets.versions.kinds.${row.change}`)}</span>
+												</div>
+												<div className="text-muted-foreground grid grid-cols-[10rem_1fr_1fr] gap-3 border-b px-3 py-1.5 text-xs">
+													<span>{t("evals.datasets.versions.field")}</span>
+													<span>{t("evals.datasets.versions.before")}</span>
+													<span>{t("evals.datasets.versions.after")}</span>
+												</div>
+												{changedFields(row.before, row.after).map((field) => (
+													<div
+														key={field.columnId}
+														className="grid grid-cols-[10rem_1fr_1fr] gap-3 border-b px-3 py-2 text-sm last:border-b-0"
+													>
+														<span className="text-muted-foreground truncate" title={columnNames.get(field.columnId) ?? field.columnId}>
+															{columnNames.get(field.columnId) ?? field.columnId}
+														</span>
+														<DiffValue value={field.before} tone="bg-red-500/10" />
+														<DiffValue value={field.after} tone="bg-green-500/10" />
+													</div>
+												))}
+											</div>
+										</div>
+									))}
+									{diff && diff.next_after > 0 && (
+										<p className="text-muted-foreground text-xs">{t("evals.datasets.versions.moreChanges")}</p>
+									)}
+								</div>
+							</>
 						)}
 					</div>
 				</div>

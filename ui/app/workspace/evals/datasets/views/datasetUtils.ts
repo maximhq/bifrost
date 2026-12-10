@@ -53,6 +53,18 @@ export function datasetExportUrl(id: string, format: "csv" | "jsonl", version?: 
 }
 
 // versionLabel is how a version is named in pickers: its number, and its name when it has one.
+/**
+ * The row counts the split tabs show. The dataset's counts describe the draft; a saved version knows
+ * its own row count but not its split counts, so those are left out while it is open.
+ */
+export function datasetTabCounts(
+	dataset: { row_count: number; splits: { id: string; row_count: number }[] },
+	viewed: Pick<DatasetVersion, "row_count"> | undefined,
+): { all: number; split: (splitId: string) => number | undefined } {
+	if (viewed) return { all: viewed.row_count, split: () => undefined };
+	return { all: dataset.row_count, split: (splitId) => dataset.splits.find((split) => split.id === splitId)?.row_count };
+}
+
 export function versionLabel(version: Pick<DatasetVersion, "number" | "name">): string {
 	return version.name ? `v${version.number} · ${version.name}` : `v${version.number}`;
 }
@@ -422,4 +434,30 @@ const IMAGE_EXTENSIONS = /\.(png|jpe?g|gif|webp|avif|bmp)$/i;
 export function isImageFile(file: DatasetFile): boolean {
 	if (file.content_type) return IMAGE_TYPES.includes(file.content_type.toLowerCase());
 	return IMAGE_EXTENSIONS.test(file.name ?? file.url ?? "");
+}
+// One field of a row as it was and as it became.
+export interface FieldChange {
+	columnId: string;
+	before?: string;
+	after?: string;
+}
+
+// changedFields is what differs between two states of a row, field by field. A field
+// that is empty on both sides is left out. A row that was added or removed has one
+// side only, so every field it holds is listed.
+export function changedFields(before: Record<string, string> = {}, after: Record<string, string> = {}): FieldChange[] {
+	return [...new Set([...Object.keys(before), ...Object.keys(after)])]
+		.filter((columnId) => (before[columnId] ?? "") !== (after[columnId] ?? ""))
+		.map((columnId) => ({ columnId, before: before[columnId], after: after[columnId] }));
+}
+// The most row IDs the gateway takes in one request that deletes rows or changes a
+// split's rows.
+export const MAX_ROWS_PER_REQUEST = 1000;
+
+// inRowBatches sends a list of row IDs as requests of at most MAX_ROWS_PER_REQUEST
+// each, one after another. It stops at the first request that fails.
+export async function inRowBatches(ids: string[], send: (part: string[]) => Promise<unknown>): Promise<void> {
+	for (let start = 0; start < ids.length; start += MAX_ROWS_PER_REQUEST) {
+		await send(ids.slice(start, start + MAX_ROWS_PER_REQUEST));
+	}
 }

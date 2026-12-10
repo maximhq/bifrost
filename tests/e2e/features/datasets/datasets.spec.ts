@@ -101,7 +101,7 @@ test.describe('Datasets', () => {
     await datasetsPage.versionPicker.click()
     await page.getByTestId('dataset-version-option-1').click()
     await expect(page.getByTestId('dataset-readonly-banner')).toBeVisible()
-    await expect(datasetsPage.saveVersionBtn).toHaveCount(0)
+    await expect(datasetsPage.saveVersionBtn).toBeDisabled()
   })
 
   test('should restore an earlier version from the history', async ({ datasetsPage, page, request }) => {
@@ -114,6 +114,7 @@ test.describe('Datasets', () => {
     expect((await DatasetsPage.rowsViaApi(request, id)).total).toBe(0)
 
     await datasetsPage.gotoDataset(id)
+    await datasetsPage.openActions()
     await page.getByTestId('dataset-history-btn').click()
     await page.getByTestId('dataset-history-version-1').click()
     await page.getByTestId('dataset-version-restore-btn').click()
@@ -132,7 +133,7 @@ test.describe('Datasets', () => {
     expect((await DatasetsPage.getViaApi(request, id)).splits).toHaveLength(1)
 
     const downloadPromise = page.waitForEvent('download')
-    await page.getByTestId('dataset-export-btn').click()
+    await datasetsPage.openActions()
     await page.getByTestId('dataset-export-csv').click()
     const download = await downloadPromise
     expect(download.suggestedFilename()).toMatch(/\.csv$/)

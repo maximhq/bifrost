@@ -2200,7 +2200,8 @@
 				"addRow": "Aggiungi riga",
 				"editFailed": "La cella non è stata salvata",
 				"searchPlaceholder": "Cerca righe",
-				"selected": "Righe selezionate: {{count}}",
+				"selected": "{{count}} riga selezionata",
+				"selected_other": "{{count}} righe selezionate",
 				"deleteRows": "Elimina righe",
 				"rowsDeleted": "Righe eliminate: {{count}}",
 				"notLoaded": "Alcune righe non sono state caricate, quindi non è stato modificato nulla"
@@ -2218,6 +2219,8 @@
 				"newColumn": "Nuova colonna: {{name}}",
 				"skip": "Non importare",
 				"fieldNumber": "Colonna {{number}}",
+				"dropHint": "Trascina qui un file CSV o fai clic per sceglierlo",
+				"changeFile": "Scegli un altro file",
 				"note": "L'importazione è tutto o niente e viene salvata come nuova versione. Il file più grande è il limite di dimensione delle richieste del gateway.",
 				"importing": "Importazione in corso...",
 				"submit": "Importa",
@@ -2263,6 +2266,9 @@
 				"after": "Dopo",
 				"noRowChanges": "Nessuna riga differisce tra queste due versioni.",
 				"moreChanges": "Sono mostrate solo le prime modifiche.",
+				"current": "Attuale",
+				"rowNumber": "Riga {{number}}",
+				"field": "Campo",
 				"kinds": {
 					"added": "Aggiunta",
 					"removed": "Rimossa",
@@ -2301,6 +2307,9 @@
 				"deleted": "Split eliminato. Le sue righe restano nel dataset.",
 				"addRows": "Aggiungi allo split",
 				"removeRows": "Rimuovi dallo split",
+				"searchPlaceholder": "Cerca o crea una suddivisione",
+				"createNamed": "Crea \"{{name}}\"",
+				"typeToCreate": "Digita un nome per creare una suddivisione.",
 				"rowsAdded": "Righe aggiunte a {{name}}",
 				"rowsRemoved": "Righe rimosse da {{name}}"
 			},

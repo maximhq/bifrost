@@ -2224,7 +2224,8 @@
 				"addRow": "新增列",
 				"editFailed": "儲存格未儲存",
 				"searchPlaceholder": "搜尋列",
-				"selected": "已選取的列：{{count}}",
+				"selected": "已選取 {{count}} 列",
+				"selected_other": "已選取 {{count}} 列",
 				"deleteRows": "刪除列",
 				"rowsDeleted": "已刪除的列：{{count}}",
 				"notLoaded": "部分列無法載入，因此未做任何變更"
@@ -2242,6 +2243,8 @@
 				"newColumn": "新欄：{{name}}",
 				"skip": "不匯入",
 				"fieldNumber": "第 {{number}} 欄",
+				"dropHint": "將 CSV 檔案拖放到此處，或點擊選擇",
+				"changeFile": "選擇其他檔案",
 				"note": "匯入不是全部成功就是完全不生效，並儲存為新版本。檔案大小上限為閘道的請求大小限制。",
 				"importing": "正在匯入...",
 				"submit": "匯入",
@@ -2287,6 +2290,9 @@
 				"after": "之後",
 				"noRowChanges": "這兩個版本之間沒有不同的列。",
 				"moreChanges": "僅顯示最前面的變更。",
+				"current": "目前",
+				"rowNumber": "第 {{number}} 列",
+				"field": "欄位",
 				"kinds": {
 					"added": "新增",
 					"removed": "移除",
@@ -2325,6 +2331,9 @@
 				"deleted": "分割已刪除。其中的列仍保留在資料集中。",
 				"addRows": "加入分割",
 				"removeRows": "從分割中移除",
+				"searchPlaceholder": "搜尋或建立分割",
+				"createNamed": "建立「{{name}}」",
+				"typeToCreate": "輸入名稱即可建立分割。",
 				"rowsAdded": "已將列加入 {{name}}",
 				"rowsRemoved": "已從 {{name}} 中移除列"
 			},

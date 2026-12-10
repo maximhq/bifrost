@@ -31,15 +31,16 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { showLoadError } from "@/lib/utils/loadError";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { ChevronDown, Download, History, Plus, Save, Search, Settings2, Trash2, Upload, X } from "lucide-react";
+import { ChevronDown, Download, History, MoreHorizontal, Plus, Save, Search, Settings2, Trash2, Upload } from "lucide-react";
 import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ColumnDialog } from "./columnDialog";
 import { DatasetFormSheet } from "./datasetFormSheet";
 import { DatasetGrid, type DatasetGridColumnMenu } from "./datasetGrid";
-import { datasetExportUrl, versionLabel } from "./datasetUtils";
+import { datasetExportUrl, datasetTabCounts, inRowBatches, versionLabel } from "./datasetUtils";
 import { ImportCsvDialog } from "./importCsvDialog";
+import { SplitPicker } from "./splitPicker";
 import { VersionHistorySheet } from "./versionHistorySheet";
 
 // DatasetDetail is the right-hand side of the datasets screen: one dataset as a
@@ -83,7 +84,6 @@ export function DatasetDetail() {
 	const [search, setSearch] = useState("");
 	const debouncedSearch = useDebouncedValue(search, 300);
 	const [selectedRows, setSelectedRows] = useState<string[]>([]);
-	const [rowTotal, setRowTotal] = useState(0);
 	const [reloadKey, setReloadKey] = useState(0);
 	const [historyOpen, setHistoryOpen] = useState(false);
 	const [importOpen, setImportOpen] = useState(false);
@@ -126,6 +126,9 @@ export function DatasetDetail() {
 	);
 
 	const onSelectedRowsChange = useCallback((rowIds: string[]) => setSelectedRows(rowIds), []);
+	// The actions on the selected rows send them in batches the gateway accepts. When
+	// one batch fails the earlier ones have already gone through, so removing rows
+	// reloads the grid whether or not every batch did.
 	const onColumnsReordered = useCallback(
 		(columnIds: string[]) => void run(() => reorderColumns({ id, columnIds }).unwrap()),
 		[run, reorderColumns, id],
@@ -147,6 +150,12 @@ export function DatasetDetail() {
 
 	const columns = viewed ? viewed.columns : dataset.columns;
 	const activeSplit = dataset.splits.find((split) => split.id === urlState.split);
+	const tabCounts = datasetTabCounts(dataset, viewed);
+	const addToSplit = (split: { id: string; name: string }) =>
+		run(
+			() => inRowBatches(selectedRows, (part) => setSplitRows({ id, splitId: split.id, add: part }).unwrap()),
+			t("evals.datasets.splits.rowsAdded", { name: split.name }),
+		);
 	const moveColumn = (column: DatasetColumn, by: number) => {
 		const ids = dataset.columns.map((item) => item.id);
 		const from = ids.indexOf(column.id);
@@ -158,163 +167,181 @@ export function DatasetDetail() {
 
 	return (
 		<div className="flex h-full min-w-0 flex-col gap-3 p-4" data-testid="dataset-detail-page">
-			{/* The name, the way back to the list, the row count and the description all live in the topbar. */}
-			<PageTitle
-				breadcrumbs={[{ label: t("evals.datasets.list.title"), to: "/workspace/evals/datasets" }, { label: dataset.name }]}
-				tags={[{ label: t("evals.datasets.versions.rows", { count: rowTotal }), "data-testid": "dataset-row-count" }]}
-			>
+			{/* The name, the way back to the list and the description all live in the topbar. */}
+			<PageTitle breadcrumbs={[{ label: t("evals.datasets.list.title"), to: "/workspace/evals/datasets" }, { label: dataset.name }]}>
 				{dataset.description || undefined}
 			</PageTitle>
 
-			<div className="flex flex-wrap items-center justify-end gap-3">
-				<div className="flex flex-wrap items-center gap-2">
-					{/* What can be done with the selected rows sits with the other actions. */}
-					{selectedRows.length > 0 && !readOnly && canEdit && (
-						<>
-							<span className="text-muted-foreground text-sm" data-testid="dataset-selection-count">
-								{t("evals.datasets.grid.selected", { count: selectedRows.length })}
-							</span>
-							{dataset.splits.length > 0 && (
-								<DropdownMenu>
-									<DropdownMenuTrigger asChild>
-										<Button variant="outline" data-testid="dataset-add-to-split-btn">
-											{t("evals.datasets.splits.addRows")}
-										</Button>
-									</DropdownMenuTrigger>
-									<DropdownMenuContent>
-										{dataset.splits.map((split) => (
-											<DropdownMenuItem
-												key={split.id}
-												onClick={() =>
-													void run(
-														() => setSplitRows({ id, splitId: split.id, add: selectedRows }).unwrap(),
-														t("evals.datasets.splits.rowsAdded", { name: split.name }),
-													)
-												}
-											>
-												{split.name}
-											</DropdownMenuItem>
-										))}
-									</DropdownMenuContent>
-								</DropdownMenu>
-							)}
-							{activeSplit && (
+			{/* One row from a medium panel up: the tabs overflow into a menu and the labels give way as the
+			panel narrows. Below that the tabs take a row of their own and the controls wrap under them, so
+			Save and the actions menu stay reachable. */}
+			<div className="@container">
+				<div className="flex flex-wrap items-center justify-between gap-2 @2xl:flex-nowrap">
+					<Tabs
+						className="min-w-0 flex-1 basis-full flex-row items-center gap-1 @2xl:basis-0"
+						value={activeSplit?.id ?? ALL_ROWS_TAB}
+						onValueChange={(value) => void setUrlState({ split: value === ALL_ROWS_TAB ? null : value })}
+					>
+						<TabsList aria-label={t("evals.datasets.splits.title")} className="h-8 shrink-0 rounded-sm" reserveSiblings>
+							<TabsTrigger value={ALL_ROWS_TAB} className="flex-none rounded-sm px-3" data-testid="dataset-split-tab-all">
+								<span>
+									{t("evals.datasets.splits.all")}{" "}
+									<span className="text-muted-foreground font-normal">({tabCounts.all.toLocaleString(i18n.language)})</span>
+								</span>
+							</TabsTrigger>
+							{dataset.splits.map((split) => (
+								<TabsTrigger
+									key={split.id}
+									value={split.id}
+									className="flex-none rounded-sm px-3"
+									data-testid={`dataset-split-tab-${split.name}`}
+								>
+									<span>
+										<span className="inline-block max-w-40 truncate align-bottom" title={split.name}>
+											{split.name}
+										</span>
+										{tabCounts.split(split.id) !== undefined && (
+											<span className="text-muted-foreground font-normal">
+												{" "}
+												({tabCounts.split(split.id)?.toLocaleString(i18n.language)})
+											</span>
+										)}
+									</span>
+								</TabsTrigger>
+							))}
+						</TabsList>
+						{canEdit && (
+							<Button
+								variant="ghost"
+								size="icon"
+								className="size-8 shrink-0"
+								aria-label={t("evals.datasets.splits.new")}
+								title={t("evals.datasets.splits.new")}
+								onClick={() => setSplitName("")}
+								data-testid="dataset-new-split-btn"
+							>
+								<Plus className="h-4 w-4" />
+							</Button>
+						)}
+						{canEdit && activeSplit && (
+							<Button
+								variant="ghost"
+								className="text-destructive hover:text-destructive h-8 shrink-0"
+								aria-label={t("evals.datasets.splits.delete")}
+								title={t("evals.datasets.splits.delete")}
+								onClick={() =>
+									void run(() => deleteSplit({ id, splitId: activeSplit.id }).unwrap(), t("evals.datasets.splits.deleted")).then(
+										(ok) => ok && void setUrlState({ split: null }),
+									)
+								}
+								data-testid="dataset-delete-split-btn"
+							>
+								<Trash2 className="h-4 w-4" />
+								<span className="hidden @6xl:inline">{t("evals.datasets.splits.delete")}</span>
+							</Button>
+						)}
+					</Tabs>
+					<div className="ml-auto flex min-w-0 shrink flex-wrap items-center justify-end gap-2 @2xl:flex-nowrap">
+						<div className="relative w-36 min-w-24 shrink @4xl:w-48 @6xl:w-60">
+							<Search className="text-muted-foreground absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2" />
+							<Input
+								className="h-8 w-full pl-8"
+								value={search}
+								placeholder={t("evals.datasets.grid.searchPlaceholder")}
+								aria-label={t("evals.datasets.grid.searchPlaceholder")}
+								onChange={(event) => setSearch(event.target.value)}
+								data-testid="dataset-row-search-input"
+							/>
+						</div>
+						<DropdownMenu>
+							<DropdownMenuTrigger asChild>
+								<Button variant="outline" className="h-8 shrink-0" data-testid="dataset-version-picker">
+									{viewed ? versionLabel(viewed) : t("evals.datasets.versions.draft")}
+									{!readOnly && dataset.draft_changes > 0 && (
+										<Badge variant="secondary" title={t("evals.datasets.versions.unsaved", { count: dataset.draft_changes })}>
+											<span className="@4xl:hidden">{dataset.draft_changes}</span>
+											<span className="hidden @4xl:inline">{t("evals.datasets.versions.unsaved", { count: dataset.draft_changes })}</span>
+										</Badge>
+									)}
+									<ChevronDown className="h-4 w-4" />
+								</Button>
+							</DropdownMenuTrigger>
+							<DropdownMenuContent align="end" className="max-h-80 w-64 overflow-y-auto">
+								<DropdownMenuItem onClick={() => void setUrlState({ version: null })} data-testid="dataset-version-option-draft">
+									{t("evals.datasets.versions.draft")}
+								</DropdownMenuItem>
+								{versions.map((item) => (
+									<DropdownMenuItem
+										key={item.number}
+										onClick={() => void setUrlState({ version: item.number })}
+										data-testid={`dataset-version-option-${item.number}`}
+									>
+										{versionLabel(item)}
+									</DropdownMenuItem>
+								))}
+								<DropdownMenuSeparator />
+								<DropdownMenuItem onClick={() => setHistoryOpen(true)}>{t("evals.datasets.versions.seeAll")}</DropdownMenuItem>
+							</DropdownMenuContent>
+						</DropdownMenu>
+						{/* Stays while a saved version is shown, so the toolbar does not move. */}
+						{canEdit && (
+							<Button
+								className="h-8 shrink-0"
+								aria-label={t("evals.datasets.versions.save")}
+								title={t("evals.datasets.versions.save")}
+								disabled={readOnly || saving || dataset.draft_changes === 0}
+								onClick={() => void run(() => saveVersion({ id }).unwrap(), t("evals.datasets.versions.saved"))}
+								data-testid="dataset-save-version-btn"
+							>
+								<Save className="h-4 w-4" />
+								<span className="hidden @3xl:inline">{t("evals.datasets.versions.save")}</span>
+							</Button>
+						)}
+						<DropdownMenu>
+							<DropdownMenuTrigger asChild>
 								<Button
 									variant="outline"
-									onClick={() =>
-										void run(
-											() => setSplitRows({ id, splitId: activeSplit.id, remove: selectedRows }).unwrap(),
-											t("evals.datasets.splits.rowsRemoved", { name: activeSplit.name }),
-										).then((ok) => ok && reloadGrid())
-									}
-									data-testid="dataset-remove-from-split-btn"
+									size="icon"
+									className="size-8 shrink-0"
+									aria-label={tCommon("actions")}
+									data-testid="dataset-actions-btn"
 								>
-									{t("evals.datasets.splits.removeRows")}
+									<MoreHorizontal className="h-4 w-4" />
 								</Button>
-							)}
-							<Button
-								variant="outline"
-								className="text-destructive"
-								onClick={() =>
-									void run(
-										() => deleteRows({ id, rowIds: selectedRows }).unwrap(),
-										t("evals.datasets.grid.rowsDeleted", { count: selectedRows.length }),
-									).then((ok) => ok && reloadGrid())
-								}
-								data-testid="dataset-delete-rows-btn"
-							>
-								<Trash2 className="h-3.5 w-3.5" />
-								{t("evals.datasets.grid.deleteRows")}
-							</Button>
-						</>
-					)}
-					<DropdownMenu>
-						<DropdownMenuTrigger asChild>
-							<Button variant="outline" data-testid="dataset-version-picker">
-								{viewed ? versionLabel(viewed) : t("evals.datasets.versions.draft")}
-								{!readOnly && dataset.draft_changes > 0 && (
-									<Badge variant="secondary">{t("evals.datasets.versions.unsaved", { count: dataset.draft_changes })}</Badge>
+							</DropdownMenuTrigger>
+							<DropdownMenuContent align="end" className="w-52">
+								{canEdit && !readOnly && (
+									<DropdownMenuItem onSelect={() => setImportOpen(true)} data-testid="dataset-import-btn">
+										<Upload className="h-4 w-4" />
+										{t("evals.datasets.import.title")}
+									</DropdownMenuItem>
 								)}
-								<ChevronDown className="h-4 w-4" />
-							</Button>
-						</DropdownMenuTrigger>
-						<DropdownMenuContent align="end" className="max-h-80 w-64 overflow-y-auto">
-							<DropdownMenuItem onClick={() => void setUrlState({ version: null })} data-testid="dataset-version-option-draft">
-								{t("evals.datasets.versions.draft")}
-							</DropdownMenuItem>
-							{versions.map((item) => (
-								<DropdownMenuItem
-									key={item.number}
-									onClick={() => void setUrlState({ version: item.number })}
-									data-testid={`dataset-version-option-${item.number}`}
-								>
-									{versionLabel(item)}
+								{(["csv", "jsonl"] as const).map((format) => (
+									<DropdownMenuItem key={format} asChild>
+										<a
+											href={datasetExportUrl(id, format, version || undefined, urlState.split || undefined)}
+											download
+											data-testid={`dataset-export-${format}`}
+										>
+											<Download className="h-4 w-4" />
+											{t(`evals.datasets.export.${format}`)}
+										</a>
+									</DropdownMenuItem>
+								))}
+								<DropdownMenuSeparator />
+								<DropdownMenuItem onSelect={() => setHistoryOpen(true)} data-testid="dataset-history-btn">
+									<History className="h-4 w-4" />
+									{t("evals.datasets.versions.history")}
 								</DropdownMenuItem>
-							))}
-							<DropdownMenuSeparator />
-							<DropdownMenuItem onClick={() => setHistoryOpen(true)}>{t("evals.datasets.versions.seeAll")}</DropdownMenuItem>
-						</DropdownMenuContent>
-					</DropdownMenu>
-					{canEdit && !readOnly && (
-						<Button
-							disabled={saving || dataset.draft_changes === 0}
-							onClick={() => void run(() => saveVersion({ id }).unwrap(), t("evals.datasets.versions.saved"))}
-							data-testid="dataset-save-version-btn"
-						>
-							<Save className="h-4 w-4" />
-							{t("evals.datasets.versions.save")}
-						</Button>
-					)}
-					<Button variant="outline" onClick={() => setHistoryOpen(true)} data-testid="dataset-history-btn">
-						<History className="h-4 w-4" />
-						{t("evals.datasets.versions.history")}
-					</Button>
-					{canEdit && !readOnly && (
-						<Button variant="outline" onClick={() => setImportOpen(true)} data-testid="dataset-import-btn">
-							<Upload className="h-4 w-4" />
-							{t("evals.datasets.import.title")}
-						</Button>
-					)}
-					<DropdownMenu>
-						<DropdownMenuTrigger asChild>
-							<Button variant="outline" data-testid="dataset-export-btn">
-								<Download className="h-4 w-4" />
-								{t("evals.datasets.export.title")}
-							</Button>
-						</DropdownMenuTrigger>
-						<DropdownMenuContent align="end">
-							<DropdownMenuItem asChild>
-								<a
-									href={datasetExportUrl(id, "csv", version || undefined, urlState.split || undefined)}
-									download
-									data-testid="dataset-export-csv"
-								>
-									{t("evals.datasets.export.csv")}
-								</a>
-							</DropdownMenuItem>
-							<DropdownMenuItem asChild>
-								<a
-									href={datasetExportUrl(id, "jsonl", version || undefined, urlState.split || undefined)}
-									download
-									data-testid="dataset-export-jsonl"
-								>
-									{t("evals.datasets.export.jsonl")}
-								</a>
-							</DropdownMenuItem>
-						</DropdownMenuContent>
-					</DropdownMenu>
-					{canEdit && (
-						<Button
-							variant="outline"
-							size="icon"
-							className="size-7.5"
-							aria-label={t("evals.datasets.form.editTitle")}
-							onClick={() => setSettingsOpen(true)}
-							data-testid="dataset-settings-btn"
-						>
-							<Settings2 className="h-4 w-4" />
-						</Button>
-					)}
+								{canEdit && (
+									<DropdownMenuItem onSelect={() => setSettingsOpen(true)} data-testid="dataset-settings-btn">
+										<Settings2 className="h-4 w-4" />
+										{t("evals.datasets.form.editTitle")}
+									</DropdownMenuItem>
+								)}
+							</DropdownMenuContent>
+						</DropdownMenu>
+					</div>
 				</div>
 			</div>
 
@@ -329,70 +356,6 @@ export function DatasetDetail() {
 					</Button>
 				</div>
 			)}
-
-			<div className="flex flex-wrap items-center justify-between gap-2">
-				<div className="flex min-w-0 flex-wrap items-center gap-2">
-					{/* The tabs are only the row sets. Making or deleting a split is an action, so it sits beside them. */}
-					<Tabs
-						value={activeSplit?.id ?? ALL_ROWS_TAB}
-						onValueChange={(value) => void setUrlState({ split: value === ALL_ROWS_TAB ? null : value })}
-					>
-						<TabsList aria-label={t("evals.datasets.splits.title")} className="h-8 rounded-sm">
-							<TabsTrigger value={ALL_ROWS_TAB} className="flex-none gap-1.5 rounded-sm px-3" data-testid="dataset-split-tab-all">
-								{t("evals.datasets.splits.all")}
-								<span className="text-muted-foreground font-mono text-xs font-normal">
-									{dataset.row_count.toLocaleString(i18n.language)}
-								</span>
-							</TabsTrigger>
-							{dataset.splits.map((split) => (
-								<TabsTrigger
-									key={split.id}
-									value={split.id}
-									className="flex-none gap-1.5 rounded-sm px-3"
-									data-testid={`dataset-split-tab-${split.name}`}
-								>
-									{split.name}
-									<span className="text-muted-foreground font-mono text-xs font-normal">
-										{split.row_count.toLocaleString(i18n.language)}
-									</span>
-								</TabsTrigger>
-							))}
-						</TabsList>
-					</Tabs>
-					{canEdit && (
-						<Button variant="outline" className="h-8" onClick={() => setSplitName("")} data-testid="dataset-new-split-btn">
-							<Plus className="h-4 w-4" />
-							{t("evals.datasets.splits.new")}
-						</Button>
-					)}
-					{canEdit && activeSplit && (
-						<Button
-							variant="outline"
-							className="text-destructive hover:text-destructive h-8"
-							onClick={() =>
-								void run(() => deleteSplit({ id, splitId: activeSplit.id }).unwrap(), t("evals.datasets.splits.deleted")).then(
-									(ok) => ok && void setUrlState({ split: null }),
-								)
-							}
-							data-testid="dataset-delete-split-btn"
-						>
-							<Trash2 className="h-4 w-4" />
-							{t("evals.datasets.splits.delete")}
-						</Button>
-					)}
-				</div>
-				<div className="relative">
-					<Search className="text-muted-foreground absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2" />
-					<Input
-						className="h-8 w-60 pl-8"
-						value={search}
-						placeholder={t("evals.datasets.grid.searchPlaceholder")}
-						aria-label={t("evals.datasets.grid.searchPlaceholder")}
-						onChange={(event) => setSearch(event.target.value)}
-						data-testid="dataset-row-search-input"
-					/>
-				</div>
-			</div>
 
 			<div className="bg-card relative min-h-0 grow overflow-hidden rounded-sm border">
 				{columns.length === 0 ? (
@@ -421,11 +384,65 @@ export function DatasetDetail() {
 						reloadKey={reloadKey}
 						canEdit={canEdit}
 						onSelectedRowsChange={onSelectedRowsChange}
-						onTotalChange={setRowTotal}
 						onAddColumn={() => setColumnDialog({})}
 						onColumnMenu={setColumnMenu}
 						onColumnsReordered={onColumnsReordered}
 					/>
+				)}
+				{selectedRows.length > 0 && !readOnly && canEdit && (
+					<div
+						className="bg-popover absolute bottom-3 left-1/2 z-10 flex w-max max-w-[calc(100%-1.5rem)] min-w-[min(30rem,calc(100%-1.5rem))] -translate-x-1/2 flex-wrap items-center justify-between gap-3 rounded-sm border px-3 py-2"
+						data-testid="dataset-selection-bar"
+					>
+						<span className="text-foreground text-sm font-medium" data-testid="dataset-selection-count">
+							{t("evals.datasets.grid.selected", { count: selectedRows.length })}
+						</span>
+						<div className="flex flex-wrap items-center gap-2">
+							<SplitPicker
+								splits={dataset.splits}
+								onPick={(split) => void addToSplit(split)}
+								onCreate={(name) =>
+									void run(
+										async () => {
+											const created = await createSplit({ id, name }).unwrap();
+											await inRowBatches(selectedRows, (part) => setSplitRows({ id, splitId: created.split.id, add: part }).unwrap());
+										},
+										t("evals.datasets.splits.rowsAdded", { name }),
+									)
+								}
+							/>
+							{activeSplit && (
+								<Button
+									variant="outline"
+									size="sm"
+									onClick={() =>
+										void run(
+											() => inRowBatches(selectedRows, (part) => setSplitRows({ id, splitId: activeSplit.id, remove: part }).unwrap()),
+											t("evals.datasets.splits.rowsRemoved", { name: activeSplit.name }),
+										).then(reloadGrid)
+									}
+									data-testid="dataset-remove-from-split-btn"
+								>
+									{t("evals.datasets.splits.removeRows")}
+								</Button>
+							)}
+							<Button
+								variant="outline"
+								size="sm"
+								className="text-destructive"
+								onClick={() =>
+									void run(
+										() => inRowBatches(selectedRows, (part) => deleteRows({ id, rowIds: part }).unwrap()),
+										t("evals.datasets.grid.rowsDeleted", { count: selectedRows.length }),
+									).then(reloadGrid)
+								}
+								data-testid="dataset-delete-rows-btn"
+							>
+								<Trash2 className="h-3.5 w-3.5" />
+								{t("evals.datasets.grid.deleteRows")}
+							</Button>
+						</div>
+					</div>
 				)}
 			</div>
 
@@ -505,7 +522,6 @@ export function DatasetDetail() {
 					/>
 					<DialogFooter>
 						<Button variant="outline" onClick={() => setSplitName(null)}>
-							<X className="h-4 w-4" />
 							{tCommon("cancel")}
 						</Button>
 						<Button

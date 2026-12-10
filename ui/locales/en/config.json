@@ -2200,7 +2200,8 @@
 				"addRow": "Add row",
 				"editFailed": "The cell was not saved",
 				"searchPlaceholder": "Search rows",
-				"selected": "Rows selected: {{count}}",
+				"selected": "{{count}} row selected",
+				"selected_other": "{{count}} rows selected",
 				"deleteRows": "Delete rows",
 				"rowsDeleted": "Rows deleted: {{count}}",
 				"notLoaded": "Some rows could not be loaded, so nothing was changed"
@@ -2218,6 +2219,8 @@
 				"newColumn": "New column: {{name}}",
 				"skip": "Do not import",
 				"fieldNumber": "Column {{number}}",
+				"dropHint": "Drop a CSV file here, or click to choose one",
+				"changeFile": "Choose another file",
 				"note": "The import is all or nothing, and it is saved as a new version. The largest file is the gateway's request size limit.",
 				"importing": "Importing...",
 				"submit": "Import",
@@ -2263,6 +2266,9 @@
 				"after": "After",
 				"noRowChanges": "No rows differ between these two versions.",
 				"moreChanges": "Only the first changes are shown.",
+				"current": "Current",
+				"rowNumber": "Row {{number}}",
+				"field": "Field",
 				"kinds": {
 					"added": "Added",
 					"removed": "Removed",
@@ -2301,6 +2307,9 @@
 				"deleted": "Split deleted. Its rows stay in the dataset.",
 				"addRows": "Add to split",
 				"removeRows": "Remove from split",
+				"searchPlaceholder": "Search or create a split",
+				"createNamed": "Create \"{{name}}\"",
+				"typeToCreate": "Type a name to create a split.",
 				"rowsAdded": "Rows added to {{name}}",
 				"rowsRemoved": "Rows removed from {{name}}"
 			},

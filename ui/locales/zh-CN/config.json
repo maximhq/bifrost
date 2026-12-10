@@ -2195,7 +2195,8 @@
 				"addRow": "添加行",
 				"editFailed": "单元格未保存",
 				"searchPlaceholder": "搜索行",
-				"selected": "已选择的行：{{count}}",
+				"selected": "已选择 {{count}} 行",
+				"selected_other": "已选择 {{count}} 行",
 				"deleteRows": "删除行",
 				"rowsDeleted": "已删除的行：{{count}}",
 				"notLoaded": "部分行无法加载，因此未做任何更改"
@@ -2213,6 +2214,8 @@
 				"newColumn": "新列：{{name}}",
 				"skip": "不导入",
 				"fieldNumber": "第 {{number}} 列",
+				"dropHint": "将 CSV 文件拖到此处，或点击选择",
+				"changeFile": "选择其他文件",
 				"note": "导入要么全部成功，要么完全不生效，并保存为新版本。文件大小上限为网关的请求大小限制。",
 				"importing": "正在导入...",
 				"submit": "导入",
@@ -2258,6 +2261,9 @@
 				"after": "之后",
 				"noRowChanges": "这两个版本之间没有不同的行。",
 				"moreChanges": "仅显示最前面的更改。",
+				"current": "当前",
+				"rowNumber": "第 {{number}} 行",
+				"field": "字段",
 				"kinds": {
 					"added": "新增",
 					"removed": "移除",
@@ -2296,6 +2302,9 @@
 				"deleted": "拆分已删除。其中的行仍保留在数据集中。",
 				"addRows": "添加到拆分",
 				"removeRows": "从拆分中移除",
+				"searchPlaceholder": "搜索或创建拆分",
+				"createNamed": "创建“{{name}}”",
+				"typeToCreate": "输入名称即可创建拆分。",
 				"rowsAdded": "已将行添加到 {{name}}",
 				"rowsRemoved": "已从 {{name}} 中移除行"
 			},

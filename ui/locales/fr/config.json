@@ -2229,7 +2229,8 @@
 				"addRow": "Ajouter une ligne",
 				"editFailed": "La cellule n'a pas été enregistrée",
 				"searchPlaceholder": "Rechercher des lignes",
-				"selected": "Lignes sélectionnées : {{count}}",
+				"selected": "{{count}} ligne sélectionnée",
+				"selected_other": "{{count}} lignes sélectionnées",
 				"deleteRows": "Supprimer les lignes",
 				"rowsDeleted": "Lignes supprimées : {{count}}",
 				"notLoaded": "Certaines lignes n'ont pas pu être chargées, donc rien n'a été modifié"
@@ -2247,6 +2248,8 @@
 				"newColumn": "Nouvelle colonne : {{name}}",
 				"skip": "Ne pas importer",
 				"fieldNumber": "Colonne {{number}}",
+				"dropHint": "Déposez un fichier CSV ici ou cliquez pour en choisir un",
+				"changeFile": "Choisir un autre fichier",
 				"note": "L'import est tout ou rien, et il est enregistré comme une nouvelle version. La taille maximale du fichier est la limite de taille de requête de la passerelle.",
 				"importing": "Import en cours...",
 				"submit": "Importer",
@@ -2292,6 +2295,9 @@
 				"after": "Après",
 				"noRowChanges": "Aucune ligne ne diffère entre ces deux versions.",
 				"moreChanges": "Seules les premières modifications sont affichées.",
+				"current": "Actuelle",
+				"rowNumber": "Ligne {{number}}",
+				"field": "Champ",
 				"kinds": {
 					"added": "Ajoutée",
 					"removed": "Supprimée",
@@ -2330,6 +2336,9 @@
 				"deleted": "Split supprimé. Ses lignes restent dans le jeu de données.",
 				"addRows": "Ajouter au split",
 				"removeRows": "Retirer du split",
+				"searchPlaceholder": "Rechercher ou créer un split",
+				"createNamed": "Créer « {{name}} »",
+				"typeToCreate": "Saisissez un nom pour créer un split.",
 				"rowsAdded": "Lignes ajoutées à {{name}}",
 				"rowsRemoved": "Lignes retirées de {{name}}"
 			},
