@@ -9,7 +9,6 @@ import (
 	"context"
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -22,56 +21,6 @@ const (
 	// in prose are left alone. See instructionTagPattern.
 	instructionTagPrefix = "mcp_server"
 )
-
-// GetServerInstructions returns the initialize `instructions` of every MCP client this
-// request may see, labeled with the client they came from and ordered deterministically.
-//
-// Visibility is not decided here: it rides entirely on GetToolPerClient, which already
-// applies the disabled check, the caller's include-clients/include-tools lists, and the
-// client's own ToolsToExecute allow-list. A client contributing no visible tool is a client
-// this caller cannot reach at all, so its instructions are withheld too — this is what keeps
-// a narrowed caller (x-bf-mcp-include-clients, or a /mcp/<slug> Virtual MCP) from reading
-// the guidance of a server it was never granted.
-//
-// Code mode clients are excluded: their tools are never sent, so their guidance rides in the
-// stub instead. See InstructionsCommentBlock.
-func (m *MCPManager) GetServerInstructions(ctx context.Context) []schemas.MCPServerInstructions {
-	visible := m.GetToolPerClient(ctx)
-
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	instructionsByName := make(map[string]string, len(m.clientMap))
-	maxLengthByName := make(map[string]int, len(m.clientMap))
-	for _, client := range m.clientMap {
-		if client.ExecutionConfig.IsCodeModeClient {
-			continue
-		}
-		if client.ServerInstructions != "" {
-			instructionsByName[client.ExecutionConfig.Name] = client.ServerInstructions
-			maxLengthByName[client.ExecutionConfig.Name] = client.ExecutionConfig.MaxInstructionsLength
-		}
-	}
-
-	names := make([]string, 0, len(visible))
-	for clientName, tools := range visible {
-		if len(tools) == 0 || instructionsByName[clientName] == "" {
-			continue
-		}
-		names = append(names, clientName)
-	}
-	slices.Sort(names)
-
-	result := make([]schemas.MCPServerInstructions, 0, len(names))
-	for _, name := range names {
-		result = append(result, schemas.MCPServerInstructions{
-			ClientName:   name,
-			Instructions: instructionsByName[name],
-			MaxLength:    maxLengthByName[name],
-		})
-	}
-	return result
-}
 
 // InstructionCaps bounds forwarded instructions in bytes. A zero field takes the built-in
 // default, so callers that do not care can pass the zero value.
@@ -122,19 +71,24 @@ func AggregateServerInstructions(parts []schemas.MCPServerInstructions, caps Ins
 		if part.MaxLength > 0 {
 			limit = part.MaxLength
 		}
-		if avail := remaining - separator - blockOverhead(part.ClientName, len(body)); avail < limit {
+		// Keep room for the notice that names the servers after this one should they not fit, so
+		// the notice stays inside the total instead of pushing the aggregate past it.
+		reserve := 0
+		if rest := len(parts) - i - 1; rest > 0 {
+			reserve = len(omittedServersNotice(rest))
+		}
+		if avail := remaining - separator - reserve - blockOverhead(part.ClientName, len(body)); avail < limit {
 			limit = avail
 		}
-		if limit <= 0 {
-			b.WriteString(fmt.Sprintf("\n[%d more server(s) omitted: instruction size limit reached]", len(parts)-i))
-			break
-		}
-		text, omitted := truncateInstructions(body, limit)
+		text, omitted := truncateInstructions(body, max(limit, 0))
 		block := instructionBlock(part.ClientName, text, omitted)
-		if separator+len(block) > remaining {
-			// Out of budget: name what was dropped rather than trailing off silently,
-			// so a truncated aggregate never reads like a complete one.
-			b.WriteString(fmt.Sprintf("\n[%d more server(s) omitted: instruction size limit reached]", len(parts)-i))
+		if limit <= 0 || separator+len(block)+reserve > remaining {
+			// Out of budget: name what was dropped rather than trailing off silently, so a
+			// truncated aggregate never reads like a complete one. The previous block reserved
+			// room for this notice; only a budget too small for the first block leaves none.
+			if notice := omittedServersNotice(len(parts) - i); len(notice) <= remaining {
+				b.WriteString(notice)
+			}
 			break
 		}
 		if separator > 0 {
@@ -145,6 +99,11 @@ func AggregateServerInstructions(parts []schemas.MCPServerInstructions, caps Ins
 		written++
 	}
 	return b.String()
+}
+
+// omittedServersNotice names how many servers the total cap left out.
+func omittedServersNotice(count int) string {
+	return fmt.Sprintf("\n[%d more server(s) omitted: instruction size limit reached]", count)
 }
 
 // instructionBlock wraps one upstream's text in its tagged block. The client name is attribute
@@ -246,8 +205,27 @@ func (m *MCPManager) InstructionCaps() InstructionCaps {
 	return m.toolsManager.instructionCaps()
 }
 
-// GetAggregatedServerInstructions renders the instructions of every client visible to ctx
-// into a single labeled, size-bounded block. See GetServerInstructions for the scoping rule.
+// GetAggregatedServerInstructions renders the initialize `instructions` of every MCP client
+// visible to ctx into a single labeled, size-bounded block: the Instructions of the caller's
+// CallerDiscovery, ordered by client name.
+//
+// The scoping rule, which CallerDiscovery applies: visibility is not decided for instructions on
+// their own, it rides entirely on the client's visible tools, which already apply the
+// disabled check, the caller's include-clients/include-tools lists, and the client's own
+// ToolsToExecute allow-list. A client contributing no visible tool is a client this caller
+// cannot reach at all, so its instructions are withheld too — this is what keeps a narrowed
+// caller (x-bf-mcp-include-clients, or a /mcp/<slug> Virtual MCP) from reading the guidance
+// of a server it was never granted. The text is read from the caller's discovery for each
+// client, in the same read as its tools, so a client with per_user_discovery on serves each
+// caller its own instructions with no extra wiring. Code mode clients are excluded: their
+// tools are never sent, so their guidance rides in the stub instead (see
+// InstructionsCommentBlock); they are only named, on one line after the blocks (see
+// codeModePointer), so the reader knows to look for them.
 func (m *MCPManager) GetAggregatedServerInstructions(ctx context.Context) string {
-	return AggregateServerInstructions(m.GetServerInstructions(ctx), m.toolsManager.instructionCaps())
+	discovery := m.resolveCallerDiscovery(ctx, false, true)
+	var codeModeClients []string
+	if m.toolsManager.GetCodeMode() != nil {
+		codeModeClients = discovery.CodeModeClients
+	}
+	return aggregateWithCodeModePointer(discovery.Instructions, m.toolsManager.instructionCaps(), codeModeClients)
 }

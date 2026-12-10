@@ -1,6 +1,7 @@
 package schemas
 
 import (
+	"errors"
 	"slices"
 	"time"
 )
@@ -99,7 +100,6 @@ func (a *UpstreamAuth) Redacted() *UpstreamAuth {
 type AgentRegistration struct {
 	Name                                   string        `json:"name"`
 	AgentCardURL                           string        `json:"agent_card_url"`
-	Tenant                                 string        `json:"tenant,omitempty"`
 	Enabled                                bool          `json:"enabled"`
 	AllowByDefault                         bool          `json:"allow_by_default"`
 	ForwardAcceptedCredential              bool          `json:"forward_accepted_credential"`
@@ -107,7 +107,6 @@ type AgentRegistration struct {
 	DiscoveryAuth                          *UpstreamAuth `json:"discovery_auth,omitempty"`
 	RuntimeAuth                            *UpstreamAuth `json:"runtime_auth,omitempty"`
 	CredentialOrigins                      []string      `json:"credential_origins,omitempty"`
-	ExtensionURIs                          []string      `json:"extension_uris,omitempty"`
 	VirtualKeyIDs                          []string      `json:"virtual_key_ids,omitempty"`
 	// RequirePublicTarget is server-owned and keeps auth-bypassed registrations public-only.
 	RequirePublicTarget bool `json:"require_public_target,omitempty"`
@@ -124,7 +123,6 @@ type AgentRegistration struct {
 type AgentRegistrationView struct {
 	Name                                   string        `json:"name"`
 	AgentCardURL                           string        `json:"agent_card_url"`
-	Tenant                                 string        `json:"tenant,omitempty"`
 	Enabled                                bool          `json:"enabled"`
 	AllowByDefault                         bool          `json:"allow_by_default"`
 	ForwardAcceptedCredential              bool          `json:"forward_accepted_credential"`
@@ -132,7 +130,6 @@ type AgentRegistrationView struct {
 	DiscoveryAuth                          *UpstreamAuth `json:"discovery_auth,omitempty"`
 	RuntimeAuth                            *UpstreamAuth `json:"runtime_auth,omitempty"`
 	CredentialOrigins                      []string      `json:"credential_origins,omitempty"`
-	ExtensionURIs                          []string      `json:"extension_uris,omitempty"`
 	VirtualKeyIDs                          []string      `json:"virtual_key_ids,omitempty"`
 	CreatedAt                              time.Time     `json:"created_at"`
 	UpdatedAt                              time.Time     `json:"updated_at"`
@@ -145,7 +142,6 @@ func (r AgentRegistration) Redacted() AgentRegistrationView {
 	return AgentRegistrationView{
 		Name:                                   r.Name,
 		AgentCardURL:                           r.AgentCardURL,
-		Tenant:                                 r.Tenant,
 		Enabled:                                r.Enabled,
 		AllowByDefault:                         r.AllowByDefault,
 		ForwardAcceptedCredential:              r.ForwardAcceptedCredential,
@@ -153,7 +149,6 @@ func (r AgentRegistration) Redacted() AgentRegistrationView {
 		DiscoveryAuth:                          r.DiscoveryAuth.Redacted(),
 		RuntimeAuth:                            r.RuntimeAuth.Redacted(),
 		CredentialOrigins:                      slices.Clone(r.CredentialOrigins),
-		ExtensionURIs:                          slices.Clone(r.ExtensionURIs),
 		VirtualKeyIDs:                          slices.Clone(r.VirtualKeyIDs),
 		CreatedAt:                              r.CreatedAt,
 		UpdatedAt:                              r.UpdatedAt,
@@ -184,10 +179,22 @@ type AgentPushConfig struct {
 	AuthCredentials *SecretVar `json:"auth_credentials,omitempty"`
 	// IngressTokenHash is the SHA-256 hex digest of the gateway-minted token the
 	// upstream agent presents when pushing to Bifrost.
-	IngressTokenHash string    `json:"-"`
+	IngressTokenHash string `json:"-"`
+	// SecretsSuspended, when set, says why this registration's stored callback
+	// secrets cannot be delivered (a gateway reference an earlier release
+	// stored, or ciphertext the current key cannot open). Token and
+	// AuthCredentials are then nil and the push relay dead-letters instead of
+	// sending. It never carries a secret.
+	SecretsSuspended string    `json:"-"`
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
 }
+
+// ErrAgentPushSecretsNeedEncryptionKey is returned when a push registration
+// carries a callback token or credentials that this deployment stores only
+// encrypted (vault writes are configured) and no encryption key is set. A
+// registration without callback secrets is still accepted.
+var ErrAgentPushSecretsNeedEncryptionKey = errors.New("push callback token and credentials must be stored encrypted on this deployment, but no encryption key is configured: configure the encryption key, or register the push callback without a token and credentials")
 
 type AgentPushConfigView struct {
 	AgentName string    `json:"agent_name"`

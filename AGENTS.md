@@ -120,7 +120,7 @@ bifrost/
 │   └── (architecture|features|providers|mcp|plugins|enterprise|...)
 │
 ├── .claude/skills/                # Claude Code skill definitions (4 skills)
-├── go.work                        # Go workspace — requires Go 1.27.0
+├── go.work                        # Go workspace — requires Go 1.27.4
 ├── Makefile                       # Build, test, dev commands (1300+ lines)
 └── terraform/                     # Infrastructure as Code
 ```
@@ -142,7 +142,7 @@ go.work
 **Rules:**
 - Run `go mod tidy` in the **specific module directory**, not the root
 - Cross-module imports resolve via workspace locally, but need explicit `require` in `go.mod` for releases
-- The workspace requires **Go 1.27.0** (`go.work` directive)
+- The workspace requires **Go 1.27.4** (`go.work` directive)
 
 ---
 
@@ -219,6 +219,55 @@ Client HTTP Request
 - **Object pooling everywhere**: `sync.Pool` wrappers reduce GC pressure. Pools exist for: channel messages, response channels, error channels, stream channels, plugin pipelines, MCP requests, HTTP request/response objects, scanner buffers.
 - **Plugin pipeline symmetry**: Pre-hooks execute in registration order, post-hooks in **reverse** order (LIFO). For every pre-hook executed, the corresponding post-hook is guaranteed to run.
 - **Streaming**: SSE chunks flow through `chan chan *schemas.BifrostStreamChunk`. Accumulated into full response for post-hooks via `framework/streaming/accumulator.go`.
+- **Data lives in the live store**: every piece of data a process keeps (configuration, runtime state, caches) goes in `framework/livestore`. Components keep only handles (connections, goroutines, locks, compiled programs), per-request buffers and in-flight working state: state for one request, stream or run, keyed by its ID and removed on every path that ends it (stream accumulators, pending log entries, traces being built), listed under `inflight` in `tests/rawmaps/allowlist.txt`. Anything that outlives the request belongs in the store. Pick the structure by what a miss means:
+  - **Collection**: every row of one config-database kind, loaded at boot and refreshed after every write. A miss means the row does not exist.
+  - **Cache**: only the values someone asked for, fetched by a loader on a miss from wherever they live (the config store included) and dropped by expiry or eviction. A miss means "go fetch".
+  - **Table**: what the process itself writes, with no loader. A miss means nothing was written yet. State tables keyed by an entity ID and tables with a generation are tables.
+  - **Where each lives**: `Store.Collections` holds config-store collections only, with no methods that merge records or hide state; `Store.Views` holds the tables derived from them that several packages read, rebuilt by a subscriber once per publish; a table only one component uses stays with that component. Follow `.claude/skills/live-store/SKILL.md` when adding or changing anything the live store holds.
+  - **Settings are live-store records**: each settings kind stored as one value (client settings with the MCP settings among their columns, framework, global proxy, auth, the complexity analyzer) is a singleton in `Store.Singletons`: a collection holding one record under `livestore.SettingsID`, the config store's own value type, loaded by `LoadAll` (or `LoadRecords` without a config store), never written by its loader and read with `Get`, without a lock. Code that holds a `lib.Config` reads it through its accessor (`ClientSettings`, `FrameworkSettings`, `GlobalProxyConfig`, `AuthSettings`, `ComplexitySettings`), which returns the settings boot is assembling until the store has loaded and the package default when there is no record; boot code that runs before the load never reads the singleton itself; never add a plain settings field to `lib.Config`, and never change the value an accessor returns. A write saves the rows and refreshes the record (`lib.Config.RefreshClientSettings` and the rest); a component that holds a copy is updated from the record, and a plugin, framework package or handler that follows a setting takes the live store and reads the singleton on each use (`live.Singletons.ClientSettings.Get()`), never a reader function, a pointer into settings or a config store read. `Get` returns nil when nothing is stored, and everything that reads a singleton checks for nil: a plugin, handler or other component once, when it is built, returning an error (`livestore.ErrNoClientSettings` for the client settings), so its reads need no check; one built before the store loads, or that runs without the setting, on each read.
+  - **Settings writes follow rule 2 below**: the handler saves the rows, then calls its manager's reload (`ReloadClientConfigFromConfigStore`, `UpdateSyncConfig`, `ReloadProxyConfig`, `ReloadAuthConfig`, `ReloadComplexityAnalyzerConfig`), which re-reads the record through `lib.RefreshLiveStore` (`lib.Config.RefreshClientSettings` and the rest) and only then applies what follows it (the header matcher, the HTTP client factories, the auth middleware, the routing and compat plugins, the tool manager, the refreshers) from the record, never from the request. Nothing applies a setting to the runtime before its row commits. A failed re-read keeps the previous record and runtime, and the route answers `handlers.SendReloadFailure`. The model catalog download a framework settings save starts is not a step of the save: its failure is logged, and the next sync retries it. A peer runs the same reload with the same retries (`lib.RefreshRetry()`). Every setting follows this, the security ones too. A step of the save that writes the database (the restart-required flag, the session flush after an auth change) runs whatever the reload returned. The client and framework settings rows are written at boot and never deleted, so a missing one is a failed read that keeps the record.
+  - **Records hold only what their loader fills**: a live-store record type has only the fields its loader fills, and its godoc says what that is; it never reuses a wide table type with fields nobody sets. A snapshot of what a store holds hands out the records themselves (`GovernanceSnapshot`'s keys, teams, customers and model configs), never table-typed views that fill some columns; its budgets and rate limits are the one exception, each a copy of its row's columns with the live usage the governance store keeps, since a limit record's usage columns only seed that store; an adapter answers the one value its reader needs (`VirtualKeyID`), not a row with only that column set; a caller that needs the record's type reads the row and converts it with the loader's converter (`configstore.MCPClientConfigFromTable`), never a store getter that builds it by hand. A reader that needs a row's columns reads the row. `TestRecordsHoldOnlyWhatTheirLoaderFills` and `TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills` (`framework/livestore/registry`) cover every collection kind between them and fail on a field of a record that its loader never fills, the fields of a table row it embeds included, unless that kind's `requireLoaderFillsEveryField` call lists the field with the reason its loader leaves it empty. For a new record kind, write fixture rows that set every column its record is read from to a value other than zero (the check counts a zero field, an empty slice or map included, as not filled), read them through the kind's loader in the test, pass the records to `requireLoaderFillsEveryField` with each field the loader leaves empty or zero and its reason, and make a second call over the values of any field holding a struct declared outside the registry (as the MCP client's config and a provider key's key are), since the check descends only into registry structs and embedded ones.
+  - **Discovered MCP data travels as `schemas.MCPDiscovery`**: what discovering an MCP client found (its tools, instructions, resources, resource templates and prompts) is never a field of `schemas.MCPClientConfig` or of a live-store record. A create stores it with `CreateMCPClientConfig(ctx, config, discovery)` (nil stores none), a refresh with `UpdateMCPClientDiscovery`, a row becomes one through `configstore.MCPDiscoveryFromTable`, and the runtime gets it from the discovery store (filled from the rows before a client is added, or `SetClientDiscovery`). The `discovered_*` columns stay on `TableMCPClient`.
+  - **Listings served from memory** (`from_memory=true`) match the database listing or refuse: they show the database's rows with live usage, or answer 500 when there is no config store or a row read fails, and never fall back to live-store records, which lack columns the rows carry.
+- **Adding a config.json section**: Settings read only at boot and never written by the API (server, websocket) stay fields on `lib.Config`; settings the API writes (client, framework, auth, proxy, the complexity analyzer) are live-store records, and they and everything else that becomes live-store data wait in `bootConfig` (`transports/bifrost-http/lib/livestore.go`) until `loadLiveStore`, the one place collections are filled, loads it; a table its owning component fills is the exception (step 5). Until the load the settings accessors return the `bootConfig` value, so a boot step reads settings the same way the request path does. To add a content section or a settings kind:
+  1. Add the section to `transports/config.schema.json` (the source of truth, rule 16).
+  2. Add the field to `ConfigData`.
+  3. Add a field for it to `bootConfig`, saying what fills it and whether a gateway without a config store loads it. A settings kind's loader, with a config store, writes the row boot settled on, so the record read from it holds the same value (boot defaults included).
+  4. Write its loader in three steps: parse and validate the section into that `bootConfig` field; with a config store, sync it into the database; for a collection, never write the live store.
+  5. Give it a collection and the database loader `LoadAll` uses, or, for content its owning component applies itself, a table that component fills during its own setup, in both modes. Feature flags and datasheet overrides work this way: their owners fill their tables, the feature flag store from `initFeatureFlags` and the model catalog from `loadDatasheetOverridesFromFile`.
+  6. For a collection, on a gateway without a config store, add its records to `bootConfig.records` (settings kinds through `bootConfig.settingsRecords`), or say there that it is skipped and keep the loader's early return and warning. A settings kind also gets its accessor on `lib.Config` and its singleton in `Store.Singletons`.
+  7. Extend `TestConfigJSONContentPerMode` (`lib/configcontent_test.go`), which pins what each mode loads for every kind `bootConfig` holds.
+
+  Every field config.json can set on an entry that boot compares by hash (a provider key, an MCP client, a relay, a virtual key and the other `Generate...Hash` kinds in `framework/configstore/clientconfig.go`) is written into that hash, or an edit to it in config.json reads as unchanged and is never synced. Each new field gets a case in the kind's hash test (`TestGenerateRelayHash`, `TestGenerateMCPClientHash_*`, ...), and a merge keeps the blocks both sides added to a hash function.
+
+  `TestRepositoryKeepsDataInTheLiveStore` (`tests/rawmaps`, a module of its own; run it with `cd tests/rawmaps && GOWORK=off go test -count=1 ./...`; without `-count=1` Go reports a cached pass, since it does not notice changed files outside the test module) fails on a new `sync.Map` field or package-level `sync.Map`, a map on a struct with a mutex, maps behind an atomic pointer, or a package-level map a function writes; when one genuinely cannot go in the store, add it to `tests/rawmaps/allowlist.txt` with its group and reason.
+
+- **Writes reach memory the same way for every entity**: after a database write, the live store is updated by one of three rules, whatever the entity:
+  1. **Delete**: delete the row. A missing row is `configstore.ErrNotFound`, which the route answers 404 with memory left as it is: no manager call, no audit event. After the commit the handler records the audit event, then makes one manager call carrying the deleted ID, which removes the entity's record with one `Remove` ref. The removal reads nothing for the record and cannot fail, and the live store follows the record's links in the same refresh: the records it owns, and those naming it through a `Cascade` link, go in the same publish, and the records naming it through a `SetNull` link are re-read with retries. Deleting a prompt version updates its prompt, whose latest version can change, so it follows rule 2. Nothing lists what a delete affects, neither the store's delete nor the handler, and nothing re-reads those records through a second call (`reloadGrantingVirtualKeys` is for creates and updates). Bound caches stay the caller's to evict, deferred so they go on every exit. If a re-read still fails, the removal stands and the manager returns a `lib.SavedNotAppliedError`: the handler answers `handlers.SendReloadFailure(ctx, "<X> deleted")`, and the delete stays.
+  2. **Create or update**: re-read the written rows with retries: a failed read is retried until the request's deadline, or a small fixed budget when it has none, which decides whether another retry starts rather than how long the re-read takes, and a missing row is read again a fixed number of times, wait apart, which also ends at the request's deadline. If the read still fails, keep the previous record and answer 500, saying the write was saved but not loaded. The re-read goes through `lib.RefreshLiveStore` with `lib.RefreshRetry()`, the one set of retries every re-read and pre-read uses, on the node that took the write and on a peer: a failed read is retried, and a missing row memory holds no record for is read again with retries and then removed, while a missing row whose record memory holds was deleted and is removed at once (`livestore.RetryMissing`). Only a row that is never deleted (the client and framework settings) keeps its record when missing (`livestore.KeepMissing`), and so does a collection's load on a miss (`Collection.Load`): a row it does not find is not a delete, so a record another refresh published meanwhile stays. That load is a read on a miss, not a re-read of a write, so it passes `KeepMissing` alone, without `lib.RefreshRetry()`, and a miss does not wait. Manager reload methods take `...livestore.RefreshOption` so a test can pass shorter waits. A layer that commits and then fails returns `lib.SavedNotAppliedError`, the only saved-but-not-loaded marker (`lib.IsSavedNotApplied`), and the handler answers `handlers.SendReloadFailure(ctx, "<X> created")`: one sentence, with no error text or ID, and the code `saved_not_applied` (`handlers.SavedNotAppliedCode`), which the UI's base query shows as "saved, not applied yet" (`isSavedNotApplied` in `ui/lib/store/apis/baseApi.ts`) while the mutation's tags refetch. A committed write is never rolled back because only its re-read failed; it keeps the row and answers that 500. A row a reload reads before its refresh is read with the same retries: `lib.ReadDBRowWithRetries` takes the reload's options (`lib.RefreshRetry()` when none are given), and since it cannot know what memory holds, it waits for any row it does not find before reporting it missing. So is a row a handler reads back after its write to answer; a read-back that still fails is answered through `sendReadBackFailure`: a row no longer found, or stored in a form this version cannot read, gets the answer the route gives that read (404, 409), and any other failure the same 500. The skill and plugin saves read back with the same retries and keep their own answer when the read still fails. An owner's update refreshes the owner alone: the records it owns (`ChildOf`, `ChildIDsOf`: its budgets, rate limits, scoped model configs, discovery bindings) are re-read with it, and one its read no longer returns is read by ID and dropped once its row is gone, so the update lists nothing it deleted. Steps that follow the commit (a usage reset, a calendar adoption, a pricing reload) answer the same 500 when they fail. A step after the commit that is not memory following the write, such as a further write of its own (a client update's virtual key MCP configs), answers its own 500 naming what failed, not `handlers.SendReloadFailure`. A write whose answer carries a value shown once (a rotated key, a webhook signing secret) answers 2xx with the value and `loaded: false` instead, so the value is not lost; a bulk rotation answers `loaded` as a map from each rotated key's ID to whether memory followed it; the UI shows the value with a warning that it is not applied yet, in place of the success toast, and tests `loaded === false` (each key's entry for a bulk rotation), so an answer without `loaded` reads as applied.
+  3. **Never write configuration to the database from live-store contents**: a partial update merges onto a database read of the row, not onto the live record. A merge the store method does itself reads the row inside its own transaction (`UpdateWebhookEndpoint` keeps masked header values and the config hash from the row it locks, `ModelCatalog.SaveDatasheetOverride` takes the stored spelling and config hash in its upsert's transaction); a handler that merges reads the row first (`updateMCPClient`, `updateConfig`). That covers every value the write takes from the row: a field the request omits, a masked or redacted value sent back, a stored field carried over (a config hash), and the state a rollback writes back. A missing row merges onto the defaults (`lib.DefaultClientConfig`), never onto memory. The live record may still gate a request or be compared with the running client (`updateMCPClient` compares per-call connection, per-user discovery and the headers, TLS settings and credentials it dials with, to decide whether to redial), but never feeds the write. Memory follows only after the commit (rule 2): nothing changes memory or announces the change to other processes before the database write commits, so a refused or failed write leaves memory and every peer as they were. A feature flag toggle is checked with `featureflags.Store.Validate`, written with `UpsertFeatureFlag`, and only then put in memory with `Set`, which hands it to the sync delegate. State the process owns (usage, last reset, reset epochs, discovery status) is exempt.
+
+  Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and finds a held record missing from that list passes it to `Refresh` as a plain ref, which re-reads it, instead of removing it, since the list may be older than the record. `RefreshKind` lists and publishes under every record lock, so its listing is never older than a record memory holds and its removals stand; it is meant for small kinds whose change messages name no row.
+
+  A change applied on behalf of another process follows the same rules with the same `lib.RefreshRetry()`. Every write path that re-reads (a collection's rows, or the records naming a deleted entity) needs a test where that re-read fails, showing which of these outcomes it gives.
+
+- **Every relation is a link**: a record that names another kind's record (a foreign key, a name, a scope ID) declares it on its kind's registration, and memory follows the database through that link, never through a list a write gathers of the rows it touched. `ChildOf` or `ChildIDsOf` is for a record the parent owns or holds a field of: the parent's refresh re-reads it. `References`, `GrantReferences` (for a record that holds a grant set) or `ReferencesByIndex` (through an index the kind already has) is for a record that only names its target, when re-reading every such record on each edit of the target would cost more than it gives: only the target's removal follows it. Either way a removal removes the records naming the target (`Cascade`) or re-reads them (`SetNull`). A build that registers kinds of its own links the kinds `New` registers to them through `KindOptions`. `TestEveryReferenceIsALink` (`framework/livestore/registry`) walks the config database's foreign keys and the reference columns that have none (`unkeyedReferences`), and fails on a reference of a held row with no link between the two kinds, and on a collection kind with no table in `heldTables`; a reference that needs no link (the database keeps the rows naming a deleted target, or the target is not held) goes in `unlinkedReferences` with why. The skill's section 2 says which link to pick.
+
+  **Caller-keyed caches follow their caller.** A cache or table that holds something for a caller (keyed by a user or a virtual key, or by a token issued to one) is cleared on every path whose write removes its owner or changes the owner's own record (an update, a rotation, a delete), in every process that applies the change, whatever its TTL or per-request checks. An entry that only names the credential an issued token or ticket stands for (a realtime client secret, a WebSocket ticket) is not one: the credential is checked on every use, so the entry stays until it expires and a removed credential is still refused by name. A record a link re-reads keeps its caller's caches: they hold what was read or verified for the caller, which a change to another record leaves as it was, and each request checks access against the record. The eviction is deferred so it runs on every exit, a failed read or refresh included, and never waits behind a step that can fail. A store keyed by something other than its caller files its entries under labels, `livestore.WithLabels` on a table or `livestore.WithCacheLabels` on a cache (a label is a plain string): `Table.DeleteByLabel` and `Cache.EvictByLabel` clear the entries filed under one label, and `Store.DeleteByLabel` clears it from every labeled table and cache at once. What a store holds for a caller is labeled `registry.CallerLabel(mode, identity)`, so the server's caller drop clears all of it (its MCP OAuth tokens, Cross App Access grants and header credentials included) with one `Store.DeleteByLabel`, and `EvictCallerCaches` also re-reads the caller's discoveries. Each such store carries a `// caller-keyed: <store>` comment right above its `NewTable` or `NewCache` call and a row in a `callerkeyedcaches_test.go` (`TestCallerKeyedCachesFollowEveryRemoval` in `transports/bifrost-http/server`, one row per store and path, failure paths included). `TestRepositoryKeepsCallerKeyedStoresInTheContract` (`tests/callerkeyed`, a module of its own; run it with `cd tests/callerkeyed && GOWORK=off go test -count=1 ./...`) fails on a labeled table or cache without that comment and on a marked store no contract file names. It sees the labels passed in the `NewTable` or `NewCache` call, directly or through a variable the same function assigns, so a labeled store's options are built there, not in a package-level variable or a helper, which it cannot follow.
+
+- **Handlers do the database work, managers make memory follow**: the handler does every database write, transaction and row read a request needs, then makes one call to its manager with the IDs it wrote or deleted. The manager refreshes or removes live-store records, starts or stops the runtime and updates node state. A handler may read the live store. Every manager method and hook a write triggers returns its error: a request answers it (`handlers.SendReloadFailure` after a create or update), and a background caller logs it.
+  - **Naming**: a handler receives its server through one `<Domain>Manager` interface per handler domain (`ProviderManager`, `MCPManager`, `GovernanceManager`, ...), held in a field named `manager`; `server.Managers` embeds them all. A second domain's manager keeps its domain name (`governanceManager` on the MCP handler). A core or framework runtime the handler drives keeps its own type name and sits in a field named `runtime` (`relay.Manager`, `agent.Manager`). A read-only helper keeps a role name (`AccessResolver`, `RedactedKeysResolver`, `MCPToolExecutor`).
+  - **Exceptions**: a change applied on behalf of another process (no handler runs, so it reads through the manager and never writes), config.json loaders (they run before handlers exist), a kind with no live-store collection (its manager re-reads it), node-owned state and background jobs, stores that own their table and cache, and request-path telemetry.
+  - **Constructors**: every `New...Handler` in `transports/bifrost-http/handlers` returns `(handler, error)` and refuses a missing required dependency (its manager, a second domain's manager such as `governanceManager`, its store, config or client, and any field of one its routes need in every mode, such as `config.LiveStore`, the OAuth provider or the per-user discovery store; settings read through the `lib.Config` accessors always answer, and a handler that reads the client settings singleton refuses a live store without them, with `livestore.ErrNoClientSettings`) with `handlers.MissingDependency(handler, param)`, which wraps `handlers.ErrMissingDependency` and names both. The server builds each handler with `server.CreateHandler`, creating, wiring and registering it in one block: `if h, ok := CreateHandler(handlers.NewXHandler(...)); ok { s.x = h; h.RegisterRoutes(...) }`. It logs a constructor error as it happens (`handler not created, its routes are not registered: ...`), so a failed handler's routes are not registered and boot goes on; whatever uses the handler afterwards checks for it. A handler other code reaches before its routes exist is built where that code first needs it and its routes are registered later, with a comment saying why: the WebSocket hub before the broadcasters that write to it, and the relays and Agent Gateway handlers with their managers (`InitializeRelays`, `InitializeAgentGateway`), since a proxy rebuild or a change applied from another node reaches them as soon as the managers load. The Agent Gateway routes are registered by `RegisterAgentGatewayRoutes` once both of their middleware chains exist. Any constructor error, a runtime one (a live-store table, the first MCP sync) included, is handled this way: no handler fails boot. Handler methods and their helpers hold no nil check on a required dependency: the constructor guarantees it. A dependency absent in some modes (the config store without a database, the logs store, the temp-token service, a resolver a build may not register) stays optional: the constructor accepts nil, its godoc says so, and the method keeps its nil check. A constructor takes no parameter it only stores: a field no handler method reads goes with its parameter. A test builds a handler with its constructor, or as a literal that sets every field the methods it calls read. `TestRepositoryHandlerConstructorsReturnAnError` (`tests/managersplit`) fails on a constructor without an error result, `TestRepositoryHandlerMethodsHoldNoNilCheckOnARequiredDependency` on a method comparing to nil a field its constructor refuses when nil (an inline `if x == nil { return ... }` in the constructor; checks through a helper or a local alias are left to review), and `TestRepositoryHandlerConstructorsStoreNoUnreadDependency` on a field a constructor fills from a parameter and no method reads.
+
+  `TestRepositoryKeepsHandlersAndManagersApart` (`tests/managersplit`, a module of its own; run it with `cd tests/managersplit && GOWORK=off go test -count=1 ./...`) fails on a handler that calls `LiveStore.Refresh` or `RefreshKind` and on a manager method that writes the config store, directly or through a `lib.Config` method that does; when one genuinely cannot move, add it to `tests/managersplit/allowlist.txt` with its group and reason.
+
+- **Limit owners behave alike**: every owner of budgets and rate limits (a virtual key and each of its tiers, the key-scoped model configs; a team; a customer; a model config; provider governance; and any holder a build adds through `registry.LimitOwner`) takes the same steps, so a behaviour reaches every owner or names the owner it skips and why.
+  1. **One adoption step.** A write that switches calendar alignment on moves the open windows of the owner's limits onto the calendar grid, keeping their usage, before the refresh brings the limits in aligned: the owner's reload reads its row (a key also its tiers) and adopts what memory holds unaligned (`adoptCalendarBeforeRefresh` in `server/server.go`), and the governance store adopts the rest as the aligned records arrive, for every record whose holder `registry.SameBudgetHolder` or `registry.SameRateLimitHolder` calls unchanged, a build's own holders included. A window whose duration the same write changed is moved on its previous duration's grid first and onto the new one's when that boundary is later; a window never moves back, so its next reset is the new duration's next boundary either way. A calendar switch reaches every tier the owner holds, in both directions, as a flag written on each tier in the write's transaction that touches no budget row, so the write itself resets no usage; after a switch off, a window already past its rolling reset resets at the next sweep, on a tier as on the owner's own limits.
+  2. **One overlay.** A reload returns the owner's row as the database holds it. A write's response that shows a limit gives it live usage through its manager's `OverlayLiveUsage` (the server's, which runs the governance store's `OverlayLiveUsage`), once the reload and its follow-ups (a usage reset, a calendar adoption) ran, so a write that resets usage answers the figure the reset left: the usage the store counts (a store that also counts usage outside itself adds that), last resets, reset epochs and re-derived override cycles. No write computes a limit's usage for its response any other way.
+  3. **Baselines and reset epochs.** A config write keeps a limit's usage, last reset and reset epochs; a calendar adoption moves no epoch; an operator reset clears the usage of the budgets it names and keeps their boundary and reset epoch, which only a window reset moves.
+
+  `TestEveryLimitOwnerTakesTheCalendarSwitchOnEveryTier` and `TestEveryLimitResponseCarriesLiveUsage` (`transports/bifrost-http/server/limitownercontract_test.go`) hold one row per owner and one per write route that shows a limit; a new owner or route adds its row, or an entry in `limitOwnerSkips` with its reason.
 
 ### Every change states its cost on the request flow
 
@@ -407,6 +456,15 @@ type CompletionHandler struct {
 
 **Route registration:** Each handler implements `RegisterRoutes(router, middlewares...)` — routes get middleware chains applied per-route via `lib.ChainMiddlewares()`.
 
+**Audit changes:** A management handler that writes config records the change with `lib.RecordAuditChange` right after the write commits, before any step that can still fail (an in-memory reload, a read-back, a client rebuild, a cluster broadcast). The enterprise audit layer writes a recorded change even when the request then fails, so recording later loses the event for a change that is already saved. Never record before the write: a failed write must leave no event.
+
+- Snapshot the row as written. When the response comes from a reload or read-back, call `rec.SetAfter(...)` with it once that step succeeds, so a successful request records what it serves.
+- On a branch whose rollback undid the write, call `rec.Discard()`, also when the rollback committed and then returned `lib.SavedNotAppliedError`. Keep the event only when the rollback write itself failed, because the change is still stored.
+- A loop of writes records one change per write as it commits.
+- Snapshots never carry secrets: pass redacted values (`Redacted()`, `configstore.RedactedKey`).
+- `TestCommitPointRule` in `handlers/auditchange_test.go` fails when a handler sends a saved-then-failed 500 ("... in database but failed to ...") before its first `RecordAuditChange`. Fix the handler; don't reword the message to get past it.
+- When a lower layer commits and then fails, return `lib.SavedNotAppliedError` so the handler can tell a saved change from a failed write (`lib.IsSavedNotApplied`).
+
 **SDK integration layers** (`transports/bifrost-http/integrations/`) provide request/response converters between provider-native SDK formats and Bifrost's internal format. This enables drop-in replacement of OpenAI SDK, Anthropic SDK, AWS Bedrock SDK, Google GenAI SDK, LangChain, and LiteLLM.
 
 ---
@@ -544,6 +602,48 @@ Note that `qdrant` and `pinecone` report `(unhealthy)` in `docker compose ps` un
 
 Only `framework/vectorstore` needs any of this. Every other framework package passes with nothing running.
 
+### 20. Every URL Bifrost Emits About Itself Carries `server.base_path`
+
+Bifrost can be mounted under a URL prefix (`server.base_path`, e.g. `/bifrost` for `https://host/bifrost`). Routing, the UI shell, assets, API calls and WebSockets already handle it; the recurring regression is a **self-referencing URL or path built by hand** that assumes the domain root. Any place that prints, returns, redirects to, copies, or navigates to a Bifrost URL must go through the helpers, never string-concatenate from `/`:
+
+| Layer | Use | Never |
+|---|---|---|
+| Go, absolute URL | `lib.BuildBaseURL(ctx, override)` (scheme + host + prefix; a valid explicit override is used instead, trimmed of surrounding whitespace and a trailing `/`, and never gets `BasePath()` appended; an invalid one falls back to the inferred URL) | `"https://" + host + "/..."` |
+| Go, root-relative path in a response body, `Location`, or `Link` header | `lib.WithBasePath("/api/...")` | `fmt.Sprintf("/api/...")` |
+| Go, scheme decisions (HSTS, cookie `Secure`, trace attributes) | `lib.RequestIsHTTPS(ctx)` | reading `X-Forwarded-Proto` yourself |
+| UI, copyable or displayed URL | `getExampleBaseUrl()` / `getEndpointUrl()` (`ui/lib/utils/port.ts`), `getExternalBaseUrl()` for MCP and A2A surfaces | `window.location.origin + "/mcp"` |
+| UI, path label, `window.open`, `router.history.push` | `withBasePath()` (`ui/lib/utils/basePath.ts`), or `router.navigate({ href })` which applies the router basepath | a literal `/workspace/...` outside the router |
+| Docs, Helm `NOTES.txt`, Terraform, Makefile | state the prefix form next to every self URL a client or browser reaches through the proxy (`https://host/<prefix>/login`); probes and health checks that hit the service directly, bypassing the ingress, may stay on `/health` because requests are accepted without the prefix | a root-only example for a proxied URL |
+
+Rules that follow from the implementation:
+
+- **Requests are accepted with or without the prefix.** `basePathMiddleware` strips it, so route handlers and the `whitelisted_routes` allowlist always see root-relative paths. A base path whose first segment matches a route (`api`, `v1`, ...) or a dashboard page root (`workspace`, `login`, `oauth`, `agent`, `pprof`, compared case-insensitively because the TanStack basepath rewrite is) is rejected at startup by `lib.CheckBasePathCollision`.
+- **Admin-supplied public URLs are used verbatim.** `mcp_external_client_url`, `a2a_external_client_url` and the OAuth `issuer_url` must already include the prefix; the code never appends it. Say so in any help text or doc that introduces such a setting.
+- **`.well-known` discovery lives at the origin root** (RFC 8414, RFC 9728 §3.1): an issuer of `https://host/bifrost` advertises `https://host/.well-known/oauth-protected-resource/bifrost/mcp`, built by `oauth2ResourceMetadataURL`, and the proxy must forward `/.well-known/`.
+- **Session cookies stay `Path=/`** on purpose: a `/bifrost/`-scoped cookie would not ride the unprefixed `/api` calls the contract allows, and fasthttp's `SetCookie` keys by name so logout could not expire both paths.
+- **A redirect to a third party is marked external** with `markLocationExternal(ctx)` so `prefixLocation` leaves it alone. Otherwise, on a prefixed request, `prefixLocation` re-prefixes a root-relative `Location` and an absolute one whose authority is the request host; protocol-relative (`//host/...`) and other-host URLs are left as they are.
+
+Tests to extend, never duplicate: Go sets the prefix with `lib.SetBasePath("/bifrost")` plus `t.Cleanup(func() { lib.SetBasePath("") })` (`lib/basepath_test.go`, `handlers/middlewares_test.go`, `handlers/mcp_test.go`); UI vitest stubs `window.__BIFROST_BASE_PATH__` (`ui/lib/utils/basePath.test.ts`, `port.test.ts`); E2E has its own worker started with `--base-path` under `tests/e2e/features/base-path/`, where every self URL the dashboard shows is asserted against `basePathOf(testInfo)`. A new self URL ships with a case in each layer it touches.
+
+---
+
+## Warp Tools Cover Every Logs Filter
+
+Warp must be able to query by every filter the logs data supports. Any change that adds, renames or removes a field in `logstore.SearchFilters` (`framework/logstore/tables.go`) handles Warp in the same PR and runs the guard tests:
+
+```bash
+go test ./framework/warp -run 'TestWarp(ToolsAcceptEveryLogsFilter|SemanticFiltersClassifyEveryField|LogsViewLinkCarriesEveryFilter)'
+```
+
+They fail when a field is missing from `FilterSchema`, unclassified for semantic search, or absent from the Logs link, but they cannot see everything: a field in `FilterSchema` that `parseFilters` drops, or a field listed as applied that semantic search never matches, still passes. The steps below close those gaps.
+
+- **A filter** (it narrows which requests match):
+  - Add it to `FilterSchema` and `parseFilters` (`framework/warp/tools.go`), and add a `parseFilters` assertion for it in `TestWarpToolsAcceptEveryLogsFilter`.
+  - Semantic search either refuses it in `unsupportedSemanticFilters` (`search.go`), or applies it: match it in `matchesSemanticFilters` (`search.go`), list it in the `applied` map of `TestWarpSemanticFiltersClassifyEveryField`, and test that semantic search drops a result that does not match.
+  - If the Logs page has that filter, carry it in `logsViewLink` and add its parameter to `logsPageParams` (both `links.go`), or link repair treats the link as invented. If not, make `linkableInLogsView` (`links.go`) return false when it is set, as `error_types` and `error_codes` do, so Warp gives no link rather than one that opens a wider set, and add it to `notInURL` in `TestWarpLogsViewLinkCarriesEveryFilter` with a one-line reason.
+- **Not a filter** (a display mode like `group_sessions`, a query option like `ranking_limit` or `model_group_by`): add it to `notAnArgument` in `TestWarpToolsAcceptEveryLogsFilter` and `notInURL` in `TestWarpLogsViewLinkCarriesEveryFilter`, each with a one-line reason. For semantic search, refuse it in `unsupportedSemanticFilters` or list it in the `applied` map with a comment saying it is not a filter (as `RankingLimit` is); that map only classifies fields for the test.
+- **A removed or renamed field**: delete its property from `FilterSchema`, its handling in `parseFilters` and `logsViewLink`, and its entries in the three tests' maps. The guard tests only check that every field is offered, so a stale `FilterSchema` property passes them and leaves Warp offering an argument that does nothing. A rename is a removal plus an add.
+
 ---
 
 ## Adding a New Provider — Full Checklist
@@ -572,13 +672,16 @@ Any issue fix or code change lands together with regression tests that pin the n
 
 - **Unit tests wherever possible**, added to the existing test file per the convention below.
 - **A provider-harness case for every wire-visible change** (next sections).
+- **MCP harness cases for every MCP behaviour change** ("Every MCP change ships with MCP harness cases" below). MCP cases go in the MCP harness, not the provider harness.
+- **Semantic cache wiring cases for every semantic cache behaviour change** ("Every semantic cache change ships with semantic cache wiring cases" below). Semantic cache cases go in the semantic cache wiring suite, not the provider harness.
+- **Routing harness cases for every routing behaviour change** ("Every routing change ships with routing harness cases" below). Routing cases go in the routing harness, not the provider harness.
 - **E2E coverage for `ui/` changes** (`tests/e2e/`) - the harness cannot see the UI.
 
 The only exemptions: no wire-visible effect AND no testable behavior change (comments, internal renames, log lines). An exempt change must say so explicitly in the PR.
 
 ### Bug fixes: red before green
 
-Before writing a fix, add (or extend) a test that reproduces the bug and confirm it fails for the expected reason — a wrong assertion, not a compile error or an unrelated panic. Only then implement the fix, and confirm the same test now passes. For bugs reachable through `make run-provider-harness-test`, add the harness regression case (see `.claude/skills/harness-test-writer/SKILL.md`) alongside Go-level tests: Go tests give a fast, free red/green loop while coding; the harness case is the live end-to-end pin, expected red pre-fix and green post-fix, validated structurally (`augment-provider-harness.mjs` / `filter-collection.mjs`) without needing a live paid run during development.
+Before writing a fix, add (or extend) a test that reproduces the bug and confirm it fails for the expected reason — a wrong assertion, not a compile error or an unrelated panic. Only then implement the fix, and confirm the same test now passes. For bugs reachable through `make run-provider-harness-test`, add the harness regression case (see `.claude/skills/harness-test-writer/SKILL.md`) alongside Go-level tests: Go tests give a fast, free red/green loop while coding; the harness case is the live end-to-end pin, expected red pre-fix and green post-fix, validated structurally (`augment-provider-harness.mjs` / `filter-collection.mjs`) without needing a live paid run during development. For MCP bugs, the end-to-end pin is an MCP harness case instead (`.claude/skills/mcp-harness/SKILL.md`), run red and green with `TESTS=<ID> make run-mcp-harness-test`. For semantic cache bugs, it is a semantic cache wiring row (`.claude/skills/semantic-cache-wiring/SKILL.md`): check it with the generator and the suite's library tests while coding, and hand the user its live run. For routing bugs, it is a routing harness scenario (`.claude/skills/routing-harness/SKILL.md`): check it with the generators and the collection script tests while coding, and hand the user its live run.
 
 ### Add tests to existing test files, never new ones
 
@@ -586,7 +689,9 @@ Do not create a new `_test.go` file for a package that already has one. Put the 
 
 ### Every wire-visible change ships with a provider-harness case
 
-Any change under `core/`, `framework/`, `transports/bifrost-http/`, or `plugins/` that a client can observe on the wire must land together with a case in `tests/e2e/api/collections/provider-harness.json` (see `.claude/skills/harness-test-writer/SKILL.md`). This covers new features and refactors, not only bug fixes - the rule in the previous section is the narrower instance of this one.
+Any change under `core/`, `framework/`, `transports/bifrost-http/`, or `plugins/` that a client can observe on the wire must land together with a case in `tests/e2e/api/collections/provider-harness.json` (see `.claude/skills/harness-test-writer/SKILL.md`). This covers new features and refactors, not only bug fixes - the rule in the previous section is the narrower instance of this one. MCP behaviour is the exception: its cases go in the MCP harness ("Every MCP change ships with MCP harness cases"); only a change to how a provider converts tool definitions or tool calls also needs a provider-harness case. Semantic cache behaviour is another exception: its cases go in the semantic cache wiring suite ("Every semantic cache change ships with semantic cache wiring cases"); only a change that also alters what a provider receives or returns on a request the cache does not answer needs a provider-harness case too. Routing behaviour is a third: its cases go in the routing harness ("Every routing change ships with routing harness cases"); only a change that also alters how a provider converts the request it was routed to or the response it returns needs a provider-harness case too.
+
+Relay cases (`/relay/{name}/{path}`, `/api/relays`, `/api/relay-logs`) are the exception: they live in the generated relay harness, not in `provider-harness.json`. Add them to the case modules in `tests/e2e/api/runners/relay-harness/` (shared builders and tables in `runners/lib/relay-harness.mjs`), check them with `node tests/e2e/api/runners/build-relay-harness.mjs --out tmp/relay-harness.json` and `node tests/e2e/api/runners/lib/relay-harness.test.mjs`, and run them with `make run-relay-harness-test`, which is hermetic and free.
 
 These layers all sit on the request path, so any of them can change the bytes a client sees - and that end-to-end behaviour is what the harness exists to pin. A Go unit test proves the function does what you meant; only the harness proves the bytes a real client sends still come back correct through the whole stack. The gap between those two is where regressions live: a fail-soft that fires on one request shape and silently skips a sibling shape passes every unit test it has.
 
@@ -603,6 +708,57 @@ Insert into the collection surgically (a script that splices the new object in, 
 
 The narrow exemptions: changes with no wire-visible effect (comments, internal renames, log lines) and behaviour no HTTP request can reach. If a change is exempt, say so explicitly in the PR rather than leaving the omission unexplained.
 
+### Every MCP change ships with MCP harness cases
+
+Any change to MCP behaviour a client can observe lands together with cases in the MCP harness, `tests/e2e/api/runners/build-mcp-harness.mjs` (see `.claude/skills/mcp-harness/SKILL.md`). MCP behaviour covers MCP clients and their upstream auth, connection types, `/mcp` and `/mcp/<slug>`, `/v1/mcp/tool/execute`, MCP tools in inference and code mode, tool filtering at every level, virtual keys' MCP grants and Virtual MCPs, per-user discovery and the sessions API, MCP logs and pricing, the MCP library, Bifrost's OAuth server and the Bifrost MCP on `/v1/mcp`. These cases never go in `provider-harness.json`.
+
+The skill lists, for each kind of MCP change, every case it needs: a new upstream auth type is checked on every connection type that can carry it, on each inbound auth mode, through expiry and refresh, per caller and shared, and on every surface that calls tools; a filtering change is checked at each level and on every surface that lists or calls tools. Cover every value the change reaches, not only the one named in the issue, and state in the PR any the change cannot reach.
+
+The MCP harness is hermetic: it boots its own Bifrost and an mcpchaos fleet and calls nothing outside the machine. Run it yourself, scoped to your cases, and report the IDs and results (new or changed cases red before the change and green after, the existing tests the change reaches green before and after):
+
+```bash
+TESTS=<ID>,<ID> make run-mcp-harness-test
+```
+
+The same harness rules as above apply: never skip an error status in a test script, assert exact statuses and messages, and never assert a 500 as the expected answer; a known bug is asserted with `A.skip(...)` until its fix lands.
+
+### Every semantic cache change ships with semantic cache wiring cases
+
+Any change to semantic cache behaviour a client can observe lands together with cases in the semantic cache wiring suite, `tests/e2e/api/runners/build-semantic-cache-wiring.mjs` (see `.claude/skills/semantic-cache-wiring/SKILL.md`). Semantic cache behaviour covers the `semantic_cache` plugin and its config, what a request writes, hits or misses and what a hit replays, direct and semantic mode on every cacheable request type and route, streams, the `x-bf-cache-*` request headers, `extra_fields.cache_debug` and the `x-bifrost-cache-*` response headers, identity scoping, the `/api/cache` clear endpoints, the vector stores the plugin runs on, and the cache fields on log rows, logs filters and stats. These cases never go in `provider-harness.json`.
+
+The skill lists, for each kind of semantic cache change, every case it needs: a new input to the cache key is checked with a hit and a miss in direct and semantic mode, streamed and not; a new request type with a write, a hit, a replay equal to the original, the response headers and the log row; a config field with its default, its exact 400s and its effect. Cover every value the change reaches, not only the one named in the issue, and state in the PR any the change cannot reach.
+
+The suite is generated: edit the generator, regenerate the committed collection with `node tests/e2e/api/runners/build-semantic-cache-wiring.mjs`, and commit both. Its run is live and paid (it boots a clean Bifrost on Redis and on Weaviate and calls real providers), so, like the provider harness, it is the user's to trigger. Run the offline checks yourself: unit tests written on the plugin's fake stores, the transport tests, and `node tests/e2e/api/runners/lib/semantic-cache-wiring.test.mjs`. Most of the plugin package's existing tests call OpenAI through `env.OPENAI_API_KEY` and a running Weaviate, and skip themselves when either is missing, so `go test ./...` there prints `ok` without proving anything; report every `--- SKIP` as skipped, never as passed. Then end the report with the whole plugin package and the suite's run scoped to the folders the change reaches (`--folder`, repeatable), every placeholder filled in:
+
+```bash
+docker compose -f tests/docker-compose.yml up -d
+(cd plugins/semanticcache && set -o pipefail && go test -count=1 -v ./... 2>&1 | grep -E -- '--- (FAIL|SKIP)|^(ok|FAIL)')
+# build from the local modules: a plain `make build` sets GOWORK=off and uses the published plugin
+[ -f go.work ] || make setup-workspace
+make build LOCAL=1
+tests/e2e/api/runners/individual/run-newman-semantic-cache-wiring-tests.sh --binary tmp/bifrost-http --port <port> --store both --folder "<folder>"
+```
+
+The same harness rules as above apply: never skip an error status in a test script, assert exact statuses and messages, and never assert a 500 as the expected answer. The suite has no skip, so a known bug's row lands with its fix.
+
+### Every routing change ships with routing harness cases
+
+Any change to how a request is routed that a client can observe lands together with cases in the routing harness: `tests/e2e/api/runners/build-routing-wiring.mjs` for the routing path and `tests/e2e/api/runners/build-model-catalog-wiring.mjs` for the model catalog (see `.claude/skills/routing-harness/SKILL.md`). Routing covers routing rules, model routers and the complexity router, the model catalog and key aliases, a model named without a provider, virtual key provider configs and governance load balancing, key selection and key pins, direct keys, session affinity, fallbacks and retries, `extra_fields.routing_info`, the `x-bifrost-routing-info-*` headers and the routing log trail. These cases never go in `provider-harness.json`. Its existing routing folders stay where they are, and a change that alters what one of them pins updates it there too.
+
+The skill lists, for each kind of routing change, every case it needs: a rule change is checked on each scope, CEL input and target shape it reaches, with its fallbacks and chains; a load balancing change on weighted, zero and allow-list-only configs and on a candidate that cannot serve; a fallback change on every fallback source. Cover every value the change reaches, not only the one named in the issue, and state in the PR any the change cannot reach. When the generator has no step for a case (streams, sessions, direct keys, rule scopes, model routers, a scripted upstream), extend the generator in the same PR; never put the case anywhere else.
+
+The suites are generated: edit the generator, regenerate the committed collection, and commit both. Their runs are live and paid (each runner boots a clean Bifrost and calls real providers), so, like the provider harness, they are the user's to trigger. Run the Go unit tests, both generators and `node tests/e2e/api/collections/collection-scripts.test.mjs` yourself, then end the report with the runs the change reaches, every placeholder filled in:
+
+```bash
+# build from the local modules: a plain `make build` sets GOWORK=off and uses the published core, framework and plugins
+[ -f go.work ] || make setup-workspace
+make build LOCAL=1
+tests/e2e/api/runners/individual/run-newman-routing-wiring-tests.sh --binary tmp/bifrost-http --port <port>
+tests/e2e/api/runners/individual/run-newman-model-catalog-wiring-tests.sh --binary tmp/bifrost-http --port <port>
+```
+
+The same harness rules as above apply: never skip an error status in a test script, assert exact statuses and messages, and never assert a 500 as the expected answer. The generators have no skip, so a known bug's case lands with its fix.
+
 ### Provider-native features are tested on every route that reaches the provider
 
 A provider is reachable through more than its own SDK endpoint, and a fix that only looks at the route named in the issue is incomplete. Before calling a provider-native feature (a content block type, a beta header, a request parameter) fixed or added, enumerate every inbound route that can carry it to that provider and cover each one:
@@ -618,7 +774,7 @@ For each route the change reaches: a unit test that drives that route's ingress 
 
 Unit tests and `make test-core` are the finish line for the agent. Run the Go-level red/green loop and the regression reruns, and report what passed and what failed.
 
-The live provider harness is the user's to run, not the agent's. Do not launch it. Instead, end the report with both final commands in a plain code block, ready to paste: the `make dev` line that starts Bifrost from the code under test, and the single-line `make run-provider-harness-test` line that runs against it. No box drawing around them, since border characters make the commands impossible to select. Naming the scope is the agent's job; spending the money is the user's call.
+The live provider harness is the user's to run, not the agent's. Do not launch it. Instead, end the report with both final commands in a plain code block, ready to paste: the `make dev` line that starts Bifrost from the code under test, and the single-line `make run-provider-harness-test` line that runs against it. No box drawing around them, since border characters make the commands impossible to select. Naming the scope is the agent's job; spending the money is the user's call. A semantic cache change hands over the semantic cache wiring run instead ("Every semantic cache change ships with semantic cache wiring cases"), and both when it also changes what a provider receives or returns on a request the cache does not answer. A routing change hands over the routing harness runs instead ("Every routing change ships with routing harness cases"), and the provider harness as well when it also changes what a provider receives or returns, or touches an existing routing folder there.
 
 **RUN THE PROVIDER HARNESS.** Unit tests are green. The live run is yours to trigger.
 
@@ -706,6 +862,8 @@ Categories: `agent_*_test.go`, `tool_*_test.go`, `connection_*_test.go`, `codemo
 
 Run: `make test-mcp TESTCASE=<TestName>`
 
+These prove the logic; the end-to-end MCP cases live in the MCP harness ("Every MCP change ships with MCP harness cases").
+
 ### E2E Tests (`tests/e2e/`)
 
 Playwright tests with page objects, data factories, fixtures:
@@ -738,7 +896,16 @@ Variants:
 - `/e2e-test audit` — Scan specs for incorrect/weak assertions (P0-P6 severity scale)
 
 ### `/harness-test-writer <PR# | issue# | URL>`
-Add regression test cases to the provider harness (`tests/e2e/api/collections/provider-harness.json`) from a merged PR or GitHub issue. Traces the affected wire path, checks existing coverage, designs cases per harness conventions, inserts them surgically without reformatting the file, and validates via the augment and filter scripts. This is the skill the Testing section's harness-case rule points at.
+Add regression test cases to the provider harness (`tests/e2e/api/collections/provider-harness.json`), or to the relay harness generator for relay changes, from a merged PR or GitHub issue. Traces the affected wire path, checks existing coverage, designs cases per harness conventions, inserts them surgically without reformatting the file, and validates via the augment and filter scripts. This is the skill the Testing section's harness-case rule points at.
+
+### `mcp-harness`
+Which MCP harness cases each kind of MCP change needs (upstream auth, connection types, inbound auth on `/mcp`, filtering and Virtual MCPs, tool execution, MCP tools in inference, per-user discovery, logs, the library, the Bifrost MCP), where they go in `tests/e2e/api/runners/build-mcp-harness.mjs`, how to write them and how to run them. This is the skill the Testing section's MCP harness rule points at.
+
+### `semantic-cache-wiring`
+Which semantic cache wiring cases each kind of semantic cache change needs (config fields, cache key inputs, request types and routes, streams, per-request headers, semantic matching, identity scoping, the plugin and clear APIs, vector stores, `cache_debug`, response headers and logs), where they go in `tests/e2e/api/runners/build-semantic-cache-wiring.mjs`, how to write them and how to run them. This is the skill the Testing section's semantic cache rule points at.
+
+### `routing-harness`
+Which routing harness cases each kind of routing change needs (routing rules, model routers and the complexity router, the model catalog and key aliases, virtual key routing and governance load balancing, key selection, key pins and direct keys, session affinity, fallbacks and retries, entry points, `routing_info` and the routing log), where they go in `tests/e2e/api/runners/build-routing-wiring.mjs` and `build-model-catalog-wiring.mjs`, how to write them and how to run them. This is the skill the Testing section's routing rule points at.
 
 ### `/investigate-issue <issue-id>`
 Investigate a GitHub issue from `maximhq/bifrost`. Fetches issue details, classifies by type/area, searches codebase, traces dependencies, analyzes side effects, plans the required regression tests (unit/harness/LLM/MCP/E2E), and presents an implementation plan with per-change approval gates.
@@ -771,14 +938,15 @@ Systematically address unresolved PR review comments. Uses GraphQL to get unreso
 3. Add to `go.work`
 4. Register in transport layer or Bifrost config
 5. Add test targets to `Makefile`
-6. Add unit tests; add a provider-harness regression case if the plugin's behavior is wire-visible
+6. Add unit tests, plus the end-to-end cases its wire-visible behaviour needs: MCP harness cases for MCP behaviour (an `MCPPlugin`, tool filtering, MCP logs), otherwise a provider-harness regression case (see the Testing section)
 
 ### Modify a UI feature
 1. Find workspace page: `ui/app/workspace/<feature>/`
 2. Check existing `data-testid` attributes — E2E tests depend on them
 3. Add `data-testid` to new interactive elements
-4. Run `make run-e2e FLOW=<feature>` to verify
-5. If E2E tests break, use `/e2e-test sync` to update them
+4. Put every user-visible string through i18n (see [UI i18n](#ui-i18n)) and run `cd ui && npm run i18n:check`
+5. Run `make run-e2e FLOW=<feature>` to verify
+6. If E2E tests break, use `/e2e-test sync` to update them
 
 ---
 
@@ -820,6 +988,7 @@ Systematically address unresolved PR review comments. Uses GraphQL to get unreso
 - **Pool names**: Descriptive string passed to `pool.New()` (e.g., `"channel-message"`, `"response-stream"`).
 - **Context keys**: Use `BifrostContextKey` type. Custom plugins should define their own key types to avoid collisions.
 - **Struct comments**: Keep struct field comments to a short trailing one-liner (or none). Long multi-line explanations do not belong inside struct definitions; put the rationale in the doc comment of the function that uses the field, or in the package doc.
+- **Comments describe the code, not the issue that prompted it**: a comment or godoc says what the code does and why, in terms that hold for every input it handles. Never quote the bug report, PR or review thread, the customer, client, test prompt or values that exposed the problem, and never write "fixes the X issue" or "previously this did Y". That history belongs in the commit message and PR. Test names and test comments name the behaviour they check, not the incident that reproduced it.
 - **Go filenames**: No underscores. The only permitted underscore is the `_test.go` suffix. Examples: `pluginpipeline.go`, `pluginpipeline_test.go` — never `plugin_pipeline.go` or `plugin_pipeline_race_test.go`. Concatenate words (lowercase, no separators) for multi-word filenames.
 
 # Frontend Code Guidelines & Patterns
@@ -1086,6 +1255,36 @@ We use:
 
 ---
 
+## UI i18n
+
+Every user-visible string in `ui/` goes through i18next. That covers JSX text, text props (`label`, `placeholder`, `title`, `description`, `tooltip`, `aria-label`, `alt`), toasts, zod validation messages, and `label`/`title`/`description` fields in option, tab and column arrays.
+
+- In components: `const { t } = useTranslation("<ns>")`. Outside React: `i18n.t("key", { ns: "<ns>" })` from `@/lib/i18n`. Never write `"ns:key"`; `nsSeparator` is off.
+- Keys are typed against `ui/locales/en`, so an unknown key fails `npm run typecheck`. Do not cast `t` to get around it.
+- Namespaces: `common` (shared verbs, entity names, `validation.*`, `apiErrors.*`), `shell` (nav and layout), `login`, `observability` (logs, metrics, traces), `models` (providers, routing, pricing), `mcp`, `governance` (virtual keys, budgets, teams), `config` (settings). Reuse an existing `common` key before adding a new one.
+- Adding a key: add it to `locales/en/<ns>.json` and to every other locale directory (de, es, fr, it, ja, ko, pt, ru, zh-CN, zh-TW) with a real translation, not the English text. Keep the same `{{placeholders}}`, the same `<Trans>` tags (`<b0>`, `<code1>`) and the same array lengths. Edit catalogs surgically; never re-serialize a whole file by hand.
+- One whole sentence per key. Interpolate values (`t("deleted", { name })`); never concatenate translated fragments or build sentences with `+`.
+- Plurals: `key` plus `key_other` in English, and pass `count`. Russian also needs `_few` and `_many`.
+- Inline markup goes through `<Trans>` with indexed components rather than splitting a sentence into several keys.
+- Static config arrays store a `labelKey` and translate at render time. Template keys (`` t(`x.${v}`) ``) are fine only when `v` is a typed union.
+- Zod messages must stay lazy so they follow a language switch: `.min(1, msg("validation.nameIsRequired"))` with `msg` from `@/lib/i18n/validationMessage`, and `message: i18n.t("validation.…")` inside `superRefine`/`addIssue`. A string literal is resolved once, in English.
+- Dates and numbers follow the UI language: pass `getLocale()` to `toLocaleString`, `toLocaleDateString`, `toLocaleTimeString` and `Intl.*`, and `dateFnsLocale(getLocale())` to date-fns calls that print words or AM/PM. Never hardcode `"en-US"`.
+- Do not translate provider or model names, API field names, code samples, log payloads, or the dev-only pages (`app/pprof`, `components/devProfiler.tsx`). Mark an intentional literal with `// i18n-ignore` (or `{/* i18n-ignore */}`) on the same line or the line above, with a short reason.
+- New namespace: create the JSON file in every locale directory, then import the English file and add the name to `NAMESPACES` in `ui/lib/i18n/resources.ts`. Other languages load lazily through `import.meta.glob`, so they need no registration.
+- New language: add the folder under `ui/locales/` (and `enterprise-ui/app/locales/` in the enterprise repo), an entry in `SUPPORTED_LOCALES` in `ui/lib/i18n/index.ts`, and a date-fns locale in `ui/lib/i18n/dateLocale.ts`.
+
+Before finishing UI work, run from `ui/`:
+
+```bash
+npm run i18n:check                 # hardcoded strings, validation messages, catalog parity; CI runs this
+npm run i18n:check -- app/workspace/logs   # limit the literal scan to the paths you touched
+npm run i18n:check -- --unused     # optional: English keys nothing references
+```
+
+It must exit 0. The `ui-i18n` workflow fails a pull request otherwise.
+
+---
+
 ## TypeScript Guidelines
 
 - Avoid using `any` unless absolutely unavoidable
@@ -1096,19 +1295,23 @@ We use:
 
 ## Code Quality & Formatting
 
-After writing code:
+After writing code, format only the files you changed:
 
 ```bash
-cd ui && npm run format
-````
+cd ui && npm run format:changed          # oxfmt on files changed against HEAD, plus untracked ones
+cd ui && npm run format:changed:check    # same set, check only
+```
 
-Then verify build:
+Do not run `npm run format` or `npm run format:check` across the tree. The committed files were not all formatted with the same oxfmt version, so a repo-wide run rewrites unrelated files that then have to be reverted. If a formatter run touched files outside your change, restore them with `git checkout -- <file>` before committing.
+
+Then verify the build and the i18n check:
 
 ```bash
 cd ui && npm run build
+cd ui && npm run i18n:check
 ```
 
-* Code must pass formatting and build checks
+* Code must pass formatting, build and i18n checks
 * Follow consistent naming and structure conventions
 
 ---

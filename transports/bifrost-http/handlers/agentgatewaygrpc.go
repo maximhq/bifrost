@@ -25,6 +25,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/agent"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"google.golang.org/grpc"
@@ -41,7 +42,7 @@ import (
 // leasing, and forwarding semantics are identical across all three bindings.
 type AgentGatewayGRPCServer struct {
 	a2apb.UnimplementedA2AServiceServer
-	manager          *agent.Manager
+	runtime          *agent.Manager
 	config           *lib.Config
 	validator        AgentGatewayVirtualKeyValidator
 	identityResolver AgentGatewayIdentityResolver
@@ -53,12 +54,12 @@ type AgentGatewayGRPCServer struct {
 // NewAgentGatewayGRPCServer wires the dispatcher and its authentication
 // interceptors. Returns nil when a required dependency is missing, matching
 // NewAgentGatewayHandler.
-func NewAgentGatewayGRPCServer(manager *agent.Manager, config *lib.Config, validator AgentGatewayVirtualKeyValidator, baseDomain string, identityResolver AgentGatewayIdentityResolver, tracing *TracingMiddleware) *AgentGatewayGRPCServer {
-	if manager == nil || config == nil || baseDomain == "" {
+func NewAgentGatewayGRPCServer(runtime *agent.Manager, config *lib.Config, validator AgentGatewayVirtualKeyValidator, baseDomain string, identityResolver AgentGatewayIdentityResolver, tracing *TracingMiddleware) *AgentGatewayGRPCServer {
+	if runtime == nil || config == nil || baseDomain == "" {
 		return nil
 	}
 	s := &AgentGatewayGRPCServer{
-		manager:          manager,
+		runtime:          runtime,
 		config:           config,
 		validator:        validator,
 		identityResolver: identityResolver,
@@ -191,8 +192,29 @@ func (s *AgentGatewayGRPCServer) startTrace(ctx context.Context, fullMethod stri
 	if tracer == nil {
 		return ctx, noop
 	}
-	requestID := uuid.New().String()
-	traceID := tracer.CreateTrace("", requestID)
+	md, _ := metadata.FromIncomingContext(ctx)
+	requestID := firstGRPCMetadataValue(md, "x-request-id")
+	if requestID == "" {
+		requestID = uuid.New().String()
+	}
+	inheritedTraceID := ""
+	if parent := tracing.ParseTraceparent(firstGRPCMetadataValue(md, "traceparent")); parent != nil {
+		inheritedTraceID = parent.TraceID
+		ctx = context.WithValue(ctx, schemas.BifrostContextKeyParentSpanID, parent.ParentID)
+	}
+	traceID := tracer.CreateTrace(inheritedTraceID, requestID)
+	if inheritedTraceID != "" {
+		ctx = context.WithValue(ctx, schemas.BifrostContextKeyExportTraceID, inheritedTraceID)
+	}
+	headers := make(map[string]string, len(md))
+	for key, values := range md {
+		if len(values) > 0 {
+			headers[key] = values[0]
+		}
+	}
+	if sessionID := lib.ResolveSessionIDFromHeaders(headers); sessionID != "" {
+		tracer.SetTraceAttribute(traceID, schemas.TraceAttrSessionID, sessionID)
+	}
 	ctx = context.WithValue(ctx, schemas.BifrostContextKeyTraceID, traceID)
 	ctx = context.WithValue(ctx, schemas.BifrostContextKeyRequestID, requestID)
 	spanCtx, rootSpan := tracer.StartSpan(ctx, fullMethod, schemas.SpanKindHTTPRequest)
@@ -251,7 +273,7 @@ func (s *AgentGatewayGRPCServer) delegateFor(ctx context.Context) (a2apb.A2AServ
 	if err != nil {
 		return nil, err
 	}
-	requestHandler, ok := s.manager.A2ARequestHandler(name)
+	requestHandler, ok := s.runtime.A2ARequestHandler(name)
 	if !ok {
 		return nil, status.Error(codes.NotFound, "agent not found")
 	}
@@ -290,9 +312,7 @@ func (s *AgentGatewayGRPCServer) authenticate(ctx context.Context) (context.Cont
 	md, _ := metadata.FromIncomingContext(ctx)
 	rawVirtualKey, credentialKey := resolveVirtualKeyFromGRPCMetadata(md)
 
-	s.config.Mu.RLock()
-	enforceAuth := s.config.ClientConfig != nil && s.config.ClientConfig.EnforceAuthOnInference
-	s.config.Mu.RUnlock()
+	enforceAuth := s.config.ClientSettings().EnforceAuthOnInference
 
 	errUnauthenticated := status.Error(codes.Unauthenticated, "authentication required")
 	var userID string
@@ -302,10 +322,10 @@ func (s *AgentGatewayGRPCServer) authenticate(ctx context.Context) (context.Cont
 			return nil, nil, errUnauthenticated
 		}
 		vk, ok := s.validator.GetVirtualKey(ctx, rawVirtualKey)
-		if !ok || vk == nil || !vk.IsActiveValue() {
+		if !ok || vk == nil || !vk.Active {
 			return nil, nil, errUnauthenticated
 		}
-		rawVirtualKey = vk.Value.GetValue()
+		rawVirtualKey = vk.Value
 		acceptedCredential = &schemas.AcceptedBifrostCredential{
 			Header: credentialKey,
 			Value:  firstGRPCMetadataValue(md, credentialKey),

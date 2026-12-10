@@ -151,6 +151,8 @@
                   "providers/supported-providers/azure-model-router",
                   "providers/supported-providers/bedrock",
                   "providers/supported-providers/bedrock-mantle",
+                  "providers/supported-providers/baseten",
+                  "providers/supported-providers/byteplus",
                   "providers/supported-providers/cerebras",
                   "providers/supported-providers/cloudflare",
                   "providers/supported-providers/cohere",
@@ -162,6 +164,9 @@
                   "providers/supported-providers/github-copilot",
                   "providers/supported-providers/groq",
                   "providers/supported-providers/huggingface",
+                  "providers/supported-providers/kimchi",
+                  "providers/supported-providers/machgen",
+                  "providers/supported-providers/minimax",
                   "providers/supported-providers/mistral",
                   "providers/supported-providers/nebius",
                   "providers/supported-providers/ollama",
@@ -173,8 +178,10 @@
                   "providers/supported-providers/replicate",
                   "providers/supported-providers/runware",
                   "providers/supported-providers/runway",
+                  "providers/supported-providers/sagemaker",
                   "providers/supported-providers/sarvam",
                   "providers/supported-providers/sgl",
+                  "providers/supported-providers/soniox",
                   "providers/supported-providers/typesafe",
                   "providers/supported-providers/vertex",
                   "providers/supported-providers/vllm",
@@ -191,7 +198,9 @@
               "providers/custom-providers",
               "providers/self-hosted-decision-models",
               "providers/custom-pricing",
+              "providers/datasheet-editor",
               "providers/request-options",
+              "providers/response-headers",
               "providers/test-harness-coverage"
             ]
           },
@@ -214,11 +223,18 @@
                   "mcp/auth/per-user-headers",
                   "mcp/auth/oauth",
                   "mcp/auth/per-user-oauth",
-                  "mcp/auth/token-exchange"
+                  "mcp/auth/client-credentials",
+                  "mcp/auth/aws-sigv4",
+                  "mcp/auth/token-exchange",
+                  "mcp/auth/cross-app-access"
                 ]
               },
+              "mcp/per-caller-discovery",
               "mcp/sessions",
               "mcp/tool-execution",
+              "mcp/resources-and-prompts",
+              "mcp/apps",
+              "mcp/multi-round-trip-requests",
               "mcp/agent-mode",
               "mcp/code-mode",
               "mcp/gateway-auth",
@@ -245,6 +261,18 @@
             ]
           },
           {
+            "group": "Relays",
+            "icon": "/media/relays-icon.svg",
+            "pages": [
+              "relays/overview",
+              "relays/configuration",
+              "relays/routes",
+              "relays/pricing",
+              "relays/async-jobs",
+              "relays/troubleshooting"
+            ]
+          },
+          {
             "group": "Custom plugins",
             "icon": "puzzle-piece",
             "pages": [
@@ -268,12 +296,15 @@
             "pages": [
               "features/drop-in-replacement",
               "features/retries-and-fallbacks",
+              "features/routers",
               "features/complexity-router",
               "features/warp",
+              "features/bifrost-mcp-server",
               "features/compat-plugin",
               "features/keys-management",
               "features/async-inference",
               "features/webhooks",
+              "features/news-feeds",
               {
                 "group": "Governance",
                 "icon": "user-lock",
@@ -360,6 +391,8 @@
               "enterprise/access-profiles",
               "enterprise/rbac",
               "enterprise/data-access-control",
+              "enterprise/view-as-user",
+              "enterprise/workload-identity/overview",
               "enterprise/virtual-mcps",
               "enterprise/projects",
               "enterprise/prompt-deployments",
@@ -387,6 +420,8 @@
                       "integrations/guardrails/checkpoint",
                       "integrations/guardrails/repello-argus",
                       "integrations/guardrails/singulr-ai",
+                      "integrations/guardrails/noma-security",
+                      "integrations/guardrails/dash-security",
                       "integrations/guardrails/a10"
                     ]
                   }
@@ -406,7 +441,15 @@
               "enterprise/secret-management",
               "enterprise/log-exports",
               "enterprise/clustering",
-              "enterprise/adaptive-load-balancing",
+              {
+                "group": "Adaptive Routing",
+                "icon": "brain",
+                "pages": [
+                  "enterprise/adaptive-routing/overview",
+                  "enterprise/adaptive-routing/how-it-works",
+                  "enterprise/adaptive-routing/incidents-and-monitoring"
+                ]
+              },
               "enterprise/circuit-breaker",
               "enterprise/invpc-deployments"
             ]
@@ -541,13 +584,24 @@
                 "group": "GenAI SDK",
                 "icon": "diamond",
                 "pages": [
-                  "integrations/genai-sdk/overview"
+                  "integrations/genai-sdk/overview",
+                  "integrations/genai-sdk/files-and-batch",
+                  "integrations/genai-sdk/interactions"
                 ]
               },
               {
                 "group": "Cohere SDK",
                 "icon": "c",
-                "pages": ["integrations/cohere-sdk/overview"]
+                "pages": [
+                  "integrations/cohere-sdk/overview"
+                ]
+              },
+              {
+                "group": "ElevenLabs SDK",
+                "icon": "microphone",
+                "pages": [
+                  "integrations/elevenlabs-sdk/overview"
+                ]
               },
               "integrations/litellm-sdk",
               "integrations/langchain-sdk",
@@ -574,7 +628,8 @@
                 "icon": "microsoft",
                 "collapsed": true,
                 "pages": [
-                  "enterprise/setting-up-entra/oidc"
+                  "enterprise/setting-up-entra/oidc",
+                  "enterprise/setting-up-entra/scim"
                 ]
               },
               {
@@ -598,7 +653,8 @@
                 "icon": "google",
                 "collapsed": true,
                 "pages": [
-                  "enterprise/setting-up-google-workspace"
+                  "enterprise/setting-up-google-workspace/oidc",
+                  "enterprise/setting-up-google-workspace/scim"
                 ]
               },
               {
@@ -648,6 +704,8 @@
               "integrations/guardrails/checkpoint",
               "integrations/guardrails/repello-argus",
               "integrations/guardrails/singulr-ai",
+              "integrations/guardrails/noma-security",
+              "integrations/guardrails/dash-security",
               "integrations/guardrails/a10"
             ]
           },
@@ -673,7 +731,8 @@
               "integrations/vector-databases/weaviate",
               "integrations/vector-databases/redis",
               "integrations/vector-databases/qdrant",
-              "integrations/vector-databases/pinecone"
+              "integrations/vector-databases/pinecone",
+              "integrations/vector-databases/pgvector"
             ]
           }
         ]
@@ -684,6 +743,7 @@
         "pages": [
           "deployment-guides/overview",
           "deployment-guides/runtime-contract",
+          "deployment-guides/verify-a-release",
           {
             "group": "Managed Kubernetes",
             "icon": "cloud",
@@ -702,7 +762,10 @@
               "deployment-guides/fly",
               "deployment-guides/platforms/cloud-run",
               "deployment-guides/platforms/render",
-              "deployment-guides/platforms/railway"
+              "deployment-guides/platforms/railway",
+              "deployment-guides/platforms/digitalocean",
+              "deployment-guides/platforms/koyeb",
+              "deployment-guides/platforms/heroku"
             ]
           },
           {
@@ -724,7 +787,8 @@
                   "deployment-guides/helm/guardrails",
                   "deployment-guides/helm/secret-management",
                   "deployment-guides/helm/cluster",
-                  "deployment-guides/helm/troubleshooting"
+                  "deployment-guides/helm/troubleshooting",
+                  "deployment-guides/helm/verify"
                 ]
               },
               {
@@ -1261,7 +1325,12 @@
                   "GET /api/models",
                   "GET /api/models/details",
                   "GET /api/models/parameters",
-                  "GET /api/models/base"
+                  "GET /api/models/base",
+                  "GET /api/models/newest",
+                  "GET /api/models/datasheet",
+                  "GET /api/models/datasheet/entry",
+                  "PUT /api/models/datasheet/overrides",
+                  "DELETE /api/models/datasheet/overrides/{id}"
                 ]
               },
               {
@@ -1294,8 +1363,10 @@
                   "POST /api/mcp/client/{id}/verify-headers",
                   "POST /api/mcp/client/{id}/verify-exchange",
                   "GET /api/mcp/sessions",
+                  "POST /api/mcp/sessions/connect",
                   "DELETE /api/mcp/sessions/{id}",
                   "POST /api/mcp/sessions/{id}/reauth",
+                  "POST /api/mcp/sessions/{id}/refresh",
                   "GET /api/mcp/per-user-headers/flows/{id}",
                   "PUT /api/mcp/per-user-headers/flows/{id}",
                   "DELETE /api/mcp/per-user-headers/credential/{id}"
@@ -1335,6 +1406,7 @@
                   "PUT /api/agents/{name}",
                   "DELETE /api/agents/{name}",
                   "POST /api/agents/inspect",
+                  "POST /api/agents/{name}/inspect",
                   "GET /api/agents/push-configs",
                   "DELETE /api/agents/push-configs/{agent}/{task}/{config}",
                   "GET /api/agents/history",
@@ -1361,6 +1433,33 @@
                 ]
               },
               {
+                "group": "Relays",
+                "expanded": false,
+                "pages": [
+                  "GET /api/relays",
+                  "POST /api/relays",
+                  "GET /api/relays/{name}",
+                  "PUT /api/relays/{name}",
+                  "DELETE /api/relays/{name}",
+                  "POST /api/relays/usage-preview",
+                  "POST /api/relays/openapi-spec",
+                  "GET /api/relays/{name}/access-profiles",
+                  "GET /api/relay-logs",
+                  "DELETE /api/relay-logs",
+                  "GET /api/relay-logs/{id}",
+                  "GET /api/relay-logs/stats",
+                  "GET /api/relay-logs/filterdata",
+                  "GET /api/relay-logs/histogram",
+                  "GET /api/relay-logs/top-endpoints",
+                  "GET /relay/{endpoint}/{path}",
+                  "POST /relay/{endpoint}/{path}",
+                  "PUT /relay/{endpoint}/{path}",
+                  "PATCH /relay/{endpoint}/{path}",
+                  "DELETE /relay/{endpoint}/{path}",
+                  "HEAD /relay/{endpoint}/{path}"
+                ]
+              },
+              {
                 "group": "OAuth",
                 "expanded": false,
                 "pages": [
@@ -1372,23 +1471,14 @@
                 ]
               },
               {
-                "group": "Circuit Breaker",
-                "expanded": false,
-                "pages": [
-                  "GET /api/circuit-breaker/policies",
-                  "POST /api/circuit-breaker/policies",
-                  "PUT /api/circuit-breaker/policies/{name}",
-                  "DELETE /api/circuit-breaker/policies/{name}",
-                  "GET /api/circuit-breaker/state"
-                ]
-              },
-              {
                 "group": "Logging",
                 "expanded": false,
                 "pages": [
                   "GET /api/logs",
                   "DELETE /api/logs",
+                  "GET /api/logs/search",
                   "GET /api/logs/{id}",
+                  "GET /api/logs/{id}/trace",
                   "GET /api/logs/sessions/{session_id}",
                   "GET /api/logs/sessions/{session_id}/summary",
                   "GET /api/logs/stats",
@@ -1421,6 +1511,7 @@
                   "GET /api/mcp-logs/filterdata",
                   "GET /api/mcp-logs/histogram",
                   "GET /api/mcp-logs/histogram/cost",
+                  "GET /api/mcp-logs/histogram/latency",
                   "GET /api/mcp-logs/histogram/top-tools"
                 ]
               },
@@ -1495,6 +1586,8 @@
                   "GET /ws",
                   "GET /mcp",
                   "POST /mcp",
+                  "GET /v1/mcp",
+                  "POST /v1/mcp",
                   "GET /metrics",
                   "POST /inspect"
                 ]
@@ -1535,6 +1628,19 @@
                 ]
               },
               {
+                "group": "News Feeds",
+                "expanded": false,
+                "pages": [
+                  "GET /api/rss/feeds",
+                  "POST /api/rss/feeds",
+                  "PUT /api/rss/feeds/{id}",
+                  "DELETE /api/rss/feeds/{id}",
+                  "GET /api/rss/items",
+                  "GET /api/rss/settings",
+                  "PUT /api/rss/settings"
+                ]
+              },
+              {
                 "group": "Warp",
                 "expanded": false,
                 "pages": [
@@ -1543,6 +1649,9 @@
                   "POST /api/warp/log-index/backfill",
                   "GET /api/warp/log-index/backfill/status",
                   "POST /api/warp/log-index/backfill/cancel",
+                  "POST /api/warp/log-index/topics",
+                  "GET /api/warp/log-index/topics/status",
+                  "POST /api/warp/log-index/topics/cancel",
                   "POST /api/warp/chat",
                   "GET /api/warp/log-index/status",
                   "GET /api/warp/conversations",
@@ -1619,10 +1728,7 @@
                   "GET /api/governance/users/email/{email}",
                   "GET /api/governance/users/me/permissions",
                   "GET /api/governance/users/me/vk-creation-policy",
-                  "PUT /api/governance/users/{user_id}/role",
-                  "POST /api/governance/users/{user_id}/governance",
-                  "PUT /api/governance/users/{user_id}/governance",
-                  "DELETE /api/governance/users/{user_id}/governance"
+                  "PUT /api/governance/users/{user_id}/role"
                 ]
               },
               {
@@ -1686,7 +1792,9 @@
                   "POST /api/governance/projects/{project_id}/members",
                   "PUT /api/governance/projects/{project_id}/members/{member_id}",
                   "DELETE /api/governance/projects/{project_id}/members/{member_id}",
-                  "GET /api/governance/users/{user_id}/projects"
+                  "GET /api/governance/users/{user_id}/projects",
+                  "GET /api/scim/providers/{name}/attribute-mappings/project",
+                  "PUT /api/scim/providers/{name}/attribute-mappings/project"
                 ]
               },
               {
@@ -1721,7 +1829,8 @@
                 "expanded": false,
                 "pages": [
                   "GET /api/governance/budgets",
-                  "GET /api/governance/rate-limits"
+                  "GET /api/governance/rate-limits",
+                  "POST /api/governance/budget-requests/{request_id}/approve"
                 ]
               },
               {
@@ -1771,7 +1880,41 @@
                 ]
               },
               {
-                "group": "Complexity Analyzer",
+                "group": "Routers",
+                "expanded": false,
+                "pages": [
+                  "GET /api/routing/model-routers",
+                  "POST /api/routing/model-routers",
+                  "GET /api/routing/model-routers/defaults",
+                  "GET /api/routing/model-routers/{router_id}",
+                  "PUT /api/routing/model-routers/{router_id}",
+                  "DELETE /api/routing/model-routers/{router_id}",
+                  "POST /api/routing/model-routers/{router_id}/reset",
+                  "PUT /api/routing/model-routers/{router_id}/targets",
+                  "PUT /api/routing/model-routers/{router_id}/routing",
+                  "GET /api/routing/model-routers/{router_id}/status",
+                  "POST /api/routing/model-routers/{router_id}/status/retry",
+                  "POST /api/routing/model-routers/{router_id}/classify"
+                ]
+              },
+              {
+                "group": "Phrase Suggestions",
+                "expanded": false,
+                "pages": [
+                  "GET /api/routing/model-routers/{router_id}/suggestions",
+                  "GET /api/routing/model-routers/{router_id}/suggestions/{suggestion_id}",
+                  "PUT /api/routing/model-routers/{router_id}/suggestions/{suggestion_id}/status",
+                  "GET /api/routing/model-routers/{router_id}/suggestions/runs",
+                  "POST /api/routing/model-routers/{router_id}/suggestions/runs",
+                  "GET /api/routing/model-routers/{router_id}/suggestions/runs/estimate",
+                  "POST /api/routing/model-routers/{router_id}/suggestions/runs/{run_id}/cancel",
+                  "POST /api/routing/model-routers/{router_id}/suggestions/test",
+                  "POST /api/routing/model-routers/{router_id}/suggestions/impact",
+                  "POST /api/routing/model-routers/{router_id}/phrases"
+                ]
+              },
+              {
+                "group": "Complexity Analyzer (deprecated)",
                 "expanded": false,
                 "pages": [
                   "GET /api/routing/complexity-analyzer-config",
@@ -1779,6 +1922,25 @@
                   "POST /api/routing/complexity-analyzer-config/reset",
                   "GET /api/routing/complexity-analyzer-status",
                   "POST /api/routing/complexity-analyzer-status/retry"
+                ]
+              },
+              {
+                "group": "Adaptive Routing",
+                "expanded": false,
+                "pages": [
+                  "GET /api/adaptive-routing/config",
+                  "PUT /api/adaptive-routing/config"
+                ]
+              },
+              {
+                "group": "Circuit Breaker",
+                "expanded": false,
+                "pages": [
+                  "GET /api/circuit-breaker/policies",
+                  "POST /api/circuit-breaker/policies",
+                  "PUT /api/circuit-breaker/policies/{name}",
+                  "DELETE /api/circuit-breaker/policies/{name}",
+                  "GET /api/circuit-breaker/state"
                 ]
               }
             ]
@@ -1895,6 +2057,14 @@
                   "GET /api/audit-logs/{id}",
                   "GET /api/audit-logs/{id}/verify"
                 ]
+              },
+              {
+                "group": "Adaptive Routing",
+                "expanded": false,
+                "pages": [
+                  "GET /api/load-balancer-config",
+                  "PUT /api/load-balancer-config"
+                ]
               }
             ]
           }
@@ -1960,9 +2130,27 @@
             "item": "Open Source",
             "icon": "rocket",
             "pages": [
-              "changelogs/v2.3.0",
-              "changelogs/v2.2.6",
-              "changelogs/v2.2.5",
+              "changelogs/v2.8.0",
+              {
+                "group": "November 2026",
+                "pages": [
+                  "changelogs/v2.7.0",
+                  "changelogs/v2.6.0",
+                  "changelogs/v2.5.1",
+                  "changelogs/v2.5.0"
+                ]
+              },
+              {
+                "group": "October 2026",
+                "pages": [
+                  "changelogs/v2.4.0",
+                  "changelogs/v2.3.2",
+                  "changelogs/v2.3.1",
+                  "changelogs/v2.3.0",
+                  "changelogs/v2.2.6",
+                  "changelogs/v2.2.5"
+                ]
+              },
               {
                 "group": "September 2026",
                 "pages": [
@@ -2192,9 +2380,28 @@
             "item": "Enterprise",
             "icon": "building",
             "pages": [
-              "changelogs/ent-v2.3.0",
-              "changelogs/ent-v2.2.6",
-              "changelogs/ent-v2.2.5",
+              "changelogs/ent-v2.8.0",
+              {
+                "group": "November 2026",
+                "pages": [
+                  "changelogs/ent-v2.7.0",
+                  "changelogs/ent-v2.6.0",
+                  "changelogs/ent-v2.5.2",
+                  "changelogs/ent-v2.5.1",
+                  "changelogs/ent-v2.5.0"
+                ]
+              },
+              {
+                "group": "October 2026",
+                "pages": [
+                  "changelogs/ent-v2.4.0",
+                  "changelogs/ent-v2.3.2",
+                  "changelogs/ent-v2.3.1",
+                  "changelogs/ent-v2.3.0",
+                  "changelogs/ent-v2.2.6",
+                  "changelogs/ent-v2.2.5"
+                ]
+              },
               {
                 "group": "September 2026",
                 "pages": [
@@ -2298,8 +2505,23 @@
             "item": "Edge",
             "icon": "grip",
             "pages": [
-              "changelogs/edge-v0.9.3",
-              "changelogs/edge-v0.9.2",
+              "changelogs/edge-v1.1.0",
+              {
+                "group": "November 2026",
+                "pages": [
+                  "changelogs/edge-v1.0.2",
+                  "changelogs/edge-v1.0.1"
+                ]
+              },
+              {
+                "group": "October 2026",
+                "pages": [
+                  "changelogs/edge-v1.0.0",
+                  "changelogs/edge-v0.9.4",
+                  "changelogs/edge-v0.9.3",
+                  "changelogs/edge-v0.9.2"
+                ]
+              },
               {
                 "group": "September 2026",
                 "pages": [
@@ -2360,6 +2582,14 @@
             "item": "Helm",
             "icon": "box",
             "pages": [
+              "changelogs/helm-v2.1.53",
+              "changelogs/helm-v2.1.52",
+              "changelogs/helm-v2.1.51",
+              "changelogs/helm-v2.1.50",
+              "changelogs/helm-v2.1.49",
+              "changelogs/helm-v2.1.48",
+              "changelogs/helm-v2.1.47",
+              "changelogs/helm-v2.1.46",
               "changelogs/helm-v2.1.45",
               "changelogs/helm-v2.1.44",
               "changelogs/helm-v2.1.43",
@@ -2464,6 +2694,106 @@
     ]
   },
   "redirects": [
+    {
+      "source": "/features/mcp",
+      "destination": "/mcp/overview"
+    },
+    {
+      "source": "/enterprise/vault-support",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/integrations/vaults/aws-secrets-manager",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/integrations/vaults/azure-key-vault",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/integrations/vaults/hashicorp-vault",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/integrations/vaults/google-secret-manager",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/benchmarks",
+      "destination": "/benchmarking/getting-started"
+    },
+    {
+      "source": "/features/custom-providers",
+      "destination": "/providers/custom-providers"
+    },
+    {
+      "source": "/governance/virtual-keys",
+      "destination": "/features/governance/virtual-keys"
+    },
+    {
+      "source": "/features/virtual-keys",
+      "destination": "/features/governance/virtual-keys"
+    },
+    {
+      "source": "/features/routing-rules",
+      "destination": "/providers/routing-rules"
+    },
+    {
+      "source": "/features/governance/routing-rules",
+      "destination": "/providers/routing-rules"
+    },
+    {
+      "source": "/migrations/litellm",
+      "destination": "/migration-guides/litellm"
+    },
+    {
+      "source": "/integrations/claude-code",
+      "destination": "/cli-agents/claude-code"
+    },
+    {
+      "source": "/guides/claude-code",
+      "destination": "/cli-agents/claude-code"
+    },
+    {
+      "source": "/providers/supported-providers/custom-providers",
+      "destination": "/providers/custom-providers"
+    },
+    {
+      "source": "/features/guardrails",
+      "destination": "/enterprise/guardrails"
+    },
+    {
+      "source": "/features/governance/guardrails",
+      "destination": "/enterprise/guardrails"
+    },
+    {
+      "source": "/enterprise/kafka-connector",
+      "destination": "/features/observability/kafka"
+    },
+    {
+      "source": "/providers/ollama",
+      "destination": "/providers/supported-providers/ollama"
+    },
+    {
+      "source": "/cli-agents/codex",
+      "destination": "/cli-agents/codex-cli"
+    },
+    {
+      "source": "/providers/overview",
+      "destination": "/providers/supported-providers/overview"
+    },
+    {
+      "source": "/relays/access",
+      "destination": "/features/governance/virtual-keys#relay-access"
+    },
+    {
+      "source": "/relays/logs",
+      "destination": "/relays/overview#see-every-call"
+    },
+    {
+      "source": "/relays/streaming",
+      "destination": "/relays/routes#streaming"
+    },
     {
       "source": "/features/governance/complexity-router",
       "destination": "/features/complexity-router"
@@ -2594,7 +2924,11 @@
     },
     {
       "source": "/enterprise/intelligent-load-balancing",
-      "destination": "/enterprise/adaptive-load-balancing"
+      "destination": "/enterprise/adaptive-routing/overview"
+    },
+    {
+      "source": "/enterprise/adaptive-load-balancing",
+      "destination": "/enterprise/adaptive-routing/overview"
     },
     {
       "source": "/enterprise/setting-up-okta",
@@ -2603,6 +2937,26 @@
     {
       "source": "/enterprise/setting-up-entra",
       "destination": "/enterprise/setting-up-entra/oidc"
+    },
+    {
+      "source": "/enterprise/workload-identity/entra",
+      "destination": "/enterprise/workload-identity/overview"
+    },
+    {
+      "source": "/enterprise/workload-identity/azure",
+      "destination": "/enterprise/workload-identity/overview"
+    },
+    {
+      "source": "/enterprise/workload-identity/aws",
+      "destination": "/enterprise/workload-identity/overview"
+    },
+    {
+      "source": "/enterprise/workload-identity/oidc",
+      "destination": "/enterprise/workload-identity/overview"
+    },
+    {
+      "source": "/enterprise/workload-identity/trusted-issuers",
+      "destination": "/enterprise/workload-identity/overview"
     },
     {
       "source": "/enterprise/setting-up-zitadel",

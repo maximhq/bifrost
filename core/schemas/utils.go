@@ -1,15 +1,18 @@
 package schemas
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 // Ptr creates a pointer to any value.
@@ -44,6 +47,18 @@ func SecretVarAsString(e *SecretVar) string {
 		return e.ref
 	}
 	return e.GetValue()
+}
+
+// NewSecretVarMap wraps each value of a string map in a SecretVar via NewSecretVar.
+func NewSecretVarMap(values map[string]string) map[string]SecretVar {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]SecretVar, len(values))
+	for name, value := range values {
+		out[name] = *NewSecretVar(value)
+	}
+	return out
 }
 
 // knownProvidersMu protects concurrent access to knownProviders.
@@ -781,6 +796,9 @@ func DeepCopyChatMessage(original ChatMessage) ChatMessage {
 			copyRefusal := *original.ChatAssistantMessage.Refusal
 			copy.ChatAssistantMessage.Refusal = &copyRefusal
 		}
+		if len(original.ChatAssistantMessage.Context) > 0 {
+			copy.ChatAssistantMessage.Context = append(json.RawMessage(nil), original.ChatAssistantMessage.Context...)
+		}
 
 		// Deep copy Annotations
 		if original.ChatAssistantMessage.Annotations != nil {
@@ -835,6 +853,13 @@ func DeepCopyChatMessage(original ChatMessage) ChatMessage {
 				if toolCall.Function.Name != nil {
 					copyName := *toolCall.Function.Name
 					copyToolCall.Function.Name = &copyName
+				}
+				if toolCall.Custom != nil {
+					copyCustom := *toolCall.Custom
+					if toolCall.Custom.Name != nil {
+						copyCustom.Name = Ptr(*toolCall.Custom.Name)
+					}
+					copyToolCall.Custom = &copyCustom
 				}
 				if len(toolCall.ExtraContent) > 0 {
 					copyToolCall.ExtraContent = append(json.RawMessage(nil), toolCall.ExtraContent...)
@@ -891,6 +916,7 @@ func deepCopyChatContentBlock(original ChatContentBlock) ChatContentBlock {
 
 	if original.File != nil {
 		copyFile := ChatInputFile{}
+		copyFile.FileContent = bytes.Clone(original.File.FileContent)
 		if original.File.FileData != nil {
 			copyFileData := *original.File.FileData
 			copyFile.FileData = &copyFileData
@@ -946,6 +972,10 @@ func deepCopyChatContentBlock(original ChatContentBlock) ChatContentBlock {
 		if original.PromptCacheBreakpoint.Mode != nil {
 			copyMode := *original.PromptCacheBreakpoint.Mode
 			copyPromptCacheBreakpoint.Mode = &copyMode
+		}
+		if original.PromptCacheBreakpoint.TTL != nil {
+			copyTTL := *original.PromptCacheBreakpoint.TTL
+			copyPromptCacheBreakpoint.TTL = &copyTTL
 		}
 		copy.PromptCacheBreakpoint = copyPromptCacheBreakpoint
 	}
@@ -1021,9 +1051,16 @@ func DeepCopyChatTool(original ChatTool) ChatTool {
 		copyTool.Annotations = copyAnnotations
 	}
 
+	if original.MCP != nil {
+		copyTool.MCP = original.MCP.Clone()
+	}
+
 	// Deep copy Custom if present
 	if original.Custom != nil {
-		copyTool.Custom = &ChatToolCustom{}
+		copyTool.Custom = &ChatToolCustom{Name: original.Custom.Name}
+		if original.Custom.Description != nil {
+			copyTool.Custom.Description = Ptr(*original.Custom.Description)
+		}
 
 		if original.Custom.Format != nil {
 			copyFormat := &ChatToolCustomFormat{
@@ -1212,7 +1249,7 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 		copyParams.Description = &copyParamDesc
 	}
 	if original.Required != nil {
-		copyParams.Required = append([]string(nil), original.Required...)
+		copyParams.Required = append(make([]string, 0, len(original.Required)), original.Required...)
 	}
 	if original.Properties != nil {
 		copyParams.Properties = deepCopyOrderedMap(original.Properties)
@@ -1480,6 +1517,10 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 		if original.ResponsesToolMessage.Namespace != nil {
 			copyNamespace := *original.ResponsesToolMessage.Namespace
 			copy.ResponsesToolMessage.Namespace = &copyNamespace
+		}
+
+		if original.ResponsesToolMessage.EncryptedFunctionArgs != nil {
+			copy.ResponsesToolMessage.EncryptedFunctionArgs = new(slices.Clone(*original.ResponsesToolMessage.EncryptedFunctionArgs))
 		}
 
 		if original.ResponsesToolMessage.Execution != nil {
@@ -1957,6 +1998,85 @@ func deepCopyApplyPatchCall(original *ResponsesApplyPatchCall) *ResponsesApplyPa
 	return &copied
 }
 
+// DeepCopyResponsesOutputMessageContentTextAnnotation returns an annotation that shares no
+// pointer or slice with the original.
+func DeepCopyResponsesOutputMessageContentTextAnnotation(annotation ResponsesOutputMessageContentTextAnnotation) ResponsesOutputMessageContentTextAnnotation {
+	copyAnnotation := ResponsesOutputMessageContentTextAnnotation{
+		Type:          annotation.Type,
+		SourceContent: append([]string(nil), annotation.SourceContent...),
+	}
+	if annotation.Index != nil {
+		copyIndex := *annotation.Index
+		copyAnnotation.Index = &copyIndex
+	}
+	if annotation.FileID != nil {
+		copyFileID := *annotation.FileID
+		copyAnnotation.FileID = &copyFileID
+	}
+	if annotation.Text != nil {
+		copyText := *annotation.Text
+		copyAnnotation.Text = &copyText
+	}
+	if annotation.StartIndex != nil {
+		copyStartIndex := *annotation.StartIndex
+		copyAnnotation.StartIndex = &copyStartIndex
+	}
+	if annotation.EndIndex != nil {
+		copyEndIndex := *annotation.EndIndex
+		copyAnnotation.EndIndex = &copyEndIndex
+	}
+	if annotation.Filename != nil {
+		copyFilename := *annotation.Filename
+		copyAnnotation.Filename = &copyFilename
+	}
+	if annotation.Title != nil {
+		copyTitle := *annotation.Title
+		copyAnnotation.Title = &copyTitle
+	}
+	if annotation.URL != nil {
+		copyURL := *annotation.URL
+		copyAnnotation.URL = &copyURL
+	}
+	if annotation.ContainerID != nil {
+		copyContainerID := *annotation.ContainerID
+		copyAnnotation.ContainerID = &copyContainerID
+	}
+	// Deep copy Anthropic-specific annotation fields.
+	if annotation.StartCharIndex != nil {
+		copyStartCharIndex := *annotation.StartCharIndex
+		copyAnnotation.StartCharIndex = &copyStartCharIndex
+	}
+	if annotation.EndCharIndex != nil {
+		copyEndCharIndex := *annotation.EndCharIndex
+		copyAnnotation.EndCharIndex = &copyEndCharIndex
+	}
+	if annotation.StartPageNumber != nil {
+		copyStartPageNumber := *annotation.StartPageNumber
+		copyAnnotation.StartPageNumber = &copyStartPageNumber
+	}
+	if annotation.EndPageNumber != nil {
+		copyEndPageNumber := *annotation.EndPageNumber
+		copyAnnotation.EndPageNumber = &copyEndPageNumber
+	}
+	if annotation.StartBlockIndex != nil {
+		copyStartBlockIndex := *annotation.StartBlockIndex
+		copyAnnotation.StartBlockIndex = &copyStartBlockIndex
+	}
+	if annotation.EndBlockIndex != nil {
+		copyEndBlockIndex := *annotation.EndBlockIndex
+		copyAnnotation.EndBlockIndex = &copyEndBlockIndex
+	}
+	if annotation.Source != nil {
+		copySource := *annotation.Source
+		copyAnnotation.Source = &copySource
+	}
+	if annotation.EncryptedIndex != nil {
+		copyEncryptedIndex := *annotation.EncryptedIndex
+		copyAnnotation.EncryptedIndex = &copyEncryptedIndex
+	}
+	return copyAnnotation
+}
+
 // deepCopyResponsesMessageContentBlock creates a deep copy of a ResponsesMessageContentBlock
 func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock) ResponsesMessageContentBlock {
 	copy := ResponsesMessageContentBlock{
@@ -1991,6 +2111,10 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		if original.PromptCacheBreakpoint.Mode != nil {
 			copyMode := *original.PromptCacheBreakpoint.Mode
 			copyPromptCacheBreakpoint.Mode = &copyMode
+		}
+		if original.PromptCacheBreakpoint.TTL != nil {
+			copyTTL := *original.PromptCacheBreakpoint.TTL
+			copyPromptCacheBreakpoint.TTL = &copyTTL
 		}
 		copy.PromptCacheBreakpoint = copyPromptCacheBreakpoint
 	}
@@ -2031,6 +2155,20 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		copy.MediaResolution = copyMediaResolution
 	}
 
+	if vm := original.VideoMetadata; vm != nil {
+		copyVideoMetadata := &VideoMetadata{}
+		if vm.FPS != nil {
+			copyVideoMetadata.FPS = new(*vm.FPS)
+		}
+		if vm.StartOffset != nil {
+			copyVideoMetadata.StartOffset = new(*vm.StartOffset)
+		}
+		if vm.EndOffset != nil {
+			copyVideoMetadata.EndOffset = new(*vm.EndOffset)
+		}
+		copy.VideoMetadata = copyVideoMetadata
+	}
+
 	// The guard marker is replayed to Bedrock verbatim; copy the qualifiers slice so the
 	// two blocks never share backing storage.
 	if original.GuardContent != nil {
@@ -2058,6 +2196,7 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 	// Deep copy ResponsesInputMessageContentBlockFile
 	if original.ResponsesInputMessageContentBlockFile != nil {
 		copyFile := &ResponsesInputMessageContentBlockFile{}
+		copyFile.FileContent = bytes.Clone(original.ResponsesInputMessageContentBlockFile.FileContent)
 		if original.ResponsesInputMessageContentBlockFile.FileData != nil {
 			copyFileData := *original.ResponsesInputMessageContentBlockFile.FileData
 			copyFile.FileData = &copyFileData
@@ -2095,79 +2234,7 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		if original.ResponsesOutputMessageContentText.Annotations != nil {
 			copyText.Annotations = make([]ResponsesOutputMessageContentTextAnnotation, len(original.ResponsesOutputMessageContentText.Annotations))
 			for i, annotation := range original.ResponsesOutputMessageContentText.Annotations {
-				copyAnnotation := ResponsesOutputMessageContentTextAnnotation{
-					Type: annotation.Type,
-				}
-				if annotation.Index != nil {
-					copyIndex := *annotation.Index
-					copyAnnotation.Index = &copyIndex
-				}
-				if annotation.FileID != nil {
-					copyFileID := *annotation.FileID
-					copyAnnotation.FileID = &copyFileID
-				}
-				if annotation.Text != nil {
-					copyText := *annotation.Text
-					copyAnnotation.Text = &copyText
-				}
-				if annotation.StartIndex != nil {
-					copyStartIndex := *annotation.StartIndex
-					copyAnnotation.StartIndex = &copyStartIndex
-				}
-				if annotation.EndIndex != nil {
-					copyEndIndex := *annotation.EndIndex
-					copyAnnotation.EndIndex = &copyEndIndex
-				}
-				if annotation.Filename != nil {
-					copyFilename := *annotation.Filename
-					copyAnnotation.Filename = &copyFilename
-				}
-				if annotation.Title != nil {
-					copyTitle := *annotation.Title
-					copyAnnotation.Title = &copyTitle
-				}
-				if annotation.URL != nil {
-					copyURL := *annotation.URL
-					copyAnnotation.URL = &copyURL
-				}
-				if annotation.ContainerID != nil {
-					copyContainerID := *annotation.ContainerID
-					copyAnnotation.ContainerID = &copyContainerID
-				}
-				// Deep copy Anthropic-specific annotation fields.
-				if annotation.StartCharIndex != nil {
-					copyStartCharIndex := *annotation.StartCharIndex
-					copyAnnotation.StartCharIndex = &copyStartCharIndex
-				}
-				if annotation.EndCharIndex != nil {
-					copyEndCharIndex := *annotation.EndCharIndex
-					copyAnnotation.EndCharIndex = &copyEndCharIndex
-				}
-				if annotation.StartPageNumber != nil {
-					copyStartPageNumber := *annotation.StartPageNumber
-					copyAnnotation.StartPageNumber = &copyStartPageNumber
-				}
-				if annotation.EndPageNumber != nil {
-					copyEndPageNumber := *annotation.EndPageNumber
-					copyAnnotation.EndPageNumber = &copyEndPageNumber
-				}
-				if annotation.StartBlockIndex != nil {
-					copyStartBlockIndex := *annotation.StartBlockIndex
-					copyAnnotation.StartBlockIndex = &copyStartBlockIndex
-				}
-				if annotation.EndBlockIndex != nil {
-					copyEndBlockIndex := *annotation.EndBlockIndex
-					copyAnnotation.EndBlockIndex = &copyEndBlockIndex
-				}
-				if annotation.Source != nil {
-					copySource := *annotation.Source
-					copyAnnotation.Source = &copySource
-				}
-				if annotation.EncryptedIndex != nil {
-					copyEncryptedIndex := *annotation.EncryptedIndex
-					copyAnnotation.EncryptedIndex = &copyEncryptedIndex
-				}
-				copyText.Annotations[i] = copyAnnotation
+				copyText.Annotations[i] = DeepCopyResponsesOutputMessageContentTextAnnotation(annotation)
 			}
 		}
 
@@ -2301,12 +2368,23 @@ func IsDeepSeekModel(model string) bool {
 // "kimina-prover", and this predicate gates a lossy schema rewrite, so a false
 // positive quietly degrades a model that was fine.
 func IsMoonshotModel(model string) bool {
-	for _, segment := range strings.FieldsFunc(strings.ToLower(model), func(r rune) bool {
-		return r == '/' || r == '.' || r == ':'
-	}) {
-		if segment == "moonshotai" || strings.HasPrefix(segment, "kimi-") {
+	for start := 0; start < len(model); {
+		for start < len(model) && (model[start] == '/' || model[start] == '.' || model[start] == ':') {
+			start++
+		}
+		if start >= len(model) {
+			break
+		}
+		end := start
+		for end < len(model) && model[end] != '/' && model[end] != '.' && model[end] != ':' {
+			end++
+		}
+		segment := model[start:end]
+		if (len(segment) == len("moonshotai") && strings.EqualFold(segment, "moonshotai")) ||
+			(len(segment) >= len("kimi-") && strings.EqualFold(segment[:len("kimi-")], "kimi-")) {
 			return true
 		}
+		start = end
 	}
 	return false
 }
@@ -2345,6 +2423,29 @@ func IsGPT56Model(model string) bool {
 // ModelCaps.SupportsPromptCacheBreakpoint: the gpt-5.6 and gpt-6 families.
 func ModelSupportsPromptCacheBreakpoint(model string) bool {
 	return IsGPT56Model(model) || strings.Contains(strings.ToLower(model), "gpt-6")
+}
+
+// ModelSupportsRootSchemaComposition is the name-based fallback for
+// ModelCaps.SupportsRootSchemaComposition: OpenAI gpt-5 and later accept a root
+// oneOf/anyOf/allOf in function parameters; gpt-4.x, gpt-4o, gpt-3.5 and the o-series
+// reject it with a 400. Any other model reports false, so its root composition is
+// flattened. The major version is one digit, so Azure's "gpt-35-turbo" (gpt-3.5) is not
+// read as 35.
+func ModelSupportsRootSchemaComposition(model string) bool {
+	lower := strings.ToLower(model)
+	for start := 0; start < len(lower); {
+		idx := strings.Index(lower[start:], "gpt-")
+		if idx < 0 {
+			return false
+		}
+		i := start + idx + len("gpt-")
+		start = i
+		if i < len(lower) && lower[i] >= '5' && lower[i] <= '9' &&
+			(i+1 == len(lower) || lower[i+1] < '0' || lower[i+1] > '9') {
+			return true
+		}
+	}
+	return false
 }
 
 // IsAnthropicModel checks if the model is an Anthropic model.
@@ -2430,6 +2531,31 @@ func IsPerplexityDeciderModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(model), "pplx-decider")
 }
 
+// IsFireworksDecisionModel checks if the model is one of Fireworks' decision models
+// ("accounts/fireworks/models/rune"), served on its systemone endpoint rather than
+// chat. Fireworks also accepts the short forms "rune" and "fireworks/rune". Later
+// variants share the name ("rune-...").
+func IsFireworksDecisionModel(model string) bool {
+	model = strings.ToLower(model)
+	model = strings.TrimPrefix(model, "accounts/fireworks/models/")
+	model = strings.TrimPrefix(model, "fireworks/")
+	return model == "rune" || strings.HasPrefix(model, "rune-")
+}
+
+// IsBasetenDecisionModel checks if the model is one of Baseten's decision models
+// ("decision-models/baseten-joey-2b-latest"), served on Model APIs' /v1/systemone
+// rather than chat. Baseten namespaces all of them under decision-models/.
+func IsBasetenDecisionModel(model string) bool {
+	return strings.HasPrefix(strings.ToLower(model), "decision-models/")
+}
+
+// IsGeminiDecisionModel checks if the model is a Gemini Decision model
+// ("gemini-decision-1"), served on the Gemini API's /v1beta/decisions rather
+// than generateContent. The API's "models/" resource prefix is accepted.
+func IsGeminiDecisionModel(model string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(strings.ToLower(model), "models/"), "gemini-decision-")
+}
+
 // ollamaDecisionModelPrefixes are the System One model families in Ollama's
 // library, served on its /v1/systemone endpoint rather than chat.
 var ollamaDecisionModelPrefixes = []string{"nimble", "tev1", "clef", "laya"}
@@ -2456,11 +2582,22 @@ func IsMicrosoftDecisionModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(model), "microsoft-decision")
 }
 
-// IsDatabricksDecisionModel checks if the model is Databricks' ai_decide AI Function,
-// served on the workspace's AI Functions endpoint rather than a serving endpoint. It is a
-// single function, so the match is on the exact name.
+// IsDatabricksDecisionModel checks if the model answers decisions natively on Databricks:
+// the ai_decide AI Function, served on the workspace's AI Functions endpoint and matched
+// on its exact name, or a System One model (see IsDatabricksSystemOneModel).
 func IsDatabricksDecisionModel(model string) bool {
-	return strings.EqualFold(model, "ai_decide")
+	return strings.EqualFold(model, "ai_decide") || IsDatabricksSystemOneModel(model)
+}
+
+// IsDatabricksSystemOneModel checks if the model is a System One model service that a
+// workspace's Unity Gateway serves on its systemone endpoint: an OpenJev or TypeSafe AI
+// Jev model, by its Unity Catalog name ("system.ai.openjev-qwen35-4b",
+// "system.ai.typesafeai-jev-1-14-0"). The endpoint takes only Unity Catalog names, so
+// their serving endpoint names ("databricks-openjev-qwen35-4b") do not match. Later
+// versions share the prefixes.
+func IsDatabricksSystemOneModel(model string) bool {
+	name, ok := strings.CutPrefix(strings.ToLower(model), "system.ai.")
+	return ok && (strings.HasPrefix(name, "openjev") || strings.HasPrefix(name, "typesafeai-jev"))
 }
 
 // BedrockModelSupportsCachePoints reports whether the Bedrock model supports
@@ -2639,6 +2776,36 @@ func IsLlamaModel(model string) bool {
 
 func IsGeminiModel(model string) bool {
 	return strings.Contains(model, "gemini")
+}
+
+// IsGemini3PlusModel reports whether model names Gemini 3 or later.
+func IsGemini3PlusModel(model string) bool {
+	model = strings.ToLower(model)
+	idx := strings.Index(model, "gemini-")
+	if idx == -1 {
+		return false
+	}
+	afterPrefix := model[idx+7:] // len("gemini-") = 7
+	if len(afterPrefix) == 0 {
+		return false
+	}
+	firstChar := afterPrefix[0]
+	if firstChar < '0' || firstChar > '9' {
+		return false
+	}
+	return firstChar >= '3'
+}
+
+// GeminiSearchUnits is how many search units queries Google Search queries bill as: Gemini 3 and
+// later bill each query, an older model bills one unit however many ran.
+func GeminiSearchUnits(queries int, model string) int {
+	if queries <= 0 {
+		return 0
+	}
+	if !IsGemini3PlusModel(model) {
+		return 1
+	}
+	return queries
 }
 
 func IsVeoModel(model string) bool {
@@ -2923,4 +3090,53 @@ func SameBaseModel(a, b string) bool {
 
 	// Compare normalized base names.
 	return BaseModelName(a) == BaseModelName(b)
+}
+
+// ProviderModel identifies a model on a configured provider. Model is the full upstream ID.
+type ProviderModel struct {
+	Provider ModelProvider `json:"provider"`
+	Model    string        `json:"model"`
+}
+
+// ParseQualifiedModel reads a provider/model header.
+func ParseQualifiedModel(value string) ProviderModel {
+	provider, model, _ := strings.Cut(value, "/")
+	return ProviderModel{Provider: ModelProvider(provider), Model: model}
+}
+
+// Valid matches the config schema: no whitespace anywhere and no slash in the provider.
+func (m ProviderModel) Valid() bool {
+	return m.Provider != "" && m.Model != "" && !strings.Contains(string(m.Provider), "/") &&
+		!strings.ContainsFunc(string(m.Provider), unicode.IsSpace) && !strings.ContainsFunc(m.Model, unicode.IsSpace)
+}
+
+func (m ProviderModel) QualifiedName() string {
+	return string(m.Provider) + "/" + m.Model
+}
+
+// SafeguardsClassifier configures both roles of gateway tool-use review.
+type SafeguardsClassifier struct {
+	Classifier ProviderModel `json:"classifier"`
+	Reviewer   ProviderModel `json:"reviewer"`
+}
+
+func (c *SafeguardsClassifier) Valid() bool {
+	return c == nil || c.Classifier.Valid() && c.Reviewer.Valid()
+}
+
+// UnmarshalJSON requires a complete model selection for both roles.
+func (c *SafeguardsClassifier) UnmarshalJSON(data []byte) error {
+	type fields SafeguardsClassifier
+	var decoded fields
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	pair := SafeguardsClassifier(decoded)
+	if !pair.Valid() {
+		return fmt.Errorf("classifier and reviewer each require a provider and model")
+	}
+	*c = pair
+	return nil
 }

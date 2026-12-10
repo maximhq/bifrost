@@ -9,19 +9,19 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestAgentRegistrationHashPreservesFieldBoundaries(t *testing.T) {
 	first := &schemas.AgentRegistration{
 		Name:         "fixture",
 		AgentCardURL: "https://example.com/tenant:b",
-		Tenant:       "c",
 	}
 	second := &schemas.AgentRegistration{
 		Name:         "fixture",
 		AgentCardURL: "https://example.com/",
-		Tenant:       "btenant:c",
 	}
 
 	firstHash, err := GenerateAgentRegistrationHash(first)
@@ -160,11 +160,10 @@ func TestUpdateAgentRegistrationReplacesMutableFieldsAndGrants(t *testing.T) {
 	created := time.Now().UTC().Add(-time.Hour)
 	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "fixture", AgentCardURL: "https://old.example", Enabled: true, ForwardAcceptedCredential: true, VirtualKeyIDs: []string{"old"}, CreatedAt: created, UpdatedAt: created}))
 	updated := time.Now().UTC()
-	require.NoError(t, store.UpdateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "fixture", AgentCardURL: "https://new.example", Tenant: "new", Enabled: false, VirtualKeyIDs: []string{"new-1", "new-2"}, CreatedAt: updated, UpdatedAt: updated}))
+	require.NoError(t, store.UpdateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "fixture", AgentCardURL: "https://new.example", Enabled: false, VirtualKeyIDs: []string{"new-1", "new-2"}, CreatedAt: updated, UpdatedAt: updated}))
 	got, err := store.GetAgentRegistration(ctx, "fixture")
 	require.NoError(t, err)
 	require.Equal(t, "https://new.example", got.AgentCardURL)
-	require.Equal(t, "new", got.Tenant)
 	require.False(t, got.Enabled)
 	require.False(t, got.ForwardAcceptedCredential)
 	require.False(t, got.ForwardAcceptedCredentialOverridesAuth)
@@ -291,4 +290,38 @@ func TestAgentDestinationPolicyHash(t *testing.T) {
 	changed, err := GenerateAgentRegistrationHash(reg)
 	require.NoError(t, err)
 	require.NotEqual(t, initial, changed)
+}
+
+// TestAgentRegistrationReadsHonorQueryScope checks that registration reads apply a
+// query scope from ctx, so the enterprise DAC wrapper can hide agents outside the
+// caller's scope. The scope narrows registration rows only: a visible agent still
+// comes back with all of its grants. A ctx without a scope reads every agent.
+func TestAgentRegistrationReadsHonorQueryScope(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	vk := &tables.TableVirtualKey{ID: "vk-agent-scope", Name: "Agent Scope", Value: *schemas.NewSecretVar("vk-agent-scope-value"), IsActive: schemas.Ptr(true)}
+	require.NoError(t, store.CreateVirtualKey(ctx, vk))
+	now := time.Now().UTC()
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "hidden", AgentCardURL: "https://example.com/hidden", Enabled: true, CreatedAt: now, UpdatedAt: now}))
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "visible", AgentCardURL: "https://example.com/visible", Enabled: true, AllowByDefault: true, VirtualKeyIDs: []string{vk.ID}, CreatedAt: now, UpdatedAt: now}))
+
+	scoped := queryscope.WithQueryScope(ctx, func(db *gorm.DB) *gorm.DB {
+		return db.Where("config_agent_registrations.allow_by_default = ?", true)
+	})
+
+	registrations, err := store.ListAgentRegistrations(scoped)
+	require.NoError(t, err)
+	require.Len(t, registrations, 1)
+	require.Equal(t, "visible", registrations[0].Name)
+	require.Equal(t, []string{vk.ID}, registrations[0].VirtualKeyIDs, "the scope narrows agents, not their grants")
+
+	got, err := store.GetAgentRegistration(scoped, "visible")
+	require.NoError(t, err)
+	require.Equal(t, []string{vk.ID}, got.VirtualKeyIDs)
+	_, err = store.GetAgentRegistration(scoped, "hidden")
+	require.ErrorIs(t, err, ErrNotFound)
+
+	registrations, err = store.ListAgentRegistrations(ctx)
+	require.NoError(t, err)
+	require.Len(t, registrations, 2, "an unscoped read sees every agent")
 }

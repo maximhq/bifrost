@@ -4,9 +4,13 @@
  * This utility handles:
  * - Development vs Production environment detection
  * - Dynamic port resolution
- * - URL generation for API calls and WebSocket connections
+ * - URL generation for API calls and WebSocket connections (always the page's own origin;
+ *   the Vite dev server proxies them in development)
  * - Automatic protocol detection (http/https, ws/wss)
+ * - The server.base_path prefix (see ./basePath)
  */
+
+import { getBasePath } from "./basePath";
 
 interface PortConfig {
 	port: string;
@@ -23,7 +27,9 @@ function getPortConfig(): PortConfig {
 	const isDevelopment = process.env.NODE_ENV === "development";
 
 	if (isDevelopment) {
-		// Development mode: Vite dev server runs on different port than Go server
+		// Development mode: the Vite dev server runs on a different port than the Go server.
+		// These values describe the Go server for example snippets only; API and WebSocket
+		// calls go through the Vite proxy on the page's own origin.
 		const port = process.env.BIFROST_PORT || "8080";
 		return {
 			port,
@@ -67,34 +73,33 @@ export function getPort(): string {
 }
 
 /**
- * Get the base URL for API calls (includes protocol and host)
+ * Get the base URL for API calls: always relative to the page, under the base path. In
+ * development the Vite dev server proxies /api to the Go server, so the browser sends the
+ * call to the page's own origin. The gateway refuses cookie-authenticated writes from any
+ * other origin, including another localhost port.
  */
 export function getApiBaseUrl(): string {
-	const config = getPortConfig();
-
-	if (config.isDevelopment) {
-		return `${config.baseUrl}/api`;
-	} else {
-		// Production mode: use relative URL for API calls
-		return "/api";
-	}
+	return `${getBasePath()}/api`;
 }
 
 /**
- * Get the WebSocket URL for real-time connections
+ * Get the WebSocket URL for real-time connections, on the page's own origin (the Vite dev
+ * server proxies /ws in development).
  */
 export function getWebSocketUrl(path: string = ""): string {
-	const config = getPortConfig();
 	const cleanPath = path.startsWith("/") ? path : `/${path}`;
-
-	return `${config.wsUrl}${cleanPath}`;
+	if (typeof window === "undefined") {
+		return `${getPortConfig().wsUrl}${getBasePath()}${cleanPath}`;
+	}
+	const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+	return `${wsProtocol}//${window.location.host}${getBasePath()}${cleanPath}`;
 }
 
 /**
  * Get the full base URL (for example code snippets)
  */
 export function getExampleBaseUrl(): string {
-	return getPortConfig().baseUrl;
+	return `${getPortConfig().baseUrl}${getBasePath()}`;
 }
 
 /**
@@ -112,16 +117,10 @@ export function isDevelopmentMode(): boolean {
 }
 
 /**
- * Generate a complete URL for a specific endpoint
+ * Generate a URL for a specific endpoint, relative to the page and under the base path. In
+ * development the Vite dev server proxies these paths (/api, /oauth2, /ws) to the Go server.
  */
 export function getEndpointUrl(endpoint: string): string {
-	const config = getPortConfig();
 	const cleanEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
-
-	if (config.isDevelopment) {
-		return `${config.baseUrl}${cleanEndpoint}`;
-	} else {
-		// Production mode: use relative URLs
-		return cleanEndpoint;
-	}
+	return `${getBasePath()}${cleanEndpoint}`;
 }

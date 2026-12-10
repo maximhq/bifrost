@@ -8,8 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -21,6 +24,7 @@ type Harness struct {
 	Label        string
 	Binary       string
 	InstallPkg   string
+	InstallURL   string // manual install instructions when InstallPkg is empty
 	VersionArgs  []string
 	BasePath     string
 	BaseURLEnv   string
@@ -101,7 +105,7 @@ var all = map[string]Harness{
 		},
 		PreLaunch:         codexPreLaunch,
 		WriteNativeConfig: codexWriteNativeConfig,
-		NativeConfigPath:  "~/.codex/auth.json, ~/.codex/config.toml",
+		NativeConfigPath:  "~/.codex/config.toml",
 	},
 	"gemini": {
 		ID:         "gemini",
@@ -111,10 +115,12 @@ var all = map[string]Harness{
 		VersionArgs: []string{
 			"--version",
 		},
-		BasePath:   "/genai",
-		BaseURLEnv: "GOOGLE_GEMINI_BASE_URL",
-		APIKeyEnv:  "GEMINI_API_KEY",
-		ModelEnv:   "GEMINI_MODEL",
+		WriteNativeConfig: geminiWriteNativeConfig,
+		NativeConfigPath:  "~/.gemini/settings.json and ~/.gemini/.env",
+		BasePath:          "/genai",
+		BaseURLEnv:        "GOOGLE_GEMINI_BASE_URL",
+		APIKeyEnv:         "GEMINI_API_KEY",
+		ModelEnv:          "GEMINI_MODEL",
 		RunArgsForMod: func(model string) []string {
 			if strings.TrimSpace(model) == "" {
 				return nil
@@ -130,22 +136,37 @@ var all = map[string]Harness{
 		VersionArgs: []string{
 			"--version",
 		},
-		BasePath:      "/openai",
-		BaseURLEnv:    "OPENAI_BASE_URL",
-		APIKeyEnv:     "OPENAI_API_KEY",
-		AgentTokenEnv: "OPENAI_API_KEY",
+		BasePath:          "/openai",
+		BaseURLEnv:        "OPENAI_BASE_URL",
+		APIKeyEnv:         "OPENAI_API_KEY",
+		AgentTokenEnv:     "OPENAI_API_KEY",
+		RunArgsForMod:     opencodeRunArgs,
+		PreLaunch:         opencodePreLaunch,
+		WriteNativeConfig: opencodeWriteNativeConfig,
+		NativeConfigPath:  "~/.config/opencode/opencode.json",
+	},
+	"pi": {
+		ID: "pi", Label: "Pi", Binary: "pi", InstallPkg: "@earendil-works/pi-coding-agent",
+		VersionArgs: []string{"--version"}, BasePath: "/openai", BaseURLEnv: "OPENAI_BASE_URL", APIKeyEnv: "OPENAI_API_KEY", AgentTokenEnv: "OPENAI_API_KEY",
 		RunArgsForMod: func(model string) []string {
 			if strings.TrimSpace(model) == "" {
 				return nil
 			}
-			return []string{"--model", opencodeModelRef(model)}
+			return []string{"--provider", "bifrost", "--model", model}
 		},
-		PreLaunch: opencodePreLaunch,
+		PreLaunch: piPreLaunch, WriteNativeConfig: piWriteNativeConfig, NativeConfigPath: "~/.pi/agent/{models,settings,auth}.json",
+	},
+	"antigravity": {
+		ID: "antigravity", Label: "Antigravity CLI", Binary: "agy", InstallURL: "https://antigravity.google/docs/cli/install/", VersionArgs: []string{"--version"},
+		BasePath: "/genai", BaseURLEnv: "GOOGLE_GEMINI_BASE_URL", APIKeyEnv: "GEMINI_API_KEY",
+		RunArgsForMod: antigravityRunArgs,
+		PreLaunch:     antigravityPreLaunch, WriteNativeConfig: antigravityWriteNativeConfig, NativeConfigPath: "~/.gemini/antigravity-cli/settings.json and shell startup file",
 	},
 }
 
 // Get returns the harness with the given ID and whether it exists.
 func Get(id string) (Harness, bool) {
+	id = CanonicalID(id)
 	h, ok := all[id]
 	return h, ok
 }
@@ -251,7 +272,7 @@ func opencodePreLaunch(baseURL, apiKey, model string) ([]string, func(), error) 
       }
     }
   }
-}`, modelRef, strings.TrimSpace(baseURL), strings.TrimSpace(apiKey), model, model)
+}`, modelRef, openAIBaseURL(baseURL), strings.TrimSpace(apiKey), model, model)
 
 	f, err := os.CreateTemp("", "bifrost-opencode-*.json")
 	if err != nil {
@@ -270,6 +291,35 @@ func opencodePreLaunch(baseURL, apiKey, model string) ([]string, func(), error) 
 	env = append(env, "OPENCODE_CONFIG="+f.Name())
 	cleanupFns = append(cleanupFns, func() { os.Remove(f.Name()) })
 	return env, combineCleanup(cleanupFns), nil
+}
+
+// opencodeMajorVersion is a variable so that tests can replace it.
+var opencodeMajorVersion = sync.OnceValue(func() int {
+	return parseMajorVersion(DetectVersion(Harness{Binary: "opencode"}))
+})
+
+var majorVersionPattern = regexp.MustCompile(`(\d+)\.\d+`)
+
+// parseMajorVersion returns 0 when the output has no version.
+func parseMajorVersion(out string) int {
+	m := majorVersionPattern.FindStringSubmatch(out)
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
+}
+
+// opencodeRunArgs returns the launch flags for the installed OpenCode version.
+func opencodeRunArgs(model string) []string {
+	// OpenCode 2.x rejects --model on the TUI and its shared server ignores OPENCODE_CONFIG.
+	if opencodeMajorVersion() >= 2 {
+		return []string{"--standalone"}
+	}
+	if strings.TrimSpace(model) == "" {
+		return nil
+	}
+	return []string{"--model", opencodeModelRef(model)}
 }
 
 // opencodeModelRef returns the Opencode model reference.
@@ -377,6 +427,7 @@ func stripJSONComments(data []byte) []byte {
 	escape := false
 	inLineComment := false
 	inBlockComment := false
+	blockStart := 0
 
 	for i := 0; i < len(data); i++ {
 		ch := data[i]
@@ -422,12 +473,17 @@ func stripJSONComments(data []byte) []byte {
 				continue
 			case '*':
 				inBlockComment = true
+				blockStart = i
 				i++
 				continue
 			}
 		}
 
 		out = append(out, ch)
+	}
+	if inBlockComment {
+		// Keep an unclosed comment so the JSON parser rejects the file.
+		out = append(out, data[blockStart:]...)
 	}
 
 	return out
@@ -481,4 +537,13 @@ func stripTrailingCommas(data []byte) []byte {
 	}
 
 	return out
+}
+
+// CanonicalID normalizes public aliases without consulting the harness registry.
+func CanonicalID(id string) string {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "anti-gravity", "agy", "agui", "antigravity":
+		return "antigravity"
+	}
+	return id
 }

@@ -399,14 +399,15 @@ func TestEmulateDecisionListOnlyDetails(t *testing.T) {
 	}
 }
 
-// TestEmulateDecisionRejectsNonTextInput pins that an image, or a part of a
-// type Bifrost does not model such as audio, is refused before the model is
-// called, since emulation sends the input as text and the model would answer
-// without reading it. The audio part is synthetic.
+// TestEmulateDecisionRejectsNonTextInput pins that an image, a file, or a part
+// of a type Bifrost does not model such as audio, is refused before the model
+// is called, since emulation sends the input as text and the model would
+// answer without reading it. The audio part is synthetic.
 func TestEmulateDecisionRejectsNonTextInput(t *testing.T) {
 	for partType, input := range map[string]string{
 		"input_image": `[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]`,
 		"input_audio": `[{"role":"user","content":[{"type":"input_text","text":"listen"},{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]}]`,
+		"input_file":  `[{"role":"user","content":[{"type":"input_text","text":"read"},{"type":"input_file","url":"https://example.com/call.mp3","mime_type":"audio/mpeg"}]}]`,
 		"untyped":     `[{"role":"user","content":[{"image_url":"data:image/png;base64,AAAA"}]}]`,
 	} {
 		provider := &decisionEmulationProvider{}
@@ -426,6 +427,38 @@ func TestEmulateDecisionRejectsNonTextInput(t *testing.T) {
 		}
 		if provider.lastRequest != nil {
 			t.Errorf("the emulating model must not be called for %s", partType)
+		}
+	}
+}
+
+func TestSafeguardIncompleteEmulation(t *testing.T) {
+	for _, detailsOnly := range []bool{false, true} {
+		response := emulationFunctionCallResponse(`{"approve":{"value":0.9,"confidence":0.8},"category":{"choice":"billing","confidence":0.7,"probabilities":{"billing":0.7,"bug":0.1,"support":0.1,"other":0.1}},"urgency":{"value":2,"confidence":0.6,"probabilities":{"0":0.1,"1":0.1,"2":0.8}}}`)
+		if detailsOnly {
+			response.IncompleteDetails = &schemas.ResponsesResponseIncompleteDetails{}
+		} else {
+			response.Status = schemas.Ptr("incomplete")
+		}
+		req := structuredDecisionRequest()
+		req.SafeguardStage = 1
+		var b Bifrost
+		if _, err := b.emulateDecisionViaResponses(nil, &decisionEmulationProvider{response: response}, schemas.Key{}, req); err == nil {
+			t.Errorf("accepted incomplete classifier response (detailsOnly=%v)", detailsOnly)
+		}
+	}
+}
+
+func TestSafeguardLargeResponseThreshold(t *testing.T) {
+	// Gateway review leaves large-response handling as configured.
+	for _, enabled := range []bool{true, false} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, int64(128))
+		_, err := prepareResponsesRequest(ctx, nil, stubProvider{key: schemas.OpenAI}, schemas.Key{}, &schemas.BifrostResponsesRequest{Model: "generator", GatewaySafeguardReview: enabled})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ctx.Value(schemas.BifrostContextKeyLargeResponseThreshold); got != int64(128) {
+			t.Errorf("review=%v: threshold %v, want 128", enabled, got)
 		}
 	}
 }

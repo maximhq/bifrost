@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -67,23 +68,36 @@ func (m *MockLogger) LogHTTPRequest(level schemas.LogLevel, msg string) schemas.
 // MockClientManager implements ClientManager for testing
 type MockClientManager struct{}
 
-func (m *MockClientManager) GetClientForTool(toolName string) *schemas.MCPClientState {
-	return nil // Return nil to simulate no client found
+func (m *MockClientManager) GetClientForTool(_ context.Context, toolName string) (*schemas.MCPClientState, *schemas.MCPDiscovery) {
+	return nil, nil // Return nil to simulate no client found
 }
 
 func (m *MockClientManager) GetClientByName(clientName string) *schemas.MCPClientState {
 	return nil
 }
 
+func (m *MockClientManager) GetToolsForClient(_ context.Context, clientID string) map[string]schemas.ChatTool {
+	return nil
+}
+
+func (m *MockClientManager) GetInstructionsForClient(_ context.Context, clientID string) string {
+	return ""
+}
+
 func (m *MockClientManager) GetToolPerClient(ctx context.Context) map[string][]schemas.ChatTool {
 	return make(map[string][]schemas.ChatTool)
 }
 
-func (m *MockClientManager) InstructionCaps() InstructionCaps { return InstructionCaps{} }
+// GetCallerDiscovery serves the fake's tools, with no connect tools or instructions.
+func (m *MockClientManager) GetCallerDiscovery(ctx context.Context, _ bool) CallerDiscovery {
+	return CallerDiscovery{ToolsPerClient: m.GetToolPerClient(ctx)}
+}
 
-func (m *MockClientManager) GetServerInstructions(_ context.Context) []schemas.MCPServerInstructions {
+func (m *MockClientManager) ConnectToolClient(context.Context, string) *schemas.MCPClientState {
 	return nil
 }
+
+func (m *MockClientManager) InstructionCaps() InstructionCaps { return InstructionCaps{} }
 
 func (m *MockClientManager) GetPluginPipeline() PluginPipeline             { return nil }
 func (m *MockClientManager) ReleasePluginPipeline(pipeline PluginPipeline) {}
@@ -397,6 +411,156 @@ func TestExecuteAgentForChatRequest_WithNonAutoExecutableTools(t *testing.T) {
 	}
 }
 
+// codeModeAgentClients serves one code mode client, tavily, with one tool.
+type codeModeAgentClients struct{ MockClientManager }
+
+func (m *codeModeAgentClients) GetToolPerClient(context.Context) map[string][]schemas.ChatTool {
+	return map[string][]schemas.ChatTool{"tavily": {{Type: "function", Function: &schemas.ChatToolFunction{Name: "tavily-tavily_search"}}}}
+}
+
+func (m *codeModeAgentClients) GetClientByName(name string) *schemas.MCPClientState {
+	if name != "tavily" {
+		return nil
+	}
+	return &schemas.MCPClientState{ExecutionConfig: &schemas.MCPClientConfig{Name: "tavily", IsCodeModeClient: true}}
+}
+
+func chatToolCallResponse(name string) *schemas.BifrostChatResponse {
+	return &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+		FinishReason: schemas.Ptr("tool_calls"),
+		ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{
+			Role: schemas.ChatMessageRoleAssistant,
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+				ID: schemas.Ptr("call_1"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(name), Arguments: `{}`},
+			}}},
+		}},
+	}}}
+}
+
+// A model that calls a code mode server, or a code mode tool in the wrong case, under a name the
+// request never offered used to end the loop with the call unexecuted and no answer for the user.
+// It now gets a tool result saying how to reach what it meant, and the loop goes on. A tool the
+// caller offered under that name is still the caller's to run.
+func TestExecuteAgentForChatRequest_AnswersCallsThatPointAtCodeMode(t *testing.T) {
+	answer := &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+		FinishReason: schemas.Ptr("stop"),
+		ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{
+			Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("done")},
+		}},
+	}}}
+	for _, tc := range []struct {
+		name, call   string
+		offered      []string
+		wantContinue bool
+		wantHint     string
+	}{
+		{name: "server called as a tool", call: "tavily", wantContinue: true, wantHint: "tavily is an MCP server available through code mode"},
+		{name: "server and tool joined", call: "tavily.search", wantContinue: true, wantHint: "result = tavily.tavily_search(...)"},
+		{name: "server tool called directly", call: "tavily_search", wantContinue: true, wantHint: "result = tavily.tavily_search(...)"},
+		{name: "code mode tool in the wrong case", call: "ListToolFiles", wantContinue: true, wantHint: "call listToolFiles instead"},
+		{name: "the caller offered that name", call: "tavily", offered: []string{"tavily"}},
+		{name: "a name that points at nothing", call: "send_email"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent []*schemas.BifrostChatRequest
+			llm := &MockLLMCaller{chatResponses: []*schemas.BifrostChatResponse{answer}}
+			makeReq := func(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+				sent = append(sent, req)
+				return llm.ChatCompletionRequest(ctx, req)
+			}
+			req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Params: &schemas.ChatParameters{},
+				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("search the web")}}}}
+			for _, name := range tc.offered {
+				req.Params.Tools = append(req.Params.Tools, schemas.ChatTool{Type: "function", Function: &schemas.ChatToolFunction{Name: name}})
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			executor := &AgentModeExecutor{logger: &MockLogger{}}
+			result, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, chatToolCallResponse(tc.call), makeReq, nil, nil, &codeModeAgentClients{})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !tc.wantContinue {
+				if len(sent) != 0 {
+					t.Fatalf("expected the call handed back without another model call, got %d calls", len(sent))
+				}
+				return
+			}
+			if len(sent) != 1 || result != answer {
+				t.Fatalf("expected the loop to continue to the model's answer, got %d calls", len(sent))
+			}
+			var toolResult *schemas.ChatMessage
+			for i := range sent[0].Input {
+				if sent[0].Input[i].Role == schemas.ChatMessageRoleTool {
+					toolResult = &sent[0].Input[i]
+				}
+			}
+			if toolResult == nil || toolResult.ChatToolMessage == nil || toolResult.ChatToolMessage.ToolCallID == nil || *toolResult.ChatToolMessage.ToolCallID != "call_1" {
+				t.Fatalf("expected a tool result for call_1, got %+v", sent[0].Input)
+			}
+			if toolResult.ChatToolMessage.IsError == nil || !*toolResult.ChatToolMessage.IsError {
+				t.Error("expected the tool result to be marked as an error")
+			}
+			if content := *toolResult.Content.ContentStr; !strings.Contains(content, tc.wantHint) {
+				t.Errorf("tool result %q does not contain %q", content, tc.wantHint)
+			}
+		})
+	}
+}
+
+// The Responses API runs the same loop: the hint goes back as the call's output.
+func TestExecuteAgentForResponsesRequest_AnswersCallsThatPointAtCodeMode(t *testing.T) {
+	call := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{{
+		Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		Role:                 schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1"), Name: schemas.Ptr("tavily"), Arguments: schemas.Ptr(`{}`)},
+	}}}
+	answer := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("done")},
+	}}}
+	var sent []*schemas.BifrostResponsesRequest
+	llm := &MockLLMCaller{responsesResponses: []*schemas.BifrostResponsesResponse{answer}}
+	makeReq := func(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+		sent = append(sent, req)
+		return llm.ResponsesRequest(ctx, req)
+	}
+	req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: []schemas.ResponsesMessage{{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("search the web")},
+	}}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	executor := &AgentModeExecutor{logger: &MockLogger{}}
+	if _, err := executor.ExecuteAgentForResponsesRequest(ctx, 10, req, call, makeReq, nil, nil, &codeModeAgentClients{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(sent) != 1 {
+		t.Fatalf("expected the loop to continue to the model's answer, got %d calls", len(sent))
+	}
+	body, _ := json.Marshal(sent[0].Input)
+	if !strings.Contains(string(body), "tavily is an MCP server available through code mode") {
+		t.Errorf("the next turn does not carry the hint: %s", body)
+	}
+
+	// A function the caller declared inside a namespace tool is the caller's, even when its name
+	// matches a code mode server's tool: it is handed back, not answered with a hint.
+	sent = nil
+	callMember := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{{
+		Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		Role:                 schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_2"), Name: schemas.Ptr("tavily_search"), Arguments: schemas.Ptr(`{}`)},
+	}}}
+	req.Params = &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
+		Type: schemas.ResponsesToolTypeNamespace, Name: schemas.Ptr("search"),
+		ResponsesToolNamespace: &schemas.ResponsesToolNamespace{Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("tavily_search")}}},
+	}}}
+	if _, err := executor.ExecuteAgentForResponsesRequest(ctx, 10, req, callMember, makeReq, nil, nil, &codeModeAgentClients{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(sent) != 0 {
+		t.Errorf("a namespace member the caller declared was answered with a hint instead of handed back (%d model calls)", len(sent))
+	}
+}
+
 func TestHasToolCallsForResponsesResponse(t *testing.T) {
 	// Test nil response
 	if hasToolCallsForResponsesResponse(nil) {
@@ -563,7 +727,7 @@ func TestExecuteAgentForResponsesRequest_WithNonAutoExecutableTools(t *testing.T
 // MockAutoClientManager returns a client state that marks all tools as auto-executable.
 type MockAutoClientManager struct{}
 
-func (m *MockAutoClientManager) GetClientForTool(toolName string) *schemas.MCPClientState {
+func (m *MockAutoClientManager) GetClientForTool(_ context.Context, toolName string) (*schemas.MCPClientState, *schemas.MCPDiscovery) {
 	return &schemas.MCPClientState{
 		Name: "test-client",
 		ExecutionConfig: &schemas.MCPClientConfig{
@@ -571,22 +735,35 @@ func (m *MockAutoClientManager) GetClientForTool(toolName string) *schemas.MCPCl
 			ToolsToExecute:     []string{"*"},
 			ToolsToAutoExecute: []string{"*"},
 		},
-	}
+	}, &schemas.MCPDiscovery{}
 }
 
 func (m *MockAutoClientManager) GetClientByName(clientName string) *schemas.MCPClientState {
 	return nil
 }
 
+func (m *MockAutoClientManager) GetToolsForClient(_ context.Context, clientID string) map[string]schemas.ChatTool {
+	return nil
+}
+
+func (m *MockAutoClientManager) GetInstructionsForClient(_ context.Context, clientID string) string {
+	return ""
+}
+
 func (m *MockAutoClientManager) GetToolPerClient(ctx context.Context) map[string][]schemas.ChatTool {
 	return make(map[string][]schemas.ChatTool)
 }
 
-func (m *MockAutoClientManager) InstructionCaps() InstructionCaps { return InstructionCaps{} }
+// GetCallerDiscovery serves the fake's tools, with no connect tools or instructions.
+func (m *MockAutoClientManager) GetCallerDiscovery(ctx context.Context, _ bool) CallerDiscovery {
+	return CallerDiscovery{ToolsPerClient: m.GetToolPerClient(ctx)}
+}
 
-func (m *MockAutoClientManager) GetServerInstructions(_ context.Context) []schemas.MCPServerInstructions {
+func (m *MockAutoClientManager) ConnectToolClient(context.Context, string) *schemas.MCPClientState {
 	return nil
 }
+
+func (m *MockAutoClientManager) InstructionCaps() InstructionCaps { return InstructionCaps{} }
 
 func (m *MockAutoClientManager) GetPluginPipeline() PluginPipeline             { return nil }
 func (m *MockAutoClientManager) ReleasePluginPipeline(pipeline PluginPipeline) {}
@@ -968,5 +1145,30 @@ func TestExecuteAgentForResponsesRequest_OutputStructured(t *testing.T) {
 		t.Error("Expected output blocks for structured content")
 	} else if len(responsesMsg.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks) != 2 {
 		t.Errorf("Expected 2 output blocks, got %d", len(responsesMsg.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks))
+	}
+}
+
+// An automatically executed tool's media is named in the summary returned beside a pending tool call.
+func TestExecutedToolSummaryNamesMedia(t *testing.T) {
+	results := []*schemas.ChatMessage{{
+		Role:            schemas.ChatMessageRoleTool,
+		ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr("call_1")},
+		Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64,iVBORw0KGgo="}},
+		}},
+	}}
+	executed := []schemas.ChatAssistantMessageToolCall{{ID: schemas.Ptr("call_1"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("plot")}}}
+	pending := []schemas.ChatAssistantMessageToolCall{{ID: schemas.Ptr("call_2"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("deploy")}}}
+
+	chat := createChatResponseWithExecutedToolsAndNonAutoExecutableCalls(&schemas.BifrostChatResponse{}, results, executed, pending)
+	responses := createResponsesResponseWithExecutedToolsAndNonAutoExecutableCalls(&schemas.BifrostResponsesResponse{}, results, executed, pending)
+	for name, response := range map[string]any{"chat": chat, "responses": responses} {
+		data, err := json.Marshal(response)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", name, err)
+		}
+		if !strings.Contains(string(data), "[image/png") {
+			t.Errorf("%s: expected the image placeholder in the summary; got %s", name, data)
+		}
 	}
 }

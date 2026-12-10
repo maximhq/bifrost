@@ -3,7 +3,10 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -40,7 +43,7 @@ const agentCardPath = "/custom/cards/fixture.json"
 // gatewayCard is a test convenience wrapping gatewayCardWithExtensions with no
 // allowed extensions and no gRPC URL.
 func gatewayCard(upstream *a2a.AgentCard, externalURL, id string, policy schemas.AgentGatewayAuthPolicy, pushSupported bool) *a2a.AgentCard {
-	card, _ := gatewayCardWithExtensions(upstream, externalURL, id, policy, pushSupported, nil, "")
+	card, _ := gatewayCardWithExtensions(upstream, externalURL, id, policy, pushSupported, "")
 	return card
 }
 
@@ -501,6 +504,59 @@ func TestAgentOAuthTokensAreScopedByAgentAndPhase(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-4", changed.Get("Authorization"))
 	require.Equal(t, int64(4), calls.Load())
+}
+
+func TestAgentOAuthTokenAccepts2xxStatusCodes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		require.Equal(t, "client_credentials", r.Form.Get("grant_type"))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "created-token", "expires_in": 3600})
+	}))
+	defer server.Close()
+
+	m := &Manager{privateAllowlistFn: func() []string { return []string{"127.0.0.1"} }, httpClient: server.Client(), oauthTokens: make(map[string]oauthToken)}
+	auth := &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeOauth, OAuth: &schemas.UpstreamOAuthConfig{
+		TokenURL: server.URL, ClientID: schemas.NewSecretVar("client"), ClientSecret: schemas.NewSecretVar("secret"),
+	}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	headers, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-201", "runtime"))
+	require.NoError(t, err)
+	require.Equal(t, "Bearer created-token", headers.Get("Authorization"))
+}
+
+func TestAgentA2APostRejectsNon200StatusCodes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"1","result":{}}`))
+	}))
+	defer server.Close()
+
+	m := &Manager{privateAllowlistFn: func() []string { return []string{"127.0.0.1"} }, httpClient: server.Client()}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	client, err := m.clientForContext(ctx, nil, nil, false)
+	require.NoError(t, err)
+	defer client.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(
+		context.WithValue(ctx, schemas.BifrostContextKeyA2AUpstreamTransport, string(a2a.TransportProtocolJSONRPC)),
+		http.MethodPost,
+		server.URL,
+		strings.NewReader(`{"jsonrpc":"2.0","id":"1","method":"message/send"}`),
+	)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	var statusErr *upstreamHTTPStatusError
+	require.ErrorAs(t, err, &statusErr)
+	require.Equal(t, http.StatusCreated, statusErr.StatusCode)
 }
 
 func TestAgentOAuthFetchesAreScopedAndCancellable(t *testing.T) {
@@ -2110,6 +2166,110 @@ func TestUpdateWritesAnOAuthSecretSwitchedToAReference(t *testing.T) {
 	_, err = m.Update(context.Background(), "fixture2", UpdateRequest{AgentCardURL: &base, Enabled: boolPtr(false), RuntimeAuth: oauth("client", "env.AGENT_OAUTH_SECRET_V2")})
 	require.NoError(t, err, "adding OAuth with a reference has nothing to preserve and must be accepted")
 }
+
+// TestInspectRestoresMaskedCredentialsOfSavedAgent pins that refetching a saved
+// agent's card with the redacted management view sends the stored credentials,
+// and only to the card URL and token endpoint they were saved for.
+func TestInspectRestoresMaskedCredentialsOfSavedAgent(t *testing.T) {
+	upstream, _, _ := fixture(t, nil, nil)
+	defer upstream.Close()
+	var tokenCalls atomic.Int64
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenCalls.Add(1)
+		require.NoError(t, r.ParseForm())
+		if r.Form.Get("client_id") != "client" || r.Form.Get("client_secret") != "secret" {
+			http.Error(w, `{"error":"unauthorized_client"}`, http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "fixture-token", "expires_in": 3600})
+	}))
+	defer tokenServer.Close()
+	store := &memoryStore{regs: map[string]schemas.AgentRegistration{}}
+	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil, ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
+	require.NoError(t, err)
+	defer m.Close()
+	base := upstream.URL + agentCardPath
+	view, err := m.Create(context.Background(), CreateRequest{Name: "fixture", AgentCardURL: base, Enabled: boolPtr(false), DiscoveryAuth: &schemas.UpstreamAuth{
+		Type:  schemas.MCPAuthTypeOauth,
+		OAuth: &schemas.UpstreamOAuthConfig{TokenURL: tokenServer.URL, ClientID: schemas.NewSecretVar("client"), ClientSecret: schemas.NewSecretVar("secret")},
+	}})
+	require.NoError(t, err)
+	require.True(t, view.DiscoveryAuth.OAuth.ClientSecret.IsMaskedPlaceholder())
+
+	_, err = m.Inspect(context.Background(), "fixture", InspectRequest{AgentCardURL: base, DiscoveryAuth: view.DiscoveryAuth.Redacted()})
+	require.NoError(t, err, "a saved agent's card refetches with its stored credentials")
+	require.Equal(t, int64(1), tokenCalls.Load())
+
+	_, err = m.Inspect(context.Background(), "", InspectRequest{AgentCardURL: base, DiscoveryAuth: view.DiscoveryAuth.Redacted()})
+	require.Error(t, err, "an inspection that names no saved agent never restores stored credentials")
+	require.Equal(t, int64(2), tokenCalls.Load())
+
+	_, err = m.Inspect(context.Background(), "missing", InspectRequest{AgentCardURL: base, DiscoveryAuth: view.DiscoveryAuth.Redacted()})
+	require.ErrorIs(t, err, ErrNotFound)
+	require.ErrorIs(t, err, ErrRegistrationLookup)
+}
+
+// TestPreserveMaskedAuthKeepsHeaderReferences checks that only a masked
+// placeholder header is replaced with the stored value. An env reference is a
+// new value even when it resolves to the placeholder text.
+func TestPreserveMaskedAuthKeepsHeaderReferences(t *testing.T) {
+	t.Setenv("BF_TEST_AGENT_HEADER", "<REDACTED>")
+	stored := &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{
+		"X-Masked":    *schemas.NewSecretVar("stored-masked"),
+		"X-Reference": *schemas.NewSecretVar("stored-reference"),
+	}}
+	submitted := &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{
+		"X-Masked":    *schemas.NewSecretVar("<REDACTED>"),
+		"X-Reference": *schemas.NewSecretVar("env.BF_TEST_AGENT_HEADER"),
+	}}
+	got, err := preserveMaskedAuth(submitted, stored)
+	require.NoError(t, err)
+	masked := got.Headers["X-Masked"]
+	reference := got.Headers["X-Reference"]
+	require.Equal(t, "stored-masked", masked.GetValue())
+	require.True(t, reference.IsFromSecret(), "the submitted reference is kept, not replaced by the stored header")
+}
+
+// TestMaskedTLSCertificatesOfSavedAgentAreRestored covers a saved agent whose
+// card is behind mutual TLS: refetching its card and saving it again both echo
+// the masked certificates, which must resolve to the stored PEM values.
+func TestMaskedTLSCertificatesOfSavedAgentAreRestored(t *testing.T) {
+	var cardCalls atomic.Int32
+	card := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cardCalls.Add(1)
+		if r.TLS == nil || len(r.TLS.PeerCertificates) != 1 {
+			t.Error("card endpoint did not receive a client certificate")
+		}
+		a2asrv.NewStaticAgentCardHandler(&a2a.AgentCard{Name: "fixture", Version: "1", SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface("https://"+r.Host+"/rpc", a2a.TransportProtocolJSONRPC)}}).ServeHTTP(w, r)
+	}))
+	card.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
+	card.StartTLS()
+	defer card.Close()
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: card.Certificate().Raw})
+	keyDER, err := x509.MarshalPKCS8PrivateKey(card.TLS.Certificates[0].PrivateKey)
+	require.NoError(t, err)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	store := &memoryStore{regs: map[string]schemas.AgentRegistration{}}
+	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil, ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
+	require.NoError(t, err)
+	defer m.Close()
+	base := card.URL + agentCardPath
+	view, err := m.Create(context.Background(), CreateRequest{Name: "fixture", AgentCardURL: base, Enabled: boolPtr(false), DiscoveryAuth: &schemas.UpstreamAuth{
+		Type: schemas.MCPAuthTypeNone,
+		TLS:  &schemas.UpstreamTLSConfig{CACertPEM: schemas.NewSecretVar(string(certPEM)), ClientCertPEM: schemas.NewSecretVar(string(certPEM)), ClientKeyPEM: schemas.NewSecretVar(string(keyPEM))},
+	}})
+	require.NoError(t, err)
+	require.True(t, view.DiscoveryAuth.TLS.ClientKeyPEM.IsMaskedPlaceholder())
+
+	_, err = m.Inspect(context.Background(), "fixture", InspectRequest{AgentCardURL: base, DiscoveryAuth: view.DiscoveryAuth.Redacted()})
+	require.NoError(t, err, "a saved agent's card refetches with its stored certificates")
+	require.EqualValues(t, 1, cardCalls.Load())
+
+	_, err = m.Update(context.Background(), "fixture", UpdateRequest{AgentCardURL: &base, Enabled: boolPtr(false), DiscoveryAuth: view.DiscoveryAuth.Redacted()})
+	require.NoError(t, err, "saving a saved agent keeps its stored certificates")
+	require.Equal(t, string(keyPEM), store.regs["fixture"].DiscoveryAuth.TLS.ClientKeyPEM.GetValue())
+}
+
 func TestNormalizeRejectsIncompleteCredential(t *testing.T) {
 	_, err := normalize(CreateRequest{Name: "x", AgentCardURL: "https://example.com", DiscoveryAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders}})
 	require.Error(t, err)
@@ -2498,10 +2658,10 @@ func taskUpstreamGateway(t *testing.T) (*taskUpstream, *a2aclient.Client) {
 // taskUpstreamGatewayManager is the same fixture, additionally exposing the
 // manager so a test can reach the gateway's other protocol binding.
 func taskUpstreamGatewayManager(t *testing.T) (*taskUpstream, *a2aclient.Client, *Manager) {
-	return extensionGatewayManager(t, nil, nil)
+	return extensionGatewayManager(t, nil)
 }
 
-func extensionGatewayManager(t *testing.T, extensions []a2a.AgentExtension, allowed []string) (*taskUpstream, *a2aclient.Client, *Manager) {
+func extensionGatewayManager(t *testing.T, extensions []a2a.AgentExtension) (*taskUpstream, *a2aclient.Client, *Manager) {
 	t.Helper()
 	upstreamHandler := &taskUpstream{}
 	mux := http.NewServeMux()
@@ -2514,7 +2674,7 @@ func extensionGatewayManager(t *testing.T, extensions []a2a.AgentExtension, allo
 	m, err := NewManager(context.Background(), &memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "http://gateway", nil, ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
 	require.NoError(t, err)
 	t.Cleanup(m.Close)
-	_, err = m.Create(context.Background(), CreateRequest{Name: "tasks", AgentCardURL: upstream.URL + agentCardPath, ExtensionURIs: allowed})
+	_, err = m.Create(context.Background(), CreateRequest{Name: "tasks", AgentCardURL: upstream.URL + agentCardPath})
 	require.NoError(t, err)
 	protocol, ok := m.ProtocolHandler("tasks")
 	require.True(t, ok)
@@ -2554,7 +2714,7 @@ func TestExtensionPassthroughAndValidationAcrossBindings(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			upstream, jsonClient, manager := extensionGatewayManager(t, []a2a.AgentExtension{extension}, []string{extensionURI})
+			upstream, jsonClient, manager := extensionGatewayManager(t, []a2a.AgentExtension{extension})
 			client := test.client(t, manager, jsonClient)
 			ctx := a2aclient.AttachServiceParams(context.Background(), a2aclient.ServiceParams{a2a.SvcParamExtensions: {extensionURI}})
 			request := &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")), Metadata: map[string]any{extensionURI: map[string]any{"trace_id": "abc"}}}
@@ -2569,7 +2729,7 @@ func TestExtensionPassthroughAndValidationAcrossBindings(t *testing.T) {
 	}
 
 	t.Run("unknown requested extension is rejected before upstream", func(t *testing.T) {
-		upstream, client, _ := extensionGatewayManager(t, []a2a.AgentExtension{extension}, []string{extensionURI})
+		upstream, client, _ := extensionGatewayManager(t, []a2a.AgentExtension{extension})
 		ctx := a2aclient.AttachServiceParams(context.Background(), a2aclient.ServiceParams{a2a.SvcParamExtensions: {"https://example.com/extensions/unknown"}})
 		_, err := client.SendMessage(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
 		require.Error(t, err)
@@ -2577,14 +2737,14 @@ func TestExtensionPassthroughAndValidationAcrossBindings(t *testing.T) {
 	})
 
 	t.Run("required extension is rejected for extension-unaware client", func(t *testing.T) {
-		upstream, client, _ := extensionGatewayManager(t, []a2a.AgentExtension{{URI: extensionURI, Required: true}}, []string{extensionURI})
+		upstream, client, _ := extensionGatewayManager(t, []a2a.AgentExtension{{URI: extensionURI, Required: true}})
 		_, err := client.SendMessage(context.Background(), &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
 		require.ErrorIs(t, err, a2a.ErrExtensionSupportRequired)
 		require.Empty(t, upstream.calls())
 	})
 
 	t.Run("oversized extension metadata is rejected before upstream", func(t *testing.T) {
-		upstream, client, _ := extensionGatewayManager(t, []a2a.AgentExtension{extension}, []string{extensionURI})
+		upstream, client, _ := extensionGatewayManager(t, []a2a.AgentExtension{extension})
 		ctx := a2aclient.AttachServiceParams(context.Background(), a2aclient.ServiceParams{a2a.SvcParamExtensions: {extensionURI}})
 		request := &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")), Metadata: map[string]any{extensionURI: strings.Repeat("x", maxExtensionPayloadSize)}}
 		_, err := client.SendMessage(ctx, request)
@@ -2600,16 +2760,16 @@ func TestGatewayCardAdvertisesOnlySafeExtensions(t *testing.T) {
 		{URI: "https://example.com/extensions/denied"},
 	}}}
 
-	card, err := gatewayCardWithExtensions(upstream, "http://gateway", "agent", schemas.AgentGatewayAuthPolicy{}, false, []string{allowedURI}, "")
+	card, err := gatewayCardWithExtensions(upstream, "http://gateway", "agent", schemas.AgentGatewayAuthPolicy{}, false, "")
 	require.NoError(t, err)
-	require.Equal(t, []a2a.AgentExtension{{URI: allowedURI, Params: map[string]any{"limit": 10}}}, card.Capabilities.Extensions)
+	require.Equal(t, upstream.Capabilities.Extensions, card.Capabilities.Extensions)
 
 	upstream.Capabilities.Extensions[1].Required = true
-	_, err = gatewayCardWithExtensions(upstream, "http://gateway", "agent", schemas.AgentGatewayAuthPolicy{}, false, []string{allowedURI}, "")
-	require.ErrorContains(t, err, "requires denied extension")
+	_, err = gatewayCardWithExtensions(upstream, "http://gateway", "agent", schemas.AgentGatewayAuthPolicy{}, false, "")
+	require.NoError(t, err)
 
 	upstream.Capabilities.Extensions = []a2a.AgentExtension{{URI: allowedURI, Required: true, Params: map[string]any{"payload": strings.Repeat("x", maxExtensionPayloadSize)}}}
-	_, err = gatewayCardWithExtensions(upstream, "http://gateway", "agent", schemas.AgentGatewayAuthPolicy{}, false, []string{allowedURI}, "")
+	_, err = gatewayCardWithExtensions(upstream, "http://gateway", "agent", schemas.AgentGatewayAuthPolicy{}, false, "")
 	require.ErrorContains(t, err, "requires untranslatable extension")
 }
 
@@ -2620,23 +2780,23 @@ func TestGatewayCardAdvertisesGRPCInterfaceWhenConfigured(t *testing.T) {
 	require.Empty(t, m.grpcInterfaceURL(strings.Repeat("a", MaxGRPCAgentNameLength+1)))
 	require.Empty(t, (&Manager{}).grpcInterfaceURL("agent-1"))
 
-	card, err := gatewayCardWithExtensions(&a2a.AgentCard{}, "http://gateway", "agent-1", schemas.AgentGatewayAuthPolicy{}, false, nil, m.grpcInterfaceURL("agent-1"))
+	card, err := gatewayCardWithExtensions(&a2a.AgentCard{}, "http://gateway", "agent-1", schemas.AgentGatewayAuthPolicy{}, false, m.grpcInterfaceURL("agent-1"))
 	require.NoError(t, err)
 	require.Len(t, card.SupportedInterfaces, 3)
 	require.Equal(t, a2a.TransportProtocolGRPC, card.SupportedInterfaces[2].ProtocolBinding)
 	require.Equal(t, "agent-1.a2a.bifrost.example:9090", card.SupportedInterfaces[2].URL)
 
-	unconfigured, err := gatewayCardWithExtensions(&a2a.AgentCard{}, "http://gateway", "agent-1", schemas.AgentGatewayAuthPolicy{}, false, nil, "")
+	unconfigured, err := gatewayCardWithExtensions(&a2a.AgentCard{}, "http://gateway", "agent-1", schemas.AgentGatewayAuthPolicy{}, false, "")
 	require.NoError(t, err)
 	require.Len(t, unconfigured.SupportedInterfaces, 2)
 }
 
 func TestGatewayCardOmitsRelativeHTTPInterfacesWithoutOrigin(t *testing.T) {
-	card, err := gatewayCardWithExtensions(&a2a.AgentCard{}, "", "agent-1", schemas.AgentGatewayAuthPolicy{}, false, nil, "")
+	card, err := gatewayCardWithExtensions(&a2a.AgentCard{}, "", "agent-1", schemas.AgentGatewayAuthPolicy{}, false, "")
 	require.NoError(t, err)
 	require.Empty(t, card.SupportedInterfaces)
 
-	card, err = gatewayCardWithExtensions(&a2a.AgentCard{}, "", "agent-1", schemas.AgentGatewayAuthPolicy{}, false, nil, "agent-1.a2a.bifrost.example:9090")
+	card, err = gatewayCardWithExtensions(&a2a.AgentCard{}, "", "agent-1", schemas.AgentGatewayAuthPolicy{}, false, "agent-1.a2a.bifrost.example:9090")
 	require.NoError(t, err)
 	require.Equal(t, []*a2a.AgentInterface{a2a.NewAgentInterface("agent-1.a2a.bifrost.example:9090", a2a.TransportProtocolGRPC)}, card.SupportedInterfaces)
 }
@@ -3019,4 +3179,116 @@ func TestProxyRequestHandlerDeferredAndClosedOperations(t *testing.T) {
 	_, err = handler.CreateTaskPushConfig(context.Background(), &a2a.PushConfig{})
 	require.ErrorIs(t, err, a2a.ErrPushNotificationNotSupported)
 	require.ErrorIs(t, handler.DeleteTaskPushConfig(context.Background(), &a2a.DeleteTaskPushConfigRequest{}), a2a.ErrPushNotificationNotSupported)
+}
+
+// TestHTTPJSONErrorResponseMediaTypes preserves protocol errors for both A2A
+// JSON media types while keeping non-JSON and other transports on the status path.
+func TestHTTPJSONErrorResponseMediaTypes(t *testing.T) {
+	for _, tc := range []struct {
+		contentType string
+		want        bool
+	}{
+		{"application/json", true},
+		{"application/a2a+json", true},
+		{"application/json; charset=utf-8", true},
+		{"application/a2a+json; charset=utf-8", true},
+		{"Application/A2A+JSON", true},
+		{"application/a2a+json; broken", false},
+		{"application/jsonp", false},
+		{"application/a2a+json-extra", false},
+		{"text/html", false},
+		{"", false},
+	} {
+		for _, transport := range []a2a.TransportProtocol{a2a.TransportProtocolHTTPJSON, a2a.TransportProtocolJSONRPC, a2a.TransportProtocolGRPC, ""} {
+			t.Run(string(transport)+"/"+tc.contentType, func(t *testing.T) {
+				req, err := http.NewRequest(http.MethodPost, "http://agent.example/tasks/missing:cancel", nil)
+				require.NoError(t, err)
+				req = req.WithContext(context.WithValue(req.Context(), schemas.BifrostContextKeyA2AUpstreamTransport, string(transport)))
+				resp := &http.Response{Header: http.Header{"Content-Type": []string{tc.contentType}}}
+				require.Equal(t, tc.want && transport == a2a.TransportProtocolHTTPJSON, isHTTPJSONErrorResponse(req, resp))
+			})
+		}
+	}
+}
+
+// BenchmarkHTTPJSONErrorResponse measures only non-200 response classification;
+// successful requests bypass this function in credentialTransport.RoundTrip.
+func BenchmarkHTTPJSONErrorResponse(b *testing.B) {
+	for _, tc := range []struct{ name, transport, contentType string }{
+		{"JSON", string(a2a.TransportProtocolHTTPJSON), "application/json"},
+		{"A2AJSON", string(a2a.TransportProtocolHTTPJSON), "application/a2a+json"},
+		{"A2AJSONParameters", string(a2a.TransportProtocolHTTPJSON), "application/a2a+json; charset=utf-8"},
+		{"OtherTransport", string(a2a.TransportProtocolJSONRPC), "application/json"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			req, err := http.NewRequest(http.MethodPost, "http://agent.example/tasks/missing:cancel", nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			req = req.WithContext(context.WithValue(req.Context(), schemas.BifrostContextKeyA2AUpstreamTransport, tc.transport))
+			resp := &http.Response{Header: http.Header{"Content-Type": []string{tc.contentType}}}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				isHTTPJSONErrorResponse(req, resp)
+			}
+		})
+	}
+}
+
+type staticStatusRoundTripper struct {
+	resp *http.Response
+}
+
+func (s staticStatusRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return s.resp, nil
+}
+
+// BenchmarkCredentialTransportRoundTrip measures the outbound POST status-guard
+// path in credentialTransport.RoundTrip for both the OAuth token client (any 2xx)
+// and the default A2A client (200 only).
+func BenchmarkCredentialTransportRoundTrip(b *testing.B) {
+	for _, tc := range []struct {
+		name         string
+		statusCode   int
+		status       string
+		acceptAny2xx bool
+		wantErr      bool
+	}{
+		{"TokenClient_StatusOK", http.StatusOK, "200 OK", true, false},
+		{"TokenClient_StatusCreated", http.StatusCreated, "201 Created", true, false},
+		{"A2ADefault_StatusOK", http.StatusOK, "200 OK", false, false},
+		{"A2ADefault_StatusCreated", http.StatusCreated, "201 Created", false, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			req, err := http.NewRequest(http.MethodPost, "http://agent.example/oauth2/token", nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			transport := &credentialTransport{
+				base: staticStatusRoundTripper{
+					resp: &http.Response{
+						StatusCode: tc.statusCode,
+						Status:     tc.status,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       http.NoBody,
+					},
+				},
+				headers:      http.Header{"Authorization": []string{"Bearer token"}},
+				acceptAny2xx: tc.acceptAny2xx,
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_, err := transport.RoundTrip(req)
+				if tc.wantErr {
+					if err == nil {
+						b.Fatal("expected error, got nil")
+					}
+				} else if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

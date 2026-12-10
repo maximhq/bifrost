@@ -1,17 +1,22 @@
 import CustomersTable from "@/app/workspace/governance/views/customerTable";
 import FullPageLoader from "@/components/fullPageLoader";
+import { LoadErrorView } from "@/components/loadErrorView";
 import { useDebouncedValue } from "@/hooks/useDebounce";
 import { parseAsSafeString } from "@/lib/queryParamsParser";
 import { getErrorMessage, useGetCustomersQuery } from "@/lib/store";
+import { showLoadError } from "@/lib/utils/loadError";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { parseAsInteger, useQueryStates } from "nuqs";
+import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 const POLLING_INTERVAL = 5000;
 const PAGE_SIZE = 25;
 
 export default function GovernanceCustomersPage() {
+	const { t } = useTranslation("governance");
+	const { t: tCommon } = useTranslation("common");
 	const hasCustomersAccess = useRbac(RbacResource.Customers, RbacOperation.View);
 	const shownErrorsRef = useRef(new Set<string>());
 	// Background refetches replace the rows behind an open edit sheet, which is
@@ -23,6 +28,8 @@ export default function GovernanceCustomersPage() {
 		{
 			search: parseAsSafeString.withDefault(""),
 			offset: parseAsInteger.withDefault(0),
+			sort_by: parseAsString.withDefault(""),
+			order: parseAsString.withDefault(""),
 		},
 		{ history: "push" },
 	);
@@ -33,11 +40,14 @@ export default function GovernanceCustomersPage() {
 		data: customersData,
 		error: customersError,
 		isLoading: customersLoading,
+		refetch: refetchCustomers,
 	} = useGetCustomersQuery(
 		{
 			limit: PAGE_SIZE,
 			offset: urlState.offset,
 			search: debouncedSearch || undefined,
+			sort_by: urlState.sort_by || undefined,
+			order: urlState.order === "desc" ? "desc" : urlState.order === "asc" ? "asc" : undefined,
 		},
 		{
 			skip: !hasCustomersAccess,
@@ -67,11 +77,22 @@ export default function GovernanceCustomersPage() {
 		const errorKey = "customers";
 		if (shownErrorsRef.current.has(errorKey)) return;
 		shownErrorsRef.current.add(errorKey);
-		toast.error(`Failed to load customers: ${getErrorMessage(customersError)}`);
+		toast.error(t("customers.loadFailed", { message: getErrorMessage(customersError) }));
 	}, [customersError]);
 
 	if (isLoading) {
 		return <FullPageLoader />;
+	}
+
+	if (showLoadError(customersError, customersData)) {
+		return (
+			<LoadErrorView
+				entity={tCommon("entities.customers")}
+				error={customersError}
+				onRetry={() => void refetchCustomers()}
+				testId="customers-load-error"
+			/>
+		);
 	}
 
 	return (
@@ -85,6 +106,9 @@ export default function GovernanceCustomersPage() {
 				offset={urlState.offset}
 				limit={PAGE_SIZE}
 				onOffsetChange={(newOffset) => setUrlState({ offset: newOffset })}
+				sortBy={urlState.sort_by}
+				order={urlState.order}
+				onSortChange={(sortBy, order) => setUrlState({ sort_by: sortBy || null, order: order || null, offset: 0 })}
 				onSheetOpenChange={setIsSheetOpen}
 			/>
 		</div>

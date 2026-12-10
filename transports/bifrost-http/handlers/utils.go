@@ -5,6 +5,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -103,12 +105,19 @@ func TimedMiddleware(name string, mw schemas.BifrostHTTPMiddleware) schemas.Bifr
 	}
 }
 
-// ResolvePeriod converts a relative period string ("1h","6h","24h","7d","30d") to concrete
-// start/end time pointers computed from the current server time. Returns nil, nil for
-// unrecognised values. When used in filter parsing, period takes precedence over any explicit
-// start_time/end_time query parameters so every poll always covers the intended window.
-func ResolvePeriod(period string) (start, end *time.Time) {
-	now := time.Now().UTC()
+// ResolvePeriod converts a period string to concrete start/end time pointers computed from the
+// current server time. Sliding periods ("1h","6h","24h","7d","30d") end now and are
+// timezone-independent. Calendar periods ("today","this_week","this_month") start at midnight
+// of the current day, week (Monday) or month in timezone, an IANA name; an empty or unknown
+// timezone falls back to UTC. Returns nil, nil for unrecognised periods. When used in filter
+// parsing, period takes precedence over any explicit start_time/end_time query parameters so
+// every poll always covers the intended window.
+func ResolvePeriod(period, timezone string) (start, end *time.Time) {
+	return resolvePeriodAt(period, timezone, time.Now())
+}
+
+func resolvePeriodAt(period, timezone string, now time.Time) (start, end *time.Time) {
+	now = now.UTC()
 	var from time.Time
 	switch period {
 	case "1h":
@@ -121,10 +130,72 @@ func ResolvePeriod(period string) (start, end *time.Time) {
 		from = now.AddDate(0, 0, -7)
 	case "30d":
 		from = now.AddDate(0, 0, -30)
+	case "today", "this_week", "this_month":
+		local := now.In(periodLocation(timezone))
+		year, month, day := local.Date()
+		switch period {
+		case "this_week":
+			day -= (int(local.Weekday()) + 6) % 7 // days since Monday
+		case "this_month":
+			day = 1
+		}
+		from = startOfLocalDay(year, month, day, local.Location()).UTC()
 	default:
 		return nil, nil
 	}
 	return &from, &now
+}
+
+// startOfLocalDay returns the first instant of the given calendar date in loc. Where
+// DST starts at midnight (America/Havana, America/Santiago) the day has no 00:00,
+// and time.Date normalizes it back to 23:00 on the previous day. In that case the
+// day starts at the zone transition that skipped midnight, which ZoneBounds reports
+// as the end of the offset in effect at that 23:00. Where DST ends just after
+// midnight (Asia/Amman), 00:00 happens twice and time.Date may return the second
+// one; the day starts at the first, the same wall clock in the offset in effect
+// before the transition. day may be out of range (this week's Monday can be in the
+// previous month); it is normalized like time.Date.
+func startOfLocalDay(year int, month time.Month, day int, loc *time.Location) time.Time {
+	start := time.Date(year, month, day, 0, 0, 0, 0, loc)
+	wantYear, wantMonth, wantDay := time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Date()
+	if gotYear, gotMonth, gotDay := start.Date(); gotYear != wantYear || gotMonth != wantMonth || gotDay != wantDay {
+		if _, transition := start.ZoneBounds(); !transition.IsZero() {
+			return transition
+		}
+		return start
+	}
+	if zoneStart, _ := start.ZoneBounds(); !zoneStart.IsZero() {
+		_, offset := start.Zone()
+		_, prevOffset := zoneStart.Add(-time.Nanosecond).Zone()
+		if earlier := start.Add(-time.Duration(prevOffset-offset) * time.Second); earlier.Before(zoneStart) {
+			return earlier
+		}
+	}
+	return start
+}
+
+// periodLocations caches resolved IANA locations for calendar periods, since
+// time.LoadLocation reads and parses zone data on every call. Only successful
+// lookups are stored, so the map is bounded by the IANA zone list no matter
+// what callers send.
+var periodLocations sync.Map // string -> *time.Location
+
+// periodLocation resolves the timezone a calendar period is measured in.
+// Empty and unknown names resolve to UTC, and so does "Local", which
+// time.LoadLocation would otherwise map to the server's own timezone.
+func periodLocation(name string) *time.Location {
+	if name == "" || name == "UTC" || name == "Local" {
+		return time.UTC
+	}
+	if cached, ok := periodLocations.Load(name); ok {
+		return cached.(*time.Location)
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return time.UTC
+	}
+	periodLocations.Store(name, loc)
+	return loc
 }
 
 // pluginDisabledKey is a dedicated context key type for marking a plugin as disabled
@@ -140,6 +211,14 @@ type badRequestError struct{ err error }
 
 func (e *badRequestError) Error() string { return e.err.Error() }
 func (e *badRequestError) Unwrap() error { return e.err }
+
+// IsBadRequestError reports whether err is a validation failure the caller should answer with 400,
+// as opposed to a store failure. Exported so builds that reuse this package's reconcilers can map
+// their errors the same way its own handlers do.
+func IsBadRequestError(err error) bool {
+	var bad *badRequestError
+	return errors.As(err, &bad)
+}
 
 // IsUniqueConstraintError reports whether err looks like a DB unique-constraint violation.
 func IsUniqueConstraintError(err error, identifiers ...string) bool {
@@ -208,8 +287,15 @@ func SendError(ctx *fasthttp.RequestCtx, statusCode int, message string) {
 
 // SendBifrostError sends a BifrostError response
 func SendBifrostError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostError) {
+	sendBifrostErrorWithContext(ctx, nil, bifrostErr)
+}
+
+// sendBifrostErrorWithContext is SendBifrostError for a caller that holds the request's Bifrost
+// context, so the error headers are written once, the context-only ones (fallback index, upstream
+// latency) included, as GenericRouter.sendError writes them.
+func sendBifrostErrorWithContext(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) {
 	// Before sanitizing: the span keeps the unredacted detail core already stamps.
-	stampRootSpanError(ctx, bifrostErr)
+	lib.StampRootSpanError(ctx, bifrostErr)
 	bifrostErr = lib.SanitizeBifrostErrorForClient(bifrostErr)
 	if bifrostErr == nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, lib.ClientSafeInternalErrorMessage)
@@ -220,10 +306,10 @@ func SendBifrostError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostError
 
 	// Routed-identity headers from the error itself (provider/model/request-type +
 	// routing_info incl. is-fallback). Callers forward provider headers before this,
-	// so bifrost identity wins. No bifrostCtx here, so the ctx-only fallback-index /
+	// so bifrost identity wins. Without a bifrostCtx the ctx-only fallback-index /
 	// upstream-latency headers are omitted on native errors — the routing_info-*
 	// headers still carry which provider ran and whether a fallback fired.
-	lib.ApplyBifrostErrorResponseHeaders(ctx, nil, bifrostErr.ExtraFields)
+	lib.ApplyBifrostErrorResponseHeaders(ctx, bifrostCtx, bifrostErr.ExtraFields)
 
 	ctx.SetContentType("application/json")
 	if lib.ExtraFieldsInHeaders(ctx) {
@@ -241,39 +327,6 @@ func SendBifrostError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostError
 		logger.Warn(fmt.Sprintf("Failed to encode error response: %v", encodeErr))
 		ctx.SetStatusCode(fasthttp.StatusInternalServerError)
 		ctx.SetBodyString(fmt.Sprintf("Failed to encode error response: %v", encodeErr))
-	}
-}
-
-// stampRootSpanError records the failure identity on the root span. A request
-// rejected before dispatch has no llm.call span to carry it.
-func stampRootSpanError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostError) {
-	if bifrostErr == nil {
-		return
-	}
-	tracer, ok := ctx.UserValue(schemas.BifrostContextKeyTracer).(schemas.Tracer)
-	if !ok || tracer == nil {
-		return
-	}
-	traceID, _ := ctx.UserValue(schemas.BifrostContextKeyTraceID).(string)
-	if traceID == "" {
-		return
-	}
-	// A nil span ID resolves to the root span.
-	span := tracer.SpanFromHandle(tracer.GetSpanHandleByID(traceID, nil))
-	if span == nil {
-		return
-	}
-	span.SetAttributes(schemas.RootSpanErrorAttributes(bifrostErr,
-		schemas.ClassifyErrorType(bifrostErr, bifrostErr.ExtraFields.RequestType)))
-
-	// A request that reached a provider already propagated its resolved identity up.
-	ef := bifrostErr.ExtraFields
-	if _, exists := span.GetAttribute(schemas.AttrRequestModel); !exists && ef.OriginalModelRequested != "" {
-		span.SetAttribute(schemas.AttrRequestModel, ef.OriginalModelRequested)
-	}
-	if _, exists := span.GetAttribute(schemas.AttrProviderName); !exists && ef.Provider != "" {
-		span.SetAttribute(schemas.AttrProviderName, schemas.OTelProviderName(ef.Provider))
-		span.SetAttribute(schemas.AttrBifrostProviderName, string(ef.Provider))
 	}
 }
 
@@ -476,4 +529,109 @@ const RequestWorkTimeout = 30 * time.Second
 // request values stay readable for the handler's lifetime.
 func RequestWorkContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
+}
+
+// SavedNotAppliedCode is the error code SendReloadFailure's answer carries, so a client can tell a
+// change that is saved but not yet applied from a write that failed.
+const SavedNotAppliedCode = "saved_not_applied"
+
+// SendReloadFailure answers a write whose rows are saved but whose in-memory reload failed with the
+// 500 every such write answers: "<saved> in database but failed to reload in-memory state", where
+// saved names the change ("Team updated"), with the code SavedNotAppliedCode. The answer carries no
+// error text or ID; the failure itself is logged where it happened.
+func SendReloadFailure(ctx *fasthttp.RequestCtx, saved string) {
+	sendSaveFailures(ctx, []string{reloadFailure(saved)}, true)
+}
+
+// SendRestartNoticeFailure answers a write that is saved and needs a restart, but whose notice saying
+// so could not be saved, with a 500 that tells the caller to restart. saved names the change ("Proxy
+// config updated"). loaded is false when the in-memory reload after the write failed too: the answer
+// then names that failure first and carries SavedNotAppliedCode, as SendReloadFailure's does.
+func SendRestartNoticeFailure(ctx *fasthttp.RequestCtx, saved string, loaded bool) {
+	failures := []string{restartNoticeFailure(saved)}
+	if !loaded {
+		failures = append([]string{reloadFailure(saved)}, failures...)
+	}
+	sendSaveFailures(ctx, failures, !loaded)
+}
+
+// reloadFailure is the sentence naming saved, a change written whose in-memory reload failed.
+func reloadFailure(saved string) string {
+	return saved + " in database but failed to reload in-memory state"
+}
+
+// restartNoticeFailure is the sentence naming saved, a change written that needs a restart, whose
+// notice saying so could not be saved.
+func restartNoticeFailure(saved string) string {
+	return saved + ", but the restart notice could not be saved. Restart Bifrost for all changes to take effect"
+}
+
+// sendSaveFailures answers a write that saved what it was asked to but some of whose steps after a
+// commit failed, with one 500 naming each failure in order, so none hides another. It carries
+// SavedNotAppliedCode when notLoaded: memory did not follow a saved change. The answer carries no
+// error text; each failure is logged where it happened.
+func sendSaveFailures(ctx *fasthttp.RequestCtx, failures []string, notLoaded bool) {
+	message := strings.Join(failures, "; ")
+	if !notLoaded {
+		SendError(ctx, fasthttp.StatusInternalServerError, message)
+		return
+	}
+	code := SavedNotAppliedCode
+	statusCode := fasthttp.StatusInternalServerError
+	SendBifrostError(ctx, &schemas.BifrostError{
+		StatusCode: &statusCode,
+		Error:      &schemas.ErrorField{Code: &code, Message: message},
+	})
+}
+
+// sendReadBackFailure answers a write whose rows are saved but whose read-back of them, made with
+// lib.ReadDBRowWithRetries to answer the request, failed. A row no longer found
+// (configstore.ErrNotFound) or stored in a form this version cannot read
+// (configstore.ErrConfigUnreadable) gets sendLoadError, the answer the route gives that read, since
+// the read says what the row is now; any other failure gets SendReloadFailure for saved.
+func sendReadBackFailure(ctx *fasthttp.RequestCtx, err error, saved string, sendLoadError func(error)) {
+	if errors.Is(err, configstore.ErrNotFound) || errors.Is(err, configstore.ErrConfigUnreadable) {
+		sendLoadError(err)
+		return
+	}
+	SendReloadFailure(ctx, saved)
+}
+
+// ErrMissingDependency is wrapped by every error a handler constructor returns for a required
+// dependency passed as nil, so a caller can tell a wiring fault from any other construction failure
+// with errors.Is.
+var ErrMissingDependency = errors.New("missing required dependency")
+
+// MissingDependency is the error a handler constructor returns for a required dependency passed as
+// nil. It wraps ErrMissingDependency and names the handler and the parameter, so the boot log says
+// which wiring is missing.
+func MissingDependency(handler, param string) error {
+	return fmt.Errorf("%s handler: %w: %s", handler, ErrMissingDependency, param)
+}
+
+// reloadGrantingVirtualKeys refreshes, in one batched reload through governanceManager, which is
+// never nil, the virtual keys holding a grant that a create or update of what they grant (an MCP
+// client, an agent) just touched; a delete's removal re-reads them through the live store's links.
+// Each id is reloaded once and empty ids are skipped.
+// The change itself is already saved, so the reload's error is returned for the caller to answer:
+// the keys keep their previous records until it succeeds.
+func reloadGrantingVirtualKeys(ctx context.Context, governanceManager GovernanceManager, idSets ...[]string) error {
+	seen := make(map[string]struct{})
+	var ids []string
+	for _, set := range idSets {
+		for _, id := range set {
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return governanceManager.ReloadVirtualKeys(ctx, ids)
 }

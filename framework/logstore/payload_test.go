@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,6 +114,21 @@ func TestExtractPayload_NilOrEmptyMetadataOmittedFromSnapshot(t *testing.T) {
 	assert.NotContains(t, payload, "metadata", "empty Metadata must not appear in snapshot")
 }
 
+// TestExtractPayload_CarriesCallerIdentity pins that the object-store snapshot carries user_email and client_ip.
+func TestExtractPayload_CarriesCallerIdentity(t *testing.T) {
+	email, ip := "ada@example.com", "10.0.0.5"
+	payload := ExtractPayload(&Log{ID: "who", UserEmail: &email, ClientIP: &ip})
+	assert.Equal(t, email, payload["user_email"])
+	assert.Equal(t, ip, payload["client_ip"])
+	assert.NotContains(t, payload, "forwarded_for")
+
+	bare := ExtractPayload(&Log{ID: "anon"})
+	for _, key := range []string{"user_email", "client_ip"} {
+		assert.NotContains(t, bare, key, "absent values stay out of the snapshot")
+	}
+	assert.True(t, isPayloadEmpty(ExtractPayload(&Log{ID: "identity-only", UserEmail: &email, ClientIP: &ip})), "identity alone does not trigger an upload")
+}
+
 func TestClearPayload_DoesNotTouchIndexFields(t *testing.T) {
 	log := &Log{
 		ID:           "test-1",
@@ -143,6 +159,89 @@ func TestBuildInputContentSummary(t *testing.T) {
 	summary := log.BuildInputContentSummary()
 	assert.Contains(t, summary, "What is the weather?")
 	assert.NotContains(t, summary, "It's sunny", "BuildInputContentSummary should not include output")
+}
+
+func TestBuildInputContentSummary_ToolLoopFallback(t *testing.T) {
+	system := "You are an agent."
+	toolResult := "25\nexit=0"
+	toolName := "AskUserQuestion"
+	callID := "call_1"
+	fcType := schemas.ResponsesMessageTypeFunctionCall
+	fcoType := schemas.ResponsesMessageTypeFunctionCallOutput
+	ctcType := schemas.ResponsesMessageTypeCustomToolCall
+	ctcoType := schemas.ResponsesMessageTypeCustomToolCallOutput
+	args := `{"q":"amend?"}`
+	output := "done"
+
+	cases := []struct {
+		name string
+		log  *Log
+		want string
+	}{
+		{
+			name: "chat tool result",
+			log: &Log{InputHistoryParsed: []schemas.ChatMessage{
+				{Role: schemas.ChatMessageRoleSystem, Content: &schemas.ChatMessageContent{ContentStr: &system}},
+				{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: &toolResult}, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: &callID}},
+			}},
+			want: toolResult,
+		},
+		{
+			name: "chat assistant tool call",
+			log: &Log{InputHistoryParsed: []schemas.ChatMessage{
+				{Role: schemas.ChatMessageRoleSystem, Content: &schemas.ChatMessageContent{ContentStr: &system}},
+				{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{
+					{Function: schemas.ChatAssistantMessageToolCallFunction{Name: &toolName, Arguments: args}},
+				}}},
+			}},
+			want: toolName + "(" + args + ")",
+		},
+		{
+			name: "responses function call",
+			log: &Log{ResponsesInputHistoryParsed: []schemas.ResponsesMessage{
+				{Type: &fcType, ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &callID, Name: &toolName, Arguments: &args}},
+			}},
+			want: toolName + "(" + args + ")",
+		},
+		{
+			name: "responses function call output",
+			log: &Log{ResponsesInputHistoryParsed: []schemas.ResponsesMessage{
+				{Type: &fcType, ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &callID, Name: &toolName, Arguments: &args}},
+				{Type: &fcoType, ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &callID, Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: &output}}},
+			}},
+			want: output,
+		},
+		{
+			name: "chat assistant custom call",
+			log: &Log{InputHistoryParsed: []schemas.ChatMessage{
+				{Role: schemas.ChatMessageRoleSystem, Content: &schemas.ChatMessageContent{ContentStr: &system}},
+				{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{
+					{Type: schemas.Ptr("custom"), Custom: &schemas.ChatAssistantMessageToolCallCustom{Name: schemas.Ptr("code_exec"), Input: "print(1)"}},
+				}}},
+			}},
+			want: "code_exec(print(1))",
+		},
+		{
+			name: "responses custom tool call",
+			log: &Log{ResponsesInputHistoryParsed: []schemas.ResponsesMessage{
+				{Type: &ctcType, ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &callID, Name: schemas.Ptr("code_exec"), ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: "print(1)"}}},
+			}},
+			want: "code_exec(print(1))",
+		},
+		{
+			name: "responses custom tool call output",
+			log: &Log{ResponsesInputHistoryParsed: []schemas.ResponsesMessage{
+				{Type: &ctcType, ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &callID, Name: schemas.Ptr("code_exec"), ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: "print(1)"}}},
+				{Type: &ctcoType, ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &callID, Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: &output}}},
+			}},
+			want: output,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.log.BuildInputContentSummary())
+		})
+	}
 }
 
 func TestBuildTags(t *testing.T) {
@@ -188,7 +287,7 @@ func TestObjectKey(t *testing.T) {
 
 func TestHybridObjectKeysFollowFormat(t *testing.T) {
 	ts := time.Date(2026, 4, 3, 14, 0, 0, 0, time.UTC)
-	h := &HybridLogStore{prefix: "bifrost"}
+	h := &HybridLogStore{objectTarget: objectTarget{prefix: "bifrost"}}
 
 	h.setObjectFormat(objectstore.FormatJSON, objectstore.CompressionGzip)
 	jsonKey := ObjectKey("bifrost", ts, "req_1")
@@ -207,7 +306,7 @@ func TestHybridObjectKeysFollowFormat(t *testing.T) {
 	assert.Equal(t, []string{parquetKey, jsonKey}, h.withAlternateKeys(parquetKey))
 	assert.Empty(t, h.alternateKey("bifrost/skills/abc"), "keys outside the payload formats have no alternate")
 
-	gcs := &HybridLogStore{prefix: "bifrost", singleFormat: true}
+	gcs := &HybridLogStore{objectTarget: objectTarget{prefix: "bifrost", singleFormat: true}}
 	gcs.setObjectFormat(objectstore.FormatJSON, objectstore.CompressionGzip)
 	assert.Empty(t, gcs.alternateKey(jsonKey), "a json-only backend never probes parquet keys")
 	assert.Equal(t, []string{jsonKey}, gcs.withAlternateKeys(jsonKey))
@@ -597,4 +696,22 @@ func TestAgentRawOnlyPayloadOffload(t *testing.T) {
 	var hydrated AgentLog
 	require.NoError(t, MergeAgentLogPayloadFromJSON(&hydrated, data))
 	require.Equal(t, raw, *hydrated.RawResponse)
+}
+
+// TestPayloadTextBytesCountsEveryPayloadField pins payloadTextBytes to
+// payloadFields: a field added to the list without being counted would leave
+// retained rows under-charged against the upload byte budget.
+func TestPayloadTextBytesCountsEveryPayloadField(t *testing.T) {
+	assert.Zero(t, payloadTextBytes(nil))
+	assert.Zero(t, payloadTextBytes(&Log{Provider: "openai", Model: "gpt-4o", Status: "success"}), "only payload columns are counted")
+
+	for i, field := range payloadFields {
+		// A distinct length per field, so a field counted twice cannot stand in for one left out.
+		value := strings.Repeat("v", i+1)
+		payload, err := sonic.Marshal(map[string]string{field: value})
+		require.NoError(t, err)
+		var l Log
+		require.NoError(t, MergePayloadFromJSON(&l, payload))
+		assert.Equal(t, int64(len(value)), payloadTextBytes(&l), "payload field %s", field)
+	}
 }
