@@ -13,6 +13,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,31 +35,20 @@ import (
 
 type VertexError struct {
 	Error struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Status  string `json:"status"`
+		Code    int                                   `json:"code"`
+		Message string                                `json:"message"`
+		Status  string                                `json:"status"`
+		Details []gemini.GeminiGenerationErrorDetails `json:"details"`
 	} `json:"error"`
 }
-
-// vertexTokenSourcePool caches oauth2.TokenSource instances keyed by a hash of
-// the auth credentials. The Google TokenSource internally handles token refresh
-// and expiry, so caching the source avoids re-parsing credentials JSON and
-// re-creating the credentials object on every request.
-// Entries are evicted by removeVertexClient on 401/403 or token-acquisition errors.
-var vertexTokenSourcePool sync.Map
 
 // vertexLocationsPathRe matches /locations/{region} in Vertex API paths for region replacement.
 var vertexLocationsPathRe = regexp.MustCompile(`/locations/[^/]+`)
 
 var vertexProjectsPathRe = regexp.MustCompile(`/projects/[^/]+`)
 
-// vertexBodyProjectsRe matches projects/{project} in body JSON values,
-// where the path may appear as "projects/X (after a JSON quote) or /projects/X (mid-path).
-var vertexBodyProjectsRe = regexp.MustCompile(`(["/])projects/[^/"]+`)
-
-// vertexShortModelRe matches short-form model names like "models/X" in JSON bodies
-// that need expanding to the full Vertex resource path.
-var vertexShortModelRe = regexp.MustCompile(`"(models/[^/"]+)"`)
+// vertexBodyProjectsRe matches projects/{project} inside one resource-name string, at its start or after a "/".
+var vertexBodyProjectsRe = regexp.MustCompile(`(^|/)projects/[^/]+`)
 
 // defaultCredentialsCacheKey is the sentinel pool key used when AuthCredentials
 // is empty and we fall back to google.FindDefaultCredentials.
@@ -100,6 +90,9 @@ const (
 // URL_REJECTED-REJECTED_FC_TOO_MANY_PENDING" after ~59s each: the server-side crawler is
 // undocumented best-effort and saturates. Inlining costs a download but is deterministic.
 //
+// YouTube -- forwarded for Gemini/Gemma. Vertex documents a YouTube video URL as a fileUri it
+// reads itself, and downloading one yields only the watch page, never the video.
+//
 // gs:// -- forwarded for Gemini/Gemma as fileData.fileUri. This is the documented form, it
 // resolves under the caller's own project IAM with no crawler involved, and it sidesteps
 // the 25 MiB inline cap, which is what makes multi-hundred-MB video inputs viable at all.
@@ -125,6 +118,9 @@ func classifyURLSource(rawURL string, isAnthropicFamily bool) urlSourceDispositi
 	}
 	switch parsed.Scheme {
 	case "http", "https":
+		if !isAnthropicFamily && gemini.IsYouTubeHost(parsed.Hostname()) {
+			return urlSourceForward
+		}
 		return urlSourceFetchHTTP
 	case "data":
 		return urlSourceForward
@@ -138,13 +134,27 @@ func classifyURLSource(rawURL string, isAnthropicFamily bool) urlSourceDispositi
 	}
 }
 
+// vertexCredentialIdentity returns the string that identifies which credentials a key authenticates
+// with: a canonical description of the AWS workload identity config when federation is configured,
+// otherwise the raw auth credentials JSON, or "" for Application Default Credentials. It is the
+// input to getClientKey, so keys with identical credentials share one cached token source.
+func vertexCredentialIdentity(key schemas.Key) string {
+	if key.VertexKeyConfig == nil {
+		return ""
+	}
+	if key.VertexKeyConfig.AWSWorkloadIdentity.IsSet() {
+		return awsWorkloadIdentityCacheIdentity(key.VertexKeyConfig.AWSWorkloadIdentity)
+	}
+	return key.VertexKeyConfig.AuthCredentials.GetValue()
+}
+
 // getClientKey generates a unique key for caching token sources.
-// It uses a hash of the auth credentials for security.
-func getClientKey(authCredentials string) string {
-	if authCredentials == "" {
+// It uses a hash of the credential identity for security.
+func getClientKey(credentialIdentity string) string {
+	if credentialIdentity == "" {
 		return defaultCredentialsCacheKey
 	}
-	hash := sha256.Sum256([]byte(authCredentials))
+	hash := sha256.Sum256([]byte(credentialIdentity))
 	return hex.EncodeToString(hash[:])
 }
 
@@ -153,9 +163,9 @@ func getClientKey(authCredentials string) string {
 // - API returns authentication/authorization errors (401, 403)
 // - Token acquisition fails (tokenSource.Token() error)
 // This forces the next request to re-create the token source from scratch.
-func removeVertexClient(authCredentials string) {
-	clientKey := getClientKey(authCredentials)
-	vertexTokenSourcePool.Delete(clientKey)
+func (provider *VertexProvider) removeVertexClient(key schemas.Key) {
+	clientKey := getClientKey(vertexCredentialIdentity(key))
+	provider.tokenSources.Delete(clientKey)
 }
 
 // VertexProvider implements the Provider interface for Google's Vertex AI API.
@@ -163,9 +173,18 @@ type VertexProvider struct {
 	logger              schemas.Logger        // Logger for provider operations
 	client              *fasthttp.Client      // HTTP client for unary API requests (ReadTimeout bounds overall response)
 	streamingClient     *fasthttp.Client      // HTTP client for streaming API requests (no ReadTimeout; idle governed by NewIdleTimeoutReader)
+	authHTTPClient      *http.Client          // net/http client for OAuth token exchange and refresh, routed through proxy_config like the fasthttp clients
 	networkConfig       schemas.NetworkConfig // Network configuration including extra headers
 	sendBackRawRequest  bool                  // Whether to include raw request in BifrostResponse
 	sendBackRawResponse bool                  // Whether to include raw response in BifrostResponse
+
+	// tokenSources caches oauth2.TokenSource instances keyed by a hash of the auth
+	// credentials. The Google TokenSource handles token refresh and expiry, so caching
+	// the source avoids re-parsing credentials JSON on every request. It is per provider
+	// because each source is bound to authHTTPClient: a config change rebuilds the
+	// provider, and a source built for the old proxy must not outlive it.
+	// Entries are evicted by removeVertexClient on 401/403 or token-acquisition errors.
+	tokenSources sync.Map
 }
 
 // NewVertexProvider creates a new Vertex provider instance.
@@ -192,6 +211,7 @@ func NewVertexProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*
 		logger:              logger,
 		client:              client,
 		streamingClient:     streamingClient,
+		authHTTPClient:      providerUtils.NewProviderHTTPClient(config.ProxyConfig, config.NetworkConfig, logger),
 		networkConfig:       config.NetworkConfig,
 		sendBackRawRequest:  config.SendBackRawRequest,
 		sendBackRawResponse: config.SendBackRawResponse,
@@ -201,27 +221,54 @@ func NewVertexProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*
 const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
 
 // getAuthTokenSource returns an authenticated token source for Vertex AI API requests.
-// Token sources are cached in vertexTokenSourcePool keyed by a hash of the auth
-// credentials. The Google oauth2.TokenSource handles token refresh and expiry
-// internally, so caching the source is safe and avoids re-parsing credentials
-// on every request.
-func getAuthTokenSource(key schemas.Key) (oauth2.TokenSource, error) {
+// Token sources are cached in provider.tokenSources keyed by a hash of the credential
+// identity (see vertexCredentialIdentity). The Google oauth2.TokenSource handles token
+// refresh and expiry internally, so caching the source is safe and avoids re-parsing
+// credentials on every request.
+//
+// Auth mode precedence: aws_workload_identity (AWS→GCP Workload Identity Federation),
+// then auth_credentials JSON, then Application Default Credentials.
+//
+// Token exchange and refresh go through provider.authHTTPClient, carried on the
+// context via oauth2.HTTPClient: the Google token sources keep that context for
+// every refresh, so the proxy applies for the life of the source. Metadata-server
+// credentials (GCE, GKE workload identity) use the metadata package's own client,
+// which is right: link-local metadata traffic must never be proxied.
+func (provider *VertexProvider) getAuthTokenSource(key schemas.Key) (oauth2.TokenSource, error) {
 	authCredentials := key.VertexKeyConfig.AuthCredentials
-	clientKey := getClientKey(authCredentials.GetValue())
+	clientKey := getClientKey(vertexCredentialIdentity(key))
 
 	// Fast path: return cached token source.
-	if cached, ok := vertexTokenSourcePool.Load(clientKey); ok {
+	if cached, ok := provider.tokenSources.Load(clientKey); ok {
 		return cached.(oauth2.TokenSource), nil
 	}
 
 	// Slow path: create a new token source and cache it.
+	authCtx := context.Background()
+	if provider.authHTTPClient != nil {
+		authCtx = context.WithValue(authCtx, oauth2.HTTPClient, provider.authHTTPClient)
+	}
 	var tokenSource oauth2.TokenSource
-	if authCredentials.GetValue() == "" {
-		creds, err := google.FindDefaultCredentials(context.Background(), cloudPlatformScope)
+	if key.VertexKeyConfig.AWSWorkloadIdentity.IsSet() {
+		ts, err := newAWSFederatedTokenSource(authCtx, key.VertexKeyConfig.AWSWorkloadIdentity)
 		if err != nil {
-			return nil, fmt.Errorf("failed to find default credentials in environment: %w", err)
+			return nil, err
 		}
-		tokenSource = creds.TokenSource
+		tokenSource = ts
+	} else if authCredentials.GetValue() == "" {
+		// GOOGLE_APPLICATION_CREDENTIALS may name a gcloud-generated AWS external_account JSON.
+		// Route it through the SDK-backed federation so IRSA / Pod Identity work under ADC too.
+		if ts, ok, err := awsFederatedTokenSourceFromADCFile(authCtx); err != nil {
+			return nil, err
+		} else if ok {
+			tokenSource = ts
+		} else {
+			creds, err := google.FindDefaultCredentials(authCtx, cloudPlatformScope)
+			if err != nil {
+				return nil, fmt.Errorf("failed to find default credentials in environment: %w", err)
+			}
+			tokenSource = creds.TokenSource
+		}
 	} else {
 		jsonData := []byte(authCredentials.GetValue())
 
@@ -229,8 +276,9 @@ func getAuthTokenSource(key schemas.Key) (oauth2.TokenSource, error) {
 		var meta struct {
 			Type string `json:"type"`
 		}
+		// sonic's syntax error quotes the input, so it must not reach the error text.
 		if err := sonic.Unmarshal(jsonData, &meta); err != nil {
-			return nil, fmt.Errorf("failed to parse auth credentials JSON: %w", err)
+			return nil, fmt.Errorf("failed to parse auth credentials JSON: invalid JSON")
 		}
 
 		// Map string to google.CredentialsType with a security whitelist
@@ -252,17 +300,44 @@ func getAuthTokenSource(key schemas.Key) (oauth2.TokenSource, error) {
 			return nil, fmt.Errorf("unsupported or restricted credential type: %s", meta.Type)
 		}
 
-		conf, err := google.CredentialsFromJSONWithType(context.Background(), jsonData, credType, cloudPlatformScope)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create credentials from auth credentials JSON: %w", err)
+		if credType == google.ExternalAccount && isAWSExternalAccountJSON(jsonData) {
+			// Google's built-in AWS credential source ignores IRSA / Pod Identity; use the SDK chain.
+			ts, err := newAWSFederatedTokenSourceFromJSON(authCtx, jsonData)
+			if err != nil {
+				return nil, err
+			}
+			tokenSource = ts
+		} else {
+			conf, err := google.CredentialsFromJSONWithType(authCtx, jsonData, credType, cloudPlatformScope)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create credentials from auth credentials JSON: %w", err)
+			}
+			tokenSource = conf.TokenSource
 		}
-		tokenSource = conf.TokenSource
 	}
 
 	// Cache the token source. If another goroutine raced and stored first, use
 	// that one — both are equally valid, but sharing maximises token reuse.
-	actual, _ := vertexTokenSourcePool.LoadOrStore(clientKey, tokenSource)
+	actual, _ := provider.tokenSources.LoadOrStore(clientKey, &sanitizedTokenSource{tokenSource})
 	return actual.(oauth2.TokenSource), nil
+}
+
+// sanitizedTokenSource strips raw token responses from oauth2 errors, which reach messages, logs and
+// nested causes: the "\nResponse: <body>" suffix and an executable's own failure message (the code is
+// kept). The error is always rebuilt so no RetrieveError body survives in the chain.
+type sanitizedTokenSource struct{ oauth2.TokenSource }
+
+func (s *sanitizedTokenSource) Token() (*oauth2.Token, error) {
+	token, err := s.TokenSource.Token()
+	if err == nil {
+		return token, nil
+	}
+	msg, _, _ := strings.Cut(err.Error(), "\nResponse:")
+	if prefix, rest, found := strings.Cut(msg, "unsuccessful response: ("); found {
+		code, _, _ := strings.Cut(rest, ")")
+		msg = prefix + "unsuccessful response: (" + code + ")"
+	}
+	return nil, errors.New(msg)
 }
 
 // GetProviderKey returns the provider identifier for Vertex.
@@ -274,8 +349,11 @@ func (provider *VertexProvider) GetProviderKey() schemas.ModelProvider {
 // Returns the response and latency, or an error if the request fails.
 //
 // The logic is:
-// 1. If deployments or allowedModels are configured, return those (no API call needed)
-// 2. Otherwise, fetch from the publishers.models.list API endpoint (Model Garden)
+//  1. An API-key-only key with deployments or a restricted allowlist returns its configuration
+//     (no API call): Model Garden only accepts OAuth credentials.
+//  2. Otherwise, fetch from the publishers.models.list API endpoint (Model Garden). The pipeline
+//     filters the catalog through the allowlist, "*" and regex: entries included, and adds the
+//     deployments and exact entries the catalog does not return.
 func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
 	region := resolveVertexRegion(ctx, key)
 	if region == "" {
@@ -289,14 +367,14 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 		return &schemas.BifrostListModelsResponse{Data: make([]schemas.Model, 0)}, nil
 	}
 
-	// If deployments or allowedModels are configured, return those directly without API call
+	// An API-key-only key cannot list Model Garden, so it returns its deployments and allowlist directly.
 	// Skip this fast path when Unfiltered is set so the full Vertex catalog can be retrieved
-	if !request.Unfiltered && (len(deployments) > 0 || allowedModels.IsRestricted()) {
+	if !request.Unfiltered && vertexKeyUsesAPIKeyOnly(key) && (len(deployments) > 0 || allowedModels.IsRestricted()) {
 		return buildResponseFromConfig(deployments, allowedModels, key.BlacklistedModels), nil
 	}
 
 	// No deployments configured - fetch from Model Garden API
-	host := getVertexModelListingAPIHost(region)
+	host := getVertexAPIHost(region)
 
 	// Accumulate all publisher models from paginated requests
 	var allPublisherModels []VertexPublisherModel
@@ -305,13 +383,18 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 	pageToken := ""
 
 	// Getting oauth2 token
-	tokenSource, err := getAuthTokenSource(key)
+	// An API-key-only key gets here only on an unfiltered listing; "not supported" keeps ListAllModels treating it as expected.
+	authHint := " for list models"
+	if vertexKeyUsesAPIKeyOnly(key) {
+		authHint = " (api key auth not supported for list models)"
+	}
+	tokenSource, err := provider.getAuthTokenSource(key)
 	if err != nil {
-		return nil, providerUtils.NewBifrostOperationError("error creating auth token source (api key auth not supported for list models)", err)
+		return nil, providerUtils.NewBifrostOperationError(fmt.Sprintf("error creating auth token source%s: %v", authHint, err), err)
 	}
 	token, err := tokenSource.Token()
 	if err != nil {
-		return nil, providerUtils.NewBifrostOperationError("error getting token (api key auth not supported for list models)", err)
+		return nil, providerUtils.NewBifrostOperationError(fmt.Sprintf("error getting auth token%s: %v", authHint, err), err)
 	}
 
 	// Iterate over all supported Vertex publishers to include Google, Anthropic, and Mistral models
@@ -354,7 +437,7 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 			// Handle error response
 			if resp.StatusCode() != fasthttp.StatusOK {
 				if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-					removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+					provider.removeVertexClient(key)
 				}
 
 				// Non-Google publishers may not be available in all regions;
@@ -367,17 +450,12 @@ func (provider *VertexProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 					break
 				}
 
+				apiErr := parseVertexError(resp)
 				respBody := append([]byte(nil), resp.Body()...)
-				statusCode := resp.StatusCode()
 				wait()
 				fasthttp.ReleaseRequest(req)
 				fasthttp.ReleaseResponse(resp)
-
-				var errorResp VertexError
-				if err := sonic.Unmarshal(respBody, &errorResp); err != nil {
-					return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err), nil, respBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
-				}
-				return nil, providerUtils.EnrichError(ctx, providerUtils.NewProviderAPIError(errorResp.Error.Message, nil, statusCode, nil, nil), nil, respBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+				return nil, providerUtils.EnrichError(ctx, apiErr, nil, respBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 			}
 
 			// Parse Vertex's publisher models response
@@ -473,6 +551,13 @@ func (provider *VertexProvider) resolveURLSource(ctx *schemas.BifrostContext, ke
 	case urlSourceFetchGCS:
 		encoded, err = provider.fetchGCSObjectEncoded(ctx, key, rawURL)
 	default:
+		// A gs:// reference that is forwarded is still read with this key's credentials, by
+		// Vertex instead of by Bifrost, so it follows the key's bucket list like the one Bifrost
+		// reads itself. Any other scheme, and a gs:// URI that does not parse, is not a location
+		// the list speaks for and is left to the provider.
+		if _, refusal := keysAllowingGCSURI([]schemas.Key{key}, rawURL); refusal != nil {
+			return "", "", false, &gcsLocationRefusedError{refusal: refusal}
+		}
 		forward = true
 	}
 	return mediaType, encoded, forward, err
@@ -490,7 +575,11 @@ func (provider *VertexProvider) fetchGCSObjectEncoded(ctx *schemas.BifrostContex
 	if bucket == "" || objectKey == "" {
 		return "", fmt.Errorf("invalid GCS URI %q: expected gs://bucket/object", providerUtils.RedactURLForError(rawURL))
 	}
-	authHeader, err := gcsGetAuthHeader(key)
+	// The object is read with the key's own credentials, so it follows the key's bucket list.
+	if _, refusal := keysAllowingGCSObject([]schemas.Key{key}, bucket, objectKey); refusal != nil {
+		return "", &gcsLocationRefusedError{refusal: refusal}
+	}
+	authHeader, err := provider.gcsGetAuthHeader(key)
 	if err != nil {
 		return "", err
 	}
@@ -513,12 +602,16 @@ func (provider *VertexProvider) fetchGCSObjectEncoded(ctx *schemas.BifrostContex
 // to Gemini and fetched for Claude, and object-store URIs other than gs:// are resolvable
 // by neither side.
 func (provider *VertexProvider) inlineRemoteURLSources(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) error {
-	if request == nil || request.Input == nil {
+	if request == nil {
 		return nil
 	}
 	// When the caller is bypassing the converter via a pre-built raw body,
-	// the request struct isn't what gets sent — skip the fetch.
+	// the request struct isn't what gets sent — skip the fetch, but hold the
+	// body's gs:// references to the key's bucket list.
 	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
+		return refuseRawBodyGCSReferences(key, request.GetRawRequestBody())
+	}
+	if request.Input == nil {
 		return nil
 	}
 	isAnthropicFamily := schemas.IsAnthropicModelFamily(ctx, request.Model)
@@ -578,10 +671,13 @@ func (provider *VertexProvider) inlineRemoteURLSources(ctx *schemas.BifrostConte
 // rather than the chat ContentBlock.File, so this walks the responses-shape input.
 // Same per-scheme, per-family rules -- see classifyURLSource.
 func (provider *VertexProvider) inlineDocumentURLsResponses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) error {
-	if request == nil || request.Input == nil {
+	if request == nil {
 		return nil
 	}
 	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
+		return refuseRawBodyGCSReferences(key, request.GetRawRequestBody())
+	}
+	if request.Input == nil {
 		return nil
 	}
 	isAnthropicFamily := schemas.IsAnthropicModelFamily(ctx, request.Model)
@@ -641,6 +737,9 @@ func (provider *VertexProvider) inlineDocumentURLsResponses(ctx *schemas.Bifrost
 // It supports both text and image content in messages.
 // Returns a BifrostResponse containing the completion results or an error if the request fails.
 func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
+		return provider.openAIChatCompletion(ctx, key, request, endpoint)
+	}
 	var jsonBody []byte
 	var bifrostErr *schemas.BifrostError
 	// Resolve URL sources the target model family cannot read for itself: http(s) is
@@ -648,7 +747,7 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 	// gs:// URI is forwarded to Gemini as fileData.fileUri and read from Cloud Storage for
 	// Claude, which accepts base64 sources only. See classifyURLSource.
 	if err := provider.inlineRemoteURLSources(ctx, key, request); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to inline remote URL sources for vertex", err)
+		return nil, inlineURLSourcesError("failed to inline remote URL sources for vertex", err)
 	}
 	if schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		jsonBody, bifrostErr = anthropic.BuildAnthropicChatRequestBody(ctx, request, anthropic.AnthropicRequestBuildConfig{
@@ -663,7 +762,7 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		jsonBody, bifrostErr = providerUtils.CheckContextAndGetRequestBody(
 			ctx,
 			request,
-			func() (providerUtils.RequestBodyWithExtraParams, error) {
+			func() (*VertexRawRequestBody, error) {
 				// Format messages for Vertex API, preserving key order for prompt caching
 				var rawBody []byte
 				var extraParams map[string]interface{}
@@ -680,6 +779,9 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 					extraParams = reqBody.GetExtraParams()
 					// Strip unsupported fields for Vertex Gemini
 					stripVertexGeminiUnsupportedFields(reqBody)
+					if request.Params != nil {
+						applyVertexSessionRouting(ctx, key, request.Model, request.Params.PromptCacheKey, reqBody)
+					}
 					// Marshal to JSON bytes
 					rawBody, err = providerUtils.MarshalSorted(reqBody)
 					if err != nil {
@@ -711,10 +813,17 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		return nil, bifrostErr
 	}
 	if schemas.IsGeminiModelFamily(ctx, request.Model) || schemas.IsAllDigitsASCII(request.Model) || schemas.IsGemmaModelFamily(ctx, request.Model) {
+		gt, gh := providerUtils.StartPhaseSpan(ctx, "request-marshal")
 		if rawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && rawBody {
-			jsonBody = gemini.NormalizeRawGenerateContentRequestForCompatibility(jsonBody)
+			jsonBody = gemini.NormalizeRawGenerateContentRequestForCompatibility(ctx, jsonBody, provider.GetProviderKey(), request.Model)
 		}
 		jsonBody = stripVertexGeminiUnsupportedFieldsRaw(jsonBody)
+		if gt != nil {
+			gt.EndSpan(gh, schemas.SpanStatusOk, "")
+		}
+		if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+			return nil, refusal
+		}
 	}
 
 	projectID := resolveVertexProjectID(ctx, key)
@@ -729,9 +838,13 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 
 	// Remap unsupported tool versions for Vertex (handles raw passthrough bodies)
 	if schemas.IsAnthropicModelFamily(ctx, request.Model) && jsonBody != nil {
+		mt, mh := providerUtils.StartPhaseSpan(ctx, "request-marshal")
 		capModel := schemas.ResolveCanonicalModel(ctx, request.Model)
 		remappedBody, remapErr := anthropic.RemapRawToolVersionsForProvider(jsonBody, schemas.Vertex, capModel)
 		if remapErr != nil {
+			if mt != nil {
+				mt.EndSpan(mh, schemas.SpanStatusError, remapErr.Error())
+			}
 			return nil, providerUtils.NewBifrostOperationError(remapErr.Error(), nil)
 		}
 		jsonBody = remappedBody
@@ -740,7 +853,13 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		var stripErr error
 		jsonBody, stripErr = anthropic.StripUnsupportedFieldsFromRawBody(jsonBody, schemas.Vertex, capModel)
 		if stripErr != nil {
+			if mt != nil {
+				mt.EndSpan(mh, schemas.SpanStatusError, stripErr.Error())
+			}
 			return nil, providerUtils.NewBifrostOperationError(stripErr.Error(), nil)
+		}
+		if mt != nil {
+			mt.EndSpan(mh, schemas.SpanStatusOk, "")
 		}
 	}
 
@@ -793,9 +912,12 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 			req.Header.Set(VertexServiceTierHeader, v)
 		}
 	}
-	// Skip anthropic-beta from context headers — Anthropic models on Vertex use the
-	// anthropic_beta body field instead, and other model families don't use it.
+	// anthropic-beta is rebuilt from the filtered list for Anthropic models only, as in Responses;
+	// other model families don't use it.
 	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, []string{anthropic.AnthropicBetaHeader})
+	if schemas.IsAnthropicModelFamily(ctx, request.Model) {
+		provider.setAnthropicBetaHeader(ctx, req)
+	}
 
 	// If auth query is set, add it to the URL
 	// Otherwise, get the oauth2 token and set the Authorization header
@@ -803,7 +925,7 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		completeURL = fmt.Sprintf("%s?%s", completeURL, authQuery)
 	} else {
 		// Getting oauth2 token
-		tokenSource, err := getAuthTokenSource(key)
+		tokenSource, err := provider.getAuthTokenSource(key)
 		if err != nil {
 			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 		}
@@ -836,7 +958,7 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
 		// Remove client from pool for authentication/authorization errors
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 		return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
@@ -861,7 +983,7 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		anthropicResponse := anthropic.AcquireAnthropicMessageResponse()
 		defer anthropic.ReleaseAnthropicMessageResponse(anthropicResponse)
 
-		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(responseBody, anthropicResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
+		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, anthropicResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
 		if bifrostErr != nil {
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
@@ -888,9 +1010,13 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 	} else if schemas.IsGeminiModelFamily(ctx, request.Model) || schemas.IsAllDigitsASCII(request.Model) || schemas.IsGemmaModelFamily(ctx, request.Model) {
 		geminiResponse := gemini.GenerateContentResponse{}
 
-		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(responseBody, &geminiResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
+		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, &geminiResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
 		if bifrostErr != nil {
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		}
+
+		if malformedErr := geminiResponse.MalformedOutputError(); malformedErr != nil {
+			return nil, providerUtils.EnrichError(ctx, malformedErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 
 		response := geminiResponse.ToBifrostChatResponse()
@@ -910,7 +1036,7 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 		response := &schemas.BifrostChatResponse{}
 
 		// Use enhanced response handler with pre-allocated response
-		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(responseBody, response, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
+		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, response, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
 		if bifrostErr != nil {
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
@@ -936,6 +1062,9 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 // It supports both OpenAI-style streaming (for non-Claude models) and Anthropic-style streaming (for Claude models).
 // Returns a channel of BifrostStreamChunk objects for streaming results or an error if the request fails.
 func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
+		return provider.openAIChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request, endpoint)
+	}
 	providerName := provider.GetProviderKey()
 	projectID := resolveVertexProjectID(ctx, key)
 	if projectID == "" {
@@ -952,7 +1081,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 	// gs:// URI is forwarded to Gemini as fileData.fileUri and read from Cloud Storage for
 	// Claude, which accepts base64 sources only. See classifyURLSource.
 	if err := provider.inlineRemoteURLSources(ctx, key, request); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to inline remote URL sources for vertex", err)
+		return nil, inlineURLSourcesError("failed to inline remote URL sources for vertex", err)
 	}
 	if schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		// Use Anthropic-style streaming for Claude models.
@@ -972,10 +1101,14 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 
 		// Remap unsupported tool versions for Vertex streaming (handles raw passthrough bodies)
 		if jsonData != nil {
+			mt, mh := providerUtils.StartPhaseSpan(ctx, "request-marshal")
 			capModel := schemas.ResolveCanonicalModel(ctx, request.Model)
 			var remapErr error
 			jsonData, remapErr = anthropic.RemapRawToolVersionsForProvider(jsonData, schemas.Vertex, capModel)
 			if remapErr != nil {
+				if mt != nil {
+					mt.EndSpan(mh, schemas.SpanStatusError, remapErr.Error())
+				}
 				return nil, providerUtils.NewBifrostOperationError(remapErr.Error(), nil)
 			}
 
@@ -983,7 +1116,13 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 			var stripErr error
 			jsonData, stripErr = anthropic.StripUnsupportedFieldsFromRawBody(jsonData, schemas.Vertex, capModel)
 			if stripErr != nil {
+				if mt != nil {
+					mt.EndSpan(mh, schemas.SpanStatusError, stripErr.Error())
+				}
 				return nil, providerUtils.NewBifrostOperationError(stripErr.Error(), nil)
+			}
+			if mt != nil {
+				mt.EndSpan(mh, schemas.SpanStatusOk, "")
 			}
 		}
 
@@ -997,7 +1136,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 		}
 
 		// Adding authorization header
-		tokenSource, err := getAuthTokenSource(key)
+		tokenSource, err := provider.getAuthTokenSource(key)
 		if err != nil {
 			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 		}
@@ -1031,7 +1170,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 		jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 			ctx,
 			request,
-			func() (providerUtils.RequestBodyWithExtraParams, error) {
+			func() (*gemini.GeminiGenerationRequest, error) {
 				reqBody, err := gemini.ToGeminiChatCompletionRequestWithImageURLSchemes(ctx, request, geminiImageURLSchemes...)
 				if err != nil {
 					return nil, err
@@ -1041,11 +1180,33 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 				}
 				// Strip unsupported fields for Vertex Gemini
 				stripVertexGeminiUnsupportedFields(reqBody)
+				if request.Params != nil {
+					applyVertexSessionRouting(ctx, key, request.Model, request.Params.PromptCacheKey, reqBody)
+				}
+				if len(reqBody.Tools) > 0 {
+					// Off when every function tool sets eager_input_streaming false.
+					eagerOff := false
+					if request.Params != nil {
+						for _, tool := range request.Params.Tools {
+							if tool.Function == nil {
+								continue
+							}
+							if eagerOff = tool.EagerInputStreaming != nil && !*tool.EagerInputStreaming; !eagerOff {
+								break
+							}
+						}
+					}
+					capModel := gemini.NormalizeModelName(schemas.ResolveCanonicalModel(ctx, request.Model))
+					gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel), eagerOff)
+				}
 				return reqBody, nil
 			},
 		)
 		if bifrostErr != nil {
 			return nil, bifrostErr
+		}
+		if refusal := sentBodyGCSRefusal(key, jsonData); refusal != nil {
+			return nil, refusal
 		}
 
 		// Auth query is used to pass the API key in the query string
@@ -1088,7 +1249,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 
 		// If no auth query, use OAuth2 token
 		if authQuery == "" {
-			tokenSource, err := getAuthTokenSource(key)
+			tokenSource, err := provider.getAuthTokenSource(key)
 			if err != nil {
 				return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 			}
@@ -1138,7 +1299,7 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 			completeURL = fmt.Sprintf("%s?%s", completeURL, authQuery)
 		} else {
 			// Getting oauth2 token
-			tokenSource, err := getAuthTokenSource(key)
+			tokenSource, err := provider.getAuthTokenSource(key)
 			if err != nil {
 				return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 			}
@@ -1178,12 +1339,22 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 
 // Responses performs a responses request to the Vertex API.
 func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
+		response, err := provider.openAIChatCompletion(ctx, key, request.ToChatRequest(), endpoint)
+		if err != nil {
+			return nil, err
+		}
+		return response.ToBifrostResponsesResponse(), nil
+	}
 	// Resolve URL sources the target model family cannot read for itself: http(s) is
 	// downloaded for both families (Vertex's own crawler rejects forwarded URLs), while a
 	// gs:// URI is forwarded to Gemini as fileData.fileUri and read from Cloud Storage for
 	// Claude, which accepts base64 sources only. See classifyURLSource.
 	if err := provider.inlineDocumentURLsResponses(ctx, key, request); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to inline document URLs for vertex", err)
+		return nil, inlineURLSourcesError("failed to inline document URLs for vertex", err)
+	}
+	if useVertexInteractions(ctx, request) {
+		return provider.interactionsResponses(ctx, key, request)
 	}
 	if schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		jsonBody, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, request, anthropic.AnthropicRequestBuildConfig{
@@ -1225,15 +1396,10 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 		req.Header.SetMethod(http.MethodPost)
 		req.Header.SetContentType("application/json")
 		providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, []string{anthropic.AnthropicBetaHeader})
-
-		if betaHeaders := anthropic.FilterBetaHeadersForProvider(anthropic.MergeBetaHeaders(ctx, provider.networkConfig.ExtraHeaders), schemas.Vertex, provider.networkConfig.BetaHeaderOverrides); len(betaHeaders) > 0 {
-			req.Header.Set(anthropic.AnthropicBetaHeader, strings.Join(betaHeaders, ","))
-		} else {
-			req.Header.Del(anthropic.AnthropicBetaHeader)
-		}
+		provider.setAnthropicBetaHeader(ctx, req)
 
 		// Getting oauth2 token
-		tokenSource, err := getAuthTokenSource(key)
+		tokenSource, err := provider.getAuthTokenSource(key)
 		if err != nil {
 			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 		}
@@ -1265,7 +1431,7 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 			providerUtils.MaterializeStreamErrorBody(ctx, resp)
 			// Remove client from pool for authentication/authorization errors
 			if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-				removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+				provider.removeVertexClient(key)
 			}
 			return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
@@ -1288,7 +1454,7 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 		anthropicResponse := anthropic.AcquireAnthropicMessageResponse()
 		defer anthropic.ReleaseAnthropicMessageResponse(anthropicResponse)
 
-		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(responseBody, anthropicResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
+		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, anthropicResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
 		if bifrostErr != nil {
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
@@ -1313,10 +1479,11 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 
 		return response, nil
 	} else if schemas.IsGeminiModelFamily(ctx, request.Model) || schemas.IsAllDigitsASCII(request.Model) || schemas.IsGemmaModelFamily(ctx, request.Model) {
+		gemini.RecordGeminiClientToolSearch(ctx, request)
 		jsonBody, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 			ctx,
 			request,
-			func() (providerUtils.RequestBodyWithExtraParams, error) {
+			func() (*gemini.GeminiGenerationRequest, error) {
 				reqBody, err := gemini.ToGeminiResponsesRequestWithImageURLSchemes(ctx, request, geminiImageURLSchemes...)
 				if err != nil {
 					return nil, err
@@ -1326,16 +1493,26 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 				}
 				// Strip unsupported fields for Vertex Gemini
 				stripVertexGeminiUnsupportedFields(reqBody)
+				if request.Params != nil {
+					applyVertexSessionRouting(ctx, key, request.Model, request.Params.PromptCacheKey, reqBody)
+				}
 				return reqBody, nil
 			},
 		)
 		if bifrostErr != nil {
 			return nil, bifrostErr
 		}
+		gt, gh := providerUtils.StartPhaseSpan(ctx, "request-marshal")
 		if rawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && rawBody {
-			jsonBody = gemini.NormalizeRawGenerateContentRequestForCompatibility(jsonBody)
+			jsonBody = gemini.NormalizeRawGenerateContentRequestForCompatibility(ctx, jsonBody, provider.GetProviderKey(), request.Model)
 		}
 		jsonBody = stripVertexGeminiUnsupportedFieldsRaw(jsonBody)
+		if gt != nil {
+			gt.EndSpan(gh, schemas.SpanStatusOk, "")
+		}
+		if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+			return nil, refusal
+		}
 
 		projectID := resolveVertexProjectID(ctx, key)
 		if projectID == "" {
@@ -1388,7 +1565,7 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 			url = fmt.Sprintf("%s?%s", url, authQuery)
 		} else {
 			// Getting oauth2 token
-			tokenSource, err := getAuthTokenSource(key)
+			tokenSource, err := provider.getAuthTokenSource(key)
 			if err != nil {
 				return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 			}
@@ -1421,7 +1598,7 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 			providerUtils.MaterializeStreamErrorBody(ctx, resp)
 			// Remove client from pool for authentication/authorization errors
 			if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-				removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+				provider.removeVertexClient(key)
 			}
 			return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
@@ -1442,12 +1619,17 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 
 		geminiResponse := &gemini.GenerateContentResponse{}
 
-		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(responseBody, geminiResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
+		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, geminiResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
 		if bifrostErr != nil {
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 
+		if malformedErr := geminiResponse.MalformedOutputError(); malformedErr != nil {
+			return nil, providerUtils.EnrichError(ctx, malformedErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		}
+
 		response := geminiResponse.ToResponsesBifrostResponsesResponse()
+		gemini.MarkGeminiClientToolSearchCalls(ctx, response)
 		response.ExtraFields.Latency = latency.Milliseconds()
 		response.ExtraFields.ProviderResponseHeaders = providerUtils.ExtractProviderResponseHeaders(resp)
 
@@ -1461,6 +1643,8 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 		}
 
 		return response, nil
+	} else if isOpenAIPublisherModel(ctx, request.Model) {
+		return provider.openAIPublisherResponses(ctx, key, request)
 	} else {
 		chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
 		if err != nil {
@@ -1474,12 +1658,19 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 
 // ResponsesStream performs a streaming responses request to the Vertex API.
 func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if endpoint := schemas.GetVertexEndpoint(ctx); endpoint != nil {
+		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
+		return provider.openAIChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest(), endpoint)
+	}
 	// Resolve URL sources the target model family cannot read for itself: http(s) is
 	// downloaded for both families (Vertex's own crawler rejects forwarded URLs), while a
 	// gs:// URI is forwarded to Gemini as fileData.fileUri and read from Cloud Storage for
 	// Claude, which accepts base64 sources only. See classifyURLSource.
 	if err := provider.inlineDocumentURLsResponses(ctx, key, request); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to inline document URLs for vertex", err)
+		return nil, inlineURLSourcesError("failed to inline document URLs for vertex", err)
+	}
+	if useVertexInteractions(ctx, request) {
+		return provider.interactionsResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
 	}
 	if schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		region := resolveVertexRegion(ctx, key)
@@ -1516,7 +1707,7 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		}
 
 		// Adding authorization header
-		tokenSource, err := getAuthTokenSource(key)
+		tokenSource, err := provider.getAuthTokenSource(key)
 		if err != nil {
 			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 		}
@@ -1557,10 +1748,11 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		}
 
 		// Use Gemini-style streaming for Gemini models
+		gemini.RecordGeminiClientToolSearch(ctx, request)
 		jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 			ctx,
 			request,
-			func() (providerUtils.RequestBodyWithExtraParams, error) {
+			func() (*gemini.GeminiGenerationRequest, error) {
 				reqBody, err := gemini.ToGeminiResponsesRequestWithImageURLSchemes(ctx, request, geminiImageURLSchemes...)
 				if err != nil {
 					return nil, err
@@ -1570,6 +1762,26 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 				}
 				// Strip unsupported fields for Vertex Gemini
 				stripVertexGeminiUnsupportedFields(reqBody)
+				if request.Params != nil {
+					applyVertexSessionRouting(ctx, key, request.Model, request.Params.PromptCacheKey, reqBody)
+				}
+				if len(reqBody.Tools) > 0 {
+					// Off when every function tool sets eager_input_streaming false.
+					eagerOff := false
+					if request.Params != nil {
+						for _, tool := range request.Params.Tools {
+							// The tools Gemini declares: a function tool with no schema is still declared.
+							if tool.Type != schemas.ResponsesToolTypeFunction || tool.Name == nil {
+								continue
+							}
+							if eagerOff = tool.EagerInputStreaming != nil && !*tool.EagerInputStreaming; !eagerOff {
+								break
+							}
+						}
+					}
+					capModel := gemini.NormalizeModelName(schemas.ResolveCanonicalModel(ctx, request.Model))
+					gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel), eagerOff)
+				}
 				return reqBody, nil
 			},
 		)
@@ -1577,9 +1789,12 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 			return nil, bifrostErr
 		}
 		if rawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && rawBody {
-			jsonData = gemini.NormalizeRawGenerateContentRequestForCompatibility(jsonData)
+			jsonData = gemini.NormalizeRawGenerateContentRequestForCompatibility(ctx, jsonData, provider.GetProviderKey(), request.Model)
 		}
 		jsonData = stripVertexGeminiUnsupportedFieldsRaw(jsonData)
+		if refusal := sentBodyGCSRefusal(key, jsonData); refusal != nil {
+			return nil, refusal
+		}
 
 		// Auth query is used to pass the API key in the query string
 		authQuery := ""
@@ -1620,7 +1835,7 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 
 		// If no auth query, use OAuth2 token
 		if authQuery == "" {
-			tokenSource, err := getAuthTokenSource(key)
+			tokenSource, err := provider.getAuthTokenSource(key)
 			if err != nil {
 				return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 			}
@@ -1649,6 +1864,8 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 			provider.logger,
 			postHookSpanFinalizer,
 		)
+	} else if isOpenAIPublisherModel(ctx, request.Model) {
+		return provider.openAIPublisherResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
 	} else {
 		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
 		return provider.ChatCompletionStream(
@@ -1675,15 +1892,42 @@ func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schem
 		return nil, providerUtils.NewConfigurationError("region is not set in key config")
 	}
 
-	jsonBody, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
-		ctx,
-		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
-			return ToVertexEmbeddingRequest(request), nil
-		},
-	)
+	isGeminiEmbedding2Request := isVertexGeminiEmbeddingModel(request.Model)
+	isGeminiBatchEmbedRequest := isGeminiEmbedding2Request && len(request.Input) > 1
+	isNativeMultimodalRequest := isVertexNativeMultimodalEmbeddingModel(request.Model)
+
+	// Branch before the call so each converter keeps its concrete body type.
+	var jsonBody []byte
+	var bifrostErr *schemas.BifrostError
+	switch {
+	case isGeminiBatchEmbedRequest:
+		jsonBody, bifrostErr = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*VertexGeminiBatchEmbeddingRequest, error) {
+			return ToVertexGeminiBatchEmbeddingRequest(ctx, request)
+		})
+	case isGeminiEmbedding2Request:
+		jsonBody, bifrostErr = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*VertexGeminiEmbeddingRequest, error) {
+			return ToVertexGeminiEmbeddingRequest(ctx, request)
+		})
+	case isNativeMultimodalRequest:
+		jsonBody, bifrostErr = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*VertexEmbeddingRequest, error) {
+			return ToVertexMultimodalEmbeddingRequest(request)
+		})
+	default:
+		jsonBody, bifrostErr = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*VertexEmbeddingRequest, error) {
+			return ToVertexEmbeddingRequest(request)
+		})
+	}
 	if bifrostErr != nil {
 		return nil, bifrostErr
+	}
+	// A gs:// media input on a Gemini embedding is sent as fileData.fileUri.
+	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+		return nil, refusal
+	}
+
+	authQuery := ""
+	if key.Value.GetValue() != "" {
+		authQuery = fmt.Sprintf("key=%s", url.QueryEscape(key.Value.GetValue()))
 	}
 
 	// For custom/fine-tuned models, validate projectNumber is set
@@ -1692,12 +1936,15 @@ func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schem
 		return nil, providerUtils.NewConfigurationError("project number is not set for fine-tuned models")
 	}
 
-	// Build the native Vertex embedding API endpoint
-	authQuery := ""
-	if key.Value.GetValue() != "" {
-		authQuery = fmt.Sprintf("key=%s", url.QueryEscape(key.Value.GetValue()))
+	// Gemini embedding models use :embedContent for single embeddings and
+	// :batchEmbedContents for several inputs, all others use :predict.
+	endpointSuffix := ":predict"
+	if isGeminiBatchEmbedRequest {
+		endpointSuffix = ":batchEmbedContents"
+	} else if isGeminiEmbedding2Request {
+		endpointSuffix = ":embedContent"
 	}
-	completeURL := getCompleteURLForGeminiEndpoint(request.Model, region, projectID, projectNumber, ":predict")
+	completeURL := getCompleteURLForGeminiEndpoint(request.Model, region, projectID, projectNumber, endpointSuffix)
 
 	// Create HTTP request for streaming
 	req := fasthttp.AcquireRequest()
@@ -1721,7 +1968,7 @@ func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schem
 	if authQuery != "" {
 		completeURL = fmt.Sprintf("%s?%s", completeURL, authQuery)
 	} else {
-		tokenSource, err := getAuthTokenSource(key)
+		tokenSource, err := provider.getAuthTokenSource(key)
 		if err != nil {
 			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 		}
@@ -1755,32 +2002,10 @@ func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schem
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
 		// Remove client from pool for authentication/authorization errors
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 
-		errBody := resp.Body()
-
-		// Extract error message from Vertex's error format
-		errorMessage := "Unknown error"
-		if len(errBody) > 0 {
-			// Try to parse Vertex's error format
-			var vertexError map[string]interface{}
-			if err := sonic.Unmarshal(errBody, &vertexError); err != nil {
-				return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err), jsonBody, errBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
-			}
-
-			if errorObj, exists := vertexError["error"]; exists {
-				if errorMap, ok := errorObj.(map[string]interface{}); ok {
-					if message, exists := errorMap["message"]; exists {
-						if msgStr, ok := message.(string); ok {
-							errorMessage = msgStr
-						}
-					}
-				}
-			}
-		}
-
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewProviderAPIError(errorMessage, nil, resp.StatusCode(), nil, nil), jsonBody, errBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	responseBody, isLargeResp, decodeErr := providerUtils.FinalizeResponseWithLargeDetection(ctx, resp, provider.logger)
@@ -1790,6 +2015,7 @@ func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schem
 	if isLargeResp {
 		respOwned = false
 		return &schemas.BifrostEmbeddingResponse{
+			Model: request.Model,
 			ExtraFields: schemas.BifrostResponseExtraFields{
 				Latency:                 latency.Milliseconds(),
 				ProviderResponseHeaders: providerUtils.ExtractProviderResponseHeaders(resp),
@@ -1797,18 +2023,59 @@ func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schem
 		}, nil
 	}
 
-	// Parse Vertex's native embedding response using typed response
+	// Parse the provider's embedding response using the matching typed response
 	var vertexResponse VertexEmbeddingResponse
-	if err := sonic.Unmarshal(responseBody, &vertexResponse); err != nil {
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err), jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse)
+	var geminiResponse gemini.GeminiEmbeddingResponse
+	var umErr error
+	pt, ph := providerUtils.StartResponseParseSpan(ctx)
+	if isGeminiEmbedding2Request {
+		umErr = sonic.Unmarshal(responseBody, &geminiResponse)
+	} else {
+		umErr = sonic.Unmarshal(responseBody, &vertexResponse)
+	}
+	if pt != nil {
+		if umErr != nil {
+			pt.EndSpan(ph, schemas.SpanStatusError, "response parse failed")
+		} else {
+			pt.EndSpan(ph, schemas.SpanStatusOk, "")
+		}
+	}
+	if umErr != nil {
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, umErr), jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse)
 	}
 
 	// Use centralized Vertex converter
-	bifrostResponse := vertexResponse.ToBifrostEmbeddingResponse()
+	var bifrostResponse *schemas.BifrostEmbeddingResponse
+	ct, ch := providerUtils.StartResponseConvertorSpan(ctx)
+	if isGeminiEmbedding2Request {
+		bifrostResponse = gemini.ToBifrostEmbeddingResponse(&geminiResponse, request.Model)
+	} else {
+		bifrostResponse = vertexResponse.ToBifrostEmbeddingResponse()
+	}
+	if ct != nil {
+		ct.EndSpan(ch, schemas.SpanStatusOk, "")
+	}
+
+	if bifrostResponse == nil {
+		return nil, providerUtils.EnrichError(
+			ctx,
+			providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, fmt.Errorf("provider returned empty embedding response")),
+			jsonBody,
+			responseBody,
+			provider.sendBackRawRequest,
+			provider.sendBackRawResponse,
+		)
+	}
 
 	// Set ExtraFields
 	bifrostResponse.ExtraFields.Latency = latency.Milliseconds()
 	bifrostResponse.ExtraFields.ProviderResponseHeaders = providerUtils.ExtractProviderResponseHeaders(resp)
+	bifrostResponse.Model = request.Model
+
+	// Set raw request if enabled
+	if providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest) {
+		providerUtils.ParseAndSetRawRequest(&bifrostResponse.ExtraFields, jsonBody)
+	}
 
 	// Set raw response if enabled
 	if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
@@ -1822,9 +2089,204 @@ func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schem
 	return bifrostResponse, nil
 }
 
-// Speech is not supported by the Vertex provider.
+// Speech synthesizes audio. Gemini TTS models go through generateContent, which reports the token usage billing reads.
+// Every other model is served by Cloud Text-to-Speech (Chirp 3 HD and the other Google voices), authenticated with the
+// key's Google credentials but sent to texttospeech.googleapis.com, not Vertex AI.
 func (provider *VertexProvider) Speech(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostSpeechRequest) (*schemas.BifrostSpeechResponse, *schemas.BifrostError) {
-	return nil, providerUtils.NewUnsupportedOperationError(schemas.SpeechRequest, provider.GetProviderKey())
+	if schemas.IsGeminiModelFamily(ctx, request.Model) {
+		return provider.geminiSpeech(ctx, key, request)
+	}
+	if key.VertexKeyConfig == nil {
+		return nil, providerUtils.NewConfigurationError("vertex speech needs Google credentials in the key's vertex config; Cloud Text-to-Speech does not accept API keys")
+	}
+
+	jsonBody, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
+		ctx,
+		request,
+		func() (*VertexSpeechRequest, error) {
+			return ToVertexSpeechRequest(request)
+		},
+	)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+		return nil, refusal
+	}
+
+	req := fasthttp.AcquireRequest()
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+
+	req.Header.SetMethod(http.MethodPost)
+	req.SetRequestURI(vertexTextToSpeechURL)
+	req.Header.SetContentType("application/json")
+	if projectID := strings.TrimSpace(resolveVertexProjectID(ctx, key)); projectID != "" {
+		req.Header.Set("X-Goog-User-Project", projectID)
+	}
+
+	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
+
+	tokenSource, err := provider.getAuthTokenSource(key)
+	if err != nil {
+		return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
+	}
+	token, err := tokenSource.Token()
+	if err != nil {
+		return nil, providerUtils.NewBifrostOperationError("error getting token", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token.AccessToken)
+
+	if !providerUtils.ApplyLargePayloadRequestBody(ctx, req) {
+		req.SetBody(jsonBody)
+	}
+
+	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
+	defer wait()
+	if bifrostErr != nil {
+		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerUtils.ExtractProviderResponseHeaders(resp))
+
+	if resp.StatusCode() != fasthttp.StatusOK {
+		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
+			provider.removeVertexClient(key)
+		}
+		return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+	}
+
+	body, err := providerUtils.CheckAndDecodeBody(resp)
+	if err != nil {
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, err), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+	}
+
+	speechResponse := &VertexSpeechResponse{}
+	rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(body, speechResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
+	if bifrostErr != nil {
+		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, body, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+	}
+	audio, err := base64.StdEncoding.DecodeString(speechResponse.AudioContent)
+	if err != nil {
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, err), jsonBody, body, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+	}
+
+	bifrostResponse := &schemas.BifrostSpeechResponse{
+		Audio: audio,
+		ExtraFields: schemas.BifrostResponseExtraFields{
+			Latency:                 latency.Milliseconds(),
+			ProviderResponseHeaders: providerUtils.ExtractProviderResponseHeaders(resp),
+		},
+	}
+	if providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest) {
+		bifrostResponse.ExtraFields.RawRequest = rawRequest
+	}
+	if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
+		bifrostResponse.ExtraFields.RawResponse = rawResponse
+	}
+	return bifrostResponse, nil
+}
+
+// geminiSpeech synthesizes with a Gemini TTS model through the Vertex generateContent endpoint.
+func (provider *VertexProvider) geminiSpeech(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostSpeechRequest) (*schemas.BifrostSpeechResponse, *schemas.BifrostError) {
+	jsonBody, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
+		ctx,
+		request,
+		func() (*gemini.GeminiGenerationRequest, error) {
+			return toVertexGeminiSpeechRequest(request)
+		},
+	)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+		return nil, refusal
+	}
+
+	projectID := resolveVertexProjectID(ctx, key)
+	if projectID == "" {
+		return nil, providerUtils.NewConfigurationError("project ID is not set")
+	}
+
+	region := resolveVertexRegion(ctx, key)
+	if region == "" {
+		return nil, providerUtils.NewConfigurationError("region is not set in key config")
+	}
+
+	completeURL := getCompleteURLForGeminiEndpoint(request.Model, region, projectID, "", ":generateContent")
+
+	req := fasthttp.AcquireRequest()
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+
+	req.Header.SetMethod(http.MethodPost)
+	req.Header.SetContentType("application/json")
+	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
+
+	if value := key.Value.GetValue(); value != "" {
+		completeURL = fmt.Sprintf("%s?key=%s", completeURL, url.QueryEscape(value))
+	} else {
+		tokenSource, err := provider.getAuthTokenSource(key)
+		if err != nil {
+			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
+		}
+		token, err := tokenSource.Token()
+		if err != nil {
+			return nil, providerUtils.NewBifrostOperationError("error getting token", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token.AccessToken)
+	}
+	req.SetRequestURI(completeURL)
+
+	if !providerUtils.ApplyLargePayloadRequestBody(ctx, req) {
+		req.SetBody(jsonBody)
+	}
+
+	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
+	defer wait()
+	if bifrostErr != nil {
+		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerUtils.ExtractProviderResponseHeaders(resp))
+
+	if resp.StatusCode() != fasthttp.StatusOK {
+		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
+			provider.removeVertexClient(key)
+		}
+		return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+	}
+
+	body, err := providerUtils.CheckAndDecodeBody(resp)
+	if err != nil {
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, err), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+	}
+
+	geminiResponse := &gemini.GenerateContentResponse{}
+	rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(body, geminiResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
+	if bifrostErr != nil {
+		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, body, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+	}
+
+	responseFormat := ""
+	if request.Params != nil {
+		responseFormat = request.Params.ResponseFormat
+	}
+	ctx.SetValue(gemini.BifrostContextKeyResponseFormat, responseFormat)
+	bifrostResponse, err := geminiResponse.ToBifrostSpeechResponse(ctx)
+	if err != nil {
+		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, err), jsonBody, body, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+	}
+
+	bifrostResponse.ExtraFields.Latency = latency.Milliseconds()
+	bifrostResponse.ExtraFields.ProviderResponseHeaders = providerUtils.ExtractProviderResponseHeaders(resp)
+	if providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest) {
+		bifrostResponse.ExtraFields.RawRequest = rawRequest
+	}
+	if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
+		bifrostResponse.ExtraFields.RawResponse = rawResponse
+	}
+	return bifrostResponse, nil
 }
 
 // Rerank performs a rerank request using Vertex Discovery Engine ranking API.
@@ -1842,12 +2304,15 @@ func (provider *VertexProvider) Rerank(ctx *schemas.BifrostContext, key schemas.
 	jsonBody, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*VertexRankRequest, error) {
 			return ToVertexRankRequest(request, options)
 		},
 	)
 	if bifrostErr != nil {
 		return nil, bifrostErr
+	}
+	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+		return nil, refusal
 	}
 
 	completeURL := fmt.Sprintf("https://discoveryengine.googleapis.com/v1/%s:rank", options.RankingConfig)
@@ -1869,7 +2334,7 @@ func (provider *VertexProvider) Rerank(ctx *schemas.BifrostContext, key schemas.
 
 	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
 
-	tokenSource, err := getAuthTokenSource(key)
+	tokenSource, err := provider.getAuthTokenSource(key)
 	if err != nil {
 		return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 	}
@@ -1899,7 +2364,7 @@ func (provider *VertexProvider) Rerank(ctx *schemas.BifrostContext, key schemas.
 	if resp.StatusCode() != fasthttp.StatusOK {
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 
 		errorMessage := parseDiscoveryEngineErrorMessage(resp.Body())
@@ -1913,7 +2378,12 @@ func (provider *VertexProvider) Rerank(ctx *schemas.BifrostContext, key schemas.
 				parsedError.Error.Message == schemas.ErrProviderResponseUnmarshal
 
 			if shouldOverride {
-				parsedError = providerUtils.NewProviderAPIError(errorMessage, nil, resp.StatusCode(), nil, nil)
+				overridden := providerUtils.NewProviderAPIError(errorMessage, nil, resp.StatusCode(), nil, nil)
+				if parsedError != nil {
+					// Keep the retry hint parseVertexError read from the response.
+					overridden.ExtraFields.RetryAfter = parsedError.ExtraFields.RetryAfter
+				}
+				parsedError = overridden
 			}
 		}
 
@@ -1961,14 +2431,84 @@ func (provider *VertexProvider) Rerank(ctx *schemas.BifrostContext, key schemas.
 	return bifrostResponse, nil
 }
 
+// Decision is not supported by the Vertex provider.
+func (provider *VertexProvider) Decision(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	return nil, providerUtils.NewUnsupportedOperationError(schemas.DecisionRequest, provider.GetProviderKey())
+}
+
 // OCR is not supported by the Vertex provider.
 func (provider *VertexProvider) OCR(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostOCRRequest) (*schemas.BifrostOCRResponse, *schemas.BifrostError) {
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.OCRRequest, provider.GetProviderKey())
 }
 
-// SpeechStream is not supported by the Vertex provider.
+// SpeechStream streams Gemini TTS models through streamGenerateContent. Cloud Text-to-Speech only streams over gRPC,
+// so every other model is unsupported.
 func (provider *VertexProvider) SpeechStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostSpeechRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	return nil, providerUtils.NewUnsupportedOperationError(schemas.SpeechStreamRequest, provider.GetProviderKey())
+	if !schemas.IsGeminiModelFamily(ctx, request.Model) {
+		unsupported := providerUtils.NewUnsupportedOperationError(schemas.SpeechStreamRequest, provider.GetProviderKey())
+		unsupported.Error.Message = fmt.Sprintf("%s is not supported for model %s on the %s provider; only Gemini TTS models can stream there", schemas.SpeechStreamRequest, request.Model, provider.GetProviderKey())
+		return nil, unsupported
+	}
+
+	jsonBody, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
+		ctx,
+		request,
+		func() (*gemini.GeminiGenerationRequest, error) {
+			return toVertexGeminiSpeechRequest(request)
+		},
+	)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+		return nil, refusal
+	}
+
+	projectID := resolveVertexProjectID(ctx, key)
+	if projectID == "" {
+		return nil, providerUtils.NewConfigurationError("project ID is not set")
+	}
+
+	region := resolveVertexRegion(ctx, key)
+	if region == "" {
+		return nil, providerUtils.NewConfigurationError("region is not set in key config")
+	}
+
+	completeURL := getCompleteURLForGeminiEndpoint(request.Model, region, projectID, "", ":streamGenerateContent")
+	headers := map[string]string{
+		"Accept":        "text/event-stream",
+		"Cache-Control": "no-cache",
+	}
+	if value := key.Value.GetValue(); value != "" {
+		completeURL = fmt.Sprintf("%s?alt=sse&key=%s", completeURL, url.QueryEscape(value))
+	} else {
+		completeURL = fmt.Sprintf("%s?alt=sse", completeURL)
+		tokenSource, err := provider.getAuthTokenSource(key)
+		if err != nil {
+			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
+		}
+		token, err := tokenSource.Token()
+		if err != nil {
+			return nil, providerUtils.NewBifrostOperationError("error getting token", err)
+		}
+		headers["Authorization"] = "Bearer " + token.AccessToken
+	}
+
+	return gemini.HandleGeminiSpeechStream(
+		ctx,
+		provider.streamingClient,
+		completeURL,
+		jsonBody,
+		headers,
+		provider.networkConfig.ExtraHeaders,
+		provider.networkConfig.StreamIdleTimeoutInSeconds,
+		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
+		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
+		request,
+		postHookRunner,
+		provider.logger,
+		postHookSpanFinalizer,
+	)
 }
 
 // Transcription is not supported by the Vertex provider.
@@ -1990,7 +2530,7 @@ func (provider *VertexProvider) ImageGeneration(ctx *schemas.BifrostContext, key
 	jsonBody, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*VertexRawRequestBody, error) {
 			var rawBody []byte
 			var extraParams map[string]interface{}
 			var err error
@@ -2031,6 +2571,9 @@ func (provider *VertexProvider) ImageGeneration(ctx *schemas.BifrostContext, key
 	)
 	if bifrostErr != nil {
 		return nil, bifrostErr
+	}
+	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+		return nil, refusal
 	}
 
 	projectID := resolveVertexProjectID(ctx, key)
@@ -2092,7 +2635,7 @@ func (provider *VertexProvider) ImageGeneration(ctx *schemas.BifrostContext, key
 		completeURL = fmt.Sprintf("%s?%s", completeURL, authQuery)
 	} else {
 		// Getting oauth2 token
-		tokenSource, err := getAuthTokenSource(key)
+		tokenSource, err := provider.getAuthTokenSource(key)
 		if err != nil {
 			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 		}
@@ -2125,7 +2668,7 @@ func (provider *VertexProvider) ImageGeneration(ctx *schemas.BifrostContext, key
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
 		// Remove client from pool for authentication/authorization errors
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 		return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
@@ -2147,7 +2690,7 @@ func (provider *VertexProvider) ImageGeneration(ctx *schemas.BifrostContext, key
 	if schemas.IsGeminiModelFamily(ctx, request.Model) || schemas.IsAllDigitsASCII(request.Model) {
 		geminiResponse := gemini.GenerateContentResponse{}
 
-		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(responseBody, &geminiResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
+		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, &geminiResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
 		if bifrostErr != nil {
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
@@ -2173,7 +2716,7 @@ func (provider *VertexProvider) ImageGeneration(ctx *schemas.BifrostContext, key
 		// Handle Imagen responses
 		imagenResponse := gemini.GeminiImagenResponse{}
 
-		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(responseBody, &imagenResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
+		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, &imagenResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
 		if bifrostErr != nil {
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
@@ -2210,7 +2753,7 @@ func (provider *VertexProvider) ImageEdit(ctx *schemas.BifrostContext, key schem
 	jsonBody, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*VertexRawRequestBody, error) {
 			var rawBody []byte
 			var extraParams map[string]interface{}
 			var err error
@@ -2251,6 +2794,9 @@ func (provider *VertexProvider) ImageEdit(ctx *schemas.BifrostContext, key schem
 	)
 	if bifrostErr != nil {
 		return nil, bifrostErr
+	}
+	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+		return nil, refusal
 	}
 
 	projectID := resolveVertexProjectID(ctx, key)
@@ -2301,7 +2847,7 @@ func (provider *VertexProvider) ImageEdit(ctx *schemas.BifrostContext, key schem
 		completeURL = fmt.Sprintf("%s?%s", completeURL, authQuery)
 	} else {
 		// Getting oauth2 token
-		tokenSource, err := getAuthTokenSource(key)
+		tokenSource, err := provider.getAuthTokenSource(key)
 		if err != nil {
 			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 		}
@@ -2333,7 +2879,7 @@ func (provider *VertexProvider) ImageEdit(ctx *schemas.BifrostContext, key schem
 	if resp.StatusCode() != fasthttp.StatusOK {
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 		return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
@@ -2355,7 +2901,7 @@ func (provider *VertexProvider) ImageEdit(ctx *schemas.BifrostContext, key schem
 	if schemas.IsGeminiModelFamily(ctx, request.Model) || schemas.IsAllDigitsASCII(request.Model) {
 		geminiResponse := gemini.GenerateContentResponse{}
 
-		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(responseBody, &geminiResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
+		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, &geminiResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
 		if bifrostErr != nil {
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
@@ -2381,7 +2927,7 @@ func (provider *VertexProvider) ImageEdit(ctx *schemas.BifrostContext, key schem
 		// Handle Imagen responses
 		imagenResponse := gemini.GeminiImagenResponse{}
 
-		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(responseBody, &imagenResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
+		rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, responseBody, &imagenResponse, jsonBody, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
 		if bifrostErr != nil {
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
@@ -2426,12 +2972,17 @@ func (provider *VertexProvider) VideoGeneration(ctx *schemas.BifrostContext, key
 	jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		bifrostReq,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*gemini.GeminiVideoGenerationRequest, error) {
 			return gemini.ToGeminiVideoGenerationRequest(bifrostReq)
 		},
 	)
 	if bifrostErr != nil {
 		return nil, bifrostErr
+	}
+	// The inputs (image.gcsUri, video.uri) are read and storageUri is written with the key's
+	// credentials, so all of them follow its bucket list.
+	if refusal := sentBodyGCSRefusal(key, jsonData); refusal != nil {
+		return nil, refusal
 	}
 
 	projectID := resolveVertexProjectID(ctx, key)
@@ -2474,7 +3025,7 @@ func (provider *VertexProvider) VideoGeneration(ctx *schemas.BifrostContext, key
 	if authQuery != "" {
 		completeURL = fmt.Sprintf("%s?%s", completeURL, authQuery)
 	} else {
-		tokenSource, err := getAuthTokenSource(key)
+		tokenSource, err := provider.getAuthTokenSource(key)
 		if err != nil {
 			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 		}
@@ -2498,7 +3049,7 @@ func (provider *VertexProvider) VideoGeneration(ctx *schemas.BifrostContext, key
 	// Handle error response
 	if resp.StatusCode() != fasthttp.StatusOK {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 		return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonData, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
@@ -2534,34 +3085,29 @@ func (provider *VertexProvider) VideoGeneration(ctx *schemas.BifrostContext, key
 	return bifrostResp, nil
 }
 
+// vertexVideoOperationURL returns the fetchPredictOperation URL for a video operation name, on the operation's own region.
+func vertexVideoOperationURL(taskID string) (string, *schemas.BifrostError) {
+	parts, bifrostErr := parseVertexResourceName(taskID, "video_id", "projects", "", "locations", "", "publishers", "", "models", "", "operations", "")
+	if bifrostErr != nil {
+		return "", bifrostErr
+	}
+	return getVertexAPIBaseURL(parts[3], "v1") + "/" + strings.Join(parts[:8], "/") + ":fetchPredictOperation", nil
+}
+
 // VideoRetrieve retrieves the status of a video generation operation.
 // Uses the fetchPredictOperation endpoint for Vertex AI.
 func (provider *VertexProvider) VideoRetrieve(ctx *schemas.BifrostContext, key schemas.Key, bifrostReq *schemas.BifrostVideoRetrieveRequest) (*schemas.BifrostVideoGenerationResponse, *schemas.BifrostError) {
 	sendBackRawResponse := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
 	sendBackRawRequest := providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest)
 
-	region := resolveVertexRegion(ctx, key)
-	if region == "" {
-		return nil, providerUtils.NewConfigurationError("region is not set in key config")
-	}
-
-	baseURL := getVertexAPIBaseURL(region, "v1")
-
-	// Construct the URL for fetching the operation status
 	// The operation name (bifrostReq.ID) already contains the full path:
 	// projects/PROJECT_ID/locations/REGION/publishers/google/models/MODEL_ID/operations/OPERATION_ID
-	// We need to extract the model path from it to construct the fetchPredictOperation endpoint
-	// Extract: projects/.../models/MODEL_ID from the operation name
+	// Its region, not the selected key's, decides the host: keys rotate across regions on model-less polls.
 	taskID := providerUtils.StripVideoIDProviderSuffix(bifrostReq.ID, provider.GetProviderKey())
-	var modelPath string
-	if idx := strings.Index(taskID, "/operations/"); idx != -1 {
-		modelPath = taskID[:idx]
-	} else {
-		return nil, providerUtils.NewBifrostOperationError("invalid operation ID format", nil)
+	completeURL, idErr := vertexVideoOperationURL(taskID)
+	if idErr != nil {
+		return nil, idErr
 	}
-
-	// Construct the URL: https://{vertex-api-host}/v1/{modelPath}:fetchPredictOperation
-	completeURL := fmt.Sprintf("%s/%s:fetchPredictOperation", baseURL, modelPath)
 
 	// Auth query is used to pass the API key in the query string
 	authQuery := ""
@@ -2590,7 +3136,7 @@ func (provider *VertexProvider) VideoRetrieve(ctx *schemas.BifrostContext, key s
 	if authQuery != "" {
 		completeURL = fmt.Sprintf("%s?%s", completeURL, authQuery)
 	} else {
-		tokenSource, err := getAuthTokenSource(key)
+		tokenSource, err := provider.getAuthTokenSource(key)
 		if err != nil {
 			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 		}
@@ -2614,7 +3160,7 @@ func (provider *VertexProvider) VideoRetrieve(ctx *schemas.BifrostContext, key s
 	// Handle error response
 	if resp.StatusCode() != fasthttp.StatusOK {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 		return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, sendBackRawRequest, sendBackRawResponse, latency)
 	}
@@ -2703,7 +3249,7 @@ func (provider *VertexProvider) VideoDownload(ctx *schemas.BifrostContext, key s
 			}
 			req.SetRequestURI(uri)
 		} else {
-			tokenSource, err := getAuthTokenSource(key)
+			tokenSource, err := provider.getAuthTokenSource(key)
 			if err != nil {
 				return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 			}
@@ -2776,6 +3322,9 @@ func stripVertexGeminiUnsupportedFields(requestBody *gemini.GeminiGenerationRequ
 	requestBody.ServiceTier = ""
 	for _, content := range requestBody.Contents {
 		for _, part := range content.Parts {
+			if part == nil {
+				continue
+			}
 			// Remove id from function_call
 			if part.FunctionCall != nil {
 				part.FunctionCall.ID = ""
@@ -2786,6 +3335,23 @@ func stripVertexGeminiUnsupportedFields(requestBody *gemini.GeminiGenerationRequ
 			}
 		}
 	}
+}
+
+// applyVertexSessionRouting sends prompt_cache_key as session_id when the Vertex key enables session routing.
+func applyVertexSessionRouting(ctx *schemas.BifrostContext, key schemas.Key, model string, promptCacheKey *string, reqBody *gemini.GeminiGenerationRequest) {
+	if key.VertexKeyConfig == nil || !key.VertexKeyConfig.UseSessionRouting || promptCacheKey == nil || *promptCacheKey == "" || !schemas.IsGeminiModelFamily(ctx, model) {
+		return
+	}
+	// A session ID the caller passes through as an extra param wins; sending both spellings would conflict.
+	if ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams) == true {
+		if _, ok := reqBody.ExtraParams["session_id"]; ok {
+			return
+		}
+		if _, ok := reqBody.ExtraParams["sessionId"]; ok {
+			return
+		}
+	}
+	reqBody.SessionID = &gemini.GeminiSessionID{Value: *promptCacheKey}
 }
 
 func stripVertexGeminiUnsupportedFieldsRaw(jsonBody []byte) []byte {
@@ -2850,6 +3416,9 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 
 	rawBody, hasRawBody := providerUtils.CheckAndGetRawRequestBody(ctx, request)
 	hasRawBody = hasRawBody && len(rawBody) > 0
+	// replacedInput is set when extra_params point an inline batch at another manifest. That
+	// manifest is checked before the upload would have happened, and nothing is uploaded.
+	replacedInput := false
 
 	inputFileID := request.InputFileID
 	jobName := ""
@@ -2876,6 +3445,9 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 			return nil, providerUtils.NewBifrostOperationError("output_folder.url (gs:// prefix) is required for Vertex batch API", nil)
 		}
 
+		// The job's input and output locations follow the key's bucket list. They are checked on
+		// the job body that is sent, below, because extra_params can replace the typed values.
+
 		jobName = fmt.Sprintf("bifrost-batch-%d", time.Now().Unix())
 		if request.DisplayName != nil && *request.DisplayName != "" {
 			jobName = *request.DisplayName
@@ -2896,37 +3468,64 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 			if parseErr != nil {
 				return nil, providerUtils.NewBifrostOperationError(parseErr.Error(), nil)
 			}
-			// Place the input alongside the output directory (sibling, not child) so the
-			// generated JSONL does not live inside the directory Vertex writes results to.
-			inputPrefix := "vertex-batches-input"
-			if trimmed := strings.Trim(outKey, "/"); trimmed != "" {
-				if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
-					inputPrefix = trimmed[:idx] + "/input"
-				} else {
-					inputPrefix = "input"
+			inputPrefix := vertexBatchInputPrefix(key, outBucket, outKey)
+			inputFilename := jobName + "-input.jsonl"
+			plannedInputURI := "gs://" + outBucket + "/" + gcsObjectKey(inputPrefix, inputFilename)
+			// Nothing is written to Cloud Storage for a job that would be refused: the job body,
+			// built the way it is sent (extra_params included) with the input's planned location,
+			// and every generated input line are checked before the upload.
+			if keyListsGCSBuckets(key) {
+				plannedBody, bodyErr := providerUtils.CheckContextAndGetRequestBody(
+					ctx,
+					request,
+					func() (*VertexBatchCreateRequest, error) {
+						return ToVertexBatchCreateRequest(ctx, request, jobName, plannedInputURI, outputURI), nil
+					},
+				)
+				if bodyErr != nil {
+					return nil, bodyErr
+				}
+				if bucketErr := vertexBatchJobLocationsRefusal(key, plannedBody); bucketErr != nil {
+					return nil, bucketErr
+				}
+				if inputs, _ := vertexBatchJobGCSLocations(plannedBody); !slices.Contains(inputs, plannedInputURI) {
+					// extra_params replaced the generated input, so the job reads the manifest it
+					// names. That manifest is checked now, and the generated input, which the job
+					// would never read, is not written.
+					if refusal := provider.vertexBatchManifestsRefusal(ctx, key, plannedBody, ""); refusal != nil {
+						return nil, refusal
+					}
+					replacedInput = true
+				} else if refusal := vertexBatchInputLinesRefusal(key, jsonlData); refusal != nil {
+					return nil, refusal
 				}
 			}
-			uploadResp, uploadErr := provider.FileUpload(ctx, key, &schemas.BifrostFileUploadRequest{
-				Provider:    schemas.Vertex,
-				File:        jsonlData,
-				Filename:    jobName + "-input.jsonl",
-				Purpose:     schemas.FilePurposeBatch,
-				ContentType: schemas.Ptr("application/jsonl"),
-				StorageConfig: &schemas.FileStorageConfig{
-					GCS: &schemas.GCSStorageConfig{Bucket: outBucket, Prefix: inputPrefix},
-				},
-			})
-			if uploadErr != nil {
-				return nil, uploadErr
+			if replacedInput {
+				// The body is built with the planned URI, which extra_params replace.
+				inputFileID = plannedInputURI
+			} else {
+				uploadResp, uploadErr := provider.FileUpload(ctx, key, &schemas.BifrostFileUploadRequest{
+					Provider:    schemas.Vertex,
+					File:        jsonlData,
+					Filename:    inputFilename,
+					Purpose:     schemas.FilePurposeBatch,
+					ContentType: schemas.Ptr("application/jsonl"),
+					StorageConfig: &schemas.FileStorageConfig{
+						GCS: &schemas.GCSStorageConfig{Bucket: outBucket, Prefix: inputPrefix},
+					},
+				})
+				if uploadErr != nil {
+					return nil, uploadErr
+				}
+				inputFileID = uploadResp.ID
 			}
-			inputFileID = uploadResp.ID
 		}
 	}
 
 	jsonData, bodyErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*VertexBatchCreateRequest, error) {
 			return ToVertexBatchCreateRequest(ctx, request, jobName, inputFileID, outputURI), nil
 		},
 	)
@@ -2934,7 +3533,22 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 		return nil, bodyErr
 	}
 
-	authHeader, authErr := gcsGetAuthHeader(key)
+	if bucketErr := vertexBatchJobLocationsRefusal(key, jsonData); bucketErr != nil {
+		return nil, bucketErr
+	}
+	// The input Bifrost generated for an inline batch was checked line by line before upload.
+	generatedInput := ""
+	if !hasRawBody && request.InputFileID == "" {
+		generatedInput = inputFileID
+	}
+	// A replacement manifest was already checked, on this same body, before the upload step.
+	if !replacedInput {
+		if refusal := provider.vertexBatchManifestsRefusal(ctx, key, jsonData, generatedInput); refusal != nil {
+			return nil, refusal
+		}
+	}
+
+	authHeader, authErr := provider.gcsGetAuthHeader(key)
 	if authErr != nil {
 		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil)
 	}
@@ -2963,9 +3577,9 @@ func (provider *VertexProvider) BatchCreate(ctx *schemas.BifrostContext, key sch
 
 	if resp.StatusCode() != fasthttp.StatusOK {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
-		return nil, providerUtils.EnrichError(ctx, parseVertexJobAPIError(resp.Body(), resp.StatusCode(), "batch create"), jsonData, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, parseVertexJobAPIError(resp, "batch create"), jsonData, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	var created VertexBatchPredictionJob
@@ -3078,7 +3692,7 @@ func (provider *VertexProvider) batchListByKey(ctx *schemas.BifrostContext, key 
 		params.Set("pageToken", *request.PageToken)
 	}
 
-	authHeader, authErr := gcsGetAuthHeader(key)
+	authHeader, authErr := provider.gcsGetAuthHeader(key)
 	if authErr != nil {
 		return nil, 0, providerUtils.NewBifrostOperationError(authErr.Error(), nil)
 	}
@@ -3104,9 +3718,9 @@ func (provider *VertexProvider) batchListByKey(ctx *schemas.BifrostContext, key 
 
 	if resp.StatusCode() != fasthttp.StatusOK {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
-		return nil, 0, providerUtils.EnrichError(ctx, parseVertexJobAPIError(resp.Body(), resp.StatusCode(), "batch list"), nil, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, 0, providerUtils.EnrichError(ctx, parseVertexJobAPIError(resp, "batch list"), nil, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	// GET request: no request body, so raw request capture is skipped by HandleProviderResponse.
@@ -3177,7 +3791,7 @@ func (provider *VertexProvider) vertexGetBatchJob(ctx *schemas.BifrostContext, k
 		return nil, nil, cfgErr
 	}
 
-	authHeader, authErr := gcsGetAuthHeader(key)
+	authHeader, authErr := provider.gcsGetAuthHeader(key)
 	if authErr != nil {
 		return nil, nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil)
 	}
@@ -3200,9 +3814,9 @@ func (provider *VertexProvider) vertexGetBatchJob(ctx *schemas.BifrostContext, k
 
 	if resp.StatusCode() != fasthttp.StatusOK {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
-		return nil, nil, providerUtils.EnrichError(ctx, parseVertexJobAPIError(resp.Body(), resp.StatusCode(), "batch retrieve"), nil, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, nil, providerUtils.EnrichError(ctx, parseVertexJobAPIError(resp, "batch retrieve"), nil, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	var job VertexBatchPredictionJob
@@ -3239,7 +3853,7 @@ func (provider *VertexProvider) batchCancelByKey(ctx *schemas.BifrostContext, ke
 		return nil, cfgErr
 	}
 
-	authHeader, authErr := gcsGetAuthHeader(key)
+	authHeader, authErr := provider.gcsGetAuthHeader(key)
 	if authErr != nil {
 		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil)
 	}
@@ -3264,9 +3878,9 @@ func (provider *VertexProvider) batchCancelByKey(ctx *schemas.BifrostContext, ke
 
 	if resp.StatusCode() != fasthttp.StatusOK {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
-		return nil, providerUtils.EnrichError(ctx, parseVertexJobAPIError(resp.Body(), resp.StatusCode(), "batch cancel"), nil, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, parseVertexJobAPIError(resp, "batch cancel"), nil, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	return &schemas.BifrostBatchCancelResponse{
@@ -3307,7 +3921,7 @@ func (provider *VertexProvider) batchDeleteByKey(ctx *schemas.BifrostContext, ke
 		return nil, cfgErr
 	}
 
-	authHeader, authErr := gcsGetAuthHeader(key)
+	authHeader, authErr := provider.gcsGetAuthHeader(key)
 	if authErr != nil {
 		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil)
 	}
@@ -3331,9 +3945,9 @@ func (provider *VertexProvider) batchDeleteByKey(ctx *schemas.BifrostContext, ke
 
 	if resp.StatusCode() != fasthttp.StatusOK {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
-		return nil, providerUtils.EnrichError(ctx, parseVertexJobAPIError(resp.Body(), resp.StatusCode(), "batch delete"), nil, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, parseVertexJobAPIError(resp, "batch delete"), nil, resp.Body(), provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
 
 	return &schemas.BifrostBatchDeleteResponse{
@@ -3356,42 +3970,87 @@ func (provider *VertexProvider) BatchResults(ctx *schemas.BifrostContext, keys [
 	}
 
 	// A job ID is scoped to the project/region of the key that created it, so try each key
-	// until one resolves the job and reads its results; return the last error if all fail.
-	var lastErr *schemas.BifrostError
+	// until one resolves the job and reads its results. When no key succeeds, the error from the
+	// furthest stage wins: a key that may read the output but failed to says the most, then a
+	// key that found the job but may not read its output, then the last key that could not find
+	// the job at all. Within a stage the first key's error is kept.
+	var lastErr, refusal, readErr *schemas.BifrostError
 	for _, key := range keys {
-		resp, bifrostErr := provider.batchResultsByKey(ctx, key, request)
+		resp, bifrostErr, stage := provider.batchResultsByKey(ctx, key, request)
 		if bifrostErr == nil {
 			return resp, nil
 		}
+		switch stage {
+		case vertexBatchResultsReadFailed:
+			if readErr == nil {
+				readErr = bifrostErr
+			}
+		case vertexBatchResultsOutsideBucketList:
+			if refusal == nil {
+				refusal = bifrostErr
+			}
+		}
 		lastErr = bifrostErr
+	}
+	if readErr != nil {
+		return nil, readErr
+	}
+	if refusal != nil {
+		return nil, refusal
 	}
 	return nil, lastErr
 }
 
-// batchResultsByKey reads a finished job's GCS output using a single Vertex key.
-func (provider *VertexProvider) batchResultsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostBatchResultsRequest) (*schemas.BifrostBatchResultsResponse, *schemas.BifrostError) {
+// vertexBatchResultsStage is how far batchResultsByKey got with one key before it failed.
+type vertexBatchResultsStage int
+
+const (
+	// vertexBatchResultsLookupFailed: the key did not find the job or its output location.
+	vertexBatchResultsLookupFailed vertexBatchResultsStage = iota
+	// vertexBatchResultsOutsideBucketList: the key found the job, but its bucket list does not
+	// cover the output.
+	vertexBatchResultsOutsideBucketList
+	// vertexBatchResultsReadFailed: the key may read the output, but reading it failed.
+	vertexBatchResultsReadFailed
+)
+
+// batchResultsByKey reads a finished job's GCS output using a single Vertex key. The last
+// value reports how far the key got when it fails.
+func (provider *VertexProvider) batchResultsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostBatchResultsRequest) (*schemas.BifrostBatchResultsResponse, *schemas.BifrostError, vertexBatchResultsStage) {
 	startTime := time.Now()
 	job, _, bifrostErr := provider.vertexGetBatchJob(ctx, key, request.BatchID)
 	if bifrostErr != nil {
-		return nil, bifrostErr
+		return nil, bifrostErr, vertexBatchResultsLookupFailed
 	}
 	if job.OutputInfo == nil || job.OutputInfo.GcsOutputDirectory == "" {
-		return nil, providerUtils.NewBifrostOperationError(fmt.Sprintf("batch output is not available yet (job state: %s)", job.State), nil)
+		return nil, providerUtils.NewBifrostOperationError(fmt.Sprintf("batch output is not available yet (job state: %s)", job.State), nil), vertexBatchResultsLookupFailed
 	}
 
 	bucket, dirKey, parseErr := parseGCSURI(job.OutputInfo.GcsOutputDirectory)
 	if parseErr != nil {
-		return nil, providerUtils.NewBifrostOperationError(parseErr.Error(), nil)
+		return nil, providerUtils.NewBifrostOperationError(parseErr.Error(), nil), vertexBatchResultsLookupFailed
+	}
+	// The results are read with the key's credentials, so the job's output follows the key's
+	// bucket list like any other read. This covers a job created before the list was set, or
+	// outside Bifrost.
+	if _, bucketErr := keysAllowingGCSFolderURI([]schemas.Key{key}, job.OutputInfo.GcsOutputDirectory); bucketErr != nil {
+		return nil, bucketErr, vertexBatchResultsOutsideBucketList
 	}
 
-	authHeader, authErr := gcsGetAuthHeader(key)
+	authHeader, authErr := provider.gcsGetAuthHeader(key)
 	if authErr != nil {
-		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil)
+		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil), vertexBatchResultsReadFailed
 	}
 
-	objects, listErr := provider.gcsListAllObjects(ctx, authHeader, bucket, strings.Trim(dirKey, "/")+"/")
+	// The listing is asked for under the directory the job reports. Trimming its trailing
+	// separators would widen uploads// to uploads/ and bring in other jobs' output.
+	listPrefix := strings.TrimLeft(dirKey, "/")
+	if !strings.HasSuffix(listPrefix, "/") {
+		listPrefix += "/"
+	}
+	objects, listErr := provider.gcsListAllObjects(ctx, authHeader, bucket, listPrefix)
 	if listErr != nil {
-		return nil, listErr
+		return nil, listErr, vertexBatchResultsReadFailed
 	}
 
 	results := []schemas.BatchResultItem{}
@@ -3403,10 +4062,15 @@ func (provider *VertexProvider) batchResultsByKey(ctx *schemas.BifrostContext, k
 		if !strings.HasPrefix(name, "predictions") {
 			continue
 		}
+		// The folder check above covered the directory, not what a listing returns under it. Each
+		// object is checked before it is read.
+		if !keyAllowsGCSObject(key, bucket, obj.Name) {
+			continue
+		}
 
 		content, downloadErr := provider.gcsDownloadObject(ctx, authHeader, bucket, obj.Name)
 		if downloadErr != nil {
-			return nil, downloadErr
+			return nil, downloadErr, vertexBatchResultsReadFailed
 		}
 
 		for _, rawLine := range bytes.Split(content, []byte("\n")) {
@@ -3448,9 +4112,12 @@ func (provider *VertexProvider) batchResultsByKey(ctx *schemas.BifrostContext, k
 	if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
 		batchResultsResp.ExtraFields.RawResponse = results
 	}
-	return batchResultsResp, nil
+	// The stage is read only when the key fails.
+	return batchResultsResp, nil, vertexBatchResultsLookupFailed
 }
 
+// vertexNormalizeBatchUsage normalizes Vertex usageMetadata into OpenAI-compatible
+// usage, ensuring reasoning tokens from thoughtsTokenCount are included in completion_tokens.
 func vertexNormalizeBatchUsage(body map[string]any) map[string]any {
 	raw, ok := body["usageMetadata"]
 	if !ok {
@@ -3466,8 +4133,13 @@ func vertexNormalizeBatchUsage(body map[string]any) map[string]any {
 	}
 	usage := map[string]any{
 		"prompt_tokens":     meta.PromptTokenCount,
-		"completion_tokens": meta.CandidatesTokenCount,
+		"completion_tokens": meta.CandidatesTokenCount + meta.ThoughtsTokenCount,
 		"total_tokens":      meta.TotalTokenCount,
+	}
+	if meta.ThoughtsTokenCount > 0 {
+		usage["completion_tokens_details"] = map[string]any{
+			"reasoning_tokens": meta.ThoughtsTokenCount,
+		}
 	}
 	if meta.CachedContentTokenCount > 0 {
 		usage["prompt_tokens_details"] = map[string]any{
@@ -3595,6 +4267,457 @@ func parseGCSURI(uri string) (bucket, objectKey string, err error) {
 	return rest[:idx], rest[idx+1:], nil
 }
 
+// keyAllowsGCSObject reports whether key may be used for objectKey in bucket. A key that
+// lists buckets in batch_gcs_config is limited to them: the bucket must be listed, and when
+// the entry carries a prefix the object key must sit inside it. A key that lists no buckets
+// is not limited, which keeps deployments that name the bucket per request working.
+//
+// The Cloud Storage request carries the key's own Google credentials, so the list is what
+// ties a file or batch operation to the buckets the key was set up for.
+func keyAllowsGCSObject(key schemas.Key, bucket, objectKey string) bool {
+	if key.VertexKeyConfig == nil || key.VertexKeyConfig.BatchGCSConfig == nil || len(key.VertexKeyConfig.BatchGCSConfig.Buckets) == 0 {
+		return true
+	}
+	for _, allowed := range key.VertexKeyConfig.BatchGCSConfig.Buckets {
+		if allowed.BucketName != bucket {
+			continue
+		}
+		prefix := strings.TrimPrefix(allowed.Prefix, "/")
+		if prefix == "" {
+			return true
+		}
+		// A prefix names a folder, so "jobs" and "jobs/" both mean keys under "jobs/".
+		if !strings.HasSuffix(prefix, "/") {
+			prefix += "/"
+		}
+		if !strings.HasPrefix(objectKey, prefix) {
+			continue
+		}
+		// Object names are literal, but a ".." segment can be collapsed on the way to Cloud Storage.
+		if slices.Contains(strings.Split(objectKey, "/"), "..") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// keysAllowingGCSObject returns the keys that may be used for objectKey in bucket, in their
+// original order. When no key may be used the operation is refused with a 403.
+func keysAllowingGCSObject(keys []schemas.Key, bucket, objectKey string) ([]schemas.Key, *schemas.BifrostError) {
+	// A key with no bucket list allows every object, so with none listed the keys are
+	// returned as they are: the filter costs nothing while the feature is off.
+	if len(keys) > 0 && !slices.ContainsFunc(keys, keyListsGCSBuckets) {
+		return keys, nil
+	}
+	allowed := make([]schemas.Key, 0, len(keys))
+	for _, key := range keys {
+		if keyAllowsGCSObject(key, bucket, objectKey) {
+			allowed = append(allowed, key)
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, &schemas.BifrostError{
+			IsBifrostError: true,
+			StatusCode:     new(http.StatusForbidden),
+			Error: &schemas.ErrorField{
+				Message: fmt.Sprintf("gcs location %q is not in the bucket list (batch_gcs_config) of any key available for this request", "gs://"+bucket+"/"+objectKey),
+			},
+		}
+	}
+	return allowed, nil
+}
+
+// keysAllowingGCSURI is keysAllowingGCSObject for a gs:// URI. A URI that does not parse is
+// left to the operation, which reports it as malformed.
+func keysAllowingGCSURI(keys []schemas.Key, uri string) ([]schemas.Key, *schemas.BifrostError) {
+	bucket, objectKey, parseErr := parseGCSURI(uri)
+	if parseErr != nil {
+		return keys, nil
+	}
+	return keysAllowingGCSObject(keys, bucket, objectKey)
+}
+
+// keyListsGCSBuckets reports whether key is limited to a list of buckets.
+func keyListsGCSBuckets(key schemas.Key) bool {
+	return key.VertexKeyConfig != nil && key.VertexKeyConfig.BatchGCSConfig != nil && len(key.VertexKeyConfig.BatchGCSConfig.Buckets) > 0
+}
+
+// keysAllowingGCSFolderURI is keysAllowingGCSURI for a location that names a folder, such as
+// a batch output location. "uploads" and "uploads/" name the same folder, so it is checked
+// with its trailing slash: a key limited to "uploads/" accepts both spellings and still
+// refuses "uploads-archive". The bucket root stays the empty key.
+func keysAllowingGCSFolderURI(keys []schemas.Key, uri string) ([]schemas.Key, *schemas.BifrostError) {
+	bucket, folderKey, parseErr := parseGCSURI(uri)
+	if parseErr != nil {
+		return keys, nil
+	}
+	if folderKey != "" && !strings.HasSuffix(folderKey, "/") {
+		folderKey += "/"
+	}
+	return keysAllowingGCSObject(keys, bucket, folderKey)
+}
+
+// vertexBatchInputFolder holds the input generated for an inline batch when the output's
+// sibling folder is outside the key's bucket list.
+const vertexBatchInputFolder = "bifrost-batch-input"
+
+// vertexBatchInputPrefix returns the folder the input generated for an inline batch is
+// written to. It is a sibling of the output folder, not a child, so the generated JSONL does
+// not live inside the directory Vertex writes results to. A key limited to a prefix cannot
+// write that sibling when the output is the prefix itself; the input then goes into
+// vertexBatchInputFolder inside the prefix. BatchResults reads only predictions files, so an
+// input folder inside the output is never read back as results.
+func vertexBatchInputPrefix(key schemas.Key, outBucket, outKey string) string {
+	inputPrefix := "vertex-batches-input"
+	trimmed := strings.Trim(outKey, "/")
+	if trimmed != "" {
+		if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
+			inputPrefix = trimmed[:idx] + "/input"
+		} else {
+			inputPrefix = "input"
+		}
+	}
+	if !keyListsGCSBuckets(key) || keyAllowsGCSObject(key, outBucket, inputPrefix+"/") {
+		return inputPrefix
+	}
+	// The output folder and the prefix are compared the way keyAllowsGCSObject and
+	// keysAllowingGCSFolderURI compare them: trailing separators are kept, so a prefix of
+	// "uploads//" stays "uploads//" and the input lands inside it.
+	folderKey := strings.TrimLeft(outKey, "/")
+	if !strings.HasSuffix(folderKey, "/") {
+		folderKey += "/"
+	}
+	for _, allowed := range key.VertexKeyConfig.BatchGCSConfig.Buckets {
+		if allowed.BucketName != outBucket {
+			continue
+		}
+		prefix := strings.TrimPrefix(allowed.Prefix, "/")
+		if prefix == "" {
+			continue
+		}
+		if !strings.HasSuffix(prefix, "/") {
+			prefix += "/"
+		}
+		if strings.HasPrefix(folderKey, prefix) {
+			return prefix + vertexBatchInputFolder
+		}
+	}
+	return inputPrefix
+}
+
+// vertexBatchJobLocationsRefusal checks the locations the job body names against key's bucket
+// list and returns the 403 for the first one outside it. The body that is sent is checked
+// because a raw request body or extra_params can name locations the typed fields never see.
+// A key that lists no buckets is not limited, so its body is not read at all.
+func vertexBatchJobLocationsRefusal(key schemas.Key, body []byte) *schemas.BifrostError {
+	if !keyListsGCSBuckets(key) {
+		return nil
+	}
+	inputs, outputs := vertexBatchJobGCSLocations(body)
+	for _, location := range inputs {
+		if _, bucketErr := keysAllowingGCSURI([]schemas.Key{key}, location); bucketErr != nil {
+			return bucketErr
+		}
+	}
+	for _, location := range outputs {
+		if _, bucketErr := keysAllowingGCSFolderURI([]schemas.Key{key}, location); bucketErr != nil {
+			return bucketErr
+		}
+	}
+	return nil
+}
+
+// gcsLocationRefusedError carries a bucket list refusal through the error-returning URL
+// inlining helpers, so the caller still answers with the 403.
+type gcsLocationRefusedError struct {
+	refusal *schemas.BifrostError
+}
+
+func (e *gcsLocationRefusedError) Error() string {
+	return e.refusal.Error.Message
+}
+
+// inlineURLSourcesError turns a URL inlining failure into the operation's error. A bucket
+// list refusal keeps its 403; anything else is reported as an operation error.
+func inlineURLSourcesError(message string, err error) *schemas.BifrostError {
+	var refused *gcsLocationRefusedError
+	if errors.As(err, &refused) {
+		return refused.refusal
+	}
+	return providerUtils.NewBifrostOperationError(message, err)
+}
+
+// vertexGCSFolderFields are the fields, compared without case or underscores, whose gs:// value
+// names a folder Vertex writes into rather than an object it reads: a Veo or Imagen output
+// (storageUri, outputGcsUri) and a batch output (outputUriPrefix, gcsOutputDirectory). A folder
+// is checked the way a batch output is, so "uploads" and "uploads/" both sit inside a prefix
+// of "uploads/".
+var vertexGCSFolderFields = map[string]struct{}{
+	"storageuri":         {},
+	"outputgcsuri":       {},
+	"outputuriprefix":    {},
+	"gcsoutputdirectory": {},
+}
+
+// vertexGCSURIValue returns value as a gs:// URI when it is one. The scheme is matched in any
+// case and returned lower-cased, so "GS://bucket/x" is checked as the location it names.
+func vertexGCSURIValue(value string) (string, bool) {
+	const scheme = "gs://"
+	if len(value) < len(scheme) || !strings.EqualFold(value[:len(scheme)], scheme) {
+		return "", false
+	}
+	return scheme + value[len(scheme):], true
+}
+
+// refuseRawBodyGCSReferences holds a request body to the key's bucket list. Vertex reads or
+// writes every gs:// URI in the body with this key's credentials, so every string value that
+// is a gs:// URI is checked, at any depth and whatever field carries it: a fileUri, a gcsUri,
+// a Veo or Imagen output folder, or a field only extra_params name. A folder field (see
+// vertexGCSFolderFields) is checked as a folder, anything else as an object. A value that is
+// not a gs:// URI is left to the provider. A key that lists no buckets is not limited, so its
+// body is not read at all.
+func refuseRawBodyGCSReferences(key schemas.Key, body []byte) error {
+	if !keyListsGCSBuckets(key) || len(body) == 0 {
+		return nil
+	}
+	var refused error
+	check := func(field, value string) {
+		uri, ok := vertexGCSURIValue(value)
+		if !ok {
+			return
+		}
+		var refusal *schemas.BifrostError
+		if _, folder := vertexGCSFolderFields[strings.ToLower(strings.ReplaceAll(field, "_", ""))]; folder {
+			_, refusal = keysAllowingGCSFolderURI([]schemas.Key{key}, uri)
+		} else {
+			_, refusal = keysAllowingGCSURI([]schemas.Key{key}, uri)
+		}
+		if refusal != nil {
+			refused = &gcsLocationRefusedError{refusal: refusal}
+		}
+	}
+	// field is the name of the object member value sits under; array items keep their array's name.
+	var walk func(value gjson.Result, field string)
+	walk = func(value gjson.Result, field string) {
+		isArray := value.IsArray()
+		value.ForEach(func(name, child gjson.Result) bool {
+			childField := field
+			if !isArray {
+				childField = name.String()
+			}
+			switch {
+			case child.Type == gjson.String:
+				check(childField, child.String())
+			case child.IsObject() || child.IsArray():
+				walk(child, childField)
+			}
+			return refused == nil
+		})
+	}
+	root := gjson.ParseBytes(body)
+	if root.Type == gjson.String {
+		check("", root.String())
+	} else {
+		walk(root, "")
+	}
+	return refused
+}
+
+// sentBodyGCSRefusal holds the body Bifrost is about to send to the key's bucket list. It runs
+// after extra_params are merged and the body is normalized, so a gs:// URI that only the merge
+// adds is checked too. A key that lists no buckets is not limited.
+func sentBodyGCSRefusal(key schemas.Key, body []byte) *schemas.BifrostError {
+	if err := refuseRawBodyGCSReferences(key, body); err != nil {
+		return inlineURLSourcesError("failed to check the Cloud Storage references in the vertex request body", err)
+	}
+	return nil
+}
+
+// vertexBatchInputLinesRefusal holds every line of a generated batch input to the key's bucket
+// list. Vertex reads each line as its own request, with the key's credentials, so each one is
+// checked on its own: a JSON parse of the whole file would stop at the first line.
+func vertexBatchInputLinesRefusal(key schemas.Key, jsonl []byte) *schemas.BifrostError {
+	if !keyListsGCSBuckets(key) {
+		return nil
+	}
+	for line := range bytes.SplitSeq(jsonl, []byte("\n")) {
+		if refusal := sentBodyGCSRefusal(key, line); refusal != nil {
+			return refusal
+		}
+	}
+	return nil
+}
+
+// vertexBatchManifestMaxBytes is the largest batch input manifest Bifrost reads to check its lines
+// against a key's bucket list. Vertex sets no size limit on the input, so this is Bifrost's own.
+const vertexBatchManifestMaxBytes = 100 << 20
+
+// vertexBatchManifestsRefusal holds every line of every manifest a job body reads to the key's
+// bucket list. Vertex reads each file a line names with the key's credentials, so a manifest
+// inside the list could otherwise reach outside it. Each manifest is read once, after its size
+// is checked; skip names a manifest whose lines were already checked. A wildcard input names
+// files Bifrost cannot read ahead of Vertex and is refused. A key that lists no buckets reads
+// nothing.
+func (provider *VertexProvider) vertexBatchManifestsRefusal(ctx *schemas.BifrostContext, key schemas.Key, body []byte, skip string) *schemas.BifrostError {
+	if !keyListsGCSBuckets(key) {
+		return nil
+	}
+	inputs, _ := vertexBatchJobGCSLocations(body)
+	if len(inputs) == 0 {
+		return nil
+	}
+	badRequest := func(message string) *schemas.BifrostError {
+		return &schemas.BifrostError{IsBifrostError: true, StatusCode: new(http.StatusBadRequest), Error: &schemas.ErrorField{Message: message}}
+	}
+	var authHeader string
+	for _, uri := range inputs {
+		if uri == skip {
+			continue
+		}
+		if strings.ContainsAny(uri, "*?[") {
+			return badRequest(fmt.Sprintf("batch input %q uses a wildcard; a key with a bucket list (batch_gcs_config) needs each input file named, so its lines can be checked", uri))
+		}
+		bucket, objectKey, parseErr := parseGCSURI(uri)
+		if parseErr != nil {
+			return providerUtils.NewBifrostOperationError(parseErr.Error(), nil)
+		}
+		if authHeader == "" {
+			header, authErr := provider.gcsGetAuthHeader(key)
+			if authErr != nil {
+				return providerUtils.NewBifrostOperationError(authErr.Error(), nil)
+			}
+			authHeader = header
+		}
+		meta, metaErr := provider.gcsGetObjectMetadata(ctx, authHeader, bucket, objectKey)
+		if metaErr != nil {
+			return metaErr
+		}
+		tooLarge := func() *schemas.BifrostError {
+			return badRequest(fmt.Sprintf("batch input %q is over %d MiB, the most Bifrost reads to check a manifest against the key's bucket list (batch_gcs_config)", uri, vertexBatchManifestMaxBytes>>20))
+		}
+		size, convErr := strconv.ParseInt(meta.Size, 10, 64)
+		if convErr != nil || size > vertexBatchManifestMaxBytes {
+			return tooLarge()
+		}
+		if size == 0 {
+			continue // an empty manifest names no file
+		}
+		content, readErr := provider.gcsDownloadManifest(ctx, authHeader, bucket, objectKey, meta.Generation)
+		if readErr != nil {
+			return readErr
+		}
+		if len(content) > vertexBatchManifestMaxBytes {
+			return tooLarge()
+		}
+		if refusal := vertexBatchInputLinesRefusal(key, content); refusal != nil {
+			return refusal
+		}
+	}
+	return nil
+}
+
+// gcsDownloadManifest reads a batch manifest whose size was checked from its metadata. The read
+// names the generation that metadata reported, so an object replaced after the check is not read
+// (GCS answers 404 for a generation that is gone). It asks GCS for at most one byte past the
+// manifest limit, and the caller refuses a body longer than the limit. Batch results are read with
+// gcsDownloadObject, without this limit.
+func (provider *VertexProvider) gcsDownloadManifest(ctx *schemas.BifrostContext, authHeader, bucket, objectKey, generation string) ([]byte, *schemas.BifrostError) {
+	req := fasthttp.AcquireRequest()
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+
+	uri := fmt.Sprintf("%s/b/%s/o/%s?alt=media", gcsStorageBase, url.PathEscape(bucket), gcsEncodeObjectName(objectKey))
+	if generation != "" {
+		uri += "&generation=" + url.QueryEscape(generation)
+	}
+	req.SetRequestURI(uri)
+	req.Header.SetMethod(http.MethodGet)
+	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
+	req.Header.Set("Authorization", authHeader)
+	req.Header.Set("Range", "bytes=0-"+strconv.Itoa(vertexBatchManifestMaxBytes))
+
+	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
+	defer wait()
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	if status := resp.StatusCode(); status != fasthttp.StatusOK && status != fasthttp.StatusPartialContent {
+		return nil, providerUtils.SetErrorLatency(parseGCSAPIError(resp.Body(), status, "manifest download"), latency)
+	}
+	return append([]byte(nil), resp.Body()...), nil
+}
+
+// gcsGetObjectMetadata reads a GCS object's metadata.
+func (provider *VertexProvider) gcsGetObjectMetadata(ctx *schemas.BifrostContext, authHeader, bucket, objectKey string) (*gcsObjectMetadata, *schemas.BifrostError) {
+	req := fasthttp.AcquireRequest()
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+
+	req.SetRequestURI(fmt.Sprintf("%s/b/%s/o/%s", gcsStorageBase, url.PathEscape(bucket), gcsEncodeObjectName(objectKey)))
+	req.Header.SetMethod(http.MethodGet)
+	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
+	req.Header.Set("Authorization", authHeader)
+
+	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
+	defer wait()
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	if resp.StatusCode() != fasthttp.StatusOK {
+		return nil, providerUtils.SetErrorLatency(parseGCSAPIError(resp.Body(), resp.StatusCode(), "retrieve"), latency)
+	}
+	var obj gcsObjectMetadata
+	if err := sonic.Unmarshal(resp.Body(), &obj); err != nil {
+		return nil, providerUtils.NewBifrostOperationError("failed to parse GCS object metadata", err)
+	}
+	return &obj, nil
+}
+
+// vertexBatchJobGCSLocations returns the gs:// locations a BatchPredictionJob body names:
+// every inputConfig.gcsSource.uris entry (objects) and outputConfig.gcsDestination.outputUriPrefix
+// (a folder).
+// Vertex accepts both the camelCase and the snake_case spelling of a field, and a repeated
+// field is read here every time it appears, so the result covers whichever one Vertex uses.
+func vertexBatchJobGCSLocations(body []byte) (inputs, outputs []string) {
+	var locations []string
+	fieldName := func(name string) string {
+		return strings.ToLower(strings.ReplaceAll(name, "_", ""))
+	}
+	var walk func(value gjson.Result, path []string)
+	walk = func(value gjson.Result, path []string) {
+		if len(path) == 0 {
+			if value.IsArray() {
+				value.ForEach(func(_, item gjson.Result) bool {
+					if item.Type == gjson.String {
+						locations = append(locations, item.String())
+					}
+					return true
+				})
+			} else if value.Type == gjson.String {
+				locations = append(locations, value.String())
+			}
+			return
+		}
+		if !value.IsObject() {
+			return
+		}
+		value.ForEach(func(name, child gjson.Result) bool {
+			if fieldName(name.String()) == path[0] {
+				walk(child, path[1:])
+			}
+			return true
+		})
+	}
+	root := gjson.ParseBytes(body)
+	walk(root, []string{"inputconfig", "gcssource", "uris"})
+	inputs, locations = locations, nil
+	walk(root, []string{"outputconfig", "gcsdestination", "outputuriprefix"})
+	return inputs, locations
+}
+
 func gcsParseTime(s string) int64 {
 	if s == "" {
 		return 0
@@ -3634,14 +4757,14 @@ func gcsMetadataToFileObject(bucket string, obj gcsObjectMetadata) schemas.FileO
 	}
 }
 
-func gcsGetAuthHeader(key schemas.Key) (string, error) {
-	tokenSrc, err := getAuthTokenSource(key)
+func (provider *VertexProvider) gcsGetAuthHeader(key schemas.Key) (string, error) {
+	tokenSrc, err := provider.getAuthTokenSource(key)
 	if err != nil {
 		return "", fmt.Errorf("failed to get GCS auth token source: %w", err)
 	}
 	tok, err := tokenSrc.Token()
 	if err != nil {
-		removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+		provider.removeVertexClient(key)
 		return "", fmt.Errorf("failed to acquire GCS access token: %w", err)
 	}
 	return "Bearer " + tok.AccessToken, nil
@@ -3681,12 +4804,16 @@ func (provider *VertexProvider) FileUpload(ctx *schemas.BifrostContext, key sche
 	objectKey := gcsObjectKey(prefix, filename)
 	gcsURI := "gs://" + bucket + "/" + objectKey
 
+	if _, bucketErr := keysAllowingGCSObject([]schemas.Key{key}, bucket, objectKey); bucketErr != nil {
+		return nil, bucketErr
+	}
+
 	contentType := "application/octet-stream"
 	if request.ContentType != nil && *request.ContentType != "" {
 		contentType = *request.ContentType
 	}
 
-	authHeader, authErr := gcsGetAuthHeader(key)
+	authHeader, authErr := provider.gcsGetAuthHeader(key)
 	if authErr != nil {
 		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil)
 	}
@@ -3772,7 +4899,7 @@ func (provider *VertexProvider) gcsFileUploadDirect(
 
 	if resp.StatusCode() != fasthttp.StatusOK && resp.StatusCode() != fasthttp.StatusCreated {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 		return nil, providerUtils.SetErrorLatency(parseGCSAPIError(resp.Body(), resp.StatusCode(), "upload"), latency)
 	}
@@ -3846,7 +4973,7 @@ func (provider *VertexProvider) gcsFileUploadResumable(
 
 	if resp.StatusCode() != fasthttp.StatusOK {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 		return nil, providerUtils.SetErrorLatency(parseGCSAPIError(resp.Body(), resp.StatusCode(), "resumable session initiation"), latency)
 	}
@@ -3890,6 +5017,10 @@ func (provider *VertexProvider) FileList(ctx *schemas.BifrostContext, keys []sch
 	if bucket == "" {
 		return nil, providerUtils.NewBifrostOperationError("gcs_bucket is required for Vertex FileList (provide in storage_config.gcs)", nil)
 	}
+	keys, bucketErr := keysAllowingGCSObject(keys, bucket, prefix)
+	if bucketErr != nil {
+		return nil, bucketErr
+	}
 
 	// Serial pagination across keys: exhaust one key's pages before moving to the next.
 	helper, err := providerUtils.NewSerialListHelper(keys, request.After, provider.logger, true)
@@ -3907,7 +5038,7 @@ func (provider *VertexProvider) FileList(ctx *schemas.BifrostContext, keys []sch
 		}, nil
 	}
 
-	authHeader, authErr := gcsGetAuthHeader(key)
+	authHeader, authErr := provider.gcsGetAuthHeader(key)
 	if authErr != nil {
 		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil)
 	}
@@ -3944,7 +5075,7 @@ func (provider *VertexProvider) FileList(ctx *schemas.BifrostContext, keys []sch
 
 	if resp.StatusCode() != fasthttp.StatusOK {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 		return nil, providerUtils.SetErrorLatency(parseGCSAPIError(resp.Body(), resp.StatusCode(), "list"), latency)
 	}
@@ -3983,6 +5114,10 @@ func (provider *VertexProvider) FileRetrieve(ctx *schemas.BifrostContext, keys [
 	if len(keys) == 0 {
 		return nil, providerUtils.NewBifrostOperationError("no keys provided for Vertex FileRetrieve", nil)
 	}
+	keys, bucketErr := keysAllowingGCSURI(keys, request.FileID)
+	if bucketErr != nil {
+		return nil, bucketErr
+	}
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
@@ -4003,7 +5138,7 @@ func (provider *VertexProvider) fileRetrieveByKey(ctx *schemas.BifrostContext, k
 		return nil, providerUtils.NewBifrostOperationError(parseErr.Error(), nil)
 	}
 
-	authHeader, authErr := gcsGetAuthHeader(key)
+	authHeader, authErr := provider.gcsGetAuthHeader(key)
 	if authErr != nil {
 		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil)
 	}
@@ -4027,7 +5162,7 @@ func (provider *VertexProvider) fileRetrieveByKey(ctx *schemas.BifrostContext, k
 
 	if resp.StatusCode() != fasthttp.StatusOK {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 		return nil, providerUtils.SetErrorLatency(parseGCSAPIError(resp.Body(), resp.StatusCode(), "retrieve"), latency)
 	}
@@ -4070,6 +5205,10 @@ func (provider *VertexProvider) FileDelete(ctx *schemas.BifrostContext, keys []s
 	if len(keys) == 0 {
 		return nil, providerUtils.NewBifrostOperationError("no keys provided for Vertex FileDelete", nil)
 	}
+	keys, bucketErr := keysAllowingGCSURI(keys, request.FileID)
+	if bucketErr != nil {
+		return nil, bucketErr
+	}
 
 	var lastErr *schemas.BifrostError
 	for _, key := range keys {
@@ -4090,7 +5229,7 @@ func (provider *VertexProvider) fileDeleteByKey(ctx *schemas.BifrostContext, key
 		return nil, providerUtils.NewBifrostOperationError(parseErr.Error(), nil)
 	}
 
-	authHeader, authErr := gcsGetAuthHeader(key)
+	authHeader, authErr := provider.gcsGetAuthHeader(key)
 	if authErr != nil {
 		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil)
 	}
@@ -4115,7 +5254,7 @@ func (provider *VertexProvider) fileDeleteByKey(ctx *schemas.BifrostContext, key
 	// 204 = deleted; 404 = already gone — both succeed for an idempotent delete.
 	if resp.StatusCode() != fasthttp.StatusNoContent && resp.StatusCode() != fasthttp.StatusNotFound {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 		return nil, providerUtils.SetErrorLatency(parseGCSAPIError(resp.Body(), resp.StatusCode(), "delete"), latency)
 	}
@@ -4135,6 +5274,10 @@ func (provider *VertexProvider) fileDeleteByKey(ctx *schemas.BifrostContext, key
 func (provider *VertexProvider) FileContent(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostFileContentRequest) (*schemas.BifrostFileContentResponse, *schemas.BifrostError) {
 	if len(keys) == 0 {
 		return nil, providerUtils.NewBifrostOperationError("no keys provided for Vertex FileContent", nil)
+	}
+	keys, bucketErr := keysAllowingGCSURI(keys, request.FileID)
+	if bucketErr != nil {
+		return nil, bucketErr
 	}
 
 	var lastErr *schemas.BifrostError
@@ -4156,7 +5299,7 @@ func (provider *VertexProvider) fileContentByKey(ctx *schemas.BifrostContext, ke
 		return nil, providerUtils.NewBifrostOperationError(parseErr.Error(), nil)
 	}
 
-	authHeader, authErr := gcsGetAuthHeader(key)
+	authHeader, authErr := provider.gcsGetAuthHeader(key)
 	if authErr != nil {
 		return nil, providerUtils.NewBifrostOperationError(authErr.Error(), nil)
 	}
@@ -4180,7 +5323,7 @@ func (provider *VertexProvider) fileContentByKey(ctx *schemas.BifrostContext, ke
 
 	if resp.StatusCode() != fasthttp.StatusOK {
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 		return nil, providerUtils.SetErrorLatency(parseGCSAPIError(resp.Body(), resp.StatusCode(), "content download"), latency)
 	}
@@ -4231,6 +5374,15 @@ func stripVertexCountTokensUnsupportedFields(jsonBody []byte) []byte {
 	return out
 }
 
+// setAnthropicBetaHeader sends the filtered betas as anthropic-beta, the only place Vertex reads them.
+func (provider *VertexProvider) setAnthropicBetaHeader(ctx *schemas.BifrostContext, req *fasthttp.Request) {
+	if betaHeaders := anthropic.FilterBetaHeadersForProvider(anthropic.MergeBetaHeaders(ctx, provider.networkConfig.ExtraHeaders), schemas.Vertex, provider.networkConfig.BetaHeaderOverrides); len(betaHeaders) > 0 {
+		req.Header.Set(anthropic.AnthropicBetaHeader, strings.Join(betaHeaders, ","))
+	} else {
+		req.Header.Del(anthropic.AnthropicBetaHeader)
+	}
+}
+
 // CountTokens counts the number of tokens in the provided content using Vertex AI's countTokens endpoint.
 // Supports Gemini models with both text and image content.
 func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
@@ -4244,7 +5396,7 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 	// gs:// URI is forwarded to Gemini as fileData.fileUri and read from Cloud Storage for
 	// Claude, which accepts base64 sources only. See classifyURLSource.
 	if err := provider.inlineDocumentURLsResponses(ctx, key, request); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to inline document URLs for vertex", err)
+		return nil, inlineURLSourcesError("failed to inline document URLs for vertex", err)
 	}
 	if schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		jsonBody, bifrostErr = anthropic.BuildAnthropicResponsesRequestBody(ctx, request, anthropic.AnthropicRequestBuildConfig{
@@ -4264,7 +5416,7 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 		jsonBody, bifrostErr = providerUtils.CheckContextAndGetRequestBody(
 			ctx,
 			request,
-			func() (providerUtils.RequestBodyWithExtraParams, error) {
+			func() (*gemini.GeminiGenerationRequest, error) {
 				return gemini.ToGeminiResponsesRequestWithImageURLSchemes(ctx, request, geminiImageURLSchemes...)
 			},
 		)
@@ -4273,13 +5425,16 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 		}
 
 		if rawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && rawBody {
-			jsonBody = gemini.NormalizeRawGenerateContentRequestForCompatibility(jsonBody)
+			jsonBody = gemini.NormalizeRawGenerateContentRequestForCompatibility(ctx, jsonBody, provider.GetProviderKey(), request.Model)
 		}
 
 		// Skip field-stripping when large payload mode is active — jsonBody is nil
 		// and the raw body will stream directly from the ingress reader.
 		if jsonBody != nil {
 			jsonBody = stripVertexCountTokensUnsupportedFields(jsonBody)
+		}
+		if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+			return nil, refusal
 		}
 	}
 
@@ -4332,11 +5487,14 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 	req.Header.SetMethod(http.MethodPost)
 	req.Header.SetContentType("application/json")
 	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, []string{anthropic.AnthropicBetaHeader})
+	if schemas.IsAnthropicModelFamily(ctx, request.Model) {
+		provider.setAnthropicBetaHeader(ctx, req)
+	}
 
 	if authQuery != "" {
 		completeURL = fmt.Sprintf("%s?%s", completeURL, authQuery)
 	} else {
-		tokenSource, err := getAuthTokenSource(key)
+		tokenSource, err := provider.getAuthTokenSource(key)
 		if err != nil {
 			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 		}
@@ -4368,7 +5526,7 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 	if resp.StatusCode() != fasthttp.StatusOK {
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
 		if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 		}
 		return nil, providerUtils.EnrichError(ctx, parseVertexError(resp), jsonBody, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 	}
@@ -4432,8 +5590,16 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 	return response, nil
 }
 
-// Compaction is not supported by the Vertex provider.
+// ModelRetrieve is not supported by the Vertex provider.
+func (provider *VertexProvider) ModelRetrieve(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostModelRetrieveRequest) (*schemas.BifrostModelRetrieveResponse, *schemas.BifrostError) {
+	return nil, providerUtils.NewUnsupportedOperationError(schemas.ModelRetrieveRequest, provider.GetProviderKey())
+}
+
+// Compaction is served for openai publisher models only; Gemini and Claude have no compact endpoint on Vertex.
 func (provider *VertexProvider) Compaction(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostCompactionRequest) (*schemas.BifrostCompactionResponse, *schemas.BifrostError) {
+	if request != nil && isOpenAIPublisherModel(ctx, request.Model) {
+		return provider.openAIPublisherCompaction(ctx, key, request)
+	}
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.CompactionRequest, provider.GetProviderKey())
 }
 
@@ -4487,6 +5653,18 @@ func (provider *VertexProvider) Passthrough(
 	key schemas.Key,
 	req *schemas.BifrostPassthroughRequest,
 ) (*schemas.BifrostPassthroughResponse, *schemas.BifrostError) {
+	// A stored run created through an alias lives where the alias sent it, which a read of it does not name.
+	if resp, bifrostErr, ok := provider.pollInteraction(ctx, key, req); ok {
+		return resp, bifrostErr
+	}
+	return provider.passthroughOnce(ctx, key, req)
+}
+
+func (provider *VertexProvider) passthroughOnce(
+	ctx *schemas.BifrostContext,
+	key schemas.Key,
+	req *schemas.BifrostPassthroughRequest,
+) (*schemas.BifrostPassthroughResponse, *schemas.BifrostError) {
 	projectID := strings.TrimSpace(resolveVertexProjectID(ctx, key))
 	if projectID == "" {
 		return nil, providerUtils.NewConfigurationError("project ID is not set")
@@ -4497,7 +5675,12 @@ func (provider *VertexProvider) Passthrough(
 		keyRegion = "global"
 	}
 
-	baseURL := getVertexAPIBaseURL(keyRegion, "v1")
+	// Model calls stay on v1 as they always have; other resources (interactions) use the client's version.
+	apiVersion := "v1"
+	if req.APIVersion != "" && req.APIVersion != "v1beta" && !strings.Contains(req.Path, "/models/") {
+		apiVersion = req.APIVersion
+	}
+	baseURL := getVertexAPIBaseURL(keyRegion, apiVersion)
 
 	// Normalize path: remove leading /v1 or /v1/ to avoid duplicate version segments (e.g. /v1/v1/...)
 	path := req.Path
@@ -4520,9 +5703,9 @@ func (provider *VertexProvider) Passthrough(
 		path = fmt.Sprintf("/projects/%s/locations/%s%s", projectID, keyRegion, path)
 	}
 
-	requestURL := baseURL + path
-	if req.RawQuery != "" {
-		requestURL += "?" + req.RawQuery
+	requestURL, err := providerUtils.BuildPassthroughURL(baseURL, path, req.RawQuery)
+	if err != nil {
+		return nil, providerUtils.NewBifrostBadRequestError(err.Error())
 	}
 
 	// Only use API key for Google publisher endpoints; Anthropic/Mistral/OpenAPI-style paths require OAuth.
@@ -4547,14 +5730,14 @@ func (provider *VertexProvider) Passthrough(
 			requestURL += "?" + authQuery
 		}
 	} else {
-		tokenSource, err := getAuthTokenSource(key)
+		tokenSource, err := provider.getAuthTokenSource(key)
 		if err != nil {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 		}
 		token, err := tokenSource.Token()
 		if err != nil {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 			return nil, providerUtils.NewBifrostOperationError("error getting token", err)
 		}
 		fasthttpReq.Header.Set("Authorization", "Bearer "+token.AccessToken)
@@ -4574,16 +5757,12 @@ func (provider *VertexProvider) Passthrough(
 	}
 
 	if len(req.Body) > 0 && strings.Contains(strings.ToLower(string(fasthttpReq.Header.ContentType())), "application/json") {
-		region := keyRegion
-		// Replace fully-qualified model paths that have placeholder project/location
-		// e.g. "projects/None/locations/None/publishers/..." -> "projects/real-id/locations/real-region/..."
-		body := req.Body
-		bodyStr := vertexBodyProjectsRe.ReplaceAllString(string(body), "${1}projects/"+projectID)
-		bodyStr = vertexLocationsPathRe.ReplaceAllString(bodyStr, "/locations/"+region)
-		// Expand short-form model names: "models/X" -> "projects/P/locations/L/publishers/google/models/X"
-		bodyStr = vertexShortModelRe.ReplaceAllString(bodyStr,
-			fmt.Sprintf(`"projects/%s/locations/%s/publishers/google/$1"`, projectID, keyRegion))
-		fasthttpReq.SetBodyString(bodyStr)
+		// Replace placeholder project/location and expand short-form model names.
+		if rewritten, changed := rewritePassthroughBody(req.Body, projectID, keyRegion); changed {
+			fasthttpReq.SetBodyRaw(rewritten)
+		} else {
+			fasthttpReq.SetBody(req.Body)
+		}
 	} else if len(req.Body) > 0 {
 		fasthttpReq.SetBody(req.Body)
 	}
@@ -4597,7 +5776,7 @@ func (provider *VertexProvider) Passthrough(
 
 	// Remove client from pool for authentication/authorization errors
 	if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-		removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+		provider.removeVertexClient(key)
 	}
 
 	headers := providerUtils.ExtractPassthroughProviderResponseHeaders(resp)
@@ -4609,8 +5788,23 @@ func (provider *VertexProvider) Passthrough(
 	}
 
 	var passthroughUsage *schemas.BifrostPassthroughUsage
+	var servedModel string
+	var providerJob *schemas.BifrostPassthroughJob
 	if resp.StatusCode() >= 200 && resp.StatusCode() < 300 {
-		passthroughUsage = gemini.ExtractGeminiPassthroughUsage(req.Path, req.Body, body)
+		switch PassthroughWireFormat(req.Path) {
+		case schemas.Anthropic:
+			passthroughUsage = anthropic.ExtractAnthropicMessagesUsage(body)
+		case schemas.Mistral:
+			passthroughUsage = openai.ExtractOAIChatUsage(body)
+		case schemas.OpenAI:
+			passthroughUsage = openai.ExtractOpenAIPassthroughUsage(req.Method, req.Path, req.Body, body)
+		default:
+			if gemini.IsInteractionsPassthroughPath(req.Path) {
+				passthroughUsage, servedModel, providerJob = gemini.InteractionsPassthroughResult(req, body)
+			} else {
+				passthroughUsage = gemini.ExtractGeminiPassthroughUsage(req.Path, req.Body, body)
+			}
+		}
 	}
 
 	bifrostResponse := &schemas.BifrostPassthroughResponse{
@@ -4624,6 +5818,8 @@ func (provider *VertexProvider) Passthrough(
 			RawRequest:              req.Body,
 		},
 		PassthroughUsage: passthroughUsage,
+		ServedModel:      servedModel,
+		ProviderJob:      providerJob,
 	}
 
 	return bifrostResponse, nil
@@ -4646,7 +5842,11 @@ func (provider *VertexProvider) PassthroughStream(
 		keyRegion = "global"
 	}
 
-	baseURL := getVertexAPIBaseURL(keyRegion, "v1")
+	apiVersion := "v1"
+	if req.APIVersion != "" && req.APIVersion != "v1beta" && !strings.Contains(req.Path, "/models/") {
+		apiVersion = req.APIVersion
+	}
+	baseURL := getVertexAPIBaseURL(keyRegion, apiVersion)
 
 	// Normalize path: remove leading /v1 or /v1/ to avoid duplicate version segments.
 	path := req.Path
@@ -4668,9 +5868,9 @@ func (provider *VertexProvider) PassthroughStream(
 		path = fmt.Sprintf("/projects/%s/locations/%s%s", projectID, keyRegion, path)
 	}
 
-	requestURL := baseURL + path
-	if req.RawQuery != "" {
-		requestURL += "?" + req.RawQuery
+	requestURL, err := providerUtils.BuildPassthroughURL(baseURL, path, req.RawQuery)
+	if err != nil {
+		return nil, providerUtils.NewBifrostBadRequestError(err.Error())
 	}
 
 	fasthttpReq := fasthttp.AcquireRequest()
@@ -4693,15 +5893,15 @@ func (provider *VertexProvider) PassthroughStream(
 			requestURL += "?" + authQuery
 		}
 	} else {
-		tokenSource, err := getAuthTokenSource(key)
+		tokenSource, err := provider.getAuthTokenSource(key)
 		if err != nil {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 			providerUtils.ReleaseStreamingResponse(ctx, resp)
 			return nil, providerUtils.NewBifrostOperationError("error creating auth token source", err)
 		}
 		token, err := tokenSource.Token()
 		if err != nil {
-			removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+			provider.removeVertexClient(key)
 			providerUtils.ReleaseStreamingResponse(ctx, resp)
 			return nil, providerUtils.NewBifrostOperationError("error getting token", err)
 		}
@@ -4720,18 +5920,18 @@ func (provider *VertexProvider) PassthroughStream(
 	}
 
 	if len(req.Body) > 0 && strings.Contains(strings.ToLower(string(fasthttpReq.Header.ContentType())), "application/json") {
-		bodyStr := vertexBodyProjectsRe.ReplaceAllString(string(req.Body), "${1}projects/"+projectID)
-		bodyStr = vertexLocationsPathRe.ReplaceAllString(bodyStr, "/locations/"+keyRegion)
-		bodyStr = vertexShortModelRe.ReplaceAllString(bodyStr,
-			fmt.Sprintf(`"projects/%s/locations/%s/publishers/google/$1"`, projectID, keyRegion))
-		fasthttpReq.SetBodyString(bodyStr)
+		if rewritten, changed := rewritePassthroughBody(req.Body, projectID, keyRegion); changed {
+			fasthttpReq.SetBodyRaw(rewritten)
+		} else {
+			fasthttpReq.SetBody(req.Body)
+		}
 	} else if len(req.Body) > 0 {
 		fasthttpReq.SetBody(req.Body)
 	}
 
 	activeClient := providerUtils.PrepareResponseStreaming(ctx, provider.streamingClient, resp)
 	startTime := time.Now()
-	err := providerUtils.DoStreamingRequest(ctx, activeClient, fasthttpReq, resp)
+	err = providerUtils.DoStreamingRequest(ctx, activeClient, fasthttpReq, resp)
 	latency := time.Since(startTime)
 	if err != nil {
 		providerUtils.ReleaseStreamingResponse(ctx, resp)
@@ -4756,7 +5956,7 @@ func (provider *VertexProvider) PassthroughStream(
 	}
 
 	if resp.StatusCode() == fasthttp.StatusUnauthorized || resp.StatusCode() == fasthttp.StatusForbidden {
-		removeVertexClient(key.VertexKeyConfig.AuthCredentials.GetValue())
+		provider.removeVertexClient(key)
 	}
 
 	headers := providerUtils.ExtractPassthroughProviderResponseHeaders(resp)
@@ -4771,6 +5971,37 @@ func (provider *VertexProvider) PassthroughStream(
 	}
 
 	providerUtils.SetStreamIdleTimeoutIfEmpty(ctx, provider.networkConfig.StreamIdleTimeoutInSeconds)
+
+	// Anthropic on Vertex streams Anthropic Messages events, so usage is merged across
+	// by the Anthropic accumulator instead of the Gemini parser.
+	hasUsage := gemini.HasGeminiPassthroughUsage
+	observe := func(event []byte) *schemas.BifrostPassthroughUsage {
+		return gemini.ExtractGeminiPassthroughUsage(req.Path, req.Body, event)
+	}
+	var finalize func(*schemas.BifrostPassthroughResponse)
+	switch PassthroughWireFormat(req.Path) {
+	case schemas.Anthropic:
+		messagesUsage := &anthropic.AnthropicPassthroughStreamUsage{}
+		hasUsage = anthropic.HasAnthropicPassthroughUsage
+		observe = messagesUsage.ObserveEvent
+	case schemas.Mistral:
+		hasUsage = openai.HasOpenAIPassthroughUsage
+		observe = func(event []byte) *schemas.BifrostPassthroughUsage {
+			return openai.ExtractOAIChatUsage(event)
+		}
+	case schemas.OpenAI:
+		hasUsage = openai.HasOpenAIPassthroughUsage
+		observe = func(event []byte) *schemas.BifrostPassthroughUsage {
+			return openai.ExtractOpenAIPassthroughUsage(req.Method, req.Path, req.Body, event)
+		}
+	default:
+		if gemini.IsInteractionsPassthroughPath(req.Path) {
+			observer := gemini.NewInteractionsStreamObserver(req)
+			observe, finalize = observer.Observe, observer.Finalize
+			hasUsage = gemini.HasInteractionsStreamInfo
+		}
+	}
+
 	return providerUtils.StreamPassthrough(
 		ctx, postHookRunner, postHookSpanFinalizer, resp, bodyStream,
 		providerUtils.PassthroughStreamParams{
@@ -4782,10 +6013,9 @@ func (provider *VertexProvider) PassthroughStream(
 			StartTime:           time.Now(),
 			UseTerminalDetector: true,
 			Logger:              provider.logger,
-			HasUsage:            gemini.HasGeminiPassthroughUsage,
-			Observe: func(event []byte) *schemas.BifrostPassthroughUsage {
-				return gemini.ExtractGeminiPassthroughUsage(req.Path, req.Body, event)
-			},
+			HasUsage:            hasUsage,
+			Observe:             observe,
+			Finalize:            finalize,
 		},
 	), nil
 }

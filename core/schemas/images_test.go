@@ -15,6 +15,7 @@ func TestImageInputUnmarshalJSON(t *testing.T) {
 		{name: "bare string url", body: `"https://example.com/teapot.jpg"`, wantURL: "https://example.com/teapot.jpg"},
 		{name: "bare string data uri", body: `"data:image/png;base64,aGVsbG8="`, wantURL: "data:image/png;base64,aGVsbG8="},
 		{name: "object url", body: `{"url":"https://example.com/teapot.jpg"}`, wantURL: "https://example.com/teapot.jpg"},
+		{name: "object image_url (OpenAI JSON edit shape)", body: `{"image_url":"https://example.com/teapot.jpg"}`, wantURL: "https://example.com/teapot.jpg"},
 		{name: "object base64 bytes", body: `{"image":"aGVsbG8="}`, wantImg: "hello"},
 		{name: "null clears both arms", body: `null`},
 		{name: "number is neither form", body: `42`, wantErr: true},
@@ -83,5 +84,25 @@ func TestImageInputMarshalsObjectForm(t *testing.T) {
 	}
 	if string(out) != `{"image":null,"url":"https://example.com/teapot.jpg"}` {
 		t.Fatalf("marshalled = %s", out)
+	}
+}
+
+// Image edit requests carry aspect_ratio too, so edit responses backfill it like generation responses.
+func TestImageEditBackfillsAspectRatio(t *testing.T) {
+	req := &BifrostRequest{ImageEditRequest: &BifrostImageEditRequest{
+		Input:  &ImageEditInput{Images: []ImageInput{{Image: []byte("png")}}},
+		Params: &ImageEditParameters{AspectRatio: new("3:2")},
+	}}
+
+	resp := &BifrostImageGenerationResponse{}
+	resp.BackfillParams(req)
+	if resp.ImageGenerationResponseParameters == nil || resp.ImageGenerationResponseParameters.AspectRatio != "3:2" {
+		t.Fatalf("response params = %+v, want aspect_ratio 3:2", resp.ImageGenerationResponseParameters)
+	}
+
+	streamResp := &BifrostImageGenerationStreamResponse{}
+	streamResp.BackfillParams(req)
+	if streamResp.AspectRatio != "3:2" {
+		t.Fatalf("stream aspect_ratio = %q, want 3:2", streamResp.AspectRatio)
 	}
 }

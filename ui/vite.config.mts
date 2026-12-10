@@ -5,6 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
+import { renderBuiltUrl } from "./lib/utils/builtUrl";
+import { devServerProxy } from "./viteDevProxy";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isEnterpriseBuild = fs.existsSync(path.join(__dirname, "app", "enterprise"));
@@ -52,15 +54,14 @@ export default defineConfig({
 	},
 	server: {
 		port: 3000,
-		proxy: {
-			"/api": {
-				target: "http://localhost:8080",
-				changeOrigin: true,
-			},
-		},
+		proxy: devServerProxy(process.env.BIFROST_PORT || "8080"),
 	},
 	build: {
 		outDir: "out",
 		emptyOutDir: true,
+	},
+	experimental: {
+		// Resolve chunk and asset URLs against the runtime base path; see lib/utils/builtUrl.ts.
+		renderBuiltUrl,
 	},
 });

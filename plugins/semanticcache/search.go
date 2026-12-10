@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -66,22 +67,15 @@ func (plugin *Plugin) performSemanticSearch(ctx *schemas.BifrostContext, state *
 
 	state.Embeddings = embedding
 	state.EmbeddingsInputTokens = inputTokens
-	if !schemas.SetCacheDebugOnContext(ctx, &schemas.BifrostCacheDebug{
+	if !schemas.SetCacheMetadataOnContext(ctx, &schemas.BifrostCacheMetadata{
 		ProviderUsed: bifrost.Ptr(string(plugin.config.Provider)),
 		ModelUsed:    bifrost.Ptr(plugin.config.EmbeddingModel),
 		InputTokens:  bifrost.Ptr(inputTokens),
 	}) {
-		plugin.logger.Warn("Failed to store semantic cache debug data on request context")
+		plugin.logger.Warn("Failed to store semantic cache metadata on request context")
 	}
 
-	cacheThreshold := plugin.config.Threshold
-	if v := ctx.Value(CacheThresholdKey); v != nil {
-		if threshold, ok := v.(float64); ok {
-			cacheThreshold = threshold
-		} else {
-			plugin.logger.Warn("Threshold is not a float64, using default threshold")
-		}
-	}
+	cacheThreshold := plugin.resolveCacheThreshold(ctx)
 
 	provider, model, _ := req.GetRequestFields()
 	strictFilters := []vectorstore.Query{
@@ -140,8 +134,8 @@ func (plugin *Plugin) generateEmbedding(ctx *schemas.BifrostContext, text string
 	embeddingReq := &schemas.BifrostEmbeddingRequest{
 		Provider: plugin.config.Provider,
 		Model:    plugin.config.EmbeddingModel,
-		Input: &schemas.EmbeddingInput{
-			Text: &text,
+		Input: []schemas.EmbeddingInputItem{
+			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: &text}}},
 		},
 	}
 
@@ -152,19 +146,16 @@ func (plugin *Plugin) generateEmbedding(ctx *schemas.BifrostContext, text string
 	// and may dereference fields on a parent context that has already been
 	// released back to its sync.Pool — see core/schemas.ReleasePluginScope.
 	defer embeddingCtx.Cancel()
-	embeddingCtx.SetValue(schemas.BifrostContextKeySkipPluginPipeline, true)
 	// The embedding request targets the plugin's own configured embedding
-	// provider/model, not the caller's — and because it skips the plugin
-	// pipeline, routing state is never re-resolved for it. Shed the caller's
-	// key-routing and body-transport state so the request behaves like a
-	// fresh external /v1/embeddings call.
-	bifrost.ClearContextForInternalRequest(embeddingCtx)
+	// provider/model. It must skip the plugin pipeline and raw payload capture
+	// because the embedding response is an internal implementation detail.
+	bifrost.PrepareContextForInternalEmbeddingRequest(embeddingCtx)
 	if plugin.embeddingRequestExecutor == nil {
 		return nil, 0, fmt.Errorf("embedding request executor is not configured")
 	}
 	response, err := plugin.embeddingRequestExecutor(embeddingCtx, embeddingReq)
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to generate embedding: %v", err)
+		return nil, 0, newEmbeddingRequestError(err)
 	}
 
 	if len(response.Data) == 0 {
@@ -180,7 +171,12 @@ func (plugin *Plugin) generateEmbedding(ctx *schemas.BifrostContext, text string
 	switch {
 	case embedding.EmbeddingStr != nil:
 		var vals []float32
-		if err := json.Unmarshal([]byte(*embedding.EmbeddingStr), &vals); err != nil {
+		if err := json.Unmarshal([]byte(*embedding.EmbeddingStr), &vals); err == nil {
+			return vals, inputTokens, nil
+		}
+		// encoding_format=base64 packs little-endian float32s rather than a JSON array.
+		vals, err := decodeBase64Embedding(*embedding.EmbeddingStr)
+		if err != nil {
 			return nil, 0, fmt.Errorf("failed to parse string embedding: %w", err)
 		}
 		return vals, inputTokens, nil
@@ -336,11 +332,12 @@ func (plugin *Plugin) buildNonStreamingResponseFromResult(ctx *schemas.BifrostCo
 		return nil, fmt.Errorf("cached response is not a string")
 	}
 	var cachedResponse schemas.BifrostResponse
-	if err := json.Unmarshal([]byte(responseStr), &cachedResponse); err != nil {
+	if err := unmarshalCachedResponse([]byte(responseStr), &cachedResponse); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal cached response: %w", err)
 	}
 
-	plugin.stampCacheDebugForHit(state, cachedResponse.GetExtraFields(), result.ID, requestedProvider, requestedModel, cacheType, threshold, similarity, inputTokens)
+	plugin.stampCacheMetadataForHit(state, cachedResponse.GetExtraFields(), result.ID, requestedProvider, requestedModel, cacheType, threshold, similarity, inputTokens)
+	plugin.recordCacheLookupHit(ctx, state, result.ID, requestedProvider, requestedModel, cacheType, threshold, similarity, inputTokens)
 	state.ShortCircuited = true
 	return &schemas.LLMPluginShortCircuit{Response: &cachedResponse}, nil
 }
@@ -351,6 +348,7 @@ func (plugin *Plugin) buildNonStreamingResponseFromResult(ctx *schemas.BifrostCo
 // process.
 func (plugin *Plugin) buildStreamingResponseFromResult(ctx *schemas.BifrostContext, state *cacheState, req *schemas.BifrostRequest, result vectorstore.SearchResult, streamArray []string, cacheType CacheType, threshold *float64, similarity *float64, inputTokens *int) (*schemas.LLMPluginShortCircuit, error) {
 	requestedProvider, requestedModel, _ := req.GetRequestFields()
+	plugin.recordCacheLookupHit(ctx, state, result.ID, requestedProvider, requestedModel, cacheType, threshold, similarity, inputTokens)
 	streamChan := make(chan *schemas.BifrostStreamChunk)
 	done := ctx.Done()
 
@@ -363,7 +361,7 @@ func (plugin *Plugin) buildStreamingResponseFromResult(ctx *schemas.BifrostConte
 		defer close(streamChan)
 		for i, chunkStr := range streamArray {
 			var cachedResponse schemas.BifrostResponse
-			if err := json.Unmarshal([]byte(chunkStr), &cachedResponse); err != nil {
+			if err := unmarshalCachedResponse([]byte(chunkStr), &cachedResponse); err != nil {
 				plugin.logger.Warn("Failed to unmarshal stream chunk %d, skipping: %v", i, err)
 				continue
 			}
@@ -375,8 +373,8 @@ func (plugin *Plugin) buildStreamingResponseFromResult(ctx *schemas.BifrostConte
 			}
 
 			if i == len(streamArray)-1 {
-				// stampCacheDebugForHit marks this chunk as the cache-hit final
-				// chunk; cache.PostLLMHook keys off CacheDebug.CacheHit=true to
+				// stampCacheMetadataForHit marks this chunk as the cache-hit final
+				// chunk; cache.PostLLMHook keys off the compatibility field's CacheHit=true to
 				// set BifrostContextKeyStreamEndIndicator on the root ctx
 				// synchronously (same goroutine as logging.PostLLMHook).
 				//
@@ -386,7 +384,7 @@ func (plugin *Plugin) buildStreamingResponseFromResult(ctx *schemas.BifrostConte
 				// write the indicator) while the receiver is still running
 				// PostLLMHooks for chunk N-1, poisoning that chunk's
 				// IsFinalChunk read and causing duplicate "final" events.
-				plugin.stampCacheDebugForHit(state, cachedResponse.GetExtraFields(), result.ID, requestedProvider, requestedModel, cacheType, threshold, similarity, inputTokens)
+				plugin.stampCacheMetadataForHit(state, cachedResponse.GetExtraFields(), result.ID, requestedProvider, requestedModel, cacheType, threshold, similarity, inputTokens)
 			}
 
 			chunk := &schemas.BifrostStreamChunk{
@@ -410,13 +408,13 @@ func (plugin *Plugin) buildStreamingResponseFromResult(ctx *schemas.BifrostConte
 	return &schemas.LLMPluginShortCircuit{Stream: streamChan}, nil
 }
 
-// stampCacheDebugForHit stamps the cache-hit telemetry on the response. For
+// stampCacheMetadataForHit stamps cache-hit metadata on the response. For
 // CacheTypeDirect, the embedding-related fields are explicitly cleared so
 // stale carry-over from semantic hits never leaks through. CacheHitLatency
 // is computed from state.CreatedAt (set at PreLLMHook entry) so consumers
 // can distinguish cache-serve time from the original provider latency
 // preserved in the cached response.
-func (plugin *Plugin) stampCacheDebugForHit(
+func (plugin *Plugin) stampCacheMetadataForHit(
 	state *cacheState,
 	extraFields *schemas.BifrostResponseExtraFields,
 	cacheID string,
@@ -429,31 +427,255 @@ func (plugin *Plugin) stampCacheDebugForHit(
 ) {
 	// GetExtraFields() can return nil for older/corrupted cache entries that
 	// were written without ExtraFields populated. Bail rather than panic —
-	// the chunk will still be delivered, just without CacheDebug telemetry.
+	// the chunk will still be delivered, just without cache metadata.
 	if extraFields == nil {
 		return
 	}
 	if extraFields.CacheDebug == nil {
-		extraFields.CacheDebug = &schemas.BifrostCacheDebug{}
+		extraFields.CacheDebug = &schemas.BifrostCacheMetadata{}
 	}
-	cd := extraFields.CacheDebug
-	cd.CacheHit = true
-	cd.HitType = bifrost.Ptr(string(cacheType))
-	cd.CacheID = bifrost.Ptr(cacheID)
-	cd.RequestedProvider = bifrost.Ptr(string(requestedProvider))
-	cd.RequestedModel = bifrost.Ptr(requestedModel)
-	cd.CacheHitLatency = bifrost.Ptr(time.Since(state.CreatedAt).Milliseconds())
+	cacheMetadata := extraFields.CacheDebug
+	cacheMetadata.CacheHit = true
+	cacheMetadata.HitType = bifrost.Ptr(string(cacheType))
+	cacheMetadata.CacheID = bifrost.Ptr(cacheID)
+	cacheMetadata.RequestedProvider = bifrost.Ptr(string(requestedProvider))
+	cacheMetadata.RequestedModel = bifrost.Ptr(requestedModel)
+	cacheMetadata.CacheHitLatency = bifrost.Ptr(time.Since(state.CreatedAt).Milliseconds())
 	if cacheType == CacheTypeSemantic {
-		cd.ProviderUsed = bifrost.Ptr(string(plugin.config.Provider))
-		cd.ModelUsed = bifrost.Ptr(plugin.config.EmbeddingModel)
-		cd.Threshold = threshold
-		cd.Similarity = similarity
-		cd.InputTokens = inputTokens
+		cacheMetadata.ProviderUsed = bifrost.Ptr(string(plugin.config.Provider))
+		cacheMetadata.ModelUsed = bifrost.Ptr(plugin.config.EmbeddingModel)
+		cacheMetadata.Threshold = threshold
+		cacheMetadata.Similarity = similarity
+		cacheMetadata.InputTokens = inputTokens
 	} else {
-		cd.ProviderUsed = nil
-		cd.ModelUsed = nil
-		cd.Threshold = nil
-		cd.Similarity = nil
-		cd.InputTokens = nil
+		cacheMetadata.ProviderUsed = nil
+		cacheMetadata.ModelUsed = nil
+		cacheMetadata.Threshold = nil
+		cacheMetadata.Similarity = nil
+		cacheMetadata.InputTokens = nil
 	}
+}
+
+// maxEmbeddingErrorTextLen bounds how much of a failed embedding call's
+// type, code and message the category fallback reads.
+const maxEmbeddingErrorTextLen = 256
+
+// embeddingRequestError is the bounded form of a failed embedding call. It
+// keeps only the HTTP status code, Bifrost's own error type (a closed
+// vocabulary, never the provider's type or code) and a category from a fixed
+// list, so the warning it produces never repeats text the embedding provider
+// sent back (messages, params, types, codes, raw request or response).
+type embeddingRequestError struct {
+	category   string
+	statusCode int               // 0 when the error carried none
+	errorType  schemas.ErrorType // empty when no rule matched
+}
+
+// noEligibleKeysMarker is the type core stamps on a 503 when its key selector
+// filtered out every candidate key, before any provider was called.
+const noEligibleKeysMarker = "no_eligible_keys"
+
+// maxEmbeddingErrorCauseDepth bounds how many wrapped errors the cause check
+// unwraps while looking for a network error.
+const maxEmbeddingErrorCauseDepth = 8
+
+// newEmbeddingRequestError reduces a provider error to an
+// embeddingRequestError. It runs only when the embedding call fails, never on
+// a successful embedding. Its cost there: a fixed number of field reads and
+// string compares (schemas.ClassifyErrorType included); when the error wraps a
+// Go cause, two errors.Is walks of its chain and a type-assertion walk of at
+// most maxEmbeddingErrorCauseDepth links, none of which allocates; and, only
+// when no typed check decides, one strings.ToLower call per field (message,
+// type, code) on an input prefix of at most maxEmbeddingErrorTextLen bytes of
+// that field. The returned value is one heap
+// allocation, and its Error method builds the warning text with a
+// strings.Builder.
+func newEmbeddingRequestError(err *schemas.BifrostError) *embeddingRequestError {
+	out := &embeddingRequestError{category: "upstream error"}
+	if err == nil {
+		return out
+	}
+	if err.StatusCode != nil {
+		out.statusCode = *err.StatusCode
+	}
+	errorType := schemas.ClassifyErrorType(err, schemas.EmbeddingRequest)
+	category, keepType := classifyEmbeddingFailure(err, out.statusCode, errorType)
+	out.category = category
+	if keepType && errorType != schemas.ErrorTypeOther {
+		out.errorType = errorType
+	}
+	return out
+}
+
+// classifyEmbeddingFailure maps a failed embedding call to one category from
+// a fixed list, and reports whether Bifrost's error type agrees with it. Gateway
+// markers decide first (a key pool with no key for the model or no eligible
+// key, a cancelled, timed out, dropped or unconnected request), then a Go
+// cause, then the status code, and last keywords in a bounded, lowercased
+// prefix of the type, code and message. Only the category is reported, never
+// the text it was derived from. keepType is false when the category comes
+// from a key selection marker and the error type would only restate the
+// status code, which for those markers names a fault the request never
+// reached (a 503 read as provider_overloaded, a 400 as caller_invalid_request).
+func classifyEmbeddingFailure(err *schemas.BifrostError, statusCode int, errorType schemas.ErrorType) (category string, keepType bool) {
+	var errType, errCode, message string
+	var cause error
+	if err.Error != nil {
+		message = err.Error.Message
+		cause = err.Error.Error
+		if err.Error.Type != nil {
+			errType = *err.Error.Type
+		}
+		if err.Error.Code != nil {
+			errCode = *err.Error.Code
+		}
+	}
+	topType := ""
+	if err.Type != nil {
+		topType = *err.Type
+	}
+	declared := err.ExtraFields.ErrorType != ""
+	for _, marker := range [2]string{topType, errType} {
+		switch marker {
+		case noEligibleKeysMarker:
+			return "no eligible key", declared
+		case schemas.NoKeySupportsModel:
+			return "provider or key not configured", declared
+		case schemas.RequestCancelled:
+			return "request cancelled", true
+		case schemas.RequestTimedOut:
+			return "timeout", true
+		case schemas.RequestDropped:
+			return "gateway queue full", true
+		case schemas.ProviderConnectionFailed:
+			return "connection failed", true
+		}
+	}
+	switch errorType {
+	case schemas.ErrorTypeCallerModelNotAvailable:
+		return "provider or key not configured", true
+	case schemas.ErrorTypeProviderCredentialsExhausted:
+		return "authentication failed", true
+	}
+	if cause != nil {
+		if category := classifyEmbeddingFailureCause(cause); category != "" {
+			return category, true
+		}
+	}
+	switch {
+	case statusCode == 429:
+		return "rate limit", true
+	case statusCode == 401:
+		return "authentication failed", true
+	case statusCode == 403:
+		return "permission denied", true
+	case statusCode == 408 || statusCode == 504:
+		return "timeout", true
+	case statusCode == 499:
+		return "request cancelled", true
+	case statusCode == 404:
+		return "not found", true
+	case statusCode == 400 || statusCode == 413 || statusCode == 422:
+		return "bad request", true
+	case statusCode >= 500 && statusCode <= 599:
+		return "upstream unavailable", true
+	}
+	for _, text := range [3]string{message, errType, errCode} {
+		if category := classifyEmbeddingFailureText(boundedLower(text)); category != "" {
+			return category, true
+		}
+	}
+	return "upstream error", true
+}
+
+// classifyEmbeddingFailureCause maps a Go cause to a category, or returns ""
+// when it is none of a context deadline, a cancellation or a network error.
+// It does not allocate: errors.Is compares against sentinels, and the network
+// check type-asserts each of at most maxEmbeddingErrorCauseDepth links.
+func classifyEmbeddingFailureCause(cause error) string {
+	switch {
+	case errors.Is(cause, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(cause, context.Canceled):
+		return "request cancelled"
+	}
+	for depth, e := 0, cause; e != nil && depth < maxEmbeddingErrorCauseDepth; depth, e = depth+1, errors.Unwrap(e) {
+		if netErr, ok := e.(net.Error); ok {
+			if netErr.Timeout() {
+				return "timeout"
+			}
+			return "connection failed"
+		}
+	}
+	return ""
+}
+
+// classifyEmbeddingFailureText maps keywords in lowercased error text to a
+// category, or returns "" when none matches.
+func classifyEmbeddingFailureText(text string) string {
+	switch {
+	case text == "":
+		return ""
+	case containsAny(text, "no keys", "not configured", "failed to get config for provider", "config is nil for provider",
+		"unsupported provider", "request queue not found", "not found in request queues", "provider not found"):
+		return "provider or key not configured"
+	case containsAny(text, "rate limit", "rate_limit", "too many requests", "quota"):
+		return "rate limit"
+	case containsAny(text, "unauthorized", "unauthenticated", "authentication", "invalid api key", "invalid_api_key"):
+		return "authentication failed"
+	case containsAny(text, "forbidden", "permission"):
+		return "permission denied"
+	case containsAny(text, "timeout", "timed out", "deadline exceeded"):
+		return "timeout"
+	case containsAny(text, "cancelled", "canceled"):
+		return "request cancelled"
+	case containsAny(text, "connection refused", "connection reset", "no such host", "broken pipe", "unexpected eof"):
+		return "connection failed"
+	}
+	return ""
+}
+
+// boundedLower lowercases an input prefix of s of at most
+// maxEmbeddingErrorTextLen bytes, so classifying an error never reads an
+// unbounded upstream body.
+func boundedLower(s string) string {
+	if len(s) > maxEmbeddingErrorTextLen {
+		s = s[:maxEmbeddingErrorTextLen]
+	}
+	return strings.ToLower(s)
+}
+
+// containsAny reports whether s contains any of the substrings.
+func containsAny(s string, substrs ...string) bool {
+	for _, sub := range substrs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// Error renders the category followed by the status code and Bifrost's error
+// type when they are known, for example
+// "rate limit (status=429 type=provider_rate_limited)".
+func (e *embeddingRequestError) Error() string {
+	var b strings.Builder
+	b.WriteString(e.category)
+	if e.statusCode == 0 && e.errorType == "" {
+		return b.String()
+	}
+	b.WriteString(" (")
+	if e.statusCode != 0 {
+		b.WriteString("status=")
+		b.WriteString(strconv.Itoa(e.statusCode))
+		if e.errorType != "" {
+			b.WriteByte(' ')
+		}
+	}
+	if e.errorType != "" {
+		b.WriteString("type=")
+		b.WriteString(string(e.errorType))
+	}
+	b.WriteByte(')')
+	return b.String()
 }

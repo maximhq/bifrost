@@ -6,6 +6,7 @@ package telemetry
 import (
 	"log"
 	"math"
+	"slices"
 	"strings"
 
 	schemas "github.com/maximhq/bifrost/core/schemas"
@@ -62,6 +63,14 @@ func collectPrometheusKeyValues(ctx *fasthttp.RequestCtx) map[string]string {
 	return labelValues
 }
 
+// spliceLabelValues returns promLabelValues with extras inserted between the default
+// labels (the first nDefault values) and the custom labels that follow them, matching
+// metric definitions that declare default labels, then extras, then custom labels.
+// The input slice is never mutated.
+func spliceLabelValues(promLabelValues []string, nDefault int, extras ...string) []string {
+	return slices.Insert(slices.Clone(promLabelValues), nDefault, extras...)
+}
+
 // safeObserve safely records a value in a Prometheus histogram.
 // It prevents recording invalid values (negative or infinite) that could cause issues.
 func safeObserve(histogram *prometheus.HistogramVec, value float64, labels ...string) {
@@ -73,28 +82,4 @@ func safeObserve(histogram *prometheus.HistogramVec, value float64, labels ...st
 			metric.Observe(value)
 		}
 	}
-}
-
-// containsLabel checks if a string slice contains a specific label, ignoring differences
-// between underscores and hyphens. It checks for:
-// - Direct match
-// - Match after removing underscores
-// - Match after replacing hyphens with underscores
-// - Match after replacing underscores with hyphens
-func containsLabel(slice []string, label string) bool {
-	for _, s := range slice {
-		// Direct match
-		if s == label {
-			return true
-		}
-		// Match after replacing hyphens with underscores
-		if strings.ReplaceAll(s, "-", "_") == strings.ReplaceAll(label, "-", "_") {
-			return true
-		}
-		// Match after replacing underscores with hyphens
-		if strings.ReplaceAll(s, "_", "-") == strings.ReplaceAll(label, "_", "-") {
-			return true
-		}
-	}
-	return false
 }

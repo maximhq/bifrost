@@ -1,5 +1,7 @@
-- feat: routing rules and the complexity router are extracted into the dedicated `routing` plugin: governance now runs at priority 4 and routing at 5, `PublishRoutingAllowlist` and `LoadBalanceProvider` are exported on `GovernancePlugin` and `BaseGovernancePlugin` and are called from the routing plugin after rule evaluation instead of from governance's `PreRequestHook`, `runPreRequestRouting` is removed, and `ReloadRoutingRule`, `RemoveRoutingRule` and the routing rule and complexity analyzer handlers leave `GovernanceManager` and `GovernanceHandler` for `RoutingHandler` under `/api/routing/*` (with deprecated `/api/governance/*` aliases) (#6144, #6145, #6146)
-- feat: batch usage reporting: `ReportBatchUsage` applies settled batch cost, tokens and requests to every budget and rate limit on a `BatchUsageReport` exactly once per request ID via a claim/release marker with a 7-day TTL, and charges the creating user's tiers when `UserID` is present; `BumpBudgetUsage` and `BumpRateLimitUsage` are added to `GovernanceStore`; governance IDs, including VK-scoped, user-scoped and global wildcard budgets and rate limits, are collected for batch-create requests that carry no model (thanks [@SahilChoudhary22](https://github.com/SahilChoudhary22)!) (#5295, #6410, #6505)
-- feat: honor `BifrostContextKeySkipModelCheck` in `EvaluateVirtualKeyRequest` so evaluate-only requests such as `/inspect` bypass the model allowlist while budgets, rate limits and provider checks still apply (#6479)
-- feat: add a no-op `HTTPTransportPreAuthHook` for the new pre-authentication transport phase (#6375)
-- chore: upgraded core to v1.8.0 and framework to v1.6.0
+- feat: a request whose access settles on a resolved virtual key is marked so providers can limit the storage locations its caller names to the ones a key allows
+- feat: the Codex passthrough model list is filtered to the caller's allowed models
+- feat: virtual keys are read from the `xi-api-key` header for ElevenLabs clients
+- fix: updating the budget of a config.json virtual key no longer fails with `invalid reset duration format` (thanks [@High-PO](https://github.com/High-PO)!)
+- fix: a team's cached virtual keys follow its new customer
+- fix: calendar-aligned rate limits stay enforced on the last day of the period [@pratyagarwal](https://github.com/pratyagarwal)
+- chore: upgraded Go to 1.27.4, core to v1.16.0 and framework to v1.13.0
