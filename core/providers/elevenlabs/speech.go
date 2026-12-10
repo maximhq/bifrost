@@ -42,6 +42,31 @@ func ToElevenlabsSpeechRequest(bifrostReq *schemas.BifrostSpeechRequest) *Eleven
 		}
 
 		if bifrostReq.Params.ExtraParams != nil {
+			// A client that follows ElevenLabs' own schema nests these under voice_settings. Read
+			// them first so the top-level fields below still win when both are sent.
+			if nested, ok := bifrostReq.Params.ExtraParams["voice_settings"].(map[string]interface{}); ok {
+				delete(elevenlabsReq.ExtraParams, "voice_settings")
+				if stability, ok := schemas.SafeExtractFloat64Pointer(nested["stability"]); ok {
+					voiceSettings.Stability = *stability
+					hasVoiceSettings = true
+				}
+				if useSpeakerBoost, ok := schemas.SafeExtractBoolPointer(nested["use_speaker_boost"]); ok {
+					voiceSettings.UseSpeakerBoost = *useSpeakerBoost
+					hasVoiceSettings = true
+				}
+				if similarityBoost, ok := schemas.SafeExtractFloat64Pointer(nested["similarity_boost"]); ok {
+					voiceSettings.SimilarityBoost = *similarityBoost
+					hasVoiceSettings = true
+				}
+				if style, ok := schemas.SafeExtractFloat64Pointer(nested["style"]); ok {
+					voiceSettings.Style = *style
+					hasVoiceSettings = true
+				}
+				if speed, ok := schemas.SafeExtractFloat64Pointer(nested["speed"]); ok {
+					voiceSettings.Speed = *speed
+					hasVoiceSettings = true
+				}
+			}
 			if stability, ok := schemas.SafeExtractFloat64Pointer(bifrostReq.Params.ExtraParams["stability"]); ok {
 				delete(elevenlabsReq.ExtraParams, "stability")
 				voiceSettings.Stability = *stability
