@@ -69,8 +69,10 @@ Routing rules evaluate CEL expressions with these available variables:
 ```cel
 model          // Requested model (string)
 provider       // Current provider (string)
-request_type   // Request type (chat_completion, embedding, batch, image_generation, moderation, transcription, translation)
+request_type   // Request type (chat_completion, embedding, batch, image_generation, moderation, transcription, translation, websocket_responses)
 ```
+
+A Responses turn sent over WebSocket (`GET /v1/responses` upgrade, then `response.create`) has the request type `websocket_responses`. That holds for turns Bifrost relays through its HTTP bridge to a provider without native WebSocket mode as well, so a rule on `request_type == "responses_stream"` does not match WebSocket turns.
 
 #### Headers & Parameters
 ```cel
