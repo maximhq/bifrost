@@ -53,6 +53,7 @@ test-reports
 tests/e2e/api/newman-reports
 tests/e2e/api/collections/mcp-harness.json
 tests/e2e/api/collections/relay-harness.json
+tests/e2e/api/collections/bifrost-model-router-wiring.postman_collection.json
 
 # AI Agent specific
 settings.local.json
