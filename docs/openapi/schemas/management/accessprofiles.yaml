@@ -12,6 +12,7 @@ BudgetResetDuration:
     - 1M
     - 1Q
     - 1Y
+    - never
   description: Reset duration for a budget.
 
 RateLimitResetDuration:
@@ -22,6 +23,7 @@ RateLimitResetDuration:
     - 1w
     - 1M
     - 1Y
+    - never
   description: Reset duration for a rate limit.
 
 BudgetResetConfig:
