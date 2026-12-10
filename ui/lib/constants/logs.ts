@@ -544,3 +544,10 @@ export const ComplexityTierColors = {
 } as const;
 
 export type Status = (typeof Statuses)[number];
+
+/**
+ * Filter value for the team, customer, business unit, user, virtual key and project filters that
+ * matches entries with no owner on that dimension: the rows the dashboard rankings count as
+ * "Unassigned", which use this same id.
+ */
+export const UNASSIGNED_FILTER_ID = "unassigned";

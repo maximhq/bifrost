@@ -482,6 +482,7 @@
 		"hideFilters": "隐藏筛选",
 		"reset": "重置",
 		"noResults": "无结果",
+		"unassigned": "未分配",
 		"search": "搜索…",
 		"useValue": "使用<medium0>“{{value}}”</medium0>",
 		"status": "状态",
