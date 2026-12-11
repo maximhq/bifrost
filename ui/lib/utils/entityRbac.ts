@@ -1,0 +1,34 @@
+import { RbacResource } from "@enterprise/lib";
+
+// Built-in types keep the RBAC resources they always had; every custom type shares one.
+const BUILT_IN_RESOURCES: Record<string, RbacResource> = {
+	team: RbacResource.Teams,
+	customer: RbacResource.Customers,
+	business_unit: RbacResource.BusinessUnits,
+};
+
+/** The RBAC resource that gates records of an entity type. */
+export function entityRbacResource(entityType: string): RbacResource {
+	return BUILT_IN_RESOURCES[entityType] ?? RbacResource.Entities;
+}
+
+// Built-in types keep the test id prefixes their screens always had.
+const TEST_ID_PREFIXES: Record<string, string> = { team: "team", business_unit: "bu", customer: "customer" };
+
+/** The data-testid prefix for an entity type's list, sheets and rows. */
+export function entityTestIdPrefix(entityType: string): string {
+	return TEST_ID_PREFIXES[entityType] ?? `entity-${entityType}`;
+}
+
+// The logs page filters by these built-in owners; other types have no log column yet.
+const LOG_FILTER_PARAMS: Record<string, string> = { team: "team_ids", customer: "customer_ids", business_unit: "business_unit_ids" };
+
+/** The logs search param that filters to one record of a type, when logs record that type. */
+export function entityLogFilterParam(entityType: string): string | undefined {
+	return LOG_FILTER_PARAMS[entityType];
+}
+
+/** Teams and business units keep their read-only names; customers and custom types can be renamed. */
+export function entityRenameable(entityType: string): boolean {
+	return entityType !== "team" && entityType !== "business_unit";
+}

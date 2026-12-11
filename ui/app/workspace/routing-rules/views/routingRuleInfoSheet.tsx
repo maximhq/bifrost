@@ -9,7 +9,8 @@ import { baseRoutingFields } from "@/lib/config/celFieldsRouting";
 import { getOperatorLabel } from "@/lib/config/celOperatorsRouting";
 import { ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
 import { getProviderLabel } from "@/lib/constants/logs";
-import { useGetCustomerQuery, useGetTeamQuery, useGetVirtualKeyQuery } from "@/lib/store/apis/governanceApi";
+import { useGetEntityQuery } from "@/lib/store/apis/entitiesApi";
+import { useGetVirtualKeyQuery } from "@/lib/store/apis/governanceApi";
 import { RoutingFallbackWire, RoutingRule } from "@/lib/types/routingRules";
 import { getScopeLabel } from "@/lib/utils/labels";
 import { normalizeFallback, summarizeTargetsTTFT } from "@/lib/utils/routingRules";
@@ -52,23 +53,23 @@ function useScopeName(scope: string, scopeId?: string): string | undefined {
 	const hasTeamsAccess = useRbac(RbacResource.Teams, RbacOperation.View);
 	const hasCustomersAccess = useRbac(RbacResource.Customers, RbacOperation.View);
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
-	const { data: teamData } = useGetTeamQuery(scopeId as string, {
-		skip: scope !== "team" || !scopeId || !hasTeamsAccess,
-	});
-	const { data: customerData } = useGetCustomerQuery(scopeId as string, {
-		skip: scope !== "customer" || !scopeId || !hasCustomersAccess,
-	});
+	// Team and customer scopes are records of the built-in types, read through the entity API.
+	const isEntityScope = scope === "team" || scope === "customer";
+	const canReadEntity = scope === "team" ? hasTeamsAccess : hasCustomersAccess;
+	const { data: entityData } = useGetEntityQuery(
+		{ entityType: scope, entityId: scopeId as string },
+		{ skip: !isEntityScope || !scopeId || !canReadEntity },
+	);
 	const { data: vkData } = useGetVirtualKeyQuery(scopeId as string, {
 		skip: scope !== "virtual_key" || !scopeId || !hasVirtualKeysAccess,
 	});
 
 	return useMemo(() => {
 		if (!scopeId) return undefined;
-		if (scope === "team") return teamData?.team?.name;
-		if (scope === "customer") return customerData?.customer?.name;
+		if (isEntityScope) return entityData?.entity?.name;
 		if (scope === "virtual_key") return vkData?.virtual_key?.name;
 		return undefined;
-	}, [scope, scopeId, teamData, customerData, vkData]);
+	}, [scope, scopeId, isEntityScope, entityData, vkData]);
 }
 
 // ─── copy button ─────────────────────────────────────────────────────────────

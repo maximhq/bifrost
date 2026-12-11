@@ -40,66 +40,55 @@ describe("latestGraceDeadline", () => {
 });
 
 describe("assignedToLabel", () => {
-	it("returns null for an unassigned key", () => {
+	it("returns null when nothing owns the key", () => {
 		expect(assignedToLabel({})).toBeNull();
 		expect(assignedToLabel({ assigned_user: null })).toBeNull();
 	});
 
-	it("labels team and customer assignments", () => {
-		expect(assignedToLabel({ team: { name: "Platform" } })).toBe("Team: Platform");
-		expect(assignedToLabel({ customer: { name: "Acme" } })).toBe("Customer: Acme");
+	it("labels a record owner with its type name", () => {
+		const typeName = (slug: string) => ({ team: "Team", customer: "Customer" })[slug] ?? slug;
+		expect(assignedToLabel({ owner_type: "team", owner_id: "t1", owner: { type: "team", id: "t1", name: "Platform" } }, typeName)).toBe(
+			"Team: Platform",
+		);
+		expect(assignedToLabel({ owner_type: "customer", owner_id: "c1", owner: { type: "customer", id: "c1", name: "Acme" } }, typeName)).toBe(
+			"Customer: Acme",
+		);
 	});
 
-	it("labels a user assignment, falling back to the email when the name is blank", () => {
+	it("falls back to the slug and id when the owner is not named", () => {
+		expect(assignedToLabel({ owner_type: "department", owner_id: "d1" })).toBe("department: d1");
+	});
+
+	it("labels user assignments", () => {
 		expect(assignedToLabel({ assigned_user: { name: "Ada", email: "ada@acme.com" } })).toBe("User: Ada");
 		expect(assignedToLabel({ assigned_user: { name: "", email: "ada@acme.com" } })).toBe("User: ada@acme.com");
 	});
 
-	// Without the business_unit relation (OSS, or unresolved) a business unit is named by its kind.
-	// Blank is what this used to show, which reads as "assigned to nothing".
-	it("labels a business-unit assignment by its kind", () => {
-		expect(assignedToLabel({ business_unit_id: "bu-1" })).toBe("Business unit");
-	});
-
-	it("names the business unit when the payload carries it", () => {
-		expect(assignedToLabel({ business_unit_id: "bu-1", business_unit: { name: "Payments" } })).toBe("Business unit: Payments");
-		expect(csvAssignedToCell({ business_unit_id: "bu-1", business_unit: { name: "Payments" } })).toBe("Business unit: Payments");
-	});
-
-	it("prefers team, then customer, then business unit, then user", () => {
+	it("prefers a record owner over a user", () => {
 		expect(
 			assignedToLabel({
-				team: { name: "Platform" },
-				customer: { name: "Acme" },
-				business_unit_id: "bu-1",
+				owner_type: "customer",
+				owner_id: "c1",
+				owner: { type: "customer", id: "c1", name: "Acme" },
 				assigned_user: { name: "Ada", email: "ada@acme.com" },
 			}),
-		).toBe("Team: Platform");
-		expect(assignedToLabel({ customer: { name: "Acme" }, assigned_user: { name: "Ada", email: "ada@acme.com" } })).toBe("Customer: Acme");
-		expect(assignedToLabel({ business_unit_id: "bu-1", assigned_user: { name: "Ada", email: "ada@acme.com" } })).toBe("Business unit");
+		).toBe("customer: Acme");
 	});
 });
 
-// The CSV cannot show "-" and let the reader infer nothing is known, the way the table
-// cell can: a blank cell in an export reads as a fact about the key. So an assignee that
-// was never resolved has to say so, rather than borrowing the blank that means unassigned.
 describe("csvAssignedToCell", () => {
-	it("writes a blank cell only for a key that is genuinely unassigned", () => {
+	it("is blank for a resolved key with no owner", () => {
 		expect(csvAssignedToCell({ assigned_user: null })).toBe("");
 	});
 
-	it("marks an unresolved assignee instead of claiming the key is unassigned", () => {
+	it("says so when the assignee was not resolved", () => {
 		expect(csvAssignedToCell({})).toBe("Unknown (not resolved)");
 	});
 
-	it("still prefers team, customer and business unit, which are on the row either way", () => {
-		expect(csvAssignedToCell({ team: { name: "Platform" } })).toBe("Team: Platform");
-		expect(csvAssignedToCell({ customer: { name: "Acme" } })).toBe("Customer: Acme");
-		// An owner on the row is never the unresolved case, so it must not read "Unknown".
-		expect(csvAssignedToCell({ business_unit_id: "bu-1" })).toBe("Business unit");
-	});
-
-	it("labels a resolved user assignment", () => {
+	it("names a record owner, which is on the row either way", () => {
+		expect(csvAssignedToCell({ owner_type: "team", owner_id: "t1", owner: { type: "team", id: "t1", name: "Platform" } })).toBe(
+			"team: Platform",
+		);
 		expect(csvAssignedToCell({ assigned_user: { name: "Ada", email: "ada@acme.com" } })).toBe("User: Ada");
 	});
 });

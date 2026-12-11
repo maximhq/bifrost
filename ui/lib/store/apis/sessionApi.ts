@@ -89,7 +89,7 @@ export const sessionApi = baseApi.injectEndpoints({
 					clearAuthStorage();
 				}
 			},
-			invalidatesTags: ["Sessions", "Config", "Providers", "Logs", "VirtualKeys", "Teams", "Customers", "Budgets", "RateLimits"],
+			invalidatesTags: ["Sessions", "Config", "Providers", "Logs", "VirtualKeys", "Entities", "Budgets", "RateLimits"],
 		}),
 	}),
 });

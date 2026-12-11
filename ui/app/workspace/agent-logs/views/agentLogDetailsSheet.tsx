@@ -663,36 +663,40 @@ export function AgentLogDetailView({
 				displayLog.user_id,
 				undefined,
 				undefined,
+				undefined,
 			],
 			[
 				t("labels.team"),
 				t("mcpLogs.detail.teams"),
-				"/workspace/governance/teams",
-				"selected_team",
+				"/workspace/governance/entities/$slug",
+				"record",
 				displayLog.team_name,
 				displayLog.team_id,
 				displayLog.team_names,
 				displayLog.team_ids,
+				"team",
 			],
 			[
 				t("labels.customer"),
 				t("mcpLogs.detail.customers"),
-				"/workspace/governance/customers",
-				"selected_customer",
+				"/workspace/governance/entities/$slug",
+				"record",
 				displayLog.customer_name,
 				displayLog.customer_id,
 				displayLog.customer_names,
 				displayLog.customer_ids,
+				"customer",
 			],
 			[
 				t("labels.businessUnit"),
 				t("mcpLogs.detail.businessUnits"),
-				"/workspace/governance/business-units",
-				"selected_business_unit",
+				"/workspace/governance/entities/$slug",
+				"record",
 				displayLog.business_unit_name,
 				displayLog.business_unit_id,
 				displayLog.business_unit_names,
 				displayLog.business_unit_ids,
+				"business_unit",
 			],
 			[
 				t("labels.project"),
@@ -703,16 +707,17 @@ export function AgentLogDetailView({
 				displayLog.project_id,
 				undefined,
 				undefined,
+				undefined,
 			],
 		] as const
 	)
-		.map(([label, pluralLabel, route, searchKey, name, id, names, ids]) => {
+		.map(([label, pluralLabel, route, searchKey, name, id, names, ids, slug]) => {
 			const items = ids?.length
 				? ids.map((itemID, index) => ({ id: itemID, name: names?.[index] || itemID }))
 				: id
 					? [{ id, name: name || id }]
 					: [];
-			return { label, pluralLabel, route, searchKey, items };
+			return { label, pluralLabel, route, searchKey, items, slug };
 		})
 		.filter(({ items }) => items.length > 0);
 
@@ -1112,7 +1117,7 @@ export function AgentLogDetailView({
 										}
 									/>
 								)}
-								{governanceLinks.map(({ label, pluralLabel, route, searchKey, items }) => (
+								{governanceLinks.map(({ label, pluralLabel, route, searchKey, items, slug }) => (
 									<LogEntryDetailsView
 										key={label}
 										className="w-full"
@@ -1124,6 +1129,7 @@ export function AgentLogDetailView({
 														<TooltipTrigger asChild>
 															<Link
 																to={route}
+																params={{ slug: slug ?? "" }}
 																search={{ [searchKey]: item.id }}
 																className="text-sm text-blue-600 underline-offset-2 hover:underline dark:text-blue-400"
 															>

@@ -19,14 +19,14 @@ describe("withActionParam", () => {
 });
 describe("withActionParamOnPage", () => {
 	it("keeps the open view's search and paging", () => {
-		expect(withActionParamOnPage("/workspace/governance/teams", "?search=ops&offset=20", "create")).toBe(
-			"/workspace/governance/teams?search=ops&offset=20&action=create",
+		expect(withActionParamOnPage("/workspace/governance/entities/team", "?search=ops&offset=20", "create")).toBe(
+			"/workspace/governance/entities/team?search=ops&offset=20&action=create",
 		);
 	});
 
 	it("replaces an action already in the URL instead of repeating it", () => {
-		expect(withActionParamOnPage("/workspace/governance/teams", "?action=create&offset=20", "create")).toBe(
-			"/workspace/governance/teams?offset=20&action=create",
+		expect(withActionParamOnPage("/workspace/governance/entities/team", "?action=create&offset=20", "create")).toBe(
+			"/workspace/governance/entities/team?offset=20&action=create",
 		);
 	});
 

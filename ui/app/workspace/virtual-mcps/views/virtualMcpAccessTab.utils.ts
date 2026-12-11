@@ -1,39 +1,36 @@
 import type { VirtualKey } from "@/lib/types/governance";
+import { OWNER_TYPE_USER } from "@/lib/types/entities";
 
-/** The team, business unit, customer or user a virtual key belongs to, as the access tab names it. */
+/** The record or user a virtual key belongs to, as the access tab names it. type is an entity type slug or "user". */
 export interface VirtualKeyOwner {
-	kind: "team" | "business unit" | "customer" | "user";
+	type: string;
 	name: string;
 }
 
+type OwnerFields = Pick<VirtualKey, "owner_type" | "owner_id" | "owner" | "assigned_user">;
+
 /**
  * Who a virtual key belongs to, so granting it access to a Virtual MCP can say whose key it is first:
- * the team, business unit or customer that owns it, or the user it is assigned to. A key has at most
- * one; a name falls back to the id (or a user's email) when it was not loaded with the key.
+ * the record that owns it, or the user it is assigned to. A key has at most one owner; a name falls
+ * back to the id (or a user's email) when it was not loaded with the key.
  */
-export function virtualKeyOwner(
-	vk:
-		| Pick<VirtualKey, "team_id" | "team" | "business_unit_id" | "business_unit" | "customer_id" | "customer" | "assigned_user">
-		| null
-		| undefined,
-): VirtualKeyOwner | undefined {
-	if (vk?.team_id) return { kind: "team", name: vk.team?.name || vk.team_id };
-	if (vk?.business_unit_id) return { kind: "business unit", name: vk.business_unit?.name || vk.business_unit_id };
-	if (vk?.customer_id) return { kind: "customer", name: vk.customer?.name || vk.customer_id };
-	if (vk?.assigned_user) return { kind: "user", name: vk.assigned_user.name || vk.assigned_user.email || vk.assigned_user.id };
+export function virtualKeyOwner(vk: OwnerFields | null | undefined): VirtualKeyOwner | undefined {
+	if (vk?.owner_type && vk.owner_type !== OWNER_TYPE_USER) return { type: vk.owner_type, name: vk.owner?.name || vk.owner_id || "" };
+	if (vk?.assigned_user) return { type: OWNER_TYPE_USER, name: vk.assigned_user.name || vk.assigned_user.email || vk.assigned_user.id };
+	if (vk?.owner_type === OWNER_TYPE_USER) return { type: OWNER_TYPE_USER, name: vk.owner?.name || vk.owner_id || "" };
 	return undefined;
 }
 /** What picking a key for a Virtual MCP leads to: confirm whose key it is, assign it, or retry. */
 export type PickedVirtualKey = { outcome: "owned"; owner: VirtualKeyOwner } | { outcome: "unowned" } | { outcome: "lookupFailed" };
 
 /**
- * Whether a key says who it belongs to: an owning team, business unit or customer settles it, and
- * otherwise only an assignee the server resolved does - a user, or null for a key nobody holds. The
- * server omits assigned_user when its assignee lookup failed, and an omitted field is not "unassigned".
+ * Whether a key says who it belongs to: any owner settles it, and otherwise only an assignee the
+ * server resolved does - a user, or null for a key nobody holds. The server omits assigned_user when
+ * its assignee lookup failed, and an omitted field is not "unassigned".
  */
-function ownershipSettled(vk: Parameters<typeof virtualKeyOwner>[0]): boolean {
+function ownershipSettled(vk: OwnerFields | null | undefined): boolean {
 	if (!vk) return false;
-	if (vk.team_id || vk.business_unit_id || vk.customer_id) return true;
+	if (vk.owner_type) return true;
 	return vk.assigned_user !== undefined;
 }
 
@@ -43,8 +40,8 @@ function ownershipSettled(vk: Parameters<typeof virtualKeyOwner>[0]): boolean {
  * reported as such rather than read as an unowned key, since that would assign another entity's key
  * without the confirmation.
  */
-export async function resolvePickedVirtualKey(fetchKey: () => Promise<Parameters<typeof virtualKeyOwner>[0]>): Promise<PickedVirtualKey> {
-	let vk: Parameters<typeof virtualKeyOwner>[0];
+export async function resolvePickedVirtualKey(fetchKey: () => Promise<OwnerFields | null | undefined>): Promise<PickedVirtualKey> {
+	let vk: OwnerFields | null | undefined;
 	try {
 		vk = await fetchKey();
 	} catch {
