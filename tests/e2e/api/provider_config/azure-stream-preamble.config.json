@@ -5,7 +5,7 @@
         {
           "name": "local-stream-fixture",
           "value": "test-key",
-          "models": ["preamble-error", "preamble-success"],
+          "models": ["preamble-error", "preamble-success", "gpt-5.3-codex"],
           "weight": 1,
           "azure_key_config": {
             "endpoint": "http://127.0.0.1:8789"
@@ -23,7 +23,7 @@
         {
           "name": "local-stream-fixture",
           "value": "test-key",
-          "models": ["preamble-error", "preamble-success"],
+          "models": ["preamble-error", "preamble-success", "gpt-5.3-codex"],
           "weight": 1
         }
       ],
