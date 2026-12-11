@@ -93,7 +93,6 @@ func (p *LoggerPlugin) insertInitialLogEntry(
 		InputHistoryParsed:          data.InputHistory,
 		ResponsesInputHistoryParsed: data.ResponsesInputHistory,
 		ParamsParsed:                data.Params,
-		ToolsParsed:                 data.Tools,
 		SpeechInputParsed:           data.SpeechInput,
 		TranscriptionInputParsed:    data.TranscriptionInput,
 		OCRInputParsed:              data.OCRInput,

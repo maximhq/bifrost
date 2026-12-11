@@ -720,25 +720,21 @@ func retryOnNotFound(ctx context.Context, operation func() error) error {
 	return lastErr
 }
 
-// textRequestParamsAndTools returns the logged params and tools of a text completion, chat or
-// Responses request: the request's own params, plus its tools in chat shape (Responses tools are
-// converted with ToChatTool). It returns nil for every other request kind. The request for the
-// type must be set with non-nil Params, as every converter guarantees. PreLLMHook and passthrough log
-// parsing both use it, so a parsed passthrough row records the same fields as a typed request.
-func textRequestParamsAndTools(request *schemas.BifrostRequest) (interface{}, []schemas.ChatTool) {
+// textRequestParams returns the logged params of a text completion, chat or Responses request. It
+// returns nil for every other request kind. The request for the type must be set with non-nil
+// Params, as every converter guarantees. PreLLMHook and passthrough log parsing both use it, so a
+// parsed passthrough row records the same fields as a typed request. A request's tools are logged
+// once, in its params.
+func textRequestParams(request *schemas.BifrostRequest) interface{} {
 	switch request.RequestType {
 	case schemas.TextCompletionRequest, schemas.TextCompletionStreamRequest:
-		return request.TextCompletionRequest.Params, nil
+		return request.TextCompletionRequest.Params
 	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest:
-		return request.ChatRequest.Params, request.ChatRequest.Params.Tools
+		return request.ChatRequest.Params
 	case schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest:
-		var tools []schemas.ChatTool
-		for _, tool := range request.ResponsesRequest.Params.Tools {
-			tools = append(tools, *tool.ToChatTool())
-		}
-		return request.ResponsesRequest.Params, tools
+		return request.ResponsesRequest.Params
 	}
-	return nil, nil
+	return nil
 }
 
 // extractInputHistory extracts input history from request input
