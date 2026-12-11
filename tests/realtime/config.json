@@ -4,7 +4,12 @@
   "providers": {
     "gnani": {
       "keys": [
-        { "name": "gnani-realtime", "value": "env.GNANI_API_KEY", "models": ["timbre-v2.5", "timbre-v3.0"], "weight": 1 }
+        {
+          "name": "gnani-realtime",
+          "value": "env.GNANI_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
       ]
     },
     "openai": {

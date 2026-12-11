@@ -289,7 +289,7 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 			stopReader()
 			_ = p.conn.Close()
 			if writing != nil {
-				_ = <-writing // Close interrupts an in-flight write before its meter is settled.
+				<-writing //nolint:errcheck // Wait for the meter update and discard the retired connection's write error.
 				writing = nil
 			}
 			p.conn = nil
