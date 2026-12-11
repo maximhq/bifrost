@@ -625,6 +625,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_raw_request_response_mode_column"}, run: migrationAddRawRequestResponseModeColumn},
 	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
+	{IDs: []string{"add_regional_processing_uplift_columns"}, run: migrationAddRegionalProcessingUpliftColumns},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -17531,6 +17532,50 @@ func rollbackVoiceLivePricingColumns(context.Context, *gorm.DB, schemas.Logger) 
 var avatarPricingColumns = []string{
 	"output_cost_per_avatar_second",
 	"output_cost_per_custom_avatar_second",
+}
+
+// regionalProcessingUpliftColumns are the regional processing uplift multipliers, one per
+// processing region a provider bills an uplift for.
+var regionalProcessingUpliftColumns = []string{
+	"regional_processing_uplift_multiplier_us",
+	"regional_processing_uplift_multiplier_eu",
+}
+
+// migrationAddRegionalProcessingUpliftColumns adds the regional processing uplift columns. The add
+// is idempotent and existing rows read null (no uplift) until the next datasheet sync fills them.
+// Rolling back drops the columns, which loses only the synced or overridden multipliers.
+func migrationAddRegionalProcessingUpliftColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_regional_processing_uplift_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db.WithContext(ctx), migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, field := range regionalProcessingUpliftColumns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableModelPricing{}, field); err != nil {
+					return fmt.Errorf("failed to add column %s: %w", field, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, field := range regionalProcessingUpliftColumns {
+				if err := dropColumnIfExists(tx, logger, &tables.TableModelPricing{}, field); err != nil {
+					return fmt.Errorf("failed to drop column %s: %w", field, err)
+				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
 }
 
 // migrationAddAvatarPricingColumns adds the realtime avatar rate columns.

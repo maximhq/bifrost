@@ -2,6 +2,10 @@ package datasheet
 
 import (
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"math"
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
@@ -1076,7 +1080,7 @@ func TestComputeTextCost_InferenceGeoUS_AppliesMultiplier(t *testing.T) {
 	tokenCost := 500*0.00001 + 200*0.000001 + 300*0.0000125 + 100*0.00005
 	searchCost := 2 * 0.01
 
-	got := computeTextCostTotal(&p, usage, serviceTier{inferenceGeoUS: true})
+	got := computeTextCostTotal(&p, usage, serviceTier{inferenceGeo: schemas.InferenceGeoUS})
 	assert.InDelta(t, tokenCost*1.1+searchCost, got, 1e-9)
 
 	// Without US residency the multiplier is a no-op; the search fee is identical.
@@ -1089,7 +1093,7 @@ func TestComputeTextCost_InferenceGeoUS_AppliesMultiplier(t *testing.T) {
 func TestComputeTextCost_InferenceGeoUS_NoMultiplierColumn(t *testing.T) {
 	p := chatPricing(0.00001, 0.00005)
 	usage := &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 100}
-	withUS := computeTextCostTotal(&p, usage, serviceTier{inferenceGeoUS: true})
+	withUS := computeTextCostTotal(&p, usage, serviceTier{inferenceGeo: schemas.InferenceGeoUS})
 	without := computeTextCostTotal(&p, usage, serviceTier{})
 	assert.InDelta(t, without, withUS, 1e-9)
 }
@@ -1101,10 +1105,255 @@ func TestTierFromResponse_Speed(t *testing.T) {
 }
 
 func TestTierFromResponse_InferenceGeo(t *testing.T) {
-	assert.False(t, tierFromResponse(nil, nil, nil).inferenceGeoUS)
-	assert.False(t, tierFromResponse(nil, nil, bifrost.Ptr("global")).inferenceGeoUS)
-	assert.True(t, tierFromResponse(nil, nil, bifrost.Ptr("us")).inferenceGeoUS)
-	assert.True(t, tierFromResponse(nil, nil, bifrost.Ptr("US")).inferenceGeoUS)
+	assert.Empty(t, tierFromResponse(nil, nil, nil).inferenceGeo)
+	assert.Equal(t, "global", tierFromResponse(nil, nil, bifrost.Ptr("global")).inferenceGeo)
+	assert.Equal(t, schemas.InferenceGeoUS, tierFromResponse(nil, nil, bifrost.Ptr("us")).inferenceGeo)
+	assert.Equal(t, schemas.InferenceGeoUS, tierFromResponse(nil, nil, bifrost.Ptr(" US ")).inferenceGeo)
+	assert.Equal(t, schemas.InferenceGeoEU, tierFromResponse(nil, nil, bifrost.Ptr("eu")).inferenceGeo)
+}
+
+// TestComputeTextCost_RegionalProcessingUplift verifies the regional processing
+// uplift scales every token/cache cost for the region that served the request,
+// leaves the flat per-search fee alone, and applies nothing for a region the
+// row has no uplift for.
+func TestComputeTextCost_RegionalProcessingUplift(t *testing.T) {
+	p := chatPricing(0.00001, 0.00005)
+	p.CacheReadInputTokenCost = bifrost.Ptr(0.000001)
+	p.WebSearchCostPerRequest = bifrost.Ptr(0.01)
+	p.RegionalProcessingUpliftMultiplierUS = bifrost.Ptr(1.1)
+	p.RegionalProcessingUpliftMultiplierEU = bifrost.Ptr(1.2)
+
+	usage := &schemas.BifrostLLMUsage{
+		PromptTokens:        1000, // 800 non-cached + 200 read
+		CompletionTokens:    100,
+		PromptTokensDetails: &schemas.ChatPromptTokensDetails{CachedReadTokens: 200},
+		ToolUsage:           &schemas.ToolUsage{WebSearch: &schemas.WebSearchToolUsage{NumRequests: 1}},
+	}
+	tokenCost := 800*0.00001 + 200*0.000001 + 100*0.00005
+	searchCost := 0.01
+
+	cases := []struct {
+		name string
+		geo  string
+		want float64
+	}{
+		{"us", schemas.InferenceGeoUS, tokenCost*1.1 + searchCost},
+		{"eu", schemas.InferenceGeoEU, tokenCost*1.2 + searchCost},
+		{"global endpoint", "", tokenCost + searchCost},
+		{"region with no uplift", "jp", tokenCost + searchCost},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := computeTextCostTotal(&p, usage, serviceTier{inferenceGeo: tc.geo})
+			assert.InDelta(t, tc.want, got, 1e-12)
+		})
+	}
+
+	// A row with only the US uplift bills EU traffic at list price.
+	usOnly := chatPricing(0.00001, 0.00005)
+	usOnly.RegionalProcessingUpliftMultiplierUS = bifrost.Ptr(1.1)
+	plain := &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 100}
+	assert.InDelta(t, 1000*0.00001+100*0.00005, computeTextCostTotal(&usOnly, plain, serviceTier{inferenceGeo: schemas.InferenceGeoEU}), 1e-12)
+}
+
+// TestRegionalMultiplier_USPrecedence verifies a US region reads the regional
+// processing uplift first and falls back to the Anthropic inference geo column.
+func TestRegionalMultiplier_USPrecedence(t *testing.T) {
+	both := configstoreTables.TableModelPricing{
+		RegionalProcessingUpliftMultiplierUS: bifrost.Ptr(1.15),
+		InferenceGeoUSMultiplier:             bifrost.Ptr(1.1),
+	}
+	assert.InDelta(t, 1.15, *regionalMultiplier(&both, schemas.InferenceGeoUS), 1e-12)
+
+	anthropicOnly := configstoreTables.TableModelPricing{InferenceGeoUSMultiplier: bifrost.Ptr(1.1)}
+	assert.InDelta(t, 1.1, *regionalMultiplier(&anthropicOnly, schemas.InferenceGeoUS), 1e-12)
+	assert.Nil(t, regionalMultiplier(&anthropicOnly, schemas.InferenceGeoEU))
+	assert.Nil(t, regionalMultiplier(&anthropicOnly, ""))
+}
+
+// regionalUpliftStore holds one OpenAI chat row with a US and an EU regional uplift.
+func regionalUpliftStore(t *testing.T) *Store {
+	t.Helper()
+	return testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized("gpt-regional", "openai", "chat"): {
+			Model:                                "gpt-regional",
+			Provider:                             "openai",
+			Mode:                                 "chat",
+			InputCostPerToken:                    bifrost.Ptr(0.000002),
+			OutputCostPerToken:                   bifrost.Ptr(0.000008),
+			InputCostPerTokenBatches:             bifrost.Ptr(0.000001),
+			OutputCostPerTokenBatches:            bifrost.Ptr(0.000004),
+			RegionalProcessingUpliftMultiplierUS: bifrost.Ptr(1.1),
+			RegionalProcessingUpliftMultiplierEU: bifrost.Ptr(1.2),
+		},
+		makeKeyNormalized("embedding-regional", "openai", "embedding"): {
+			Model:                                "embedding-regional",
+			Provider:                             "openai",
+			Mode:                                 "embedding",
+			InputCostPerToken:                    bifrost.Ptr(0.0000001),
+			RegionalProcessingUpliftMultiplierUS: bifrost.Ptr(1.1),
+			RegionalProcessingUpliftMultiplierEU: bifrost.Ptr(1.2),
+		},
+	})
+}
+
+// TestCalculateCost_RegionalProcessingFromResponse verifies a full response priced
+// through CalculateCost bills the regional uplift of the region it reports, and the
+// default price when it reports none.
+func TestCalculateCost_RegionalProcessingFromResponse(t *testing.T) {
+	s := regionalUpliftStore(t)
+	chatResult := func(geo *string) *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+			Model:        "gpt-regional",
+			InferenceGeo: geo,
+			Usage:        &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 100, TotalTokens: 1100},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.ChatCompletionRequest,
+				RoutingInfo: schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-regional"},
+			},
+		}}
+	}
+
+	// 1000 input tokens at $0.000002 plus 100 output tokens at $0.000008 is $0.0028.
+	assert.InDelta(t, 0.0028, s.CalculateCost(chatResult(nil), nil), 1e-12)
+	assert.InDelta(t, 0.00308, s.CalculateCost(chatResult(bifrost.Ptr("us")), nil), 1e-12)
+	assert.InDelta(t, 0.00336, s.CalculateCost(chatResult(bifrost.Ptr("eu")), nil), 1e-12)
+}
+
+// TestCalculateCostForUsage_RegionalProcessing verifies usage priced on its own
+// (billed usage on a failed request, batch results) applies the uplift of the
+// region it carries.
+func TestCalculateCostForUsage_RegionalProcessing(t *testing.T) {
+	s := regionalUpliftStore(t)
+	usage := func(geo *string) *schemas.BifrostLLMUsage {
+		return &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 100, TotalTokens: 1100, InferenceGeo: geo}
+	}
+	const base = 1000*0.000002 + 100*0.000008
+	const batch = 1000*0.000001 + 100*0.000004
+
+	assert.InDelta(t, base*1.1, s.CalculateCostForUsage(usage(bifrost.Ptr("us")), schemas.OpenAI, "gpt-regional", schemas.ChatCompletionStreamRequest, nil), 1e-12)
+	assert.InDelta(t, base, s.CalculateCostForUsage(usage(nil), schemas.OpenAI, "gpt-regional", schemas.ChatCompletionStreamRequest, nil), 1e-12)
+	assert.InDelta(t, batch*1.2, s.CalculateCostForUsage(usage(bifrost.Ptr("eu")), schemas.OpenAI, "gpt-regional", schemas.BatchResultsRequest, nil), 1e-12)
+
+	details := s.CalculateBatchCostDetailsForUsage(usage(bifrost.Ptr("us")), schemas.OpenAI, "gpt-regional", schemas.ChatCompletionRequest, nil)
+	assert.True(t, details.Priced)
+	assert.InDelta(t, batch*1.1, details.Cost, 1e-12)
+
+	const embedding = 1000 * 0.0000001
+	assert.InDelta(t, embedding*1.2, s.CalculateCostForUsage(usage(bifrost.Ptr("eu")), schemas.OpenAI, "embedding-regional", schemas.EmbeddingRequest, nil), 1e-12)
+	assert.InDelta(t, embedding, s.CalculateCostForUsage(usage(nil), schemas.OpenAI, "embedding-regional", schemas.EmbeddingRequest, nil), 1e-12)
+}
+
+// TestRegionalUpliftReachesEveryUsagePricedModality pins that every modality priced from usage
+// scales by the regional processing uplift of the region it was served from, the way text does.
+// Its request types are read from the dispatch switch in computeCostFromInput, so a modality added
+// there fails here until it has a row: a compute call to check, or a reason it takes no uplift.
+func TestRegionalUpliftReachesEveryUsagePricedModality(t *testing.T) {
+	pricing := configstoreTables.TableModelPricing{
+		InputCostPerToken:                    bifrost.Ptr(0.000001),
+		OutputCostPerToken:                   bifrost.Ptr(0.000002),
+		InputCostPerTokenBatches:             bifrost.Ptr(0.0000005),
+		OutputCostPerTokenBatches:            bifrost.Ptr(0.000001),
+		InputCostPerAudioToken:               bifrost.Ptr(0.00001),
+		OutputCostPerAudioToken:              bifrost.Ptr(0.00005),
+		OutputCostPerImage:                   bifrost.Ptr(0.04),
+		OutputCostPerVideoPerSecond:          bifrost.Ptr(0.001),
+		RegionalProcessingUpliftMultiplierUS: bifrost.Ptr(1.1),
+	}
+	usage := func() *schemas.BifrostLLMUsage {
+		return &schemas.BifrostLLMUsage{PromptTokens: 2000, CompletionTokens: 500, TotalTokens: 2500}
+	}
+	text := func(tier serviceTier) *schemas.BifrostCost { return computeTextCost(&pricing, usage(), tier) }
+	image := func(tier serviceTier) *schemas.BifrostCost {
+		return computeImageCost(&pricing, &schemas.ImageUsage{OutputTokensDetails: &schemas.ImageTokenDetails{NImages: 2}}, "", "", tier)
+	}
+	video := func(tier serviceTier) *schemas.BifrostCost {
+		seconds := 30
+		return computeVideoCost(&pricing, usage(), &seconds, "", 1, tier)
+	}
+	uplifted := map[string]func(serviceTier) *schemas.BifrostCost{
+		"ChatCompletionRequest": text,
+		"TextCompletionRequest": text,
+		"ResponsesRequest":      text,
+		"RealtimeRequest":       text,
+		"CompactionRequest":     text,
+		"BatchResultsRequest": func(tier serviceTier) *schemas.BifrostCost {
+			return computeBatchTextCost(&pricing, usage(), tier)
+		},
+		"EmbeddingRequest": func(tier serviceTier) *schemas.BifrostCost { return computeEmbeddingCost(&pricing, usage(), tier) },
+		"RerankRequest":    func(tier serviceTier) *schemas.BifrostCost { return computeRerankCost(&pricing, usage(), tier) },
+		"DecisionRequest":  func(tier serviceTier) *schemas.BifrostCost { return computeDecisionCost(&pricing, usage(), tier) },
+		"SpeechRequest":    func(tier serviceTier) *schemas.BifrostCost { return computeSpeechCost(&pricing, usage(), nil, 0, tier) },
+		"TranscriptionRequest": func(tier serviceTier) *schemas.BifrostCost {
+			return computeTranscriptionCost(&pricing, usage(), nil, &schemas.TranscriptionUsageInputTokenDetails{AudioTokens: 1500, TextTokens: 500}, tier)
+		},
+		"ImageGenerationRequest": image,
+		"ImageEditRequest":       image,
+		"ImageVariationRequest":  image,
+		"VideoGenerationRequest": video,
+		"VideoRemixRequest":      video,
+		"VideoEditRequest":       video,
+	}
+	notUplifted := map[string]string{
+		"OCRRequest":             "a per-page fee, not model usage",
+		"ContainerCreateRequest": "a per-session container fee, not model usage",
+		"LiveRequest":            "a per-second billing window with no served tier; no live provider reports a processing region",
+	}
+
+	for _, requestType := range dispatchedRequestTypes(t) {
+		if reason, ok := notUplifted[requestType]; ok {
+			t.Logf("%s takes no regional uplift: %s", requestType, reason)
+			continue
+		}
+		compute, ok := uplifted[requestType]
+		if !ok {
+			t.Errorf("%s is priced by computeCostFromInput but has no row here: check it applies the regional uplift, or list why it takes none", requestType)
+			continue
+		}
+		base := compute(serviceTier{})
+		regional := compute(serviceTier{inferenceGeo: schemas.InferenceGeoUS})
+		if base == nil || base.TotalCost == 0 {
+			t.Errorf("%s: the fixture prices nothing, so the uplift is not checked", requestType)
+			continue
+		}
+		if regional == nil || math.Abs(regional.TotalCost-base.TotalCost*1.1) > 1e-12 {
+			t.Errorf("%s: regional cost %v, want %v (1.1 x %v)", requestType, regional, base.TotalCost*1.1, base.TotalCost)
+		}
+	}
+}
+
+// dispatchedRequestTypes returns the request types named by the cases of computeCostFromInput's
+// switch on requestType, read from cost.go.
+func dispatchedRequestTypes(t *testing.T) []string {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "cost.go", nil, 0)
+	require.NoError(t, err)
+	var types []string
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "computeCostFromInput" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			sw, ok := n.(*ast.SwitchStmt)
+			if !ok {
+				return true
+			}
+			if tag, ok := sw.Tag.(*ast.Ident); !ok || tag.Name != "requestType" {
+				return true
+			}
+			for _, stmt := range sw.Body.List {
+				for _, expr := range stmt.(*ast.CaseClause).List {
+					if sel, ok := expr.(*ast.SelectorExpr); ok {
+						types = append(types, sel.Sel.Name)
+					}
+				}
+			}
+			return false
+		})
+	}
+	require.NotEmpty(t, types, "no requestType switch found in computeCostFromInput")
+	return types
 }
 
 func TestComputeTextCost_With1hrCacheCreationTokens(t *testing.T) {
@@ -1658,7 +1907,7 @@ func TestComputeTextCost_Haiku55Tiered100k(t *testing.T) {
 	})
 
 	t.Run("inference_geo us stacks on above-100k rates", func(t *testing.T) {
-		got := computeTextCostTotal(&pricing, usageFor(150_000), serviceTier{inferenceGeoUS: true})
+		got := computeTextCostTotal(&pricing, usageFor(150_000), serviceTier{inferenceGeo: schemas.InferenceGeoUS})
 		assert.InDelta(t, 0.0695*1.1, got, 1e-12)
 	})
 
@@ -1724,6 +1973,29 @@ func TestEntryUnmarshal_WebSearchCostPerRequestFallsBackToSearchContext(t *testi
 	var none Entry
 	require.NoError(t, json.Unmarshal([]byte(`{"input_cost_per_token":0.001}`), &none))
 	assert.Nil(t, none.WebSearchCostPerRequest)
+}
+
+// The datasheet's regional processing uplift keys parse onto the entry and carry
+// into the stored pricing row and back.
+func TestEntryUnmarshal_RegionalProcessingUplift(t *testing.T) {
+	var entry Entry
+	require.NoError(t, json.Unmarshal([]byte(`{"input_cost_per_token":0.000002,"regional_processing_uplift_multiplier_us":1.1,"regional_processing_uplift_multiplier_eu":1.2}`), &entry))
+	require.NotNil(t, entry.RegionalProcessingUpliftMultiplierUS)
+	assert.InDelta(t, 1.1, *entry.RegionalProcessingUpliftMultiplierUS, 1e-12)
+	require.NotNil(t, entry.RegionalProcessingUpliftMultiplierEU)
+	assert.InDelta(t, 1.2, *entry.RegionalProcessingUpliftMultiplierEU, 1e-12)
+
+	row := convertEntryToTablePricing("gpt-5.4", entry)
+	require.NotNil(t, row.RegionalProcessingUpliftMultiplierUS)
+	assert.InDelta(t, 1.1, *row.RegionalProcessingUpliftMultiplierUS, 1e-12)
+	require.NotNil(t, row.RegionalProcessingUpliftMultiplierEU)
+	assert.InDelta(t, 1.2, *row.RegionalProcessingUpliftMultiplierEU, 1e-12)
+
+	back := convertTablePricingToEntry(&row)
+	require.NotNil(t, back.RegionalProcessingUpliftMultiplierUS)
+	assert.InDelta(t, 1.1, *back.RegionalProcessingUpliftMultiplierUS, 1e-12)
+	require.NotNil(t, back.RegionalProcessingUpliftMultiplierEU)
+	assert.InDelta(t, 1.2, *back.RegionalProcessingUpliftMultiplierEU, 1e-12)
 }
 
 func TestComputeTextCost_DeprecatedNumSearchQueriesNotPriced(t *testing.T) {
@@ -8409,4 +8681,25 @@ func TestCalculateCostBreakdownForUsage_ImageGenTool(t *testing.T) {
 	cost := s.CalculateCostBreakdownForUsage(usage, schemas.OpenAI, "gpt-6.1-sol", schemas.ResponsesRequest, nil)
 	require.NotNil(t, cost)
 	assert.InDelta(t, 10*2e-6+2*1e-5+100*2e-6+5000*8e-6, cost.TotalCost, 1e-12)
+}
+
+// BenchmarkComputeEmbeddingCostRegional measures the embedding cost path with no region and with
+// a regional uplift.
+func BenchmarkComputeEmbeddingCostRegional(b *testing.B) {
+	pricing := configstoreTables.TableModelPricing{
+		InputCostPerToken:                    bifrost.Ptr(0.0000001),
+		RegionalProcessingUpliftMultiplierUS: bifrost.Ptr(1.1),
+	}
+	usage := &schemas.BifrostLLMUsage{PromptTokens: 5000, TotalTokens: 5000}
+	for _, tc := range []struct {
+		name string
+		tier serviceTier
+	}{{"no region", serviceTier{}}, {"us", serviceTier{inferenceGeo: schemas.InferenceGeoUS}}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = computeEmbeddingCost(&pricing, usage, tc.tier)
+			}
+		})
+	}
 }

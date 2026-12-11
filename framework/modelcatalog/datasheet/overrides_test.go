@@ -462,6 +462,31 @@ func TestGetPricing_FirstInsertionWinsOnTie(t *testing.T) {
 	assert.Equal(t, 8.0, *pricing.InputCostPerToken)
 }
 
+// A pricing override can set the regional processing uplifts, and a patch that
+// names neither keeps the datasheet's values.
+func TestPatchPricing_RegionalProcessingUplift(t *testing.T) {
+	base := configstoreTables.TableModelPricing{
+		Model:                                "gpt-5.4",
+		Provider:                             "openai",
+		Mode:                                 "chat",
+		RegionalProcessingUpliftMultiplierUS: bifrost.Ptr(1.1),
+		RegionalProcessingUpliftMultiplierEU: bifrost.Ptr(1.1),
+	}
+
+	patched := patchPricing(base, Options{
+		RegionalProcessingUpliftMultiplierUS: bifrost.Ptr(1.15),
+		RegionalProcessingUpliftMultiplierEU: bifrost.Ptr(1.2),
+	})
+	require.NotNil(t, patched.RegionalProcessingUpliftMultiplierUS)
+	assert.Equal(t, 1.15, *patched.RegionalProcessingUpliftMultiplierUS)
+	require.NotNil(t, patched.RegionalProcessingUpliftMultiplierEU)
+	assert.Equal(t, 1.2, *patched.RegionalProcessingUpliftMultiplierEU)
+
+	untouched := patchPricing(base, Options{InputCostPerToken: bifrost.Ptr(0.000001)})
+	require.NotNil(t, untouched.RegionalProcessingUpliftMultiplierUS)
+	assert.Equal(t, 1.1, *untouched.RegionalProcessingUpliftMultiplierUS)
+}
+
 func TestPatchPricing_PartialPatchOnlyChangesSpecifiedFields(t *testing.T) {
 	baseCacheRead := 0.4
 	baseInputImage := 0.7

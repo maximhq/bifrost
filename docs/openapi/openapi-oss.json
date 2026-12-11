@@ -131202,6 +131202,16 @@
             "minimum": 0,
             "description": "Anthropic data-residency multiplier applied when usage.inference_geo == \"us\"."
           },
+          "regional_processing_uplift_multiplier_us": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Multiplier on the usage-based costs (tokens, cache, audio, image and video) of requests served from the provider's US processing region, such as an OpenAI provider whose base_url is https://us.api.openai.com. Flat fees, such as the per-request, per-search, per-page and per-session fees, are not scaled."
+          },
+          "regional_processing_uplift_multiplier_eu": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Multiplier on the usage-based costs (tokens, cache, audio, image and video) of requests served from the provider's EU processing region, such as an OpenAI provider whose base_url is https://eu.api.openai.com. Flat fees, such as the per-request, per-search, per-page and per-session fees, are not scaled."
+          },
           "cost_per_request": {
             "type": "number",
             "minimum": 0,
