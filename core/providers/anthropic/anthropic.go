@@ -194,18 +194,23 @@ func (provider *AnthropicProvider) anthropicRequestHeaders(ctx *schemas.BifrostC
 		"anthropic-version": provider.apiVersion,
 	}
 	if key.Value.GetValue() != "" && !IsClaudeCodeMaxMode(ctx) {
-		setKeyAuthHeaders(headers, key)
+		provider.setKeyAuthHeaders(headers, key)
 	}
 	return headers
 }
 
 // setKeyAuthHeaders writes a resolved key's credential into a headers map: a workload identity
 // token as an OAuth bearer with the OAuth beta, which the request helpers merge into the computed
-// anthropic-beta, otherwise the static value as x-api-key.
-func setKeyAuthHeaders(headers map[string]string, key schemas.Key) {
+// anthropic-beta, otherwise the static value as x-api-key, or as a plain bearer token when the
+// custom provider config asks for it (Anthropic-compatible hosts that reject x-api-key).
+func (provider *AnthropicProvider) setKeyAuthHeaders(headers map[string]string, key schemas.Key) {
 	if key.AnthropicKeyConfig.HasWorkloadIdentity() {
 		headers["Authorization"] = "Bearer " + key.Value.GetValue()
 		headers[AnthropicBetaHeader] = AnthropicOAuthBetaHeader
+		return
+	}
+	if provider.customProviderConfig.UsesBearerAuth() {
+		headers["Authorization"] = "Bearer " + key.Value.GetValue()
 		return
 	}
 	headers["x-api-key"] = key.Value.GetValue()
@@ -213,10 +218,14 @@ func setKeyAuthHeaders(headers map[string]string, key schemas.Key) {
 
 // setKeyAuth is setKeyAuthHeaders for a request built directly. Call it after anything that sets
 // anthropic-beta outright, since the OAuth beta is appended to whatever is there.
-func setKeyAuth(req *fasthttp.Request, key schemas.Key) {
+func (provider *AnthropicProvider) setKeyAuth(req *fasthttp.Request, key schemas.Key) {
 	if key.AnthropicKeyConfig.HasWorkloadIdentity() {
 		req.Header.Set("Authorization", "Bearer "+key.Value.GetValue())
 		appendBetaHeader(req, AnthropicOAuthBetaHeader)
+		return
+	}
+	if provider.customProviderConfig.UsesBearerAuth() {
+		req.Header.Set("Authorization", "Bearer "+key.Value.GetValue())
 		return
 	}
 	req.Header.Set("x-api-key", key.Value.GetValue())
@@ -387,7 +396,7 @@ func (provider *AnthropicProvider) listModelsByKey(ctx *schemas.BifrostContext, 
 	req.Header.SetMethod(http.MethodGet)
 	req.Header.SetContentType("application/json")
 	if key.Value.GetValue() != "" {
-		setKeyAuth(req, key)
+		provider.setKeyAuth(req, key)
 	}
 	req.Header.Set("anthropic-version", provider.apiVersion)
 
@@ -481,7 +490,7 @@ func (provider *AnthropicProvider) ModelRetrieve(ctx *schemas.BifrostContext, ke
 	req.Header.SetMethod(http.MethodGet)
 	req.Header.SetContentType("application/json")
 	if key.Value.GetValue() != "" {
-		setKeyAuth(req, key)
+		provider.setKeyAuth(req, key)
 	}
 	req.Header.Set("anthropic-version", provider.apiVersion)
 
@@ -742,7 +751,7 @@ func (provider *AnthropicProvider) ChatCompletionStream(ctx *schemas.BifrostCont
 	}
 
 	if key.Value.GetValue() != "" && !IsClaudeCodeMaxMode(ctx) {
-		setKeyAuthHeaders(headers, key)
+		provider.setKeyAuthHeaders(headers, key)
 	}
 
 	// Use shared Anthropic streaming logic
@@ -1655,7 +1664,7 @@ func (provider *AnthropicProvider) ResponsesStream(ctx *schemas.BifrostContext, 
 	}
 
 	if key.Value.GetValue() != "" && !IsClaudeCodeMaxMode(ctx) {
-		setKeyAuthHeaders(headers, key)
+		provider.setKeyAuthHeaders(headers, key)
 	}
 
 	stream, bifrostErr := HandleAnthropicResponsesStream(
@@ -2172,7 +2181,7 @@ func (provider *AnthropicProvider) BatchCreate(ctx *schemas.BifrostContext, key 
 	req.Header.SetContentType("application/json")
 
 	if key.Value.GetValue() != "" {
-		setKeyAuth(req, key)
+		provider.setKeyAuth(req, key)
 	}
 	req.Header.Set("anthropic-version", provider.apiVersion)
 
@@ -2294,7 +2303,7 @@ func (provider *AnthropicProvider) BatchList(ctx *schemas.BifrostContext, keys [
 	req.Header.SetContentType("application/json")
 
 	if key.Value.GetValue() != "" {
-		setKeyAuth(req, key)
+		provider.setKeyAuth(req, key)
 	}
 	req.Header.Set("anthropic-version", provider.apiVersion)
 
@@ -2392,7 +2401,7 @@ func (provider *AnthropicProvider) BatchRetrieve(ctx *schemas.BifrostContext, ke
 		req.Header.SetContentType("application/json")
 
 		if key.Value.GetValue() != "" {
-			setKeyAuth(req, key)
+			provider.setKeyAuth(req, key)
 		}
 		req.Header.Set("anthropic-version", provider.apiVersion)
 
@@ -2484,7 +2493,7 @@ func (provider *AnthropicProvider) BatchCancel(ctx *schemas.BifrostContext, keys
 		req.Header.SetContentType("application/json")
 
 		if key.Value.GetValue() != "" {
-			setKeyAuth(req, key)
+			provider.setKeyAuth(req, key)
 		}
 		req.Header.Set("anthropic-version", provider.apiVersion)
 
@@ -2606,7 +2615,7 @@ func (provider *AnthropicProvider) BatchResults(ctx *schemas.BifrostContext, key
 		req.Header.SetMethod(http.MethodGet)
 
 		if key.Value.GetValue() != "" {
-			setKeyAuth(req, key)
+			provider.setKeyAuth(req, key)
 		}
 		req.Header.Set("anthropic-version", provider.apiVersion)
 
@@ -2830,7 +2839,7 @@ func (provider *AnthropicProvider) FileUpload(ctx *schemas.BifrostContext, key s
 	req.Header.SetContentType(writer.FormDataContentType())
 
 	if key.Value.GetValue() != "" {
-		setKeyAuth(req, key)
+		provider.setKeyAuth(req, key)
 	}
 	req.Header.Set("anthropic-version", provider.apiVersion)
 	appendBetaHeader(req, AnthropicFilesAPIBetaHeader)
@@ -2926,7 +2935,7 @@ func (provider *AnthropicProvider) FileList(ctx *schemas.BifrostContext, keys []
 	req.Header.SetContentType("application/json")
 
 	if key.Value.GetValue() != "" {
-		setKeyAuth(req, key)
+		provider.setKeyAuth(req, key)
 	}
 	req.Header.Set("anthropic-version", provider.apiVersion)
 	appendBetaHeader(req, AnthropicFilesAPIBetaHeader)
@@ -3035,7 +3044,7 @@ func (provider *AnthropicProvider) FileRetrieve(ctx *schemas.BifrostContext, key
 		req.Header.SetContentType("application/json")
 
 		if key.Value.GetValue() != "" {
-			setKeyAuth(req, key)
+			provider.setKeyAuth(req, key)
 		}
 		req.Header.Set("anthropic-version", provider.apiVersion)
 		appendBetaHeader(req, AnthropicFilesAPIBetaHeader)
@@ -3127,7 +3136,7 @@ func (provider *AnthropicProvider) FileDelete(ctx *schemas.BifrostContext, keys 
 		req.Header.SetContentType("application/json")
 
 		if key.Value.GetValue() != "" {
-			setKeyAuth(req, key)
+			provider.setKeyAuth(req, key)
 		}
 		req.Header.Set("anthropic-version", provider.apiVersion)
 		appendBetaHeader(req, AnthropicFilesAPIBetaHeader)
@@ -3248,7 +3257,7 @@ func (provider *AnthropicProvider) FileContent(ctx *schemas.BifrostContext, keys
 		req.Header.SetMethod(http.MethodGet)
 
 		if key.Value.GetValue() != "" {
-			setKeyAuth(req, key)
+			provider.setKeyAuth(req, key)
 		}
 		req.Header.Set("anthropic-version", provider.apiVersion)
 		appendBetaHeader(req, AnthropicFilesAPIBetaHeader)
@@ -3515,7 +3524,7 @@ func (provider *AnthropicProvider) Passthrough(
 	}
 
 	if key.Value.GetValue() != "" {
-		setKeyAuth(fasthttpReq, key)
+		provider.setKeyAuth(fasthttpReq, key)
 	}
 	fasthttpReq.Header.Set("anthropic-version", provider.apiVersion)
 
@@ -3595,7 +3604,7 @@ func (provider *AnthropicProvider) PassthroughStream(
 	fasthttpReq.Header.Set("Connection", "close")
 
 	if key.Value.GetValue() != "" {
-		setKeyAuth(fasthttpReq, key)
+		provider.setKeyAuth(fasthttpReq, key)
 	}
 	fasthttpReq.Header.Set("anthropic-version", provider.apiVersion)
 

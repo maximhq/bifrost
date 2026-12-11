@@ -211,6 +211,66 @@ func TestWorkloadIdentityStaticValueWins(t *testing.T) {
 	require.NotContains(t, api[0].header.Get(AnthropicBetaHeader), AnthropicOAuthBetaHeader)
 }
 
+// An Anthropic-type custom provider with auth_scheme "bearer" sends its static key as a plain
+// Authorization bearer token on the unary, streaming and directly built request paths, with no
+// x-api-key and no OAuth beta. Without the option the same provider keeps x-api-key.
+func TestCustomProviderBearerAuthScheme(t *testing.T) {
+	newProvider := func(baseURL string, scheme schemas.CustomProviderAuthScheme) *AnthropicProvider {
+		return NewAnthropicProvider(&schemas.ProviderConfig{
+			NetworkConfig: schemas.NetworkConfig{BaseURL: baseURL, DefaultRequestTimeoutInSeconds: 30},
+			CustomProviderConfig: &schemas.CustomProviderConfig{
+				CustomProviderKey: "compatible-host",
+				BaseProviderType:  schemas.Anthropic,
+				AuthScheme:        scheme,
+			},
+		}, truncationTestLogger{})
+	}
+	key := schemas.Key{Value: *schemas.NewSecretVar("host-key")}
+
+	t.Run("bearer", func(t *testing.T) {
+		unary := newWIFUpstream(t, http.StatusOK, wifTokenOK, wifMessageResponse)
+		provider := newProvider(unary.URL, schemas.CustomProviderAuthSchemeBearer)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_, bErr := provider.ChatCompletion(ctx, key, truncationChatRequest())
+		require.Nil(t, bErr)
+		// The stub answers every path with a message body, so the retrieve's result is not
+		// meaningful here; only the headers it was sent with are.
+		ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_, _ = provider.ModelRetrieve(ctx, key, &schemas.BifrostModelRetrieveRequest{Model: "some-model"})
+
+		streaming := newWIFUpstream(t, http.StatusOK, wifTokenOK, anthropicMessageStart+anthropicTextDelta+anthropicMessageStop)
+		provider = newProvider(streaming.URL, schemas.CustomProviderAuthSchemeBearer)
+		ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		stream, bErr := provider.ChatCompletionStream(ctx, truncationPassthroughPostHook, nil, key, truncationChatRequest())
+		require.Nil(t, bErr)
+		collectTruncationChunks(t, stream)
+
+		exchanges, unaryCalls := unary.snapshot()
+		require.Empty(t, exchanges, "a static key is never exchanged")
+		_, streamCalls := streaming.snapshot()
+		require.Len(t, unaryCalls, 2)
+		require.Len(t, streamCalls, 1)
+		for _, rec := range append(unaryCalls, streamCalls...) {
+			require.Equal(t, "Bearer host-key", rec.header.Get("Authorization"), rec.path)
+			require.Empty(t, rec.header.Get("x-api-key"), rec.path)
+			require.NotContains(t, rec.header.Get(AnthropicBetaHeader), AnthropicOAuthBetaHeader, rec.path)
+		}
+	})
+
+	t.Run("default keeps x-api-key", func(t *testing.T) {
+		upstream := newWIFUpstream(t, http.StatusOK, wifTokenOK, wifMessageResponse)
+		provider := newProvider(upstream.URL, schemas.CustomProviderAuthSchemeDefault)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_, bErr := provider.ChatCompletion(ctx, key, truncationChatRequest())
+		require.Nil(t, bErr)
+
+		_, api := upstream.snapshot()
+		require.Len(t, api, 1)
+		require.Equal(t, "host-key", api[0].header.Get("x-api-key"))
+		require.Empty(t, api[0].header.Get("Authorization"))
+	})
+}
+
 func TestWorkloadIdentityExchangeRejected(t *testing.T) {
 	upstream := newWIFUpstream(t, http.StatusUnauthorized,
 		`{"type":"error","error":{"type":"authentication_error","message":"Authentication failed"},"request_id":"req_123"}`, wifMessageResponse)
@@ -1110,5 +1170,38 @@ func BenchmarkResolveKeyWorkloadIdentityInlineWarm(b *testing.B) {
 	for b.Loop() {
 		k := key
 		_ = provider.resolveKey(ctx, &k)
+	}
+}
+
+// The auth_scheme option must cost a request that does not use it nothing beyond a nil check:
+// the plain provider and a custom provider without the option build the same headers map as
+// before, and the bearer case builds a map of the same size.
+func BenchmarkAnthropicRequestHeaders(b *testing.B) {
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-ant-static")}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	custom := func(scheme schemas.CustomProviderAuthScheme) *AnthropicProvider {
+		return NewAnthropicProvider(&schemas.ProviderConfig{
+			NetworkConfig: schemas.NetworkConfig{BaseURL: "http://127.0.0.1:9", DefaultRequestTimeoutInSeconds: 30},
+			CustomProviderConfig: &schemas.CustomProviderConfig{
+				CustomProviderKey: "compatible-host",
+				BaseProviderType:  schemas.Anthropic,
+				AuthScheme:        scheme,
+			},
+		}, truncationTestLogger{})
+	}
+	for _, tc := range []struct {
+		name     string
+		provider *AnthropicProvider
+	}{
+		{"Standard", newWIFTestProvider("http://127.0.0.1:9")},
+		{"CustomDefault", custom(schemas.CustomProviderAuthSchemeDefault)},
+		{"CustomBearer", custom(schemas.CustomProviderAuthSchemeBearer)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = tc.provider.anthropicRequestHeaders(ctx, key)
+			}
+		})
 	}
 }

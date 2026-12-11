@@ -26953,6 +26953,33 @@ func TestValidateCustomProvider_BaseProviderTypes(t *testing.T) {
 	assert.Contains(t, err.Error(), "unsupported base_provider_type")
 }
 
+// TestValidateCustomProvider_AuthScheme pins the shared check config.json and the management API
+// both go through: auth_scheme is "bearer" or omitted, and only on an Anthropic base. A value
+// that loaded and was then ignored would silently send x-api-key.
+func TestValidateCustomProvider_AuthScheme(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		config  schemas.CustomProviderConfig
+		wantErr string
+	}{
+		{name: "omitted on anthropic", config: schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic}},
+		{name: "omitted on openai", config: schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}},
+		{name: "bearer on anthropic", config: schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic, AuthScheme: schemas.CustomProviderAuthSchemeBearer}},
+		{name: "unknown scheme", config: schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic, AuthScheme: "basic"}, wantErr: "auth_scheme must be"},
+		{name: "bearer on openai", config: schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, AuthScheme: schemas.CustomProviderAuthSchemeBearer}, wantErr: "base_provider_type is anthropic"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateCustomProvider(configstore.ProviderConfig{CustomProviderConfig: &tc.config}, "my-host")
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
 // TestValidateCustomProviderUpdate_ConvertsReservedName pins that a custom provider
 // whose name has since become a standard provider (one created as "cloudflare" before
 // the first-party provider shipped) can drop custom_provider_config, converting it in

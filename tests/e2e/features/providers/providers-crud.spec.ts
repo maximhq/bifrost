@@ -886,6 +886,52 @@ test.describe("Providers", () => {
       expect(saved.custom_provider_config?.allowed_requests?.chat_completion).toBe(false);
     });
 
+    test("should keep a stored auth_scheme when the API structure form is saved", async ({
+      providersPage,
+      providerSettingsPage,
+      page,
+    }) => {
+      const name = `test-auth-scheme-${Date.now()}`;
+      // Track for cleanup
+      createdProviders.push(name);
+
+      // auth_scheme has no form control, so the provider is created through the API.
+      const created = await page.request.post("/api/providers", {
+        data: {
+          provider: name,
+          custom_provider_config: { base_provider_type: "anthropic", is_key_less: true, auth_scheme: "bearer" },
+          network_config: { base_url: "https://api.anthropic.com" },
+        },
+      });
+      expect(created.ok(), await created.text()).toBe(true);
+
+      await providersPage.goto();
+      await providersPage.selectProvider(name);
+      await providerSettingsPage.selectConfigTab("api-structure");
+
+      // Any change makes the form dirty; its save replaces custom_provider_config wholesale.
+      const chatSwitch = page.getByTestId("allowed-request-switch-chat_completion");
+      await expect(chatSwitch).toHaveAttribute("data-state", "checked");
+      await chatSwitch.click();
+      await expect(chatSwitch).toHaveAttribute("data-state", "unchecked");
+
+      const updated = page.waitForResponse(
+        (response) =>
+          response.request().method() === "PUT" && response.url().endsWith(`/api/providers/${encodeURIComponent(name)}`),
+      );
+      await page.getByTestId("provider-api-structure-save-btn").click();
+      expect((await updated).ok()).toBe(true);
+
+      const response = await page.request.get(`/api/providers/${encodeURIComponent(name)}`);
+      expect(response.ok(), await response.text()).toBe(true);
+      const saved = (await response.json()) as {
+        custom_provider_config?: { auth_scheme?: string; allowed_requests?: { chat_completion?: boolean } };
+      };
+      // The save went through (the switch is stored off) and did not clear the scheme.
+      expect(saved.custom_provider_config?.allowed_requests?.chat_completion).toBe(false);
+      expect(saved.custom_provider_config?.auth_scheme).toBe("bearer");
+    });
+
     test("should show the bedrock passthrough route on a custom Bedrock provider", async ({
       providersPage,
       providerSettingsPage,

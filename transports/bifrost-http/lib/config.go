@@ -10627,6 +10627,24 @@ func ValidateCustomProvider(config configstore.ProviderConfig, provider schemas.
 		return fmt.Errorf("custom provider validation failed: Bedrock providers cannot be keyless (is_key_less=true)")
 	}
 
+	// auth_scheme mirrors the enum and the base-type condition on custom_provider_config in
+	// config.schema.json. Checked here so every caller applies one rule, though what a failure
+	// does differs by caller, as for any other check in this function:
+	//   - the management API answers 400;
+	//   - config.json loading in split mode skips the provider: processProvider returns the
+	//     error, loadProviders logs it as a warning and carries on, and LoadConfig does not fail;
+	//   - config.json loading in authoritative mode logs a warning and writes the provider
+	//     through (processAuthoritativeProvider). A provider stored that way with an unknown
+	//     scheme sends x-api-key, the base provider's default.
+	if cpc.AuthScheme != schemas.CustomProviderAuthSchemeDefault {
+		if cpc.AuthScheme != schemas.CustomProviderAuthSchemeBearer {
+			return fmt.Errorf("custom provider validation failed: auth_scheme must be \"bearer\" or omitted, got %q", cpc.AuthScheme)
+		}
+		if cpc.BaseProviderType != schemas.Anthropic {
+			return fmt.Errorf("custom provider validation failed: auth_scheme is only supported when base_provider_type is anthropic")
+		}
+	}
+
 	return nil
 }
 

@@ -740,6 +740,15 @@ CustomProviderConfig:
   properties:
     is_key_less:
       type: boolean
+    auth_scheme:
+      type: string
+      enum: [bearer]
+      description: >-
+        How the provider's static key is sent upstream. Omit to keep the base provider's
+        default header (x-api-key for anthropic). "bearer" sends it as
+        Authorization: Bearer <key>, for Anthropic-compatible hosts that do not accept
+        x-api-key. Only supported when base_provider_type is anthropic; any other value,
+        or the option on another base type, is a 400.
     does_not_send_done_marker:
       type: boolean
       description: >-

@@ -174,6 +174,35 @@ func TestValidateConfigSchema_GlobalProxyTypes(t *testing.T) {
 	}
 }
 
+// TestValidateConfigSchema_CustomProviderAuthScheme pins that the custom_provider_config
+// definition in config.schema.json accepts and refuses the same auth_scheme values as
+// ValidateCustomProvider. The schema leaves provider names it does not list unvalidated
+// (providers.additionalProperties is true), so the definition is exercised here through a
+// listed name; for a custom-named provider ValidateCustomProvider is what refuses the value.
+func TestValidateConfigSchema_CustomProviderAuthScheme(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		custom string
+		valid  bool
+	}{
+		{"omitted", `{"base_provider_type": "anthropic"}`, true},
+		{"bearer on anthropic", `{"base_provider_type": "anthropic", "auth_scheme": "bearer"}`, true},
+		{"unknown scheme", `{"base_provider_type": "anthropic", "auth_scheme": "basic"}`, false},
+		{"bearer on openai", `{"base_provider_type": "openai", "auth_scheme": "bearer"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := `{"providers": {"openai": {"keys": [{"name": "k", "value": "v", "weight": 1.0}], "custom_provider_config": ` + tc.custom + `}}}`
+			err := ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Fatalf("expected %s to pass validation: %v", tc.custom, err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatalf("expected %s to fail validation", tc.custom)
+			}
+		})
+	}
+}
+
 // TestValidateConfigSchema_RelayBodyOverrides pins that body_overrides is accepted on a relay and a
 // route with any JSON value, and that a key the relay would refuse (path syntax, an array index) is
 // refused when config.json loads.

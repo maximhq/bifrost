@@ -383,6 +383,25 @@ curl --location 'http://localhost:8080/api/providers/acme-llm/keys' \
 
 **Failures.** A rejected mint is cached and retried with a backoff: 2 s doubling to 60 s for a credential or configuration fault (any 4xx other than 429), 0.5 s doubling to 10 s for a rate limit, a 5xx or an unreachable endpoint; a `Retry-After` from the endpoint extends the window. Separately from the backoff, fallbacks are gated by the kind of failure: a 4xx other than 429 blocks them, since another provider cannot repair a bad credential, while a 429, a 5xx or an unreachable endpoint leaves the configured fallbacks available.
 
+### Auth Header for Anthropic-Compatible Hosts
+
+A custom provider built on `anthropic` sends its key as `x-api-key`, as the Anthropic API expects. Some Anthropic-compatible hosts accept only `Authorization: Bearer <key>` and answer `x-api-key` with a 401. Set `auth_scheme` to `bearer` for those:
+
+```json
+{
+  "provider": "my-anthropic-compatible-host",
+  "custom_provider_config": {
+    "base_provider_type": "anthropic",
+    "auth_scheme": "bearer"
+  },
+  "network_config": { "base_url": "https://api.example.com" }
+}
+```
+
+The key still comes from the provider's key pool, so key selection, weights and keys pinned to a virtual key work as usual. This is preferable to copying the key into `network_config.extra_headers`, which stores it a second time and sends the same key for every request.
+
+Leave `auth_scheme` out to keep `x-api-key`. Any other value, or `auth_scheme` on a base provider type other than `anthropic`, is refused with a 400. Keys that use workload identity federation are unaffected: they already go out as an OAuth bearer token.
+
 ### Streaming Termination
 
 Most OpenAI-compatible providers end a stream with a `data: [DONE]` marker, and Bifrost reads until it arrives so that a trailing usage-only chunk — which many providers send after `finish_reason` — is not lost.
