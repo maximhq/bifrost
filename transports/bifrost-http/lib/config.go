@@ -10569,7 +10569,10 @@ func autoDetectProviders(providers map[schemas.ModelProvider]configstore.Provide
 	}
 }
 
-// GetVectorStoreConfigRedacted retrieves the vector store configuration with password redacted for safe external exposure
+// GetVectorStoreConfigRedacted retrieves the vector store configuration with
+// its credentials redacted for safe external exposure. The config store holds
+// the config as its JSON text, which is parsed here. Only Weaviate configs are
+// returned; other types answer nil.
 func (c *Config) GetVectorStoreConfigRedacted(ctx context.Context) (*vectorstore.Config, error) {
 	var err error
 	var vectorStoreConfig *vectorstore.Config
@@ -10579,25 +10582,32 @@ func (c *Config) GetVectorStoreConfigRedacted(ctx context.Context) (*vectorstore
 			return nil, fmt.Errorf("failed to get vector store config: %w", err)
 		}
 	}
-	if vectorStoreConfig == nil {
+	if vectorStoreConfig == nil || vectorStoreConfig.Type != vectorstore.VectorStoreTypeWeaviate {
 		return nil, nil
 	}
-	if vectorStoreConfig.Type == vectorstore.VectorStoreTypeWeaviate {
-		weaviateConfig, ok := vectorStoreConfig.Config.(*vectorstore.WeaviateConfig)
-		if !ok {
-			return nil, fmt.Errorf("failed to cast vector store config to weaviate config")
+	var weaviateConfig vectorstore.WeaviateConfig
+	switch stored := vectorStoreConfig.Config.(type) {
+	case *string:
+		if stored == nil {
+			return nil, nil
 		}
-		// Create a copy to avoid modifying the original
-		redactedWeaviateConfig := *weaviateConfig
-		// Redact password if it exists
-		if redactedWeaviateConfig.APIKey != nil {
-			redactedWeaviateConfig.APIKey = redactedWeaviateConfig.APIKey.Redacted()
+		if err := sonic.Unmarshal([]byte(*stored), &weaviateConfig); err != nil {
+			return nil, fmt.Errorf("failed to parse weaviate config: %w", err)
 		}
-		redactedVectorStoreConfig := *vectorStoreConfig
-		redactedVectorStoreConfig.Config = &redactedWeaviateConfig
-		return &redactedVectorStoreConfig, nil
+	case *vectorstore.WeaviateConfig:
+		if stored == nil {
+			return nil, nil
+		}
+		weaviateConfig = *stored
+	case vectorstore.WeaviateConfig:
+		weaviateConfig = stored
+	default:
+		return nil, fmt.Errorf("unexpected weaviate config type %T", vectorStoreConfig.Config)
 	}
-	return nil, nil
+	redacted := weaviateConfig.Redacted()
+	redactedVectorStoreConfig := *vectorStoreConfig
+	redactedVectorStoreConfig.Config = &redacted
+	return &redactedVectorStoreConfig, nil
 }
 
 // ValidateCustomProvider validates the custom provider configuration

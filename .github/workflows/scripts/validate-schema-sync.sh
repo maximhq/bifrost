@@ -50,6 +50,7 @@ if [ ! -f "$REPO_ROOT/go.work" ]; then
 else
   echo "🔍 Go workspace already exists at $REPO_ROOT/go.work, skipping initialization"
 fi
+(cd "$REPO_ROOT" && ./.github/workflows/scripts/bridge-weaviate-workspace.sh)
 
 echo "🔍 Validating Go ↔ config.schema.json sync (recursive, AST-based)"
 echo "=================================================================="

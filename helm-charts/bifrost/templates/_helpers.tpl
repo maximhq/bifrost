@@ -251,7 +251,7 @@ env.BIFROST_PGVECTOR_PASSWORD
 {{- if .Values.vectorStore.weaviate.external.enabled }}
 {{- .Values.vectorStore.weaviate.external.host }}
 {{- else }}
-{{- printf "%s-weaviate" (include "bifrost.fullname" .) }}
+{{- printf "%s-weaviate:8080" (include "bifrost.fullname" .) }}
 {{- end }}
 {{- end }}
 
@@ -264,7 +264,7 @@ http
 {{- end -}}
 
 {{- define "bifrost.weaviate.apiKey" -}}
-{{- if .Values.vectorStore.weaviate.external.enabled -}}
+{{- if and .Values.vectorStore.weaviate.external.enabled (not .Values.vectorStore.weaviate.external.auth) -}}
 {{- if .Values.vectorStore.weaviate.external.existingSecret -}}
 env.BIFROST_WEAVIATE_API_KEY
 {{- else -}}
@@ -1504,12 +1504,19 @@ false
 {{- $vectorStore := dict "enabled" true "type" .Values.vectorStore.type }}
 {{- if eq .Values.vectorStore.type "weaviate" }}
 {{- $weaviateConfig := dict "scheme" (include "bifrost.weaviate.scheme" .) "host" (include "bifrost.weaviate.host" .) }}
+{{- $weaviateCloud := and .Values.vectorStore.weaviate.external.enabled .Values.vectorStore.weaviate.external.cloud }}
+{{- if $weaviateCloud }}
+{{- if or .Values.vectorStore.weaviate.external.grpcHost (hasKey .Values.vectorStore.weaviate.external "grpcSecured") }}
+{{- fail "vectorStore.weaviate.external.cloud derives the gRPC endpoint from the host: unset grpcHost and grpcSecured" }}
+{{- end }}
+{{- $weaviateConfig = dict "cloud" true "host" (include "bifrost.weaviate.host" .) }}
+{{- end }}
 {{- if .Values.vectorStore.weaviate.external.enabled }}
 {{- $weaviateApiKey := include "bifrost.weaviate.apiKey" . }}
 {{- if $weaviateApiKey }}
 {{- $_ := set $weaviateConfig "api_key" $weaviateApiKey }}
 {{- end }}
-{{- if or .Values.vectorStore.weaviate.external.grpcHost (hasKey .Values.vectorStore.weaviate.external "grpcSecured") }}
+{{- if and (not $weaviateCloud) (or .Values.vectorStore.weaviate.external.grpcHost (hasKey .Values.vectorStore.weaviate.external "grpcSecured")) }}
 {{- $grpcConfig := dict }}
 {{- if .Values.vectorStore.weaviate.external.grpcHost }}
 {{- $_ := set $grpcConfig "host" .Values.vectorStore.weaviate.external.grpcHost }}
@@ -1524,6 +1531,50 @@ false
 {{- end }}
 {{- if .Values.vectorStore.weaviate.external.className }}
 {{- $_ := set $weaviateConfig "class_name" .Values.vectorStore.weaviate.external.className }}
+{{- end }}
+{{- with .Values.vectorStore.weaviate.external.auth }}
+{{- $auth := dict }}
+{{- $authSecret := .existingSecret }}
+{{- range $field, $env := dict "bearerToken" "BIFROST_WEAVIATE_BEARER_TOKEN" "clientSecret" "BIFROST_WEAVIATE_CLIENT_SECRET" "password" "BIFROST_WEAVIATE_PASSWORD" }}
+{{- $key := snakecase $field }}
+{{- if and $authSecret (get $.Values.vectorStore.weaviate.external.auth (printf "%sKey" $field)) }}
+{{- $_ := set $auth $key (printf "env.%s" $env) }}
+{{- else if get $.Values.vectorStore.weaviate.external.auth $field }}
+{{- $_ := set $auth $key (get $.Values.vectorStore.weaviate.external.auth $field) }}
+{{- end }}
+{{- end }}
+{{- if .username }}
+{{- $_ := set $auth "username" .username }}
+{{- end }}
+{{- if .scopes }}
+{{- $_ := set $auth "scopes" .scopes }}
+{{- end }}
+{{- if not (or (hasKey $auth "bearer_token") (hasKey $auth "client_secret") (and (hasKey $auth "username") (hasKey $auth "password"))) }}
+{{- fail "vectorStore.weaviate.external.auth sets no credential: set bearerToken, clientSecret, or username with password (as values, or as bearerTokenKey, clientSecretKey or passwordKey of auth.existingSecret), or remove auth" }}
+{{- end }}
+{{- $_ := set $weaviateConfig "auth" $auth }}
+{{- end }}
+{{- end }}
+{{- with .Values.vectorStore.weaviate.vectorIndex }}
+{{- $index := dict }}
+{{- range $field, $key := dict "type" "type" "ef" "ef" "efConstruction" "ef_construction" "maxConnections" "max_connections" "vectorCacheMaxObjects" "vector_cache_max_objects" }}
+{{- if hasKey $.Values.vectorStore.weaviate.vectorIndex $field }}
+{{- $_ := set $index $key (get $.Values.vectorStore.weaviate.vectorIndex $field) }}
+{{- end }}
+{{- end }}
+{{- if $index }}
+{{- $_ := set $weaviateConfig "vector_index" $index }}
+{{- end }}
+{{- end }}
+{{- with .Values.vectorStore.weaviate.compression }}
+{{- if .type }}
+{{- $compression := dict }}
+{{- range $field, $key := dict "type" "type" "bits" "bits" "rescoreLimit" "rescore_limit" "trainingLimit" "training_limit" "segments" "segments" "centroids" "centroids" }}
+{{- if hasKey $.Values.vectorStore.weaviate.compression $field }}
+{{- $_ := set $compression $key (get $.Values.vectorStore.weaviate.compression $field) }}
+{{- end }}
+{{- end }}
+{{- $_ := set $weaviateConfig "compression" $compression }}
 {{- end }}
 {{- end }}
 {{- $_ := set $vectorStore "config" $weaviateConfig }}
@@ -2930,11 +2981,14 @@ Call this template at the beginning of deployment/stateful templates
 {{/* Validate external Weaviate when vector store type is weaviate */}}
 {{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "weaviate") }}
 {{- if .Values.vectorStore.weaviate.external.enabled }}
-{{- if not .Values.vectorStore.weaviate.external.scheme }}
-{{- fail "ERROR: vectorStore.weaviate.external.scheme is required when using external Weaviate. Values: http or https" }}
+{{- if and (not .Values.vectorStore.weaviate.external.cloud) (not .Values.vectorStore.weaviate.external.scheme) }}
+{{- fail "ERROR: vectorStore.weaviate.external.scheme is required when using external Weaviate without cloud. Values: http or https" }}
 {{- end }}
 {{- if not .Values.vectorStore.weaviate.external.host }}
 {{- fail "ERROR: vectorStore.weaviate.external.host is required when using external Weaviate." }}
+{{- end }}
+{{- if and .Values.vectorStore.weaviate.external.auth (or .Values.vectorStore.weaviate.external.apiKey .Values.vectorStore.weaviate.external.existingSecret) }}
+{{- fail "ERROR: vectorStore.weaviate.external.auth cannot be combined with apiKey or existingSecret; put the auth secrets in vectorStore.weaviate.external.auth.existingSecret." }}
 {{- end }}
 {{- end }}
 {{- end }}

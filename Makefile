@@ -1951,6 +1951,7 @@ setup-workspace: ## Set up Go workspace with all local modules for development
 	done
 	@$(ECHO) "$(YELLOW)Syncing workspace...$(NC)"
 	@go work sync
+	@./.github/workflows/scripts/bridge-weaviate-workspace.sh
 	@$(ECHO) "$(GREEN)✓ Go workspace ready with all local modules$(NC)"
 	@$(ECHO) ""
 	@$(ECHO) "$(CYAN)Local modules in workspace:$(NC)"

@@ -6,6 +6,7 @@ export GOTOOLCHAIN=auto
 # If go.work exists, skip
 if [ -f "go.work" ]; then
   echo "🔍 Go workspace already exists, skipping initialization"
+  ./.github/workflows/scripts/bridge-weaviate-workspace.sh
   return
 fi
 
@@ -33,4 +34,5 @@ for plugin_dir in ./plugins/*/; do
     go work use "$plugin_dir"
   fi
 done
+./.github/workflows/scripts/bridge-weaviate-workspace.sh
 echo "✅ Go workspace initialized"

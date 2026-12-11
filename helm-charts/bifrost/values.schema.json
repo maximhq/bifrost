@@ -7132,13 +7132,17 @@
                 "enabled": {
                   "type": "boolean"
                 },
+                "cloud": {
+                  "type": "boolean",
+                  "description": "Weaviate Cloud cluster: host is its REST endpoint and apiKey (or existingSecret, or auth) its credentials; scheme and gRPC settings are derived"
+                },
                 "scheme": {
                   "type": "string",
                   "enum": ["http", "https"]
                 },
                 "host": {
                   "type": "string",
-                  "description": "Weaviate server host (host:port)"
+                  "description": "Weaviate server host (host:port), or with cloud the cluster's REST endpoint"
                 },
                 "apiKey": {
                   "type": "string",
@@ -7166,18 +7170,135 @@
                 },
                 "apiKeyKey": {
                   "type": "string"
+                },
+                "auth": {
+                  "type": "object",
+                  "description": "Token authentication instead of an API key: bearerToken; username and password (with optional clientSecret); or clientSecret alone",
+                  "properties": {
+                    "bearerToken": { "type": "string", "description": "Static access token" },
+                    "clientSecret": { "type": "string", "description": "OIDC client secret" },
+                    "username": { "type": "string", "description": "OIDC username, used with password" },
+                    "password": { "type": "string", "description": "OIDC password, used with username" },
+                    "scopes": { "type": "array", "items": { "type": "string" }, "description": "OIDC scopes to request" },
+                    "existingSecret": { "type": "string", "description": "Kubernetes secret holding the auth secrets" },
+                    "bearerTokenKey": { "type": "string", "description": "Key in existingSecret holding the bearer token" },
+                    "clientSecretKey": { "type": "string", "description": "Key in existingSecret holding the client secret" },
+                    "passwordKey": { "type": "string", "description": "Key in existingSecret holding the password" }
+                  },
+                  "additionalProperties": false,
+                  "allOf": [
+                    {
+                      "if": { "minProperties": 1 },
+                      "then": {
+                        "anyOf": [
+                          { "$ref": "#/$defs/weaviateAuthBearerToken" },
+                          { "$ref": "#/$defs/weaviateAuthClientSecret" },
+                          { "allOf": [{ "$ref": "#/$defs/weaviateAuthUsername" }, { "$ref": "#/$defs/weaviateAuthPassword" }] }
+                        ]
+                      }
+                    },
+                    {
+                      "if": { "$ref": "#/$defs/weaviateAuthBearerToken" },
+                      "then": {
+                        "not": {
+                          "anyOf": [
+                            { "$ref": "#/$defs/weaviateAuthClientSecret" },
+                            { "$ref": "#/$defs/weaviateAuthUsername" },
+                            { "$ref": "#/$defs/weaviateAuthPassword" }
+                          ]
+                        }
+                      }
+                    },
+                    { "if": { "$ref": "#/$defs/weaviateAuthUsername" }, "then": { "$ref": "#/$defs/weaviateAuthPassword" } },
+                    { "if": { "$ref": "#/$defs/weaviateAuthPassword" }, "then": { "$ref": "#/$defs/weaviateAuthUsername" } }
+                  ]
                 }
               },
-              "if": {
-                "properties": {
-                  "enabled": {
-                    "const": true
+              "allOf": [
+                {
+                  "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+                  "then": { "required": ["host"] }
+                },
+                {
+                  "if": {
+                    "properties": { "enabled": { "const": true }, "cloud": { "not": { "const": true } } },
+                    "required": ["enabled"]
+                  },
+                  "then": { "required": ["scheme"] }
+                },
+                {
+                  "if": {
+                    "properties": { "enabled": { "const": true }, "cloud": { "const": true } },
+                    "required": ["enabled", "cloud"]
+                  },
+                  "then": {
+                    "anyOf": [
+                      { "required": ["apiKey"], "properties": { "apiKey": { "pattern": "\\S" } } },
+                      { "required": ["existingSecret"], "properties": { "existingSecret": { "pattern": "\\S" } } },
+                      { "required": ["auth"], "properties": { "auth": { "minProperties": 1 } } }
+                    ]
+                  }
+                },
+                {
+                  "if": { "required": ["auth"], "properties": { "auth": { "minProperties": 1 } } },
+                  "then": {
+                    "properties": {
+                      "apiKey": { "not": { "pattern": "\\S" } },
+                      "existingSecret": { "not": { "pattern": "\\S" } }
+                    }
                   }
                 }
+              ]
+            },
+            "vectorIndex": {
+              "type": "object",
+              "description": "Vector index for collections Bifrost creates; existing collections keep theirs",
+              "properties": {
+                "type": { "type": "string", "enum": ["hnsw", "flat"] },
+                "ef": { "type": "integer", "minimum": -1 },
+                "efConstruction": { "type": "integer", "minimum": 0 },
+                "maxConnections": { "type": "integer", "minimum": 0 },
+                "vectorCacheMaxObjects": { "type": "integer", "minimum": 0 }
               },
-              "then": {
-                "required": ["scheme", "host"]
-              }
+              "additionalProperties": false,
+              "if": { "properties": { "type": { "const": "flat" } }, "required": ["type"] },
+              "then": { "not": { "anyOf": [{ "required": ["ef"] }, { "required": ["efConstruction"] }, { "required": ["maxConnections"] }] } }
+            },
+            "compression": {
+              "type": "object",
+              "description": "Vector compression for collections Bifrost creates; without it the server default applies",
+              "properties": {
+                "type": { "type": "string", "enum": ["none", "rq", "pq", "bq", "sq"] },
+                "bits": { "type": "integer", "minimum": 0 },
+                "rescoreLimit": { "type": "integer", "minimum": 0 },
+                "trainingLimit": { "type": "integer", "minimum": 0 },
+                "segments": { "type": "integer", "minimum": 0 },
+                "centroids": { "type": "integer", "minimum": 0 }
+              },
+              "required": ["type"],
+              "additionalProperties": false,
+              "allOf": [
+                {
+                  "if": { "properties": { "type": { "const": "none" } } },
+                  "then": { "not": { "anyOf": [{ "required": ["bits"] }, { "required": ["rescoreLimit"] }, { "required": ["trainingLimit"] }, { "required": ["segments"] }, { "required": ["centroids"] }] } }
+                },
+                {
+                  "if": { "properties": { "type": { "const": "rq" } } },
+                  "then": { "not": { "anyOf": [{ "required": ["trainingLimit"] }, { "required": ["segments"] }, { "required": ["centroids"] }] } }
+                },
+                {
+                  "if": { "properties": { "type": { "const": "bq" } } },
+                  "then": { "not": { "anyOf": [{ "required": ["bits"] }, { "required": ["trainingLimit"] }, { "required": ["segments"] }, { "required": ["centroids"] }] } }
+                },
+                {
+                  "if": { "properties": { "type": { "const": "sq" } } },
+                  "then": { "not": { "anyOf": [{ "required": ["bits"] }, { "required": ["segments"] }, { "required": ["centroids"] }] } }
+                },
+                {
+                  "if": { "properties": { "type": { "const": "pq" } } },
+                  "then": { "not": { "anyOf": [{ "required": ["bits"] }, { "required": ["rescoreLimit"] }] } }
+                }
+              ]
             },
             "replicas": {
               "type": "integer",
@@ -7206,6 +7327,16 @@
             "affinity": {
               "type": "object",
               "description": "Affinity rules for the Weaviate pod assignment"
+            }
+          },
+          "if": {
+            "properties": { "compression": { "properties": { "type": { "enum": ["pq", "sq"] } }, "required": ["type"] } },
+            "required": ["compression"]
+          },
+          "then": {
+            "not": {
+              "properties": { "vectorIndex": { "properties": { "type": { "const": "flat" } }, "required": ["type"] } },
+              "required": ["vectorIndex"]
             }
           }
         },
@@ -7674,6 +7805,32 @@
     }
   },
   "$defs": {
+    "weaviateAuthBearerToken": {
+      "description": "A Weaviate auth block that sets a bearer token, as a value or as a key of its existingSecret.",
+      "anyOf": [
+        { "required": ["bearerToken"], "properties": { "bearerToken": { "pattern": "\\S" } } },
+        { "required": ["existingSecret", "bearerTokenKey"], "properties": { "existingSecret": { "pattern": "\\S" }, "bearerTokenKey": { "pattern": "\\S" } } }
+      ]
+    },
+    "weaviateAuthClientSecret": {
+      "description": "A Weaviate auth block that sets an OIDC client secret, as a value or as a key of its existingSecret.",
+      "anyOf": [
+        { "required": ["clientSecret"], "properties": { "clientSecret": { "pattern": "\\S" } } },
+        { "required": ["existingSecret", "clientSecretKey"], "properties": { "existingSecret": { "pattern": "\\S" }, "clientSecretKey": { "pattern": "\\S" } } }
+      ]
+    },
+    "weaviateAuthPassword": {
+      "description": "A Weaviate auth block that sets an OIDC password, as a value or as a key of its existingSecret.",
+      "anyOf": [
+        { "required": ["password"], "properties": { "password": { "pattern": "\\S" } } },
+        { "required": ["existingSecret", "passwordKey"], "properties": { "existingSecret": { "pattern": "\\S" }, "passwordKey": { "pattern": "\\S" } } }
+      ]
+    },
+    "weaviateAuthUsername": {
+      "description": "A Weaviate auth block that sets an OIDC username.",
+      "required": ["username"],
+      "properties": { "username": { "pattern": "\\S" } }
+    },
     "modelRouter": {
       "type": "object",
       "description": "One model router: an id, a name and a description beside the settings of governance.complexityAnalyzerConfig, whose definitions these properties reuse; the model each tier gets; and the routing that decides which requests it takes.",

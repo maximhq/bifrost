@@ -97,6 +97,31 @@ print('FOUND')
 
 # Assert a JSON path equals a specific value
 # Usage: assert_field_value "test name" ".path.to.field" "expected_value"
+# Assert a JSON path is absent from config.json
+# Usage: assert_field_missing "test name" ".path.to.field"
+assert_field_missing() {
+  local test_name=$1
+  local jq_path=$2
+  local result
+  result=$(python3 -c "
+import json, sys
+obj = json.load(open('$TMPDIR/config.json'))
+for p in '$jq_path'.strip('.').split('.'):
+    if isinstance(obj, dict) and p in obj:
+        obj = obj[p]
+    else:
+        print('MISSING')
+        sys.exit(0)
+print(json.dumps(obj))
+" 2>/dev/null)
+  if [ "$result" = "MISSING" ]; then
+    report_result "$test_name" 0
+  else
+    report_result "$test_name" 1
+    echo -e "${YELLOW}    Expected '$jq_path' to be absent, got: $result${NC}"
+  fi
+}
+
 assert_field_value() {
   local test_name=$1
   local jq_path=$2
@@ -1292,6 +1317,203 @@ assert_field_value 'weaviate config.grpc_config.host' '.vector_store.config.grpc
 assert_field_value 'weaviate config.grpc_config.secured' '.vector_store.config.grpc_config.secured' 'true'
 assert_field_value 'weaviate config.timeout' '.vector_store.config.timeout' '"10s"'
 assert_field_value 'weaviate config.class_name' '.vector_store.config.class_name' '"BifrostCache"'
+
+# Weaviate Cloud: the cluster URL and an API key from an existing secret
+cat > "$TMPDIR/values-vs-weaviate-cloud.yaml" << 'VALS'
+image:
+  tag: v1.0.0
+vectorStore:
+  enabled: true
+  type: weaviate
+  weaviate:
+    external:
+      enabled: true
+      cloud: true
+      host: "https://abc.c0.europe-west3.gcp.weaviate.cloud"
+      existingSecret: "weaviate-cloud"
+      apiKeyKey: "api-key"
+VALS
+
+render_config "$TMPDIR/values-vs-weaviate-cloud.yaml"
+assert_field_value 'weaviate cloud flag' '.vector_store.config.cloud' 'true'
+assert_field_value 'weaviate cloud host' '.vector_store.config.host' '"https://abc.c0.europe-west3.gcp.weaviate.cloud"'
+assert_field_value 'weaviate cloud api_key from secret' '.vector_store.config.api_key' '"env.BIFROST_WEAVIATE_API_KEY"'
+assert_field_missing 'weaviate cloud has no scheme' '.vector_store.config.scheme'
+assert_field_missing 'weaviate cloud has no grpc_config' '.vector_store.config.grpc_config'
+
+# Weaviate token auth from an existing secret, index and compression settings
+cat > "$TMPDIR/values-vs-weaviate-auth.yaml" << 'VALS'
+image:
+  tag: v1.0.0
+vectorStore:
+  enabled: true
+  type: weaviate
+  weaviate:
+    external:
+      enabled: true
+      scheme: https
+      host: "abc.weaviate.cloud"
+      auth:
+        username: "alice"
+        scopes: ["openid", "offline_access"]
+        existingSecret: "weaviate-auth"
+        passwordKey: "password"
+        clientSecretKey: "client-secret"
+    vectorIndex:
+      type: hnsw
+      ef: -1
+      efConstruction: 128
+      maxConnections: 32
+      vectorCacheMaxObjects: 100000
+    compression:
+      type: rq
+      bits: 8
+      rescoreLimit: 20
+VALS
+
+render_config "$TMPDIR/values-vs-weaviate-auth.yaml"
+assert_field_value 'weaviate auth.username' '.vector_store.config.auth.username' '"alice"'
+assert_field_value 'weaviate auth.password from secret' '.vector_store.config.auth.password' '"env.BIFROST_WEAVIATE_PASSWORD"'
+assert_field_value 'weaviate auth.client_secret from secret' '.vector_store.config.auth.client_secret' '"env.BIFROST_WEAVIATE_CLIENT_SECRET"'
+assert_field_missing 'weaviate auth.bearer_token unset' '.vector_store.config.auth.bearer_token'
+assert_field_value 'weaviate auth.scopes.[1]' '.vector_store.config.auth.scopes.[1]' '"offline_access"'
+assert_field_missing 'weaviate no api_key with auth' '.vector_store.config.api_key'
+assert_field_missing 'weaviate no grpc_config by default' '.vector_store.config.grpc_config'
+assert_field_value 'weaviate vector_index.type' '.vector_store.config.vector_index.type' '"hnsw"'
+assert_field_value 'weaviate vector_index.ef' '.vector_store.config.vector_index.ef' '-1'
+assert_field_value 'weaviate vector_index.ef_construction' '.vector_store.config.vector_index.ef_construction' '128'
+assert_field_value 'weaviate vector_index.max_connections' '.vector_store.config.vector_index.max_connections' '32'
+assert_field_value 'weaviate vector_index.vector_cache_max_objects' '.vector_store.config.vector_index.vector_cache_max_objects' '100000'
+assert_field_value 'weaviate compression.type' '.vector_store.config.compression.type' '"rq"'
+assert_field_value 'weaviate compression.bits' '.vector_store.config.compression.bits' '8'
+assert_field_value 'weaviate compression.rescore_limit' '.vector_store.config.compression.rescore_limit' '20'
+for env_name in BIFROST_WEAVIATE_PASSWORD BIFROST_WEAVIATE_CLIENT_SECRET; do
+  if grep -q "name: $env_name" "$TMPDIR/rendered.yaml"; then
+    report_result "weaviate auth env $env_name" 0
+  else
+    report_result "weaviate auth env $env_name" 1
+  fi
+done
+if grep -q "name: BIFROST_WEAVIATE_BEARER_TOKEN" "$TMPDIR/rendered.yaml"; then
+  report_result "weaviate auth env BIFROST_WEAVIATE_BEARER_TOKEN absent" 1
+else
+  report_result "weaviate auth env BIFROST_WEAVIATE_BEARER_TOKEN absent" 0
+fi
+
+# The chart's own Weaviate is reached on its service port
+cat > "$TMPDIR/values-vs-weaviate-bundled.yaml" << 'VALS'
+image:
+  tag: v1.0.0
+vectorStore:
+  enabled: true
+  type: weaviate
+  weaviate:
+    enabled: true
+VALS
+
+render_config "$TMPDIR/values-vs-weaviate-bundled.yaml"
+assert_field_value 'weaviate bundled host has service port' '.vector_store.config.host' '"bifrost-weaviate:8080"'
+assert_field_value 'weaviate bundled scheme' '.vector_store.config.scheme' '"http"'
+
+# The values schema accepts and refuses the Weaviate settings Bifrost accepts and refuses at
+# startup (config.schema.json's weaviate_config rules): one credential form, username with
+# password, HNSW parameters and pq/sq on an hnsw index only, and each compression type's own
+# parameters. An auth block that would render no credential is refused, not dropped.
+weaviate_render() {
+  # Word splitting of $1 is intended: it is a list of --set flags.
+  # shellcheck disable=SC2086
+  helm template bifrost "$CHART_DIR" --set image.tag=v1.0.0 \
+    --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+    --set vectorStore.weaviate.external.enabled=true \
+    --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+    $1 > "$TMPDIR/weaviate-case.yaml" 2> "$TMPDIR/weaviate-case.err"
+}
+weaviate_accepted() {
+  if weaviate_render "$2"; then
+    report_result "weaviate values accepted: $1" 0
+  else
+    report_result "weaviate values accepted: $1" 1
+    head -5 "$TMPDIR/weaviate-case.err" | sed 's/^/      /'
+  fi
+}
+weaviate_rejected() {
+  if weaviate_render "$2"; then
+    report_result "weaviate values rejected: $1" 1
+    echo -e "${YELLOW}    render succeeded; expected the values schema to refuse it${NC}"
+  elif grep -q "/vectorStore/weaviate" "$TMPDIR/weaviate-case.err"; then
+    report_result "weaviate values rejected: $1" 0
+  else
+    report_result "weaviate values rejected: $1" 1
+    head -5 "$TMPDIR/weaviate-case.err" | sed 's/^/      /'
+  fi
+}
+WV_AUTH="vectorStore.weaviate.external.auth"
+WV_EXT="vectorStore.weaviate.external"
+WV_INDEX="vectorStore.weaviate.vectorIndex"
+WV_COMP="vectorStore.weaviate.compression"
+
+weaviate_accepted 'no auth (anonymous)' ""
+weaviate_accepted 'api key' "--set $WV_EXT.apiKey=k"
+weaviate_accepted 'bearer token' "--set $WV_AUTH.bearerToken=t"
+weaviate_accepted 'bearer token from a secret' "--set $WV_AUTH.existingSecret=s --set $WV_AUTH.bearerTokenKey=token"
+weaviate_accepted 'username and password' "--set $WV_AUTH.username=u --set $WV_AUTH.password=p"
+weaviate_accepted 'username, password and client secret from a secret' "--set $WV_AUTH.username=u --set $WV_AUTH.existingSecret=s --set $WV_AUTH.passwordKey=password --set $WV_AUTH.clientSecretKey=client-secret"
+weaviate_accepted 'client secret' "--set $WV_AUTH.clientSecret=s"
+weaviate_accepted 'cloud with an api key' "--set $WV_EXT.cloud=true --set $WV_EXT.apiKey=k"
+weaviate_accepted 'cloud with a client secret from a secret' "--set $WV_EXT.cloud=true --set $WV_AUTH.existingSecret=s --set $WV_AUTH.clientSecretKey=client-secret"
+weaviate_accepted 'flat index with rq' "--set $WV_INDEX.type=flat --set $WV_INDEX.vectorCacheMaxObjects=1000 --set $WV_COMP.type=rq --set $WV_COMP.bits=8"
+weaviate_accepted 'flat index with bq' "--set $WV_INDEX.type=flat --set $WV_COMP.type=bq --set $WV_COMP.rescoreLimit=20"
+weaviate_accepted 'hnsw index with pq' "--set $WV_INDEX.type=hnsw --set $WV_INDEX.ef=64 --set $WV_COMP.type=pq --set $WV_COMP.segments=4 --set $WV_COMP.centroids=256"
+weaviate_accepted 'hnsw index with sq' "--set $WV_INDEX.type=hnsw --set $WV_COMP.type=sq --set $WV_COMP.trainingLimit=1000 --set $WV_COMP.rescoreLimit=20"
+weaviate_accepted 'pq without a vectorIndex block' "--set $WV_COMP.type=pq"
+
+weaviate_rejected 'auth with only existingSecret' "--set $WV_AUTH.existingSecret=s"
+weaviate_rejected 'cloud auth with only existingSecret' "--set $WV_EXT.cloud=true --set $WV_AUTH.existingSecret=s"
+weaviate_rejected 'cloud without a credential' "--set $WV_EXT.cloud=true"
+weaviate_rejected 'auth with only scopes' "--set $WV_AUTH.scopes={openid}"
+weaviate_rejected 'bearer token with username and password' "--set $WV_AUTH.bearerToken=t --set $WV_AUTH.username=u --set $WV_AUTH.password=p"
+weaviate_rejected 'bearer token with a client secret' "--set $WV_AUTH.bearerToken=t --set $WV_AUTH.clientSecret=s"
+weaviate_rejected 'bearer token with a client secret from a secret' "--set $WV_AUTH.bearerToken=t --set $WV_AUTH.existingSecret=s --set $WV_AUTH.clientSecretKey=client-secret"
+weaviate_rejected 'bearer token from a secret with a password from it' "--set $WV_AUTH.username=u --set $WV_AUTH.existingSecret=s --set $WV_AUTH.bearerTokenKey=token --set $WV_AUTH.passwordKey=password"
+weaviate_rejected 'username without a password' "--set $WV_AUTH.username=u"
+weaviate_rejected 'password without a username' "--set $WV_AUTH.password=p"
+weaviate_rejected 'password from a secret without a username' "--set $WV_AUTH.existingSecret=s --set $WV_AUTH.passwordKey=password"
+weaviate_rejected 'api key with auth' "--set $WV_EXT.apiKey=k --set $WV_AUTH.bearerToken=t"
+weaviate_rejected 'api key secret with auth' "--set $WV_EXT.existingSecret=s --set $WV_AUTH.bearerToken=t"
+for hnsw_field in ef efConstruction maxConnections; do
+  weaviate_rejected "flat index with $hnsw_field" "--set $WV_INDEX.type=flat --set $WV_INDEX.$hnsw_field=64"
+done
+for hnsw_only in pq sq; do
+  weaviate_rejected "flat index with $hnsw_only" "--set $WV_INDEX.type=flat --set $WV_COMP.type=$hnsw_only"
+done
+# Every compression type with every parameter it does not take.
+for pair in none:bits none:rescoreLimit none:trainingLimit none:segments none:centroids \
+            rq:trainingLimit rq:segments rq:centroids \
+            bq:bits bq:trainingLimit bq:segments bq:centroids \
+            sq:bits sq:segments sq:centroids \
+            pq:bits pq:rescoreLimit; do
+  weaviate_rejected "compression ${pair%%:*} with ${pair##*:}" "--set $WV_COMP.type=${pair%%:*} --set $WV_COMP.${pair##*:}=1"
+done
+# Every compression type with every parameter it takes.
+for pair in rq:bits rq:rescoreLimit bq:rescoreLimit sq:rescoreLimit sq:trainingLimit \
+            pq:trainingLimit pq:segments pq:centroids; do
+  weaviate_accepted "compression ${pair%%:*} with ${pair##*:}" "--set $WV_COMP.type=${pair%%:*} --set $WV_COMP.${pair##*:}=1"
+done
+
+# The helper refuses the same auth block when the values schema is not checked.
+if helm template bifrost "$CHART_DIR" --set image.tag=v1.0.0 --skip-schema-validation \
+     --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+     --set vectorStore.weaviate.external.enabled=true \
+     --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+     --set vectorStore.weaviate.external.auth.existingSecret=s \
+     > "$TMPDIR/weaviate-case.yaml" 2> "$TMPDIR/weaviate-case.err"; then
+  report_result 'weaviate auth without a credential fails rendering' 1
+elif grep -q "sets no credential" "$TMPDIR/weaviate-case.err"; then
+  report_result 'weaviate auth without a credential fails rendering' 0
+else
+  report_result 'weaviate auth without a credential fails rendering' 1
+  head -5 "$TMPDIR/weaviate-case.err" | sed 's/^/      /'
+fi
 
 # Redis with all fields
 cat > "$TMPDIR/values-vs-redis.yaml" << 'VALS'

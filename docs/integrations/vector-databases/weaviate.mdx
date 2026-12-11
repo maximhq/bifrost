@@ -10,29 +10,34 @@ Weaviate is a production-ready vector database solution that provides advanced q
 
 ### Key Features
 
-- **gRPC Support**: Enhanced performance with gRPC connections
+- **gRPC reads and writes**: every query and insert goes over gRPC; inserts are batched upserts
 - **Advanced Filtering**: Complex query operations with multiple conditions
-- **Schema Management**: Flexible schema definition for different data types
-- **Cloud & Self-Hosted**: Support for both Weaviate Cloud and self-hosted deployments
-- **Scalable Storage**: Handle millions of vectors with efficient indexing
+- **Index and compression settings**: choose HNSW or flat and RQ, PQ, BQ or SQ compression for the collections Bifrost creates
+- **Cloud & Self-Hosted**: API key, bearer token or OIDC authentication for Weaviate Cloud and self-hosted deployments
+
+### Requirements
+
+- Weaviate **1.38.8 or later** (1.37.15 or later on the 1.37 line; Bifrost's compose files and Helm chart pin 1.41.3). Older servers send some object IDs in a form the client cannot read, so Bifrost refuses them at startup.
+- The gRPC port must be reachable from Bifrost. Without `grpc_config.host` Bifrost uses the REST host on port **50051**, or `grpc-<host>:443` for a Weaviate Cloud host (`*.weaviate.cloud`, `*.weaviate.network`, `*.weaviate.io`). Bifrost makes one gRPC read at startup and does not start when the endpoint is unreachable or is not Weaviate's gRPC port.
 
 ### Setup & Installation
 
 **Weaviate Cloud:**
-- Sign up at [cloud.weaviate.io](https://cloud.weaviate.io)
+- Sign up at [console.weaviate.cloud](https://console.weaviate.cloud)
 - Create a new cluster
-- Get your API key and cluster URL
+- Copy the cluster's REST endpoint and an API key, and set `cloud: true` (see the configuration below). Nothing else is needed: Bifrost uses https and the cluster's gRPC endpoint.
 
 **Local Weaviate:**
 ```bash
-# Using Docker
+# Using Docker: 8080 is REST, 50051 is gRPC (both are needed)
 docker run -d \
   --name weaviate \
   -p 8080:8080 \
+  -p 50051:50051 \
   -e QUERY_DEFAULTS_LIMIT=25 \
   -e AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED='true' \
   -e PERSISTENCE_DATA_PATH='/var/lib/weaviate' \
-  semitechnologies/weaviate:latest
+  cr.weaviate.io/semitechnologies/weaviate:1.41.3
 ```
 
 ### Configuration Options
@@ -47,15 +52,11 @@ vectorConfig := &vectorstore.Config{
     Enabled: true,
     Type:    vectorstore.VectorStoreTypeWeaviate,
     Config: vectorstore.WeaviateConfig{
-        Scheme: "http",           // "http" for local, "https" for cloud
-        Host:   "localhost:8080", // Your Weaviate host
-        APIKey: "your-weaviate-api-key", // Required for Weaviate Cloud; optional for local/self-hosted
-
-        // Enable gRPC for improved performance (optional)
-        GrpcConfig: &vectorstore.WeaviateGrpcConfig{
-            Host:    "localhost:50051", // gRPC port
-            Secured: false,             // true for TLS
-        },
+        Scheme: "http",                                 // "http" for local, "https" for cloud
+        Host:   schemas.NewSecretVar("localhost:8080"), // Your Weaviate REST host
+        // Required for Weaviate Cloud; optional for local/self-hosted
+        APIKey: schemas.NewSecretVar("env.WEAVIATE_API_KEY"),
+        // gRPC defaults to localhost:50051 here; set GrpcConfig only for another endpoint
     },
 }
 
@@ -84,7 +85,24 @@ if err != nil {
 }
 ```
 
-**Cloud Setup with gRPC:**
+**Weaviate Cloud:**
+```json
+{
+  "vector_store": {
+    "enabled": true,
+    "type": "weaviate",
+    "config": {
+      "cloud": true,
+      "host": "env.WEAVIATE_URL",
+      "api_key": "env.WEAVIATE_API_KEY"
+    }
+  }
+}
+```
+
+With `cloud: true`, `host` is the cluster's REST endpoint as the console shows it (`https://<cluster>.weaviate.cloud`; a bare host works too). Bifrost connects over https on port 443 and reaches gRPC at `grpc-<cluster>.weaviate.cloud:443`, so `scheme` can be left out and `grpc_config` is not allowed. A Cloud cluster needs credentials: set `api_key`, or the `auth` block for token authentication.
+
+**Separate gRPC endpoint:**
 ```json
 {
   "vector_store": {
@@ -92,11 +110,10 @@ if err != nil {
     "type": "weaviate",
     "config": {
       "scheme": "https",
-      "host": "your-weaviate-host",
-      "api_key": "your-weaviate-api-key",
+      "host": "weaviate.example.com",
+      "api_key": "env.WEAVIATE_API_KEY",
       "grpc_config": {
-        "host": "your-weaviate-grpc-host",
-        "secured": true
+        "host": "weaviate-grpc.example.com:443"
       }
     }
   }
@@ -108,39 +125,88 @@ if err != nil {
 </Tabs>
 
 <Note>
-gRPC host should include the port. If no port is specified, port 80 is used for insecured connections and port 443 for secured connections.
+gRPC uses TLS exactly when `scheme` is `https`. With `cloud: true` the scheme is always `https`, so gRPC uses TLS even when `scheme` is omitted. `grpc_config.secured: true` with an `http` scheme is refused at startup; `false` (or unset) with `https` still uses TLS. A gRPC host without a port uses 443 for `https` and 80 for `http`.
 </Note>
 
-### Advanced Features
+### Authentication
 
-**gRPC Performance Optimization:**
-Enable gRPC for better performance in production:
+Use `api_key`, or `auth` for token authentication. The two cannot be combined. Every secret accepts the `env.` prefix.
 
-```go
-vectorConfig := &vectorstore.Config{
-    Type: vectorstore.VectorStoreTypeWeaviate,
-    Config: vectorstore.WeaviateConfig{
-        Scheme: "https",
-        Host:   "your-weaviate-host",
-        APIKey: "your-api-key",
-
-        // Enable gRPC for better performance
-        GrpcConfig: &vectorstore.WeaviateGrpcConfig{
-            Host:    "your-weaviate-grpc-host:443",
-            Secured: true,
-        },
-    },
+```json
+{
+  "vector_store": {
+    "enabled": true,
+    "type": "weaviate",
+    "config": {
+      "scheme": "https",
+      "host": "weaviate.example.com",
+      "auth": {
+        "username": "bifrost",
+        "password": "env.WEAVIATE_PASSWORD",
+        "scopes": ["openid", "offline_access"]
+      }
+    }
+  }
 }
 ```
+
+| `auth` fields | Flow |
+|---|---|
+| `bearer_token` | A static access token, sent as is |
+| `username` + `password` (optional `client_secret`) | OIDC resource owner password; the token is refreshed |
+| `client_secret` alone | OIDC client credentials; the token is refreshed |
+
+### Index and Compression
+
+`vector_index` and `compression` set up the collections Bifrost creates. A collection that already exists keeps its settings, so a change takes effect on a new collection: a new `vector_store_namespace` in the semantic cache plugin, or after deleting the collection. The distance is always cosine, which the similarity scores depend on.
+
+```json
+{
+  "vector_store": {
+    "enabled": true,
+    "type": "weaviate",
+    "config": {
+      "scheme": "http",
+      "host": "localhost:8080",
+      "vector_index": {
+        "type": "hnsw",
+        "ef": -1,
+        "ef_construction": 128,
+        "max_connections": 32
+      },
+      "compression": {
+        "type": "rq",
+        "bits": 8,
+        "rescore_limit": 20
+      }
+    }
+  }
+}
+```
+
+| Field | Values |
+|---|---|
+| `vector_index.type` | `hnsw` (default) or `flat` |
+| `vector_index.ef`, `ef_construction`, `max_connections` | HNSW tuning (`ef: -1` is dynamic) |
+| `vector_index.vector_cache_max_objects` | Vectors kept in memory |
+| `compression.type` | `none` (turns off the server default), `rq`, `pq`, `bq` or `sq`. `pq` and `sq` need `hnsw` |
+| `compression.bits` | RQ bits per dimension |
+| `compression.rescore_limit` | Candidates rescored with full vectors (`rq`, `bq`, `sq`) |
+| `compression.training_limit` | Vectors used to train the codebook (`pq`, `sq`) |
+| `compression.segments`, `centroids` | PQ settings |
+
+Without `compression`, the server's default compression applies.
 
 ### Production Considerations
 
 <Info>
-**Performance**: For production environments, consider using gRPC configuration for better performance and enable appropriate authentication mechanisms for your Weaviate deployment.
+**Timeouts**: `timeout` (for example `"10s"`) bounds every Weaviate call and the startup check; without it the startup check waits up to 10 seconds.
+
+**Integration header**: every REST and gRPC request carries `X-Weaviate-Client-Integration: bifrost/<version>` so Weaviate can attribute the traffic to Bifrost. It carries only the product name and version. A header of the same name in `headers` replaces it.
 </Info>
 
 <Warning>
-**Authentication**: Always use API keys for Weaviate Cloud deployments and configure proper authentication for self-hosted instances in production.
+**Authentication**: Always use API keys or token authentication for Weaviate Cloud deployments and configure proper authentication for self-hosted instances in production.
 </Warning>
 
 For the VectorStore interface API and usage examples, see [Vector Store Architecture](/architecture/framework/vector-store). For semantic caching setup, see [Semantic Caching](/features/semantic-caching).

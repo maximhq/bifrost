@@ -158,6 +158,19 @@ spec:
                   name: {{ .Values.vectorStore.weaviate.external.existingSecret }}
                   key: {{ .Values.vectorStore.weaviate.external.apiKeyKey | default "api-key" }}
             {{- end }}
+            {{- /* Weaviate token auth secrets from existing secret */ -}}
+            {{- $weaviateAuth := dig "weaviate" "external" "auth" dict .Values.vectorStore }}
+            {{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "weaviate") .Values.vectorStore.weaviate.external.enabled $weaviateAuth.existingSecret }}
+            {{- range $field, $env := dict "bearerToken" "BIFROST_WEAVIATE_BEARER_TOKEN" "clientSecret" "BIFROST_WEAVIATE_CLIENT_SECRET" "password" "BIFROST_WEAVIATE_PASSWORD" }}
+            {{- with get $weaviateAuth (printf "%sKey" $field) }}
+            - name: {{ $env }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $weaviateAuth.existingSecret | quote }}
+                  key: {{ . | toString | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- /* Qdrant API key from existing secret */ -}}
             {{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "qdrant") .Values.vectorStore.qdrant.external.enabled .Values.vectorStore.qdrant.external.existingSecret }}
             - name: BIFROST_QDRANT_API_KEY
