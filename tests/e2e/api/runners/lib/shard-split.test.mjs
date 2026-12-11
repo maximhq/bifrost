@@ -835,19 +835,20 @@ test("Gnani folder and model take precedence over provider names in prompts", ()
   const list = { name: "List Evon", request: { method: "GET", url: "http://localhost/v1/models?provider=gnani" } };
   const upload = { name: "Prisma", request: { method: "POST", url: "http://localhost/openai/v1/audio/transcriptions",
     body: { mode: "formdata", formdata: [{ key: "model", value: "openai/whisper-1", disabled: true }, { key: "model", value: "gnani/prisma-v3.0" }] } } };
-  const collection = { info: { name: "providers" }, item: [item, upload, { name: "451. Gnani AI", item: [list] }] };
+  const openai = { name: "OpenAI using raw JSON", request: { method: "POST", url: "http://localhost/openai/v1/chat/completions",
+    body: { mode: "raw", raw: JSON.stringify({ model: "openai/gpt-4o" }), formdata: upload.request.body.formdata } } };
+  const collection = { info: { name: "providers" }, item: [item, upload, openai, { name: "451. Gnani AI", item: [list] }] };
   writeFileSync(source, JSON.stringify(collection));
   assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "List Evon", "Prisma"]);
-  for (const other of ["openai", "openrouter"]) {
-    assert.deepEqual(runFilter(["--provider", other], { source }), []);
-  }
+  assert.deepEqual(runFilter(["--provider", "openai"], { source }), [openai.name]);
+  assert.deepEqual(runFilter(["--provider", "openrouter"], { source }), []);
 });
 
 test("an explicit Gnani run requires a key or the configured-gateway override", () => {
   symlinkSync(join(dirname(MAKEFILE), "recipes"), join(WORK, "recipes"), "dir");
   const result = spawnSync("make", [
     "-f", MAKEFILE, "-o", "install-newman", "run-provider-harness-test", "PROVIDER=gnani",
-    "GNANI_API_KEY=", "GNANI_CONFIGURED=", "EXPOSE_ENV=:", "USE_NODE=:",
+    "GNANI_API_KEY=", "GNANI_CONFIGURED=", "ENV_FILE=", "EXPOSE_ENV=:", "USE_NODE=:",
   ], { cwd: WORK, encoding: "utf8", timeout: 10000 });
   assert.strictEqual(result.status, 2, result.stderr);
   assert.match(result.stderr, /Gnani harness requires GNANI_API_KEY or GNANI_CONFIGURED=1/);

@@ -330,9 +330,10 @@ const sdkRouteProviderOf = (item, ancestorNames) => {
 const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (!provider) return true;
   // A Gnani model or its numbered harness folder identifies the upstream even if a prompt names another provider.
+  const body = item.request?.body;
   const isGnani = (ancestorNames || []).some((name) => /^\d+\. Gnani AI\b/.test(name)) ||
-    /"model"\s*:\s*"gnani\//.test(item.request?.body?.raw || "") ||
-    item.request?.body?.formdata?.some((field) => !field.disabled && field.key === "model" && field.value?.startsWith("gnani/"));
+    ((!body?.mode || body.mode === "raw") && /"model"\s*:\s*"gnani\//.test(body?.raw || "")) ||
+    (body?.mode === "formdata" && body.formdata?.some((field) => !field.disabled && field.key === "model" && typeof field.value === "string" && field.value.startsWith("gnani/")));
   if (isGnani || provider === "gnani") return isGnani && provider === "gnani";
   // A request that names a known provider in a "provider" form field belongs to that provider
   // only. Its URL can match another provider's route keyword (an Azure upload posts to
