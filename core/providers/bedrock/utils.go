@@ -4043,6 +4043,16 @@ func toolChoiceIsNone(tc *schemas.ResponsesToolChoice) bool {
 // the tool definitions that a replay of earlier toolUse/toolResult blocks needs, so the
 // instruction goes through additionalModelRequestFields, which Converse forwards to Claude.
 func applyBedrockToolChoiceNone(bedrockReq *BedrockConverseRequest) {
+	// A caller-supplied tool_choice wins, and Anthropic rejects tool_choice when the
+	// request carries no tool definitions, so neither case gets a synthesized one.
+	if _, ok := bedrockReq.AdditionalModelRequestFields.Get("tool_choice"); ok {
+		return
+	}
+	_, hasServerTools := bedrockReq.AdditionalModelRequestFields.Get("tools")
+	hasTools := bedrockReq.ToolConfig != nil && len(bedrockReq.ToolConfig.Tools) > 0
+	if !hasTools && !hasServerTools {
+		return
+	}
 	if bedrockReq.AdditionalModelRequestFields == nil {
 		bedrockReq.AdditionalModelRequestFields = schemas.NewOrderedMap()
 	}

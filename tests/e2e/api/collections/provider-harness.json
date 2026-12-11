@@ -274178,6 +274178,134 @@
               ]
             }
           }
+        },
+        {
+          "name": "232.38 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice=none sends native none, keeps the tools, no function_call (parallel tool use)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('232.38 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('232.38 native none reaches Converse and the tools stay', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = (body.output || []).filter(function (o) { return o && o.type === 'function_call'; }).length;",
+                  "var text = (body.output || []).filter(function (o) { return o && o.type === 'message'; }).map(function (m) {",
+                  "  return (m.content || []).map(function (c) { return c.text || ''; }).join('');",
+                  "}).join('');",
+                  "pm.test('232.38 answer is text and no function_call comes back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + pm.response.text().slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(text.length, 'empty text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":\"What is 2 + 2? Answer with the number only.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for one city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":\"none\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "232.39 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses stream tool_choice=none sends native none, keeps the tools, no function_call (parallel tool use)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('232.39 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var text = pm.response.text();",
+                  "var frames = [];",
+                  "text.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { frames.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var rr = null;",
+                  "frames.forEach(function (f) {",
+                  "  var ef = f.extra_fields || (f.response || {}).extra_fields || {};",
+                  "  if (ef.raw_request) { rr = ef.raw_request; }",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('232.39 native none reaches Converse and the tools stay', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "  pm.expect((rr.additionalModelRequestFields || {}).tool_choice, 'additionalModelRequestFields.tool_choice: ' + wire.slice(0, 1500)).to.eql({\"type\":\"none\"});",
+                  "  pm.expect((rr.toolConfig || {}).toolChoice, 'toolConfig.toolChoice: ' + wire.slice(0, 1500)).to.eql(undefined);",
+                  "  pm.expect(((rr.toolConfig || {}).tools || []).length, 'toolConfig.tools: ' + wire.slice(0, 1500)).to.equal(1);",
+                  "});",
+                  "var calls = frames.filter(function (f) { return f.type === 'response.output_item.done' && (f.item || {}).type === 'function_call'; }).length;",
+                  "var textOut = frames.filter(function (f) { return f.type === 'response.output_text.delta'; }).map(function (f) { return f.delta || ''; }).join('');",
+                  "pm.test('232.39 stream reaches response.completed', function () {",
+                  "  pm.expect(frames.some(function (f) { return f.type === 'response.completed'; }), 'missing response.completed: ' + text.slice(-800)).to.equal(true);",
+                  "});",
+                  "pm.test('232.39 answer is text and no function_call streams back', function () {",
+                  "  pm.expect(calls, 'tool call despite tool_choice none: ' + text.slice(0, 1500)).to.equal(0);",
+                  "  pm.expect(textOut.length, 'empty text: ' + text.slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":\"What is 2 + 2? Answer with the number only.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for one city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":\"none\",\"stream\":true}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
         }
       ]
     },

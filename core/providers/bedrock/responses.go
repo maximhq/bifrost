@@ -3059,7 +3059,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	// typed field unset. A synthetic structured-output tool is a forced choice of its
 	// own, so that path is left alone.
 	if bifrostReq.Params != nil && responsesStructuredOutputTool == nil &&
-		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) && toolChoiceIsNone(bifrostReq.Params.ToolChoice) {
+		toolChoiceIsNone(bifrostReq.Params.ToolChoice) && schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
 		applyBedrockToolChoiceNone(bedrockReq)
 	}
 
