@@ -791,6 +791,48 @@ test.describe("Providers", () => {
       expect(saved, "saved key must be listed").toBeTruthy();
       expect(saved?.models).toEqual(["*"]);
     });
+
+    test("should add Nadir from the provider list and save a key", async ({
+      providersPage,
+      page,
+    }) => {
+      if (!(await providersPage.providerExists("nadir"))) {
+        await providersPage.addKnownProviderFromDropdown("nadir");
+        createdProviders.push("nadir");
+      }
+      await expect(providersPage.getProviderItem("nadir")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("nadir");
+
+      const keyName = `Nadir-Key-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      createdKeys.push({ provider: "nadir", keyName });
+
+      await providersPage.dismissToasts();
+      await providersPage.addKeyBtn.click();
+      await expect(providersPage.keyForm).toBeVisible();
+
+      // Nadir authenticates with an API key, so the form asks for one.
+      const apiKeyInput = page.getByLabel("API Key");
+      await expect(apiKeyInput).toBeVisible();
+      await page.getByLabel("Name").fill(keyName);
+      await apiKeyInput.fill("e2e-nadir-api-key");
+
+      // Model discovery runs on save and fails against a fake key; the key must still save.
+      await providersPage.keySaveBtn.click();
+      await providersPage.waitForSuccessToast();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      expect(await providersPage.keyExists(keyName)).toBe(true);
+
+      const keysResponse = await page.request.get("/api/providers/nadir/keys");
+      expect(keysResponse.ok()).toBe(true);
+      const provider = (await keysResponse.json()) as {
+        keys: { name: string; models?: string[] }[];
+      };
+      const saved = provider.keys.find((k) => k.name === keyName);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.models).toEqual(["*"]);
+    });
   });
 
   test.describe("Custom Providers", () => {

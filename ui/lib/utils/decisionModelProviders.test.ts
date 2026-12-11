@@ -4,6 +4,7 @@ import {
 	clefModelFromProvider,
 	decisionProviderIconKey,
 	defaultDecisionModel,
+	hasFixedDecisionModel,
 	isDecisionProvider,
 	isGeminiDecisionProvider,
 	isOpenAIDecisionProvider,
@@ -150,6 +151,15 @@ describe("decision model provider helpers", () => {
 		expect(clefModelFromProvider(clefFlash)).toBe("clef-flash");
 		expect(clefModelFromProvider(laya)).toBeUndefined();
 		expect(clefModelFromProvider(undefined)).toBeUndefined();
+	});
+
+	test("fixes the model for Nadir and for a Cloudflare URL", () => {
+		expect(hasFixedDecisionModel(nadir, "nadir")).toBe(true);
+		expect(hasFixedDecisionModel(clef, clef.name)).toBe(true);
+		expect(hasFixedDecisionModel(clefFlash, clefFlash.name)).toBe(true);
+		// The first-class Cloudflare provider lists its Clef models instead.
+		for (const candidate of [cloudflare, typesafe, openai, laya]) expect(hasFixedDecisionModel(candidate, candidate.name)).toBe(false);
+		expect(hasFixedDecisionModel(undefined, "")).toBe(false);
 	});
 
 	test("offers only the checkpoints of the model a provider is named after", () => {

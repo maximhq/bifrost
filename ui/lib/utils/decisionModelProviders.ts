@@ -42,6 +42,14 @@ export function clefModelFromProvider(provider: ModelProvider | undefined): stri
 	return url?.match(CLEF_URL_MODEL)?.[1];
 }
 
+// hasFixedDecisionModel reports a provider whose decision model is shown, not
+// chosen: a custom provider's Cloudflare URL fixes its Clef model, and Nadir
+// answers with its own classifier whatever the model is named, so it always runs
+// NADIR_DECISION_MODEL.
+export function hasFixedDecisionModel(provider: ModelProvider | undefined, providerName: string): boolean {
+	return providerName === "nadir" || clefModelFromProvider(provider) !== undefined;
+}
+
 export type SelfHostedModelGroup = (typeof SELF_HOSTED_DECISION_MODELS)[number];
 
 // namedSelfHostedGroup finds the model a self-hosted provider is named after
@@ -120,7 +128,7 @@ export function selfHostedModelGroups(providerName: string): SelfHostedModelGrou
 
 // defaultDecisionModel is the model a newly selected provider starts on: Jev's
 // latest alias (named per provider), Clef Flash on Cloudflare, Rune on Fireworks,
-// Azure's and Nadir's classifier, Databricks' decision models, OpenAI's and Gemini's decision
+// Azure's and Databricks' decision models, Nadir's auto, OpenAI's and Gemini's decision
 // models (a custom provider built on either starts empty, as only its listing says
 // what it serves), the Clef model a custom provider's Cloudflare URL serves, or
 // the first checkpoint of the model a self-hosted provider is named after (Laya

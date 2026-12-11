@@ -17,7 +17,7 @@ async function setPhraseSuggestionsFlag(page: Page, enabled: boolean) {
 
 test.describe('Complexity Router', () => {
   test.describe('Decision Model Picker', () => {
-    // The saved config, the providers (OpenRouter, Cloudflare, Perplexity, Ollama and a custom OpenAI-based one),
+    // The saved config, the providers (OpenRouter, Cloudflare, Perplexity, Ollama, Nadir and a custom OpenAI-based one),
     // and the model listing are mocked, so the test does not depend on decisions
     // access or on which models the catalog holds. The listing answers with the
     // decision models only when the picker asks for them, which is what proves
@@ -54,7 +54,7 @@ test.describe('Complexity Router', () => {
           })
         },
       )
-      // The configured providers, plus OpenRouter, Cloudflare, Perplexity, Ollama, Azure, Databricks and a custom provider built on OpenAI.
+      // The configured providers, plus OpenRouter, Cloudflare, Perplexity, Ollama, Azure, Databricks, Nadir and a custom provider built on OpenAI.
       await page.route(
         (url) => url.pathname === '/api/providers',
         async (route) => {
@@ -63,7 +63,8 @@ test.describe('Complexity Router', () => {
           const body = await response.json()
           body.providers = [
             ...(body.providers ?? []).filter(
-              (p: { name: string }) => ![CUSTOM_OPENAI, 'openrouter', 'cloudflare', 'perplexity', 'ollama', 'azure', 'databricks'].includes(p.name),
+              (p: { name: string }) =>
+                ![CUSTOM_OPENAI, 'openrouter', 'cloudflare', 'perplexity', 'ollama', 'azure', 'databricks', 'nadir'].includes(p.name),
             ),
             { name: 'openrouter', provider_status: 'active', keys: [] },
             { name: 'cloudflare', provider_status: 'active', keys: [] },
@@ -71,6 +72,7 @@ test.describe('Complexity Router', () => {
             { name: 'ollama', provider_status: 'active', keys: [] },
             { name: 'azure', provider_status: 'active', keys: [] },
             { name: 'databricks', provider_status: 'active', keys: [] },
+            { name: 'nadir', provider_status: 'active', keys: [] },
             {
               name: CUSTOM_OPENAI,
               provider_status: 'active',
@@ -235,6 +237,58 @@ test.describe('Complexity Router', () => {
       await expect.poll(() => saved.length, { timeout: 5000 }).toBe(1)
       expect(saved[0]).not.toHaveProperty('suggestions')
       expect((saved[0].decision as { min_confidence: number }).min_confidence).toBe(0.8)
+    })
+
+    // Nadir answers with its own classifier whatever the model is named, so
+    // picking it fills in auto, read-only, and the router saves and reopens on nadir/auto.
+    test('should save Nadir as the decision model and keep auto on reopen', async ({ page }) => {
+      decisionProvider = 'openai'
+      savedModel = 'gpt-6-luna'
+      decisionModels = ['gpt-6-luna']
+      chatModels = ['gpt-4o-mini']
+      const saved: Record<string, unknown>[] = []
+      // Registered after beforeEach, so it answers first. It reads back what was saved, as the gateway does.
+      await page.route(
+        (url) => url.pathname === '/api/routing/complexity-analyzer-config',
+        async (route) => {
+          if (route.request().method() === 'PUT') {
+            const body = route.request().postDataJSON()
+            saved.push(body)
+            return route.fulfill({ json: body })
+          }
+          await route.fulfill({
+            json: saved[saved.length - 1] ?? {
+              classifier: 'decision',
+              keywords: { simple_keywords: ['simple'], medium_keywords: ['medium'], complex_keywords: ['complex'] },
+              decision: { provider: 'openai', model: 'gpt-6-luna', previous_message_count: 2, timeout: '3000ms', min_confidence: 0.7 },
+            },
+          })
+        },
+      )
+      // An enabled Nadir key: the page will not save a decision model whose provider has none.
+      await page.route(
+        (url) => url.pathname === '/api/keys',
+        (route) => route.fulfill({ json: [{ key_id: 'nadir-key', name: 'Nadir', provider: 'nadir', enabled: true }] }),
+      )
+      await page.goto('/workspace/complexity-router')
+      await page.getByTestId('complexity-router-decision-settings-button').click()
+      await expect(page.getByTestId('complexity-router-decision-sheet')).toBeVisible({ timeout: 5000 })
+
+      await page.getByTestId('complexity-router-decision-provider-select').click()
+      await page.getByRole('option', { name: 'Nadir' }).click()
+      const modelInput = page.getByTestId('complexity-router-decision-model-input')
+      await expect(modelInput).toHaveValue('auto')
+      await expect(modelInput).toBeDisabled()
+      await page.getByTestId('complexity-router-decision-sheet-save-button').click()
+
+      await expect.poll(() => saved.length, { timeout: 5000 }).toBe(1)
+      expect(saved[0].decision).toMatchObject({ provider: 'nadir', model: 'auto' })
+
+      await page.reload()
+      await page.getByTestId('complexity-router-decision-settings-button').click()
+      await expect(page.getByTestId('complexity-router-decision-sheet')).toBeVisible({ timeout: 5000 })
+      await expect(page.getByTestId('complexity-router-decision-provider-select')).toContainText('Nadir')
+      await expect(page.getByTestId('complexity-router-decision-model-input')).toHaveValue('auto', { timeout: 10000 })
     })
   })
   test.describe('Phrase Suggestions', () => {
