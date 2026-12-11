@@ -7,6 +7,7 @@ import { Area, AreaChart, Bar, BarChart, CartesianGrid, ResponsiveContainer, Too
 import {
 	CHART_COLORS,
 	computeDisplaySeries,
+	formatBucketRange,
 	formatFullTimestamp,
 	formatTimestamp,
 	getModelColor,
@@ -43,7 +44,7 @@ function CustomTooltip({ active, payload, selectedModel, displayModels }: any) {
 
 	return (
 		<div className="rounded-sm border border-zinc-200 bg-white px-3 py-2 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-			<div className="mb-1 text-xs text-zinc-500">{formatFullTimestamp(data.timestamp)}</div>
+			<div className="mb-1 text-xs text-zinc-500">{data.rangeLabel ?? formatFullTimestamp(data.timestamp)}</div>
 			<div className="space-y-1 text-sm">
 				{selectedModel === "all" ? (
 					<>
@@ -124,6 +125,7 @@ function ModelUsageChartImpl({ data, chartType, startTime, endTime, selectedMode
 				...bucket,
 				index,
 				formattedTime: formatTimestamp(bucket.timestamp, data.bucket_size_seconds),
+				rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, startTime, endTime),
 			};
 
 			if (selectedModel === "all") {
@@ -152,7 +154,7 @@ function ModelUsageChartImpl({ data, chartType, startTime, endTime, selectedMode
 		});
 
 		return { chartData: processed, displayModels: displayList };
-	}, [data, selectedModel]);
+	}, [data, selectedModel, startTime, endTime]);
 
 	if (!data?.buckets || chartData.length === 0) {
 		return <NoChartData />;

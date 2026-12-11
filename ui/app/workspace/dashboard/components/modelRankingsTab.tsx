@@ -13,6 +13,7 @@ import { memo, type ReactNode, useCallback, useMemo, useState } from "react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import {
 	displayModelLabel,
+	formatBucketRange,
 	formatFullTimestamp,
 	formatTimestamp,
 	formatTokensPerSecond,
@@ -149,7 +150,7 @@ function UsageShareTooltip({ active, payload, models, modelLabels }: any) {
 
 	return (
 		<div className="rounded-sm border border-zinc-200 bg-white px-3 py-2 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-			<div className="mb-1 text-xs text-zinc-500">{formatFullTimestamp(data.timestamp)}</div>
+			<div className="mb-1 text-xs text-zinc-500">{data.rangeLabel ?? formatFullTimestamp(data.timestamp)}</div>
 			<div className="space-y-1 text-sm">
 				{models.map((model: string, idx: number) => {
 					const val = data[`model_${idx}`];
@@ -211,6 +212,7 @@ function TopModelsChart({
 				...bucket,
 				index,
 				formattedTime: formatTimestamp(bucket.timestamp, modelData.bucket_size_seconds),
+				rangeLabel: formatBucketRange(modelData.buckets, index, modelData.bucket_size_seconds, startTime, endTime),
 			};
 			let otherTotal = 0;
 			if (hasOther && bucket.by_model) {
@@ -225,7 +227,7 @@ function TopModelsChart({
 		});
 
 		return { chartData: processed, displayModels: models };
-	}, [modelData]);
+	}, [modelData, startTime, endTime]);
 
 	const grandTotal = useMemo(() => {
 		if (!modelData?.buckets) return null;

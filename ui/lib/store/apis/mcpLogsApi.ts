@@ -9,7 +9,7 @@ import {
 	MCPTopToolsResponse,
 	Pagination,
 } from "@/lib/types/logs";
-import { getPeriodTimezone } from "@/lib/utils/timeRange";
+import { chartTimezone } from "@/lib/utils/bucketTime";
 import { baseApi } from "./baseApi";
 
 // Helper function to build MCP filter params
@@ -50,12 +50,12 @@ function buildMCPFilterParams(filters: MCPToolLogFilters): Record<string, string
 	}
 	if (filters.period) {
 		params.period = filters.period;
-		const timezone = getPeriodTimezone(filters.period);
-		if (timezone) params.timezone = timezone;
 	} else {
 		if (filters.start_time) params.start_time = filters.start_time;
 		if (filters.end_time) params.end_time = filters.end_time;
 	}
+	// Calendar periods start, and histogram days split, at midnight in the zone the charts label.
+	params.timezone = chartTimezone();
 	if (filters.min_latency !== undefined) params.min_latency = filters.min_latency;
 	if (filters.max_latency !== undefined) params.max_latency = filters.max_latency;
 	if (filters.content_search) params.content_search = filters.content_search;

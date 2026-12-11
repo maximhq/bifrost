@@ -5,7 +5,8 @@ import { getApiBaseUrl } from "@/lib/utils/port";
 import { createBaseQueryWithRefresh } from "@enterprise/lib/store/utils/baseQueryWithRefresh";
 import { clearOAuthStorage } from "@enterprise/lib/store/utils/tokenManager";
 import { getViewAsUserId } from "@enterprise/lib/store/utils/viewAs";
-import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
+import { createApi, defaultSerializeQueryArgs, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
+import { chartTimezone } from "@/lib/utils/bucketTime";
 import { getActiveTempToken, getSuppressGlobal401 } from "./tempToken";
 import { getCurrentAppPath, stripBasePath } from "@/lib/utils/basePath";
 import { buildLoginHref } from "@/lib/utils/loginGoto";
@@ -148,6 +149,9 @@ const baseQueryWithErrorHandling: typeof baseQueryWithRefresh = async (args: any
 export const baseApi = createApi({
 	reducerPath: "api",
 	baseQuery: baseQueryWithErrorHandling,
+	// Requests carry the picked timezone (calendar periods, histogram days), so a response cached
+	// under one zone is never served for another.
+	serializeQueryArgs: (args) => `${defaultSerializeQueryArgs(args)}@${chartTimezone()}`,
 	tagTypes: [
 		"Datasheet",
 		"Logs",

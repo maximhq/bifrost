@@ -927,6 +927,8 @@ export type DisplayLogEntry = LogEntry & {
 };
 
 export interface LogFilters {
+	/** IANA zone calendar periods and histogram days follow; the zone the user picked when unset. */
+	timezone?: string;
 	providers?: string[];
 	models?: string[];
 	aliases?: string[];
