@@ -551,6 +551,17 @@ func (h *HybridLogStore) processUpload(work *uploadWork) {
 	h.dropUpload(work)
 }
 
+// defaultLogTimestamp sets a zero timestamp to the current time in UTC, as the
+// database hooks do for the copies they insert, before the hybrid copies an
+// entry, builds its object key and queues its upload. The key and the
+// has_object mark then carry the timestamp the row is stored with; a mark with
+// a zero timestamp matches nothing. A supplied timestamp is left unchanged.
+func defaultLogTimestamp(ts *time.Time) {
+	if ts.IsZero() {
+		*ts = time.Now().UTC()
+	}
+}
+
 // markTable is the table whose has_object column an upload of kind sets.
 func markTable(kind uploadKind) string {
 	return markTables[markTableIndex(kind)]
@@ -1786,6 +1797,9 @@ func (h *HybridLogStore) skipsOffload(entry *Log) bool {
 }
 
 func (h *HybridLogStore) Create(ctx context.Context, entry *Log) error {
+	if entry != nil {
+		defaultLogTimestamp(&entry.Timestamp)
+	}
 	if h.skipsOffload(entry) {
 		if err := h.inner.Create(ctx, entry); err != nil {
 			return err
@@ -1814,6 +1828,9 @@ func (h *HybridLogStore) Create(ctx context.Context, entry *Log) error {
 // same ID exists, then offloads the full payload to object storage on insert.
 // Same payload-stripping and shallow-copy semantics as Create.
 func (h *HybridLogStore) CreateIfNotExists(ctx context.Context, entry *Log) error {
+	if entry != nil {
+		defaultLogTimestamp(&entry.Timestamp)
+	}
 	if h.skipsOffload(entry) {
 		existing := h.existingRouteMatches(ctx, []*Log{entry})
 		if err := h.inner.CreateIfNotExists(ctx, entry); err != nil {
@@ -1852,6 +1869,11 @@ func (h *HybridLogStore) CreateIfNotExists(ctx context.Context, entry *Log) erro
 // call, then enqueues one object-storage upload per inserted entry. Nil
 // entries are skipped. On DB failure no uploads are enqueued.
 func (h *HybridLogStore) BatchCreateIfNotExists(ctx context.Context, entries []*Log) error {
+	for _, entry := range entries {
+		if entry != nil {
+			defaultLogTimestamp(&entry.Timestamp)
+		}
+	}
 	if len(entries) == 0 {
 		return nil
 	}
@@ -3411,6 +3433,9 @@ func marshalMCPPreviewString(s string) string {
 
 // CreateMCPToolLog creates a new MCP tool log in the DB and enqueues it for offload to object storage.
 func (h *HybridLogStore) CreateMCPToolLog(ctx context.Context, entry *MCPToolLog) error {
+	if entry != nil {
+		defaultLogTimestamp(&entry.Timestamp)
+	}
 	payload, err := MarshalMCPToolLogPayload(entry)
 	if err != nil {
 		return fmt.Errorf("logstore: serialize MCP tool log before offload: %w", err)
@@ -3428,6 +3453,11 @@ func (h *HybridLogStore) CreateMCPToolLog(ctx context.Context, entry *MCPToolLog
 
 // BatchCreateMCPToolLogsIfNotExists creates MCP tool logs in the DB and enqueues them for offload to object storage, if they do not already exist.
 func (h *HybridLogStore) BatchCreateMCPToolLogsIfNotExists(ctx context.Context, entries []*MCPToolLog) error {
+	for _, entry := range entries {
+		if entry != nil {
+			defaultLogTimestamp(&entry.Timestamp)
+		}
+	}
 	if len(entries) == 0 {
 		return nil
 	}
@@ -3524,6 +3554,11 @@ func (h *HybridLogStore) UpdateMCPToolLog(ctx context.Context, id string, entry 
 }
 
 func (h *HybridLogStore) BatchCreateAgentLogsIfNotExists(ctx context.Context, entries []*AgentLog) ([]string, error) {
+	for _, entry := range entries {
+		if entry != nil {
+			defaultLogTimestamp(&entry.Timestamp)
+		}
+	}
 	type pendingUpload struct {
 		id        string
 		timestamp time.Time
@@ -4299,6 +4334,11 @@ func stringUpdate(v any) (*string, bool) {
 // BatchCreateRelayLogsIfNotExists inserts the rows with their bodies cut to a preview and
 // uploads the full bodies of the rows it inserted, so a duplicate never overwrites an object.
 func (h *HybridLogStore) BatchCreateRelayLogsIfNotExists(ctx context.Context, entries []*RelayLog) ([]string, error) {
+	for _, entry := range entries {
+		if entry != nil {
+			defaultLogTimestamp(&entry.Timestamp)
+		}
+	}
 	type pendingUpload struct {
 		id        string
 		timestamp time.Time

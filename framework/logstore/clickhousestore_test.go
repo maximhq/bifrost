@@ -4698,3 +4698,56 @@ func TestClickHouseMarkHasObjectScopedOnEveryTable(t *testing.T) {
 		assert.Zero(t, chCountRows(t, store.db, "logs", id), "nothing is written for a row that does not exist")
 	})
 }
+
+// TestClickHouseHybridDefaultsMissingTimestamps pins that agent and relay logs
+// written through the hybrid without a timestamp are flagged once uploaded:
+// the hybrid gives the entry its timestamp before it copies it, builds the
+// object key and queues the mark, so the mark matches the stored row exactly
+// and the row hydrates from its object. A supplied timestamp is kept.
+func TestClickHouseHybridDefaultsMissingTimestamps(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	hybrid := newPassDrivenHybrid(t, ch, objectstore.NewInMemoryObjectStore())
+	ctx := context.Background()
+	run := strconv.FormatInt(time.Now().UnixNano(), 36)
+
+	agentBody := `{"message":"agent payload ` + strings.Repeat("a", 300) + `"}`
+	agent := &AgentLog{
+		ID: "default-ts-agent-" + run, RecordKind: "request", Operation: "SendMessage", Status: "success",
+		AgentName: "fixture", RequestID: "req-default-ts-" + run, RequestBody: &agentBody,
+	}
+	_, err := hybrid.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{agent})
+	require.NoError(t, err)
+	relay := relayLogWithBodies("default-ts-relay-"+run, time.Time{}, `{"query":"`+strings.Repeat("q", 2000)+`"}`, `{"results":"ok"}`)
+	relay.CreatedAt = time.Now().UTC() // relay_logs expires rows by created_at
+	_, err = hybrid.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{relay})
+	require.NoError(t, err)
+	supplied := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	kept := relayLogWithBodies("supplied-ts-relay-"+run, supplied, `{"query":"`+strings.Repeat("s", 2000)+`"}`, `{"results":"ok"}`)
+	kept.CreatedAt = time.Now().UTC()
+	_, err = hybrid.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{kept})
+	require.NoError(t, err)
+	assert.False(t, agent.Timestamp.IsZero(), "the hybrid gives a missing timestamp a value")
+	assert.False(t, relay.Timestamp.IsZero())
+	assert.True(t, supplied.Equal(kept.Timestamp), "a supplied timestamp is kept")
+
+	require.Eventually(t, func() bool { return hybrid.pendingMarks() == 3 }, 10*time.Second, 5*time.Millisecond, "every upload hands its mark to the worker")
+	hybrid.markPass(ctx)
+
+	agentRow, err := ch.FindAgentLog(ctx, agent.ID)
+	require.NoError(t, err)
+	assert.True(t, agentRow.HasObject, "the agent row written without a timestamp ends flagged")
+	foundAgent, err := hybrid.FindAgentLog(ctx, agent.ID)
+	require.NoError(t, err)
+	require.NotNil(t, foundAgent.RequestBody)
+	assert.Equal(t, agentBody, *foundAgent.RequestBody, "and hydrates from its object")
+
+	for _, r := range []*RelayLog{relay, kept} {
+		row, err := ch.FindRelayLog(ctx, r.ID)
+		require.NoError(t, err)
+		assert.True(t, row.HasObject, "relay row %s ends flagged", r.ID)
+		found, err := hybrid.FindRelayLog(ctx, r.ID)
+		require.NoError(t, err)
+		require.NotNil(t, found.RequestBody)
+		assert.Equal(t, *r.RequestBody, *found.RequestBody, "relay row %s hydrates from its object", r.ID)
+	}
+}
