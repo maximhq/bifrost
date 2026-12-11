@@ -7097,9 +7097,9 @@ func TestMigrationAddTargetTablesPrimaryKey(t *testing.T) {
 				t.Helper()
 				mg := db.Migrator()
 				for table, indexes := range targetTablesIndexes {
-					hasPK, err := tableHasPrimaryKey(db, table)
+					pkColumns, err := primaryKeyColumns(db, table)
 					require.NoError(t, err)
-					require.True(t, hasPK, "%s has no primary key", table)
+					require.Equal(t, []string{"id"}, pkColumns, "%s primary key", table)
 					for _, index := range indexes {
 						require.True(t, mg.HasIndex(table, index), "%s lost index %s", table, index)
 					}
@@ -7151,6 +7151,58 @@ func TestMigrationAddTargetTablesPrimaryKey(t *testing.T) {
 			var left int64
 			require.NoError(t, db.Model(&tables.TableRoutingTarget{}).Count(&left).Error)
 			require.Zero(t, left)
+		})
+	}
+}
+
+// TestMigrationAddTargetTablesPrimaryKey_OperatorPrimaryKey pins the case of
+// an operator who already keyed the target tables on a column of their own to
+// unblock replication. Target inserts read a generated id back, so on Postgres
+// the migration keeps the operator's key and adds a generated id beside it;
+// SQLite cannot, so there it stops with the steps to take.
+func TestMigrationAddTargetTablesPrimaryKey_OperatorPrimaryKey(t *testing.T) {
+	ctx := context.Background()
+	for _, d := range targetTablesMigrationDBs(t) {
+		t.Run(d.name, func(t *testing.T) {
+			db := d.db
+			if d.name == "sqlite" {
+				require.NoError(t, db.Exec("DROP TABLE model_router_targets").Error)
+				require.NoError(t, db.Exec(`CREATE TABLE model_router_targets (cdc_id integer PRIMARY KEY AUTOINCREMENT, router_id varchar(64) NOT NULL,
+					tier varchar(20) NOT NULL, provider varchar(255), model varchar(255), key_id varchar(255), weight real NOT NULL DEFAULT 1, fallbacks text)`).Error)
+				err := migrationAddTargetTablesPrimaryKey(ctx, db, testMigrationLogger)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "model_router_targets has a primary key on (cdc_id) that Bifrost did not create")
+				return
+			}
+
+			for table := range targetTablesIndexes {
+				require.NoError(t, db.Exec("ALTER TABLE "+table+" ADD COLUMN cdc_id BIGSERIAL PRIMARY KEY").Error)
+			}
+			const publication = "configstore_target_pk_operator_test_pub"
+			require.NoError(t, db.Exec("DROP PUBLICATION IF EXISTS "+publication).Error)
+			require.NoError(t, db.Exec("CREATE PUBLICATION "+publication+" FOR TABLE routing_targets, model_router_targets").Error)
+			t.Cleanup(func() { db.Exec("DROP PUBLICATION IF EXISTS " + publication) })
+			rule := &tables.TableRoutingRule{ID: "rule-a", Name: "rule a", Scope: "global", CelExpression: "true"}
+			require.NoError(t, db.Omit("Targets").Create(rule).Error)
+			require.NoError(t, db.Create(&legacyRoutingTargetNoPK{RuleID: "rule-a", Weight: 1}).Error)
+
+			require.NoError(t, migrationAddTargetTablesPrimaryKey(ctx, db, testMigrationLogger))
+
+			for table := range targetTablesIndexes {
+				pkColumns, err := primaryKeyColumns(db, table)
+				require.NoError(t, err)
+				require.Equal(t, []string{"cdc_id"}, pkColumns, "%s keeps the operator's primary key", table)
+				require.True(t, db.Migrator().HasColumn(table, "id"), "%s gains a generated id", table)
+			}
+			rule.Targets = []tables.TableRoutingTarget{{Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1}}
+			require.NoError(t, newMigrationTestStore(db).UpdateRoutingRule(ctx, rule))
+			var targets []tables.TableRoutingTarget
+			require.NoError(t, db.Find(&targets).Error)
+			require.Len(t, targets, 1)
+			require.Equal(t, uint(2), targets[0].ID, "the existing row took id 1 when the column was added")
+			require.NoError(t, writeModelRouterTargets(ctx, db, "router-a", []tables.TableModelRouterTarget{
+				{Tier: tables.ModelRouterTierSimple, Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1},
+			}))
 		})
 	}
 }

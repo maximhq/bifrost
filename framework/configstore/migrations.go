@@ -18726,47 +18726,69 @@ func targetTablesPrimaryKeyMigration(ctx context.Context, logger schemas.Logger,
 }
 
 // addSurrogatePrimaryKey adds an auto-incrementing id primary key to table when
-// the table exists and has no primary key yet.
+// the table exists and has no primary key yet. Target inserts read the
+// generated id back, so a table an operator already keyed on another column
+// keeps that key and, on PostgreSQL, gains a generated id column beside it.
+// SQLite cannot add a generated column next to an existing primary key, so
+// there the migration stops with the steps to take.
 func addSurrogatePrimaryKey(tx *gorm.DB, logger schemas.Logger, table string) error {
 	if !tx.Migrator().HasTable(table) {
 		return nil
 	}
-	hasPK, err := tableHasPrimaryKey(tx, table)
+	pkColumns, err := primaryKeyColumns(tx, table)
 	if err != nil {
 		return err
 	}
-	if hasPK {
+	if len(pkColumns) == 1 && pkColumns[0] == "id" {
 		return nil
 	}
+	dialect := tx.Dialector.Name()
+	if len(pkColumns) > 0 {
+		hasID, err := hasColumn(tx, table, "id")
+		if err != nil {
+			return err
+		}
+		if hasID {
+			return nil
+		}
+		if dialect != "postgres" {
+			return fmt.Errorf("%s has a primary key on (%s) that Bifrost did not create; drop it, or add an auto-incrementing id column, and restart", table, strings.Join(pkColumns, ", "))
+		}
+		logger.Info("[configstore] %s is keyed on (%s); adding a generated id column beside that key", table, strings.Join(pkColumns, ", "))
+		return tx.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN id BIGSERIAL UNIQUE", tx.Statement.Quote(table))).Error
+	}
 	logger.Info("[configstore] adding id primary key to %s", table)
-	switch tx.Dialector.Name() {
+	switch dialect {
 	case "postgres":
 		return tx.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN id BIGSERIAL PRIMARY KEY", tx.Statement.Quote(table))).Error
 	case "sqlite":
 		return sqliteAddSurrogatePrimaryKey(tx, table)
 	default:
-		return fmt.Errorf("unsupported dialect %q", tx.Dialector.Name())
+		return fmt.Errorf("unsupported dialect %q", dialect)
 	}
 }
 
-// tableHasPrimaryKey reports whether table, in the current schema, has a
-// primary key.
-func tableHasPrimaryKey(tx *gorm.DB, table string) (bool, error) {
-	var count int64
+// primaryKeyColumns returns the columns of table's primary key, in the current
+// schema and in key order, or none when the table has no primary key.
+func primaryKeyColumns(tx *gorm.DB, table string) ([]string, error) {
+	var columns []string
 	switch tx.Dialector.Name() {
 	case "postgres":
-		if err := tx.Raw(`SELECT COUNT(*) FROM information_schema.table_constraints
-			WHERE table_schema = CURRENT_SCHEMA() AND table_name = ? AND constraint_type = 'PRIMARY KEY'`, table).Scan(&count).Error; err != nil {
-			return false, err
+		if err := tx.Raw(`SELECT kcu.column_name FROM information_schema.table_constraints tc
+			JOIN information_schema.key_column_usage kcu
+				ON kcu.constraint_schema = tc.constraint_schema AND kcu.constraint_name = tc.constraint_name
+			WHERE tc.table_schema = CURRENT_SCHEMA() AND tc.table_name = ? AND tc.constraint_type = 'PRIMARY KEY'
+			ORDER BY kcu.ordinal_position`, table).Scan(&columns).Error; err != nil {
+			return nil, err
 		}
 	case "sqlite":
-		if err := tx.Raw(fmt.Sprintf("SELECT COUNT(*) FROM pragma_table_info(%s) WHERE pk > 0", quoteSQLiteIdentifier(table))).Scan(&count).Error; err != nil {
-			return false, err
+		if err := tx.Raw(fmt.Sprintf("SELECT name FROM pragma_table_info(%s) WHERE pk > 0 ORDER BY pk", quoteSQLiteIdentifier(table))).Scan(&columns).Error; err != nil {
+			return nil, err
 		}
 	default:
-		return false, fmt.Errorf("unsupported dialect %q", tx.Dialector.Name())
+		return nil, fmt.Errorf("unsupported dialect %q", tx.Dialector.Name())
 	}
-	return count > 0, nil
+	return columns, nil
 }
 
 // sqliteAddSurrogatePrimaryKey rebuilds a SQLite table with a leading
