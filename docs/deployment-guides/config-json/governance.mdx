@@ -167,6 +167,7 @@ Rate limits cap requests or tokens over a rolling window:
 | `request_reset_duration` | No | Window for request counter |
 | `token_max_limit` | No | Maximum tokens (input + output) in window |
 | `token_reset_duration` | No | Window for token counter |
+| `exclude_cached_read_tokens` | No | When `true`, tokens the provider served from its prompt cache do not count toward `token_max_limit`; cache writes still count. Default `false` |
 
 Attach a rate limit to a virtual key via `virtual_keys[].rate_limit_id`, or to a provider config via `virtual_keys[].provider_configs[].rate_limit_id`.
 
