@@ -439,6 +439,21 @@ func TestEmbeddingOutputEncodings(t *testing.T) {
 			t.Errorf("entry = %+v, want an int8 vector labelled int8", got)
 		}
 	})
+	t.Run("a raw body without base64 overrides a typed base64 request", func(t *testing.T) {
+		t.Parallel()
+		s := newStub(t, http.StatusOK, `{"object":"list","data":[{"object":"embedding","embedding":[0.5,0.25],"index":0}],"model":"voyage-4","usage":{"total_tokens":2}}`)
+		request := embeddingRequest("voyage-4", textInput("a"), &schemas.EmbeddingParameters{EncodingFormat: schemas.Ptr("base64")})
+		request.RawRequestBody = []byte(`{"model":"voyage-4","input":["a"]}`)
+		rawCtx := ctx()
+		rawCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+		resp, bifrostErr := s.provider(t).Embedding(rawCtx, testKey, request)
+		if bifrostErr != nil {
+			t.Fatalf("Embedding: %v", bifrostErr.Error.Message)
+		}
+		if got := resp.Data[0]; len(got.Embedding.EmbeddingArray) != 2 || got.EncodingFormat != "float" {
+			t.Errorf("entry = %+v, want a float vector", got)
+		}
+	})
 	t.Run("a raw query body returns flat contextualized vectors", func(t *testing.T) {
 		t.Parallel()
 		s := newStub(t, http.StatusOK, `{"object":"list","data":[{"object":"list","index":0,"data":[{"object":"embedding","embedding":[0.1,0.2],"index":0}]}],"model":"voyage-context-4","usage":{"total_tokens":2}}`)

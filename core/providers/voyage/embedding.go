@@ -129,7 +129,7 @@ func readEmbeddingOptions(name string, model voyageModel, params *schemas.Embedd
 }
 
 // followRawBody makes the response decoding follow a raw request body, which is what Voyage answers:
-// output_dtype and input_type come from the body, not from the typed request, which a raw body
+// encoding_format, output_dtype and input_type come from the body, not from the typed request, which a raw body
 // may not match. A body that is not available (large-payload passthrough) leaves the options as
 // they are.
 func (o *embeddingOptions) followRawBody(ctx *schemas.BifrostContext, body []byte) {
@@ -139,6 +139,7 @@ func (o *embeddingOptions) followRawBody(ctx *schemas.BifrostContext, body []byt
 	if raw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !raw {
 		return
 	}
+	o.base64 = providerUtils.GetJSONField(body, "encoding_format").String() == schemas.EmbeddingEncodingBase64
 	o.dtypeRequested = schemas.EmbeddingEncodingFloat
 	switch dtype := providerUtils.GetJSONField(body, "output_dtype").String(); dtype {
 	case schemas.EmbeddingEncodingInt8, schemas.EmbeddingEncodingUint8, schemas.EmbeddingEncodingBinary, schemas.EmbeddingEncodingUbinary:
