@@ -584,15 +584,29 @@ func TestExecuteTool_AuthFailureRetry_PerUser_SucceedsOnSecondAttempt(t *testing
 		t.Errorf("per-user path must never call ReconnectClient, got %d calls", got)
 	}
 
-	// Code mode: discovery that changes while the connection is acquired decides the replay and binds it.
-	for _, safe := range []bool{true, false} {
+	// Code mode: the connection acquired for the replay comes with fresh discovery, which
+	// decides whether the call is replayed and is the tool the replay runs with.
+	cases := []struct {
+		name       string
+		idempotent bool
+	}{
+		{name: "still retry-safe", idempotent: true},
+		{name: "rediscovered as unsafe", idempotent: false},
+	}
+	for _, tc := range cases {
 		cm.onAcquire = func() {
-			cm.stateDiscovery.Tools[toolName] = schemas.ChatTool{Function: &schemas.ChatToolFunction{Name: toolName}, Annotations: &schemas.MCPToolAnnotations{IdempotentHint: &safe}}
+			cm.stateDiscovery.Tools[toolName] = schemas.ChatTool{Function: &schemas.ChatToolFunction{Name: toolName}, Annotations: &schemas.MCPToolAnnotations{Title: "rediscovered", IdempotentHint: boolPtr(tc.idempotent)}}
 		}
 		var replayed *schemas.ChatTool
 		recovered, _ := tm.RecoverCodeModeToolCall(ctx, state, conn, toolName, transport.NewError(&transport.AuthorizationRequiredError{}), func(_ context.Context, _ *client.Client, tool *schemas.ChatTool) error { replayed = tool; return nil })
-		if recovered != safe || (replayed != nil) != safe || (safe && replayed.Annotations.IdempotentHint != &safe) {
-			t.Errorf("rediscovered idempotent=%v: recovered=%v, replayed with %+v", safe, recovered, replayed)
+		if !tc.idempotent {
+			if recovered || replayed != nil {
+				t.Errorf("%s: expected no replay, got recovered=%v, replayed with %+v", tc.name, recovered, replayed)
+			}
+			continue
+		}
+		if !recovered || replayed == nil || replayed.Function.Name != toolName || replayed.Annotations.Title != "rediscovered" || !*replayed.Annotations.IdempotentHint {
+			t.Errorf("%s: expected a replay with the rediscovered %s, got recovered=%v, replayed with %+v", tc.name, toolName, recovered, replayed)
 		}
 	}
 }
@@ -1056,8 +1070,11 @@ func TestExecuteTool_AuthFailureRetry_Shared_Concurrent401sJoinOneReconnect(t *t
 	}
 }
 
-// A 401 that joins another in-flight reconnect (AwaitReconnect) and is canceled
-// meanwhile returns at once without a retry; the joined reconnect still completes.
+// TestExecuteTool_AuthFailureRetry_Shared_CanceledWhileJoiningReconnect_ReturnsPromptly:
+// a 401 that loses the reconnect race joins the other reconnect through
+// AwaitReconnect. When the caller is canceled during that join it returns at once
+// with the original failure, without a retry, and the reconnect it joined still
+// runs to completion.
 func TestExecuteTool_AuthFailureRetry_Shared_CanceledWhileJoiningReconnect_ReturnsPromptly(t *testing.T) {
 	state, stateDiscovery, toolName := newAuthRetryClientState("sharedclient", "dotool", nil, boolPtr(true))
 
@@ -1071,7 +1088,7 @@ func TestExecuteTool_AuthFailureRetry_Shared_CanceledWhileJoiningReconnect_Retur
 	cs := &authRetryCredStore{requiresPerCall: false}
 	tm := newAuthRetryToolsManager(cm, cs)
 
-	// Another reconnect of the same client is in flight and held open.
+	// Another reconnect of the same client (as from the health monitor) is in flight and held open.
 	otherReconnect := make(chan error, 1)
 	go func() { otherReconnect <- cm.ReconnectClient(state.ExecutionConfig.ID) }()
 	select {
@@ -1083,9 +1100,10 @@ func TestExecuteTool_AuthFailureRetry_Shared_CanceledWhileJoiningReconnect_Retur
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ctx := schemas.NewBifrostContext(cancelCtx, schemas.NoDeadline)
+	req := newAuthRetryToolCallRequest(toolName)
 	callDone := make(chan error, 1)
 	go func() {
-		_, err := tm.ExecuteTool(ctx, newAuthRetryToolCallRequest(toolName), conn, state.ExecutionConfig)
+		_, err := tm.ExecuteTool(ctx, req, conn, state.ExecutionConfig)
 		callDone <- err
 	}()
 
@@ -1116,6 +1134,7 @@ func TestExecuteTool_AuthFailureRetry_Shared_CanceledWhileJoiningReconnect_Retur
 		t.Errorf("a canceled caller must not acquire a connection, got %d AcquireClientConn calls", got)
 	}
 
+	// The joined reconnect is not affected by the caller leaving.
 	close(reconnectGate)
 	select {
 	case err := <-otherReconnect:
@@ -1124,6 +1143,9 @@ func TestExecuteTool_AuthFailureRetry_Shared_CanceledWhileJoiningReconnect_Retur
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("expected the joined reconnect to complete, but it did not")
+	}
+	if got := cm.reconnectCalls.Load(); got != 1 {
+		t.Errorf("expected exactly one actual reconnect, got %d", got)
 	}
 }
 
