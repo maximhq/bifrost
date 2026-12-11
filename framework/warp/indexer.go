@@ -483,14 +483,27 @@ func embeddingToFloat32(value schemas.EmbeddingStruct) ([]float32, error) {
 	}
 }
 
-func buildLogIndexItem(entry *logstore.Log) (logIndexItem, bool) {
+// IndexableLog reports whether the log indexer could embed entry, judged from its scalar fields
+// alone: a finished chat or Responses row whose content is visible and that Warp did not send
+// itself. It reads no payload, so a caller can use it to skip work on rows the indexer would
+// reject, such as rebuilding the parsed messages of an embedding request.
+func IndexableLog(entry *logstore.Log) bool {
 	if entry == nil || entry.ID == "" || entry.ContentHidden || !terminalWarpLogStatus(entry.Status) || !conversationalWarpObject(entry.Object) {
-		return logIndexItem{}, false
+		return false
 	}
 	if entry.App != nil && strings.EqualFold(strings.TrimSpace(*entry.App), warpAppName) {
-		return logIndexItem{}, false
+		return false
 	}
 	if entry.UserAgent != nil && strings.Contains(strings.ToLower(*entry.UserAgent), "bifrost-warp") {
+		return false
+	}
+	return true
+}
+
+// buildLogIndexItem builds the text and metadata the indexer embeds for entry, or reports false when
+// there is nothing to index.
+func buildLogIndexItem(entry *logstore.Log) (logIndexItem, bool) {
+	if !IndexableLog(entry) {
 		return logIndexItem{}, false
 	}
 	// App and user agent come from headers, so a caller that reaches the model
