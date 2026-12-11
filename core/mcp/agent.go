@@ -212,9 +212,6 @@ func (a *AgentModeExecutor) executeAgent(
 					a.logger.Debug("Tool %s can be auto-executed", toolName)
 					continue
 				} else if toolName == ToolTypeExecuteToolCode {
-					// Build allowed auto-execution tools map for code mode validation
-					allClientNames, allowedAutoExecutionTools := buildAllowedAutoExecutionTools(ctx, clientManager)
-
 					// Parse tool arguments
 					var arguments map[string]interface{}
 					if err := sonic.Unmarshal([]byte(toolCall.Function.Arguments), &arguments); err != nil {
@@ -243,6 +240,12 @@ func (a *AgentModeExecutor) executeAgent(
 					// Step 3: Validate all tool calls against allowedAutoExecutionTools
 					canAutoExecute := true
 					if len(extractedToolCalls) > 0 {
+						// Bindings are built only for the servers the script calls.
+						scriptServers := make(map[string]bool, len(extractedToolCalls))
+						for _, extractedToolCall := range extractedToolCalls {
+							scriptServers[extractedToolCall.serverName] = true
+						}
+						allClientNames, allowedAutoExecutionTools := buildAllowedAutoExecutionTools(ctx, clientManager, scriptServers)
 						// If there are tool calls, we need allowedAutoExecutionTools to validate them
 						if len(allowedAutoExecutionTools) == 0 {
 							a.logger.Debug("%s Validation failed: no allowed auto-execution tools configured", CodeModeLogPrefix)
@@ -559,19 +562,22 @@ func createToolResultMessage(toolCall schemas.ChatAssistantMessageToolCall, resu
 }
 
 // buildAllowedAutoExecutionTools builds a map of client names to their auto-executable tools.
-// It processes code mode clients and lists, for each tool ToolsToAutoExecute allows, every
-// identifier executeToolCode binds it under (see CodeModeBindings), computed from the same
-// model-visible tools the sandbox binds, so a suffixed callable name such as get_user_2 is
-// recognized and a name bound to a tool that is not allowed is not.
+// It processes the code mode clients in servers (the servers a script calls) and lists, for
+// each tool ToolsToAutoExecute allows, every identifier executeToolCode binds it under (see
+// CodeModeToolNames), computed from the same model-visible tools the sandbox binds, so a
+// suffixed callable name such as get_user_2 is recognized and a name bound to a tool that is
+// not allowed is not. Every client's name is still listed, so a call to a server outside
+// servers is never mistaken for a built-in.
 //
 // Parameters:
 //   - ctx: Context for accessing client tools
 //   - clientManager: Client manager for accessing MCP clients
+//   - servers: The servers the script calls; only their bindings are built
 //
 // Returns:
 //   - []string: List of all client names
 //   - map[string][]string: Map of client names to their auto-executable tool names (as they appear in code)
-func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager ClientManager) ([]string, map[string][]string) {
+func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager ClientManager, servers map[string]bool) ([]string, map[string][]string) {
 	allowedTools := make(map[string][]string)
 	availableToolsPerClient := clientManager.GetToolPerClient(WithModelToolsOnly(ctx))
 	allClientNames := []string{}
@@ -583,8 +589,8 @@ func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager C
 		}
 		allClientNames = append(allClientNames, clientName)
 
-		// Only include code mode clients
-		if !client.ExecutionConfig.CodeModeFor(ctx) {
+		// Only include code mode clients the script calls
+		if !servers[clientName] || !client.ExecutionConfig.CodeModeFor(ctx) {
 			continue
 		}
 
@@ -606,7 +612,8 @@ func buildAllowedAutoExecutionTools(ctx *schemas.BifrostContext, clientManager C
 					rawNames = append(rawNames, tool.Function.Name)
 				}
 			}
-			for identifier, rawName := range CodeModeBindings(clientName, rawNames) {
+			_, bindings := CodeModeToolNames(clientName, rawNames)
+			for identifier, rawName := range bindings {
 				if toolsToAutoExecute.Contains(StripClientPrefix(rawName, clientName)) {
 					autoExecutableTools = append(autoExecutableTools, identifier)
 				}
