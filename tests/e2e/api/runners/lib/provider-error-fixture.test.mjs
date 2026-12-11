@@ -93,3 +93,30 @@ test("upstream-zero-cost reports a zero usage.cost", async (t) => {
     .find((chunk) => chunk.usage);
   assert.equal(usage && usage.usage.cost, 0);
 });
+
+// The routing wiring's Nadir scenario drives the complexity router through /v1/decisions: a marker in
+// the user turn picks the tier, "slow" answers after the classifier's timeout, and an input with no
+// marker is refused rather than classified.
+test("/v1/decisions answers the marked tier to the request's question, slow late, and refuses no marker", async (t) => {
+  const post = await startFixture(t);
+  const decision = (text) => ({
+    model: "nadir-complexity",
+    input: [{ role: "user", content: text }],
+    questions: [{ type: "choice", name: "complexity_tier", choices: [{ value: "SIMPLE" }, { value: "MEDIUM" }, { value: "COMPLEX" }] }],
+  });
+  for (const tier of ["SIMPLE", "MEDIUM", "COMPLEX"]) {
+    const res = await post(decision(`[fixture-tier:${tier}] a task`), "/v1/decisions");
+    assert.equal(res.status, 200, tier);
+    const body = await res.json();
+    assert.equal(body.model, "nadir-complexity", tier);
+    assert.deepEqual(body.answers.map((a) => [a.type, a.name, a.choice]), [["choice", "complexity_tier", tier]], tier);
+  }
+  const started = Date.now();
+  const slow = await post(decision("[fixture-tier:slow] a task"), "/v1/decisions");
+  assert.equal(slow.status, 200, "slow");
+  assert.equal((await slow.json()).answers[0].choice, "COMPLEX", "slow");
+  assert.ok(Date.now() - started >= 1900, `slow answered after ${Date.now() - started}ms, expected about 2000ms`);
+  const unmarked = await post(decision("a task with no marker"), "/v1/decisions");
+  assert.equal(unmarked.status, 400, "no marker");
+  assert.equal((await unmarked.json()).error.code, "no_tier_marker", "no marker");
+});

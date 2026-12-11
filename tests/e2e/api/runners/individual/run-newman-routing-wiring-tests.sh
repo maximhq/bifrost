@@ -146,9 +146,39 @@ if [ "$ci_normalized" = "1" ] || [ "$ci_normalized" = "true" ]; then
     cmd+=(--reporter-cli-no-failures false)
 fi
 
+# The offline scenarios (fixture-backed providers and the Nadir decision model) are answered by the
+# provider-error fixture, which needs no credentials. It runs beside the server for the whole run.
+FIXTURE_PORT="${PROVIDER_ERROR_FIXTURE_PORT:-$((PORT + 100))}"
+FIXTURE_LOG="$API_DIR/$REPORT_DIR/provider-error-fixture.log"
+# stop_clean_bifrost reads $? to decide whether to keep the server log, so the run's exit code is
+# restored before it is called.
+stop_runner_processes() {
+    local code=$?
+    if [ -n "${FIXTURE_PID:-}" ]; then
+        kill "$FIXTURE_PID" 2>/dev/null || true
+    fi
+    if [ -n "$BIFROST_BINARY" ]; then
+        (exit "$code")
+        stop_clean_bifrost "$API_DIR/$REPORT_DIR"
+    fi
+    return "$code"
+}
+trap stop_runner_processes EXIT
+PROVIDER_ERROR_FIXTURE_PORT="$FIXTURE_PORT" node "$SCRIPT_DIR/../provider-error-fixture.mjs" > "$FIXTURE_LOG" 2>&1 &
+FIXTURE_PID=$!
+for _ in $(seq 1 50); do
+    grep -q "listening" "$FIXTURE_LOG" 2>/dev/null && break
+    sleep 0.1
+done
+if ! grep -q "listening" "$FIXTURE_LOG" 2>/dev/null; then
+    echo -e "${RED}Error: the provider-error fixture did not start on port $FIXTURE_PORT${NC}" >&2
+    cat "$FIXTURE_LOG" >&2
+    exit 1
+fi
+cmd+=(--env-var "provider_error_fixture_url=http://127.0.0.1:$FIXTURE_PORT")
+
 if [ -n "$BIFROST_BINARY" ]; then
     source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
-    trap 'stop_clean_bifrost "$API_DIR/$REPORT_DIR"' EXIT
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
     BIFROST_BASE_URL="http://localhost:$PORT"
 fi

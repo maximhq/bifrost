@@ -81,6 +81,32 @@ const azureFiltered = () => ({
 	}),
 });
 
+// POST /v1/decisions answers a decision provider's request in OpenAI's Decisions shape: one choice answer
+// to the request's first question, which is the complexity_tier question when the complexity router asks.
+// The router sends the latest user turn as the input, so a marker in that text picks the answer:
+// "[fixture-tier:SIMPLE]", "[fixture-tier:MEDIUM]" or "[fixture-tier:COMPLEX]" answers that tier, and
+// "[fixture-tier:slow]" answers COMPLEX after SLOW_MS, past a short classifier timeout. An input with no
+// marker is refused with 400, so a request the case did not script cannot pass as a classification.
+const DECISION_TIER_MARKER = /\[fixture-tier:(SIMPLE|MEDIUM|COMPLEX|slow)\]/;
+const decisionFor = (body) => {
+	const match = JSON.stringify(body.input ?? "").match(DECISION_TIER_MARKER);
+	if (!match) {
+		return { status: 400, headers: {}, body: errorBody("no [fixture-tier:...] marker in the decision input", "invalid_request_error", "no_tier_marker") };
+	}
+	const slow = match[1] === "slow";
+	const question = Array.isArray(body.questions) && body.questions[0] && typeof body.questions[0].name === "string" ? body.questions[0].name : null;
+	return {
+		status: 200,
+		headers: {},
+		delayMs: slow ? SLOW_MS : 0,
+		body: JSON.stringify({
+			model: typeof body.model === "string" ? body.model : "",
+			answers: [{ type: "choice", name: question, choice: slow ? "COMPLEX" : match[1], confidence: 0.9 }],
+			usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+		}),
+	};
+};
+
 // OpenAI pairs a reasoning item's id with its encrypted_content and rejects a replay whose id does not
 // match the token. The fixture issues one reasoning item and enforces that pairing on replay, which is
 // how a gateway that mints a fresh id on replay shows up as a 400.
@@ -170,7 +196,7 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
-	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages")) {
+	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1/decisions")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
 	const chunks = [];
@@ -234,6 +260,13 @@ const server = http.createServer((req, res) => {
 		const auth = req.headers.authorization;
 		if (auth !== undefined && auth !== "Bearer test-key") {
 			return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
+		}
+		if (path === "/v1/decisions") {
+			const r = decisionFor(parsed);
+			if (r.delayMs) {
+				return setTimeout(() => send(r.status, r.headers, r.body), r.delayMs);
+			}
+			return send(r.status, r.headers, r.body);
 		}
 		if (model === "upstream-fixed-length-short" || model === "upstream-fixed-length-ok") {
 			// finish_reason makes this semantically complete even without [DONE].
