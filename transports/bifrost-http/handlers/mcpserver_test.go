@@ -121,6 +121,23 @@ func TestConvertToolFunctionParametersToMCPInputSchemaReadsRawParameters(t *test
 	assert.JSONEq(t, `{"type":"string"}`, string(city))
 }
 
+// Raw parameters with a member the typed fields cannot hold ("items": true) do not decode, so
+// tools/list sends the caller's schema as written rather than an empty one.
+func TestGatewayToolSendsUndecodableRawParametersAsWritten(t *testing.T) {
+	schema := `{"type":"object","properties":{"city":{"type":"string"}},"items":true}`
+	params, err := schemas.NewRawToolFunctionParameters([]byte(schema))
+	require.NoError(t, err)
+	_, err = params.Materialize()
+	require.Error(t, err, "the schema must fail the typed decode for this test to mean anything")
+
+	listed, err := json.Marshal(gatewayTool(schemas.ChatTool{
+		Type:     schemas.ChatToolTypeFunction,
+		Function: &schemas.ChatToolFunction{Name: "lookup_weather", Parameters: params},
+	}))
+	require.NoError(t, err)
+	assert.JSONEq(t, schema, gjson.GetBytes(listed, "inputSchema").Raw)
+}
+
 // Forwarding upstream MCP `instructions` on the gateway's own initialize response.
 
 // fakeInstructionsToolManager reports a fixed aggregate and records the context it was asked

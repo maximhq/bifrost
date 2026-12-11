@@ -552,7 +552,7 @@ func gatewayTool(tool schemas.ChatTool) mcp.Tool {
 		description = *tool.Function.Description
 	}
 
-	inputSchema := convertToolFunctionParametersToMCPInputSchema(tool.Function.Parameters)
+	inputSchema, rawInputSchema := gatewayInputSchema(tool.Function.Parameters)
 
 	// Map Bifrost annotations back to MCP tool annotations
 	var toolAnnotation mcp.ToolAnnotation
@@ -567,10 +567,11 @@ func gatewayTool(tool schemas.ChatTool) mcp.Tool {
 	}
 
 	serverTool := mcp.Tool{
-		Name:        tool.Function.Name,
-		Description: description,
-		InputSchema: inputSchema,
-		Annotations: toolAnnotation,
+		Name:           tool.Function.Name,
+		Description:    description,
+		InputSchema:    inputSchema,
+		RawInputSchema: rawInputSchema,
+		Annotations:    toolAnnotation,
 	}
 	if tool.MCP != nil {
 		serverTool.Title, serverTool.Icons, serverTool.RawOutputSchema = tool.MCP.Title, tool.MCP.Icons, tool.MCP.OutputSchema
@@ -1206,6 +1207,20 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 func getVKFromRequest(ctx *fasthttp.RequestCtx) string {
 	vk, _ := lib.ResolveVirtualKeyFromHeaders(ctx)
 	return vk
+}
+
+// gatewayInputSchema returns a tool's input schema as tools/list sends it. Raw parameters with a
+// member the typed fields cannot hold ("items": true) do not decode, so they are sent as written
+// in the raw schema, which mcp-go uses in place of the typed one; the typed schema is then empty.
+func gatewayInputSchema(params *schemas.ToolFunctionParameters) (mcp.ToolInputSchema, []byte) {
+	if params != nil {
+		typed, err := params.Materialize()
+		if err != nil {
+			return mcp.ToolInputSchema{}, params.RawJSON()
+		}
+		params = typed
+	}
+	return convertToolFunctionParametersToMCPInputSchema(params), nil
 }
 
 func convertToolFunctionParametersToMCPInputSchema(params *schemas.ToolFunctionParameters) mcp.ToolInputSchema {
