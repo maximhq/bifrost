@@ -722,9 +722,8 @@ func TestWebSearch_TrailingThinkingKeptOnResponse(t *testing.T) {
 // ptcThinkingTurn is a real claude-opus-5-5 turn (web_search_20260209 + web_fetch_20260209
 // with adaptive thinking), with signatures, encrypted content and code trimmed: thinking
 // runs sit between programmatic (code-execution-spawned) searches and fetches, as Anthropic
-// returns them. Bifrost used to hoist every thinking block to the front of this turn, on
-// the non-streaming response and on replay, which Anthropic rejects with "thinking blocks
-// in the latest assistant message cannot be modified" (#9156).
+// returns them. Each signed thinking block must keep its position relative to the content
+// before it, on the non-streaming response and on replay.
 const ptcThinkingTurn = `[{"type":"thinking","thinking":"","signature":"CAQS2wUKEAgUGAI4AUIIdGhp"},
 {"type":"server_tool_use","id":"srvtoolu_016wh5ET1VAfvzFrjRzRqczW","name":"code_execution","input":{"code":"r = await web_search({\"query\": \"Monzo Bank Limited Companies"},"caller":{"type":"direct"}},
 {"type":"server_tool_use","id":"srvtoolu_011DgX34zbDQQK37J7tNTKkA","name":"web_search","input":{"query":"Monzo Bank Limited Companies House officers 09446231"},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_016wh5ET1VAfvzFrjRzRqczW"}},
@@ -743,11 +742,12 @@ const ptcThinkingTurn = `[{"type":"thinking","thinking":"","signature":"CAQS2wUK
 {"type":"thinking","thinking":"","signature":"CAQSwAkKEAgUGAI4AUIIdGhp"},
 {"type":"text","text":"Monzo was founded in London in 2015 by five people."}]`
 
-// thinkingSegments collapses a turn to its thinking blocks (by signature) and, between
-// them, the blocks produced there, sorted. A thinking block's signature binds to the
-// content before it, so each one must keep the same blocks before it; the order of the
-// blocks of one programmatic call between two thinking runs is not compared, since the
-// converter rebuilds a nested call next to its code_execution pair and Anthropic accepts that.
+// thinkingSegments collapses a turn to its thinking blocks (by signature, or by data when
+// redacted) and, between them, the blocks produced there, sorted. A thinking block's
+// signature binds to the content before it, so each one must keep the same blocks before
+// it; the order of the blocks of one programmatic call between two thinking runs is not
+// compared, since the converter rebuilds a nested call next to its code_execution pair and
+// Anthropic accepts that.
 func thinkingSegments(blocks []AnthropicContentBlock) []string {
 	var out, segment []string
 	flush := func() {
@@ -762,10 +762,15 @@ func thinkingSegments(blocks []AnthropicContentBlock) []string {
 		case b.Type == AnthropicContentBlockTypeThinking && b.Signature != nil:
 			flush()
 			out = append(out, "thinking:"+*b.Signature)
+		case b.Type == AnthropicContentBlockTypeRedactedThinking && b.Data != nil:
+			flush()
+			out = append(out, "redacted_thinking:"+*b.Data)
 		case b.ID != nil:
 			segment = append(segment, string(b.Type)+":"+*b.ID)
 		case b.ToolUseID != nil:
 			segment = append(segment, string(b.Type)+":"+*b.ToolUseID)
+		case b.Text != nil:
+			segment = append(segment, string(b.Type)+":"+*b.Text)
 		default:
 			segment = append(segment, string(b.Type))
 		}
