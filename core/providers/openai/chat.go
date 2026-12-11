@@ -33,6 +33,17 @@ func (req *OpenAIChatRequest) ToBifrostChatRequest(ctx *schemas.BifrostContext) 
 	}
 }
 
+// chatToolImagesSupported reports whether a tool's images may move into user
+// content for this destination. The datasheet's supports_vision decides when the
+// model has a record. Without one, only OpenAI and Azure OpenAI (and custom
+// providers built on them) default to yes: every other OpenAI-compatible host
+// serves text-only models that reject an image_url part with a 400, so they keep
+// the placeholder.
+func chatToolImagesSupported(ctx *schemas.BifrostContext, caps schemas.ModelCaps, provider schemas.ModelProvider) bool {
+	base := schemas.ResolveBaseProvider(ctx, provider)
+	return caps.SupportsVision(base == schemas.OpenAI || base == schemas.Azure)
+}
+
 // ToOpenAIChatRequest converts a Bifrost chat completion request to OpenAI format
 func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostChatRequest) *OpenAIChatRequest {
 	if bifrostReq == nil || bifrostReq.Input == nil {
@@ -44,8 +55,41 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 
 	openaiReq := &OpenAIChatRequest{
 		Model:    bifrostReq.Model,
-		Messages: ConvertBifrostMessagesToOpenAIMessages(bifrostReq.Input),
+		Messages: convertBifrostMessagesToOpenAIMessages(bifrostReq.Input, chatToolImagesSupported(ctx, caps, bifrostReq.Provider)),
 		Provider: bifrostReq.Provider,
+	}
+
+	// OpenRouter replays reasoning_details (signed thinking, redacted blocks) to the underlying
+	// model; without it Claude re-reasons every tool-call turn. A message whose details are all
+	// unsigned text adds nothing reasoning_content lacks and can become an unsigned Claude
+	// thinking block, so details are sent only for messages where one carries a signature or
+	// encrypted data, and then whole: OpenRouter needs the model's sequence unmodified.
+	//
+	// openaiReq.Messages may be longer than bifrostReq.Input because hoistChatToolResultImages
+	// injects extra user messages when a tool result contains images but has no following user
+	// turn. Use a separate inputAssistIdx that tracks only the assistant messages in Input so
+	// the two slices stay aligned regardless of injected messages.
+	if schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) == schemas.OpenRouter {
+		inputAssistIdx := 0
+		for i := range openaiReq.Messages {
+			assistantMessage := openaiReq.Messages[i].OpenAIChatAssistantMessage
+			if assistantMessage == nil {
+				continue
+			}
+			for inputAssistIdx < len(bifrostReq.Input) && bifrostReq.Input[inputAssistIdx].ChatAssistantMessage == nil {
+				inputAssistIdx++
+			}
+			if inputAssistIdx >= len(bifrostReq.Input) {
+				break
+			}
+			details := bifrostReq.Input[inputAssistIdx].ChatAssistantMessage.ReasoningDetails
+			if slices.ContainsFunc(details, func(d schemas.ChatReasoningDetails) bool {
+				return (d.Signature != nil && *d.Signature != "") || (d.Data != nil && *d.Data != "")
+			}) {
+				assistantMessage.ReasoningDetails = details
+			}
+			inputAssistIdx++
+		}
 	}
 
 	if !caps.SupportsDeveloperRole(true) {
@@ -90,12 +134,17 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 
 		// Normalize tool parameters for deterministic JSON serialization (improves prompt caching)
 		if len(openaiReq.ChatParameters.Tools) > 0 {
+			// OpenAI and Azure Chat Completions reject a root composition on every model; only
+			// their Responses API takes one, so the model's capability does not apply here.
+			baseProvider := schemas.ResolveBaseProvider(ctx, bifrostReq.Provider)
+			flattenRoot := baseProvider == schemas.OpenAI || baseProvider == schemas.Azure ||
+				!caps.SupportsRootSchemaComposition(schemas.ModelSupportsRootSchemaComposition(capModel))
 			normalizedTools := make([]schemas.ChatTool, len(openaiReq.ChatParameters.Tools))
 			for i, tool := range openaiReq.ChatParameters.Tools {
 				normalizedTools[i] = tool
 				if tool.Function != nil && tool.Function.Parameters != nil {
 					funcCopy := *tool.Function
-					funcCopy.Parameters = tool.Function.Parameters.Normalized()
+					funcCopy.Parameters = schemas.FlattenRootCompositionIf(tool.Function.Parameters, flattenRoot).Normalized()
 					normalizedTools[i].Function = &funcCopy
 					// The by-value copy carried over any precomputed serialized cache
 					// (shared MCP tools cache it at the source). Drop it so MarshalJSON
@@ -175,7 +224,7 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		openaiReq.stripReasoningDetailsExceptToolCalls()
 		openaiReq.downgradeJSONSchemaToJSONObject()
 		return openaiReq
-	case schemas.Groq, schemas.Cerebras:
+	case schemas.Groq, schemas.Cerebras, schemas.VLLM:
 		openaiReq.filterOpenAISpecificParameters(caps)
 		openaiReq.renameAssistantReasoningToAlias()
 		return openaiReq
@@ -269,8 +318,11 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		if isCustomProvider, ok := ctx.Value(schemas.BifrostContextKeyIsCustomProvider).(bool); ok && isCustomProvider {
 			// A custom provider reports its own name, so a DeepSeek-based one lands here
 			// and still needs the json_schema downgrade DeepSeek's endpoint requires.
-			if schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) == schemas.DeepSeek {
+			switch schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) {
+			case schemas.DeepSeek:
 				openaiReq.downgradeJSONSchemaToJSONObject()
+			case schemas.VLLM:
+				openaiReq.renameAssistantReasoningToAlias()
 			}
 			return openaiReq
 		}

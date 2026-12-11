@@ -211,6 +211,7 @@
 		"rotateDescription": "<b0>{{name}}</b0> 的当前密钥将立即失效，此后投递将使用新密钥签名。请在轮换后立即更新接收方。",
 		"deleted": "Webhook 端点已成功删除",
 		"rotated": "签名密钥已成功轮换",
+		"rotatedNotLoaded": "签名密钥已轮换，但尚未生效，投递可能仍使用之前的密钥签名。下次修改并保存该端点，或服务器重启后，新密钥即会生效。",
 		"enabledSuccess": "端点已启用",
 		"disabledSuccess": "端点已禁用",
 		"testDelivered": "测试已送达，接收方返回 {{code}}",
@@ -258,6 +259,7 @@
 			"createEndpoint": "创建端点",
 			"updated": "Webhook 端点已成功更新",
 			"created": "Webhook 端点已成功创建",
+			"createdNotLoaded": "Webhook 端点已创建，但尚未生效，不会接收任何事件。请编辑并保存该端点以应用。",
 			"nameRequired": "名称为必填项",
 			"urlRequired": "URL 为必填项",
 			"urlInvalid": "请输入有效的 HTTP(S) URL",
@@ -409,6 +411,24 @@
 		"unlockTitle": "解锁项目以限定访问与支出",
 		"unlockDescription": "此功能属于 Bifrost 企业版许可证。项目由请求主动选择：它在调用方已有权限之外再授予访问，并决定花费记入谁的账本。"
 	},
+	"finops": {
+		"overview": {
+			"unlockTitle": "在一处查看所有提供商的 AI 支出",
+			"unlockDescription": "此功能属于 Bifrost 企业版许可证。FinOps 从你的提供商账户读取已开票成本，并显示其中有多少支出经过了 Bifrost。"
+		},
+		"connections": {
+			"unlockTitle": "连接提供商账单账户",
+			"unlockDescription": "此功能属于 Bifrost 企业版许可证。以只读权限连接 OpenAI、Anthropic、AWS Bedrock、Vertex AI 和 Azure OpenAI 的账单。"
+		},
+		"explorer": {
+			"unlockTitle": "按模型和账户拆分 AI 支出",
+			"unlockDescription": "此功能属于 Bifrost 企业版许可证。逐个模型对比已开票支出与 Bifrost 记录的数据。"
+		},
+		"forecast": {
+			"unlockTitle": "预测 AI 支出并发现异常",
+			"unlockDescription": "此功能属于 Bifrost 企业版许可证。对照预算预测本月支出，并在支出激增时收到告警。"
+		}
+	},
 	"userRankings": {
 		"unlockTitle": "解锁用户排行以获得更好可见性"
 	},
@@ -475,13 +495,19 @@
 		"maximumSpend": "最大支出（美元）",
 		"noBudgetLimits": "尚未配置预算上限。",
 		"removeBudgetAria": "移除预算 {{number}}",
-		"duplicateResetPeriod": "重置周期重复；每条预算必须使用不同的周期。"
+		"duplicateResetPeriod": "重置周期重复；每条预算必须使用不同的周期。",
+		"contentLogging": "内容日志",
+		"contentLoggingInherit": "继承",
+		"contentLoggingOff": "此团队关闭",
+		"contentLoggingOn": "此团队开启",
+		"contentLoggingHelp": "是否把此团队流量的请求和响应内容写入日志。团队优先于其虚拟密钥和提供商密钥，因此密钥无法重新开启团队已关闭的内容。「关闭」也会从连接器导出中去掉内容。在允许按请求覆盖时，单次请求的请求头仍然生效。"
 	},
 	"filters": {
 		"filters": "筛选",
 		"hideFilters": "隐藏筛选",
 		"reset": "重置",
 		"noResults": "无结果",
+		"unassigned": "未分配",
 		"search": "搜索…",
 		"useValue": "使用<medium0>“{{value}}”</medium0>",
 		"status": "状态",

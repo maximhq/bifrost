@@ -23,6 +23,12 @@
 		"circuitBreaker": "熔斷器",
 		"pricingOverrides": "定價覆蓋",
 		"modelSettings": "模型設定",
+		"finops": "FinOps",
+		"finopsOverview": "概覽",
+		"finopsConnections": "連線",
+		"finopsExplorer": "成本瀏覽器",
+		"finopsForecast": "預測",
+		"finopsAnomalies": "異常",
 		"mcpGateway": "MCP伺服器",
 		"mcpCatalog": "MCP 目錄",
 		"mcpLibrary": "MCP 庫",
@@ -81,9 +87,10 @@
 		"agentSettings": "代理設定",
 		"orgChart": "組織結構圖",
 		"incidents": "事件",
-		"cluster": "簇",
+		"systemHealth": "系統健康",
 		"clusterNodes": "節點",
 		"clusterStorage": "貯存",
+		"inMemoryData": "記憶體資料",
 		"skills": "技能",
 		"skillsSettings": "技能設定"
 	},
@@ -107,6 +114,7 @@
 		"circuitBreaker": "主端點失敗時自動回退",
 		"pricingOverrides": "作用域定價覆蓋",
 		"modelSettings": "模型與路由配置",
+		"finops": "所有供應商帳戶的 AI 支出",
 		"mcpGateway": "MCP 配置",
 		"mcpCatalog": "MCP 工具目錄",
 		"mcpLibrary": "安裝精選 MCP 伺服器",
@@ -165,11 +173,12 @@
 		"agentSettings": "代理網關配置",
 		"orgChart": "跨業務部門、團隊和使用者的預算和使用情況",
 		"guardrailIncidents": "請求被護欄阻止或標記",
-		"cluster": "監控 Bifrost 集群",
+		"systemHealth": "監控節點、儲存和記憶體資料",
 		"clusterNodes": "節點健康狀況、CPU、記憶體和請求率",
 		"clusterStorage": "配置和日誌儲存資料庫、池和慢速查詢",
+		"inMemoryData": "每個節點在記憶體中保存的條目數和估算大小",
 		"clusterIncidents": "記憶體、訊息傳遞和資料庫事件",
-		"clusterSettings": "監控、樣本保留和記憶體閾值",
+		"clusterSettings": "快照、監控、樣本保留和記憶體閾值",
 		"adaptiveRoutingIncidents": "自適應路由事件",
 		"skills": "管理技能和市場設置",
 		"skillsSettings": "技能市場配置"
@@ -324,6 +333,7 @@
 		"promptRepository": "提示詞倉庫",
 		"modelProviders": "模型供應商",
 		"routingTree": "路由樹",
+		"systemHealthSettings": "系統健康設定",
 		"userProvisioning": "使用者配置"
 	},
 	"error": {
@@ -459,7 +469,15 @@
 			"label": "問題",
 			"skip": "跳過",
 			"orType": "或在下方輸入你自己的回答。",
-			"skipAnswer": "請自行判斷，並說明你的假設。"
+			"skipAnswer": "請自行判斷，並說明你的假設。",
+			"confirm": {
+				"subtitle": "確認後，Warp 將執行此變更。",
+				"destructiveSubtitle": "確認後，Warp 將執行此變更。請仔細檢查。",
+				"cannotUndo": "此操作無法復原。",
+				"noArguments": "無參數。",
+				"cancel": "取消",
+				"confirm": "確認"
+			}
 		},
 		"message": {
 			"whatThisCovers": "涵蓋內容",

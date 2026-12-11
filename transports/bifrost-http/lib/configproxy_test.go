@@ -38,7 +38,7 @@ func bootProxy(t *testing.T, tempDir string, dashboardEdit *configstoreTables.Gl
 	if dashboardEdit != nil {
 		require.NoError(t, config.ConfigStore.UpdateProxyConfig(ctx, dashboardEdit))
 	}
-	return stored, config.ProxyConfig
+	return stored, config.GlobalProxyConfig()
 }
 
 // TestLoadProxyConfig_AppliesTheDeclaration: a proxy declared in config.json is stored as the

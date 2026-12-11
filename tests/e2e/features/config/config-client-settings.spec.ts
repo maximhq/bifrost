@@ -1,6 +1,8 @@
 import { coreConfigApi } from '../../core/actions/api'
 import { expect, test } from '../../core/fixtures/base.fixture'
-import type { Page } from '@playwright/test'
+import type { Page, WebSocketRoute } from '@playwright/test'
+import { existsSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { ConfigSettingsState } from './pages/config-settings.page'
 import { DefaultCoreConfig } from '../../../../ui/lib/types/coreConfigDefaults'
 
@@ -109,6 +111,34 @@ async function mockUnconfiguredInstance(page: Page, state = { disableOnboarding:
 
 test.describe('Onboarding widget snooze', () => {
   test.use({ skipAutoLogin: true })
+
+  test('checklist reads one virtual key on load and after a change notification', async ({ page }) => {
+    test.skip(!existsSync(resolve(__dirname, '../../../../ui/app/enterprise')), 'Virtual-key checklist requires an enterprise UI build')
+    const queries: URL[] = []
+    let socket: WebSocketRoute | undefined
+    await page.routeWebSocket('**/ws*', ws => { socket = ws })
+    await mockUnconfiguredInstance(page)
+    await page.route('**/api/scim/providers', route => route.fulfill({ json: { providers: [] } }))
+    await page.route('**/api/governance/users/me/permissions', route => route.fulfill({ json: {
+      permissions: { VirtualKeys: { View: true }, Governance: { View: true }, UserProvisioning: { View: true } },
+      role_dac: 'all_data',
+    } }))
+    await page.route('**/api/governance/virtual-keys*', async route => {
+      queries.push(new URL(route.request().url()))
+      await route.fulfill({ json: { virtual_keys: [], count: 0, total_count: 45087, limit: 1, offset: 0 } })
+    })
+    await page.goto('/workspace/config/client-settings')
+    await expect(page.getByTestId('onboarding-step-virtual-keys')).toBeVisible()
+    await expect.poll(() => queries.length).toBeGreaterThan(0)
+    await expect.poll(() => socket !== undefined).toBe(true)
+    expect(queries.every(url => url.searchParams.get('limit') === '1' && url.searchParams.get('offset') === '0')).toBe(true)
+
+    await page.getByTestId('onboarding-widget-close').click()
+    const count = queries.length
+    socket!.send(JSON.stringify({ type: 'store_update', tags: ['VirtualKeys'] }))
+    await expect.poll(() => queries.length).toBeGreaterThan(count)
+    expect(queries.every(url => url.searchParams.get('limit') === '1' && url.searchParams.get('offset') === '0')).toBe(true)
+  })
 
   test('remind me later opens a picker above the widget and snoozes it', async ({ page }) => {
     await mockUnconfiguredInstance(page)
@@ -335,5 +365,60 @@ test.describe('Client Settings', () => {
     const after = await coreConfigApi.get(request)
     expect(after.client_config.bifrost_url).toEqual(before.client_config.bifrost_url)
     expect(after.framework_config.openapi_url).toEqual(before.framework_config.openapi_url)
+  })
+})
+
+test.describe('Auto mode classifier model picker', () => {
+  test.use({ skipAutoLogin: true })
+
+  test('checks the exact custom classifier name before offering it', async ({ page }) => {
+    await mockUnconfiguredInstance(page, { disableOnboarding: true })
+    await page.route('**/api/providers', route => route.fulfill({ json: { providers: [{ name: 'openrouter' }] } }))
+    await page.route('**/api/models?**', route => {
+      const params = new URL(route.request().url()).searchParams
+      const supported = params.get('classifier_score') === 'true' && params.get('query') === 'team/deployment'
+      return route.fulfill({ json: { models: [], total: 0, classifier_score_supported: supported } })
+    })
+    await page.goto('/workspace/config/client-settings')
+    await page.getByTestId('client-settings-classifier-provider').click()
+    await page.getByRole('option', { name: /openrouter/i }).click()
+    const picker = page.getByTestId('client-settings-classifier')
+    await picker.click()
+    const search = page.getByPlaceholder('Search models...')
+    await search.fill('team/deployment')
+    await expect(page.getByRole('option', { name: /Use team\/deployment/i })).toBeVisible()
+    const response = page.waitForResponse(res => new URL(res.url()).searchParams.get('query') === 'embed-only')
+    await search.fill('embed-only')
+    await response
+    await expect(page.getByRole('option', { name: /Use embed-only/i })).toHaveCount(0)
+    await search.fill('team/deployment')
+    await page.getByRole('option', { name: /Use team\/deployment/i }).click()
+    await expect(picker).toContainText('team/deployment')
+  })
+
+  test('preserves the model namespace under the selected provider', async ({ page }) => {
+    await mockUnconfiguredInstance(page, { disableOnboarding: true })
+    await page.route('**/api/providers', route => route.fulfill({ json: { providers: [{ name: 'openrouter' }] } }))
+    const model = 'anthropic/claude-sonnet-4'
+    await page.route('**/api/models?**', route => {
+      const provider = new URL(route.request().url()).searchParams.get('provider')
+      return route.fulfill({ json: { models: provider === 'openrouter' ? [{ provider, name: model }] : [], total: provider === 'openrouter' ? 1 : 0 } })
+    })
+    await page.goto('/workspace/config/client-settings')
+    for (const field of ['classifier', 'reviewer']) {
+      const picker = page.getByTestId('client-settings-' + field)
+      await expect(picker).toBeDisabled()
+      await page.getByTestId('client-settings-' + field + '-provider').click()
+      await page.getByRole('option', { name: /openrouter/i }).click()
+      await picker.click()
+      await page.getByRole('option').filter({ hasText: model }).first().click()
+      await expect(picker).toContainText(model)
+    }
+    const saving = page.waitForRequest(req => req.method() === 'PUT' && new URL(req.url()).pathname === '/api/config')
+    await page.getByTestId('client-settings-save-btn').click()
+    expect((await saving).postDataJSON().client_config.safeguards_classifier).toEqual({
+      classifier: { provider: 'openrouter', model },
+      reviewer: { provider: 'openrouter', model },
+    })
   })
 })

@@ -1,7 +1,6 @@
 package routing
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,7 +8,6 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/kvstore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 )
 
@@ -23,56 +21,31 @@ const (
 	claudeCodeAgentIDHeader   = "x-claude-code-agent-id"
 	codexParentThreadIDHeader = "x-codex-parent-thread-id"
 	codexThreadIDHeader       = "thread-id"
+
+	// Claude Code's request class header and the classes that are not turns of a conversation;
+	// see complexityRequestRoleOf.
+	claudeCodeRequestClassHeader = "x-claude-code-request-class"
+	claudeCodeAuxiliaryClass     = "auxiliary"
+	claudeCodeCompactionClass    = "compaction"
+)
+
+// complexityRequestRole is how a request relates to the complexity state of the agent that sent it.
+type complexityRequestRole uint8
+
+const (
+	// complexityTurnRequest is a turn of the agent's conversation: it reads and writes the
+	// agent's turn and session tiers.
+	complexityTurnRequest complexityRequestRole = iota
+	// complexityForkedSideRequest is a side request built on the conversation's prompt, such as a
+	// compaction or a suggested follow-up. On another model it could not reuse the
+	// conversation's cached prompt, so it follows the agent's tier, and it writes no state.
+	complexityForkedSideRequest
+	// complexityStandaloneSideRequest is a side request with a prompt of its own, such as a title
+	// or a safety check. It is classified on its own text, and it reads and writes no state.
+	complexityStandaloneSideRequest
 )
 
 var errInvalidComplexitySessionTier = errors.New("invalid stored complexity session tier")
-
-// complexitySessionStore retains one effective complexity tier per agent of a
-// scoped session (see complexityStateKey). It stores no request content,
-// classifier scores, model choices, provider-cache information, or turn
-// history. The router calculates the highest tier before refreshing the
-// entry's TTL. Because KVStore exposes the read and write as separate
-// operations, overlapping requests for the same agent are best-effort and
-// resolve by last writer wins.
-type complexitySessionStore struct {
-	store schemas.KVStore
-	ttl   time.Duration
-}
-
-// complexityTurnTierStore keeps the latest effective tier for tool continuations.
-type complexityTurnTierStore struct {
-	store schemas.KVStore
-}
-
-// load returns a valid tier cached for the current session, without refreshing its TTL.
-func (s *complexityTurnTierStore) load(key string) (string, bool, error) {
-	if s == nil || s.store == nil {
-		return "", false, nil
-	}
-	value, err := s.store.Get(key)
-	if errors.Is(err, kvstore.ErrNotFound) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	tier, err := decodeStoredComplexityTier(value)
-	return tier, true, err
-}
-
-// save stores the served tier using the request's session-sticky inactivity TTL.
-func (s *complexityTurnTierStore) save(key, tier string, ttl time.Duration) error {
-	if s == nil || s.store == nil {
-		return nil
-	}
-	if _, ok := complexityTierRank(tier); !ok {
-		return fmt.Errorf("invalid complexity continuation tier %q", tier)
-	}
-	if ttl <= 0 {
-		ttl = schemas.DefaultSessionStickyTTL
-	}
-	return s.store.SetWithTTL(key, tier, ttl)
-}
 
 type complexitySessionResolution struct {
 	PreviousTier  string
@@ -81,23 +54,49 @@ type complexitySessionResolution struct {
 	Escalated     bool
 }
 
-// newComplexitySessionStore creates monotonic session-tier storage.
-func newComplexitySessionStore(store schemas.KVStore, ttl time.Duration) *complexitySessionStore {
-	return &complexitySessionStore{store: store, ttl: ttl}
+// The session table keeps one effective complexity tier per agent of a scoped session (see
+// complexityStateKey), and the latest effective tier of its tool continuations. It holds no
+// request content, classifier scores, model choices, provider-cache information or turn history.
+// Reads and writes are separate operations, so overlapping requests for the same agent are
+// best-effort and the last writer wins.
+
+// loadTurnTier returns a valid tier cached for the current session, without refreshing its TTL.
+func (p *RoutingPlugin) loadTurnTier(key string) (string, bool, error) {
+	if p.sessions == nil {
+		return "", false, nil
+	}
+	value, ok := p.sessions.Get(key)
+	if !ok {
+		return "", false, nil
+	}
+	tier, err := decodeStoredComplexityTier(value)
+	return tier, true, err
 }
 
-// load returns the current unexpired tier. When refresh is true, an existing
+// saveTurnTier stores the served tier using the request's session-sticky inactivity TTL.
+func (p *RoutingPlugin) saveTurnTier(key, tier string, ttl time.Duration) error {
+	if p.sessions == nil {
+		return nil
+	}
+	if _, ok := complexityTierRank(tier); !ok {
+		return fmt.Errorf("invalid complexity continuation tier %q", tier)
+	}
+	if ttl <= 0 {
+		ttl = schemas.DefaultSessionStickyTTL
+	}
+	p.sessions.PutWithTTL(key, tier, ttl)
+	return nil
+}
+
+// loadSessionTier returns the current unexpired tier under key. When refresh is true, an existing
 // entry receives a fresh inactivity TTL. It never creates an entry.
-func (s *complexitySessionStore) load(key string, refresh bool) (string, bool, error) {
-	if s == nil || s.store == nil {
+func (p *RoutingPlugin) loadSessionTier(key string, refresh bool) (string, bool, error) {
+	if p.sessions == nil {
 		return "", false, nil
 	}
-	value, err := s.store.Get(key)
-	if errors.Is(err, kvstore.ErrNotFound) {
+	value, ok := p.sessions.Get(key)
+	if !ok {
 		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
 	}
 
 	tier, err := decodeStoredComplexityTier(value)
@@ -105,19 +104,17 @@ func (s *complexitySessionStore) load(key string, refresh bool) (string, bool, e
 		return "", true, err
 	}
 	if refresh {
-		if err := s.store.SetWithTTL(key, tier, s.ttl); err != nil {
-			return "", true, err
-		}
+		p.sessions.PutWithTTL(key, tier, complexitySessionInactivityTTL)
 	}
 	return tier, true, nil
 }
 
-// resolve stores max(current, proposed) and refreshes the inactivity TTL. An
-// empty proposal refreshes an existing entry but never creates one. The tier
-// comparison belongs here rather than in the generic KV store; Get and
-// SetWithTTL are intentionally a best-effort read-modify-write sequence.
-func (s *complexitySessionStore) resolve(key, proposed string) (complexitySessionResolution, error) {
-	if s == nil || s.store == nil {
+// resolveSessionTier stores max(current, proposed) under key and refreshes the inactivity TTL. An
+// empty proposal refreshes an existing entry but never creates one. The tier comparison belongs
+// here rather than in the table; Get and PutWithTTL are intentionally a best-effort
+// read-modify-write sequence.
+func (p *RoutingPlugin) resolveSessionTier(key, proposed string) (complexitySessionResolution, error) {
+	if p.sessions == nil {
 		return complexitySessionResolution{EffectiveTier: proposed}, nil
 	}
 	if proposed != "" {
@@ -126,7 +123,7 @@ func (s *complexitySessionStore) resolve(key, proposed string) (complexitySessio
 		}
 	}
 
-	previous, existed, err := s.load(key, false)
+	previous, existed, err := p.loadSessionTier(key, false)
 	if err != nil {
 		return complexitySessionResolution{}, err
 	}
@@ -138,9 +135,7 @@ func (s *complexitySessionStore) resolve(key, proposed string) (complexitySessio
 	if existed && (effective == "" || complexityTierAtLeast(previous, effective)) {
 		effective = previous
 	}
-	if err := s.store.SetWithTTL(key, effective, s.ttl); err != nil {
-		return complexitySessionResolution{}, err
-	}
+	p.sessions.PutWithTTL(key, effective, complexitySessionInactivityTTL)
 	return complexitySessionResolution{
 		PreviousTier:  previous,
 		EffectiveTier: effective,
@@ -170,19 +165,8 @@ func complexityTierAtLeast(left, right string) bool {
 	return leftOK && rightOK && leftRank >= rightRank
 }
 
-// decodeStoredComplexityTier validates and canonicalizes a tier read from KV storage.
-func decodeStoredComplexityTier(value any) (string, error) {
-	var tier string
-	switch typed := value.(type) {
-	case string:
-		tier = typed
-	case []byte:
-		if err := json.Unmarshal(typed, &tier); err != nil {
-			tier = string(typed)
-		}
-	default:
-		return "", fmt.Errorf("%w: value has type %T", errInvalidComplexitySessionTier, value)
-	}
+// decodeStoredComplexityTier validates a tier read from the session table.
+func decodeStoredComplexityTier(tier string) (string, error) {
 	if _, ok := complexityTierRank(tier); !ok {
 		return "", fmt.Errorf("%w: %q", errInvalidComplexitySessionTier, tier)
 	}
@@ -252,6 +236,57 @@ func complexityAgentID(ctx *schemas.BifrostContext) string {
 		return strings.TrimSpace(headers[codexThreadIDHeader])
 	}
 	return ""
+}
+
+// complexityRequestRoleOf reads the request's role from Claude Code's request class. A request
+// without one, or with a class other than auxiliary or compaction, is a turn, so clients that do
+// not label their requests keep the turn behaviour. An auxiliary request is forked when it carries
+// tools: a cached prompt prefix starts with the tools, so a request without them cannot share the
+// conversation's cached prompt.
+func complexityRequestRoleOf(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) complexityRequestRole {
+	switch claudeCodeRequestClass(ctx) {
+	case claudeCodeCompactionClass:
+		return complexityForkedSideRequest
+	case claudeCodeAuxiliaryClass:
+		if requestCarriesTools(req) {
+			return complexityForkedSideRequest
+		}
+		return complexityStandaloneSideRequest
+	default:
+		return complexityTurnRequest
+	}
+}
+
+// claudeCodeSideRequest reports whether Claude Code labelled the request as something other than a
+// turn of the conversation, which never sets the agent's turn tier.
+func claudeCodeSideRequest(ctx *schemas.BifrostContext) bool {
+	switch claudeCodeRequestClass(ctx) {
+	case claudeCodeAuxiliaryClass, claudeCodeCompactionClass:
+		return true
+	default:
+		return false
+	}
+}
+
+// claudeCodeRequestClass returns the request class Claude Code sent, or "" when it sent none.
+// Claude Code sends it only when its gateway hint headers are on.
+func claudeCodeRequestClass(ctx *schemas.BifrostContext) string {
+	if ctx == nil {
+		return ""
+	}
+	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
+	return strings.TrimSpace(headers[claudeCodeRequestClassHeader])
+}
+
+// requestCarriesTools reports whether a chat or Responses request declares any tools.
+func requestCarriesTools(req *schemas.BifrostRequest) bool {
+	if req == nil {
+		return false
+	}
+	if req.ChatRequest != nil && req.ChatRequest.Params != nil && len(req.ChatRequest.Params.Tools) > 0 {
+		return true
+	}
+	return req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil && len(req.ResponsesRequest.Params.Tools) > 0
 }
 
 // complexityTurnTierTTL honors the request's session TTL, matching provider stickiness.

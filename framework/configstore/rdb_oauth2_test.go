@@ -458,10 +458,12 @@ func TestRevokeOAuth2RefreshTokensByFamilyID(t *testing.T) {
 	require.NoError(t, s.DB().Create(makeRefreshToken("b", "fam-1", "c", "hb")).Error)
 	require.NoError(t, s.DB().Create(makeRefreshToken("c", "fam-2", "c", "hc")).Error)
 
-	require.NoError(t, s.RevokeOAuth2RefreshTokensByFamilyID(ctx, "fam-1"))
+	n, err := s.RevokeOAuth2RefreshTokensByFamilyID(ctx, "fam-1")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), n)
 
 	// fam-1 fully revoked; fam-2 untouched.
-	_, err := s.GetOAuth2RefreshTokenByHash(ctx, "ha")
+	_, err = s.GetOAuth2RefreshTokenByHash(ctx, "ha")
 	assert.ErrorIs(t, err, ErrNotFound)
 	_, err = s.GetOAuth2RefreshTokenByHash(ctx, "hb")
 	assert.ErrorIs(t, err, ErrNotFound)
@@ -620,10 +622,12 @@ func TestRevokeOAuth2GrantsBySubject(t *testing.T) {
 		require.NoError(t, s.DB().Create(ar).Error)
 	}
 
-	require.NoError(t, s.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-1"))
+	revoked, err := s.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-1")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), revoked, "both of the subject's active refresh tokens are counted")
 
 	// The subject's pending code can no longer be exchanged; another key's still can.
-	err := s.ConsumeOAuth2AuthorizeRequest(ctx, "ar-vk1", makeRefreshToken("v-new-1", "ar-vk1", "c", "h-new-1"))
+	err = s.ConsumeOAuth2AuthorizeRequest(ctx, "ar-vk1", makeRefreshToken("v-new-1", "ar-vk1", "c", "h-new-1"))
 	assert.ErrorIs(t, err, ErrNotFound, "a consented code for the revoked subject must not mint a new grant")
 	otherKeyToken := makeRefreshToken("v-new-2", "ar-vk2", "c", "h-new-2")
 	otherKeyToken.BfSub = "vk-2"
@@ -644,7 +648,9 @@ func TestRevokeOAuth2GrantsBySubject(t *testing.T) {
 	require.NoError(t, err)
 
 	// Idempotent on an identity with nothing left to revoke.
-	require.NoError(t, s.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-1"))
+	revoked, err = s.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-1")
+	require.NoError(t, err)
+	assert.Zero(t, revoked)
 }
 
 // TestRevokeOAuth2GrantsBySubjectEndsCodesFirst: a revoked identity's consented codes move to a
@@ -667,7 +673,8 @@ func TestRevokeOAuth2GrantsBySubjectEndsCodesFirst(t *testing.T) {
 	}))
 	t.Cleanup(func() { _ = s.DB().Callback().Update().Remove("test:record_update_order") })
 
-	require.NoError(t, s.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-1"))
+	_, err := s.RevokeOAuth2GrantsBySubject(ctx, "vk", "vk-1")
+	require.NoError(t, err)
 
 	assert.Equal(t, []string{"oauth2_authorize_requests", "oauth2_refresh_tokens"}, updated, "codes are ended before tokens are revoked")
 	ar, err := s.GetOAuth2AuthorizeRequestByID(ctx, "ar-vk1")
@@ -1029,6 +1036,51 @@ func TestMarkOauthTokenNeedsReauthIfUnrenewable_DeletesTheCallersDiscovery(t *te
 				assert.Nil(t, discovery, "the discovery goes with the token it was made with")
 			} else {
 				assert.NotNil(t, discovery, "a token left usable keeps its discovery")
+			}
+		})
+	}
+}
+
+// MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged flips only an active row still holding the
+// redeemed refresh token, so a rejection for a token another writer already replaced never
+// overwrites working credentials. The flip deletes the caller's discovery.
+func TestMarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(t *testing.T) {
+	s := setupRDBTestStore(t)
+	require.NoError(t, s.DB().AutoMigrate(&tables.TableMCPOauthToken{}))
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	for _, tc := range []struct {
+		id, status, storedRefreshToken string
+		wantMarked                     bool
+	}{
+		{"still-holds-redeemed", "active", "rt-redeemed", true},
+		{"refreshed-elsewhere", "active", "rt-newer", false},
+		{"already-needs-reauth", "needs_reauth", "rt-redeemed", false},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			user := "user-" + tc.id
+			require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
+				ID: tc.id, AuthMode: string(schemas.MCPAuthModeUser), UserID: &user, MCPClientID: "notion",
+				OauthConfigID: "cfg-" + tc.id, Status: tc.status, AccessToken: "at", RefreshToken: tc.storedRefreshToken,
+				TokenType: "Bearer", ExpiresAt: &future, CreatedAt: time.Now(), UpdatedAt: time.Now(),
+			}).Error)
+			require.NoError(t, s.UpsertMCPPerUserDiscovery(ctx, samplePerUserDiscovery(schemas.MCPAuthModeUser, user, "notion", "search")))
+
+			marked, err := s.MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx, tc.id, "rt-redeemed", "provider rejected the refresh (HTTP 400, invalid_grant)")
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMarked, marked)
+			stored, err := s.GetOauthTokenByID(ctx, tc.id)
+			require.NoError(t, err)
+			discovery, err := s.GetMCPPerUserDiscoveryByMode(ctx, schemas.MCPAuthModeUser, user, "notion")
+			require.NoError(t, err)
+			if tc.wantMarked {
+				assert.Equal(t, "needs_reauth", stored.Status)
+				assert.Equal(t, "provider rejected the refresh (HTTP 400, invalid_grant)", stored.StatusReason)
+				assert.Nil(t, discovery, "the discovery goes with the token it was made with")
+			} else {
+				assert.Equal(t, tc.status, stored.Status, "a row that moved on is left alone")
+				assert.Equal(t, tc.storedRefreshToken, stored.RefreshToken)
+				assert.NotNil(t, discovery)
 			}
 		})
 	}
