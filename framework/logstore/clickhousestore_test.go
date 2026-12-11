@@ -4323,6 +4323,20 @@ func TestClickHouseMarkHasObjectBoundsItsOwnTime(t *testing.T) {
 		assert.Empty(t, fake.seen())
 	})
 
+	t.Run("ExpiryDuringAFullStatementStopsAtOnce", func(t *testing.T) {
+		store, fake := open(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		marks := make([]HasObjectMark, 0, chMarkStatementCap+1)
+		for i := range chMarkStatementCap + 1 {
+			marks = append(marks, HasObjectMark{ID: fmt.Sprintf("full-%d", i), Timestamp: ts})
+		}
+		_, err := store.MarkHasObject(ctx, "logs", marks)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, 1, strings.Count(err.Error(), "deadline exceeded"), "the context error is returned once: %v", err)
+		assert.Len(t, fake.seen(), 1, "only the full statement was sent")
+	})
+
 	t.Run("CancelledPartwayStopsPreparing", func(t *testing.T) {
 		store, fake := open(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -4469,4 +4483,218 @@ func TestClickHouseMarkAccessDeniedLogsOneError(t *testing.T) {
 		assert.Contains(t, lines[0], want)
 	}
 	assert.Equal(t, int64(2), hybrid.DroppedUploads(), "the refused marks are counted")
+}
+
+// TestChMarkMonth pins when a has_object statement may name one month: both
+// its lowest timestamp minus 14 hours and its highest plus 14 hours fall in
+// the same UTC month.
+func TestChMarkMonth(t *testing.T) {
+	ms := func(s string) int64 {
+		ts, err := time.Parse(time.RFC3339, s)
+		require.NoError(t, err)
+		return ts.UnixMilli()
+	}
+	assert.Equal(t, 202612, chMarkMonth(ms("2026-12-10T00:00:00Z"), ms("2026-12-20T00:00:00Z")))
+	assert.Equal(t, 202612, chMarkMonth(ms("2026-12-01T14:00:00Z"), ms("2026-12-31T09:59:59Z")), "exactly 14h inside both ends")
+	assert.Zero(t, chMarkMonth(ms("2026-12-01T13:59:59Z"), ms("2026-12-10T00:00:00Z")), "within 14h after the month starts")
+	assert.Zero(t, chMarkMonth(ms("2026-12-10T00:00:00Z"), ms("2026-12-31T10:00:00Z")), "within 14h before the month ends")
+	assert.Zero(t, chMarkMonth(ms("2026-11-20T00:00:00Z"), ms("2026-12-10T00:00:00Z")), "two months")
+	assert.Zero(t, chMarkMonth(ms("2025-12-20T00:00:00Z"), ms("2026-12-20T00:00:00Z")), "the same month of another year")
+}
+
+// openClickHouseStoreOnDatabase opens a ClickHouse log store on database of
+// the test server, without migrations, reading its partition keys as startup
+// does, closed with the test.
+func openClickHouseStoreOnDatabase(t *testing.T, database string) *ClickHouseLogStore {
+	t.Helper()
+	cfg := clickhouseTestConfig()
+	cfg.Database = schemas.NewSecretVar(database)
+	dsn, err := buildClickHouseDSN(cfg)
+	require.NoError(t, err)
+	db, err := gorm.Open(clickhousedriver.Open(dsn), &gorm.Config{Logger: gormlogger.Discard})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	monthly, err := chMonthlyMarkTables(context.Background(), db)
+	require.NoError(t, err)
+	return &ClickHouseLogStore{RDBLogStore: &RDBLogStore{db: db, logger: testLogger{}}, markMonthly: monthly}
+}
+
+// TestClickHouseMarkHasObjectPartitionScope pins when a has_object statement
+// names its month with IN PARTITION: for marks in one month, away from its
+// edges, on a table partitioned by toYYYYMM(timestamp). Within 14 hours of a
+// month boundary, across months, and on a table with another partition key it
+// is sent unscoped. Rows end flagged either way, and a row with the same id in
+// another partition is left as it was.
+func TestClickHouseMarkHasObjectPartitionScope(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	run := strconv.FormatInt(time.Now().UnixNano(), 36)
+	now := time.Now().UTC()
+	// mid is the 15th, noon UTC, of the month before the current one.
+	mid := time.Date(now.Year(), now.Month(), 15, 12, 0, 0, 0, time.UTC).AddDate(0, -1, 0)
+	monthOf := func(ts time.Time) string { return ts.UTC().Format("200601") }
+	flagged := func(t *testing.T, s *ClickHouseLogStore, id string, ts time.Time) bool {
+		var rows []struct {
+			HasObject bool `gorm:"column:has_object"`
+		}
+		require.NoError(t, s.db.Raw("SELECT has_object FROM logs FINAL WHERE id = ? AND toUnixTimestamp64Milli(timestamp) = ?", id, ts.UnixMilli()).Scan(&rows).Error)
+		require.Len(t, rows, 1, "row %s at %s", id, ts)
+		return rows[0].HasObject
+	}
+	mark := func(t *testing.T, s *ClickHouseLogStore, marks []HasObjectMark) chLoggedQuery {
+		stmts := chStatementsDuring(t, s, func() {
+			_, err := s.MarkHasObject(ctx, "logs", marks)
+			require.NoError(t, err)
+		})
+		alters := chMentioning(chQueriesOfKind(stmts, "Alter"), marks[0].ID)
+		require.Len(t, alters, 1, "%v", chSummarize(stmts))
+		return alters[0]
+	}
+
+	t.Run("SameMonthIsScoped", func(t *testing.T) {
+		a, b := "scope-a-"+run, "scope-b-"+run
+		sibling := mid.AddDate(0, -1, 0)
+		require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(a, mid)))
+		require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(b, mid.Add(time.Hour))))
+		// The same id in the month before: CreateIfNotExists skips an id it holds.
+		require.NoError(t, store.db.WithContext(ctx).Omit("inc_number").Create(chTestLog(a, sibling)).Error)
+		var siblingVer string
+		require.NoError(t, store.db.Raw("SELECT toString(ver) FROM logs FINAL WHERE id = ? AND toUnixTimestamp64Milli(timestamp) = ?", a, sibling.UnixMilli()).Scan(&siblingVer).Error)
+
+		alter := mark(t, store, []HasObjectMark{{ID: a, Timestamp: mid, StoreID: "eu"}, {ID: b, Timestamp: mid.Add(time.Hour), StoreID: "eu"}})
+		assert.Contains(t, alter.Query, "IN PARTITION "+monthOf(mid)+" WHERE", "a same-month batch names its month")
+		assert.True(t, flagged(t, store, a, mid))
+		assert.True(t, flagged(t, store, b, mid.Add(time.Hour)))
+		assert.False(t, flagged(t, store, a, sibling), "the same id in another partition is left alone")
+		var ver string
+		require.NoError(t, store.db.Raw("SELECT toString(ver) FROM logs FINAL WHERE id = ? AND toUnixTimestamp64Milli(timestamp) = ?", a, sibling.UnixMilli()).Scan(&ver).Error)
+		assert.Equal(t, siblingVer, ver)
+	})
+
+	t.Run("NearMonthBoundaryIsUnscoped", func(t *testing.T) {
+		id := "scope-edge-" + run
+		edge := time.Date(mid.Year(), mid.Month(), 1, 5, 0, 0, 0, time.UTC)
+		require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(id, edge)))
+		alter := mark(t, store, []HasObjectMark{{ID: id, Timestamp: edge}})
+		assert.NotContains(t, alter.Query, "IN PARTITION", "within 14h of a month boundary the month depends on the server's zone")
+		assert.True(t, flagged(t, store, id, edge))
+	})
+
+	t.Run("MultiMonthIsUnscoped", func(t *testing.T) {
+		a, b := "scope-m1-"+run, "scope-m2-"+run
+		earlier := mid.AddDate(0, -1, 0)
+		require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(a, mid)))
+		require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(b, earlier)))
+		alter := mark(t, store, []HasObjectMark{{ID: a, Timestamp: mid}, {ID: b, Timestamp: earlier}})
+		assert.NotContains(t, alter.Query, "IN PARTITION")
+		assert.True(t, flagged(t, store, a, mid))
+		assert.True(t, flagged(t, store, b, earlier))
+	})
+
+	t.Run("OtherPartitionKeyIsUnscoped", func(t *testing.T) {
+		database := "bifrost_test_partkey_" + run
+		require.NoError(t, store.db.Exec("CREATE DATABASE "+database).Error)
+		t.Cleanup(func() { _ = store.db.Exec("DROP DATABASE IF EXISTS " + database + " SYNC").Error })
+		source := "`" + chEscapeIdentifier(clickhouseTestConfig().Database.GetValue()) + "`" // quoted: the configured name may hold a hyphen
+		require.NoError(t, store.db.Exec("CREATE TABLE "+database+".logs AS "+source+
+			".logs ENGINE = ReplacingMergeTree(ver) PARTITION BY toYYYYMMDD(timestamp) ORDER BY (timestamp, id)").Error)
+		daily := openClickHouseStoreOnDatabase(t, database)
+		id := "scope-daily-" + run
+		require.NoError(t, daily.CreateIfNotExists(ctx, chTestLog(id, mid)))
+		alter := mark(t, daily, []HasObjectMark{{ID: id, Timestamp: mid}})
+		assert.NotContains(t, alter.Query, "IN PARTITION", "a table partitioned another way keeps the unscoped statement")
+		assert.True(t, flagged(t, daily, id, mid))
+	})
+}
+
+// TestClickHouseMarkHasObjectScopedOnEveryTable: a same-month has_object
+// statement on each offloaded table names its month with IN PARTITION, with
+// and without a store id, flags the marked row (matching agent_logs rows by
+// their payload key too), records the store id, and leaves an unmarked row of
+// the same month as it was. Marks for a month that holds no partition succeed
+// and change nothing.
+func TestClickHouseMarkHasObjectScopedOnEveryTable(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	run := strconv.FormatInt(time.Now().UnixNano(), 36)
+	now := time.Now().UTC()
+	mid := time.Date(now.Year(), now.Month(), 15, 12, 0, 0, 0, time.UTC).AddDate(0, -1, 0)
+	month := mid.Format("200601")
+
+	type state struct {
+		HasObject bool   `gorm:"column:has_object"`
+		StoreID   string `gorm:"column:store_id"`
+	}
+	read := func(t *testing.T, table, id string) state {
+		var rows []state
+		require.NoError(t, store.db.Raw("SELECT has_object, ifNull(object_store_id, '') AS store_id FROM `"+table+"` FINAL WHERE id = ?", id).Scan(&rows).Error)
+		require.Len(t, rows, 1, "row %s in %s", id, table)
+		return rows[0]
+	}
+	seed := map[string]func(t *testing.T, id string){
+		"logs": func(t *testing.T, id string) {
+			require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(id, mid)))
+		},
+		"mcp_tool_logs": func(t *testing.T, id string) {
+			require.NoError(t, store.CreateMCPToolLog(ctx, chTestMCPToolLog(id, mid)))
+		},
+		"agent_logs": func(t *testing.T, id string) {
+			chSeedAgentLog(t, store, id, mid, "agent/"+id)
+		},
+		"relay_logs": func(t *testing.T, id string) {
+			// created_at is set to now: relay_logs keeps rows for 5 days after
+			// created_at, and the mutation that flags a row applies that TTL.
+			_, err := store.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{
+				{ID: id, RequestID: id, Timestamp: mid, CreatedAt: time.Now(), RelayName: "docs", Status: RelayLogStatusSuccess},
+			})
+			require.NoError(t, err)
+		},
+	}
+
+	for _, table := range []string{"logs", "mcp_tool_logs", "agent_logs", "relay_logs"} {
+		for _, storeID := range []string{"eu", ""} {
+			name := table + "/WithStoreID"
+			if storeID == "" {
+				name = table + "/WithoutStoreID"
+			}
+			t.Run(name, func(t *testing.T) {
+				id := "scoped-" + strings.ReplaceAll(table, "_", "") + "-" + storeID + "-" + run
+				other := id + "-other"
+				seed[table](t, id)
+				seed[table](t, other)
+				mark := HasObjectMark{ID: id, Timestamp: mid, StoreID: storeID}
+				if table == "agent_logs" {
+					mark.Key = "agent/" + id
+				}
+				stmts := chStatementsDuring(t, store, func() {
+					result, err := store.MarkHasObject(ctx, table, []HasObjectMark{mark})
+					require.NoError(t, err)
+					assert.Zero(t, result.Skipped)
+				})
+				alters := chMentioning(chQueriesOfKind(stmts, "Alter"), id)
+				require.Len(t, alters, 1, "%v", chSummarize(stmts))
+				assert.Contains(t, alters[0].Query, "IN PARTITION "+month+" WHERE", "a same-month statement names its month")
+				got := read(t, table, id)
+				assert.True(t, got.HasObject, "the marked row is flagged")
+				assert.Equal(t, storeID, got.StoreID)
+				assert.False(t, read(t, table, other).HasObject, "an unmarked row of the same month stays unflagged")
+			})
+		}
+	}
+
+	t.Run("MonthWithoutAPartitionSucceeds", func(t *testing.T) {
+		empty := time.Date(2001, time.March, 15, 12, 0, 0, 0, time.UTC)
+		id := "scoped-absent-" + run
+		stmts := chStatementsDuring(t, store, func() {
+			result, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: id, Timestamp: empty, StoreID: "eu"}})
+			require.NoError(t, err, "a month with no partition is not an error")
+			assert.Zero(t, result.Skipped)
+		})
+		alters := chMentioning(chQueriesOfKind(stmts, "Alter"), id)
+		require.Len(t, alters, 1, "%v", chSummarize(stmts))
+		assert.Contains(t, alters[0].Query, "IN PARTITION 200103 WHERE")
+		assert.Zero(t, chCountRows(t, store.db, "logs", id), "nothing is written for a row that does not exist")
+	})
 }

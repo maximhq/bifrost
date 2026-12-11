@@ -245,6 +245,11 @@ func newClickHouseLogStore(ctx context.Context, config *ClickHouseConfig, retent
 	} else {
 		store.idLookupIgnoredIndexes, store.idLookupSkipIndexes = ignored, true
 	}
+	if monthly, err := chMonthlyMarkTables(ctx, db); err != nil {
+		logger.Warn("logstore: clickhouse has_object updates will not be scoped to a partition until restart, so each one runs on every part of its table: %v", err)
+	} else {
+		store.markMonthly = monthly
+	}
 	constructed = true
 	return store, nil
 }
