@@ -795,9 +795,9 @@ func TestOwnerCacheMissRefresh(t *testing.T) {
 					budgets := []configstoreTables.TableBudget{budget}
 					switch owner {
 					case "team":
-						h.putTeam(&configstoreTables.TableTeam{ID: "team", Name: "team", Budgets: budgets, RateLimit: &rate})
+						h.putTeam(&configstore.TeamConfig{ID: "team", Name: "team", Budgets: budgets, RateLimit: &rate})
 					case "customer":
-						h.putCustomer(&configstoreTables.TableCustomer{ID: "customer", Name: "customer", Budgets: budgets, RateLimit: &rate})
+						h.putCustomer(&configstore.CustomerConfig{ID: "customer", Name: "customer", Budgets: budgets, RateLimit: &rate})
 					case "virtual key":
 						h.putVirtualKey(&configstoreTables.TableVirtualKey{ID: "key", Name: "key", Value: *schemas.NewSecretVar("sk-bf-test"), Budgets: budgets, RateLimit: &rate})
 					case "virtual key provider":

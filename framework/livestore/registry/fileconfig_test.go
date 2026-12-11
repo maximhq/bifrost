@@ -29,16 +29,16 @@ func rateLimitsByID(rows []*RateLimit) map[string]*RateLimit {
 
 // TestFromConfigJoins checks how config.json is turned into records for a gateway with no config
 // store: each holder's nested budgets and rate limit, a listed limit replacing a nested one with its
-// ID, a team picking up listed budgets naming it, a model config falling back to listed budgets
-// naming it only when it nests none, configured providers carrying their limits' IDs in name
-// order, calendar flags from the holder, and listed limits nothing holds still loaded, with no
-// holder and the flag off.
+// ID, entity records holding their budgets through the owner pair and placed by their links, a
+// model config falling back to listed budgets naming it only when it nests none, configured
+// providers carrying their limits' IDs in name order, calendar flags from the holder, and listed
+// limits nothing holds still loaded, with no holder and the flag off.
 func TestFromConfigJoins(t *testing.T) {
 	listedCustomerBudget := tables.TableBudget{ID: "b-cust", MaxLimit: 99, ResetDuration: "1d"}
 	cfg := &configstore.GovernanceConfig{
 		Budgets: []tables.TableBudget{
 			listedCustomerBudget,
-			{ID: "b-team-listed", MaxLimit: 7, ResetDuration: "1d", TeamID: ptr("team-1")},
+			{ID: "b-team-listed", MaxLimit: 7, ResetDuration: "1d", OwnerType: ptr(tables.EntityTypeTeam), OwnerID: ptr("team-1")},
 			{ID: "b-mc-listed", MaxLimit: 8, ResetDuration: "1d", ModelConfigID: ptr("mc-2")},
 			{ID: "b-mc-ignored", MaxLimit: 9, ResetDuration: "1d", ModelConfigID: ptr("mc-1")},
 			{ID: "b-prov", MaxLimit: 10, ResetDuration: "1M"},
@@ -49,15 +49,26 @@ func TestFromConfigJoins(t *testing.T) {
 			{ID: "rl-prov", RequestMaxLimit: ptr(int64(10))},
 			{ID: "rl-unheld", RequestMaxLimit: ptr(int64(11))},
 		},
-		Customers: []tables.TableCustomer{{
-			ID: "cust-1", Name: "Acme", CalendarAligned: true,
-			Budgets:     []tables.TableBudget{{ID: "b-cust", MaxLimit: 1, ResetDuration: "1d"}},
-			RateLimitID: ptr("rl-cust"), RateLimit: &tables.TableRateLimit{ID: "rl-cust", RequestMaxLimit: ptr(int64(1))},
-		}},
-		Teams: []tables.TableTeam{{
-			ID: "team-1", Name: "Platform", CustomerID: ptr("cust-1"),
-			Budgets:     []tables.TableBudget{{ID: "b-team", MaxLimit: 2, ResetDuration: "1d"}},
-			RateLimitID: ptr("rl-team"), RateLimit: &tables.TableRateLimit{ID: "rl-team", RequestMaxLimit: ptr(int64(2))},
+		// lib translates config.json's teams and customers into these, a listed budget naming a
+		// record joining its nested ones.
+		Entities: []tables.TableEntity{
+			{
+				EntityType: tables.EntityTypeCustomer, ID: "cust-1", Name: "Acme", CalendarAligned: true,
+				Budgets:   []tables.TableBudget{{ID: "b-cust", MaxLimit: 1, ResetDuration: "1d"}},
+				RateLimit: &tables.TableRateLimit{ID: "rl-cust", RequestMaxLimit: ptr(int64(1))},
+			},
+			{
+				EntityType: tables.EntityTypeTeam, ID: "team-1", Name: "Platform",
+				Budgets: []tables.TableBudget{
+					{ID: "b-team", MaxLimit: 2, ResetDuration: "1d"},
+					{ID: "b-team-listed", MaxLimit: 7, ResetDuration: "1d", OwnerType: ptr(tables.EntityTypeTeam), OwnerID: ptr("team-1")},
+				},
+				RateLimit: &tables.TableRateLimit{ID: "rl-team", RequestMaxLimit: ptr(int64(2))},
+			},
+		},
+		EntityLinks: []tables.TableEntityLink{{
+			ChildType: tables.EntityTypeTeam, ChildID: "team-1", ParentType: tables.EntityTypeCustomer, ParentID: "cust-1",
+			IsPrimary: true, Source: tables.EntityLinkSourceManual,
 		}},
 		ModelConfigs: []tables.TableModelConfig{
 			{ID: "mc-1", ModelName: "gpt-4o", CalendarAligned: true, Budgets: []tables.TableBudget{{ID: "b-mc1", MaxLimit: 3, ResetDuration: "1d"}}},
@@ -92,24 +103,29 @@ func TestFromConfigJoins(t *testing.T) {
 		require.Empty(t, budgets[id].KeyID+budgets[id].Provider, "%s names no key or provider", id)
 	}
 	require.False(t, rateLimits["rl-unheld"].IsCalendarAligned)
-	require.Empty(t, rateLimits["rl-unheld"].KeyID+rateLimits["rl-unheld"].TeamID+rateLimits["rl-unheld"].CustomerID+rateLimits["rl-unheld"].ModelConfigID+rateLimits["rl-unheld"].Provider)
+	require.Empty(t, rateLimits["rl-unheld"].KeyID+rateLimits["rl-unheld"].EntityKey+rateLimits["rl-unheld"].ModelConfigID+rateLimits["rl-unheld"].Provider)
 	require.NotContains(t, g.ModelConfigs[0].BudgetIDs, "b-mc-ignored", "a config nesting budgets does not take listed ones naming it")
 
-	require.Len(t, g.Customers, 1)
-	require.Equal(t, &Customer{ID: "cust-1", Name: "Acme", RateLimitID: "rl-cust", BudgetIDs: []string{"b-cust"}, CalendarAligned: true}, g.Customers[0])
+	require.Len(t, g.Entities, 2)
+	require.Equal(t, &Entity{Key: "customer:cust-1", Type: tables.EntityTypeCustomer, ID: "cust-1", Name: "Acme", RateLimitID: "rl-cust", BudgetIDs: []string{"b-cust"}, CalendarAligned: true}, g.Entities[0])
 	require.Equal(t, 99.0, budgets["b-cust"].MaxLimit, "the listed budget replaces the nested one")
 	require.True(t, budgets["b-cust"].IsCalendarAligned)
-	require.Equal(t, "cust-1", BudgetCustomerID(budgets["b-cust"]))
+	require.Equal(t, "customer:cust-1", BudgetEntityKey(budgets["b-cust"]))
+	require.Equal(t, tables.EntityTypeCustomer, *budgets["b-cust"].OwnerType, "a record's budget names it by the owner pair")
+	require.Equal(t, "cust-1", *budgets["b-cust"].OwnerID)
 	require.Equal(t, int64(99), *rateLimits["rl-cust"].RequestMaxLimit, "the listed rate limit replaces the nested one")
-	require.Equal(t, "cust-1", rateLimits["rl-cust"].CustomerID)
+	require.Equal(t, "customer:cust-1", RateLimitEntityKey(rateLimits["rl-cust"]))
 	require.True(t, rateLimits["rl-cust"].IsCalendarAligned)
 
-	require.Len(t, g.Teams, 1)
-	require.Equal(t, &Team{ID: "team-1", Name: "Platform", CustomerID: "cust-1", RateLimitID: "rl-team", BudgetIDs: []string{"b-team", "b-team-listed"}}, g.Teams[0],
-		"a team holds its nested budgets and the listed ones naming it")
-	require.Equal(t, "team-1", BudgetTeamID(budgets["b-team-listed"]))
+	require.Equal(t, &Entity{Key: "team:team-1", Type: tables.EntityTypeTeam, ID: "team-1", Name: "Platform", RateLimitID: "rl-team", BudgetIDs: []string{"b-team", "b-team-listed"}}, g.Entities[1],
+		"a record holds its budgets, the listed ones lib joined to it included")
+	require.Equal(t, "team:team-1", BudgetEntityKey(budgets["b-team-listed"]))
+	require.Equal(t, 7.0, budgets["b-team-listed"].MaxLimit)
 	require.False(t, budgets["b-team"].IsCalendarAligned)
-	require.Equal(t, "team-1", rateLimits["rl-team"].TeamID)
+	require.Equal(t, "team:team-1", RateLimitEntityKey(rateLimits["rl-team"]))
+	require.Equal(t, []*EntityLink{{ID: NumericID(1), ChildType: tables.EntityTypeTeam, ChildID: "team-1", ParentType: tables.EntityTypeCustomer, ParentID: "cust-1", Primary: true}}, g.EntityLinks)
+	require.Len(t, g.EntityTypes, 2, "the built-in types")
+	require.Equal(t, []string{tables.EntityTypeTeam}, g.EntityTypes[1].MemberTypes, "customers contain teams")
 
 	require.Len(t, g.ModelConfigs, 2)
 	require.Equal(t, []string{"b-mc1"}, g.ModelConfigs[0].BudgetIDs, "a config nesting budgets ignores listed ones naming it")
@@ -155,10 +171,10 @@ func TestFromConfigJoins(t *testing.T) {
 // name it by rate_limit_id is not the holder's, as config.json has always been read.
 func TestFromConfigNestedRateLimitNeedsItsID(t *testing.T) {
 	g := FromConfig(FileInput{Governance: &configstore.GovernanceConfig{
-		Teams: []tables.TableTeam{{ID: "team-1", Name: "Platform", RateLimit: &tables.TableRateLimit{ID: "rl-nested", RequestMaxLimit: ptr(int64(2))}}},
+		ModelConfigs: []tables.TableModelConfig{{ID: "mc-1", ModelName: "gpt-4o", RateLimit: &tables.TableRateLimit{ID: "rl-nested", RequestMaxLimit: ptr(int64(2))}}},
 	}})
-	require.Len(t, g.Teams, 1)
-	require.Empty(t, g.Teams[0].RateLimitID)
+	require.Len(t, g.ModelConfigs, 1)
+	require.Empty(t, g.ModelConfigs[0].RateLimitID)
 	require.Empty(t, g.RateLimits)
 }
 
@@ -209,14 +225,15 @@ func keysOfRateLimits(m map[string]*RateLimit) []string {
 // unset field stays nil so the team inherits.
 func TestFromConfigKeepsTeamsContentLoggingDecision(t *testing.T) {
 	on, off := true, false
-	g := FromConfig(FileInput{Governance: &configstore.GovernanceConfig{Teams: []tables.TableTeam{
-		{ID: "t-off", Name: "logs off", DisableContentLogging: &on},
-		{ID: "t-on", Name: "logs on", DisableContentLogging: &off},
-		{ID: "t-inherit", Name: "inherits"},
+	team := tables.EntityTypeTeam
+	g := FromConfig(FileInput{Governance: &configstore.GovernanceConfig{Entities: []tables.TableEntity{
+		{EntityType: team, ID: "t-off", Name: "logs off", DisableContentLogging: &on},
+		{EntityType: team, ID: "t-on", Name: "logs on", DisableContentLogging: &off},
+		{EntityType: team, ID: "t-inherit", Name: "inherits"},
 	}}})
 	got := map[string]*bool{}
-	for _, team := range g.Teams {
-		got[team.ID] = team.DisableContentLogging
+	for _, rec := range g.Entities {
+		got[rec.ID] = rec.DisableContentLogging
 	}
 	require.NotNil(t, got["t-off"])
 	require.True(t, *got["t-off"], "a team that turns content logging off keeps it off")

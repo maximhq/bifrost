@@ -186,8 +186,6 @@ pkgmap	transports/bifrost-http/handlers	scopeNameResolvers	registry: resolvers r
 lockedmap	transports/bifrost-http/handlers	skillsGitRepoCache.entries	handle: reference-counted temporary git repositories on disk
 lockedmap	transports/bifrost-http/handlers	webrtcRelayRegistry.relays	handle: open WebRTC relays
 pkgsyncmap	transports/bifrost-http/handlers	wildcardRegexpCache	handle: compiled origin patterns
-pkgmap	transports/bifrost-http/handlers	entityKindHandlers	registry: per-kind HTTP handlers for the entity routes, registered at boot
-pkgmap	transports/bifrost-http/handlers	entityLinkWriters	registry: per-kind link writers for the entity routes, registered at boot
 pkgsyncmap	transports/bifrost-http/integrations	genAIInteractionsStreams	inflight: per-request GenAI interactions stream state, removed when the stream ends
 atomicmaps	transports/bifrost-http/lib	Config.ConfigMarshallers	decided: derived plugin marshaller index, rebuilt on plugin change
 atomicmaps	transports/bifrost-http/lib	Config.headerMatcher	decided: compiled header matcher, a memo once client config is a store singleton

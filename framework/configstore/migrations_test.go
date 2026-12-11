@@ -1283,8 +1283,11 @@ func TestTriggerMigrations_FreshDB(t *testing.T) {
 		&tables.TableBudget{},
 		&tables.TableRateLimit{},
 		&tables.TablePlugin{},
-		&tables.TableCustomer{},
-		&tables.TableTeam{},
+		&tables.LegacyCustomer{},
+		&tables.LegacyTeam{},
+		&tables.TableEntityType{},
+		&tables.TableEntity{},
+		&tables.TableEntityLink{},
 		&tables.SessionsTable{},
 		&tables.TableOauthConfig{},
 		&tables.TableOauthToken{},
@@ -2784,7 +2787,7 @@ func setupLegacyBudgetOwnerMigrationDB(t *testing.T) *gorm.DB {
 		&tables.TableBudget{},
 		&tables.TableVirtualKey{},
 		&tables.TableVirtualKeyProviderConfig{},
-		&tables.TableTeam{},
+		&tables.LegacyTeam{},
 	), "Failed to auto-migrate legacy budget owner test tables")
 
 	// Add legacy budget_id columns WITH foreign key constraints, matching production
@@ -3114,7 +3117,7 @@ func TestMigrationCalendarAligned_WiredIntoTriggerMigrations(t *testing.T) {
 	// migrationDropLegacyCalendarAlignedColumns later in the same chain.
 	assert.True(t, mig.HasColumn(&tables.TableVirtualKey{}, "calendar_aligned"),
 		"triggerMigrations should add calendar_aligned to governance_virtual_keys")
-	assert.True(t, mig.HasColumn(&tables.TableTeam{}, "calendar_aligned"),
+	assert.True(t, mig.HasColumn(&tables.LegacyTeam{}, "calendar_aligned"),
 		"triggerMigrations should add calendar_aligned to governance_teams")
 	assert.False(t, mig.HasColumn(&tables.TableBudget{}, "calendar_aligned"),
 		"triggerMigrations should drop legacy calendar_aligned from governance_budgets")
@@ -4706,9 +4709,9 @@ func TestMigrationAddVirtualKeyBusinessUnitColumn(t *testing.T) {
 	// This fixture's table is the pre-migration skeleton; fill in the rest of the columns the
 	// struct declares so a row can be written through it.
 	require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}))
-	buID := "bu-1"
+	buType, buID := "business_unit", "bu-1"
 	vk := tables.TableVirtualKey{
-		ID: "vk-bu-hash", Name: "vk-bu-hash", Value: *schemas.NewSecretVar("sk-bf-vk-bu-hash"), BusinessUnitID: &buID,
+		ID: "vk-bu-hash", Name: "vk-bu-hash", Value: *schemas.NewSecretVar("sk-bf-vk-bu-hash"), OwnerType: &buType, OwnerID: &buID,
 	}
 	hash, err := GenerateVirtualKeyHash(vk)
 	require.NoError(t, err)
@@ -4717,8 +4720,8 @@ func TestMigrationAddVirtualKeyBusinessUnitColumn(t *testing.T) {
 
 	var stored tables.TableVirtualKey
 	require.NoError(t, db.First(&stored, "id = ?", vk.ID).Error)
-	require.NotNil(t, stored.BusinessUnitID)
-	assert.Equal(t, buID, *stored.BusinessUnitID)
+	require.NotNil(t, stored.OwnerID)
+	assert.Equal(t, buID, *stored.OwnerID)
 	recomputed, err := GenerateVirtualKeyHash(stored)
 	require.NoError(t, err)
 	assert.Equal(t, stored.ConfigHash, recomputed, "the stored hash must match what synchronization recomputes")
@@ -6291,7 +6294,6 @@ func TestMigrationAddBudgetBusinessUnitIDColumn(t *testing.T) {
 	db := setupCalendarAlignedPreMigrationDB(t)
 	mig := db.Migrator()
 	require.NoError(t, mig.AutoMigrate(&tables.TableBudget{}))
-	require.NoError(t, mig.DropColumn(&tables.TableBudget{}, "BusinessUnitID"))
 	require.False(t, mig.HasColumn(&tables.TableBudget{}, "business_unit_id"))
 
 	require.NoError(t, migrationAddBudgetBusinessUnitIDColumn(ctx, db, testMigrationLogger))
@@ -6300,7 +6302,8 @@ func TestMigrationAddBudgetBusinessUnitIDColumn(t *testing.T) {
 
 	// A budget naming a unit that this store has no row for is accepted: the owner lives elsewhere.
 	buID := "bu-elsewhere"
-	require.NoError(t, db.Create(&tables.TableBudget{ID: "bud-bu", MaxLimit: 10, ResetDuration: "1M", BusinessUnitID: &buID}).Error)
+	require.NoError(t, db.Create(&tables.TableBudget{ID: "bud-bu", MaxLimit: 10, ResetDuration: "1M"}).Error)
+	require.NoError(t, db.Exec("UPDATE governance_budgets SET business_unit_id = ? WHERE id = ?", buID, "bud-bu").Error)
 
 	require.NoError(t, migrationAddBudgetBusinessUnitIDColumn(ctx, db, testMigrationLogger), "running again is a no-op")
 }
@@ -6350,23 +6353,23 @@ func TestMigrationAddTeamDisableContentLoggingColumn(t *testing.T) {
 	ctx := context.Background()
 	mg := db.Migrator()
 
-	require.False(t, mg.HasColumn(&tables.TableTeam{}, "disable_content_logging"),
+	require.False(t, mg.HasColumn(&tables.LegacyTeam{}, "disable_content_logging"),
 		"disable_content_logging column must not exist before migration")
 	require.NoError(t, migrationAddDisableContentLoggingColumns(ctx, db, testMigrationLogger))
-	assert.True(t, mg.HasColumn(&tables.TableTeam{}, "disable_content_logging"))
+	assert.True(t, mg.HasColumn(&tables.LegacyTeam{}, "disable_content_logging"))
 
-	require.NoError(t, db.AutoMigrate(&tables.TableTeam{}))
-	inherit := tables.TableTeam{ID: "team-dcl-inherit", Name: "team-dcl-inherit"}
-	off := tables.TableTeam{ID: "team-dcl-off", Name: "team-dcl-off", DisableContentLogging: new(true)}
-	on := tables.TableTeam{ID: "team-dcl-on", Name: "team-dcl-on", DisableContentLogging: new(false)}
-	for _, team := range []*tables.TableTeam{&inherit, &off, &on} {
-		hash, err := GenerateTeamHash(*team)
+	require.NoError(t, db.AutoMigrate(&tables.LegacyTeam{}))
+	inherit := tables.LegacyTeam{ID: "team-dcl-inherit", Name: "team-dcl-inherit"}
+	off := tables.LegacyTeam{ID: "team-dcl-off", Name: "team-dcl-off", DisableContentLogging: new(true)}
+	on := tables.LegacyTeam{ID: "team-dcl-on", Name: "team-dcl-on", DisableContentLogging: new(false)}
+	for _, team := range []*tables.LegacyTeam{&inherit, &off, &on} {
+		hash, err := GenerateTeamHash(TeamConfig{ID: team.ID, Name: team.Name, DisableContentLogging: team.DisableContentLogging})
 		require.NoError(t, err)
 		team.ConfigHash = hash
 		require.NoError(t, db.Create(team).Error)
 	}
-	read := func(id string) tables.TableTeam {
-		var stored tables.TableTeam
+	read := func(id string) tables.LegacyTeam {
+		var stored tables.LegacyTeam
 		require.NoError(t, db.First(&stored, "id = ?", id).Error)
 		return stored
 	}
@@ -6378,7 +6381,7 @@ func TestMigrationAddTeamDisableContentLoggingColumn(t *testing.T) {
 	require.NotNil(t, storedOn.DisableContentLogging)
 	assert.False(t, *storedOn.DisableContentLogging, "an explicit false is a decision, not an absence")
 
-	same := tables.TableTeam{ID: inherit.ID, Name: inherit.Name}
+	same := TeamConfig{ID: inherit.ID, Name: inherit.Name}
 	hashWith := func(decision *bool) string {
 		same.DisableContentLogging = decision
 		hash, err := GenerateTeamHash(same)

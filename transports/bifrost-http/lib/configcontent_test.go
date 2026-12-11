@@ -8,6 +8,7 @@ import (
 	"github.com/maximhq/bifrost/framework/featureflags"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/stretchr/testify/require"
 )
 
@@ -70,8 +71,8 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 		c := tc.config.LiveStore.Collections
 		provider, providerLoaded := c.Providers.Get(string(schemas.OpenAI))
 		_, key := c.VirtualKeys.Get("vk-1")
-		_, team := c.Teams.Get("team-1")
-		_, customer := c.Customers.Get("customer-1")
+		_, team := c.Entities.Get(registry.EntityKey(schemas.EntityTypeTeam, "team-1"))
+		_, customer := c.Entities.Get(registry.EntityKey(schemas.EntityTypeCustomer, "customer-1"))
 		_, budget := c.Budgets.Get("budget-team")
 		_, rateLimit := c.RateLimits.Get("rl-mc")
 		_, modelConfig := c.ModelConfigs.Get("mc-1")

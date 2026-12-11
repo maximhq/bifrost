@@ -91,7 +91,7 @@ func (m baselineManager) OverlayLiveUsage(ctx context.Context, budgets [][]confi
 // reading live usage from the server's governance store with contract baselines.
 func limitOwnerRouter(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) *router.Router {
 	t.Helper()
-	h, err := handlers.NewGovernanceHandler(baselineManager{BifrostHTTPServer: server, store: baselineStore{gs}}, server.Config.ConfigStore, server.Config.LiveStore, nil, nil, nil, nil)
+	h, err := handlers.NewGovernanceHandler(baselineManager{BifrostHTTPServer: server, store: baselineStore{gs}}, server.Config.ConfigStore, server.Config.LiveStore, nil, nil, nil)
 	require.NoError(t, err)
 	r := router.New()
 	h.RegisterRoutes(r)
@@ -183,19 +183,19 @@ func limitOwnerRows() []limitOwnerRow {
 		{
 			name: "team",
 			create: func(t *testing.T, server *BifrostHTTPServer, r *router.Router) limitOwner {
-				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/teams", `{"name":"Platform","budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`)
-				require.Equal(t, fasthttp.StatusOK, status, body)
-				id := createdID(t, body, "team")
-				read := func(t *testing.T) *configstoreTables.TableTeam {
-					team, err := server.Config.ConfigStore.GetTeam(ctx, id)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/entities/team", `{"name":"Platform","budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`)
+				require.Equal(t, fasthttp.StatusCreated, status, body)
+				id := createdID(t, body, "entity")
+				read := func(t *testing.T) *configstoreTables.TableEntity {
+					record, err := server.Config.ConfigStore.GetEntity(ctx, "team", id)
 					require.NoError(t, err)
-					return team
+					return record
 				}
 				return limitOwner{
-					path: "/api/governance/teams/" + id,
+					path: "/api/governance/entities/team/" + id,
 					limits: func(t *testing.T) ([]string, []string) {
-						team := read(t)
-						return limitsOf(team.Budgets, team.RateLimitID)
+						record := read(t)
+						return limitsOf(record.Budgets, record.RateLimitID())
 					},
 					flags: func(t *testing.T) map[string]bool { return map[string]bool{"team": read(t).CalendarAligned} },
 				}
@@ -204,19 +204,19 @@ func limitOwnerRows() []limitOwnerRow {
 		{
 			name: "customer",
 			create: func(t *testing.T, server *BifrostHTTPServer, r *router.Router) limitOwner {
-				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/customers", `{"name":"Acme","budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`)
-				require.Equal(t, fasthttp.StatusOK, status, body)
-				id := createdID(t, body, "customer")
-				read := func(t *testing.T) *configstoreTables.TableCustomer {
-					customer, err := server.Config.ConfigStore.GetCustomer(ctx, id)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/entities/customer", `{"name":"Acme","budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`)
+				require.Equal(t, fasthttp.StatusCreated, status, body)
+				id := createdID(t, body, "entity")
+				read := func(t *testing.T) *configstoreTables.TableEntity {
+					record, err := server.Config.ConfigStore.GetEntity(ctx, "customer", id)
 					require.NoError(t, err)
-					return customer
+					return record
 				}
 				return limitOwner{
-					path: "/api/governance/customers/" + id,
+					path: "/api/governance/entities/customer/" + id,
 					limits: func(t *testing.T) ([]string, []string) {
-						customer := read(t)
-						return limitsOf(customer.Budgets, customer.RateLimitID)
+						record := read(t)
+						return limitsOf(record.Budgets, record.RateLimitID())
 					},
 					flags: func(t *testing.T) map[string]bool { return map[string]bool{"customer": read(t).CalendarAligned} },
 				}

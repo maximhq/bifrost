@@ -1,12 +1,12 @@
 package handlers
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/fasthttp/router"
@@ -14,115 +14,19 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 )
 
-// The entity API addresses every kind of organization record through one route family:
-// /api/governance/entity-types and /api/governance/entities/{type}[/{id}[/links]].
-//
-// Records of a kind that has its own per-kind routes (teams, customers, and kinds a deployment
-// registers) are served by that kind's handlers, so validation, budgets and in-memory updates stay in
-// one place; the record id is handed to them as their own path parameter. Records of any other kind
-// are stored in the entity table directly.
+// The entity API addresses every organization record through one route family:
+// /api/governance/entity-types and /api/governance/entities/{type}[/{id}[/links]]. Every record funds
+// itself the same way, with budgets, a rate limit and calendar alignment, unless an access profile
+// governs it. Defining types and changing how they connect is enterprise only.
 
-// EntityKindHandlers serves one entity kind's records through its own handlers. IDParam is the path
-// parameter those handlers read the record id from.
-type EntityKindHandlers struct {
-	IDParam string
-	List    fasthttp.RequestHandler
-	Get     fasthttp.RequestHandler
-	Create  fasthttp.RequestHandler
-	Update  fasthttp.RequestHandler
-	Delete  fasthttp.RequestHandler
-}
-
-// EntityLinkWriter adds or removes links from records of one kind into records of another, for kinds
-// whose links are kept outside the entity link table. Either the functions are set, or the handlers
-// of the per-kind routes that manage those links: then the child id is handed to them under
-// ChildParam, the parent id under ParentParam on removal, and as {ParentBodyField: id} on addition.
-type EntityLinkWriter struct {
-	Add    func(ctx context.Context, childID, parentID string, primary bool) error
-	Remove func(ctx context.Context, childID, parentID string) error
-
-	AddHandler      fasthttp.RequestHandler
-	RemoveHandler   fasthttp.RequestHandler
-	ChildParam      string
-	ParentParam     string
-	ParentBodyField string
-}
-
-var (
-	entityKindsMu      sync.RWMutex
-	entityKindHandlers = map[string]EntityKindHandlers{}
-	entityLinkWriters  = map[string]EntityLinkWriter{}
-)
-
-// RegisterEntityKindHandlers routes one entity kind's records to its own handlers.
-func RegisterEntityKindHandlers(entityType string, handlers EntityKindHandlers) {
-	entityKindsMu.Lock()
-	defer entityKindsMu.Unlock()
-	entityKindHandlers[entityType] = handlers
-}
-
-// RegisterEntityLinkWriter routes links from childType records into parentType records to a writer.
-func RegisterEntityLinkWriter(childType, parentType string, writer EntityLinkWriter) {
-	entityKindsMu.Lock()
-	defer entityKindsMu.Unlock()
-	entityLinkWriters[childType+">"+parentType] = writer
-}
-
-// kindHandlers returns the handlers registered for an entity kind.
-func kindHandlers(entityType string) (EntityKindHandlers, bool) {
-	entityKindsMu.RLock()
-	defer entityKindsMu.RUnlock()
-	handlers, ok := entityKindHandlers[entityType]
-	return handlers, ok
-}
-
-// linkWriter returns the writer registered for links from childType into parentType.
-func linkWriter(childType, parentType string) (EntityLinkWriter, bool) {
-	entityKindsMu.RLock()
-	defer entityKindsMu.RUnlock()
-	writer, ok := entityLinkWriters[childType+">"+parentType]
-	return writer, ok
-}
-
-// reloadEntityLinks re-reads the stored links into memory after a write to the entity link table, so
-// the organization graph follows. A failure is answered as saved but not reloaded.
-func (h *GovernanceHandler) reloadEntityLinks(ctx *fasthttp.RequestCtx, what string) bool {
-	if err := h.manager.ReloadEntityLinks(ctx); err != nil {
-		logger.Error("%s saved but failed to reload the organization links: %v", what, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, what+" saved in database but failed to reload in-memory state")
-		return false
-	}
-	return true
-}
-
-// reloadEntityLinksAfterDelegate re-reads the stored links after a per-kind handler answered a link
-// write; the response is already sent, so a failure is only logged.
-func (h *GovernanceHandler) reloadEntityLinksAfterDelegate(ctx *fasthttp.RequestCtx) {
-	if err := h.manager.ReloadEntityLinks(ctx); err != nil {
-		logger.Error("failed to reload the organization links after a link write: %v", err)
-	}
-}
-
-// registerEntityRoutes registers the entity API and the built-in kinds' handlers.
-func (h *GovernanceHandler) registerEntityRoutes(r *router.Router, teams EntityKindHandlers, middlewares ...schemas.BifrostHTTPMiddleware) {
-	RegisterEntityKindHandlers(configstoreTables.EntityTypeTeam, teams)
-	RegisterEntityKindHandlers(configstoreTables.EntityTypeCustomer, EntityKindHandlers{
-		IDParam: "customer_id", List: h.getCustomers, Get: h.getCustomer,
-		Create: h.createCustomer, Update: h.updateCustomer, Delete: h.deleteCustomer,
-	})
-	if _, ok := linkWriter(configstoreTables.EntityTypeTeam, configstoreTables.EntityTypeCustomer); !ok {
-		RegisterEntityLinkWriter(configstoreTables.EntityTypeTeam, configstoreTables.EntityTypeCustomer, EntityLinkWriter{
-			Add: h.setTeamCustomerColumn,
-			Remove: func(ctx context.Context, teamID, customerID string) error {
-				return h.clearTeamCustomerColumn(ctx, teamID, customerID)
-			},
-		})
-	}
-
+// registerEntityRoutes registers the entity API.
+func (h *GovernanceHandler) registerEntityRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
 	r.GET("/api/governance/entity-types", lib.ChainMiddlewares(h.getEntityTypes, middlewares...))
 	r.GET("/api/governance/entities/{entity_type}", lib.ChainMiddlewares(h.listEntities, middlewares...))
 	r.POST("/api/governance/entities/{entity_type}", lib.ChainMiddlewares(h.createEntity, middlewares...))
@@ -160,205 +64,458 @@ func (h *GovernanceHandler) getEntityTypes(ctx *fasthttp.RequestCtx) {
 }
 
 // entityPathType returns the entity type named in the path, answering 404 when no such type exists.
-func (h *GovernanceHandler) entityPathType(ctx *fasthttp.RequestCtx) (string, bool) {
+func (h *GovernanceHandler) entityPathType(ctx *fasthttp.RequestCtx) (*configstoreTables.TableEntityType, bool) {
 	entityType, _ := ctx.UserValue("entity_type").(string)
-	if _, err := h.configStore.GetEntityType(ctx, entityType); err != nil {
+	t, err := h.configStore.GetEntityType(ctx, entityType)
+	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "unknown entity type "+strconv.Quote(entityType))
 		} else {
 			SendError(ctx, fasthttp.StatusInternalServerError, "failed to load entity type")
 		}
-		return "", false
+		return nil, false
 	}
-	return entityType, true
+	return t, true
 }
 
-// delegate hands a request to a kind's own handler with the record id under the handler's parameter.
-func delegate(ctx *fasthttp.RequestCtx, handlers EntityKindHandlers, handler fasthttp.RequestHandler) {
-	if handler == nil {
-		SendError(ctx, fasthttp.StatusMethodNotAllowed, "this entity type does not support the operation")
-		return
-	}
-	if id, ok := ctx.UserValue("entity_id").(string); ok && handlers.IDParam != "" {
-		ctx.SetUserValue(handlers.IDParam, id)
-	}
-	handler(ctx)
+// entityResponse is a record with the records it is linked into.
+type entityResponse struct {
+	configstoreTables.TableEntity
+	Parents []entityParent `json:"parents"`
 }
 
-// listEntities lists records of a type.
+// entityParent is one record a record is linked into.
+type entityParent struct {
+	EntityType string `json:"entity_type"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	IsPrimary  bool   `json:"is_primary"`
+}
+
+// withParents adds each record's parents, read with one query for the links and one per parent type
+// for the names.
+func (h *GovernanceHandler) withParents(ctx *fasthttp.RequestCtx, records []configstoreTables.TableEntity) ([]entityResponse, error) {
+	out := make([]entityResponse, len(records))
+	if len(records) == 0 {
+		return out, nil
+	}
+	ids := make([]string, len(records))
+	for i, r := range records {
+		ids[i] = r.ID
+		out[i] = entityResponse{TableEntity: r, Parents: []entityParent{}}
+	}
+	links, err := h.configStore.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: records[0].EntityType, ChildIDs: ids})
+	if err != nil {
+		return nil, err
+	}
+	parentIDs := map[string][]string{}
+	for _, l := range links {
+		parentIDs[l.ParentType] = append(parentIDs[l.ParentType], l.ParentID)
+	}
+	names := map[[2]string]string{}
+	for parentType, ids := range parentIDs {
+		rows, err := h.configStore.GetEntityNames(ctx, parentType, ids)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			names[[2]string{row.EntityType, row.ID}] = row.Name
+		}
+	}
+	index := map[string]int{}
+	for i, r := range records {
+		index[r.ID] = i
+	}
+	for _, l := range links {
+		i, ok := index[l.ChildID]
+		if !ok {
+			continue
+		}
+		out[i].Parents = append(out[i].Parents, entityParent{EntityType: l.ParentType, ID: l.ParentID, Name: names[[2]string{l.ParentType, l.ParentID}], IsPrimary: l.IsPrimary})
+	}
+	return out, nil
+}
+
+// listEntities lists one page of a type's records with their limits, key counts and parents.
 func (h *GovernanceHandler) listEntities(ctx *fasthttp.RequestCtx) {
-	entityType, ok := h.entityPathType(ctx)
+	t, ok := h.entityPathType(ctx)
 	if !ok {
 		return
 	}
-	if handlers, ok := kindHandlers(entityType); ok {
-		delegate(ctx, handlers, handlers.List)
+	sortBy, desc, ok := ListSortParams(ctx, "order", entitySortValues...)
+	if !ok {
 		return
 	}
 	limit, _ := strconv.Atoi(string(ctx.QueryArgs().Peek("limit")))
 	offset, _ := strconv.Atoi(string(ctx.QueryArgs().Peek("offset")))
-	entities, total, err := h.configStore.GetEntities(ctx, configstore.EntitiesQueryParams{
-		EntityType: entityType,
-		Search:     string(ctx.QueryArgs().Peek("search")),
-		ParentType: string(ctx.QueryArgs().Peek("parent_type")),
-		ParentID:   string(ctx.QueryArgs().Peek("parent_id")),
-		Limit:      limit, Offset: offset,
-	})
+	fetch := func(offset, limit int) ([]configstoreTables.TableEntity, int64, error) {
+		return h.configStore.GetEntities(ctx, configstore.EntitiesQueryParams{
+			EntityType: t.Slug,
+			Search:     string(ctx.QueryArgs().Peek("search")),
+			ParentType: string(ctx.QueryArgs().Peek("parent_type")),
+			ParentID:   string(ctx.QueryArgs().Peek("parent_id")),
+			Limit:      limit, Offset: offset,
+			WithLimits: true, WithCounts: true,
+		})
+	}
+	var records []configstoreTables.TableEntity
+	var total int64
+	var err error
+	if sortBy == "" {
+		records, total, err = fetch(offset, limit)
+	} else if records, total, err = LoadAllPages(fetch); err == nil {
+		// A sort reads every page first, so the order holds across pages.
+		h.sortEntities(ctx, t.Slug, records, sortBy, desc)
+		records = PageOf(records, offset, limit)
+	}
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to list entity records")
 		return
 	}
-	SendJSON(ctx, map[string]any{"entities": entities, "total_count": total, "limit": limit, "offset": offset})
-}
-
-// getEntity returns one record.
-func (h *GovernanceHandler) getEntity(ctx *fasthttp.RequestCtx) {
-	entityType, ok := h.entityPathType(ctx)
-	if !ok {
-		return
-	}
-	if handlers, ok := kindHandlers(entityType); ok {
-		delegate(ctx, handlers, handlers.Get)
-		return
-	}
-	entity, err := h.configStore.GetEntity(ctx, entityType, ctx.UserValue("entity_id").(string))
-	if err != nil {
-		sendEntityStoreError(ctx, err)
-		return
-	}
-	SendJSON(ctx, map[string]any{"entity": entity})
-}
-
-// entityRequest is the body creating or updating a record of a kind stored in the entity table.
-type entityRequest struct {
-	ID              string `json:"id,omitempty"`
-	Name            string `json:"name"`
-	CalendarAligned *bool  `json:"calendar_aligned,omitempty"`
-}
-
-// createEntity creates a record.
-func (h *GovernanceHandler) createEntity(ctx *fasthttp.RequestCtx) {
-	entityType, ok := h.entityPathType(ctx)
-	if !ok {
-		return
-	}
-	if handlers, ok := kindHandlers(entityType); ok {
-		delegate(ctx, handlers, handlers.Create)
-		return
-	}
-	var req entityRequest
-	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil || strings.TrimSpace(req.Name) == "" {
-		SendError(ctx, fasthttp.StatusBadRequest, "name is required")
-		return
-	}
-	entity := &configstoreTables.TableEntity{EntityType: entityType, ID: req.ID, Name: strings.TrimSpace(req.Name)}
-	if entity.ID == "" {
-		entity.ID = uuid.NewString()
-	}
-	if req.CalendarAligned != nil {
-		entity.CalendarAligned = *req.CalendarAligned
-	}
-	if userID, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string); userID != "" {
-		entity.CreatedByUserID = &userID
-	}
-	now := time.Now()
-	entity.CreatedAt, entity.UpdatedAt = now, now
-	if err := h.configStore.CreateEntity(ctx, entity); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return
-	}
-	lib.RecordAuditChange(ctx, entityType+".created", entityType, entity.ID, entity.Name, nil, entity)
-	if err := h.manager.ReloadEntity(ctx, entityType, entity.ID); err != nil {
-		logger.Error("entity %s:%s created but failed to reload: %v", entityType, entity.ID, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "entity created in database but failed to reload in-memory state")
-		return
-	}
-	SendJSONWithStatus(ctx, map[string]any{"message": "entity created", "entity": entity}, fasthttp.StatusCreated)
-}
-
-// updateEntity renames a record or changes its calendar alignment.
-func (h *GovernanceHandler) updateEntity(ctx *fasthttp.RequestCtx) {
-	entityType, ok := h.entityPathType(ctx)
-	if !ok {
-		return
-	}
-	if handlers, ok := kindHandlers(entityType); ok {
-		delegate(ctx, handlers, handlers.Update)
-		return
-	}
-	entity, err := h.configStore.GetEntity(ctx, entityType, ctx.UserValue("entity_id").(string))
-	if err != nil {
-		sendEntityStoreError(ctx, err)
-		return
-	}
-	var req entityRequest
-	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, "invalid request body")
-		return
-	}
-	before := *entity
-	if name := strings.TrimSpace(req.Name); name != "" {
-		entity.Name = name
-	}
-	if req.CalendarAligned != nil {
-		entity.CalendarAligned = *req.CalendarAligned
-	}
-	entity.UpdatedAt = time.Now()
-	if err := h.configStore.UpdateEntity(ctx, entity); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return
-	}
-	lib.RecordAuditChange(ctx, entityType+".updated", entityType, entity.ID, entity.Name, &before, entity)
-	if err := h.manager.ReloadEntity(ctx, entityType, entity.ID); err != nil {
-		logger.Error("entity %s:%s updated but failed to reload: %v", entityType, entity.ID, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "entity updated in database but failed to reload in-memory state")
-		return
-	}
-	SendJSON(ctx, map[string]any{"message": "entity updated", "entity": entity})
-}
-
-// deleteEntity deletes a record and everything that refers to it.
-func (h *GovernanceHandler) deleteEntity(ctx *fasthttp.RequestCtx) {
-	entityType, ok := h.entityPathType(ctx)
-	if !ok {
-		return
-	}
-	if handlers, ok := kindHandlers(entityType); ok {
-		delegate(ctx, handlers, handlers.Delete)
-		return
-	}
-	id := ctx.UserValue("entity_id").(string)
-	existing, err := h.configStore.GetEntity(ctx, entityType, id)
-	if err != nil {
-		sendEntityStoreError(ctx, err)
-		return
-	}
-	if err := h.configStore.DeleteEntity(ctx, entityType, id); err != nil {
-		sendEntityStoreError(ctx, err)
-		return
-	}
-	lib.RecordAuditChange(ctx, entityType+".deleted", entityType, id, existing.Name, existing, nil)
-	if err := h.manager.RemoveEntity(ctx, entityType, id); err != nil {
-		logger.Error("entity %s:%s deleted but failed to reload: %v", entityType, id, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "entity deleted in database but failed to reload in-memory state")
-		return
-	}
-	SendJSON(ctx, map[string]any{"message": "entity deleted"})
-}
-
-// getEntityLinks returns the records a record is linked into and the records linked into it.
-func (h *GovernanceHandler) getEntityLinks(ctx *fasthttp.RequestCtx) {
-	entityType, ok := h.entityPathType(ctx)
-	if !ok {
-		return
-	}
-	id := ctx.UserValue("entity_id").(string)
-	parents, err := h.configStore.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: entityType, ChildID: id})
+	out, err := h.withParents(ctx, records)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to load links")
 		return
 	}
-	children, err := h.configStore.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ParentType: entityType, ParentID: id})
+	SendJSON(ctx, map[string]any{"entities": out, "total_count": total, "limit": limit, "offset": offset})
+}
+
+// getEntity returns one record with its limits, key count and parents.
+func (h *GovernanceHandler) getEntity(ctx *fasthttp.RequestCtx) {
+	t, ok := h.entityPathType(ctx)
+	if !ok {
+		return
+	}
+	id, ok := pathEntityID(ctx, "entity_id")
+	if !ok {
+		return
+	}
+	record, err := h.configStore.GetEntity(ctx, t.Slug, id)
+	if err != nil {
+		sendEntityStoreError(ctx, err)
+		return
+	}
+	out, err := h.withParents(ctx, []configstoreTables.TableEntity{*record})
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to load links")
+		return
+	}
+	SendJSON(ctx, map[string]any{"entity": out[0]})
+}
+
+// EntityRequest creates or updates a record of any type. Budgets: nil leaves them, an empty list
+// removes them. A rate limit with neither maximum removes it.
+type EntityRequest struct {
+	ID              string                  `json:"id,omitempty"`
+	Name            *string                 `json:"name,omitempty"`
+	SourceID        *string                 `json:"source_id,omitempty"`
+	CalendarAligned *bool                   `json:"calendar_aligned,omitempty"`
+	Budgets         *[]CreateBudgetRequest  `json:"budgets,omitempty"`
+	Budget          *UpdateBudgetRequest    `json:"budget,omitempty"` // Deprecated: use budgets
+	RateLimit       *UpdateRateLimitRequest `json:"rate_limit,omitempty"`
+	// ResetBudgetUsage zeroes current usage on the reconciled budgets when true.
+	ResetBudgetUsage *bool `json:"reset_budget_usage,omitempty"`
+	// DisableContentLogging is the record's own content-logging decision, tri-state on the wire:
+	// omitted leaves it, null clears it back to inheriting, true or false set it.
+	DisableContentLogging schemas.OptionalJSON[bool] `json:"disable_content_logging,omitempty"`
+}
+
+// applyContentLogging applies the request's tri-state content-logging decision to a record.
+func (req *EntityRequest) applyContentLogging(record *configstoreTables.TableEntity) {
+	if !req.DisableContentLogging.Set {
+		return
+	}
+	if req.DisableContentLogging.Null {
+		record.DisableContentLogging = nil
+		return
+	}
+	record.DisableContentLogging = new(req.DisableContentLogging.Value)
+}
+
+// setsOwnLimits reports whether the request leaves the record with a budget or rate limit of its own.
+// An outright removal does not count.
+func (req *EntityRequest) setsOwnLimits() bool {
+	if req.Budgets != nil && len(*req.Budgets) > 0 {
+		return true
+	}
+	if req.Budget != nil && !isBudgetRemovalRequest(req.Budget) {
+		return true
+	}
+	return req.RateLimit != nil && (req.RateLimit.TokenMaxLimit != nil || req.RateLimit.RequestMaxLimit != nil)
+}
+
+// createEntity creates a record, with the budgets and rate limit it funds itself with when given.
+func (h *GovernanceHandler) createEntity(ctx *fasthttp.RequestCtx) {
+	t, ok := h.entityPathType(ctx)
+	if !ok {
+		return
+	}
+	var req EntityRequest
+	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil || req.Name == nil || strings.TrimSpace(*req.Name) == "" {
+		SendError(ctx, fasthttp.StatusBadRequest, "name is required")
+		return
+	}
+	now := time.Now()
+	record := &configstoreTables.TableEntity{EntityType: t.Slug, ID: req.ID, Name: strings.TrimSpace(*req.Name), SourceID: req.SourceID, CreatedAt: now, UpdatedAt: now}
+	if record.ID == "" {
+		record.ID = uuid.NewString()
+	}
+	if req.CalendarAligned != nil {
+		record.CalendarAligned = *req.CalendarAligned
+	}
+	req.applyContentLogging(record)
+	if userID, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string); userID != "" {
+		record.CreatedByUserID = &userID
+	}
+	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		if err := h.configStore.CreateEntity(ctx, record, tx); err != nil {
+			return &badRequestError{err: err}
+		}
+		return h.applyEntityLimits(ctx, tx, record, &req, &budgetUsageReset{})
+	}); err != nil {
+		h.sendEntityWriteError(ctx, err, "create")
+		return
+	}
+	rec := lib.RecordAuditChange(ctx, t.Slug+".created", t.Slug, record.ID, record.Name, nil, lib.AuditSnapshot(*record))
+	saved, err := h.manager.ReloadEntity(ctx, t.Slug, record.ID)
+	if err != nil {
+		logger.Error("failed to reload %s %s: %v", t.Slug, record.ID, err)
+		SendReloadFailure(ctx, t.Name+" created")
+		return
+	}
+	if saved == nil {
+		saved = record
+	}
+	rec.SetAfter(lib.AuditSnapshot(*saved))
+	SendJSONWithStatus(ctx, map[string]any{"message": t.Name + " created", "entity": saved}, fasthttp.StatusCreated)
+}
+
+// updateEntity changes a record's name, calendar alignment, budgets or rate limit.
+func (h *GovernanceHandler) updateEntity(ctx *fasthttp.RequestCtx) {
+	t, ok := h.entityPathType(ctx)
+	if !ok {
+		return
+	}
+	id, ok := pathEntityID(ctx, "entity_id")
+	if !ok {
+		return
+	}
+	var req EntityRequest
+	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	if req.Budgets != nil && req.Budget != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "only one of 'budget' or 'budgets' may be set")
+		return
+	}
+	// A record governed by an access profile cannot also carry budgets and a rate limit of its own:
+	// they would be a second cap on the same keys.
+	if req.setsOwnLimits() {
+		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, t.Slug, id)
+		if err != nil {
+			logger.Error("failed to check whether %s %s is governed: %v", t.Slug, id, err)
+			SendError(ctx, fasthttp.StatusServiceUnavailable, "unable to verify whether an access profile governs this record, please retry")
+			return
+		}
+		if governedBy != "" {
+			SendError(ctx, fasthttp.StatusConflict, fmt.Sprintf("this %s is governed by access profile %q, so it cannot have budgets or a rate limit of its own - edit the access profile instead", strings.ToLower(t.Name), governedBy))
+			return
+		}
+	}
+	record, err := h.configStore.GetEntity(ctx, t.Slug, id)
+	if err != nil {
+		sendEntityStoreError(ctx, err)
+		return
+	}
+	before := lib.AuditSnapshot(*record)
+	usageReset := &budgetUsageReset{requested: req.ResetBudgetUsage != nil && *req.ResetBudgetUsage}
+	alignmentSwitchedOn := false
+	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+			record.Name = strings.TrimSpace(*req.Name)
+		}
+		if req.SourceID != nil {
+			record.SourceID = req.SourceID
+		}
+		req.applyContentLogging(record)
+		if req.CalendarAligned != nil {
+			alignmentSwitchedOn = !record.CalendarAligned && *req.CalendarAligned
+			record.CalendarAligned = *req.CalendarAligned
+		}
+		record.UpdatedAt = time.Now()
+		if err := h.configStore.UpdateEntity(ctx, record, tx); err != nil {
+			return err
+		}
+		return h.applyEntityLimits(ctx, tx, record, &req, usageReset)
+	}); err != nil {
+		h.sendEntityWriteError(ctx, err, "update")
+		return
+	}
+	rec := lib.RecordAuditChange(ctx, t.Slug+".updated", t.Slug, id, record.Name, before, lib.AuditSnapshot(*record))
+	saved, err := h.manager.ReloadEntity(ctx, t.Slug, id)
+	if err != nil {
+		logger.Error("failed to reload %s %s: %v", t.Slug, id, err)
+		SendReloadFailure(ctx, t.Name+" updated")
+		return
+	}
+	owner := BudgetUsageResetOwner{Kind: t.Slug, ID: id}
+	// Cleared after the reload, which carries each budget's cached usage forward and would undo it.
+	if len(usageReset.budgetIDs) > 0 {
+		if err := h.manager.ResetBudgetUsageInMemory(ctx, owner, usageReset.budgetIDs); err != nil {
+			logger.Error("failed to reset in-memory budget usage for %s %s: %v", t.Slug, id, err)
+			SendError(ctx, fasthttp.StatusInternalServerError, "Record updated but budget usage reset did not take effect")
+			return
+		}
+	}
+	if saved == nil {
+		saved = record
+	}
+	if err := h.adoptCalendarAlignment(ctx, alignmentSwitchedOn, owner, saved.Budgets, saved.RateLimitID()); err != nil {
+		logger.Error("failed to adopt calendar alignment for %s %s: %v", t.Slug, id, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "Record updated but calendar alignment did not take effect")
+		return
+	}
+	rec.SetAfter(lib.AuditSnapshot(*saved))
+	SendJSON(ctx, map[string]any{"message": t.Name + " updated", "entity": saved})
+}
+
+// applyEntityLimits writes the budgets and rate limit a request gives a record, owned by the record.
+func (h *GovernanceHandler) applyEntityLimits(ctx *fasthttp.RequestCtx, tx *gorm.DB, record *configstoreTables.TableEntity, req *EntityRequest, usageReset *budgetUsageReset) error {
+	effectiveBudgets := req.Budgets
+	if effectiveBudgets == nil && req.Budget != nil {
+		if len(record.Budgets) > 1 {
+			return &badRequestError{err: fmt.Errorf("deprecated 'budget' field cannot be used when multiple budgets already exist; use 'budgets'")}
+		}
+		var existing *configstoreTables.TableBudget
+		if len(record.Budgets) == 1 {
+			existing = &record.Budgets[0]
+		}
+		effectiveBudgets = BudgetsFromSingleBudgetUpdate(req.Budget, existing)
+		if effectiveBudgets == nil && !isBudgetRemovalRequest(req.Budget) {
+			return &badRequestError{err: fmt.Errorf("both max_limit and reset_duration are required when creating a new budget")}
+		}
+	}
+	ownerType, ownerID := record.EntityType, record.ID
+	if effectiveBudgets != nil {
+		// A new team budget starts at zero, as teams always have; every other type starts a new budget
+		// with its shorter window's spend, as customers always have.
+		newBudgetUsage := NewBudgetInheritsShorterWindow
+		if ownerType == configstoreTables.EntityTypeTeam {
+			newBudgetUsage = NewBudgetStartsAtZero
+		}
+		reconciled, err := ReconcileOwnedBudgets(ctx, h.configStore, tx, record.Budgets, *effectiveBudgets, record.CalendarAligned, func(b *configstoreTables.TableBudget) {
+			b.OwnerType, b.OwnerID = &ownerType, &ownerID
+		}, usageReset, newBudgetUsage)
+		if err != nil {
+			return err
+		}
+		record.Budgets = reconciled
+	}
+	if req.RateLimit == nil {
+		return nil
+	}
+	if req.RateLimit.TokenMaxLimit == nil && req.RateLimit.RequestMaxLimit == nil {
+		if record.RateLimit != nil {
+			if err := tx.Delete(&configstoreTables.TableRateLimit{}, "id = ?", record.RateLimit.ID).Error; err != nil {
+				return err
+			}
+			record.RateLimit = nil
+		}
+		return nil
+	}
+	if record.RateLimit != nil {
+		rateLimit := configstoreTables.TableRateLimit{}
+		if err := tx.First(&rateLimit, "id = ?", record.RateLimit.ID).Error; err != nil {
+			return err
+		}
+		applyRateLimitUpdate(&rateLimit, req.RateLimit)
+		if err := validateRateLimit(&rateLimit); err != nil {
+			return err
+		}
+		if err := h.configStore.UpdateRateLimit(ctx, &rateLimit, tx); err != nil {
+			return err
+		}
+		record.RateLimit = &rateLimit
+		return nil
+	}
+	rateLimit := configstoreTables.TableRateLimit{
+		ID:                   uuid.NewString(),
+		TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
+		TokenResetDuration:   req.RateLimit.TokenResetDuration,
+		RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
+		RequestResetDuration:    req.RateLimit.RequestResetDuration,
+		ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+		TokenLastReset:          time.Now(),
+		RequestLastReset:        time.Now(),
+		OwnerType:               &ownerType,
+		OwnerID:              &ownerID,
+	}
+	if err := validateRateLimit(&rateLimit); err != nil {
+		return err
+	}
+	if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
+		return err
+	}
+	record.RateLimit = &rateLimit
+	return nil
+}
+
+// sendEntityWriteError answers a failed create or update.
+func (h *GovernanceHandler) sendEntityWriteError(ctx *fasthttp.RequestCtx, err error, verb string) {
+	var badReqErr *badRequestError
+	if errors.As(err, &badReqErr) {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	logger.Error("failed to %s entity record: %v", verb, err)
+	SendError(ctx, fasthttp.StatusInternalServerError, "Failed to "+verb+" record")
+}
+
+// deleteEntity deletes a record and everything that refers to it.
+func (h *GovernanceHandler) deleteEntity(ctx *fasthttp.RequestCtx) {
+	t, ok := h.entityPathType(ctx)
+	if !ok {
+		return
+	}
+	id, ok := pathEntityID(ctx, "entity_id")
+	if !ok {
+		return
+	}
+	record, err := h.configStore.GetEntity(ctx, t.Slug, id)
+	if err != nil {
+		sendEntityStoreError(ctx, err)
+		return
+	}
+	if err := h.configStore.DeleteEntity(ctx, t.Slug, id); err != nil {
+		sendEntityStoreError(ctx, err)
+		return
+	}
+	lib.RecordAuditChange(ctx, t.Slug+".deleted", t.Slug, id, record.Name, lib.AuditSnapshot(*record), nil)
+	if err := h.manager.RemoveEntity(ctx, t.Slug, id); err != nil {
+		logger.Error("failed to remove %s %s from memory: %v", t.Slug, id, err)
+		SendReloadFailure(ctx, t.Name+" deleted")
+		return
+	}
+	SendJSON(ctx, map[string]any{"message": t.Name + " deleted"})
+}
+
+// getEntityLinks returns the records a record is linked into and the records linked into it.
+func (h *GovernanceHandler) getEntityLinks(ctx *fasthttp.RequestCtx) {
+	t, ok := h.entityPathType(ctx)
+	if !ok {
+		return
+	}
+	id, ok := pathEntityID(ctx, "entity_id")
+	if !ok {
+		return
+	}
+	parents, err := h.configStore.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: t.Slug, ChildID: id})
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to load links")
+		return
+	}
+	children, err := h.configStore.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ParentType: t.Slug, ParentID: id})
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to load links")
 		return
@@ -375,7 +532,7 @@ type entityLinkRequest struct {
 
 // putEntityLink links the record into a parent. The parent's type must contain the record's type.
 func (h *GovernanceHandler) putEntityLink(ctx *fasthttp.RequestCtx) {
-	entityType, ok := h.entityPathType(ctx)
+	t, ok := h.entityPathType(ctx)
 	if !ok {
 		return
 	}
@@ -384,30 +541,28 @@ func (h *GovernanceHandler) putEntityLink(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "parent_type and parent_id are required")
 		return
 	}
-	id := ctx.UserValue("entity_id").(string)
-	var err error
-	if writer, ok := linkWriter(entityType, req.ParentType); ok && writer.AddHandler != nil {
-		ctx.SetUserValue(writer.ChildParam, id)
-		body, _ := json.Marshal(map[string]string{writer.ParentBodyField: req.ParentID})
-		ctx.Request.SetBody(body)
-		writer.AddHandler(ctx)
-		h.reloadEntityLinksAfterDelegate(ctx)
+	id, ok := pathEntityID(ctx, "entity_id")
+	if !ok {
 		return
-	} else if ok {
-		err = writer.Add(ctx, id, req.ParentID, req.IsPrimary)
-	} else {
-		link := &configstoreTables.TableEntityLink{ChildType: entityType, ChildID: id, ParentType: req.ParentType, ParentID: req.ParentID, IsPrimary: req.IsPrimary, CreatedAt: time.Now()}
-		if userID, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string); userID != "" {
-			link.CreatedByUserID = &userID
-		}
-		err = h.configStore.UpsertEntityLink(ctx, link)
 	}
-	if err != nil {
+	if _, err := h.configStore.GetEntity(ctx, t.Slug, id); err != nil {
+		sendEntityStoreError(ctx, err)
+		return
+	}
+	if _, err := h.configStore.GetEntity(ctx, req.ParentType, req.ParentID); err != nil {
+		sendEntityStoreError(ctx, err)
+		return
+	}
+	link := &configstoreTables.TableEntityLink{ChildType: t.Slug, ChildID: id, ParentType: req.ParentType, ParentID: req.ParentID, IsPrimary: req.IsPrimary, CreatedAt: time.Now()}
+	if userID, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string); userID != "" {
+		link.CreatedByUserID = &userID
+	}
+	if err := h.configStore.UpsertEntityLink(ctx, link); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
-	lib.RecordAuditChange(ctx, entityType+".linked", entityType, id, id, nil, map[string]any{"parent_type": req.ParentType, "parent_id": req.ParentID})
-	if !h.reloadEntityLinks(ctx, "link") {
+	lib.RecordAuditChange(ctx, t.Slug+".linked", t.Slug, id, id, nil, map[string]any{"parent_type": req.ParentType, "parent_id": req.ParentID})
+	if !h.reloadEntityLinks(ctx, t.Slug, id, "Link") {
 		return
 	}
 	SendJSON(ctx, map[string]any{"message": "linked"})
@@ -415,71 +570,39 @@ func (h *GovernanceHandler) putEntityLink(ctx *fasthttp.RequestCtx) {
 
 // deleteEntityLink removes one link.
 func (h *GovernanceHandler) deleteEntityLink(ctx *fasthttp.RequestCtx) {
-	entityType, ok := h.entityPathType(ctx)
+	t, ok := h.entityPathType(ctx)
 	if !ok {
 		return
 	}
-	id := ctx.UserValue("entity_id").(string)
-	parentType, _ := ctx.UserValue("parent_type").(string)
-	parentID, _ := ctx.UserValue("parent_id").(string)
-	var err error
-	if writer, ok := linkWriter(entityType, parentType); ok && writer.RemoveHandler != nil {
-		ctx.SetUserValue(writer.ChildParam, id)
-		ctx.SetUserValue(writer.ParentParam, parentID)
-		writer.RemoveHandler(ctx)
-		h.reloadEntityLinksAfterDelegate(ctx)
+	id, ok := pathEntityID(ctx, "entity_id")
+	if !ok {
 		return
-	} else if ok {
-		err = writer.Remove(ctx, id, parentID)
-	} else {
-		err = h.configStore.DeleteEntityLink(ctx, entityType, id, parentType, parentID)
 	}
-	if err != nil {
+	parentType, _ := ctx.UserValue("parent_type").(string)
+	parentID, ok := pathEntityID(ctx, "parent_id")
+	if !ok {
+		return
+	}
+	if err := h.configStore.DeleteEntityLink(ctx, t.Slug, id, parentType, parentID); err != nil {
 		sendEntityStoreError(ctx, err)
 		return
 	}
-	lib.RecordAuditChange(ctx, entityType+".unlinked", entityType, id, id, map[string]any{"parent_type": parentType, "parent_id": parentID}, nil)
-	if !h.reloadEntityLinks(ctx, "unlink") {
+	lib.RecordAuditChange(ctx, t.Slug+".unlinked", t.Slug, id, id, map[string]any{"parent_type": parentType, "parent_id": parentID}, nil)
+	if !h.reloadEntityLinks(ctx, t.Slug, id, "Unlink") {
 		return
 	}
 	SendJSON(ctx, map[string]any{"message": "unlinked"})
 }
 
-// setTeamCustomerColumn makes a customer the team's customer, the only customer link a team has
-// without a deployment that adds more.
-func (h *GovernanceHandler) setTeamCustomerColumn(ctx context.Context, teamID, customerID string, _ bool) error {
-	team, err := h.configStore.GetTeam(ctx, teamID)
-	if err != nil {
-		return err
+// reloadEntityLinks re-reads a record after a write to its links, which re-reads them and rebuilds
+// the organization graph. A failure is answered as saved but not reloaded.
+func (h *GovernanceHandler) reloadEntityLinks(ctx *fasthttp.RequestCtx, entityType, id, what string) bool {
+	if _, err := h.manager.ReloadEntity(ctx, entityType, id); err != nil {
+		logger.Error("%s of %s %s saved but failed to reload: %v", what, entityType, id, err)
+		SendReloadFailure(ctx, what+" saved")
+		return false
 	}
-	if team.CustomerID != nil && *team.CustomerID != "" && *team.CustomerID != customerID {
-		return errors.New("this team already belongs to a customer")
-	}
-	team.CustomerID = &customerID
-	team.Customer = nil
-	if err := h.configStore.UpdateTeam(ctx, team); err != nil {
-		return err
-	}
-	_, err = h.manager.ReloadTeam(ctx, teamID)
-	return err
-}
-
-// clearTeamCustomerColumn removes the team's customer when it is the one named.
-func (h *GovernanceHandler) clearTeamCustomerColumn(ctx context.Context, teamID, customerID string) error {
-	team, err := h.configStore.GetTeam(ctx, teamID)
-	if err != nil {
-		return err
-	}
-	if team.CustomerID == nil || *team.CustomerID != customerID {
-		return configstore.ErrNotFound
-	}
-	team.CustomerID = nil
-	team.Customer = nil
-	if err := h.configStore.UpdateTeam(ctx, team); err != nil {
-		return err
-	}
-	_, err = h.manager.ReloadTeam(ctx, teamID)
-	return err
+	return true
 }
 
 // sendEntityStoreError maps a store error to a response.
@@ -489,4 +612,16 @@ func sendEntityStoreError(ctx *fasthttp.RequestCtx, err error) {
 		return
 	}
 	SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
+}
+
+// pathEntityID reads a record id from the path, decoding it: ids may hold spaces, slashes or other
+// characters a client escapes. Malformed escaping answers 400 and reports false.
+func pathEntityID(ctx *fasthttp.RequestCtx, param string) (string, bool) {
+	raw, _ := ctx.UserValue(param).(string)
+	id, err := url.PathUnescape(raw)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "invalid "+param)
+		return "", false
+	}
+	return id, true
 }

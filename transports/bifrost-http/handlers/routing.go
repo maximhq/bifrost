@@ -249,19 +249,12 @@ func (h *RoutingHandler) validateRoutingScopeID(ctx context.Context, scope strin
 			}
 			return fmt.Errorf("failed to verify virtual key: %w", err)
 		}
-	case "team":
-		if _, err := h.configStore.GetTeam(ctx, scopeID); err != nil {
+	case "team", "customer":
+		if _, err := h.configStore.GetEntity(ctx, scope, scopeID); err != nil {
 			if errors.Is(err, configstore.ErrNotFound) {
-				return fmt.Errorf("team '%s' not found: %w", scopeID, errRoutingScopeIDNotFound)
+				return fmt.Errorf("%s '%s' not found: %w", scope, scopeID, errRoutingScopeIDNotFound)
 			}
-			return fmt.Errorf("failed to verify team: %w", err)
-		}
-	case "customer":
-		if _, err := h.configStore.GetCustomer(ctx, scopeID); err != nil {
-			if errors.Is(err, configstore.ErrNotFound) {
-				return fmt.Errorf("customer '%s' not found: %w", scopeID, errRoutingScopeIDNotFound)
-			}
-			return fmt.Errorf("failed to verify customer: %w", err)
+			return fmt.Errorf("failed to verify %s: %w", scope, err)
 		}
 	case "user":
 		// User ids are not config store rows (they arrive on requests via the

@@ -86,27 +86,26 @@ type LocalGovernanceStore struct {
 }
 
 // GovernanceData is the governance configuration as the config store holds it, which the
-// from_memory admin reads serve: every key, team and customer row under its ID, every model config
+// from_memory admin reads serve: every key under its ID, every record by type and ID, every model config
 // row in creation order, and every budget and rate limit by ID with its live usage.
 // GovernanceDataFromRows builds it.
 type GovernanceData struct {
-	VirtualKeys  map[string]*configstoreTables.TableVirtualKey `json:"virtual_keys"`
-	Teams        map[string]*configstoreTables.TableTeam       `json:"teams"`
-	Customers    map[string]*configstoreTables.TableCustomer   `json:"customers"`
-	Budgets      map[string]*configstoreTables.TableBudget     `json:"budgets"`
-	RateLimits   map[string]*configstoreTables.TableRateLimit  `json:"rate_limits"`
-	ModelConfigs []*configstoreTables.TableModelConfig         `json:"model_configs"`
+	VirtualKeys map[string]*configstoreTables.TableVirtualKey `json:"virtual_keys"`
+	// Entities is every record, by entity type then id, with its live budgets and rate limit.
+	Entities     map[string]map[string]*configstoreTables.TableEntity `json:"entities"`
+	Budgets      map[string]*configstoreTables.TableBudget            `json:"budgets"`
+	RateLimits   map[string]*configstoreTables.TableRateLimit         `json:"rate_limits"`
+	ModelConfigs []*configstoreTables.TableModelConfig                `json:"model_configs"`
 }
 
 // GovernanceSnapshot is what a governance store holds in memory: the live-store records of every
-// virtual key, team, customer and model config, each list in ID order, and every budget and rate
+// virtual key, entity record and model config, each list in ID order, and every budget and rate
 // limit by ID, each a copy of its settings with its live usage. The records are the collections'
 // own, shared and read-only, and include a key whose value could not be resolved. It carries no
 // row column the records leave out; GovernanceDataFromRows serves the rows.
 type GovernanceSnapshot struct {
 	VirtualKeys  []*registry.VirtualKey
-	Teams        []*registry.Team
-	Customers    []*registry.Customer
+	Entities     []*registry.Entity
 	ModelConfigs []*registry.ModelConfig
 	Budgets      map[string]*configstoreTables.TableBudget
 	RateLimits   map[string]*configstoreTables.TableRateLimit
@@ -1080,8 +1079,8 @@ func (gs *LocalGovernanceStore) GetGovernanceUsageData(_ context.Context) (map[s
 	return budgets, rateLimits
 }
 
-// GetGovernanceData returns a snapshot of what this store holds: the records of every key, team,
-// customer and model config, in ID order, and every budget and rate limit with its live usage.
+// GetGovernanceData returns a snapshot of what this store holds: the records of every key, entity
+// record and model config, in ID order, and every budget and rate limit with its live usage.
 // The records are the collections' own, so a reader needing a row column reads the row.
 func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *GovernanceSnapshot {
 	snapshot := &GovernanceSnapshot{}
@@ -1089,12 +1088,8 @@ func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *Governan
 		snapshot.VirtualKeys = append(snapshot.VirtualKeys, k)
 		return true
 	})
-	gs.live.Collections.Teams.Range(func(t *registry.Team) bool {
-		snapshot.Teams = append(snapshot.Teams, t)
-		return true
-	})
-	gs.live.Collections.Customers.Range(func(c *registry.Customer) bool {
-		snapshot.Customers = append(snapshot.Customers, c)
+	gs.live.Collections.Entities.Range(func(e *registry.Entity) bool {
+		snapshot.Entities = append(snapshot.Entities, e)
 		return true
 	})
 	gs.live.Collections.ModelConfigs.Range(func(m *registry.ModelConfig) bool {
@@ -1102,8 +1097,12 @@ func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *Governan
 		return true
 	})
 	sort.Slice(snapshot.VirtualKeys, func(i, j int) bool { return snapshot.VirtualKeys[i].ID < snapshot.VirtualKeys[j].ID })
-	sort.Slice(snapshot.Teams, func(i, j int) bool { return snapshot.Teams[i].ID < snapshot.Teams[j].ID })
-	sort.Slice(snapshot.Customers, func(i, j int) bool { return snapshot.Customers[i].ID < snapshot.Customers[j].ID })
+	sort.Slice(snapshot.Entities, func(i, j int) bool {
+		if snapshot.Entities[i].Type != snapshot.Entities[j].Type {
+			return snapshot.Entities[i].Type < snapshot.Entities[j].Type
+		}
+		return snapshot.Entities[i].ID < snapshot.Entities[j].ID
+	})
 	sort.Slice(snapshot.ModelConfigs, func(i, j int) bool { return snapshot.ModelConfigs[i].ID < snapshot.ModelConfigs[j].ID })
 	snapshot.Budgets, snapshot.RateLimits = gs.GetGovernanceUsageData(ctx)
 	return snapshot
@@ -1171,33 +1170,6 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 		}
 	}
 
-	refreshTeamAssociations := func(team *configstoreTables.TableTeam) {
-		if team == nil {
-			return
-		}
-		// Allocate a fresh slice: shallow-copying `team` (via `clone := *team` at the caller)
-		// reuses the backing array, so in-place writes would change the source row. Mirrors the
-		// VK pattern above. Budgets missing from the live budgets are dropped rather than kept
-		// stale.
-		if len(team.Budgets) > 0 {
-			liveBudgets := make([]configstoreTables.TableBudget, 0, len(team.Budgets))
-			for _, b := range team.Budgets {
-				if lb, exists := src.budgets.Load(b.ID); exists && lb != nil {
-					if budget, ok := lb.(*configstoreTables.TableBudget); ok {
-						liveBudgets = append(liveBudgets, *budget)
-					}
-				}
-			}
-			team.Budgets = liveBudgets
-		}
-		if team.RateLimitID != nil {
-			if liveRL, exists := src.rateLimits.Load(*team.RateLimitID); exists && liveRL != nil {
-				if rl, ok := liveRL.(*configstoreTables.TableRateLimit); ok {
-					team.RateLimit = rl
-				}
-			}
-		}
-	}
 	virtualKeys := make(map[string]*configstoreTables.TableVirtualKey)
 	src.virtualKeys.Range(func(key, value interface{}) bool {
 		vk, ok := value.(*configstoreTables.TableVirtualKey)
@@ -1209,103 +1181,47 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 		virtualKeys[key.(string)] = &clone
 		return true // continue iteration
 	})
-	teams := make(map[string]*configstoreTables.TableTeam)
-	src.teams.Range(func(key, value interface{}) bool {
-		team, ok := value.(*configstoreTables.TableTeam)
-		if !ok || team == nil {
-			return true // continue
+	entities := make(map[string]map[string]*configstoreTables.TableEntity)
+	src.entities.Range(func(_, value any) bool {
+		record, ok := value.(*configstoreTables.TableEntity)
+		if !ok || record == nil {
+			return true
 		}
-		clone := *team
-		refreshTeamAssociations(&clone)
-		// Reset to 0: recomputed from the keys below.
-		clone.VirtualKeyCount = 0
-		teams[key.(string)] = &clone
-		return true // continue iteration
-	})
-	customers := make(map[string]*configstoreTables.TableCustomer)
-	src.customers.Range(func(key, value interface{}) bool {
-		customer, ok := value.(*configstoreTables.TableCustomer)
-		if !ok || customer == nil {
-			return true // continue
-		}
-		clone := *customer
-		clone.Teams = make([]configstoreTables.TableTeam, 0)
-		clone.VirtualKeys = make([]configstoreTables.TableVirtualKey, 0)
-		// Refresh each owned budget from the live budget map.
-		refreshedBudgets := make([]configstoreTables.TableBudget, 0, len(clone.Budgets))
+		clone := *record
+		live := make([]configstoreTables.TableBudget, 0, len(clone.Budgets))
 		for _, b := range clone.Budgets {
-			if liveBudget, exists := src.budgets.Load(b.ID); exists && liveBudget != nil {
-				if lb, ok := liveBudget.(*configstoreTables.TableBudget); ok {
-					refreshedBudgets = append(refreshedBudgets, *lb)
+			if lb, exists := src.budgets.Load(b.ID); exists && lb != nil {
+				if budget, ok := lb.(*configstoreTables.TableBudget); ok {
+					live = append(live, *budget)
 					continue
 				}
 			}
-			refreshedBudgets = append(refreshedBudgets, b)
+			live = append(live, b)
 		}
-		clone.Budgets = refreshedBudgets
-		if clone.RateLimitID != nil {
-			if liveRL, exists := src.rateLimits.Load(*clone.RateLimitID); exists && liveRL != nil {
+		clone.Budgets = live
+		if id := clone.RateLimitID(); id != nil {
+			if liveRL, exists := src.rateLimits.Load(*id); exists && liveRL != nil {
 				if rl, ok := liveRL.(*configstoreTables.TableRateLimit); ok {
 					clone.RateLimit = rl
 				}
 			}
 		}
-		customers[key.(string)] = &clone
-		return true // continue iteration
+		// Reset to 0: recomputed from the keys below.
+		clone.VirtualKeyCount = 0
+		if entities[clone.EntityType] == nil {
+			entities[clone.EntityType] = make(map[string]*configstoreTables.TableEntity)
+		}
+		entities[clone.EntityType][clone.ID] = &clone
+		return true
 	})
-	// virtualKeys level data
 	for _, vk := range virtualKeys {
-		if vk == nil {
+		if vk == nil || vk.OwnerType == nil || vk.OwnerID == nil {
 			continue
 		}
-		if vk.TeamID != nil {
-			if team, exists := teams[*vk.TeamID]; exists && team != nil {
-				vk.Team = team
-				team.VirtualKeyCount++
-			}
+		if record, ok := entities[*vk.OwnerType][*vk.OwnerID]; ok {
+			vk.Owner = &configstoreTables.VirtualKeyOwner{Type: record.EntityType, ID: record.ID, Name: record.Name}
+			record.VirtualKeyCount++
 		}
-		if vk.CustomerID != nil {
-			if customer, exists := customers[*vk.CustomerID]; exists && customer != nil {
-				vk.Customer = customer
-
-				nestedVK := *vk
-				nestedVK.Customer = nil
-				customer.VirtualKeys = append(customer.VirtualKeys, nestedVK)
-			}
-		}
-	}
-	// Team level data
-	for _, team := range teams {
-		if team == nil {
-			continue
-		}
-		if team.CustomerID != nil {
-			if customer, exists := customers[*team.CustomerID]; exists && customer != nil {
-				team.Customer = customer
-
-				nestedTeam := *team
-				nestedTeam.Customer = nil
-				customer.Teams = append(customer.Teams, nestedTeam)
-			}
-		}
-	}
-	// Customer level data
-	for _, customer := range customers {
-		if customer == nil {
-			continue
-		}
-		sort.Slice(customer.Teams, func(i, j int) bool {
-			if customer.Teams[i].CreatedAt.Equal(customer.Teams[j].CreatedAt) {
-				return customer.Teams[i].ID < customer.Teams[j].ID
-			}
-			return customer.Teams[i].CreatedAt.Before(customer.Teams[j].CreatedAt)
-		})
-		sort.Slice(customer.VirtualKeys, func(i, j int) bool {
-			if customer.VirtualKeys[i].CreatedAt.Equal(customer.VirtualKeys[j].CreatedAt) {
-				return customer.VirtualKeys[i].ID < customer.VirtualKeys[j].ID
-			}
-			return customer.VirtualKeys[i].CreatedAt.Before(customer.VirtualKeys[j].CreatedAt)
-		})
 	}
 	budgets := make(map[string]*configstoreTables.TableBudget)
 	src.budgets.Range(func(key, value interface{}) bool {
@@ -1360,8 +1276,7 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 	})
 	return &GovernanceData{
 		VirtualKeys:  virtualKeys,
-		Teams:        teams,
-		Customers:    customers,
+		Entities:     entities,
 		Budgets:      budgets,
 		RateLimits:   rateLimits,
 		ModelConfigs: modelConfigsList,
@@ -1390,7 +1305,7 @@ func (s snapshotSource) Range(fn func(key, value any) bool) {
 // snapshotSources holds the rows GovernanceDataFromRows assembles from, under the names the
 // in-memory snapshot read them by.
 type snapshotSources struct {
-	virtualKeys, teams, customers, budgets, rateLimits, modelConfigs snapshotSource
+	virtualKeys, entities, budgets, rateLimits, modelConfigs snapshotSource
 }
 
 // loadSnapshotSources reads the configuration rows from configStore with the loaders the store
@@ -1398,7 +1313,7 @@ type snapshotSources struct {
 // and rateLimits.
 func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStore, budgets map[string]*configstoreTables.TableBudget, rateLimits map[string]*configstoreTables.TableRateLimit) (*snapshotSources, error) {
 	src := &snapshotSources{
-		virtualKeys: snapshotSource{}, teams: snapshotSource{}, customers: snapshotSource{}, budgets: snapshotSource{},
+		virtualKeys: snapshotSource{}, entities: snapshotSource{}, budgets: snapshotSource{},
 		rateLimits: snapshotSource{}, modelConfigs: snapshotSource{},
 	}
 	keys, err := configStore.GetVirtualKeys(ctx)
@@ -1408,19 +1323,12 @@ func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStor
 	for i := range keys {
 		src.virtualKeys[keys[i].ID] = &keys[i]
 	}
-	teams, err := configStore.GetTeams(ctx, "")
+	records, _, err := configStore.GetEntities(ctx, configstore.EntitiesQueryParams{})
 	if err != nil {
-		return nil, fmt.Errorf("failed to load teams: %w", err)
+		return nil, fmt.Errorf("failed to load entity records: %w", err)
 	}
-	for i := range teams {
-		src.teams[teams[i].ID] = &teams[i]
-	}
-	customers, err := configStore.GetCustomers(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load customers: %w", err)
-	}
-	for i := range customers {
-		src.customers[customers[i].ID] = &customers[i]
+	for i := range records {
+		src.entities[registry.EntityKey(records[i].EntityType, records[i].ID)] = &records[i]
 	}
 	modelConfigs, err := configStore.GetModelConfigs(ctx)
 	if err != nil {
@@ -1485,8 +1393,8 @@ func (gs *LocalGovernanceStore) ResolvePermits(ctx *schemas.BifrostContext) ([]s
 		return nil, "", nil, ""
 	}
 	gs.StampVirtualKeyScope(ctx, virtualKey)
-	if virtualKey.TeamID != "" {
-		gs.StampTeamContentLogging(ctx, virtualKey.TeamID)
+	if virtualKey.OwnerType == schemas.EntityTypeTeam {
+		gs.StampTeamContentLogging(ctx, virtualKey.OwnerID)
 	}
 	return []schemas.Permit{gs.permitForVirtualKey(ctx, virtualKey)}, "", nil, ""
 }
@@ -1501,7 +1409,7 @@ func (gs *LocalGovernanceStore) StampTeamContentLogging(ctx *schemas.BifrostCont
 	if ctx == nil || teamID == "" {
 		return
 	}
-	team, ok := gs.live.Collections.Teams.Get(teamID)
+	team, ok := gs.live.Collections.Entities.Get(registry.EntityKey(schemas.EntityTypeTeam, teamID))
 	if !ok || team == nil || team.DisableContentLogging == nil {
 		return
 	}
@@ -1556,27 +1464,33 @@ func (gs *LocalGovernanceStore) StampVirtualKeyScope(ctx *schemas.BifrostContext
 	org.stamp(ctx)
 }
 
-// keyOrganization is where a key sits: its team, that team's customer, and the customer it names
-// directly. Each is nil when the key names none or the record is not held.
+// keyOrganization is where a key sits among the built-in types: the team that owns it and that team's
+// primary customer, or the customer that owns it. Each is nil when the key's owner is not of that
+// type or the record is not held.
 type keyOrganization struct {
-	team                   *registry.Team
-	teamCustomer, customer *registry.Customer
+	team                   *registry.Entity
+	teamCustomer, customer *registry.Entity
 }
 
-// keyOrganizationOf looks up the team and customers a key sits under in live.
+// keyOrganizationOf looks up the team and customer a key sits under in live, from its owner and the
+// owner's primary customer link.
 func keyOrganizationOf(live *livestore.Store, vk *registry.VirtualKey) keyOrganization {
 	var org keyOrganization
-	cols := live.Collections
-	if vk.TeamID != "" {
-		if team, ok := cols.Teams.Get(vk.TeamID); ok {
-			org.team = team
-			if team.CustomerID != "" {
-				org.teamCustomer, _ = cols.Customers.Get(team.CustomerID)
+	owner, ok := VirtualKeyOwner(vk)
+	if !ok {
+		return org
+	}
+	entities := live.Collections.Entities
+	switch owner.Type {
+	case schemas.EntityTypeTeam:
+		org.team, _ = entities.Get(registry.EntityKey(owner.Type, owner.ID))
+		if org.team != nil {
+			if customer, ok := live.Views.EntityGraph().PrimaryParent(owner, schemas.EntityTypeCustomer); ok {
+				org.teamCustomer, _ = entities.Get(registry.EntityKey(customer.Type, customer.ID))
 			}
 		}
-	}
-	if vk.CustomerID != "" {
-		org.customer, _ = cols.Customers.Get(vk.CustomerID)
+	case schemas.EntityTypeCustomer:
+		org.customer, _ = entities.Get(registry.EntityKey(owner.Type, owner.ID))
 	}
 	return org
 }
@@ -1949,55 +1863,14 @@ func (gs *LocalGovernanceStore) HolderLimits(ctx context.Context, permit schemas
 // the same rows to walk and cannot reach this state any other way, so the lookups are exported and
 // the walk is not.
 
-// GetTeamCustomerID returns a team's customer id, or "" if the team is unknown or has no customer.
-// A store composing a different team-to-customer hierarchy uses it to leave out the customer the
-// key-team-customer chain already charges, so that customer is not charged twice.
+// GetTeamCustomerID returns a team's primary customer id, or "" if the team has none. A store
+// composing a different hierarchy uses it to leave out the customer the key's chain already charges.
 func (gs *LocalGovernanceStore) GetTeamCustomerID(ctx context.Context, teamID string) string {
-	if team, ok := gs.live.Collections.Teams.Get(teamID); ok {
-		return team.CustomerID
-	}
-	return ""
-}
-
-// CollectTeamBudgets returns the live budgets a team holds, or nil when the team is unknown or
-// holds none. Exported so a store composing its own hierarchy can fold team budgets into it the way
-// a key's hierarchy folds them in.
-func (gs *LocalGovernanceStore) CollectTeamBudgets(ctx context.Context, teamID string) []*configstoreTables.TableBudget {
-	team, ok := gs.live.Collections.Teams.Get(teamID)
+	customer, ok := gs.EntityGraph().PrimaryParent(entitygraph.Ref{Type: schemas.EntityTypeTeam, ID: teamID}, schemas.EntityTypeCustomer)
 	if !ok {
-		return nil
+		return ""
 	}
-	return gs.loadBudgets(ctx, team.BudgetIDs)
-}
-
-// CollectTeamRateLimits returns the live rate limit a team holds (at most one), or nil when the team
-// is unknown or holds none. Exported for the same reason as CollectTeamBudgets.
-func (gs *LocalGovernanceStore) CollectTeamRateLimits(ctx context.Context, teamID string) []*configstoreTables.TableRateLimit {
-	team, ok := gs.live.Collections.Teams.Get(teamID)
-	if !ok {
-		return nil
-	}
-	return gs.loadRateLimits(ctx, team.RateLimitID)
-}
-
-// CollectCustomerBudgets returns the live budgets a customer holds, or nil when the customer is
-// unknown or holds none.
-func (gs *LocalGovernanceStore) CollectCustomerBudgets(ctx context.Context, customerID string) []*configstoreTables.TableBudget {
-	customer, ok := gs.live.Collections.Customers.Get(customerID)
-	if !ok {
-		return nil
-	}
-	return gs.loadBudgets(ctx, customer.BudgetIDs)
-}
-
-// CollectCustomerRateLimits returns the live rate limit a customer holds (at most one), or nil when
-// the customer is unknown or holds none.
-func (gs *LocalGovernanceStore) CollectCustomerRateLimits(ctx context.Context, customerID string) []*configstoreTables.TableRateLimit {
-	customer, ok := gs.live.Collections.Customers.Get(customerID)
-	if !ok {
-		return nil
-	}
-	return gs.loadRateLimits(ctx, customer.RateLimitID)
+	return customer.ID
 }
 
 // loadBudgets returns the live budgets with these IDs, leaving out any this store does not hold,
@@ -2027,49 +1900,17 @@ func (gs *LocalGovernanceStore) loadRateLimits(ctx context.Context, id string) [
 // organizationLimitsForVirtualKey collects the limits a key answers to because of where it sits in
 // the organization: those of the record that owns it and of every record that one sits under in the
 // entity graph, whatever their types. Organization limits are provider-agnostic, so they carry no
-// provider of their own.
-//
-// A customer the key names directly is the more specific statement of who pays: it replaces the
-// customers above the key's team, and funds the key with everything above it. A request can be scoped
-// to one customer, and then only that customer pays among the customers reached through the owner:
-// charging the rest would bill customers the request was explicitly directed away from. A customer
-// the key names or is owned by is not reached through anything, so scoping cannot redirect it.
+// provider of their own. A request can be scoped to one customer, and then only that customer pays
+// among the customers reached through the owner: charging the rest would bill customers the request
+// was explicitly directed away from. A customer that owns the key is not reached through anything, so
+// scoping cannot redirect it.
 func (gs *LocalGovernanceStore) organizationLimitsForVirtualKey(ctx context.Context, vk *registry.VirtualKey) (budgets []schemas.Limit, rateLimits []schemas.Limit) {
 	owner, ok := VirtualKeyOwner(vk)
 	if !ok {
 		return nil, nil
 	}
 	scopedCustomerID, _ := ctx.Value(schemas.BifrostContextKeyGovernanceScopedCustomerID).(string)
-	directCustomer := ""
-	if owner.Type != schemas.EntityTypeCustomer {
-		directCustomer = vk.CustomerID
-	}
-	graph := gs.EntityGraph()
-	records := []entitygraph.Ref{owner}
-	add := func(ref entitygraph.Ref) {
-		if !slices.Contains(records, ref) {
-			records = append(records, ref)
-		}
-	}
-	for _, ancestor := range graph.Ancestors(owner) {
-		if ancestor.Type == schemas.EntityTypeCustomer && (directCustomer != "" || (scopedCustomerID != "" && ancestor.ID != scopedCustomerID)) {
-			continue
-		}
-		add(ancestor)
-	}
-	if directCustomer != "" {
-		direct := entitygraph.Ref{Type: schemas.EntityTypeCustomer, ID: directCustomer}
-		add(direct)
-		for _, ancestor := range graph.Ancestors(direct) {
-			add(ancestor)
-		}
-	}
-	for _, record := range records {
-		recordBudgets, recordRateLimits := gs.EntityLimits(ctx, record)
-		budgets = append(budgets, recordBudgets...)
-		rateLimits = append(rateLimits, recordRateLimits...)
-	}
-	return budgets, rateLimits
+	return gs.ChainLimits(ctx, owner, scopedCustomerID)
 }
 
 // idList names a holder's single optional limit as the list a grant records. A key, a
@@ -2568,24 +2409,16 @@ func modelConfigEntityKey(mc *registry.ModelConfig) string {
 	return key
 }
 
-// GetTeamName returns a team's display name from the in-memory store, or "" if
-// the team is unknown. The enterprise layer uses it as the fallback for log
-// stamping when its edge-driven name caches miss (e.g. a team with no user
-// members and no business unit).
+// GetTeamName returns a team's display name from the live store, or "" if the team is unknown. The
+// enterprise layer uses it as the fallback for log stamping when its own lookups miss.
 func (gs *LocalGovernanceStore) GetTeamName(ctx context.Context, teamID string) string {
-	if team, ok := gs.live.Collections.Teams.Get(teamID); ok {
-		return team.Name
-	}
-	return ""
+	return gs.EntityName(entitygraph.Ref{Type: schemas.EntityTypeTeam, ID: teamID})
 }
 
-// GetCustomerName returns a customer's display name from the in-memory store,
-// or "" if the customer is unknown. Same fallback role as GetTeamName.
+// GetCustomerName returns a customer's display name from the live store, or "" if the customer is
+// unknown. Same fallback role as GetTeamName.
 func (gs *LocalGovernanceStore) GetCustomerName(ctx context.Context, customerID string) string {
-	if customer, ok := gs.live.Collections.Customers.Get(customerID); ok {
-		return customer.Name
-	}
-	return ""
+	return gs.EntityName(entitygraph.Ref{Type: schemas.EntityTypeCustomer, ID: customerID})
 }
 
 // budgetResetTarget returns the LastReset value to write when budget is expired,

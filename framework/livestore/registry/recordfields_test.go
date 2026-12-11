@@ -175,17 +175,15 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 	require.NoError(t, db.Where("client_id = ?", "mcp-full").First(&client).Error)
 
 	insert(t, db,
-		rateLimitRow("rl-vk", 1), rateLimitRow("rl-pc", 2), rateLimitRow("rl-team", 3), rateLimitRow("rl-cust", 4), rateLimitRow("rl-mc", 5),
+		rateLimitRow("rl-vk", 1), rateLimitRow("rl-pc", 2), rateLimitRow("rl-mc", 5),
 		budgetRow("b-mc-legacy", 5),
-		&tables.TableCustomer{ID: "cust-1", Name: "Acme", RateLimitID: ptr("rl-cust"), CalendarAligned: true},
-		&tables.TableTeam{ID: "team-1", Name: "Platform", CustomerID: ptr("cust-1"), RateLimitID: ptr("rl-team"), CalendarAligned: true, DisableContentLogging: ptr(true)},
+		&tables.TableEntity{EntityType: tables.EntityTypeTeam, ID: "team-1", Name: "Platform", CalendarAligned: true, DisableContentLogging: ptr(true), CreatedAt: future, UpdatedAt: future},
 		&tables.TableAgentRegistration{Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true},
 		&tables.TableRelay{Name: "stripe", ConfigJSON: "{}"},
 	)
 	virtualMCP := &tables.TableVirtualMCP{Name: "tools", EndpointSlug: "tools", Enabled: true}
 	insert(t, db, virtualMCP)
-	// A key belongs to at most one of a team, a customer or a business unit, so three keys between
-	// them set every column.
+	// A key names its owner record by an owner pair, so one key owned by the team sets every column.
 	full := func(id string) *tables.TableVirtualKey {
 		return &tables.TableVirtualKey{
 			ID: id, Name: id, Value: *schemas.NewSecretVar("sk-" + id), PreviousValue: *schemas.NewSecretVar("sk-" + id + "-old"),
@@ -193,9 +191,9 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 			DisableContentLogging: ptr(true), Metadata: map[string]string{"env": "prod"}, CreatedByUserID: ptr("user-1"), RateLimitID: ptr("rl-vk"),
 		}
 	}
-	inTeam, inCustomer, inBusinessUnit := full("vk-team"), full("vk-customer"), full("vk-business-unit")
-	inTeam.TeamID, inCustomer.CustomerID, inBusinessUnit.BusinessUnitID = ptr("team-1"), ptr("cust-1"), ptr("bu-1")
-	insert(t, db, inTeam, inCustomer, inBusinessUnit)
+	inTeam := full("vk-team")
+	inTeam.OwnerType, inTeam.OwnerID = ptr(tables.EntityTypeTeam), ptr("team-1")
+	insert(t, db, inTeam)
 	pc := &tables.TableVirtualKeyProviderConfig{
 		VirtualKeyID: "vk-team", Provider: "openai", Weight: ptr(1.0), AllowedModels: schemas.WhiteList{"gpt-4o"},
 		BlacklistedModels: schemas.BlackList{"gpt-3.5"}, AllowAllKeys: true, RateLimitID: ptr("rl-pc"),
@@ -211,22 +209,20 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 			RateLimitID: ptr("rl-mc"), BudgetID: ptr("b-mc-legacy"), CalendarAligned: true,
 		},
 	)
-	keyBudget, pcBudget, teamBudget, custBudget, mcBudget := budgetRow("b-vk", 1), budgetRow("b-pc", 2), budgetRow("b-team", 3), budgetRow("b-cust", 4), budgetRow("b-mc", 5)
+	keyBudget, pcBudget, teamBudget, mcBudget := budgetRow("b-vk", 1), budgetRow("b-pc", 2), budgetRow("b-team", 3), budgetRow("b-mc", 5)
 	keyBudget.VirtualKeyID, pcBudget.ProviderConfigID = ptr("vk-team"), ptr(pc.ID)
-	teamBudget.TeamID, custBudget.CustomerID, mcBudget.ModelConfigID = ptr("team-1"), ptr("cust-1"), ptr("mc-1")
-	insert(t, db, keyBudget, pcBudget, teamBudget, custBudget, mcBudget)
+	teamBudget.OwnerType, teamBudget.OwnerID, mcBudget.ModelConfigID = ptr(tables.EntityTypeTeam), ptr("team-1"), ptr("mc-1")
+	teamRateLimit := rateLimitRow("rl-team", 3)
+	teamRateLimit.OwnerType, teamRateLimit.OwnerID = ptr(tables.EntityTypeTeam), ptr("team-1")
+	insert(t, db, keyBudget, pcBudget, teamBudget, mcBudget, teamRateLimit)
 
-	keys, err := VirtualKeysByID(ctx, db, []string{"vk-team", "vk-customer", "vk-business-unit"})
+	keys, err := VirtualKeysByID(ctx, db, []string{"vk-team"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "virtual key", keys, nil)
 
-	teams, err := TeamsByID(ctx, db, []string{"team-1"})
+	records, err := EntitiesByKey(ctx, db, []string{EntityKey(tables.EntityTypeTeam, "team-1")})
 	require.NoError(t, err)
-	requireLoaderFillsEveryField(t, "team", teams, nil)
-
-	customers, err := CustomersByID(ctx, db, []string{"cust-1"})
-	require.NoError(t, err)
-	requireLoaderFillsEveryField(t, "customer", customers, nil)
+	requireLoaderFillsEveryField(t, "entity record", records, nil)
 
 	configs, err := ModelConfigsByID(ctx, db, []string{"mc-1"})
 	require.NoError(t, err)
@@ -382,8 +378,8 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	}
 	requireLoaderFillsEveryField(t, "provider key config", schemaKeys, nil)
 
-	// A budget and a rate limit name one holder each: a key, its provider config, a team, a customer, a
-	// model config or a provider, so one of each holder between them fills every holder field.
+	// A budget and a rate limit name one holder each: a key, its provider config, a record, a model
+	// config or a provider, so one of each holder between them fills every holder field.
 	fullRateLimit := func(id string) *tables.TableRateLimit {
 		r := rateLimitRow(id, 5)
 		r.TokenMaxLimit, r.TokenResetDuration, r.TokenCurrentUsage, r.TokenLastReset, r.TokenUsageResetEpoch = ptr(int64(1000)), ptr("1h"), 10, now, 1
@@ -392,11 +388,13 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		return r
 	}
 	insert(t, db,
-		fullRateLimit("rl-vk"), fullRateLimit("rl-pc"), fullRateLimit("rl-team"), fullRateLimit("rl-cust"), fullRateLimit("rl-mc"),
-		&tables.TableCustomer{ID: "cust-1", Name: "Acme", RateLimitID: ptr("rl-cust"), CalendarAligned: true},
-		&tables.TableTeam{ID: "team-1", Name: "Platform", CustomerID: ptr("cust-1"), RateLimitID: ptr("rl-team"), CalendarAligned: true},
-		&tables.TableVirtualKey{ID: "vk-1", Name: "vk-1", Value: *secret("sk-vk-1"), TeamID: ptr("team-1"), RateLimitID: ptr("rl-vk"), CalendarAligned: true},
+		fullRateLimit("rl-vk"), fullRateLimit("rl-pc"), fullRateLimit("rl-mc"),
+		&tables.TableEntity{EntityType: tables.EntityTypeTeam, ID: "team-1", Name: "Platform", CalendarAligned: true, CreatedAt: now, UpdatedAt: now},
+		&tables.TableVirtualKey{ID: "vk-1", Name: "vk-1", Value: *secret("sk-vk-1"), OwnerType: ptr(tables.EntityTypeTeam), OwnerID: ptr("team-1"), RateLimitID: ptr("rl-vk"), CalendarAligned: true},
 	)
+	teamRateLimit := fullRateLimit("rl-team")
+	teamRateLimit.OwnerType, teamRateLimit.OwnerID = ptr(tables.EntityTypeTeam), ptr("team-1")
+	insert(t, db, teamRateLimit)
 	pc := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-1", Provider: "openai", RateLimitID: ptr("rl-pc")}
 	insert(t, db, pc,
 		&tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-1"), RateLimitID: ptr("rl-mc"), CalendarAligned: true},
@@ -408,20 +406,20 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		b.ConfigHash = "budget-hash"
 		return b
 	}
-	vkBudget, pcBudget, teamBudget, custBudget, mcBudget, unitBudget := full("b-vk"), full("b-pc"), full("b-team"), full("b-cust"), full("b-mc"), full("b-unit")
+	vkBudget, pcBudget, teamBudget, mcBudget := full("b-vk"), full("b-pc"), full("b-team"), full("b-mc")
 	vkBudget.VirtualKeyID, pcBudget.ProviderConfigID = ptr("vk-1"), ptr(pc.ID)
-	teamBudget.TeamID, custBudget.CustomerID, mcBudget.ModelConfigID, unitBudget.BusinessUnitID = ptr("team-1"), ptr("cust-1"), ptr("mc-1"), ptr("unit-1")
-	insert(t, db, vkBudget, pcBudget, teamBudget, custBudget, mcBudget, unitBudget)
+	teamBudget.OwnerType, teamBudget.OwnerID, mcBudget.ModelConfigID = ptr(tables.EntityTypeTeam), ptr("team-1"), ptr("mc-1")
+	insert(t, db, vkBudget, pcBudget, teamBudget, mcBudget)
 
 	limitInput := map[string]string{"CalendarAlignedInput": "a request's calendar setting, which the write moves onto its holder; no column holds it"}
 	rateLimitInput := map[string]string{
 		"CalendarAlignedInput":              limitInput["CalendarAlignedInput"],
 		"KeepStoredExcludeCachedReadTokens": "an update's ask to keep the stored flag under its row lock; no column holds it",
 	}
-	budgets, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-vk", "b-pc", "b-team", "b-cust", "b-mc", "b-unit", "b-provider"})
+	budgets, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-vk", "b-pc", "b-team", "b-mc", "b-provider"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "budget", budgets, limitInput)
-	rateLimits, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-vk", "rl-pc", "rl-team", "rl-cust", "rl-mc", "rl-provider"})
+	rateLimits, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-vk", "rl-pc", "rl-team", "rl-mc", "rl-provider"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "rate limit", rateLimits, rateLimitInput)
 

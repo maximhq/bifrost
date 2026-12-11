@@ -116,14 +116,9 @@ func (g deleteContractGovernance) RemoveVirtualKey(ctx context.Context, id strin
 	return g.e.refresh(ctx, removeRef(livestore.KindVirtualKey, id))
 }
 
-// RemoveTeam drops the team.
-func (g deleteContractGovernance) RemoveTeam(ctx context.Context, id string) error {
-	return g.e.refresh(ctx, removeRef(livestore.KindTeam, id))
-}
-
-// RemoveCustomer drops the customer.
-func (g deleteContractGovernance) RemoveCustomer(ctx context.Context, id string) error {
-	return g.e.refresh(ctx, removeRef(livestore.KindCustomer, id))
+// RemoveEntity drops the record.
+func (g deleteContractGovernance) RemoveEntity(ctx context.Context, entityType, id string) error {
+	return g.e.refresh(ctx, removeRef(livestore.KindEntity, registry.EntityKey(entityType, id)))
 }
 
 // RemoveModelConfig drops the model config.
@@ -215,18 +210,27 @@ func (p deleteContractPrompts) RefreshFolder(ctx context.Context, id string, rem
 	return p.e.refresh(ctx, livestore.Ref{Kind: livestore.KindFolder, ID: id, Remove: removed})
 }
 
-// seedVirtualKey commits a virtual key under the given team and customer, either of which may be
-// empty.
-func seedVirtualKey(t *testing.T, ctx context.Context, store configstore.ConfigStore, id, teamID, customerID string) {
+// seedVirtualKey commits a virtual key owned by the record of ownerType named ownerID, or by none
+// when ownerID is empty.
+func seedVirtualKey(t *testing.T, ctx context.Context, store configstore.ConfigStore, id, ownerType, ownerID string) {
 	t.Helper()
 	vk := &configstoreTables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
-	if teamID != "" {
-		vk.TeamID = &teamID
-	}
-	if customerID != "" {
-		vk.CustomerID = &customerID
+	if ownerID != "" {
+		vk.OwnerType, vk.OwnerID = &ownerType, &ownerID
 	}
 	require.NoError(t, store.CreateVirtualKey(ctx, vk))
+}
+
+// seedRecord commits a record of entityType.
+func seedRecord(t *testing.T, ctx context.Context, store configstore.ConfigStore, entityType, id, name string) {
+	t.Helper()
+	require.NoError(t, store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: entityType, ID: id, Name: name, CreatedAt: time.Now(), UpdatedAt: time.Now()}))
+}
+
+// heldRecord reports whether the live store holds the record.
+func heldRecord(e *deleteContractEnv, entityType, id string) bool {
+	_, ok := e.live.Collections.Entities.Get(registry.EntityKey(entityType, id))
+	return ok
 }
 
 // deleteContractVirtualMCPID is the ID the Virtual MCP rows are seeded under.
@@ -290,50 +294,61 @@ func deleteContractRoutes() []deleteContractRoute {
 		{
 			name: "team", noun: "Team deleted", event: "team.deleted",
 			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
-				require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-del", Name: "Deleted team"}))
-				seedVirtualKey(t, ctx, store, "vk-team", "team-del", "")
+				seedRecord(t, ctx, store, configstoreTables.EntityTypeTeam, "team-del", "Deleted team")
+				seedVirtualKey(t, ctx, store, "vk-team", configstoreTables.EntityTypeTeam, "team-del")
 			},
 			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
-				ctx.SetUserValue("team_id", "team-del")
-				governance(e).deleteTeam(ctx)
+				ctx.SetUserValue("entity_type", configstoreTables.EntityTypeTeam)
+				ctx.SetUserValue("entity_id", "team-del")
+				governance(e).deleteEntity(ctx)
 			},
-			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.Teams.Get("team-del"); return ok },
+			held: func(e *deleteContractEnv) bool { return heldRecord(e, configstoreTables.EntityTypeTeam, "team-del") },
 			names: func(e *deleteContractEnv) bool {
 				vk, _ := e.live.Collections.VirtualKeys.Get("vk-team")
-				return vk.TeamID == "team-del"
+				return vk.OwnerID == "team-del"
 			},
 			stored: func(t *testing.T, e *deleteContractEnv) bool {
-				_, err := e.store.GetTeam(context.Background(), "team-del")
+				_, err := e.store.GetEntity(context.Background(), configstoreTables.EntityTypeTeam, "team-del")
 				return exists(err)
 			},
 			drop: func(t *testing.T, e *deleteContractEnv) {
-				require.NoError(t, e.store.DeleteTeam(context.Background(), "team-del"))
+				require.NoError(t, e.store.DeleteEntity(context.Background(), configstoreTables.EntityTypeTeam, "team-del"))
 			},
 		},
 		{
 			name: "customer", noun: "Customer deleted", event: "customer.deleted",
 			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
-				require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: "cust-del", Name: "Deleted customer"}))
-				customerID := "cust-del"
-				require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-cust", Name: "Customer team", CustomerID: &customerID}))
-				seedVirtualKey(t, ctx, store, "vk-cust", "", "cust-del")
+				seedRecord(t, ctx, store, configstoreTables.EntityTypeCustomer, "cust-del", "Deleted customer")
+				seedRecord(t, ctx, store, configstoreTables.EntityTypeTeam, "team-cust", "Customer team")
+				require.NoError(t, store.UpsertEntityLink(ctx, &configstoreTables.TableEntityLink{
+					ChildType: configstoreTables.EntityTypeTeam, ChildID: "team-cust", ParentType: configstoreTables.EntityTypeCustomer, ParentID: "cust-del",
+					IsPrimary: true, Source: "api", CreatedAt: time.Now(),
+				}))
+				seedVirtualKey(t, ctx, store, "vk-cust", configstoreTables.EntityTypeCustomer, "cust-del")
 			},
 			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
-				ctx.SetUserValue("customer_id", "cust-del")
-				governance(e).deleteCustomer(ctx)
+				ctx.SetUserValue("entity_type", configstoreTables.EntityTypeCustomer)
+				ctx.SetUserValue("entity_id", "cust-del")
+				governance(e).deleteEntity(ctx)
 			},
-			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.Customers.Get("cust-del"); return ok },
+			held: func(e *deleteContractEnv) bool {
+				return heldRecord(e, configstoreTables.EntityTypeCustomer, "cust-del")
+			},
 			names: func(e *deleteContractEnv) bool {
 				vk, _ := e.live.Collections.VirtualKeys.Get("vk-cust")
-				team, _ := e.live.Collections.Teams.Get("team-cust")
-				return vk.CustomerID == "cust-del" || team.CustomerID == "cust-del"
+				linked := false
+				e.live.Collections.EntityLinks.Range(func(l *registry.EntityLink) bool {
+					linked = linked || l.ParentID == "cust-del"
+					return !linked
+				})
+				return vk.OwnerID == "cust-del" || linked
 			},
 			stored: func(t *testing.T, e *deleteContractEnv) bool {
-				_, err := e.store.GetCustomer(context.Background(), "cust-del")
+				_, err := e.store.GetEntity(context.Background(), configstoreTables.EntityTypeCustomer, "cust-del")
 				return exists(err)
 			},
 			drop: func(t *testing.T, e *deleteContractEnv) {
-				require.NoError(t, e.store.DeleteCustomer(context.Background(), "cust-del"))
+				require.NoError(t, e.store.DeleteEntity(context.Background(), configstoreTables.EntityTypeCustomer, "cust-del"))
 			},
 		},
 		{

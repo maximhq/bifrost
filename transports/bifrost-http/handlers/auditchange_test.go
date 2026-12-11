@@ -82,7 +82,7 @@ func newAuditVKHandler(t *testing.T) (*GovernanceHandler, configstore.ConfigStor
 	t.Helper()
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	if err := store.CreateCustomer(context.Background(), &configstoreTables.TableCustomer{ID: "cust-audit", Name: "Audit Customer"}); err != nil {
+	if err := store.CreateEntity(context.Background(), &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeCustomer, ID: "cust-audit", Name: "Audit Customer"}); err != nil {
 		t.Fatalf("create customer: %v", err)
 	}
 	return &GovernanceHandler{configStore: store, manager: auditTestGovernanceManager{&budgetOverrideTestGovernanceManager{store: store}}}, store
@@ -91,7 +91,7 @@ func newAuditVKHandler(t *testing.T) (*GovernanceHandler, configstore.ConfigStor
 // createAuditVK creates a customer-owned VK through the handler and returns its id and plaintext value.
 func createAuditVK(t *testing.T, h *GovernanceHandler, store configstore.ConfigStore) (*fasthttp.RequestCtx, string, string) {
 	t.Helper()
-	ctx := newTestRequestCtx(`{"name":"audit-vk","description":"first","customer_id":"cust-audit"}`)
+	ctx := newTestRequestCtx(`{"name":"audit-vk","description":"first","owner":{"type":"customer","id":"cust-audit"}}`)
 	h.createVirtualKey(ctx)
 	if ctx.Response.StatusCode() != fasthttp.StatusOK {
 		t.Fatalf("create status=%d body=%s", ctx.Response.StatusCode(), ctx.Response.Body())
@@ -300,7 +300,7 @@ func TestAuditSkillOmitsFreeFormValues(t *testing.T) {
 
 func TestAuditChange_VirtualKeyDeleteSnapshotIncludesBudgets(t *testing.T) {
 	h, _ := newAuditVKHandler(t)
-	createCtx := newTestRequestCtx(`{"name":"audit-vk","customer_id":"cust-audit","budgets":[{"max_limit":123.5,"reset_duration":"1d"}]}`)
+	createCtx := newTestRequestCtx(`{"name":"audit-vk","owner":{"type":"customer","id":"cust-audit"},"budgets":[{"max_limit":123.5,"reset_duration":"1d"}]}`)
 	h.createVirtualKey(createCtx)
 	if createCtx.Response.StatusCode() != fasthttp.StatusOK {
 		t.Fatalf("create status=%d body=%s", createCtx.Response.StatusCode(), createCtx.Response.Body())
@@ -630,26 +630,15 @@ func (m *commitPointTestManager) RemoveModelConfig(context.Context, string) erro
 	return nil
 }
 
-func (m *commitPointTestManager) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
-	if m.fail == "ReloadTeam" {
+func (m *commitPointTestManager) ReloadEntity(ctx context.Context, entityType, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableEntity, error) {
+	if m.fail == "ReloadEntity" {
 		return nil, errCommitPointInjected
 	}
-	team, err := m.store.GetTeam(ctx, id)
-	if err == nil && team != nil {
-		team.UpdatedAt = commitPointReloadedAt
+	record, err := m.store.GetEntity(ctx, entityType, id)
+	if err == nil && record != nil {
+		record.UpdatedAt = commitPointReloadedAt
 	}
-	return team, err
-}
-
-func (m *commitPointTestManager) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
-	if m.fail == "ReloadCustomer" {
-		return nil, errCommitPointInjected
-	}
-	customer, err := m.store.GetCustomer(ctx, id)
-	if err == nil && customer != nil {
-		customer.UpdatedAt = commitPointReloadedAt
-	}
-	return customer, err
+	return record, err
 }
 
 func (m *commitPointTestManager) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
@@ -744,7 +733,7 @@ func newCommitPointGovernanceHandler(t *testing.T) (*GovernanceHandler, *commitP
 	t.Helper()
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	if err := store.CreateCustomer(context.Background(), &configstoreTables.TableCustomer{ID: "cust-audit", Name: "Audit Customer"}); err != nil {
+	if err := store.CreateEntity(context.Background(), &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeCustomer, ID: "cust-audit", Name: "Audit Customer"}); err != nil {
 		t.Fatalf("create customer: %v", err)
 	}
 	manager := &commitPointTestManager{store: store}
@@ -810,17 +799,18 @@ func TestCommitPoint_TeamUpdate(t *testing.T) {
 		status int
 	}{
 		{"success records the reloaded row", "", fasthttp.StatusOK},
-		{"reload failure still records the write", "ReloadTeam", fasthttp.StatusInternalServerError},
+		{"reload failure still records the write", "ReloadEntity", fasthttp.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, manager, store := newCommitPointGovernanceHandler(t)
-			if err := store.CreateTeam(context.Background(), &configstoreTables.TableTeam{ID: "team-1", Name: "before"}); err != nil {
+			if err := store.CreateEntity(context.Background(), &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeTeam, ID: "team-1", Name: "before"}); err != nil {
 				t.Fatalf("create team: %v", err)
 			}
 			manager.fail = tc.fail
 			ctx := newTestRequestCtx(`{"name":"after"}`)
-			ctx.SetUserValue("team_id", "team-1")
-			h.updateTeam(ctx)
+			ctx.SetUserValue("entity_type", configstoreTables.EntityTypeTeam)
+			ctx.SetUserValue("entity_id", "team-1")
+			h.updateEntity(ctx)
 			requireStatus(t, ctx, tc.status)
 			if tc.status == fasthttp.StatusInternalServerError {
 				requireSavedNotLoaded(t, ctx, "Team updated")
@@ -837,14 +827,15 @@ func TestCommitPoint_CustomerUpdate(t *testing.T) {
 		status int
 	}{
 		{"success records the reloaded row", "", fasthttp.StatusOK},
-		{"reload failure still records the write", "ReloadCustomer", fasthttp.StatusInternalServerError},
+		{"reload failure still records the write", "ReloadEntity", fasthttp.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, manager, _ := newCommitPointGovernanceHandler(t)
 			manager.fail = tc.fail
 			ctx := newTestRequestCtx(`{"name":"Renamed Customer"}`)
-			ctx.SetUserValue("customer_id", "cust-audit")
-			h.updateCustomer(ctx)
+			ctx.SetUserValue("entity_type", configstoreTables.EntityTypeCustomer)
+			ctx.SetUserValue("entity_id", "cust-audit")
+			h.updateEntity(ctx)
 			requireStatus(t, ctx, tc.status)
 			if tc.status == fasthttp.StatusInternalServerError {
 				requireSavedNotLoaded(t, ctx, "Customer updated")
@@ -869,16 +860,17 @@ func TestCommitPoint_GovernanceCreates(t *testing.T) {
 		field     string
 		want      string
 		childRows bool
+		created   int
 	}{
-		{"virtual key", "ReloadVirtualKey", `{"name":"audit-vk","customer_id":"cust-audit",` + rateLimit + `,"budgets":[{"max_limit":5,"reset_duration":"1M"}]}`, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createVirtualKey }, "virtual_key.created", "name", "audit-vk", true},
-		{"team", "ReloadTeam", `{"name":"audit-team",` + rateLimit + `}`, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createTeam }, "team.created", "name", "audit-team", true},
-		{"customer", "ReloadCustomer", `{"name":"audit-customer",` + rateLimit + `}`, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createCustomer }, "customer.created", "name", "audit-customer", true},
-		{"model config", "ReloadModelConfig", `{"model_name":"gpt-4.1"}`, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createModelConfig }, "model_config.created", "model_name", "gpt-4.1", false},
+		{"virtual key", "ReloadVirtualKey", `{"name":"audit-vk","owner":{"type":"customer","id":"cust-audit"},` + rateLimit + `,"budgets":[{"max_limit":5,"reset_duration":"1M"}]}`, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createVirtualKey }, "virtual_key.created", "name", "audit-vk", true, fasthttp.StatusOK},
+		{"team", "ReloadEntity", `{"name":"audit-team",` + rateLimit + `}`, createEntityOfType(configstoreTables.EntityTypeTeam), "team.created", "name", "audit-team", true, fasthttp.StatusCreated},
+		{"customer", "ReloadEntity", `{"name":"audit-customer",` + rateLimit + `}`, createEntityOfType(configstoreTables.EntityTypeCustomer), "customer.created", "name", "audit-customer", true, fasthttp.StatusCreated},
+		{"model config", "ReloadModelConfig", `{"model_name":"gpt-4.1"}`, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.createModelConfig }, "model_config.created", "model_name", "gpt-4.1", false, fasthttp.StatusOK},
 	} {
 		for _, fail := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s reload fails=%v", tc.name, fail), func(t *testing.T) {
 				h, manager, _ := newCommitPointGovernanceHandler(t)
-				status := fasthttp.StatusOK
+				status := tc.created
 				if fail {
 					manager.fail = tc.fail
 					status = fasthttp.StatusInternalServerError
@@ -919,6 +911,16 @@ func TestCommitPoint_GovernanceCreates(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// createEntityOfType returns the entity create handler bound to one type, as the route would bind it.
+func createEntityOfType(entityType string) func(h *GovernanceHandler) fasthttp.RequestHandler {
+	return func(h *GovernanceHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			ctx.SetUserValue("entity_type", entityType)
+			h.createEntity(ctx)
 		}
 	}
 }
@@ -3025,12 +3027,6 @@ func TestASettingsSaveWritesEverySectionAndNamesEachFailure(t *testing.T) {
 		})
 	}
 }
-
-// ReloadEntityLinks is a no-op: these tests write no entity links.
-func (m *commitPointTestManager) ReloadEntityLinks(context.Context) error { return nil }
-
-// ReloadEntity is a no-op: these tests write no entity records.
-func (m *commitPointTestManager) ReloadEntity(context.Context, string, string) error { return nil }
 
 // RemoveEntity is a no-op: these tests delete no entity records.
 func (m *commitPointTestManager) RemoveEntity(context.Context, string, string) error { return nil }

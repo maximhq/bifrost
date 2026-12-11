@@ -743,7 +743,7 @@ func TestRoutingRuleDuplicatePriorityIsAConflict(t *testing.T) {
 
 	// A scoped rule reusing another's name in the same scope conflicts on the name, not the
 	// priority: still a 409, but advice to change the priority could not resolve it.
-	require.NoError(t, store.CreateTeam(context.Background(), &tables.TableTeam{ID: "team-1", Name: "Team 1"}))
+	require.NoError(t, store.CreateEntity(context.Background(), &tables.TableEntity{EntityType: tables.EntityTypeTeam, ID: "team-1", Name: "Team 1"}))
 	scoped := func(t *testing.T, name string, priority int) *fasthttp.RequestCtx {
 		t.Helper()
 		ctx := newTestRequestCtx(fmt.Sprintf(`{"name":%q,"cel_expression":"true","targets":[{"provider":"openai","weight":1}],"priority":%d,"scope":"team","scope_id":"team-1"}`, name, priority))

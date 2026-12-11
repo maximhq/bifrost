@@ -46,8 +46,9 @@ func setupRDBTestStore(t *testing.T) *RDBConfigStore {
 		&tables.TableVirtualKeyProviderConfig{},
 		&tables.TableVirtualKeyProviderConfigKey{},
 		&tables.TableModelConfig{},
-		&tables.TableCustomer{},
-		&tables.TableTeam{},
+		&tables.TableEntityType{},
+		&tables.TableEntity{},
+		&tables.TableEntityLink{},
 		&tables.TableClientConfig{},
 		&tables.TableGovernanceConfig{},
 		&tables.TableModelRouter{},
@@ -1669,13 +1670,14 @@ func TestGetVirtualKeysPaginated_AssignmentFilters(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
-	require.NoError(t, store.CreateCustomer(ctx, &tables.TableCustomer{ID: "cust-1", Name: "Customer One"}))
-	require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "team-1", Name: "Team One"}))
+	createTestEntity(t, store, tables.EntityTypeCustomer, "cust-1", "Customer One")
+	createTestEntity(t, store, tables.EntityTypeTeam, "team-1", "Team One")
 
-	custID, teamID := "cust-1", "team-1"
+	custType, custID := ownerPair(tables.EntityTypeCustomer, "cust-1")
+	teamType, teamID := ownerPair(tables.EntityTypeTeam, "team-1")
 	seed := []*tables.TableVirtualKey{
-		{ID: "vk-cust", Name: "Customer Key", Value: *schemas.NewSecretVar("vk-cust-val"), IsActive: schemas.Ptr(true), CustomerID: &custID},
-		{ID: "vk-team", Name: "Team Key", Value: *schemas.NewSecretVar("vk-team-val"), IsActive: schemas.Ptr(true), TeamID: &teamID},
+		{ID: "vk-cust", Name: "Customer Key", Value: *schemas.NewSecretVar("vk-cust-val"), IsActive: schemas.Ptr(true), OwnerType: custType, OwnerID: custID},
+		{ID: "vk-team", Name: "Team Key", Value: *schemas.NewSecretVar("vk-team-val"), IsActive: schemas.Ptr(true), OwnerType: teamType, OwnerID: teamID},
 		{ID: "vk-none", Name: "Unassigned Key", Value: *schemas.NewSecretVar("vk-none-val"), IsActive: schemas.Ptr(true)},
 	}
 	for _, vk := range seed {
@@ -1694,17 +1696,17 @@ func TestGetVirtualKeysPaginated_AssignmentFilters(t *testing.T) {
 		},
 		{
 			name:    "customer only",
-			params:  VirtualKeyQueryParams{CustomerID: "cust-1"},
+			params:  VirtualKeyQueryParams{Owners: []OwnerRef{OwnerRef{Type: tables.EntityTypeCustomer, ID: "cust-1"}}},
 			wantIDs: []string{"vk-cust"},
 		},
 		{
 			name:    "team only",
-			params:  VirtualKeyQueryParams{TeamID: "team-1"},
+			params:  VirtualKeyQueryParams{Owners: []OwnerRef{OwnerRef{Type: tables.EntityTypeTeam, ID: "team-1"}}},
 			wantIDs: []string{"vk-team"},
 		},
 		{
 			name:    "customer or team",
-			params:  VirtualKeyQueryParams{CustomerID: "cust-1", TeamID: "team-1"},
+			params:  VirtualKeyQueryParams{Owners: []OwnerRef{OwnerRef{Type: tables.EntityTypeCustomer, ID: "cust-1"}, OwnerRef{Type: tables.EntityTypeTeam, ID: "team-1"}}},
 			wantIDs: []string{"vk-cust", "vk-team"},
 		},
 		{
@@ -1716,17 +1718,17 @@ func TestGetVirtualKeysPaginated_AssignmentFilters(t *testing.T) {
 		},
 		{
 			name:    "user plus customer keeps the resolvable customer disjunct",
-			params:  VirtualKeyQueryParams{UserID: "user-1", CustomerID: "cust-1"},
+			params:  VirtualKeyQueryParams{UserID: "user-1", Owners: []OwnerRef{OwnerRef{Type: tables.EntityTypeCustomer, ID: "cust-1"}}},
 			wantIDs: []string{"vk-cust"},
 		},
 		{
 			name:    "user plus team keeps the resolvable team disjunct",
-			params:  VirtualKeyQueryParams{UserID: "user-1", TeamID: "team-1"},
+			params:  VirtualKeyQueryParams{UserID: "user-1", Owners: []OwnerRef{OwnerRef{Type: tables.EntityTypeTeam, ID: "team-1"}}},
 			wantIDs: []string{"vk-team"},
 		},
 		{
 			name:    "user plus customer and team keeps both resolvable disjuncts",
-			params:  VirtualKeyQueryParams{UserID: "user-1", CustomerID: "cust-1", TeamID: "team-1"},
+			params:  VirtualKeyQueryParams{UserID: "user-1", Owners: []OwnerRef{OwnerRef{Type: tables.EntityTypeCustomer, ID: "cust-1"}, OwnerRef{Type: tables.EntityTypeTeam, ID: "team-1"}}},
 			wantIDs: []string{"vk-cust", "vk-team"},
 		},
 		{
@@ -1762,13 +1764,14 @@ func TestGetVirtualKeysPaginated_Search(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
-	require.NoError(t, store.CreateCustomer(ctx, &tables.TableCustomer{ID: "cust-1", Name: "Acme Corp"}))
-	require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "team-1", Name: "Platform Squad"}))
+	createTestEntity(t, store, tables.EntityTypeCustomer, "cust-1", "Acme Corp")
+	createTestEntity(t, store, tables.EntityTypeTeam, "team-1", "Platform Squad")
 
-	custID, teamID := "cust-1", "team-1"
+	custType, custID := ownerPair(tables.EntityTypeCustomer, "cust-1")
+	teamType, teamID := ownerPair(tables.EntityTypeTeam, "team-1")
 	seed := []*tables.TableVirtualKey{
-		{ID: "vk-cust", Name: "billing key", Value: *schemas.NewSecretVar("vk-cust-val"), IsActive: schemas.Ptr(true), CustomerID: &custID},
-		{ID: "vk-team", Name: "ingest key", Value: *schemas.NewSecretVar("vk-team-val"), IsActive: schemas.Ptr(true), TeamID: &teamID},
+		{ID: "vk-cust", Name: "billing key", Value: *schemas.NewSecretVar("vk-cust-val"), IsActive: schemas.Ptr(true), OwnerType: custType, OwnerID: custID},
+		{ID: "vk-team", Name: "ingest key", Value: *schemas.NewSecretVar("vk-team-val"), IsActive: schemas.Ptr(true), OwnerType: teamType, OwnerID: teamID},
 		{ID: "vk-none", Name: "Platform scratch", Value: *schemas.NewSecretVar("vk-none-val"), IsActive: schemas.Ptr(true)},
 	}
 	for _, vk := range seed {
@@ -1815,20 +1818,48 @@ func TestGetVirtualKeysPaginated_SearchWithAssignmentFilter(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
-	require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "team-1", Name: "Platform Squad"}))
-	teamID := "team-1"
+	createTestEntity(t, store, tables.EntityTypeTeam, "team-1", "Platform Squad")
+	teamType, teamID := ownerPair(tables.EntityTypeTeam, "team-1")
 	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
-		ID: "vk-team", Name: "ingest key", Value: *schemas.NewSecretVar("vk-team-val"), IsActive: schemas.Ptr(true), TeamID: &teamID,
+		ID: "vk-team", Name: "ingest key", Value: *schemas.NewSecretVar("vk-team-val"), IsActive: schemas.Ptr(true), OwnerType: teamType, OwnerID: teamID,
 	}))
 	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
 		ID: "vk-none", Name: "ingest scratch", Value: *schemas.NewSecretVar("vk-none-val"), IsActive: schemas.Ptr(true),
 	}))
 
-	vks, totalCount, err := store.GetVirtualKeysPaginated(ctx, VirtualKeyQueryParams{Search: "ingest", TeamID: "team-1"})
+	vks, totalCount, err := store.GetVirtualKeysPaginated(ctx, VirtualKeyQueryParams{Search: "ingest", Owners: []OwnerRef{OwnerRef{Type: tables.EntityTypeTeam, ID: "team-1"}}})
 	require.NoError(t, err)
 	require.Len(t, vks, 1)
 	assert.Equal(t, "vk-team", vks[0].ID)
 	assert.Equal(t, int64(1), totalCount)
+}
+
+// seedBuiltInEntityTypes creates the team and customer entity types the add_entity_tables
+// migration seeds, for stores built by AutoMigrate.
+func seedBuiltInEntityTypes(t *testing.T, store *RDBConfigStore) {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{
+		Slug: tables.EntityTypeTeam, Name: "Team", PluralName: "Teams", Attachment: tables.EntityAttachmentUsers, BuiltIn: true,
+	}))
+	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{
+		Slug: tables.EntityTypeCustomer, Name: "Customer", PluralName: "Customers", Attachment: tables.EntityAttachmentEntities,
+		ParsedMemberTypes: []string{tables.EntityTypeTeam}, BuiltIn: true, DisplayOrder: 100,
+	}))
+}
+
+// createTestEntity seeds the built-in entity types and creates one record of entityType.
+func createTestEntity(t *testing.T, store *RDBConfigStore, entityType, id, name string) *tables.TableEntity {
+	t.Helper()
+	seedBuiltInEntityTypes(t, store)
+	entity := &tables.TableEntity{EntityType: entityType, ID: id, Name: name}
+	require.NoError(t, store.CreateEntity(context.Background(), entity))
+	return entity
+}
+
+// ownerPair returns an owner pair for a record, as the owner columns store it.
+func ownerPair(ownerType, ownerID string) (*string, *string) {
+	return &ownerType, &ownerID
 }
 
 // nonEmptyIDs normalizes an empty slice to nil so table cases can express
@@ -2025,9 +2056,9 @@ func TestUpdateVirtualKey(t *testing.T) {
 	assert.Nil(t, result.DisableContentLogging, "clearing the override must write NULL, back to inherit")
 }
 
-// TestUpdateVirtualKey_PersistsBusinessUnitOwner verifies an update writes business_unit_id, so
-// assigning an existing key to a business unit sticks and moving it elsewhere clears it.
-func TestUpdateVirtualKey_PersistsBusinessUnitOwner(t *testing.T) {
+// TestUpdateVirtualKey_PersistsOwnerPair verifies an update writes the owner pair, so assigning an
+// existing key to a business unit sticks and moving it elsewhere clears it.
+func TestUpdateVirtualKey_PersistsOwnerPair(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
@@ -2039,18 +2070,18 @@ func TestUpdateVirtualKey_PersistsBusinessUnitOwner(t *testing.T) {
 	}
 	require.NoError(t, store.CreateVirtualKey(ctx, vk))
 
-	vk.BusinessUnitID = schemas.Ptr("bu-1")
+	vk.OwnerType, vk.OwnerID = ownerPair("business_unit", "bu-1")
 	require.NoError(t, store.UpdateVirtualKey(ctx, vk))
 	result, err := store.GetVirtualKey(ctx, "vk-bu-owner")
 	require.NoError(t, err)
-	require.NotNil(t, result.BusinessUnitID, "assigning a business unit must persist")
-	assert.Equal(t, "bu-1", *result.BusinessUnitID)
+	assert.True(t, result.OwnerIs("business_unit", "bu-1"), "assigning a business unit must persist")
 
-	vk.BusinessUnitID = nil
+	vk.OwnerType, vk.OwnerID = nil, nil
 	require.NoError(t, store.UpdateVirtualKey(ctx, vk))
 	result, err = store.GetVirtualKey(ctx, "vk-bu-owner")
 	require.NoError(t, err)
-	assert.Nil(t, result.BusinessUnitID, "clearing the business unit must write NULL")
+	assert.Nil(t, result.OwnerType, "clearing the owner must write NULL")
+	assert.Nil(t, result.OwnerID, "clearing the owner must write NULL")
 }
 
 // TestVirtualKeyMetadata_PersistsThroughCreateAndUpdate pins the metadata round trip: create
@@ -3914,124 +3945,127 @@ func TestExecuteTransaction_Rollback(t *testing.T) {
 // Customer and Team Tests
 // =============================================================================
 
-func TestCreateCustomer(t *testing.T) {
+// TestCreateEntity_Customer checks a customer record round-trips through CreateEntity and GetEntity.
+func TestCreateEntity_Customer(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
-	customer := &tables.TableCustomer{
-		ID:   "customer-test",
-		Name: "Test Customer",
-	}
+	createTestEntity(t, store, tables.EntityTypeCustomer, "customer-test", "Test Customer")
 
-	err := store.CreateCustomer(ctx, customer)
-	require.NoError(t, err)
-
-	result, err := store.GetCustomer(ctx, "customer-test")
+	result, err := store.GetEntity(ctx, tables.EntityTypeCustomer, "customer-test")
 	require.NoError(t, err)
 	assert.Equal(t, "Test Customer", result.Name)
+
+	_, err = store.GetEntity(ctx, tables.EntityTypeTeam, "customer-test")
+	assert.ErrorIs(t, err, ErrNotFound, "ids are scoped to their entity type")
 }
 
-// TestUpdateCustomerLeavesChildRowsAlone checks that saving a customer read earlier does not pull a
-// team that has since moved to another customer back onto it.
-func TestUpdateCustomerLeavesChildRowsAlone(t *testing.T) {
+// TestUpdateEntityLeavesLinksAlone checks that saving a customer read earlier does not pull a team
+// that has since moved to another customer back onto it: links are their own rows.
+func TestUpdateEntityLeavesLinksAlone(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
 	for _, id := range []string{"cust-a", "cust-b"} {
-		require.NoError(t, store.CreateCustomer(ctx, &tables.TableCustomer{ID: id, Name: id}))
+		createTestEntity(t, store, tables.EntityTypeCustomer, id, id)
 	}
-	a := "cust-a"
-	require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "team-1", Name: "team-1", CustomerID: &a}))
+	createTestEntity(t, store, tables.EntityTypeTeam, "team-1", "team-1")
+	require.NoError(t, store.UpsertEntityLink(ctx, &tables.TableEntityLink{
+		ChildType: tables.EntityTypeTeam, ChildID: "team-1", ParentType: tables.EntityTypeCustomer, ParentID: "cust-a",
+	}))
 
-	customer, err := store.GetCustomer(ctx, "cust-a")
+	customer, err := store.GetEntity(ctx, tables.EntityTypeCustomer, "cust-a")
 	require.NoError(t, err)
-	require.Len(t, customer.Teams, 1)
+	children, _, err := store.GetEntities(ctx, EntitiesQueryParams{EntityType: tables.EntityTypeTeam, ParentType: tables.EntityTypeCustomer, ParentID: "cust-a"})
+	require.NoError(t, err)
+	require.Len(t, children, 1)
 
-	team, err := store.GetTeam(ctx, "team-1")
-	require.NoError(t, err)
-	b := "cust-b"
-	team.CustomerID = &b
-	require.NoError(t, store.UpdateTeam(ctx, team))
+	// Move the team to cust-b.
+	require.NoError(t, store.DeleteEntityLink(ctx, tables.EntityTypeTeam, "team-1", tables.EntityTypeCustomer, "cust-a"))
+	require.NoError(t, store.UpsertEntityLink(ctx, &tables.TableEntityLink{
+		ChildType: tables.EntityTypeTeam, ChildID: "team-1", ParentType: tables.EntityTypeCustomer, ParentID: "cust-b",
+	}))
 
 	customer.Name = "cust-a renamed"
-	require.NoError(t, store.UpdateCustomer(ctx, customer))
+	require.NoError(t, store.UpdateEntity(ctx, customer))
 
-	team, err = store.GetTeam(ctx, "team-1")
+	links, err := store.GetEntityLinks(ctx, EntityLinksQueryParams{ChildType: tables.EntityTypeTeam, ChildID: "team-1"})
 	require.NoError(t, err)
-	require.NotNil(t, team.CustomerID)
-	assert.Equal(t, "cust-b", *team.CustomerID)
+	require.Len(t, links, 1)
+	assert.Equal(t, "cust-b", links[0].ParentID)
 
-	renamed, err := store.GetCustomer(ctx, "cust-a")
+	renamed, err := store.GetEntity(ctx, tables.EntityTypeCustomer, "cust-a")
 	require.NoError(t, err)
 	assert.Equal(t, "cust-a renamed", renamed.Name)
 }
 
-// TestUpdateTeamChangesAndClearsCustomer checks that a team read with its customer preloaded can be
-// moved to another customer and detached, as the team update handler does.
-func TestUpdateTeamChangesAndClearsCustomer(t *testing.T) {
+// TestEntityLinkChangesAndClearsParent checks that a team can be moved to another customer and
+// detached, as the record update handler does.
+func TestEntityLinkChangesAndClearsParent(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
 	for _, id := range []string{"cust-a", "cust-b"} {
-		require.NoError(t, store.CreateCustomer(ctx, &tables.TableCustomer{ID: id, Name: id}))
+		createTestEntity(t, store, tables.EntityTypeCustomer, id, id)
 	}
-	a := "cust-a"
-	require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "team-1", Name: "team-1", CustomerID: &a}))
+	createTestEntity(t, store, tables.EntityTypeTeam, "team-1", "team-1")
+	link := func(parentID string) *tables.TableEntityLink {
+		return &tables.TableEntityLink{ChildType: tables.EntityTypeTeam, ChildID: "team-1", ParentType: tables.EntityTypeCustomer, ParentID: parentID, IsPrimary: true}
+	}
+	parentOf := func() []tables.TableEntityLink {
+		links, err := store.GetEntityLinks(ctx, EntityLinksQueryParams{ChildType: tables.EntityTypeTeam, ChildID: "team-1", ParentType: tables.EntityTypeCustomer})
+		require.NoError(t, err)
+		return links
+	}
 
-	team, err := store.GetTeam(ctx, "team-1")
-	require.NoError(t, err)
-	require.NotNil(t, team.Customer, "GetTeam preloads the customer")
-	b := "cust-b"
-	team.CustomerID = &b
-	require.NoError(t, store.UpdateTeam(ctx, team))
+	require.NoError(t, store.UpsertEntityLink(ctx, link("cust-a")))
+	links := parentOf()
+	require.Len(t, links, 1)
+	assert.True(t, links[0].IsPrimary, "a child's first parent of a type is primary")
 
-	team, err = store.GetTeam(ctx, "team-1")
-	require.NoError(t, err)
-	require.NotNil(t, team.CustomerID)
-	assert.Equal(t, "cust-b", *team.CustomerID)
+	// Marking cust-b primary demotes cust-a; dropping cust-a leaves cust-b alone.
+	require.NoError(t, store.UpsertEntityLink(ctx, link("cust-b")))
+	links = parentOf()
+	require.Len(t, links, 2)
+	assert.Equal(t, "cust-b", links[0].ParentID)
+	assert.True(t, links[0].IsPrimary)
+	assert.False(t, links[1].IsPrimary)
+	require.NoError(t, store.DeleteEntityLink(ctx, tables.EntityTypeTeam, "team-1", tables.EntityTypeCustomer, "cust-a"))
+	links = parentOf()
+	require.Len(t, links, 1)
+	assert.Equal(t, "cust-b", links[0].ParentID)
 
-	team.CustomerID = nil
-	require.NoError(t, store.UpdateTeam(ctx, team))
-	team, err = store.GetTeam(ctx, "team-1")
-	require.NoError(t, err)
-	assert.Nil(t, team.CustomerID)
+	require.NoError(t, store.DeleteEntityLink(ctx, tables.EntityTypeTeam, "team-1", tables.EntityTypeCustomer, "cust-b"))
+	assert.Empty(t, parentOf())
 }
 
-func TestCreateTeam(t *testing.T) {
+// TestCreateEntity_Team checks a team record linked into a customer round-trips, and that its
+// tri-state content logging decision survives every update.
+func TestCreateEntity_Team(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
-	// Create customer first
-	customer := &tables.TableCustomer{
-		ID:   "customer-for-team",
-		Name: "Customer For Team",
-	}
-	err := store.CreateCustomer(ctx, customer)
-	require.NoError(t, err)
+	createTestEntity(t, store, tables.EntityTypeCustomer, "customer-for-team", "Customer For Team")
+	team := createTestEntity(t, store, tables.EntityTypeTeam, "team-test", "Test Team")
+	require.NoError(t, store.UpsertEntityLink(ctx, &tables.TableEntityLink{
+		ChildType: tables.EntityTypeTeam, ChildID: "team-test", ParentType: tables.EntityTypeCustomer, ParentID: "customer-for-team",
+	}))
 
-	// Create team
-	customerID := "customer-for-team"
-	team := &tables.TableTeam{
-		ID:         "team-test",
-		Name:       "Test Team",
-		CustomerID: &customerID,
-	}
-
-	err = store.CreateTeam(ctx, team)
-	require.NoError(t, err)
-
-	result, err := store.GetTeam(ctx, "team-test")
+	result, err := store.GetEntity(ctx, tables.EntityTypeTeam, "team-test")
 	require.NoError(t, err)
 	assert.Equal(t, "Test Team", result.Name)
-	assert.Equal(t, "customer-for-team", *result.CustomerID)
 	assert.Nil(t, result.DisableContentLogging, "a team created without a decision inherits")
+	links, err := store.GetEntityLinks(ctx, EntityLinksQueryParams{ChildType: tables.EntityTypeTeam, ChildID: "team-test"})
+	require.NoError(t, err)
+	require.Len(t, links, 1)
+	assert.Equal(t, "customer-for-team", links[0].ParentID)
 
 	// Content logging is tri-state and every state must survive an update, including clearing a
 	// decision back to NULL: an update that skipped nil would leave a team stuck on its old choice.
 	for _, decision := range []*bool{new(true), new(false), nil} {
 		team.DisableContentLogging = decision
-		require.NoError(t, store.UpdateTeam(ctx, team))
-		result, err = store.GetTeam(ctx, "team-test")
+		require.NoError(t, store.UpdateEntity(ctx, team))
+		result, err = store.GetEntity(ctx, tables.EntityTypeTeam, "team-test")
 		require.NoError(t, err)
 		assert.Equal(t, decision, result.DisableContentLogging)
 	}
@@ -6232,42 +6266,8 @@ func TestRDBConfigStore_CreatedAtSurvivesConfigSync(t *testing.T) {
 				return got.CreatedAt
 			},
 		},
-		{
-			name: "Team",
-			seed: func(t *testing.T, store *RDBConfigStore) time.Time {
-				require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "team-a", Name: "Team A"}))
-				created, err := store.GetTeam(ctx, "team-a")
-				require.NoError(t, err)
-				return created.CreatedAt
-			},
-			sync: func(t *testing.T, store *RDBConfigStore) {
-				require.NoError(t, store.UpdateTeam(ctx, &tables.TableTeam{ID: "team-a", Name: "Team A renamed"}))
-			},
-			verify: func(t *testing.T, store *RDBConfigStore) time.Time {
-				got, err := store.GetTeam(ctx, "team-a")
-				require.NoError(t, err)
-				require.Equal(t, "Team A renamed", got.Name)
-				return got.CreatedAt
-			},
-		},
-		{
-			name: "Customer",
-			seed: func(t *testing.T, store *RDBConfigStore) time.Time {
-				require.NoError(t, store.CreateCustomer(ctx, &tables.TableCustomer{ID: "cust-a", Name: "Customer A"}))
-				created, err := store.GetCustomer(ctx, "cust-a")
-				require.NoError(t, err)
-				return created.CreatedAt
-			},
-			sync: func(t *testing.T, store *RDBConfigStore) {
-				require.NoError(t, store.UpdateCustomer(ctx, &tables.TableCustomer{ID: "cust-a", Name: "Customer A renamed"}))
-			},
-			verify: func(t *testing.T, store *RDBConfigStore) time.Time {
-				got, err := store.GetCustomer(ctx, "cust-a")
-				require.NoError(t, err)
-				require.Equal(t, "Customer A renamed", got.Name)
-				return got.CreatedAt
-			},
-		},
+		// Teams and customers are entity records now; the config sync carries their created_at
+		// forward itself (saveRecord in the transport), so UpdateEntity has no case here.
 		{
 			name: "ModelConfig",
 			seed: func(t *testing.T, store *RDBConfigStore) time.Time {
@@ -6786,9 +6786,6 @@ func vkMetadataStoreBackends(t *testing.T) map[string]*RDBConfigStore {
 func trySetupPostgresVKMetadataStore(t *testing.T) *RDBConfigStore {
 	t.Helper()
 	s := trySetupPostgresSchemaStore(t, vkMetadataPGSchema,
-		&tables.TableCustomer{},
-		&tables.TableTeam{},
-		&tables.TableBudget{},
 		&tables.TableRateLimit{},
 		&tables.TableProvider{},
 		&tables.TableKey{},
@@ -6796,12 +6793,17 @@ func trySetupPostgresVKMetadataStore(t *testing.T) *RDBConfigStore {
 		&tables.TableVirtualKey{},
 		&tables.TableVirtualKeyProviderConfig{},
 		&tables.TableVirtualKeyProviderConfigKey{},
+		// Budgets reference keys and provider configs, so they come after both.
+		&tables.TableBudget{},
 		&tables.TableVirtualKeyMCPConfig{},
 		&tables.TableAgentRegistration{},
 		&tables.TableVirtualKeyAgentGrant{},
 		&tables.TableRelay{},
 		&tables.TableRelayRoute{},
 		&tables.TableVirtualKeyRelayGrant{},
+		&tables.TableEntityType{},
+		&tables.TableEntity{},
+		&tables.TableEntityLink{},
 	)
 	if s == nil {
 		return nil
@@ -8058,24 +8060,31 @@ func TestDatasheetOverride_UpsertCancelledAfterInsertSavesNothing(t *testing.T) 
 func TestUpdateBudgetKeepsTheBusinessUnitOwnerOnAnOwnerlessWrite(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
-	buID := "bu-1"
-	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{ID: "bud-bu", MaxLimit: 100, ResetDuration: "1M", BusinessUnitID: &buID}))
+	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{
+		Slug: "business_unit", Name: "Business unit", PluralName: "Business units", Attachment: tables.EntityAttachmentUsers,
+	}))
+	for _, id := range []string{"bu-1", "bu-2"} {
+		require.NoError(t, store.CreateEntity(ctx, &tables.TableEntity{EntityType: "business_unit", ID: id, Name: id}))
+	}
+	buType, buID := ownerPair("business_unit", "bu-1")
+	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{ID: "bud-bu", MaxLimit: 100, ResetDuration: "1M", OwnerType: buType, OwnerID: buID}))
 
 	// The file's edit: a new limit, no owner named.
 	require.NoError(t, store.UpdateBudget(ctx, &tables.TableBudget{ID: "bud-bu", MaxLimit: 200, ResetDuration: "1M"}))
 	edited, err := store.GetBudget(ctx, "bud-bu")
 	require.NoError(t, err)
 	assert.Equal(t, 200.0, edited.MaxLimit)
-	require.NotNil(t, edited.BusinessUnitID, "an ownerless write must not detach the budget from its business unit")
-	assert.Equal(t, buID, *edited.BusinessUnitID)
+	require.NotNil(t, edited.OwnerID, "an ownerless write must not detach the budget from its business unit")
+	assert.Equal(t, "business_unit", *edited.OwnerType)
+	assert.Equal(t, "bu-1", *edited.OwnerID)
 
 	// Another unit named outright takes it.
-	other := "bu-2"
-	require.NoError(t, store.UpdateBudget(ctx, &tables.TableBudget{ID: "bud-bu", MaxLimit: 200, ResetDuration: "1M", BusinessUnitID: &other}))
+	otherType, other := ownerPair("business_unit", "bu-2")
+	require.NoError(t, store.UpdateBudget(ctx, &tables.TableBudget{ID: "bud-bu", MaxLimit: 200, ResetDuration: "1M", OwnerType: otherType, OwnerID: other}))
 	moved, err := store.GetBudget(ctx, "bud-bu")
 	require.NoError(t, err)
-	require.NotNil(t, moved.BusinessUnitID)
-	assert.Equal(t, other, *moved.BusinessUnitID)
+	require.NotNil(t, moved.OwnerID)
+	assert.Equal(t, "bu-2", *moved.OwnerID)
 }
 
 // TestUsageResetEpochConfigUpdatesPreserveRuntime verifies configuration-shaped

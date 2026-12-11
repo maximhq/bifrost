@@ -559,7 +559,7 @@ func TestModelRouterDeleteFreesNameAndPriority(t *testing.T) {
 // a user, whose id the gateway cannot look up.
 func TestModelRouterCreateAppliesRouting(t *testing.T) {
 	h, _, store := modelRouterHandler(t)
-	require.NoError(t, store.CreateTeam(context.Background(), &tables.TableTeam{ID: "team-1", Name: "Team 1"}))
+	require.NoError(t, store.CreateEntity(context.Background(), &tables.TableEntity{EntityType: tables.EntityTypeTeam, ID: "team-1", Name: "Team 1"}))
 
 	cases := []struct {
 		name    string
@@ -709,7 +709,7 @@ func TestModelRouterCreateIgnoresTargetsAndGeneratesID(t *testing.T) {
 // serves nothing.
 func TestModelRouterUpdate(t *testing.T) {
 	h, manager, store := modelRouterHandler(t)
-	require.NoError(t, store.CreateTeam(context.Background(), &tables.TableTeam{ID: "team-1", Name: "Team 1"}))
+	require.NoError(t, store.CreateEntity(context.Background(), &tables.TableEntity{EntityType: tables.EntityTypeTeam, ID: "team-1", Name: "Team 1"}))
 	modelRouterOK(t, h.createModelRouter, modelRouterBody("support", "Support", `"description":"Support desk"`,
 		`"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small"}`,
 		`"routing":{"enabled":true,"scope":"team","scope_id":"team-1","cel_expression":"model == \"support-assistant\"","priority":2}`), nil)
@@ -800,7 +800,7 @@ func TestModelRouterUpdate(t *testing.T) {
 // cannot move into a scope where another router holds its priority.
 func TestModelRouterRoutingScopeChanges(t *testing.T) {
 	h, _, store := modelRouterHandler(t)
-	require.NoError(t, store.CreateTeam(context.Background(), &tables.TableTeam{ID: "team-1", Name: "Team 1"}))
+	require.NoError(t, store.CreateEntity(context.Background(), &tables.TableEntity{EntityType: tables.EntityTypeTeam, ID: "team-1", Name: "Team 1"}))
 	modelRouterOK(t, h.createModelRouter, routerBody("support", "Support"), nil)
 	modelRouterOK(t, h.createModelRouter, routerBody("billing", "Billing"), nil) // global, priority 1
 	support := modelRouterPath("support")
@@ -1034,8 +1034,10 @@ func TestModelRouterScopeEntityRemoved(t *testing.T) {
 		remove   func() error
 	}{
 		{"team", "team-1", "team 'team-1' not found",
-			func() error { return store.CreateTeam(ctx, &tables.TableTeam{ID: "team-1", Name: "Team 1"}) },
-			func() error { return store.DeleteTeam(ctx, "team-1") }},
+			func() error {
+				return store.CreateEntity(ctx, &tables.TableEntity{EntityType: tables.EntityTypeTeam, ID: "team-1", Name: "Team 1"})
+			},
+			func() error { return store.DeleteEntity(ctx, tables.EntityTypeTeam, "team-1") }},
 		{"virtual_key", "vk-1", "virtual key 'vk-1' not found",
 			func() error {
 				return store.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: "vk-1", Name: "Key 1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: &active})
@@ -1043,9 +1045,9 @@ func TestModelRouterScopeEntityRemoved(t *testing.T) {
 			func() error { return store.DeleteVirtualKey(ctx, "vk-1") }},
 		{"customer", "customer-1", "customer 'customer-1' not found",
 			func() error {
-				return store.CreateCustomer(ctx, &tables.TableCustomer{ID: "customer-1", Name: "Customer 1"})
+				return store.CreateEntity(ctx, &tables.TableEntity{EntityType: tables.EntityTypeCustomer, ID: "customer-1", Name: "Customer 1"})
 			},
-			func() error { return store.DeleteCustomer(ctx, "customer-1") }},
+			func() error { return store.DeleteEntity(ctx, tables.EntityTypeCustomer, "customer-1") }},
 	}
 	for priority, entity := range entities {
 		t.Run(entity.scope, func(t *testing.T) {

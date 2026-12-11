@@ -489,7 +489,7 @@ func TestModelRouterConfigRetriesUnresolvedScope(t *testing.T) {
 	assert.Equal(t, "Billing", billing.Name, "a stored router keeps its last persisted version")
 	assert.Equal(t, "global", billing.Routing.Scope)
 
-	require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "team-eng", Name: "Engineering"}))
+	require.NoError(t, store.CreateEntity(ctx, &tables.TableEntity{EntityType: tables.EntityTypeTeam, ID: "team-eng", Name: "Engineering"}))
 
 	boot("support", "Support", teamScoped(3))
 	support, err := store.GetModelRouter(ctx, "support")

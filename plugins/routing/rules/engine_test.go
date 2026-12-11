@@ -26,10 +26,25 @@ func withUser(scope GovernanceScope, userID string) GovernanceScope {
 	return scope
 }
 
+// testCustomer is a customer record a test places a team under.
+type testCustomer struct{ ID, Name string }
+
+// testTeam is a team record, optionally inside a customer.
+type testTeam struct {
+	ID, Name string
+	Customer *testCustomer
+}
+
+// testKey is a virtual key, optionally owned by a team.
+type testKey struct {
+	ID, Name string
+	Team     *testTeam
+}
+
 // scopeOf is the governance scope a virtual key resolves to. Production reads these identifiers off the
 // context, where resolving the request's access stamped them; a test that wants "a key under a team under
-// a customer" is clearest saying so as rows, so this mirrors that mapping in one place.
-func scopeOf(vk *configstoreTables.TableVirtualKey) GovernanceScope {
+// a customer" is clearest saying so as records, so this mirrors that mapping in one place.
+func scopeOf(vk *testKey) GovernanceScope {
 	if vk == nil {
 		return GovernanceScope{}
 	}
@@ -39,12 +54,6 @@ func scopeOf(vk *configstoreTables.TableVirtualKey) GovernanceScope {
 		if vk.Team.Customer != nil {
 			scope.CustomerID, scope.CustomerName = vk.Team.Customer.ID, vk.Team.Customer.Name
 		}
-	}
-	// A customer the key names directly wins over the one reached through its team, which is the order
-	// resolving the access stamps them in; a helper that disagreed would have tests assert a scope no
-	// request ever carries.
-	if vk.Customer != nil {
-		scope.CustomerID, scope.CustomerName = vk.Customer.ID, vk.Customer.Name
 	}
 	return scope
 }
@@ -60,7 +69,7 @@ func TestBuildScopeChain_GlobalOnly(t *testing.T) {
 
 // TestBuildScopeChain_VirtualKeyOnly tests scope chain with only VirtualKey
 func TestBuildScopeChain_VirtualKeyOnly(t *testing.T) {
-	vk := &configstoreTables.TableVirtualKey{
+	vk := &testKey{
 		ID:   "vk-123",
 		Name: "test-vk",
 	}
@@ -76,12 +85,12 @@ func TestBuildScopeChain_VirtualKeyOnly(t *testing.T) {
 
 // TestBuildScopeChain_WithTeam tests scope chain with VirtualKey and Team
 func TestBuildScopeChain_WithTeam(t *testing.T) {
-	team := &configstoreTables.TableTeam{
+	team := &testTeam{
 		ID:   "team-456",
 		Name: "premium-team",
 	}
 
-	vk := &configstoreTables.TableVirtualKey{
+	vk := &testKey{
 		ID:   "vk-123",
 		Name: "test-vk",
 		Team: team,
@@ -99,18 +108,18 @@ func TestBuildScopeChain_WithTeam(t *testing.T) {
 
 // TestBuildScopeChain_FullHierarchy tests scope chain with full hierarchy
 func TestBuildScopeChain_FullHierarchy(t *testing.T) {
-	customer := &configstoreTables.TableCustomer{
+	customer := &testCustomer{
 		ID:   "cust-789",
 		Name: "acme-corp",
 	}
 
-	team := &configstoreTables.TableTeam{
+	team := &testTeam{
 		ID:       "team-456",
 		Name:     "premium-team",
 		Customer: customer,
 	}
 
-	vk := &configstoreTables.TableVirtualKey{
+	vk := &testKey{
 		ID:   "vk-123",
 		Name: "test-vk",
 		Team: team,
@@ -143,9 +152,9 @@ func TestBuildScopeChain_UserOnly(t *testing.T) {
 // TestBuildScopeChain_FullHierarchyWithUser verifies the user level slots
 // between virtual_key and team: VirtualKey > User > Team > Customer > Global.
 func TestBuildScopeChain_FullHierarchyWithUser(t *testing.T) {
-	customer := &configstoreTables.TableCustomer{ID: "cust-789", Name: "acme-corp"}
-	team := &configstoreTables.TableTeam{ID: "team-456", Name: "premium-team", Customer: customer}
-	vk := &configstoreTables.TableVirtualKey{ID: "vk-123", Name: "test-vk", Team: team}
+	customer := &testCustomer{ID: "cust-789", Name: "acme-corp"}
+	team := &testTeam{ID: "team-456", Name: "premium-team", Customer: customer}
+	vk := &testKey{ID: "vk-123", Name: "test-vk", Team: team}
 
 	chain := buildScopeChain(withUser(scopeOf(vk), "user-1"))
 
@@ -446,7 +455,7 @@ func TestEvaluateRoutingRules_ScopePrecedence(t *testing.T) {
 	require.NoError(t, store.Put(context.Background(), vkRule))
 
 	// Create routing context with VirtualKey
-	vk := &configstoreTables.TableVirtualKey{
+	vk := &testKey{
 		ID:   "vk-123",
 		Name: "test-vk",
 	}
@@ -1689,7 +1698,7 @@ func TestExtractRoutingVariables_BasicContext(t *testing.T) {
 
 // TestExtractRoutingVariables_WithVirtualKey tests extracting with VirtualKey context
 func TestExtractRoutingVariables_WithVirtualKey(t *testing.T) {
-	vk := &configstoreTables.TableVirtualKey{
+	vk := &testKey{
 		ID:   "vk-123",
 		Name: "test-vk",
 	}
@@ -1711,12 +1720,12 @@ func TestExtractRoutingVariables_WithVirtualKey(t *testing.T) {
 
 // TestExtractRoutingVariables_WithTeam tests extracting with Team context
 func TestExtractRoutingVariables_WithTeam(t *testing.T) {
-	team := &configstoreTables.TableTeam{
+	team := &testTeam{
 		ID:   "team-456",
 		Name: "premium-team",
 	}
 
-	vk := &configstoreTables.TableVirtualKey{
+	vk := &testKey{
 		ID:   "vk-123",
 		Name: "test-vk",
 		Team: team,
@@ -1738,18 +1747,18 @@ func TestExtractRoutingVariables_WithTeam(t *testing.T) {
 
 // TestExtractRoutingVariables_WithCustomer tests extracting with Customer context
 func TestExtractRoutingVariables_WithCustomer(t *testing.T) {
-	customer := &configstoreTables.TableCustomer{
+	customer := &testCustomer{
 		ID:   "cust-789",
 		Name: "acme-corp",
 	}
 
-	team := &configstoreTables.TableTeam{
+	team := &testTeam{
 		ID:       "team-456",
 		Name:     "premium-team",
 		Customer: customer,
 	}
 
-	vk := &configstoreTables.TableVirtualKey{
+	vk := &testKey{
 		ID:   "vk-123",
 		Name: "test-vk",
 		Team: team,
@@ -1864,7 +1873,7 @@ func TestExtractRoutingVariables_MultipleProviders(t *testing.T) {
 
 // TestBuildRoutingContext tests the convenience builder function
 func TestBuildRoutingContext(t *testing.T) {
-	vk := &configstoreTables.TableVirtualKey{
+	vk := &testKey{
 		ID:   "vk-123",
 		Name: "test-vk",
 	}
@@ -1890,18 +1899,18 @@ func TestBuildRoutingContext(t *testing.T) {
 
 // TestExtractRoutingVariables_ComplexHierarchy tests full organizational hierarchy
 func TestExtractRoutingVariables_ComplexHierarchy(t *testing.T) {
-	customer := &configstoreTables.TableCustomer{
+	customer := &testCustomer{
 		ID:   "cust-789",
 		Name: "acme-corp",
 	}
 
-	team := &configstoreTables.TableTeam{
+	team := &testTeam{
 		ID:       "team-456",
 		Name:     "premium-team",
 		Customer: customer,
 	}
 
-	vk := &configstoreTables.TableVirtualKey{
+	vk := &testKey{
 		ID:   "vk-123",
 		Name: "test-vk",
 		Team: team,
@@ -2239,7 +2248,7 @@ func TestEvaluateRoutingRules_VirtualKeyPreemptsUser(t *testing.T) {
 	require.NoError(t, store.Put(context.Background(), vkRule))
 
 	decision, err := engine.EvaluateRoutingRules(bgCtx, &EvaluationContext{
-		Scope:       withUser(scopeOf(&configstoreTables.TableVirtualKey{ID: "vk-123", Name: "test-vk"}), "user-1"),
+		Scope:       withUser(scopeOf(&testKey{ID: "vk-123", Name: "test-vk"}), "user-1"),
 		Provider:    schemas.OpenAI,
 		Model:       "gpt-4o",
 		Headers:     map[string]string{},
@@ -2294,33 +2303,6 @@ func TestEvaluateRoutingRules_UserIDCELVariable(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Nil(t, decision, "user_id CEL predicate must not match a different user")
-}
-
-// A key can sit under a team that belongs to one customer and name a different customer directly. Which
-// of them a request belongs to is governance's answer, and routing has to match rules at the same one:
-// deriving it a second time is how a customer-scoped rule came to fire for a customer that was not paying.
-//
-// The direct customer wins, because that is what resolving the access stamps.
-func TestBuildScopeChain_DirectCustomerWinsOverTheTeams(t *testing.T) {
-	teamsCustomer := &configstoreTables.TableCustomer{ID: "cust-team", Name: "Team's Customer"}
-	team := &configstoreTables.TableTeam{ID: "team-1", Name: "team", CustomerID: &teamsCustomer.ID, Customer: teamsCustomer}
-	vk := &configstoreTables.TableVirtualKey{
-		ID: "vk-123", Name: "test-vk",
-		Team:     team,
-		Customer: &configstoreTables.TableCustomer{ID: "cust-direct", Name: "Direct Customer"},
-	}
-
-	chain := buildScopeChain(scopeOf(vk))
-
-	var customerScope string
-	for _, level := range chain {
-		if level.ScopeName == "customer" {
-			customerScope = level.ScopeID
-		}
-	}
-	assert.Equal(t, "cust-direct", customerScope,
-		"the customer the request is charged to is the one its rules must match at")
-	assert.Equal(t, "team-1", chain[1].ScopeID, "and the team is still in the chain")
 }
 
 // resolvedFallbacks renders a decision's fallback chain the way the routing plugin routes on it.

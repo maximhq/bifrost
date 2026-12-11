@@ -481,19 +481,27 @@ func TestBudgetQuarterStartMonthDefaultsToJanuary(t *testing.T) {
 	assert.Equal(t, time.July, (&TableBudget{ResetConfig: &BudgetResetConfig{QuarterStartMonth: 7}}).QuarterStartMonth())
 }
 
-// TestTableBudgetBeforeSaveCountsTheBusinessUnitOwner pins that the business unit owner column joins
-// the one-owner rule: a budget a business unit holds cannot also be a team's, and one held by a
-// business unit alone saves.
-func TestTableBudgetBeforeSaveCountsTheBusinessUnitOwner(t *testing.T) {
+// TestTableBudgetBeforeSaveHasOneOwner pins the one-owner rule: a budget an entity record holds
+// saves by the owner pair alone, a key column rewrites the pair to the key, and two owner columns
+// are rejected.
+func TestTableBudgetBeforeSaveHasOneOwner(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&TableBudget{}))
-	buID, teamID := "bu-1", "team-1"
+	buType, buID, vkID, modelConfigID := "business_unit", "bu-1", "vk-1", "mc-1"
 
-	only := TableBudget{ID: "bu-only", MaxLimit: 10, ResetDuration: "1M", BusinessUnitID: &buID}
+	only := TableBudget{ID: "bu-only", MaxLimit: 10, ResetDuration: "1M", OwnerType: &buType, OwnerID: &buID}
 	require.NoError(t, db.Create(&only).Error)
+	assert.Equal(t, "business_unit", *only.OwnerType)
+	assert.Equal(t, "bu-1", *only.OwnerID)
 
-	both := TableBudget{ID: "bu-and-team", MaxLimit: 10, ResetDuration: "1M", BusinessUnitID: &buID, TeamID: &teamID}
+	keyed := TableBudget{ID: "vk-owned", MaxLimit: 10, ResetDuration: "1M", VirtualKeyID: &vkID}
+	require.NoError(t, db.Create(&keyed).Error)
+	require.NotNil(t, keyed.OwnerType)
+	assert.Equal(t, "virtual_key", *keyed.OwnerType)
+	assert.Equal(t, "vk-1", *keyed.OwnerID)
+
+	both := TableBudget{ID: "vk-and-model", MaxLimit: 10, ResetDuration: "1M", VirtualKeyID: &vkID, ModelConfigID: &modelConfigID}
 	err = db.Create(&both).Error
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "more than one owner")

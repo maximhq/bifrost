@@ -26,6 +26,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/plugins/governance"
@@ -1909,19 +1910,23 @@ func storeGovernance(t *testing.T, c *Config, gov configstore.GovernanceConfig) 
 		must(store.CreateRateLimit(ctx, &rl), "rate limit "+rl.ID)
 	}
 	var refs []livestore.Ref
+	// Customers and teams are entity records; a team's customer is its primary link.
 	for _, customer := range gov.Customers {
-		customer.Teams, customer.VirtualKeys, customer.Budgets, customer.RateLimit = nil, nil, nil, nil
-		must(store.CreateCustomer(ctx, &customer), "customer "+customer.ID)
-		refs = append(refs, livestore.Ref{Kind: livestore.KindCustomer, ID: customer.ID})
+		must(store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeCustomer, ID: customer.ID, Name: customer.Name}), "customer "+customer.ID)
+		refs = append(refs, livestore.Ref{Kind: livestore.KindEntity, ID: registry.EntityKey(configstoreTables.EntityTypeCustomer, customer.ID)})
 	}
 	for _, team := range gov.Teams {
-		team.Customer, team.Budgets, team.RateLimit = nil, nil, nil
-		must(store.CreateTeam(ctx, &team), "team "+team.ID)
-		refs = append(refs, livestore.Ref{Kind: livestore.KindTeam, ID: team.ID})
+		must(store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeTeam, ID: team.ID, Name: team.Name}), "team "+team.ID)
+		refs = append(refs, livestore.Ref{Kind: livestore.KindEntity, ID: registry.EntityKey(configstoreTables.EntityTypeTeam, team.ID)})
+		if team.CustomerID != nil {
+			must(store.UpsertEntityLink(ctx, &configstoreTables.TableEntityLink{ChildType: configstoreTables.EntityTypeTeam, ChildID: team.ID,
+				ParentType: configstoreTables.EntityTypeCustomer, ParentID: *team.CustomerID, IsPrimary: true,
+				Source: configstoreTables.EntityLinkSourceManual, CreatedAt: time.Now()}), "link of team "+team.ID)
+		}
 	}
 	for _, vk := range gov.VirtualKeys {
 		configs := vk.ProviderConfigs
-		vk.Team, vk.Customer, vk.RateLimit, vk.Budgets, vk.ProviderConfigs = nil, nil, nil, nil, nil
+		vk.RateLimit, vk.Budgets, vk.ProviderConfigs = nil, nil, nil
 		must(store.CreateVirtualKey(ctx, &vk), "virtual key "+vk.ID)
 		for _, pc := range configs {
 			pc.VirtualKeyID = vk.ID
@@ -1933,6 +1938,7 @@ func storeGovernance(t *testing.T, c *Config, gov configstore.GovernanceConfig) 
 		must(store.CreateBudget(ctx, &b), "budget "+b.ID)
 	}
 	must(c.LiveStore.Refresh(ctx, refs), "refresh")
+	must(c.LiveStore.RefreshKind(ctx, livestore.KindEntityLink), "refresh entity links")
 }
 
 // editVirtualKey replaces a stored key's provider configs with edited's and refreshes the key, the
@@ -2486,14 +2492,13 @@ func TestGatewayRuleScopePrecedence(t *testing.T) {
 		gwB: {gwKey("b1", 1)},
 		gwC: {gwKey("c1", 1)},
 	}
-	customer := configstoreTables.TableCustomer{ID: "cust1", Name: "cust1"}
-	team := configstoreTables.TableTeam{ID: "team1", Name: "team1", CustomerID: schemas.Ptr("cust1"), Customer: &customer}
+	customer := configstore.CustomerConfig{ID: "cust1", Name: "cust1"}
+	team := configstore.TeamConfig{ID: "team1", Name: "team1", CustomerID: schemas.Ptr("cust1")}
 	vk := gwVK("vk1", gwVKProvider(gwA, nil), gwVKProvider(gwB, nil), gwVKProvider(gwC, nil))
-	vk.TeamID = schemas.Ptr("team1")
-	vk.Team = &team
+	vk.OwnerType, vk.OwnerID = schemas.Ptr(schemas.EntityTypeTeam), schemas.Ptr("team1")
 	g := newGateway(t, u, gwSetup{
 		keys:       keys,
-		governance: configstore.GovernanceConfig{VirtualKeys: []configstoreTables.TableVirtualKey{vk}, Teams: []configstoreTables.TableTeam{team}, Customers: []configstoreTables.TableCustomer{customer}},
+		governance: configstore.GovernanceConfig{VirtualKeys: []configstoreTables.TableVirtualKey{vk}, Teams: []configstore.TeamConfig{team}, Customers: []configstore.CustomerConfig{customer}},
 		rules: []*configstoreTables.TableRoutingRule{
 			gwRule(t, "global", "", "", gwTarget(gwA, "m", ""), nil),
 			gwRule(t, "customer", "customer", "cust1", gwTarget(gwB, "m", ""), nil),

@@ -3,7 +3,6 @@ package registry
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -76,23 +75,12 @@ func readEntityTypes(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gor
 // EntityLinkID is an entity link record's ID, its row's NumericID.
 func EntityLinkID(l *EntityLink) string { return l.ID }
 
-// EntityLinkChildTeam is the team a link places, "" when its child is not a team: a team's refresh
-// re-reads its links and its removal removes them.
-func EntityLinkChildTeam(l *EntityLink) string {
-	if l.ChildType == "team" {
-		return l.ChildID
-	}
-	return ""
-}
+// EntityLinkChild is the record a link places: its refresh re-reads its links and its removal
+// removes them.
+func EntityLinkChild(l *EntityLink) string { return EntityKey(l.ChildType, l.ChildID) }
 
-// EntityLinkParentCustomer is the customer a link places its child in, "" when its parent is not a
-// customer: a customer's removal removes the links into it.
-func EntityLinkParentCustomer(l *EntityLink) string {
-	if l.ParentType == "customer" {
-		return l.ParentID
-	}
-	return ""
-}
+// EntityLinkParent is the record a link places its child in: its removal removes the links into it.
+func EntityLinkParent(l *EntityLink) string { return EntityKey(l.ParentType, l.ParentID) }
 
 // EntityLinksPage reads up to limit links with IDs after the cursor, in ID order.
 func EntityLinksPage(ctx context.Context, db *gorm.DB, after string, limit int) ([]*EntityLink, string, error) {
@@ -124,18 +112,29 @@ func EntityLinksByID(ctx context.Context, db *gorm.DB, ids []string) ([]*EntityL
 	return readEntityLinks(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where("id IN ?", rowIDs) })
 }
 
-// EntityLinksByChildTeams reads the links placing these teams.
-func EntityLinksByChildTeams(ctx context.Context, db *gorm.DB, teamIDs []string) ([]*EntityLink, error) {
-	return readEntityLinks(ctx, db, func(q *gorm.DB) *gorm.DB {
-		return q.Where("child_type = ?", "team").Where(queryscope.InStrings(q, "child_id", teamIDs))
-	})
+// EntityLinksByChildren reads the links placing these records.
+func EntityLinksByChildren(ctx context.Context, db *gorm.DB, keys []string) ([]*EntityLink, error) {
+	return entityLinksBy(ctx, db, "child_type", "child_id", keys)
 }
 
-// EntityLinksByParentCustomers reads the links into these customers.
-func EntityLinksByParentCustomers(ctx context.Context, db *gorm.DB, customerIDs []string) ([]*EntityLink, error) {
-	return readEntityLinks(ctx, db, func(q *gorm.DB) *gorm.DB {
-		return q.Where("parent_type = ?", "customer").Where(queryscope.InStrings(q, "parent_id", customerIDs))
-	})
+// EntityLinksByParents reads the links into these records.
+func EntityLinksByParents(ctx context.Context, db *gorm.DB, keys []string) ([]*EntityLink, error) {
+	return entityLinksBy(ctx, db, "parent_type", "parent_id", keys)
+}
+
+// entityLinksBy reads the links whose typeColumn and idColumn name one of these records.
+func entityLinksBy(ctx context.Context, db *gorm.DB, typeColumn, idColumn string, keys []string) ([]*EntityLink, error) {
+	var out []*EntityLink
+	for entityType, ids := range idsByType(keys) {
+		rows, err := readEntityLinks(ctx, db, func(q *gorm.DB) *gorm.DB {
+			return q.Where(typeColumn+" = ?", entityType).Where(queryscope.InStrings(q, idColumn, ids))
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
+	}
+	return out, nil
 }
 
 // readEntityLinks loads the link rows where selects.
@@ -274,25 +273,10 @@ func readEntities(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.D
 	return out, nil
 }
 
-// columnOwnerTypes are the owners keys and limits name in columns of their own, which their own
-// collections link; every other entity owner is linked through the owner pair.
-var columnOwnerTypes = []string{"team", "customer", "business_unit"}
-
-// ownerPairEntityKey is the entity record an owner pair names, "" when it names none: no owner, an
-// owner a column also names, or one that is not an entity record (a user, a key, a config).
+// ownerPairEntityKey is the entity record an owner pair names, "" when it names none.
 func ownerPairEntityKey(ownerType, ownerID *string) string {
-	if ownerType == nil || ownerID == nil || *ownerType == "" || *ownerID == "" || slices.Contains(columnOwnerTypes, *ownerType) {
+	if ownerType == nil || ownerID == nil || *ownerType == "" || *ownerID == "" {
 		return ""
 	}
 	return EntityKey(*ownerType, *ownerID)
-}
-
-// EntityLimitOwners are the owners of budgets and rate limits held by entity records through the
-// owner pair, for records of types without an owner column. A build passes them to LimitOwners with
-// its own; their HolderID is the record's EntityKey, so the limits are children of KindEntity.
-func EntityLimitOwners(entityKind string) (budgets, rateLimits []LimitOwner) {
-	join := "JOIN governance_entities o ON o.entity_type = l.owner_type AND o.id = l.owner_id AND o.entity_type NOT IN ('team', 'customer', 'business_unit')"
-	holder := "o.entity_type || ':' || o.id"
-	return []LimitOwner{{From: "governance_budgets l", Column: "l.id", Joins: join, Calendar: "o.calendar_aligned", HolderID: holder, Parent: entityKind}},
-		[]LimitOwner{{From: "governance_rate_limits l", Column: "l.id", Joins: join, Calendar: "o.calendar_aligned", HolderID: holder, Parent: entityKind}}
 }

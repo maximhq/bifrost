@@ -1530,8 +1530,8 @@ func (p *GovernancePlugin) PreMCPConnectionHook(ctx *schemas.BifrostContext, req
 	if _, resolved := ctx.Value(schemas.BifrostContextKeyGovernanceDisableContentLogging).(bool); !resolved {
 		stampVirtualKeyContentLogging(ctx, vk)
 	}
-	if stamper, ok := p.store.(teamContentLoggingStamper); ok && vk.TeamID != "" {
-		stamper.StampTeamContentLogging(ctx, vk.TeamID)
+	if stamper, ok := p.store.(teamContentLoggingStamper); ok && vk.OwnerType == schemas.EntityTypeTeam {
+		stamper.StampTeamContentLogging(ctx, vk.OwnerID)
 	}
 	stampVirtualKeyMetadata(ctx, vk)
 	keyOrganizationOf(p.live, vk).stamp(ctx)

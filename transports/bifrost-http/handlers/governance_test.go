@@ -66,6 +66,11 @@ func (m *mockConfigStoreForVK) GetVirtualKeys(_ context.Context) ([]configstoreT
 	return nil, nil
 }
 
+// AttachVirtualKeyOwners names no owners; the from_memory list takes owner names from the snapshot.
+func (m *mockConfigStoreForVK) AttachVirtualKeyOwners(context.Context, []configstoreTables.TableVirtualKey) error {
+	return nil
+}
+
 type mockRotateConfigStore struct {
 	configstore.ConfigStore
 	virtualKeys   map[string]*configstoreTables.TableVirtualKey
@@ -799,9 +804,7 @@ func TestCreateVirtualKeyWithNullContentLoggingInherits(t *testing.T) {
 }
 
 func TestApplyVirtualKeyOwnershipUpdatePreservesOmittedAssociation(t *testing.T) {
-	teamID := "team-1"
-	customerID := "customer-1"
-	vk := &configstoreTables.TableVirtualKey{ID: "vk-1", TeamID: &teamID, CustomerID: &customerID}
+	vk := &configstoreTables.TableVirtualKey{ID: "vk-1", OwnerType: schemas.Ptr("team"), OwnerID: schemas.Ptr("team-1")}
 	var req UpdateVirtualKeyRequest
 	if err := json.Unmarshal([]byte(`{"name":"renamed"}`), &req); err != nil {
 		t.Fatalf("unmarshal request: %v", err)
@@ -810,78 +813,53 @@ func TestApplyVirtualKeyOwnershipUpdatePreservesOmittedAssociation(t *testing.T)
 	if err := applyVirtualKeyOwnershipUpdate(vk, &req); err != nil {
 		t.Fatalf("apply ownership update: %v", err)
 	}
-	if vk.TeamID == nil || *vk.TeamID != teamID || vk.CustomerID == nil || *vk.CustomerID != customerID {
-		t.Fatalf("omitted ownership fields changed association: %#v", vk)
+	if !vk.OwnerIs("team", "team-1") {
+		t.Fatalf("omitted owner changed association: %#v", vk)
 	}
 }
 
 func TestApplyVirtualKeyOwnershipUpdateSwitchesAndClearsAssociation(t *testing.T) {
 	tests := []struct {
-		name         string
-		body         string
-		initialTeam  *string
-		initialCust  *string
-		wantTeam     *string
-		wantCustomer *string
+		name          string
+		body          string
+		initialType   *string
+		initialID     *string
+		wantOwnerType *string
+		wantOwnerID   *string
 	}{
 		{
-			name:         "set team clears customer",
-			body:         `{"team_id":"team-2"}`,
-			initialCust:  schemas.Ptr("customer-1"),
-			wantTeam:     schemas.Ptr("team-2"),
-			wantCustomer: nil,
+			name:          "owner replaces the previous owner",
+			body:          `{"owner":{"type":"customer","id":"customer-2"}}`,
+			initialType:   schemas.Ptr("team"),
+			initialID:     schemas.Ptr("team-1"),
+			wantOwnerType: schemas.Ptr("customer"),
+			wantOwnerID:   schemas.Ptr("customer-2"),
 		},
 		{
-			name:         "set customer clears team",
-			body:         `{"customer_id":"customer-2"}`,
-			initialTeam:  schemas.Ptr("team-1"),
-			wantTeam:     nil,
-			wantCustomer: schemas.Ptr("customer-2"),
+			name:          "owner is trimmed",
+			body:          `{"owner":{"type":" team ","id":" team-2 "}}`,
+			wantOwnerType: schemas.Ptr("team"),
+			wantOwnerID:   schemas.Ptr("team-2"),
 		},
 		{
-			name:         "null team clears both",
-			body:         `{"team_id":null}`,
-			initialTeam:  schemas.Ptr("team-1"),
-			initialCust:  schemas.Ptr("customer-1"),
-			wantTeam:     nil,
-			wantCustomer: nil,
+			name:        "null owner clears it",
+			body:        `{"owner":null}`,
+			initialType: schemas.Ptr("customer"),
+			initialID:   schemas.Ptr("customer-1"),
 		},
 		{
-			name:         "empty customer clears both",
-			body:         `{"customer_id":""}`,
-			initialTeam:  schemas.Ptr("team-1"),
-			initialCust:  schemas.Ptr("customer-1"),
-			wantTeam:     nil,
-			wantCustomer: nil,
-		},
-		{
-			name:         "null team and customer clears both",
-			body:         `{"team_id":null,"customer_id":null}`,
-			initialTeam:  schemas.Ptr("team-1"),
-			initialCust:  schemas.Ptr("customer-1"),
-			wantTeam:     nil,
-			wantCustomer: nil,
-		},
-		{
-			name:         "empty team and customer clears both",
-			body:         `{"team_id":"","customer_id":""}`,
-			initialTeam:  schemas.Ptr("team-1"),
-			initialCust:  schemas.Ptr("customer-1"),
-			wantTeam:     nil,
-			wantCustomer: nil,
-		},
-		{
-			name:         "team with null customer sets team",
-			body:         `{"team_id":"team-2","customer_id":null}`,
-			initialCust:  schemas.Ptr("customer-1"),
-			wantTeam:     schemas.Ptr("team-2"),
-			wantCustomer: nil,
+			name:          "null owner keeps a user assignment",
+			body:          `{"owner":null}`,
+			initialType:   schemas.Ptr("user"),
+			initialID:     schemas.Ptr("user-1"),
+			wantOwnerType: schemas.Ptr("user"),
+			wantOwnerID:   schemas.Ptr("user-1"),
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			vk := &configstoreTables.TableVirtualKey{ID: "vk-1", TeamID: tt.initialTeam, CustomerID: tt.initialCust}
+			vk := &configstoreTables.TableVirtualKey{ID: "vk-1", OwnerType: tt.initialType, OwnerID: tt.initialID}
 			var req UpdateVirtualKeyRequest
 			if err := json.Unmarshal([]byte(tt.body), &req); err != nil {
 				t.Fatalf("unmarshal request: %v", err)
@@ -889,84 +867,33 @@ func TestApplyVirtualKeyOwnershipUpdateSwitchesAndClearsAssociation(t *testing.T
 			if err := applyVirtualKeyOwnershipUpdate(vk, &req); err != nil {
 				t.Fatalf("apply ownership update: %v", err)
 			}
-			assertStringPtrEqual(t, "team", vk.TeamID, tt.wantTeam)
-			assertStringPtrEqual(t, "customer", vk.CustomerID, tt.wantCustomer)
+			assertStringPtrEqual(t, "owner type", vk.OwnerType, tt.wantOwnerType)
+			assertStringPtrEqual(t, "owner id", vk.OwnerID, tt.wantOwnerID)
 		})
 	}
 }
 
-func TestApplyVirtualKeyOwnershipUpdateRejectsDualAssociation(t *testing.T) {
-	vk := &configstoreTables.TableVirtualKey{ID: "vk-1"}
-	var req UpdateVirtualKeyRequest
-	if err := json.Unmarshal([]byte(`{"team_id":"team-1","customer_id":"customer-1"}`), &req); err != nil {
-		t.Fatalf("unmarshal request: %v", err)
-	}
-	if err := applyVirtualKeyOwnershipUpdate(vk, &req); !errors.Is(err, errVirtualKeyDualAssociation) {
-		t.Fatalf("expected dual-association error, got %v", err)
-	}
-}
-
-// A whitespace-only owner id names nothing, on the update path as on create: it clears the owner
-// rather than counting as one, so an update that pairs it with a real owner is the real owner's.
-func TestApplyVirtualKeyOwnershipUpdateTreatsBlankOwnerAsAbsent(t *testing.T) {
-	for _, tt := range []struct {
-		name         string
-		body         string
-		initialTeam  *string
-		wantTeam     *string
-		wantCustomer *string
-	}{
-		{
-			name:         "whitespace beside a real owner is not a second owner",
-			body:         `{"team_id":"  ","customer_id":"customer-1"}`,
-			initialTeam:  schemas.Ptr("team-1"),
-			wantTeam:     nil,
-			wantCustomer: schemas.Ptr("customer-1"),
-		},
-		{
-			name:        "whitespace alone clears the owner, like an empty string",
-			body:        `{"team_id":" "}`,
-			initialTeam: schemas.Ptr("team-1"),
-			wantTeam:    nil,
-		},
+// An owner without a type and id, or a user (assigned through the user routes), is refused and
+// leaves the current owner in place.
+func TestApplyVirtualKeyOwnershipUpdateRejectsInvalidOwner(t *testing.T) {
+	for _, body := range []string{
+		`{"owner":{"type":"team","id":"  "}}`,
+		`{"owner":{"type":"","id":"team-1"}}`,
+		`{"owner":{"type":"user","id":"user-1"}}`,
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			vk := &configstoreTables.TableVirtualKey{ID: "vk-1", TeamID: tt.initialTeam}
+		t.Run(body, func(t *testing.T) {
+			vk := &configstoreTables.TableVirtualKey{ID: "vk-1", OwnerType: schemas.Ptr("team"), OwnerID: schemas.Ptr("team-1")}
 			var req UpdateVirtualKeyRequest
-			if err := json.Unmarshal([]byte(tt.body), &req); err != nil {
+			if err := json.Unmarshal([]byte(body), &req); err != nil {
 				t.Fatalf("unmarshal request: %v", err)
 			}
-			if err := applyVirtualKeyOwnershipUpdate(vk, &req); err != nil {
-				t.Fatalf("apply ownership: %v", err)
+			if err := applyVirtualKeyOwnershipUpdate(vk, &req); !errors.Is(err, errInvalidVirtualKeyOwner) {
+				t.Fatalf("expected invalid owner error, got %v", err)
 			}
-			assertStringPtrEqual(t, "team", vk.TeamID, tt.wantTeam)
-			assertStringPtrEqual(t, "customer", vk.CustomerID, tt.wantCustomer)
+			if !vk.OwnerIs("team", "team-1") {
+				t.Fatalf("refused owner changed association: %#v", vk)
+			}
 		})
-	}
-}
-
-// A business unit is the third owner a key can have. Naming it clears a team or customer the key
-// held before, and naming it alongside either is refused like any other pair.
-func TestApplyVirtualKeyOwnershipUpdateBusinessUnit(t *testing.T) {
-	team := "team-1"
-	vk := &configstoreTables.TableVirtualKey{ID: "vk-1", TeamID: &team}
-	var req UpdateVirtualKeyRequest
-	if err := json.Unmarshal([]byte(`{"business_unit_id":"bu-1"}`), &req); err != nil {
-		t.Fatalf("unmarshal request: %v", err)
-	}
-	if err := applyVirtualKeyOwnershipUpdate(vk, &req); err != nil {
-		t.Fatalf("apply ownership update: %v", err)
-	}
-	bu := "bu-1"
-	assertStringPtrEqual(t, "business unit", vk.BusinessUnitID, &bu)
-	assertStringPtrEqual(t, "team", vk.TeamID, nil)
-
-	var dual UpdateVirtualKeyRequest
-	if err := json.Unmarshal([]byte(`{"business_unit_id":"bu-1","customer_id":"customer-1"}`), &dual); err != nil {
-		t.Fatalf("unmarshal request: %v", err)
-	}
-	if err := applyVirtualKeyOwnershipUpdate(vk, &dual); !errors.Is(err, errVirtualKeyDualAssociation) {
-		t.Fatalf("expected dual-association error, got %v", err)
 	}
 }
 
@@ -1656,7 +1583,8 @@ func TestRotateVirtualKey_OnlyChangesValueAndReloads(t *testing.T) {
 				Name:        "Production",
 				Value:       *schemas.NewSecretVar("sk-bf-old"),
 				Description: "existing description",
-				TeamID:      &teamID,
+				OwnerType:   schemas.Ptr("team"),
+				OwnerID:     &teamID,
 				RateLimitID: &rateLimitID,
 				IsActive:    &active,
 				Budgets: []configstoreTables.TableBudget{
@@ -1702,7 +1630,7 @@ func TestRotateVirtualKey_OnlyChangesValueAndReloads(t *testing.T) {
 	if updated.ID != "vk-1" || updated.Name != "Production" || updated.Description != "existing description" {
 		t.Fatalf("rotation changed non-value fields: %#v", updated)
 	}
-	if updated.TeamID == nil || *updated.TeamID != teamID || updated.RateLimitID == nil || *updated.RateLimitID != rateLimitID || updated.IsActive == nil || !*updated.IsActive {
+	if !updated.OwnerIs("team", teamID) || updated.RateLimitID == nil || *updated.RateLimitID != rateLimitID || updated.IsActive == nil || !*updated.IsActive {
 		t.Fatalf("rotation changed relationship/status fields: %#v", updated)
 	}
 	if len(updated.Budgets) != 1 || updated.Budgets[0].CurrentUsage != 42 {
@@ -4131,18 +4059,18 @@ func TestValidateRoutingTargetsWeights(t *testing.T) {
 	}
 }
 
-// --- customer calendar_aligned handler tests ---
+// --- customer calendar_aligned handler tests, through the entity routes ---
 
 type mockCustomerStore struct {
 	configstore.ConfigStore
-	customers      map[string]*configstoreTables.TableCustomer
+	customers      map[string]*configstoreTables.TableEntity
 	createdBudgets []*configstoreTables.TableBudget
 	updatedBudgets []*configstoreTables.TableBudget
 	updatedRLs     []*configstoreTables.TableRateLimit
 }
 
 func newMockCustomerStore() *mockCustomerStore {
-	return &mockCustomerStore{customers: make(map[string]*configstoreTables.TableCustomer)}
+	return &mockCustomerStore{customers: make(map[string]*configstoreTables.TableEntity)}
 }
 
 // ExecuteTransaction runs fn with a placeholder transaction. The mock's methods ignore it, but a real
@@ -4150,7 +4078,12 @@ func newMockCustomerStore() *mockCustomerStore {
 func (m *mockCustomerStore) ExecuteTransaction(_ context.Context, fn func(*gorm.DB) error) error {
 	return fn(&gorm.DB{})
 }
-func (m *mockCustomerStore) GetCustomer(_ context.Context, id string, _ ...*gorm.DB) (*configstoreTables.TableCustomer, error) {
+
+// GetEntityType serves the built-in customer type, the one these tests write.
+func (m *mockCustomerStore) GetEntityType(_ context.Context, slug string, _ ...*gorm.DB) (*configstoreTables.TableEntityType, error) {
+	return &configstoreTables.TableEntityType{Slug: slug, Name: "Customer", Attachment: configstoreTables.EntityAttachmentEntities}, nil
+}
+func (m *mockCustomerStore) GetEntity(_ context.Context, _ string, id string, _ ...*gorm.DB) (*configstoreTables.TableEntity, error) {
 	c, ok := m.customers[id]
 	if !ok {
 		return nil, configstore.ErrNotFound
@@ -4167,11 +4100,11 @@ func (m *mockCustomerStore) GetCustomer(_ context.Context, id string, _ ...*gorm
 	}
 	return &clone, nil
 }
-func (m *mockCustomerStore) CreateCustomer(_ context.Context, customer *configstoreTables.TableCustomer, _ ...*gorm.DB) error {
+func (m *mockCustomerStore) CreateEntity(_ context.Context, customer *configstoreTables.TableEntity, _ ...*gorm.DB) error {
 	m.customers[customer.ID] = customer
 	return nil
 }
-func (m *mockCustomerStore) UpdateCustomer(_ context.Context, customer *configstoreTables.TableCustomer, _ ...*gorm.DB) error {
+func (m *mockCustomerStore) UpdateEntity(_ context.Context, customer *configstoreTables.TableEntity, _ ...*gorm.DB) error {
 	m.customers[customer.ID] = customer
 	return nil
 }
@@ -4230,7 +4163,7 @@ func (m *mockCustomerGovernanceManager) AdoptCalendarAlignmentInMemory(_ context
 	return nil
 }
 
-func (m *mockCustomerGovernanceManager) ReloadCustomer(_ context.Context, _ string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
+func (m *mockCustomerGovernanceManager) ReloadEntity(_ context.Context, _, _ string, _ ...livestore.RefreshOption) (*configstoreTables.TableEntity, error) {
 	return nil, nil
 }
 
@@ -4252,12 +4185,13 @@ func TestCreateCustomer_CalendarAligned_SnapsBudgetLastReset(t *testing.T) {
 	})
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBody(body)
+	ctx.SetUserValue("entity_type", configstoreTables.EntityTypeCustomer)
 
 	before := time.Now()
-	h.createCustomer(ctx)
+	h.createEntity(ctx)
 
-	if ctx.Response.StatusCode() != 200 {
-		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	if ctx.Response.StatusCode() != fasthttp.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
 	}
 	if len(store.createdBudgets) != 1 {
 		t.Fatalf("expected 1 created budget, got %d", len(store.createdBudgets))
@@ -4269,7 +4203,7 @@ func TestCreateCustomer_CalendarAligned_SnapsBudgetLastReset(t *testing.T) {
 		t.Errorf("calendar-aligned budget LastReset %v should not be after test start %v (expected period start)", b.LastReset, before)
 	}
 	// Confirm the stored customer has CalendarAligned=true.
-	var created *configstoreTables.TableCustomer
+	var created *configstoreTables.TableEntity
 	for _, c := range store.customers {
 		created = c
 	}
@@ -4294,13 +4228,14 @@ func TestCreateCustomer_CalendarAligned_False(t *testing.T) {
 	})
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBody(body)
+	ctx.SetUserValue("entity_type", configstoreTables.EntityTypeCustomer)
 
 	before := time.Now()
-	h.createCustomer(ctx)
+	h.createEntity(ctx)
 	after := time.Now()
 
-	if ctx.Response.StatusCode() != 200 {
-		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	if ctx.Response.StatusCode() != fasthttp.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
 	}
 	if len(store.createdBudgets) != 1 {
 		t.Fatalf("expected 1 created budget, got %d", len(store.createdBudgets))
@@ -4331,7 +4266,8 @@ func TestUpdateCustomer_CalendarAligned_DoesNotTouchBudgets(t *testing.T) {
 
 	budgetID := "bud-snap"
 	oldLastReset := time.Now().AddDate(0, -1, 0)
-	store.customers["cust-snap"] = &configstoreTables.TableCustomer{
+	store.customers["cust-snap"] = &configstoreTables.TableEntity{
+		EntityType:      configstoreTables.EntityTypeCustomer,
 		ID:              "cust-snap",
 		Name:            "Initech",
 		CalendarAligned: false,
@@ -4349,9 +4285,10 @@ func TestUpdateCustomer_CalendarAligned_DoesNotTouchBudgets(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{"calendar_aligned": true})
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBody(body)
-	ctx.SetUserValue("customer_id", "cust-snap")
+	ctx.SetUserValue("entity_type", configstoreTables.EntityTypeCustomer)
+	ctx.SetUserValue("entity_id", "cust-snap")
 
-	h.updateCustomer(ctx)
+	h.updateEntity(ctx)
 
 	if ctx.Response.StatusCode() != 200 {
 		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
@@ -4385,9 +4322,10 @@ func TestUpdateCustomer_CalendarAligned_DoesNotTouchBudgets(t *testing.T) {
 func TestUpdateCustomer_LegacyBudgetLeavesTheQuarterBehind(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newMockCustomerStore()
-	store.customers["cust-q"] = &configstoreTables.TableCustomer{
-		ID:   "cust-q",
-		Name: "Quarterly",
+	store.customers["cust-q"] = &configstoreTables.TableEntity{
+		EntityType: configstoreTables.EntityTypeCustomer,
+		ID:         "cust-q",
+		Name:       "Quarterly",
 		Budgets: []configstoreTables.TableBudget{{
 			ID:            "bud-q",
 			MaxLimit:      500,
@@ -4401,9 +4339,10 @@ func TestUpdateCustomer_LegacyBudgetLeavesTheQuarterBehind(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{"budget": map[string]any{"reset_duration": "1M"}})
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBody(body)
-	ctx.SetUserValue("customer_id", "cust-q")
+	ctx.SetUserValue("entity_type", configstoreTables.EntityTypeCustomer)
+	ctx.SetUserValue("entity_id", "cust-q")
 
-	h.updateCustomer(ctx)
+	h.updateEntity(ctx)
 
 	if ctx.Response.StatusCode() != 200 {
 		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
@@ -4423,7 +4362,8 @@ func TestUpdateCustomer_CalendarAligned_NoSnapWhenAlreadyEnabled(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newMockCustomerStore()
 
-	store.customers["cust-already"] = &configstoreTables.TableCustomer{
+	store.customers["cust-already"] = &configstoreTables.TableEntity{
+		EntityType:      configstoreTables.EntityTypeCustomer,
 		ID:              "cust-already",
 		Name:            "Umbrella",
 		CalendarAligned: true, // already enabled
@@ -4450,9 +4390,10 @@ func TestUpdateCustomer_CalendarAligned_NoSnapWhenAlreadyEnabled(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{"calendar_aligned": true})
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBody(body)
-	ctx.SetUserValue("customer_id", "cust-already")
+	ctx.SetUserValue("entity_type", configstoreTables.EntityTypeCustomer)
+	ctx.SetUserValue("entity_id", "cust-already")
 
-	h.updateCustomer(ctx)
+	h.updateEntity(ctx)
 
 	if ctx.Response.StatusCode() != 200 {
 		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
@@ -4777,14 +4718,16 @@ func TestProviderGovernance_MalformedEncodingReturns400(t *testing.T) {
 	}
 }
 
-// newGovernanceTeamIDCtx builds a request whose team_id path param carries the
+// newGovernanceTeamIDCtx builds a team entity request whose entity_id path param carries the
 // raw (still percent-encoded) value, exactly as the fasthttp router delivers it
 // (it matches on URI().PathOriginal(), so no decoding happens before the handler).
 func newGovernanceTeamIDCtx(encodedTeamID, body string) *fasthttp.RequestCtx {
 	ctx := newTestRequestCtx(body)
-	ctx.SetUserValue("team_id", encodedTeamID)
+	ctx.SetUserValue("entity_type", configstoreTables.EntityTypeTeam)
+	ctx.SetUserValue("entity_id", encodedTeamID)
 	return ctx
 }
+
 
 // TestTeam_DecodesEncodedTeamID is a regression test for #3106: SCIM/IdP-synced
 // team IDs containing spaces or other URL-sensitive characters are listable but
@@ -4814,22 +4757,23 @@ func TestTeam_DecodesEncodedTeamID(t *testing.T) {
 
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			team := &configstoreTables.TableTeam{
-				ID:   tc.teamID,
-				Name: tc.name + "-" + string(rune('A'+i)), // Name has a unique index
+			team := &configstoreTables.TableEntity{
+				EntityType: configstoreTables.EntityTypeTeam,
+				ID:         tc.teamID,
+				Name:       tc.name + "-" + string(rune('A'+i)), // Name has a unique index
 			}
-			if err := store.CreateTeam(ctx, team); err != nil {
+			if err := store.CreateEntity(ctx, team); err != nil {
 				t.Fatalf("seed team %q: %v", tc.teamID, err)
 			}
 
 			// GET with the encoded path param must resolve the team.
 			getCtx := newGovernanceTeamIDCtx(tc.encoded, "")
-			handler.getTeam(getCtx)
+			handler.getEntity(getCtx)
 			if getCtx.Response.StatusCode() != fasthttp.StatusOK {
 				t.Fatalf("GET status got %d, want 200; body=%s", getCtx.Response.StatusCode(), getCtx.Response.Body())
 			}
 			var getResp struct {
-				Team configstoreTables.TableTeam `json:"team"`
+				Team configstoreTables.TableEntity `json:"entity"`
 			}
 			if err := json.Unmarshal(getCtx.Response.Body(), &getResp); err != nil {
 				t.Fatalf("parse GET body: %v", err)
@@ -4841,11 +4785,11 @@ func TestTeam_DecodesEncodedTeamID(t *testing.T) {
 			// PUT with the encoded path param must resolve and apply the update.
 			renamed := tc.name + "-renamed-" + string(rune('A'+i))
 			putCtx := newGovernanceTeamIDCtx(tc.encoded, `{"name":"`+renamed+`"}`)
-			handler.updateTeam(putCtx)
+			handler.updateEntity(putCtx)
 			if putCtx.Response.StatusCode() != fasthttp.StatusOK {
 				t.Fatalf("PUT status got %d, want 200; body=%s", putCtx.Response.StatusCode(), putCtx.Response.Body())
 			}
-			updated, err := store.GetTeam(ctx, tc.teamID)
+			updated, err := store.GetEntity(ctx, configstoreTables.EntityTypeTeam, tc.teamID)
 			if err != nil {
 				t.Fatalf("re-fetch team %q after update: %v", tc.teamID, err)
 			}
@@ -4855,14 +4799,14 @@ func TestTeam_DecodesEncodedTeamID(t *testing.T) {
 
 			// DELETE with the same encoded path param must resolve and succeed.
 			delCtx := newGovernanceTeamIDCtx(tc.encoded, "")
-			handler.deleteTeam(delCtx)
+			handler.deleteEntity(delCtx)
 			if delCtx.Response.StatusCode() != fasthttp.StatusOK {
 				t.Fatalf("DELETE status got %d, want 200; body=%s", delCtx.Response.StatusCode(), delCtx.Response.Body())
 			}
 
 			// The team must actually be gone — a 200 could otherwise come from an
 			// idempotent ErrNotFound branch without deleting anything.
-			if _, err := store.GetTeam(ctx, tc.teamID); !errors.Is(err, configstore.ErrNotFound) {
+			if _, err := store.GetEntity(ctx, configstoreTables.EntityTypeTeam, tc.teamID); !errors.Is(err, configstore.ErrNotFound) {
 				t.Fatalf("expected team %q removed (ErrNotFound), got err: %v", tc.teamID, err)
 			}
 		})
@@ -4883,19 +4827,19 @@ func TestTeam_MalformedEncodingReturns400(t *testing.T) {
 	const malformedID = "Team%2"
 
 	getCtx := newGovernanceTeamIDCtx(malformedID, "")
-	handler.getTeam(getCtx)
+	handler.getEntity(getCtx)
 	if getCtx.Response.StatusCode() != fasthttp.StatusBadRequest {
 		t.Fatalf("GET malformed encoding status got %d, want 400; body=%s", getCtx.Response.StatusCode(), getCtx.Response.Body())
 	}
 
 	putCtx := newGovernanceTeamIDCtx(malformedID, `{"name":"irrelevant"}`)
-	handler.updateTeam(putCtx)
+	handler.updateEntity(putCtx)
 	if putCtx.Response.StatusCode() != fasthttp.StatusBadRequest {
 		t.Fatalf("PUT malformed encoding status got %d, want 400; body=%s", putCtx.Response.StatusCode(), putCtx.Response.Body())
 	}
 
 	delCtx := newGovernanceTeamIDCtx(malformedID, "")
-	handler.deleteTeam(delCtx)
+	handler.deleteEntity(delCtx)
 	if delCtx.Response.StatusCode() != fasthttp.StatusBadRequest {
 		t.Fatalf("DELETE malformed encoding status got %d, want 400; body=%s", delCtx.Response.StatusCode(), delCtx.Response.Body())
 	}
@@ -5111,57 +5055,73 @@ func TestBudgetLastResetUsesBudgetQuarterStart(t *testing.T) {
 	assert.False(t, budgetLastReset(true, nil).IsZero())
 }
 
-// TestApplyBusinessUnits covers the hook that names each virtual key's owning business unit on
-// the read responses, the counterpart of the preloaded Team and Customer relations.
-func TestApplyBusinessUnits(t *testing.T) {
+// ownerNamingStore names virtual key owners from a fixed table, or fails when told to.
+type ownerNamingStore struct {
+	configstore.ConfigStore
+	names map[string]string
+	fail  error
+	calls int
+}
+
+// AttachVirtualKeyOwners fills each owned key's Owner from the fixed names, as one batched read.
+func (s *ownerNamingStore) AttachVirtualKeyOwners(_ context.Context, keys []configstoreTables.TableVirtualKey) error {
+	s.calls++
+	if s.fail != nil {
+		return s.fail
+	}
+	for i := range keys {
+		if keys[i].OwnerType == nil || keys[i].OwnerID == nil {
+			continue
+		}
+		if name, ok := s.names[*keys[i].OwnerID]; ok {
+			keys[i].Owner = &configstoreTables.VirtualKeyOwner{Type: *keys[i].OwnerType, ID: *keys[i].OwnerID, Name: name}
+		}
+	}
+	return nil
+}
+
+// TestApplyOwners covers the hook that names each virtual key's owner record on the read
+// responses, which replaced the business unit, team and customer relations.
+func TestApplyOwners(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	newVKs := func() []*configstoreTables.TableVirtualKey {
 		return []*configstoreTables.TableVirtualKey{
-			{ID: "vk-1", BusinessUnitID: new("bu-1")},
-			{ID: "vk-2", BusinessUnitID: new("bu-1")},
-			{ID: "vk-3", BusinessUnitID: new("bu-2")},
+			{ID: "vk-1", OwnerType: new("business_unit"), OwnerID: new("bu-1")},
+			nil,
+			{ID: "vk-2", OwnerType: new("team"), OwnerID: new("team-1")},
+			{ID: "vk-3", OwnerType: new("team"), OwnerID: new("team-gone")},
 			{ID: "vk-4"},
 		}
 	}
 
-	t.Run("names owners in one call over the distinct business units", func(t *testing.T) {
-		var gotIDs [][]string
-		h := &GovernanceHandler{
-			virtualKeyBusinessUnitResolver: func(_ context.Context, ids []string) (map[string]*configstoreTables.VirtualKeyBusinessUnit, error) {
-				gotIDs = append(gotIDs, ids)
-				return map[string]*configstoreTables.VirtualKeyBusinessUnit{"bu-1": {ID: "bu-1", Name: "Payments"}}, nil
-			},
-		}
+	t.Run("names owners in one batched call and skips nil keys", func(t *testing.T) {
+		store := &ownerNamingStore{names: map[string]string{"bu-1": "Payments", "team-1": "Platform"}}
+		h := &GovernanceHandler{configStore: store}
 		vks := newVKs()
-		h.applyBusinessUnits(context.Background(), vks)
+		h.applyOwners(context.Background(), vks)
 
-		if len(gotIDs) != 1 || len(gotIDs[0]) != 2 || gotIDs[0][0] != "bu-1" || gotIDs[0][1] != "bu-2" {
-			t.Fatalf("expected one call with the distinct business units, got %#v", gotIDs)
+		if store.calls != 1 {
+			t.Fatalf("expected one batched owner read, got %d", store.calls)
 		}
-		for _, vk := range vks[:2] {
-			if vk.BusinessUnit == nil || vk.BusinessUnit.Name != "Payments" {
-				t.Fatalf("expected %s to name its business unit, got %#v", vk.ID, vk.BusinessUnit)
-			}
+		if vks[0].Owner == nil || vks[0].Owner.Name != "Payments" || vks[0].Owner.Type != "business_unit" {
+			t.Fatalf("expected vk-1 to name its business unit, got %#v", vks[0].Owner)
 		}
-		if vks[2].BusinessUnit != nil || vks[3].BusinessUnit != nil {
-			t.Fatalf("expected unknown and unowned keys to carry no business unit, got %#v / %#v", vks[2].BusinessUnit, vks[3].BusinessUnit)
+		if vks[2].Owner == nil || vks[2].Owner.Name != "Platform" {
+			t.Fatalf("expected vk-2 to name its team, got %#v", vks[2].Owner)
+		}
+		if vks[3].Owner != nil || vks[4].Owner != nil {
+			t.Fatalf("expected unknown and unowned keys to carry no owner, got %#v / %#v", vks[3].Owner, vks[4].Owner)
 		}
 	})
 
-	t.Run("no-ops without a resolver or when the resolver fails", func(t *testing.T) {
-		failing := &GovernanceHandler{
-			virtualKeyBusinessUnitResolver: func(_ context.Context, _ []string) (map[string]*configstoreTables.VirtualKeyBusinessUnit, error) {
-				return nil, errors.New("boom")
-			},
-		}
-		for _, h := range []*GovernanceHandler{{}, failing} {
-			vks := newVKs()
-			h.applyBusinessUnits(context.Background(), vks)
-			for _, vk := range vks {
-				if vk.BusinessUnit != nil {
-					t.Fatalf("expected no business unit, got %#v", vk.BusinessUnit)
-				}
+	t.Run("no-ops when the store fails", func(t *testing.T) {
+		h := &GovernanceHandler{configStore: &ownerNamingStore{fail: errors.New("boom")}}
+		vks := newVKs()
+		h.applyOwners(context.Background(), vks)
+		for _, vk := range vks {
+			if vk != nil && vk.Owner != nil {
+				t.Fatalf("expected no owner, got %#v", vk.Owner)
 			}
 		}
 	})
@@ -6064,12 +6024,13 @@ func newOwnedBudgetsStore(t *testing.T) configstore.ConfigStore {
 	}, &mockLogger{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close(ctx) })
-	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Team"}))
+	require.NoError(t, store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeTeam, ID: "team-1", Name: "Team"}))
 	return store
 }
+
+// ownedByTeam stamps a budget as owned by team-1.
 func ownedByTeam(b *configstoreTables.TableBudget) {
-	teamID := "team-1"
-	b.TeamID = &teamID
+	b.OwnerType, b.OwnerID = new(configstoreTables.EntityTypeTeam), new("team-1")
 }
 func reconcileOwned(t *testing.T, store configstore.ConfigStore, existing []configstoreTables.TableBudget, requests []CreateBudgetRequest, usageReset *BudgetUsageReset) ([]configstoreTables.TableBudget, error) {
 	t.Helper()
@@ -6089,8 +6050,9 @@ func TestReconcileOwnedBudgets(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, first, 2)
 	for _, b := range first {
-		require.NotNil(t, b.TeamID, "a new row carries the owner setOwner stamped")
-		assert.Equal(t, "team-1", *b.TeamID)
+		require.NotNil(t, b.OwnerID, "a new row carries the owner setOwner stamped")
+		assert.Equal(t, configstoreTables.EntityTypeTeam, *b.OwnerType)
+		assert.Equal(t, "team-1", *b.OwnerID)
 	}
 	var monthly, yearly configstoreTables.TableBudget
 	for _, b := range first {
@@ -6168,8 +6130,8 @@ func TestReconcileOwnedBudgetsNewBudgetUsage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newOwnedBudgetsStore(t)
 			ctx := context.Background()
-			teamID := "team-1"
-			weekly := configstoreTables.TableBudget{ID: "weekly", MaxLimit: 100, ResetDuration: "1w", CurrentUsage: 40, TeamID: &teamID}
+			weekly := configstoreTables.TableBudget{ID: "weekly", MaxLimit: 100, ResetDuration: "1w", CurrentUsage: 40}
+			ownedByTeam(&weekly)
 			require.NoError(t, store.CreateBudget(ctx, &weekly))
 			var out []configstoreTables.TableBudget
 			require.NoError(t, store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
@@ -6261,16 +6223,16 @@ func TestUpdateTeamNewBudgetStartsAtZero(t *testing.T) {
 			handler := &GovernanceHandler{configStore: store, manager: pricingOverrideTestGovernanceManager{}}
 			ctx := context.Background()
 			teamID := "team-carry"
-			require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: teamID, Name: "Carry " + tc.name}))
-			require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "team-daily", MaxLimit: 10, ResetDuration: "1d", TeamID: &teamID, LastReset: time.Now()}))
+			require.NoError(t, store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeTeam, ID: teamID, Name: "Carry " + tc.name}))
+			require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "team-daily", MaxLimit: 10, ResetDuration: "1d", OwnerType: new(configstoreTables.EntityTypeTeam), OwnerID: &teamID, LastReset: time.Now()}))
 			require.NoError(t, store.UpdateBudgetUsage(ctx, "team-daily", 5))
 
 			body := fmt.Sprintf(`{"budgets":[{"id":"team-daily","max_limit":10,"reset_duration":"1d"},{"max_limit":100,"reset_duration":"1M"}],"reset_budget_usage":%t}`, tc.reset)
 			put := newGovernanceTeamIDCtx(teamID, body)
-			handler.updateTeam(put)
+			handler.updateEntity(put)
 			require.Equal(t, fasthttp.StatusOK, put.Response.StatusCode(), "body: %s", put.Response.Body())
 
-			team, err := store.GetTeam(ctx, teamID)
+			team, err := store.GetEntity(ctx, configstoreTables.EntityTypeTeam, teamID)
 			require.NoError(t, err)
 			require.Len(t, team.Budgets, 2)
 			for _, b := range team.Budgets {
@@ -6295,16 +6257,17 @@ func TestTeamContentLoggingRoundTrip(t *testing.T) {
 	ctx := context.Background()
 
 	createCtx := newTestRequestCtx(`{"name":"team-content-off","disable_content_logging":true}`)
-	handler.createTeam(createCtx)
-	require.Equal(t, fasthttp.StatusOK, createCtx.Response.StatusCode(), "create resp=%s", createCtx.Response.Body())
-	teams, _, err := store.GetTeamsPaginated(ctx, configstore.TeamsQueryParams{Search: "team-content-off"})
+	createCtx.SetUserValue("entity_type", configstoreTables.EntityTypeTeam)
+	handler.createEntity(createCtx)
+	require.Equal(t, fasthttp.StatusCreated, createCtx.Response.StatusCode(), "create resp=%s", createCtx.Response.Body())
+	teams, _, err := store.GetEntities(ctx, configstore.EntitiesQueryParams{EntityType: configstoreTables.EntityTypeTeam, Search: "team-content-off"})
 	require.NoError(t, err)
 	require.Len(t, teams, 1)
 	teamID := teams[0].ID
 
 	read := func(t *testing.T) *bool {
 		t.Helper()
-		stored, err := store.GetTeam(ctx, teamID)
+		stored, err := store.GetEntity(ctx, configstoreTables.EntityTypeTeam, teamID)
 		require.NoError(t, err)
 		return stored.DisableContentLogging
 	}
@@ -6314,7 +6277,7 @@ func TestTeamContentLoggingRoundTrip(t *testing.T) {
 	putTeam := func(t *testing.T, body string) {
 		t.Helper()
 		putCtx := newGovernanceTeamIDCtx(teamID, body)
-		handler.updateTeam(putCtx)
+		handler.updateEntity(putCtx)
 		require.Equal(t, fasthttp.StatusOK, putCtx.Response.StatusCode(), "PUT body=%s resp=%s", body, putCtx.Response.Body())
 	}
 
@@ -6339,17 +6302,10 @@ type deleteOrderGovernanceManager struct {
 	readErr map[string]error
 }
 
-// RemoveTeam records what reading the team's row returned.
-func (m *deleteOrderGovernanceManager) RemoveTeam(ctx context.Context, id string) error {
-	_, err := m.store.GetTeam(ctx, id)
-	m.readErr["team:"+id] = err
-	return nil
-}
-
-// RemoveCustomer records what reading the customer's row returned.
-func (m *deleteOrderGovernanceManager) RemoveCustomer(ctx context.Context, id string) error {
-	_, err := m.store.GetCustomer(ctx, id)
-	m.readErr["customer:"+id] = err
+// RemoveEntity records what reading the record's row returned.
+func (m *deleteOrderGovernanceManager) RemoveEntity(ctx context.Context, entityType, id string) error {
+	_, err := m.store.GetEntity(ctx, entityType, id)
+	m.readErr[entityType+":"+id] = err
 	return nil
 }
 
@@ -6362,19 +6318,20 @@ func TestDeleteTeamAndCustomerDeleteTheRowBeforeRemovingTheRecord(t *testing.T) 
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &deleteOrderGovernanceManager{store: store, readErr: map[string]error{}}
 	handler := &GovernanceHandler{configStore: store, manager: manager}
-	require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}))
-	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
+	require.NoError(t, store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeCustomer, ID: "cust-1", Name: "Acme"}))
+	require.NoError(t, store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeTeam, ID: "team-1", Name: "Platform"}))
 
 	teamCtx := newGovernanceTeamIDCtx("team-1", "")
-	handler.deleteTeam(teamCtx)
+	handler.deleteEntity(teamCtx)
 	require.Equal(t, fasthttp.StatusOK, teamCtx.Response.StatusCode(), string(teamCtx.Response.Body()))
 	readErr, removed := manager.readErr["team:team-1"]
 	require.True(t, removed, "the team is removed from memory")
 	require.ErrorIs(t, readErr, configstore.ErrNotFound, "the team's row is deleted before its record is removed")
 
 	customerCtx := newTestRequestCtx("")
-	customerCtx.SetUserValue("customer_id", "cust-1")
-	handler.deleteCustomer(customerCtx)
+	customerCtx.SetUserValue("entity_type", configstoreTables.EntityTypeCustomer)
+	customerCtx.SetUserValue("entity_id", "cust-1")
+	handler.deleteEntity(customerCtx)
 	require.Equal(t, fasthttp.StatusOK, customerCtx.Response.StatusCode(), string(customerCtx.Response.Body()))
 	readErr, removed = manager.readErr["customer:cust-1"]
 	require.True(t, removed, "the customer is removed from memory")
@@ -6402,14 +6359,8 @@ func (m *createReloadFailureGovernanceManager) ReloadVirtualKey(_ context.Contex
 	return nil, errCreateReload
 }
 
-// ReloadTeam records id and fails.
-func (m *createReloadFailureGovernanceManager) ReloadTeam(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
-	m.reloadIDs = append(m.reloadIDs, id)
-	return nil, errCreateReload
-}
-
-// ReloadCustomer records id and fails.
-func (m *createReloadFailureGovernanceManager) ReloadCustomer(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
+// ReloadEntity records id and fails.
+func (m *createReloadFailureGovernanceManager) ReloadEntity(_ context.Context, _, id string, _ ...livestore.RefreshOption) (*configstoreTables.TableEntity, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	return nil, errCreateReload
 }
@@ -6423,6 +6374,14 @@ func (m *createReloadFailureGovernanceManager) ReloadModelConfig(_ context.Conte
 // ModelConfigIndexKey keys a model config by its canonical name, as the governance store does.
 func (m *createReloadFailureGovernanceManager) ModelConfigIndexKey(model string, provider *string) string {
 	return governance.CanonicalModelConfigName(model, provider)
+}
+
+// createEntityRecord calls the entity create handler for one type, as its route would.
+func createEntityRecord(entityType string) func(*GovernanceHandler, *fasthttp.RequestCtx) {
+	return func(h *GovernanceHandler, ctx *fasthttp.RequestCtx) {
+		ctx.SetUserValue("entity_type", entityType)
+		h.createEntity(ctx)
+	}
 }
 
 // TestCreate_ReloadFailureAnswers500AfterTheWrite pins that a virtual key, team, customer or
@@ -6446,18 +6405,18 @@ func TestCreate_ReloadFailureAnswers500AfterTheWrite(t *testing.T) {
 				}
 				return ids, err
 			}},
-		{"Team", `{"name":"reload-fails"}`, (*GovernanceHandler).createTeam,
+		{"Team", `{"name":"reload-fails"}`, createEntityRecord(configstoreTables.EntityTypeTeam),
 			func(ctx context.Context, store configstore.ConfigStore) ([]string, error) {
-				rows, err := store.GetTeams(ctx, "")
+				rows, _, err := store.GetEntities(ctx, configstore.EntitiesQueryParams{EntityType: configstoreTables.EntityTypeTeam})
 				ids := make([]string, 0, len(rows))
 				for _, row := range rows {
 					ids = append(ids, row.ID)
 				}
 				return ids, err
 			}},
-		{"Customer", `{"name":"reload-fails"}`, (*GovernanceHandler).createCustomer,
+		{"Customer", `{"name":"reload-fails"}`, createEntityRecord(configstoreTables.EntityTypeCustomer),
 			func(ctx context.Context, store configstore.ConfigStore) ([]string, error) {
-				rows, err := store.GetCustomers(ctx)
+				rows, _, err := store.GetEntities(ctx, configstore.EntitiesQueryParams{EntityType: configstoreTables.EntityTypeCustomer})
 				ids := make([]string, 0, len(rows))
 				for _, row := range rows {
 					ids = append(ids, row.ID)
@@ -6524,7 +6483,7 @@ func TestRelayGrantRowsFollowAllowedModels(t *testing.T) {
 	assert.Error(t, err, "a relay given twice in relay_grants is refused")
 }
 
-// rateLimitFlagTestGovernanceManager answers the reloads the virtual key, team and customer handlers
+// rateLimitFlagTestGovernanceManager answers the reloads the virtual key, record and model config handlers
 // make from the store, so rate limit round trips run against a real config store without a plugin.
 // While failReloads is set every reload fails, as a re-read whose retries ran out does.
 type rateLimitFlagTestGovernanceManager struct {
@@ -6543,20 +6502,12 @@ func (m *rateLimitFlagTestGovernanceManager) ReloadVirtualKey(ctx context.Contex
 	return m.budgetOverrideTestGovernanceManager.ReloadVirtualKey(ctx, id, opts...)
 }
 
-// ReloadTeam returns the persisted team, or fails while failReloads is set.
-func (m *rateLimitFlagTestGovernanceManager) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
+// ReloadEntity returns the persisted record, or fails while failReloads is set.
+func (m *rateLimitFlagTestGovernanceManager) ReloadEntity(ctx context.Context, entityType, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableEntity, error) {
 	if m.failReloads {
 		return nil, errRateLimitFlagReload
 	}
-	return m.store.GetTeam(ctx, id)
-}
-
-// ReloadCustomer returns the persisted customer, or fails while failReloads is set.
-func (m *rateLimitFlagTestGovernanceManager) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
-	if m.failReloads {
-		return nil, errRateLimitFlagReload
-	}
-	return m.store.GetCustomer(ctx, id)
+	return m.store.GetEntity(ctx, entityType, id)
 }
 
 // ModelConfigIndexKey indexes a config by its canonical name, as the governance store does.
@@ -6711,34 +6662,34 @@ func rateLimitFlagOwnersWith(t *testing.T, wrap func(configstore.ConfigStore) co
 		},
 		"team": {
 			create: func(t *testing.T, rl string) string {
-				return idOf(t, call(t, handler.createTeam, fmt.Sprintf(`{"name":%q,"rate_limit":%s}`, name("team"), rl), nil), "team")
+				return idOf(t, call(t, handler.createEntity, fmt.Sprintf(`{"name":%q,"rate_limit":%s}`, name("team"), rl), map[string]string{"entity_type": "team"}), "entity")
 			},
 			update: func(t *testing.T, id, rl string) {
-				call(t, handler.updateTeam, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"team_id": id})
+				call(t, handler.updateEntity, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"entity_type": "team", "entity_id": id})
 			},
 			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
-				team, err := store.GetTeam(ctx, id)
+				record, err := store.GetEntity(ctx, "team", id)
 				require.NoError(t, err)
-				return team.RateLimit
+				return record.RateLimit
 			},
 			read: func(t *testing.T, id string) map[string]any {
-				return object(t, answer(t, call(t, handler.getTeam, "", map[string]string{"team_id": id})), "team", "rate_limit")
+				return object(t, answer(t, call(t, handler.getEntity, "", map[string]string{"entity_type": "team", "entity_id": id})), "entity", "rate_limit")
 			},
 		},
 		"customer": {
 			create: func(t *testing.T, rl string) string {
-				return idOf(t, call(t, handler.createCustomer, fmt.Sprintf(`{"name":%q,"rate_limit":%s}`, name("customer"), rl), nil), "customer")
+				return idOf(t, call(t, handler.createEntity, fmt.Sprintf(`{"name":%q,"rate_limit":%s}`, name("customer"), rl), map[string]string{"entity_type": "customer"}), "entity")
 			},
 			update: func(t *testing.T, id, rl string) {
-				call(t, handler.updateCustomer, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"customer_id": id})
+				call(t, handler.updateEntity, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"entity_type": "customer", "entity_id": id})
 			},
 			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
-				customer, err := store.GetCustomer(ctx, id)
+				record, err := store.GetEntity(ctx, "customer", id)
 				require.NoError(t, err)
-				return customer.RateLimit
+				return record.RateLimit
 			},
 			read: func(t *testing.T, id string) map[string]any {
-				return object(t, answer(t, call(t, handler.getCustomer, "", map[string]string{"customer_id": id})), "customer", "rate_limit")
+				return object(t, answer(t, call(t, handler.getEntity, "", map[string]string{"entity_type": "customer", "entity_id": id})), "entity", "rate_limit")
 			},
 		},
 		"virtual key model budget": {
@@ -6956,18 +6907,18 @@ func TestRateLimitUpdateWithOnlyTheFlagStoresNoLimitOnAnyRoute(t *testing.T) {
 		noVKLimit(t, vk, &anthropic, "claude-sonnet-5")
 	})
 	t.Run("team", func(t *testing.T) {
-		team := idOf(t, call(t, handler.createTeam, fmt.Sprintf(`{"name":%q}`, name("team")), nil), "team")
-		call(t, handler.updateTeam, `{"rate_limit":`+flagOnly+`}`, map[string]string{"team_id": team})
-		stored, err := store.GetTeam(ctx, team)
+		id := idOf(t, call(t, handler.createEntity, fmt.Sprintf(`{"name":%q}`, name("team")), map[string]string{"entity_type": "team"}), "entity")
+		call(t, handler.updateEntity, `{"rate_limit":`+flagOnly+`}`, map[string]string{"entity_type": "team", "entity_id": id})
+		stored, err := store.GetEntity(ctx, "team", id)
 		require.NoError(t, err)
-		assert.Nil(t, stored.RateLimitID)
+		assert.Nil(t, stored.RateLimit)
 	})
 	t.Run("customer", func(t *testing.T) {
-		customer := idOf(t, call(t, handler.createCustomer, fmt.Sprintf(`{"name":%q}`, name("customer")), nil), "customer")
-		call(t, handler.updateCustomer, `{"rate_limit":`+flagOnly+`}`, map[string]string{"customer_id": customer})
-		stored, err := store.GetCustomer(ctx, customer)
+		id := idOf(t, call(t, handler.createEntity, fmt.Sprintf(`{"name":%q}`, name("customer")), map[string]string{"entity_type": "customer"}), "entity")
+		call(t, handler.updateEntity, `{"rate_limit":`+flagOnly+`}`, map[string]string{"entity_type": "customer", "entity_id": id})
+		stored, err := store.GetEntity(ctx, "customer", id)
 		require.NoError(t, err)
-		assert.Nil(t, stored.RateLimitID)
+		assert.Nil(t, stored.RateLimit)
 	})
 	t.Run("model config", func(t *testing.T) {
 		mc := idOf(t, call(t, handler.createModelConfig, fmt.Sprintf(`{"model_name":%q}`, name("model")), nil), "model_config")

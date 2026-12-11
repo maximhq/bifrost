@@ -72,17 +72,11 @@ type GovernanceManager interface {
 	// changing them in place, and reports whether a governance store was loaded to read it from;
 	// without one nothing changes.
 	OverlayLiveUsage(ctx context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit) bool
-	ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error)
-	RemoveTeam(ctx context.Context, id string) error
-	// ReloadEntityLinks re-reads every stored link between records, after a write to the link table
-	// that names no single holder.
-	ReloadEntityLinks(ctx context.Context) error
-	// ReloadEntity and RemoveEntity bring a written record of a type without its own routes into
-	// memory, or drop a deleted one.
-	ReloadEntity(ctx context.Context, entityType, id string) error
+	// ReloadEntity re-reads an organization record into memory (and, in enterprise, on every peer)
+	// and returns it; RemoveEntity forgets one; ReloadEntityGraph re-reads types, records and links.
+	ReloadEntity(ctx context.Context, entityType, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableEntity, error)
 	RemoveEntity(ctx context.Context, entityType, id string) error
-	ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error)
-	RemoveCustomer(ctx context.Context, id string) error
+	ReloadEntityGraph(ctx context.Context) error
 	ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error)
 	RemoveModelConfig(ctx context.Context, id string) error
 	// ModelConfigIndexKey is the spelling the governance store indexes a config for
@@ -264,11 +258,6 @@ type ExternalEntityGovernanceResolver func(ctx context.Context, kind string, ids
 // do over the /virtual-keys/{id}/users endpoint.
 type VirtualKeyAssigneeResolver func(ctx context.Context, vkIDs []string) (map[string]*configstoreTables.AssignedUser, error)
 
-// VirtualKeyBusinessUnitResolver returns the business units with the given IDs, keyed by ID.
-// Unknown IDs are simply absent. Batched over the distinct owners of a page, like
-// VirtualKeyAssigneeResolver.
-type VirtualKeyBusinessUnitResolver func(ctx context.Context, businessUnitIDs []string) (map[string]*configstoreTables.VirtualKeyBusinessUnit, error)
-
 // SourcedBudget pairs a budget with what governs it (e.g. an access profile), for
 // quota responses that can be composed from more than one source. The embedded
 // SourceRef is the same one model configs carry, so both APIs describe an origin
@@ -333,9 +322,6 @@ type GovernanceHandler struct {
 	// assigned to (enterprise: the enterprise_virtual_key_users link). Injected at
 	// construction; nil on OSS builds, which have no user directory.
 	virtualKeyAssigneeResolver VirtualKeyAssigneeResolver
-	// virtualKeyBusinessUnitResolver, when non-nil, names each VK's owning business unit.
-	// Injected at construction; nil on OSS builds, which have no business unit table.
-	virtualKeyBusinessUnitResolver VirtualKeyBusinessUnitResolver
 	// sidekiq and notify back the daily expired-key cleanup job; see virtualkeyexpiry.go.
 	sidekiq           *sidekiq.Runner
 	notify            schemas.NotificationPublisher
@@ -347,19 +333,10 @@ type GovernanceHandler struct {
 // GovernanceRouteRegistrar registers one replaceable governance route family.
 type GovernanceRouteRegistrar func(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware)
 
-// GovernanceTeamRouteOverrides replaces selected Team handlers and registers edition-specific extensions.
-type GovernanceTeamRouteOverrides struct {
-	List       fasthttp.RequestHandler
-	Get        fasthttp.RequestHandler
-	Create     fasthttp.RequestHandler
-	Update     fasthttp.RequestHandler
-	Delete     fasthttp.RequestHandler
-	Extensions GovernanceRouteRegistrar
-}
-
 // GovernanceRouteOverrides allows downstream editions to own selected governance route families.
 type GovernanceRouteOverrides struct {
-	Teams *GovernanceTeamRouteOverrides
+	// Extensions registers an edition's own governance routes beside the shared ones.
+	Extensions GovernanceRouteRegistrar
 }
 
 // NewGovernanceHandler creates a new governance handler instance.
@@ -370,15 +347,13 @@ type GovernanceRouteOverrides struct {
 // is tracked outside their own budget rows.
 // virtualKeyAssigneeResolver is optional (may be nil); when supplied the virtual
 // key read paths use it to fill in each key's assigned user.
-// virtualKeyBusinessUnitResolver is optional (may be nil); when supplied the same
-// read paths use it to name each key's owning business unit.
 // configStore is nil when the config store is disabled; the handler's routes then answer 503
 // from RequireConfigStoreMiddleware.
 // live is the live store the client settings are read from and is required.
 // Side effect: with a config store, ensures the default virtual_key scope-name resolver is
 // registered against it, so resolveModelConfigScopeName can render VK names for OSS-only
 // builds without further wiring.
-func NewGovernanceHandler(manager GovernanceManager, configStore configstore.ConfigStore, live *livestore.Store, logManager logging.LogManager, externalQuotaBudgetResolver ExternalQuotaBudgetResolver, virtualKeyAssigneeResolver VirtualKeyAssigneeResolver, virtualKeyBusinessUnitResolver VirtualKeyBusinessUnitResolver) (*GovernanceHandler, error) {
+func NewGovernanceHandler(manager GovernanceManager, configStore configstore.ConfigStore, live *livestore.Store, logManager logging.LogManager, externalQuotaBudgetResolver ExternalQuotaBudgetResolver, virtualKeyAssigneeResolver VirtualKeyAssigneeResolver) (*GovernanceHandler, error) {
 	if manager == nil {
 		return nil, MissingDependency("governance", "manager")
 	}
@@ -420,8 +395,6 @@ func NewGovernanceHandler(manager GovernanceManager, configStore configstore.Con
 		logManager:                  logManager,
 		externalQuotaBudgetResolver: externalQuotaBudgetResolver,
 		virtualKeyAssigneeResolver:  virtualKeyAssigneeResolver,
-
-		virtualKeyBusinessUnitResolver: virtualKeyBusinessUnitResolver,
 	}, nil
 }
 
@@ -443,12 +416,7 @@ type CreateVirtualKeyRequest struct {
 		MCPClientName  string            `json:"mcp_client_name" validate:"required"`
 		ToolsToExecute schemas.WhiteList `json:"tools_to_execute,omitempty"`
 	} `json:"mcp_configs,omitempty"` // Empty means no MCP clients allowed (deny-by-default)
-	TeamID     *string `json:"team_id,omitempty"`     // Mutually exclusive with CustomerID and BusinessUnitID
-	CustomerID *string `json:"customer_id,omitempty"` // Mutually exclusive with TeamID and BusinessUnitID
-	// BusinessUnitID is the third owner a key can have. Business units are an enterprise table this
-	// handler does not model, so the id is stored as given; whoever owns business units validates it.
-	BusinessUnitID *string `json:"business_unit_id,omitempty"`
-	// Owner names the owning record of any entity type, in place of the per-kind fields above.
+	// Owner names the record of any entity type that owns the key.
 	Owner             *VirtualKeyOwnerRef     `json:"owner,omitempty"`
 	Budgets           []CreateBudgetRequest   `json:"budgets,omitempty"` // Multi-budget: each must have a unique reset_duration
 	RateLimit         *CreateRateLimitRequest `json:"rate_limit,omitempty"`
@@ -522,9 +490,6 @@ type UpdateVirtualKeyRequest struct {
 		MCPClientName  string            `json:"mcp_client_name" validate:"required"`
 		ToolsToExecute schemas.WhiteList `json:"tools_to_execute,omitempty"`
 	} `json:"mcp_configs,omitempty"`
-	TeamID         schemas.OptionalJSON[string] `json:"team_id,omitempty"`
-	CustomerID     schemas.OptionalJSON[string] `json:"customer_id,omitempty"`
-	BusinessUnitID schemas.OptionalJSON[string] `json:"business_unit_id,omitempty"`
 	// Owner names the owning record of any entity type; null removes the owner.
 	Owner             schemas.OptionalJSON[VirtualKeyOwnerRef] `json:"owner,omitempty"`
 	Budgets           []CreateBudgetRequest                    `json:"budgets,omitempty"` // Multi-budget: replaces all VK-level budgets
@@ -551,39 +516,6 @@ type UpdateVirtualKeyRequest struct {
 	// Deprecated: use RelayConfigs. Each relay named is granted on every route; ignored when
 	// relay_configs is sent.
 	RelayGrants []relayGrantBody `json:"relay_grants,omitempty"`
-}
-
-var errVirtualKeyDualAssociation = errors.New("VirtualKey cannot be attached to more than one of Team, Customer or Business Unit")
-
-// optionalJSONStringHasValue reports whether a presence-aware string names something. Blank is not
-// a name, and neither is whitespace: an update saying `"team_id": " "` means the same thing as one
-// saying `"team_id": ""` - clear the owner - which is also what create makes of it, and what
-// BeforeSave persists. Counting it as a named owner would refuse an update that named one real
-// owner beside a blank one, while the identical create succeeded.
-func optionalJSONStringHasValue(value schemas.OptionalJSON[string]) bool {
-	return value.Set && !value.Null && strings.TrimSpace(value.Value) != ""
-}
-
-// virtualKeyOwnerCount counts the owners a create request names. A key belongs to at most one.
-func virtualKeyOwnerCount(owners ...*string) int {
-	count := 0
-	for _, owner := range owners {
-		if owner != nil {
-			count++
-		}
-	}
-	return count
-}
-
-// namedVirtualKeyOwners counts the owners an update request sets to a value.
-func namedVirtualKeyOwners(req *UpdateVirtualKeyRequest) int {
-	named := 0
-	for _, owner := range []schemas.OptionalJSON[string]{req.TeamID, req.CustomerID, req.BusinessUnitID} {
-		if optionalJSONStringHasValue(owner) {
-			named++
-		}
-	}
-	return named
 }
 
 // applyVirtualKeyOwnershipUpdate applies presence-aware team/customer/business-unit ownership
@@ -623,40 +555,23 @@ func applyVirtualKeyDeleteAfterExpireUpdate(vk *configstoreTables.TableVirtualKe
 	return nil
 }
 
+// applyVirtualKeyOwnershipUpdate applies a presence-aware owner change: omitted leaves the owner, null
+// removes a record owner (a user owner is the user routes' to change), a value replaces it.
 func applyVirtualKeyOwnershipUpdate(vk *configstoreTables.TableVirtualKey, req *UpdateVirtualKeyRequest) error {
-	if namedVirtualKeyOwners(req) > 1 {
-		return errVirtualKeyDualAssociation
+	if !req.Owner.Set {
+		return nil
 	}
-	if req.Owner.Set {
-		if req.TeamID.Set || req.CustomerID.Set || req.BusinessUnitID.Set {
-			return errVirtualKeyDualAssociation
-		}
-		vk.TeamID, vk.CustomerID, vk.BusinessUnitID = nil, nil, nil
+	if req.Owner.Null {
 		if vk.OwnerType != nil && *vk.OwnerType != "user" {
 			vk.OwnerType, vk.OwnerID = nil, nil
 		}
-		if req.Owner.Null {
-			return nil
-		}
-		custom, err := ownerRefToColumns(&req.Owner.Value, &vk.TeamID, &vk.CustomerID, &vk.BusinessUnitID)
-		if err != nil {
-			return err
-		}
-		if custom != nil {
-			vk.OwnerType, vk.OwnerID = new(custom.Type), new(custom.ID)
-		}
 		return nil
 	}
-	switch {
-	case optionalJSONStringHasValue(req.TeamID):
-		vk.TeamID, vk.CustomerID, vk.BusinessUnitID = new(req.TeamID.Value), nil, nil
-	case optionalJSONStringHasValue(req.CustomerID):
-		vk.TeamID, vk.CustomerID, vk.BusinessUnitID = nil, new(req.CustomerID.Value), nil
-	case optionalJSONStringHasValue(req.BusinessUnitID):
-		vk.TeamID, vk.CustomerID, vk.BusinessUnitID = nil, nil, new(req.BusinessUnitID.Value)
-	case req.TeamID.Set || req.CustomerID.Set || req.BusinessUnitID.Set:
-		vk.TeamID, vk.CustomerID, vk.BusinessUnitID = nil, nil, nil
+	owner, err := normalizeOwnerRef(&req.Owner.Value)
+	if err != nil {
+		return err
 	}
+	vk.OwnerType, vk.OwnerID = new(owner.Type), new(owner.ID)
 	return nil
 }
 
@@ -714,36 +629,6 @@ type UpdateRateLimitRequest struct {
 	// ExcludeCachedReadTokens leaves prompt cache reads out of the token count.
 	// Omitted keeps the stored value, false clears it, and a rate limit created by the update counts cached reads.
 	ExcludeCachedReadTokens *bool `json:"exclude_cached_read_tokens,omitempty"`
-}
-
-// teamUpdateSetsOwnLimits reports whether this update would leave the team with a budget or a rate
-// limit of its own.
-//
-// An empty budget list, or a rate limit carrying neither maximum, clears rather than sets: that is
-// what an operator sends to take a team off its own limits, usually just before attaching an access
-// profile, so it must not be read as setting one.
-func teamUpdateSetsOwnLimits(req *UpdateTeamRequest) bool {
-	if len(req.Budgets) > 0 {
-		return true
-	}
-	return req.RateLimit != nil && (req.RateLimit.TokenMaxLimit != nil || req.RateLimit.RequestMaxLimit != nil)
-}
-
-// customerUpdateSetsOwnLimits reports whether this update would leave the customer with a budget or a
-// rate limit of its own. It looks at all three ways an update can carry one: the budget list, the
-// deprecated single budget, and the rate limit.
-//
-// Only an outright removal does not count - an empty list, a rate limit with neither maximum, or a
-// deprecated budget carrying neither field. A deprecated budget that names just one field is not a
-// removal: BudgetsFromSingleBudgetUpdate merges it with the stored budget and keeps the maximum already there.
-func customerUpdateSetsOwnLimits(req *UpdateCustomerRequest) bool {
-	if req.Budgets != nil && len(*req.Budgets) > 0 {
-		return true
-	}
-	if req.Budget != nil && !isBudgetRemovalRequest(req.Budget) {
-		return true
-	}
-	return req.RateLimit != nil && (req.RateLimit.TokenMaxLimit != nil || req.RateLimit.RequestMaxLimit != nil)
 }
 
 // isBudgetRemovalRequest reports whether a deprecated single-budget update asks for the budget to be
@@ -1222,21 +1107,6 @@ func (h *GovernanceHandler) reconcileModelConfigBudgets(ctx context.Context, tx 
 		return err
 	}
 	mc.Budgets = reconciled
-	return nil
-}
-
-// reconcileCustomerBudgets upserts the desired set of budgets owned by a customer
-// (via TableBudget.CustomerID), preserving usage on matched rows and deleting removed ones.
-// It mutates customer.Budgets to the reconciled set. Mirrors reconcileModelConfigBudgets.
-func (h *GovernanceHandler) reconcileCustomerBudgets(ctx context.Context, tx *gorm.DB, customer *configstoreTables.TableCustomer, requests []CreateBudgetRequest, usageReset *budgetUsageReset) error {
-	cid := customer.ID
-	reconciled, err := ReconcileOwnedBudgets(ctx, h.configStore, tx, customer.Budgets, requests, customer.CalendarAligned, func(b *configstoreTables.TableBudget) {
-		b.CustomerID = &cid
-	}, usageReset, NewBudgetInheritsShorterWindow)
-	if err != nil {
-		return err
-	}
-	customer.Budgets = reconciled
 	return nil
 }
 
@@ -1881,35 +1751,27 @@ func (h *GovernanceHandler) applyAssignees(ctx context.Context, vks []*configsto
 	}
 }
 
-// applyBusinessUnits names the owning business unit of each virtual key from the injected
-// resolver, in one batched call over the distinct owners. Like applyAssignees, a resolver error
-// logs and leaves BusinessUnit nil (the UI falls back to "Business unit"), and OSS is a no-op.
-func (h *GovernanceHandler) applyBusinessUnits(ctx context.Context, vks []*configstoreTables.TableVirtualKey) {
-	if h.virtualKeyBusinessUnitResolver == nil || len(vks) == 0 {
+// applyOwners names each virtual key's owner record, in one batched read per owner type. An error
+// logs and leaves the owner unnamed.
+func (h *GovernanceHandler) applyOwners(ctx context.Context, vks []*configstoreTables.TableVirtualKey) {
+	if len(vks) == 0 {
 		return
 	}
-	seen := make(map[string]struct{})
-	buIDs := make([]string, 0)
+	keys := make([]configstoreTables.TableVirtualKey, 0, len(vks))
 	for _, vk := range vks {
-		if vk == nil || vk.BusinessUnitID == nil || *vk.BusinessUnitID == "" {
-			continue
-		}
-		if _, ok := seen[*vk.BusinessUnitID]; !ok {
-			seen[*vk.BusinessUnitID] = struct{}{}
-			buIDs = append(buIDs, *vk.BusinessUnitID)
+		if vk != nil {
+			keys = append(keys, *vk)
 		}
 	}
-	if len(buIDs) == 0 {
+	if err := h.configStore.AttachVirtualKeyOwners(ctx, keys); err != nil {
+		logger.Error("failed to name the owners of %d virtual keys: %v", len(vks), err)
 		return
 	}
-	units, err := h.virtualKeyBusinessUnitResolver(ctx, buIDs)
-	if err != nil {
-		logger.Error("failed to resolve business units for %d virtual keys: %v", len(vks), err)
-		return
-	}
+	i := 0
 	for _, vk := range vks {
-		if vk != nil && vk.BusinessUnitID != nil {
-			vk.BusinessUnit = units[*vk.BusinessUnitID]
+		if vk != nil {
+			vk.Owner = keys[i].Owner
+			i++
 		}
 	}
 }
@@ -1936,68 +1798,6 @@ func collectProviderConfigDeleteIDs(
 		rateLimitIDs = append(rateLimitIDs, *config.RateLimitID)
 	}
 	return budgetIDs, rateLimitIDs
-}
-
-// CreateTeamRequest represents the request body for creating a team
-type CreateTeamRequest struct {
-	Name            string                  `json:"name" validate:"required"`
-	CustomerID      *string                 `json:"customer_id,omitempty"`      // Team can belong to a customer
-	Budgets         []CreateBudgetRequest   `json:"budgets,omitempty"`          // Multi-budget: each must have a unique reset_duration
-	RateLimit       *CreateRateLimitRequest `json:"rate_limit,omitempty"`       // Team can have its own rate limit
-	CalendarAligned bool                    `json:"calendar_aligned,omitempty"` // Team-wide: snap all team budgets and rate-limit resets to calendar boundaries
-	// DisableContentLogging is the team's own content-logging decision. Omit to inherit; true forces
-	// content off for the team's traffic, false forces it on. It outranks every virtual key and
-	// provider key the team's traffic comes in with.
-	DisableContentLogging *bool `json:"disable_content_logging,omitempty"`
-}
-
-// UpdateTeamRequest represents the request body for updating a team
-type UpdateTeamRequest struct {
-	Name            *string                 `json:"name,omitempty"`
-	CustomerID      *string                 `json:"customer_id,omitempty"`
-	Budgets         []CreateBudgetRequest   `json:"budgets,omitempty"` // Multi-budget: replaces all team budgets
-	RateLimit       *UpdateRateLimitRequest `json:"rate_limit,omitempty"`
-	CalendarAligned *bool                   `json:"calendar_aligned,omitempty"` // Team-wide setting; nil means "leave unchanged"
-	// ResetBudgetUsage zeroes current usage on the reconciled budgets when true.
-	// The reset boundary is left alone; only accumulated spend is cleared.
-	ResetBudgetUsage *bool `json:"reset_budget_usage,omitempty"`
-	// DisableContentLogging is tri-state on the wire: omitted leaves the current decision, null
-	// clears it back to inheriting, true/false set it.
-	DisableContentLogging schemas.OptionalJSON[bool] `json:"disable_content_logging,omitempty"`
-}
-
-// applyTeamContentLoggingUpdate applies the tri-state disable_content_logging field of a team
-// update: omitted leaves the team's decision as it is, null clears it back to inheriting, true or
-// false set it.
-func applyTeamContentLoggingUpdate(team *configstoreTables.TableTeam, req *UpdateTeamRequest) {
-	if !req.DisableContentLogging.Set {
-		return
-	}
-	if req.DisableContentLogging.Null {
-		team.DisableContentLogging = nil
-		return
-	}
-	team.DisableContentLogging = new(req.DisableContentLogging.Value)
-}
-
-// CreateCustomerRequest represents the request body for creating a customer
-type CreateCustomerRequest struct {
-	Name            string                  `json:"name" validate:"required"`
-	Budgets         []CreateBudgetRequest   `json:"budgets,omitempty"` // Multi-budget: each must have a unique reset_duration
-	Budget          *CreateBudgetRequest    `json:"budget,omitempty"`  // Deprecated: use budgets
-	RateLimit       *CreateRateLimitRequest `json:"rate_limit,omitempty"`
-	CalendarAligned bool                    `json:"calendar_aligned,omitempty"`
-}
-
-// UpdateCustomerRequest represents the request body for updating a customer
-type UpdateCustomerRequest struct {
-	Name            *string                 `json:"name,omitempty"`
-	Budgets         *[]CreateBudgetRequest  `json:"budgets,omitempty"` // nil=no change, []=remove all
-	Budget          *UpdateBudgetRequest    `json:"budget,omitempty"`  // Deprecated: use budgets
-	RateLimit       *UpdateRateLimitRequest `json:"rate_limit,omitempty"`
-	CalendarAligned *bool                   `json:"calendar_aligned,omitempty"`
-	// ResetBudgetUsage zeroes current usage on the reconciled budgets when true.
-	ResetBudgetUsage *bool `json:"reset_budget_usage,omitempty"`
 }
 
 // CreateModelConfigRequest represents the request body for creating a model config
@@ -2050,16 +1850,11 @@ func (h *GovernanceHandler) RegisterRoutesWithOverrides(r *router.Router, overri
 	r.DELETE("/api/governance/virtual-keys/{vk_id}/budgets/{budget_id}/override", lib.ChainMiddlewares(h.deleteVirtualKeyBudgetOverride, middlewares...))
 	r.DELETE("/api/governance/virtual-keys/{vk_id}", lib.ChainMiddlewares(h.deleteVirtualKey, middlewares...))
 
-	// Team CRUD operations. Enterprise replaces this family with a superset
-	// registrar so the router sees exactly one handler per method/path.
-	h.registerTeamRoutes(r, overrides.Teams, middlewares...)
-
-	// Customer CRUD operations
-	r.GET("/api/governance/customers", lib.ChainMiddlewares(h.getCustomers, middlewares...))
-	r.POST("/api/governance/customers", lib.ChainMiddlewares(h.createCustomer, middlewares...))
-	r.GET("/api/governance/customers/{customer_id}", lib.ChainMiddlewares(h.getCustomer, middlewares...))
-	r.PUT("/api/governance/customers/{customer_id}", lib.ChainMiddlewares(h.updateCustomer, middlewares...))
-	r.DELETE("/api/governance/customers/{customer_id}", lib.ChainMiddlewares(h.deleteCustomer, middlewares...))
+	// Organization records of every entity type, and an edition's own routes beside them.
+	h.registerEntityRoutes(r, middlewares...)
+	if overrides.Extensions != nil {
+		overrides.Extensions(r, middlewares...)
+	}
 
 	// Budget and Rate Limit GET operations
 	r.GET("/api/governance/budgets", lib.ChainMiddlewares(h.getBudgets, middlewares...))
@@ -2089,46 +1884,6 @@ func (h *GovernanceHandler) RegisterRoutesWithOverrides(r *router.Router, overri
 	// Registered without admin middlewares; only common middlewares (telemetry) are applied. It
 	// reads the key's quota from the config store, so it is refused without one.
 	r.GET("/api/governance/virtual-keys/quota", lib.ChainMiddlewares(h.getVirtualKeyQuota, RequireConfigStoreMiddleware(h.configStore)))
-}
-
-// registerTeamRoutes registers Team CRUD with optional edition-specific handlers.
-func (h *GovernanceHandler) registerTeamRoutes(r *router.Router, overrides *GovernanceTeamRouteOverrides, middlewares ...schemas.BifrostHTTPMiddleware) {
-	listHandler := h.getTeams
-	getHandler := h.getTeam
-	createHandler := h.createTeam
-	updateHandler := h.updateTeam
-	deleteHandler := h.deleteTeam
-	if overrides != nil {
-		if overrides.List != nil {
-			listHandler = overrides.List
-		}
-		if overrides.Get != nil {
-			getHandler = overrides.Get
-		}
-		if overrides.Create != nil {
-			createHandler = overrides.Create
-		}
-		if overrides.Update != nil {
-			updateHandler = overrides.Update
-		}
-		if overrides.Delete != nil {
-			deleteHandler = overrides.Delete
-		}
-	}
-
-	h.registerEntityRoutes(r, EntityKindHandlers{
-		IDParam: "team_id", List: listHandler, Get: getHandler,
-		Create: createHandler, Update: updateHandler, Delete: deleteHandler,
-	}, middlewares...)
-
-	r.GET("/api/governance/teams", lib.ChainMiddlewares(listHandler, middlewares...))
-	r.POST("/api/governance/teams", lib.ChainMiddlewares(createHandler, middlewares...))
-	r.GET("/api/governance/teams/{team_id}", lib.ChainMiddlewares(getHandler, middlewares...))
-	r.PUT("/api/governance/teams/{team_id}", lib.ChainMiddlewares(updateHandler, middlewares...))
-	r.DELETE("/api/governance/teams/{team_id}", lib.ChainMiddlewares(deleteHandler, middlewares...))
-	if overrides != nil && overrides.Extensions != nil {
-		overrides.Extensions(r, middlewares...)
-	}
 }
 
 // Virtual Key CRUD Operations
@@ -2186,7 +1941,7 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		// cache: the cache holds no assignments, and emitting an unresolved
 		// assigned_user would read as "assigned to nobody" rather than "unknown".
 		h.applyAssignees(ctx, hydratedVKs)
-		h.applyBusinessUnits(ctx, hydratedVKs)
+		// Owners are already named: the store's snapshot names each key's owner record from memory.
 		if redactValuesRequested(ctx) {
 			maskVirtualKeyValues(hydratedVKs)
 		}
@@ -2206,6 +1961,8 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 	customerID := string(ctx.QueryArgs().Peek("customer_id"))
 	teamID := string(ctx.QueryArgs().Peek("team_id"))
 	businessUnitID := string(ctx.QueryArgs().Peek("business_unit_id"))
+	ownerType := string(ctx.QueryArgs().Peek("owner_type"))
+	ownerID := string(ctx.QueryArgs().Peek("owner_id"))
 	userID := string(ctx.QueryArgs().Peek("user_id"))
 	sortBy := string(ctx.QueryArgs().Peek("sort_by"))
 	order := string(ctx.QueryArgs().Peek("order"))
@@ -2219,13 +1976,11 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if limitStr != "" || offsetStr != "" || search != "" || customerID != "" || teamID != "" || businessUnitID != "" || userID != "" || sortBy != "" || isExport || excludeAccessProfileManagedVirtual || excludeAssignedVirtualKeys || forUserAssignment || len(metadataFilters) > 0 {
+	if limitStr != "" || offsetStr != "" || search != "" || customerID != "" || teamID != "" || businessUnitID != "" || ownerID != "" || userID != "" || sortBy != "" || isExport || excludeAccessProfileManagedVirtual || excludeAssignedVirtualKeys || forUserAssignment || len(metadataFilters) > 0 {
 		// Paginated/filtered path
 		params := configstore.VirtualKeyQueryParams{
 			Search:                             search,
-			CustomerID:                         customerID,
-			TeamID:                             teamID,
-			BusinessUnitID:                     businessUnitID,
+			Owners:                             virtualKeyOwnerFilters(customerID, teamID, businessUnitID, ownerType, ownerID),
 			UserID:                             userID,
 			SortBy:                             sortBy,
 			Order:                              order,
@@ -2287,7 +2042,7 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 			h.applyExternalBudgets(ctx, &virtualKeys[i])
 		}
 		h.applyAssignees(ctx, virtualKeyPtrs(virtualKeys))
-		h.applyBusinessUnits(ctx, virtualKeyPtrs(virtualKeys))
+		h.applyOwners(ctx, virtualKeyPtrs(virtualKeys))
 		if redactValuesRequested(ctx) {
 			maskVirtualKeyValues(virtualKeyPtrs(virtualKeys))
 		}
@@ -2317,7 +2072,7 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		h.applyExternalBudgets(ctx, &virtualKeys[i])
 	}
 	h.applyAssignees(ctx, virtualKeyPtrs(virtualKeys))
-	h.applyBusinessUnits(ctx, virtualKeyPtrs(virtualKeys))
+	h.applyOwners(ctx, virtualKeyPtrs(virtualKeys))
 	if redactValuesRequested(ctx) {
 		maskVirtualKeyValues(virtualKeyPtrs(virtualKeys))
 	}
@@ -2452,33 +2207,17 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Virtual key name is required")
 		return
 	}
-	// A blank owner id is no owner, and is normalized away before it can be counted as one - an
-	// update says the same thing by treating "" as a clear. Without this, a create body carrying
-	// "team_id": "" would either store an owner nothing resolves, or be refused for naming two.
-	req.TeamID = configstoreTables.NormalizeVirtualKeyOwnerID(req.TeamID)
-	req.CustomerID = configstoreTables.NormalizeVirtualKeyOwnerID(req.CustomerID)
-	req.BusinessUnitID = configstoreTables.NormalizeVirtualKeyOwnerID(req.BusinessUnitID)
-	// A key belongs to at most one of a team, a customer or a business unit.
-	if virtualKeyOwnerCount(req.TeamID, req.CustomerID, req.BusinessUnitID) > 1 {
-		SendError(ctx, 400, errVirtualKeyDualAssociation.Error())
-		return
-	}
-	var customOwner *VirtualKeyOwnerRef
+	// The owner must be a record that exists; a user is assigned through the user routes.
+	var owner *VirtualKeyOwnerRef
 	if req.Owner != nil {
-		if virtualKeyOwnerCount(req.TeamID, req.CustomerID, req.BusinessUnitID) > 0 {
-			SendError(ctx, 400, errVirtualKeyDualAssociation.Error())
-			return
-		}
 		var err error
-		if customOwner, err = ownerRefToColumns(req.Owner, &req.TeamID, &req.CustomerID, &req.BusinessUnitID); err != nil {
+		if owner, err = normalizeOwnerRef(req.Owner); err != nil {
 			SendError(ctx, 400, err.Error())
 			return
 		}
-		if customOwner != nil {
-			if _, err := h.configStore.GetEntity(ctx, customOwner.Type, customOwner.ID); err != nil {
-				SendError(ctx, 400, "owner record not found")
-				return
-			}
+		if _, err := h.configStore.GetEntity(ctx, owner.Type, owner.ID); err != nil {
+			SendError(ctx, 400, "owner record not found")
+			return
 		}
 	}
 	// Validate budgets if provided
@@ -2546,11 +2285,8 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 			Name:              req.Name,
 			Value:             *schemas.NewSecretVar(governance.GenerateVirtualKey()),
 			Description:       req.Description,
-			TeamID:            req.TeamID,
-			CustomerID:        req.CustomerID,
-			BusinessUnitID:    req.BusinessUnitID,
-			OwnerType:         ownerTypeOf(customOwner),
-			OwnerID:           ownerIDOf(customOwner),
+			OwnerType:         ownerTypeOf(owner),
+			OwnerID:           ownerIDOf(owner),
 			IsActive:          isActive,
 			CalendarAligned:   req.CalendarAligned,
 			AllowAllProviders: req.AllowAllProviders,
@@ -2773,7 +2509,7 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 		applyVKGovernanceFromModelConfigs(&clone, buildVKModelConfigIndex(data.ModelConfigs), buildVKModelBudgetsIndex(data.ModelConfigs))
 		h.applyExternalBudgets(ctx, &clone)
 		h.applyAssignees(ctx, []*configstoreTables.TableVirtualKey{&clone})
-		h.applyBusinessUnits(ctx, []*configstoreTables.TableVirtualKey{&clone})
+		h.applyOwners(ctx, []*configstoreTables.TableVirtualKey{&clone})
 		if redactValuesRequested(ctx) {
 			maskVirtualKeyValues([]*configstoreTables.TableVirtualKey{&clone})
 		}
@@ -2797,7 +2533,7 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 	// untracked rows so the admin detail panel matches the self-service quota view.
 	h.applyExternalBudgets(ctx, vk)
 	h.applyAssignees(ctx, []*configstoreTables.TableVirtualKey{vk})
-	h.applyBusinessUnits(ctx, []*configstoreTables.TableVirtualKey{vk})
+	h.applyOwners(ctx, []*configstoreTables.TableVirtualKey{vk})
 
 	// The Virtual MCPs this key is assigned to, so the detail view can show and edit them.
 	vmcpIDs, err := h.configStore.GetVirtualMCPIDsForVirtualKey(ctx, vkID)
@@ -2943,12 +2679,6 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Invalid JSON")
 		return
 	}
-	// A key belongs to at most one of a team, a customer or a business unit. Checked before anything
-	// is read or written; applyVirtualKeyOwnershipUpdate enforces the same rule where it applies it.
-	if namedVirtualKeyOwners(&req) > 1 {
-		SendError(ctx, 400, errVirtualKeyDualAssociation.Error())
-		return
-	}
 	if req.Metadata != nil {
 		if err := configstoreTables.ValidateVirtualKeyMetadata(*req.Metadata); err != nil {
 			SendError(ctx, 400, err.Error())
@@ -3039,12 +2769,12 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 			vk.Metadata = *req.Metadata
 		}
 		if err := applyVirtualKeyOwnershipUpdate(vk, &req); err != nil {
-			if errors.Is(err, errVirtualKeyDualAssociation) || errors.Is(err, errInvalidVirtualKeyOwner) {
+			if errors.Is(err, errInvalidVirtualKeyOwner) {
 				return &badRequestError{err: err}
 			}
 			return err
 		}
-		if req.Owner.Set && !req.Owner.Null && !isColumnOwner(req.Owner.Value.Type) {
+		if req.Owner.Set && !req.Owner.Null {
 			if _, err := h.configStore.GetEntity(ctx, req.Owner.Value.Type, req.Owner.Value.ID, tx); err != nil {
 				return &badRequestError{err: errors.New("owner record not found")}
 			}
@@ -3707,880 +3437,7 @@ func (h *GovernanceHandler) deleteVirtualKey(ctx *fasthttp.RequestCtx) {
 
 // Team CRUD Operations
 
-// getTeams handles GET /api/governance/teams - Get all teams
-func (h *GovernanceHandler) getTeams(ctx *fasthttp.RequestCtx) {
-	customerID := string(ctx.QueryArgs().Peek("customer_id"))
-
-	// Check for pagination parameters
-	limitStr := string(ctx.QueryArgs().Peek("limit"))
-	offsetStr := string(ctx.QueryArgs().Peek("offset"))
-	search := string(ctx.QueryArgs().Peek("search"))
-	sortBy, desc, ok := ListSortParams(ctx, "order", teamSortValues...)
-	if !ok {
-		return
-	}
-
-	if limitStr != "" || offsetStr != "" || search != "" || sortBy != "" {
-		limit, _ := strconv.Atoi(limitStr)
-		offset, _ := strconv.Atoi(offsetStr)
-		limit, offset = ClampPaginationParams(limit, offset)
-		fetch := func(offset, limit int) ([]configstoreTables.TableTeam, int64, error) {
-			return h.configStore.GetTeamsPaginated(ctx, configstore.TeamsQueryParams{
-				Limit:      limit,
-				Offset:     offset,
-				Search:     search,
-				CustomerID: customerID,
-			})
-		}
-		var teams []configstoreTables.TableTeam
-		var totalCount int64
-		var err error
-		if sortBy == "" {
-			teams, totalCount, err = fetch(offset, limit)
-		} else if teams, totalCount, err = LoadAllPages(fetch); err == nil {
-			h.sortTeams(ctx, teams, sortBy, desc)
-			teams = PageOf(teams, offset, limit)
-		}
-		if err != nil {
-			logger.Error("failed to retrieve teams: %v", err)
-			SendError(ctx, 500, fmt.Sprintf("Failed to retrieve teams: %v", err))
-			return
-		}
-		SendJSON(ctx, map[string]interface{}{
-			"teams":       teams,
-			"count":       len(teams),
-			"total_count": totalCount,
-			"limit":       limit,
-			"offset":      offset,
-		})
-		return
-	}
-
-	// Non-paginated path: return all teams
-	teams, err := h.configStore.GetTeams(ctx, customerID)
-	if err != nil {
-		logger.Error("failed to retrieve teams: %v", err)
-		SendError(ctx, 500, fmt.Sprintf("Failed to retrieve teams: %v", err))
-		return
-	}
-	SendJSON(ctx, map[string]interface{}{
-		"teams":       teams,
-		"count":       len(teams),
-		"total_count": len(teams),
-		"limit":       len(teams),
-		"offset":      0,
-	})
-}
-
-// createTeam handles POST /api/governance/teams - Create a new team
-func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
-	var req CreateTeamRequest
-	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
-		SendError(ctx, 400, "Invalid JSON")
-		return
-	}
-	// Validate required fields
-	if req.Name == "" {
-		SendError(ctx, 400, "Team name is required")
-		return
-	}
-	// Validate rate limit if provided
-	if req.RateLimit != nil {
-		rateLimit := configstoreTables.TableRateLimit{
-			TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-			TokenResetDuration:   req.RateLimit.TokenResetDuration,
-			RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-			RequestResetDuration: req.RateLimit.RequestResetDuration,
-		}
-		if err := validateRateLimit(&rateLimit); err != nil {
-			SendError(ctx, 400, fmt.Sprintf("Invalid rate limit: %s", err.Error()))
-			return
-		}
-	}
-	// Creating team in database
-	var team configstoreTables.TableTeam
-	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		team = configstoreTables.TableTeam{
-			ID:              uuid.NewString(),
-			Name:            req.Name,
-			CustomerID:      req.CustomerID,
-			CalendarAligned: req.CalendarAligned,
-			// Stored as given: nil is inherit, so no defaulting here.
-			DisableContentLogging: req.DisableContentLogging,
-		}
-		if req.RateLimit != nil {
-			rateLimit := configstoreTables.TableRateLimit{
-				ID:                      uuid.NewString(),
-				TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
-				TokenResetDuration:      req.RateLimit.TokenResetDuration,
-				RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
-				RequestResetDuration:    req.RateLimit.RequestResetDuration,
-				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
-				TokenLastReset:          time.Now(),
-				RequestLastReset:        time.Now(),
-			}
-			if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
-				return err
-			}
-			team.RateLimitID = &rateLimit.ID
-		}
-		// Team row must exist before child budgets (FK on governance_budgets.team_id)
-		if err := h.configStore.CreateTeam(ctx, &team, tx); err != nil {
-			return err
-		}
-		// Create owned multi-budgets; enforce unique reset_duration per team
-		seenDurations := make(map[string]bool)
-		for _, b := range req.Budgets {
-			if b.MaxLimit < 0 {
-				return &badRequestError{err: fmt.Errorf("budget max_limit cannot be negative: %.2f", b.MaxLimit)}
-			}
-			if d, err := configstoreTables.ParseDuration(b.ResetDuration); err != nil || d <= 0 {
-				return &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration): %s", b.ResetDuration)}
-			}
-			if seenDurations[b.ResetDuration] {
-				return &badRequestError{err: fmt.Errorf("duplicate reset_duration in budgets: %s", b.ResetDuration)}
-			}
-			seenDurations[b.ResetDuration] = true
-			budget := newBudgetFromRequest(b, team.CalendarAligned)
-			budget.TeamID = &team.ID
-			if err := validateBudget(&budget); err != nil {
-				return err
-			}
-			if err := h.configStore.CreateBudget(ctx, &budget, tx); err != nil {
-				return err
-			}
-			team.Budgets = append(team.Budgets, budget)
-		}
-		return nil
-	}); err != nil {
-		var badReqErr *badRequestError
-		if errors.As(err, &badReqErr) {
-			SendError(ctx, 400, err.Error())
-			return
-		}
-		if errors.Is(err, configstore.ErrAlreadyExists) {
-			SendError(ctx, 409, "A team with this name already exists")
-			return
-		}
-		logger.Error("failed to create team: %v", err)
-		SendError(ctx, 500, "failed to create team")
-		return
-	}
-	// Reloading team from in-memory store
-	rec := lib.RecordAuditChange(ctx, "team.created", "team", team.ID, team.Name, nil, auditTeam(&team))
-	preloadedTeam, err := h.manager.ReloadTeam(ctx, team.ID)
-	if err != nil {
-		// The committed row lacks the rate limit and budgets saved beside it; record them when the database answers.
-		if saved, readErr := h.configStore.GetTeam(ctx, team.ID); readErr == nil && saved != nil {
-			rec.SetAfter(auditTeam(saved))
-		}
-		logger.Error("failed to reload team after create: %v", err)
-		SendReloadFailure(ctx, "Team created")
-		return
-	}
-	if preloadedTeam != nil {
-		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedTeam.Budgets}, []*configstoreTables.TableRateLimit{preloadedTeam.RateLimit})
-	}
-	rec.SetAfter(auditTeam(preloadedTeam))
-	SendJSON(ctx, map[string]interface{}{
-		"message": "Team created successfully",
-		"team":    preloadedTeam,
-	})
-}
-
-// getTeam handles GET /api/governance/teams/{team_id} - Get a specific team
-func (h *GovernanceHandler) getTeam(ctx *fasthttp.RequestCtx) {
-	// The router matches on the raw (percent-encoded) path, so SCIM/IdP-synced team
-	// IDs containing spaces or other URL-sensitive characters arrive still encoded.
-	teamID, err := url.PathUnescape(ctx.UserValue("team_id").(string))
-	if err != nil {
-		SendError(ctx, 400, "Invalid team ID encoding")
-		return
-	}
-	team, err := h.configStore.GetTeam(ctx, teamID)
-	if err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			SendError(ctx, 404, "Team not found")
-			return
-		}
-		SendError(ctx, 500, "Failed to retrieve team")
-		return
-	}
-	SendJSON(ctx, map[string]interface{}{
-		"team": team,
-	})
-}
-
-// updateTeam handles PUT /api/governance/teams/{team_id} - Update a team
-func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
-	// The router matches on the raw (percent-encoded) path, so SCIM/IdP-synced team
-	// IDs containing spaces or other URL-sensitive characters arrive still encoded.
-	teamID, err := url.PathUnescape(ctx.UserValue("team_id").(string))
-	if err != nil {
-		SendError(ctx, 400, "Invalid team ID encoding")
-		return
-	}
-
-	var req UpdateTeamRequest
-	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
-		SendError(ctx, 400, "Invalid JSON")
-		return
-	}
-	// The operator's explicit "reset usage" choice. Carried into budget
-	// reconciliation and collected there, so the in-memory store can be cleared
-	// once the transaction commits.
-	usageReset := &budgetUsageReset{requested: req.ResetBudgetUsage != nil && *req.ResetBudgetUsage}
-	// A team governed another way - by an access profile attached to it, in the enterprise build -
-	// cannot also carry budgets and a rate limit of its own: they would be a second cap on the same
-	// keys, and one that is invisible in the profile's editor. Every other field here, and every edit
-	// to a team that holds no profile, is untouched.
-	if teamUpdateSetsOwnLimits(&req) {
-		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, governance.LegacyLimitHolderTeam, teamID)
-		if err != nil {
-			// Fail closed: without knowing whether something else governs this team, accepting a budget
-			// could put a second cap on its keys.
-			logger.Error("failed to check whether team %s is governed: %v", teamID, err)
-			SendError(ctx, 503, "unable to verify whether an access profile governs this team, please retry")
-			return
-		}
-		if governedBy != "" {
-			SendError(ctx, 409, "this team is governed by access profile \""+governedBy+"\", so it cannot have budgets or a rate limit of its own - edit the access profile instead")
-			return
-		}
-	}
-	// Whether this request switches alignment on. Captured before the update so the
-	// open windows can be adopted onto the calendar grid afterwards instead of
-	// being reset out from under the operator; see adoptCalendarAlignment.
-	alignmentSwitchedOn := false
-	// Fetching team from database
-	team, err := h.configStore.GetTeam(ctx, teamID)
-	if err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			SendError(ctx, 404, "Team not found")
-			return
-		}
-		SendError(ctx, 500, "Failed to retrieve team")
-		return
-	}
-	before := auditTeam(team)
-	// Updating team in database
-	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		// Track rate-limit ID to delete after updating the team (to avoid FK constraint)
-		var rateLimitIDToDelete string
-
-		// Update fields if provided
-		if req.Name != nil {
-			team.Name = *req.Name
-		}
-		if req.CustomerID != nil {
-			if *req.CustomerID == "" {
-				team.CustomerID = nil
-			} else {
-				team.CustomerID = req.CustomerID
-			}
-		}
-		// Resolve team-level calendar alignment for this update:
-		//   - explicit team-level field wins (req.CalendarAligned != nil)
-		//   - else leave existing team.CalendarAligned untouched
-		if req.CalendarAligned != nil {
-			alignmentSwitchedOn = !team.CalendarAligned && *req.CalendarAligned
-			team.CalendarAligned = *req.CalendarAligned
-		}
-		applyTeamContentLoggingUpdate(team, &req)
-		// Snap-to-calendar-period happens after budget/rate-limit reconciliation
-		// below, so combined `calendar_aligned + budgets/rate_limit` updates see
-		// the final persisted state.
-
-		// Multi-budget reconciliation: prefer stable IDs and fall back to
-		// reset_duration for clients that do not send them. Preserve usage on
-		// update, create new budgets, and delete unmatched existing budgets.
-		if req.Budgets != nil {
-			// The shared reconciler a customer's budgets go through: matching by id then window, usage
-			// kept on a matched row (or zeroed when the operator asked for a reset), and removed rows
-			// deleted. A new window starts at zero, as a team's always has, rather than inheriting the
-			// shorter window's spend the way a customer's does.
-			teamID := team.ID
-			reconciled, err := ReconcileOwnedBudgets(ctx, h.configStore, tx, team.Budgets, req.Budgets, team.CalendarAligned, func(b *configstoreTables.TableBudget) {
-				b.TeamID = &teamID
-			}, usageReset, NewBudgetStartsAtZero)
-			if err != nil {
-				return err
-			}
-			team.Budgets = reconciled
-		}
-		// Handle rate limit updates
-		if req.RateLimit != nil {
-			// Check if rate limit values are empty - means remove rate limit (reset durations don't matter)
-			rateLimitIsEmpty := req.RateLimit.TokenMaxLimit == nil && req.RateLimit.RequestMaxLimit == nil
-			if rateLimitIsEmpty {
-				// Mark rate limit for deletion after FK is removed
-				if team.RateLimitID != nil {
-					rateLimitIDToDelete = *team.RateLimitID
-					team.RateLimitID = nil
-					team.RateLimit = nil
-				}
-			} else if team.RateLimitID != nil {
-				// Update existing rate limit
-				rateLimit := configstoreTables.TableRateLimit{}
-				if err := tx.First(&rateLimit, "id = ?", *team.RateLimitID).Error; err != nil {
-					return err
-				}
-				applyRateLimitUpdate(&rateLimit, req.RateLimit)
-				if err := validateRateLimit(&rateLimit); err != nil {
-					return err
-				}
-				if err := h.configStore.UpdateRateLimit(ctx, &rateLimit, tx); err != nil {
-					return err
-				}
-				team.RateLimit = &rateLimit
-			} else {
-				// Create new rate limit
-				rateLimit := configstoreTables.TableRateLimit{
-					ID:                      uuid.NewString(),
-					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:      req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
-					RequestResetDuration:    req.RateLimit.RequestResetDuration,
-					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
-					TokenLastReset:          time.Now(),
-					RequestLastReset:        time.Now(),
-				}
-				if err := validateRateLimit(&rateLimit); err != nil {
-					return err
-				}
-				if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
-					return err
-				}
-				team.RateLimitID = &rateLimit.ID
-				team.RateLimit = &rateLimit
-			}
-		}
-
-		if err := h.configStore.UpdateTeam(ctx, team, tx); err != nil {
-			return err
-		}
-
-		// Now that FK references are removed, delete the orphaned rate limit.
-		// Budgets are reconciled above (deletion of unmatched rows happens inside
-		// the reconciliation loop), so nothing to clean up here.
-		if rateLimitIDToDelete != "" {
-			if err := tx.Delete(&configstoreTables.TableRateLimit{}, "id = ?", rateLimitIDToDelete).Error; err != nil {
-				return err
-			}
-		}
-
-		return nil
-	}); err != nil {
-		var badReqErr *badRequestError
-		if errors.As(err, &badReqErr) {
-			SendError(ctx, 400, err.Error())
-			return
-		}
-		logger.Error("failed to update team: %v", err)
-		SendError(ctx, 500, "Failed to update team")
-		return
-	}
-	// Reloading team from in-memory store.
-	//
-	// A failure here cannot be swallowed on this path: the usage reset below is
-	// ordered after the reload and depends on it having happened, so continuing
-	// would clear usage against stale in-memory config while the database already
-	// holds the new one, and still answer 200 with the pre-update team.
-	rec := lib.RecordAuditChange(ctx, "team.updated", "team", team.ID, team.Name, before, auditTeam(team))
-	preloadedTeam, err := h.manager.ReloadTeam(ctx, team.ID)
-	if err != nil {
-		logger.Error("failed to reload team: %v", err)
-		SendReloadFailure(ctx, "Team updated")
-		return
-	}
-	// Clear usage in the store that enforces spend. This runs after the reload,
-	// which deliberately carries each budget's cached usage forward and would
-	// otherwise undo the reset. Enterprise propagates it to cluster peers.
-	if len(usageReset.budgetIDs) > 0 {
-		if err := h.manager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerTeam, ID: team.ID}, usageReset.budgetIDs); err != nil {
-			logger.Error("failed to reset in-memory budget usage for Team: %v", err)
-			SendReloadFailure(ctx, "Team updated")
-			return
-		}
-	}
-	// Reload is allowed to return no entity; fall back to the row already held.
-	adoptBudgets, adoptRateLimitID := team.Budgets, team.RateLimitID
-	if preloadedTeam != nil {
-		adoptBudgets, adoptRateLimitID = preloadedTeam.Budgets, preloadedTeam.RateLimitID
-	}
-	if err := h.adoptCalendarAlignment(ctx, alignmentSwitchedOn,
-		BudgetUsageResetOwner{Kind: BudgetOwnerTeam, ID: team.ID}, adoptBudgets, adoptRateLimitID); err != nil {
-		logger.Error("failed to adopt calendar alignment for Team: %v", err)
-		SendReloadFailure(ctx, "Team updated")
-		return
-	}
-	// After the reload and its follow-ups, so the response shows the usage they left.
-	if preloadedTeam != nil {
-		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedTeam.Budgets}, []*configstoreTables.TableRateLimit{preloadedTeam.RateLimit})
-	}
-	after := auditTeam(preloadedTeam)
-	if after == nil {
-		after = auditTeam(team)
-	}
-	rec.SetAfter(after)
-	SendJSON(ctx, map[string]interface{}{
-		"message": "Team updated successfully",
-		"team":    preloadedTeam,
-	})
-}
-
-// deleteTeam handles DELETE /api/governance/teams/{team_id} - Delete a team
-func (h *GovernanceHandler) deleteTeam(ctx *fasthttp.RequestCtx) {
-	// The router matches on the raw (percent-encoded) path, so SCIM/IdP-synced team
-	// IDs containing spaces or other URL-sensitive characters arrive still encoded.
-	teamID, err := url.PathUnescape(ctx.UserValue("team_id").(string))
-	if err != nil {
-		SendError(ctx, 400, "Invalid team ID encoding")
-		return
-	}
-	team, err := h.configStore.GetTeam(ctx, teamID)
-	if err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			SendError(ctx, 404, "Team not found")
-			return
-		}
-		SendError(ctx, 500, "Failed to retrieve team")
-		return
-	}
-	if err := h.configStore.DeleteTeam(ctx, teamID); err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			SendError(ctx, 404, "Team not found")
-			return
-		}
-		SendError(ctx, 500, "Failed to delete team")
-		return
-	}
-	lib.RecordAuditChange(ctx, "team.deleted", "team", team.ID, team.Name, auditTeam(team), nil)
-	// The row goes first: the keys the delete cleared the team from are re-read, and no longer name it.
-	if err := h.manager.RemoveTeam(ctx, team.ID); err != nil {
-		logger.Error("failed to remove team %s from memory after its delete: %v", team.ID, err)
-		SendReloadFailure(ctx, "Team deleted")
-		return
-	}
-	SendJSON(ctx, map[string]interface{}{
-		"message": "Team deleted successfully",
-	})
-}
-
 // Customer CRUD Operations
-
-// getCustomers handles GET /api/governance/customers - Get all customers
-func (h *GovernanceHandler) getCustomers(ctx *fasthttp.RequestCtx) {
-	limitStr := string(ctx.QueryArgs().Peek("limit"))
-	offsetStr := string(ctx.QueryArgs().Peek("offset"))
-	search := string(ctx.QueryArgs().Peek("search"))
-	sortBy, desc, ok := ListSortParams(ctx, "order", customerSortValues...)
-	if !ok {
-		return
-	}
-
-	if limitStr != "" || offsetStr != "" || search != "" || sortBy != "" {
-		limit, _ := strconv.Atoi(limitStr)
-		offset, _ := strconv.Atoi(offsetStr)
-		limit, offset = ClampPaginationParams(limit, offset)
-		fetch := func(offset, limit int) ([]configstoreTables.TableCustomer, int64, error) {
-			return h.configStore.GetCustomersPaginated(ctx, configstore.CustomersQueryParams{
-				Limit:  limit,
-				Offset: offset,
-				Search: search,
-			})
-		}
-		var customers []configstoreTables.TableCustomer
-		var totalCount int64
-		var err error
-		if sortBy == "" {
-			customers, totalCount, err = fetch(offset, limit)
-		} else if customers, totalCount, err = LoadAllPages(fetch); err == nil {
-			h.sortCustomers(ctx, customers, sortBy, desc)
-			customers = PageOf(customers, offset, limit)
-		}
-		if err != nil {
-			logger.Error("failed to retrieve customers: %v", err)
-			SendError(ctx, 500, "failed to retrieve customers")
-			return
-		}
-		SendJSON(ctx, map[string]interface{}{
-			"customers":   customers,
-			"count":       len(customers),
-			"total_count": totalCount,
-			"limit":       limit,
-			"offset":      offset,
-		})
-		return
-	}
-
-	customers, err := h.configStore.GetCustomers(ctx)
-	if err != nil {
-		logger.Error("failed to retrieve customers: %v", err)
-		SendError(ctx, 500, "failed to retrieve customers")
-		return
-	}
-	SendJSON(ctx, map[string]interface{}{
-		"customers":   customers,
-		"count":       len(customers),
-		"total_count": len(customers),
-		"limit":       len(customers),
-		"offset":      0,
-	})
-}
-
-// createCustomer handles POST /api/governance/customers - Create a new customer
-func (h *GovernanceHandler) createCustomer(ctx *fasthttp.RequestCtx) {
-	var req CreateCustomerRequest
-	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
-		SendError(ctx, 400, "Invalid JSON")
-		return
-	}
-	if len(req.Budgets) > 0 && req.Budget != nil {
-		SendError(ctx, 400, "only one of 'budget' or 'budgets' may be set")
-		return
-	}
-	// Validate required fields
-	if req.Name == "" {
-		SendError(ctx, 400, "Customer name is required")
-		return
-	}
-	// Validate rate limit if provided
-	if req.RateLimit != nil {
-		rateLimit := configstoreTables.TableRateLimit{
-			TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-			TokenResetDuration:   req.RateLimit.TokenResetDuration,
-			RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-			RequestResetDuration: req.RateLimit.RequestResetDuration,
-		}
-		if err := validateRateLimit(&rateLimit); err != nil {
-			SendError(ctx, 400, fmt.Sprintf("Invalid rate limit: %s", err.Error()))
-			return
-		}
-	}
-	// Coerce legacy singular budget into the multi-budget slice.
-	budgetRequests := req.Budgets
-	if len(budgetRequests) == 0 && req.Budget != nil {
-		budgetRequests = []CreateBudgetRequest{{
-			MaxLimit:      req.Budget.MaxLimit,
-			ResetDuration: req.Budget.ResetDuration,
-		}}
-	}
-	var customer configstoreTables.TableCustomer
-	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		customer = configstoreTables.TableCustomer{
-			ID:              uuid.NewString(),
-			Name:            req.Name,
-			CalendarAligned: req.CalendarAligned,
-		}
-		if err := h.configStore.CreateCustomer(ctx, &customer, tx); err != nil {
-			return err
-		}
-		if len(budgetRequests) > 0 {
-			if err := h.reconcileCustomerBudgets(ctx, tx, &customer, budgetRequests, nil); err != nil {
-				return err
-			}
-		}
-		if req.RateLimit != nil {
-			rateLimit := configstoreTables.TableRateLimit{
-				ID:                      uuid.NewString(),
-				TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
-				TokenResetDuration:      req.RateLimit.TokenResetDuration,
-				RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
-				RequestResetDuration:    req.RateLimit.RequestResetDuration,
-				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
-				TokenLastReset:          time.Now(),
-				RequestLastReset:        time.Now(),
-			}
-			if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
-				return err
-			}
-			customer.RateLimitID = &rateLimit.ID
-			if err := h.configStore.UpdateCustomer(ctx, &customer, tx); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		var badReqErr *badRequestError
-		if errors.As(err, &badReqErr) {
-			SendError(ctx, 400, err.Error())
-			return
-		}
-		if errors.Is(err, configstore.ErrAlreadyExists) {
-			SendError(ctx, 409, "A customer with this name already exists")
-			return
-		}
-		SendError(ctx, 500, "failed to create customer")
-		return
-	}
-	rec := lib.RecordAuditChange(ctx, "customer.created", "customer", customer.ID, customer.Name, nil, auditCustomer(&customer))
-	preloadedCustomer, err := h.manager.ReloadCustomer(ctx, customer.ID)
-	if err != nil {
-		// The committed row lacks the rate limit and budgets saved beside it; record them when the database answers.
-		if saved, readErr := h.configStore.GetCustomer(ctx, customer.ID); readErr == nil && saved != nil {
-			rec.SetAfter(auditCustomer(saved))
-		}
-		logger.Error("failed to reload customer after create: %v", err)
-		SendReloadFailure(ctx, "Customer created")
-		return
-	}
-	if preloadedCustomer != nil {
-		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedCustomer.Budgets}, []*configstoreTables.TableRateLimit{preloadedCustomer.RateLimit})
-	}
-	rec.SetAfter(auditCustomer(preloadedCustomer))
-	SendJSON(ctx, map[string]interface{}{
-		"message":  "Customer created successfully",
-		"customer": preloadedCustomer,
-	})
-}
-
-// getCustomer handles GET /api/governance/customers/{customer_id} - Get a specific customer
-func (h *GovernanceHandler) getCustomer(ctx *fasthttp.RequestCtx) {
-	customerID := ctx.UserValue("customer_id").(string)
-	customer, err := h.configStore.GetCustomer(ctx, customerID)
-	if err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			SendError(ctx, 404, "Customer not found")
-			return
-		}
-		SendError(ctx, 500, "Failed to retrieve customer")
-		return
-	}
-	SendJSON(ctx, map[string]interface{}{
-		"customer": customer,
-	})
-}
-
-// updateCustomer handles PUT /api/governance/customers/{customer_id} - Update a customer
-func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
-	customerID := ctx.UserValue("customer_id").(string)
-	var req UpdateCustomerRequest
-	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
-		SendError(ctx, 400, "Invalid JSON")
-		return
-	}
-	// The operator's explicit "reset usage" choice. Carried into budget
-	// reconciliation and collected there, so the in-memory store can be cleared
-	// once the transaction commits.
-	usageReset := &budgetUsageReset{requested: req.ResetBudgetUsage != nil && *req.ResetBudgetUsage}
-	// See adoptCalendarAlignment: captured before the update so open windows are
-	// re-anchored rather than reset when alignment is switched on.
-	alignmentSwitchedOn := false
-	if req.Budgets != nil && req.Budget != nil {
-		SendError(ctx, 400, "only one of 'budget' or 'budgets' may be set")
-		return
-	}
-	// A customer governed another way - by an access profile, in the enterprise build - cannot also
-	// carry budgets and a rate limit of its own: they would be a second cap on the same keys, and one
-	// that is invisible in the profile's editor. Editing a customer that holds no profile is
-	// untouched, and so is every field here but these two.
-	if customerUpdateSetsOwnLimits(&req) {
-		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, governance.LegacyLimitHolderCustomer, customerID)
-		if err != nil {
-			// Fail closed: without knowing whether something else governs this customer, accepting a
-			// budget could put a second cap on its keys.
-			logger.Error("failed to check whether customer %s is governed: %v", customerID, err)
-			SendError(ctx, 503, "unable to verify whether an access profile governs this customer, please retry")
-			return
-		}
-		if governedBy != "" {
-			SendError(ctx, 409, "this customer is governed by access profile \""+governedBy+"\", so it cannot have budgets or a rate limit of its own - edit the access profile instead")
-			return
-		}
-	}
-	// Fetching customer from database
-	customer, err := h.configStore.GetCustomer(ctx, customerID)
-	if err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			SendError(ctx, 404, "Customer not found")
-			return
-		}
-		SendError(ctx, 500, "Failed to retrieve customer")
-		return
-	}
-	before := auditCustomer(customer)
-	// Updating customer in database
-	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		var rateLimitIDToDelete string
-
-		// Update fields if provided
-		if req.Name != nil {
-			customer.Name = *req.Name
-		}
-		if req.CalendarAligned != nil {
-			alignmentSwitchedOn = !customer.CalendarAligned && *req.CalendarAligned
-			customer.CalendarAligned = *req.CalendarAligned
-		}
-		// Handle budget updates: prefer Budgets slice; coerce legacy Budget if needed.
-		effectiveBudgets := req.Budgets
-		if effectiveBudgets == nil && req.Budget != nil {
-			if len(customer.Budgets) > 1 {
-				return &badRequestError{err: fmt.Errorf("deprecated 'budget' field cannot be used when multiple budgets already exist; use 'budgets'")}
-			}
-			var existingBudget *configstoreTables.TableBudget
-			if len(customer.Budgets) == 1 {
-				existingBudget = &customer.Budgets[0]
-			}
-			effectiveBudgets = BudgetsFromSingleBudgetUpdate(req.Budget, existingBudget)
-			if effectiveBudgets == nil && !isBudgetRemovalRequest(req.Budget) {
-				return &badRequestError{err: fmt.Errorf("both max_limit and reset_duration are required when creating a new budget")}
-			}
-		}
-		if effectiveBudgets != nil {
-			if err := h.reconcileCustomerBudgets(ctx, tx, customer, *effectiveBudgets, usageReset); err != nil {
-				return err
-			}
-		}
-		// Handle rate limit updates
-		if req.RateLimit != nil {
-			// Check if rate limit values are empty - means remove rate limit (reset durations don't matter)
-			rateLimitIsEmpty := req.RateLimit.TokenMaxLimit == nil && req.RateLimit.RequestMaxLimit == nil
-			if rateLimitIsEmpty {
-				// Mark rate limit for deletion after FK is removed
-				if customer.RateLimitID != nil {
-					rateLimitIDToDelete = *customer.RateLimitID
-					customer.RateLimitID = nil
-					customer.RateLimit = nil
-				}
-			} else if customer.RateLimitID != nil {
-				// Update existing rate limit
-				rateLimit := configstoreTables.TableRateLimit{}
-				if err := tx.First(&rateLimit, "id = ?", *customer.RateLimitID).Error; err != nil {
-					return err
-				}
-				applyRateLimitUpdate(&rateLimit, req.RateLimit)
-				if err := validateRateLimit(&rateLimit); err != nil {
-					return err
-				}
-				if err := h.configStore.UpdateRateLimit(ctx, &rateLimit, tx); err != nil {
-					return err
-				}
-				customer.RateLimit = &rateLimit
-			} else {
-				// Create new rate limit
-				rateLimit := configstoreTables.TableRateLimit{
-					ID:                      uuid.NewString(),
-					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:      req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
-					RequestResetDuration:    req.RateLimit.RequestResetDuration,
-					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
-					TokenLastReset:          time.Now(),
-					RequestLastReset:        time.Now(),
-				}
-				if err := validateRateLimit(&rateLimit); err != nil {
-					return err
-				}
-				if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
-					return err
-				}
-				customer.RateLimitID = &rateLimit.ID
-				customer.RateLimit = &rateLimit
-			}
-		}
-
-		if err := h.configStore.UpdateCustomer(ctx, customer, tx); err != nil {
-			return err
-		}
-
-		if rateLimitIDToDelete != "" {
-			if err := tx.Delete(&configstoreTables.TableRateLimit{}, "id = ?", rateLimitIDToDelete).Error; err != nil {
-				return err
-			}
-		}
-
-		return nil
-	}); err != nil {
-		var badReqErr *badRequestError
-		if errors.As(err, &badReqErr) {
-			SendError(ctx, 400, err.Error())
-			return
-		}
-		SendError(ctx, 500, "Failed to update customer")
-		return
-	}
-
-	// Not swallowed on this path: the usage reset below is ordered after the reload
-	// and depends on it, so continuing would clear usage against stale in-memory
-	// config and still answer 200 with the pre-update customer.
-	rec := lib.RecordAuditChange(ctx, "customer.updated", "customer", customer.ID, customer.Name, before, auditCustomer(customer))
-	preloadedCustomer, err := h.manager.ReloadCustomer(ctx, customer.ID)
-	if err != nil {
-		logger.Error("failed to reload customer: %v", err)
-		SendReloadFailure(ctx, "Customer updated")
-		return
-	}
-	// Clear usage in the store that enforces spend. This runs after the reload,
-	// which deliberately carries each budget's cached usage forward and would
-	// otherwise undo the reset. Enterprise propagates it to cluster peers.
-	if len(usageReset.budgetIDs) > 0 {
-		if err := h.manager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerCustomer, ID: customer.ID}, usageReset.budgetIDs); err != nil {
-			logger.Error("failed to reset in-memory budget usage for Customer: %v", err)
-			SendReloadFailure(ctx, "Customer updated")
-			return
-		}
-	}
-	// Read the windows off the reload when it produced one, else off the row this
-	// handler already holds: ReloadCustomer is allowed to return no entity.
-	adoptBudgets, adoptRateLimitID := customer.Budgets, customer.RateLimitID
-	if preloadedCustomer != nil {
-		adoptBudgets, adoptRateLimitID = preloadedCustomer.Budgets, preloadedCustomer.RateLimitID
-	}
-	if err := h.adoptCalendarAlignment(ctx, alignmentSwitchedOn,
-		BudgetUsageResetOwner{Kind: BudgetOwnerCustomer, ID: customer.ID}, adoptBudgets, adoptRateLimitID); err != nil {
-		logger.Error("failed to adopt calendar alignment for Customer: %v", err)
-		SendReloadFailure(ctx, "Customer updated")
-		return
-	}
-	// After the reload and its follow-ups, so the response shows the usage they left.
-	if preloadedCustomer != nil {
-		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedCustomer.Budgets}, []*configstoreTables.TableRateLimit{preloadedCustomer.RateLimit})
-	}
-	after := auditCustomer(preloadedCustomer)
-	if after == nil {
-		after = auditCustomer(customer)
-	}
-	rec.SetAfter(after)
-	SendJSON(ctx, map[string]interface{}{
-		"message":  "Customer updated successfully",
-		"customer": preloadedCustomer,
-	})
-}
-
-// deleteCustomer handles DELETE /api/governance/customers/{customer_id} - Delete a customer
-func (h *GovernanceHandler) deleteCustomer(ctx *fasthttp.RequestCtx) {
-	customerID := ctx.UserValue("customer_id").(string)
-
-	customer, err := h.configStore.GetCustomer(ctx, customerID)
-	if err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			SendError(ctx, 404, "Customer not found")
-			return
-		}
-		SendError(ctx, 500, "Failed to retrieve customer")
-		return
-	}
-	if err := h.configStore.DeleteCustomer(ctx, customerID); err != nil {
-		if errors.Is(err, configstore.ErrNotFound) {
-			SendError(ctx, 404, "Customer not found")
-			return
-		}
-		SendError(ctx, 500, "Failed to delete customer")
-		return
-	}
-	lib.RecordAuditChange(ctx, "customer.deleted", "customer", customer.ID, customer.Name, auditCustomer(customer), nil)
-	// The row goes first: the keys and teams the delete cleared the customer from are re-read, and no
-	// longer name it.
-	if err := h.manager.RemoveCustomer(ctx, customer.ID); err != nil {
-		logger.Error("failed to remove customer %s from memory after its delete: %v", customer.ID, err)
-		SendReloadFailure(ctx, "Customer deleted")
-		return
-	}
-	SendJSON(ctx, map[string]interface{}{
-		"message": "Customer deleted successfully",
-	})
-}
 
 // Budget and Rate Limit GET operations
 
@@ -6378,35 +5235,33 @@ type VirtualKeyOwnerRef struct {
 // errInvalidVirtualKeyOwner refuses an owner without a type and id, or a user, whom another route assigns.
 var errInvalidVirtualKeyOwner = errors.New("owner needs a type and an id, and users are assigned through the user routes")
 
-// ownerRefToColumns sets the owner column for a team, customer or business unit, and returns the
-// owner itself for any other type, which only the owner pair can name.
-func ownerRefToColumns(owner *VirtualKeyOwnerRef, teamID, customerID, businessUnitID **string) (*VirtualKeyOwnerRef, error) {
-	if owner == nil {
-		return nil, nil
-	}
+// normalizeOwnerRef trims an owner and refuses one without a type and id, or a user.
+func normalizeOwnerRef(owner *VirtualKeyOwnerRef) (*VirtualKeyOwnerRef, error) {
 	ownerType, id := strings.TrimSpace(owner.Type), strings.TrimSpace(owner.ID)
 	if ownerType == "" || id == "" || ownerType == "user" {
 		return nil, errInvalidVirtualKeyOwner
 	}
-	switch ownerType {
-	case configstoreTables.EntityTypeTeam:
-		*teamID = &id
-	case configstoreTables.EntityTypeCustomer:
-		*customerID = &id
-	case schemas.EntityTypeBusinessUnit:
-		*businessUnitID = &id
-	default:
-		return &VirtualKeyOwnerRef{Type: ownerType, ID: id}, nil
+	return &VirtualKeyOwnerRef{Type: ownerType, ID: id}, nil
+}
+
+// virtualKeyOwnerFilters turns the key list's owner query parameters into owner filters: owner_type
+// with owner_id, and the shorthands team_id, customer_id and business_unit_id.
+func virtualKeyOwnerFilters(customerID, teamID, businessUnitID, ownerType, ownerID string) []configstore.OwnerRef {
+	var owners []configstore.OwnerRef
+	for _, o := range []configstore.OwnerRef{
+		{Type: schemas.EntityTypeCustomer, ID: customerID},
+		{Type: schemas.EntityTypeTeam, ID: teamID},
+		{Type: schemas.EntityTypeBusinessUnit, ID: businessUnitID},
+		{Type: ownerType, ID: ownerID},
+	} {
+		if o.Type != "" && o.ID != "" {
+			owners = append(owners, o)
+		}
 	}
-	return nil, nil
+	return owners
 }
 
-// isColumnOwner reports whether an owner of this type is stored in an owner column.
-func isColumnOwner(ownerType string) bool {
-	return ownerType == configstoreTables.EntityTypeTeam || ownerType == configstoreTables.EntityTypeCustomer || ownerType == schemas.EntityTypeBusinessUnit
-}
-
-// ownerTypeOf returns the owner pair type of an owner without a column.
+// ownerTypeOf returns an owner's type for the owner pair, or nil.
 func ownerTypeOf(owner *VirtualKeyOwnerRef) *string {
 	if owner == nil {
 		return nil
@@ -6414,7 +5269,7 @@ func ownerTypeOf(owner *VirtualKeyOwnerRef) *string {
 	return new(owner.Type)
 }
 
-// ownerIDOf returns the owner pair id of an owner without a column.
+// ownerIDOf returns an owner's id for the owner pair, or nil.
 func ownerIDOf(owner *VirtualKeyOwnerRef) *string {
 	if owner == nil {
 		return nil

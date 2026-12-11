@@ -311,8 +311,8 @@ func BenchmarkVirtualKeyID(b *testing.B) {
 // errGovernanceRead is the error a failingGovernanceReadStore read returns.
 var errGovernanceRead = errors.New("governance read failed")
 
-// failingGovernanceReadStore fails the one listing read failing names ("virtual keys", "teams",
-// "customers", "model configs" or "providers") and passes every other call to the store it wraps.
+// failingGovernanceReadStore fails the one listing read failing names ("virtual keys", "records",
+// "model configs" or "providers") and passes every other call to the store it wraps.
 type failingGovernanceReadStore struct {
 	configstore.ConfigStore
 	failing string
@@ -326,20 +326,12 @@ func (s *failingGovernanceReadStore) GetVirtualKeys(ctx context.Context) ([]conf
 	return s.ConfigStore.GetVirtualKeys(ctx)
 }
 
-// GetTeams fails when failing names teams.
-func (s *failingGovernanceReadStore) GetTeams(ctx context.Context, customerID string) ([]configstoreTables.TableTeam, error) {
-	if s.failing == "teams" {
-		return nil, errGovernanceRead
+// GetEntities fails when failing names records.
+func (s *failingGovernanceReadStore) GetEntities(ctx context.Context, params configstore.EntitiesQueryParams, tx ...*gorm.DB) ([]configstoreTables.TableEntity, int64, error) {
+	if s.failing == "records" {
+		return nil, 0, errGovernanceRead
 	}
-	return s.ConfigStore.GetTeams(ctx, customerID)
-}
-
-// GetCustomers fails when failing names customers.
-func (s *failingGovernanceReadStore) GetCustomers(ctx context.Context) ([]configstoreTables.TableCustomer, error) {
-	if s.failing == "customers" {
-		return nil, errGovernanceRead
-	}
-	return s.ConfigStore.GetCustomers(ctx)
+	return s.ConfigStore.GetEntities(ctx, params, tx...)
 }
 
 // GetModelConfigs fails when failing names model configs.
@@ -366,25 +358,30 @@ func storeGovernanceListingFixture(t *testing.T, server *BifrostHTTPServer) {
 	ctx := context.Background()
 	store := server.Config.ConfigStore
 	customerID, teamID := "cust-1", "team-1"
-	require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: customerID, Name: "Acme"}))
-	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: teamID, Name: "Platform", CustomerID: &customerID}))
+	now := time.Now().UTC()
+	teamType := configstoreTables.EntityTypeTeam
+	require.NoError(t, store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeCustomer, ID: customerID, Name: "Acme", CreatedAt: now, UpdatedAt: now}))
+	require.NoError(t, store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: teamType, ID: teamID, Name: "Platform", CreatedAt: now, UpdatedAt: now}))
+	require.NoError(t, store.UpsertEntityLink(ctx, &configstoreTables.TableEntityLink{
+		ChildType: teamType, ChildID: teamID, ParentType: configstoreTables.EntityTypeCustomer, ParentID: customerID, IsPrimary: true, Source: "api", CreatedAt: now,
+	}))
 	require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
 		ID: "vk-1", Name: "app", Description: "kept in the row only", Value: *schemas.NewSecretVar("sk-bf-app"),
-		IsActive: schemas.Ptr(true), TeamID: &teamID,
+		IsActive: schemas.Ptr(true), OwnerType: &teamType, OwnerID: &teamID,
 	}))
-	now := time.Now().UTC()
 	graceEnds := now.Add(time.Hour)
 	require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
-		ID: "vk-2", Name: "rotated", Value: *schemas.NewSecretVar("sk-bf-new"), IsActive: schemas.Ptr(true), TeamID: &teamID,
+		ID: "vk-2", Name: "rotated", Value: *schemas.NewSecretVar("sk-bf-new"), IsActive: schemas.Ptr(true), OwnerType: &teamType, OwnerID: &teamID,
 		PreviousValue: *schemas.NewSecretVar("sk-bf-old"), PreviousValueExpiresAt: &graceEnds, RotatedAt: &now,
 	}))
 	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{
 		ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal,
 	}))
-	_, err := server.ReloadCustomer(ctx, customerID)
+	_, err := server.ReloadEntity(ctx, configstoreTables.EntityTypeCustomer, customerID)
 	require.NoError(t, err)
-	_, err = server.ReloadTeam(ctx, teamID)
+	_, err = server.ReloadEntity(ctx, teamType, teamID)
 	require.NoError(t, err)
+	require.NoError(t, server.ReloadEntityGraph(ctx))
 	for _, id := range []string{"vk-1", "vk-2"} {
 		_, err = server.ReloadVirtualKey(ctx, id)
 		require.NoError(t, err)
@@ -437,8 +434,8 @@ func TestGetGovernanceDataServesRowsOrNothing(t *testing.T) {
 		data := server.GetGovernanceData(ctx)
 		require.NotNil(t, data)
 		assert.Len(t, listings(data, "vk-2"), 1, "the database lists the key once")
-		require.Contains(t, data.Teams, "team-1")
-		assert.Equal(t, int64(2), data.Teams["team-1"].VirtualKeyCount, "the team counts each of its keys once")
+		require.Contains(t, data.Entities[configstoreTables.EntityTypeTeam], "team-1")
+		assert.Equal(t, int64(2), data.Entities[configstoreTables.EntityTypeTeam]["team-1"].VirtualKeyCount, "the team counts each of its keys once")
 	})
 
 	t.Run("a failing provider read changes nothing", func(t *testing.T) {
@@ -451,7 +448,7 @@ func TestGetGovernanceDataServesRowsOrNothing(t *testing.T) {
 		assert.Nil(t, server.GetGovernanceData(ctx))
 	})
 
-	for _, read := range []string{"virtual keys", "teams", "customers", "model configs"} {
+	for _, read := range []string{"virtual keys", "records", "model configs"} {
 		t.Run("a failing "+read+" read serves nothing", func(t *testing.T) {
 			withStore(t, &failingGovernanceReadStore{ConfigStore: store, failing: read})
 			assert.Nil(t, server.GetGovernanceData(ctx))
@@ -469,7 +466,7 @@ func TestFromMemoryGovernanceRoutesMatchTheDatabaseOrRefuse(t *testing.T) {
 	server, _ := governedServer(t)
 	storeGovernanceListingFixture(t, server)
 	store := server.Config.ConfigStore
-	h, err := handlers.NewGovernanceHandler(server, store, server.Config.LiveStore, nil, nil, nil, nil)
+	h, err := handlers.NewGovernanceHandler(server, store, server.Config.LiveStore, nil, nil, nil)
 	require.NoError(t, err)
 	r := router.New()
 	h.RegisterRoutes(r)
@@ -521,7 +518,7 @@ func TestFromMemoryGovernanceRoutesMatchTheDatabaseOrRefuse(t *testing.T) {
 	status, body := get("/api/governance/virtual-keys/vk-missing?from_memory=true")
 	assert.Equal(t, fasthttp.StatusNotFound, status, "a key memory does not hold answers 404: %s", body)
 
-	server.Config.ConfigStore = &failingGovernanceReadStore{ConfigStore: store, failing: "teams"}
+	server.Config.ConfigStore = &failingGovernanceReadStore{ConfigStore: store, failing: "records"}
 	t.Cleanup(func() { server.Config.ConfigStore = store })
 	for _, path := range []string{
 		"/api/governance/virtual-keys?from_memory=true",
@@ -3921,23 +3918,24 @@ func TestGatewayServerOversizedBodyAnswered413BeforeBody(t *testing.T) {
 	}
 }
 
-// TestReloadTeamReturnsTheStoredRowAndWritesNothing checks that a team reload returns the team's
-// row as the database holds it, for a response to overlay memory's usage on, while memory keeps the
-// usage and last resets it counts and nothing is written back to the rows.
-func TestReloadTeamReturnsTheStoredRowAndWritesNothing(t *testing.T) {
+// TestReloadEntityReturnsTheStoredRowAndWritesNothing checks that a record reload returns the
+// record's row as the database holds it, for a response to overlay memory's usage on, while memory
+// keeps the usage and last resets it counts and nothing is written back to the rows.
+func TestReloadEntityReturnsTheStoredRowAndWritesNothing(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
 	store := server.Config.ConfigStore
 	loadedAt := time.Now().Add(-time.Hour).Truncate(time.Second)
+	teamType, teamID := configstoreTables.EntityTypeTeam, "team-1"
 
+	require.NoError(t, store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: teamType, ID: teamID, Name: "Platform"}))
 	require.NoError(t, store.CreateRateLimit(ctx, &configstoreTables.TableRateLimit{
 		ID: "rl-team", TokenMaxLimit: schemas.Ptr(int64(1000)), TokenResetDuration: schemas.Ptr("1d"),
 		RequestMaxLimit: schemas.Ptr(int64(100)), RequestResetDuration: schemas.Ptr("1d"),
-		TokenLastReset: loadedAt, RequestLastReset: loadedAt,
+		TokenLastReset: loadedAt, RequestLastReset: loadedAt, OwnerType: &teamType, OwnerID: &teamID,
 	}))
-	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform", RateLimitID: schemas.Ptr("rl-team")}))
-	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "budget-team", MaxLimit: 10, ResetDuration: "1d", LastReset: loadedAt, TeamID: schemas.Ptr("team-1")}))
-	_, err := server.ReloadTeam(ctx, "team-1")
+	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "budget-team", MaxLimit: 10, ResetDuration: "1d", LastReset: loadedAt, OwnerType: &teamType, OwnerID: &teamID}))
+	_, err := server.ReloadEntity(ctx, teamType, teamID)
 	require.NoError(t, err)
 	require.NoError(t, gs.BumpBudgetUsage(ctx, "budget-team", 3))
 	require.NoError(t, gs.BumpRateLimitUsage(ctx, "rl-team", 40, true, true))
@@ -3950,7 +3948,7 @@ func TestReloadTeamReturnsTheStoredRowAndWritesNothing(t *testing.T) {
 	require.NoError(t, db.Model(&configstoreTables.TableBudget{}).Where("id = ?", "budget-team").Update("last_reset", movedAt).Error)
 	require.NoError(t, db.Model(&configstoreTables.TableRateLimit{}).Where("id = ?", "rl-team").Updates(map[string]any{"token_last_reset": movedAt, "request_last_reset": movedAt}).Error)
 
-	team, err := server.ReloadTeam(ctx, "team-1")
+	team, err := server.ReloadEntity(ctx, teamType, teamID)
 	require.NoError(t, err)
 	require.Len(t, team.Budgets, 1)
 	require.Zero(t, team.Budgets[0].CurrentUsage, "the budget is the row as stored")
@@ -3979,17 +3977,18 @@ func TestReloadTeamReturnsTheStoredRowAndWritesNothing(t *testing.T) {
 	require.True(t, rateLimitRow.RequestLastReset.Equal(movedAt))
 }
 
-// TestReloadTeamOfMissingRowReportsNotFound checks that reloading a team with no row reads it again
-// as its options say, as a key reload does, then returns not found as a saved but not applied error.
-func TestReloadTeamOfMissingRowReportsNotFound(t *testing.T) {
+// TestReloadEntityOfMissingRowReportsNotFound checks that reloading a record with no row reads it
+// again as its options say, as a key reload does, then returns not found as a saved but not applied
+// error.
+func TestReloadEntityOfMissingRowReportsNotFound(t *testing.T) {
 	server, _ := governedServer(t)
-	_, err := server.ReloadTeam(context.Background(), "no-such-team", livestore.RetryMissing(1, time.Millisecond))
+	_, err := server.ReloadEntity(context.Background(), configstoreTables.EntityTypeTeam, "no-such-team", livestore.RetryMissing(1, time.Millisecond))
 	require.ErrorIs(t, err, configstore.ErrNotFound)
 	require.True(t, lib.IsSavedNotApplied(err), "the error says the write is saved: %v", err)
 }
 
 // TestGovernanceWritesWithoutPluginReportItAndKeepLiveStore checks that without the governance
-// plugin a team reload and removal still return the plugin's error, as they always have, while the
+// plugin a record reload and removal still return the plugin's error, as they always have, while the
 // live store follows the database.
 func TestGovernanceWritesWithoutPluginReportItAndKeepLiveStore(t *testing.T) {
 	handlers.SetLogger(noopTestLogger{})
@@ -4004,15 +4003,16 @@ func TestGovernanceWritesWithoutPluginReportItAndKeepLiveStore(t *testing.T) {
 	_, pluginErr := server.getGovernancePlugin()
 	require.Error(t, pluginErr)
 
-	require.NoError(t, config.ConfigStore.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
-	_, err := server.ReloadTeam(ctx, "team-1")
+	team := configstoreTables.EntityTypeTeam
+	require.NoError(t, config.ConfigStore.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: team, ID: "team-1", Name: "Platform"}))
+	_, err := server.ReloadEntity(ctx, team, "team-1")
 	require.EqualError(t, err, pluginErr.Error(), "the plugin's absence is reported")
-	_, ok := config.LiveStore.Collections.Teams.Get("team-1")
+	_, ok := config.LiveStore.Collections.Entities.Get(registry.EntityKey(team, "team-1"))
 	require.True(t, ok, "the live store still follows the write")
 
-	require.NoError(t, config.ConfigStore.DeleteTeam(ctx, "team-1"))
-	require.EqualError(t, server.RemoveTeam(ctx, "team-1"), pluginErr.Error(), "the plugin's absence is reported")
-	_, ok = config.LiveStore.Collections.Teams.Get("team-1")
+	require.NoError(t, config.ConfigStore.DeleteEntity(ctx, team, "team-1"))
+	require.EqualError(t, server.RemoveEntity(ctx, team, "team-1"), pluginErr.Error(), "the plugin's absence is reported")
+	_, ok = config.LiveStore.Collections.Entities.Get(registry.EntityKey(team, "team-1"))
 	require.False(t, ok, "the live store still follows the delete")
 }
 
@@ -4029,21 +4029,22 @@ func scopedModelConfigIDs(gs *governance.LocalGovernanceStore, scope, scopeID st
 }
 
 // TestRemovingADeletedTeamOrCustomerClearsItsReferences checks that removing a team or customer
-// whose row the database has deleted leaves no key or team naming it: the records naming it are
-// re-read, through its links, with the reference the delete cleared. The delete routes therefore
-// delete the row before they remove the record; removed first, the records under it would be
-// re-read still naming it.
+// record whose row the database has deleted leaves no key owned by it and no link to it: the
+// records under it are re-read with what the delete cleared. The delete routes therefore delete the
+// row before they remove the record; removed first, the records under it would be re-read unchanged.
 func TestRemovingADeletedTeamOrCustomerClearsItsReferences(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
 	cs := server.Config.ConfigStore
-	require.NoError(t, cs.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}))
-	require.NoError(t, cs.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform", CustomerID: schemas.Ptr("cust-1")}))
-	require.NoError(t, cs.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: "vk-team", Name: "vk-team", Value: *schemas.NewSecretVar("sk-bf-team"), IsActive: schemas.Ptr(true), TeamID: schemas.Ptr("team-1")}))
-	require.NoError(t, cs.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: "vk-cust", Name: "vk-cust", Value: *schemas.NewSecretVar("sk-bf-cust"), IsActive: schemas.Ptr(true), CustomerID: schemas.Ptr("cust-1")}))
-	_, err := server.ReloadCustomer(ctx, "cust-1")
+	team, customer := configstoreTables.EntityTypeTeam, configstoreTables.EntityTypeCustomer
+	require.NoError(t, cs.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: customer, ID: "cust-1", Name: "Acme"}))
+	require.NoError(t, cs.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: team, ID: "team-1", Name: "Platform"}))
+	require.NoError(t, cs.UpsertEntityLink(ctx, &configstoreTables.TableEntityLink{ChildType: team, ChildID: "team-1", ParentType: customer, ParentID: "cust-1", IsPrimary: true, Source: configstoreTables.EntityLinkSourceManual}))
+	require.NoError(t, cs.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: "vk-team", Name: "vk-team", Value: *schemas.NewSecretVar("sk-bf-team"), IsActive: schemas.Ptr(true), OwnerType: schemas.Ptr(team), OwnerID: schemas.Ptr("team-1")}))
+	require.NoError(t, cs.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: "vk-cust", Name: "vk-cust", Value: *schemas.NewSecretVar("sk-bf-cust"), IsActive: schemas.Ptr(true), OwnerType: schemas.Ptr(customer), OwnerID: schemas.Ptr("cust-1")}))
+	_, err := server.ReloadEntity(ctx, customer, "cust-1")
 	require.NoError(t, err)
-	_, err = server.ReloadTeam(ctx, "team-1")
+	_, err = server.ReloadEntity(ctx, team, "team-1")
 	require.NoError(t, err)
 	for _, id := range []string{"vk-team", "vk-cust"} {
 		_, err = server.ReloadVirtualKey(ctx, id)
@@ -4051,25 +4052,39 @@ func TestRemovingADeletedTeamOrCustomerClearsItsReferences(t *testing.T) {
 	}
 	vk, ok := gs.GetVirtualKeyByID(ctx, "vk-team")
 	require.True(t, ok)
-	require.Equal(t, "team-1", vk.TeamID)
+	require.Equal(t, "team-1", vk.OwnerID)
 
-	require.NoError(t, cs.DeleteTeam(ctx, "team-1"))
-	require.NoError(t, server.RemoveTeam(ctx, "team-1"))
+	require.NoError(t, cs.DeleteEntity(ctx, team, "team-1"))
+	require.NoError(t, server.RemoveEntity(ctx, team, "team-1"))
 	vk, ok = gs.GetVirtualKeyByID(ctx, "vk-team")
 	require.True(t, ok)
-	require.Empty(t, vk.TeamID, "a key under a deleted team names no team")
+	require.Empty(t, vk.OwnerID, "a key under a deleted team has no owner")
 
-	require.NoError(t, cs.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-2", Name: "Data", CustomerID: schemas.Ptr("cust-1")}))
-	_, err = server.ReloadTeam(ctx, "team-2")
+	require.NoError(t, cs.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: team, ID: "team-2", Name: "Data"}))
+	require.NoError(t, cs.UpsertEntityLink(ctx, &configstoreTables.TableEntityLink{ChildType: team, ChildID: "team-2", ParentType: customer, ParentID: "cust-1", IsPrimary: true, Source: configstoreTables.EntityLinkSourceManual}))
+	_, err = server.ReloadEntity(ctx, team, "team-2")
 	require.NoError(t, err)
-	require.NoError(t, cs.DeleteCustomer(ctx, "cust-1"))
-	require.NoError(t, server.RemoveCustomer(ctx, "cust-1"))
+	require.NotEmpty(t, entityLinksInto(server, customer, "cust-1"), "the team's link to the customer is held")
+	require.NoError(t, cs.DeleteEntity(ctx, customer, "cust-1"))
+	require.NoError(t, server.RemoveEntity(ctx, customer, "cust-1"))
 	vk, ok = gs.GetVirtualKeyByID(ctx, "vk-cust")
 	require.True(t, ok)
-	require.Empty(t, vk.CustomerID, "a key under a deleted customer names no customer")
-	team, ok := server.Config.LiveStore.Collections.Teams.Get("team-2")
-	require.True(t, ok)
-	require.Empty(t, team.CustomerID, "a team under a deleted customer names no customer")
+	require.Empty(t, vk.OwnerID, "a key under a deleted customer has no owner")
+	_, ok = server.Config.LiveStore.Collections.Entities.Get(registry.EntityKey(team, "team-2"))
+	require.True(t, ok, "the team under the deleted customer stays")
+	require.Empty(t, entityLinksInto(server, customer, "cust-1"), "and no link places it in the deleted customer")
+}
+
+// entityLinksInto returns the links the live store holds into one record.
+func entityLinksInto(server *BifrostHTTPServer, parentType, parentID string) []*registry.EntityLink {
+	var links []*registry.EntityLink
+	server.Config.LiveStore.Collections.EntityLinks.Range(func(l *registry.EntityLink) bool {
+		if l.ParentType == parentType && l.ParentID == parentID {
+			links = append(links, l)
+		}
+		return true
+	})
+	return links
 }
 
 // keyReadHold holds the first read of key rows the live store makes once armed open after it has

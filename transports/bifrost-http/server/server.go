@@ -205,9 +205,6 @@ type BifrostHTTPServer struct {
 	// per page. Optional; wired at server init when available, otherwise left nil
 	// so the VK read paths report no assignee (OSS has no user directory).
 	VirtualKeyAssigneeResolver handlers.VirtualKeyAssigneeResolver
-	// VirtualKeyBusinessUnitResolver names each VK's owning business unit on the
-	// governance read paths. Nil on OSS builds; set by the enterprise wrapper.
-	VirtualKeyBusinessUnitResolver handlers.VirtualKeyBusinessUnitResolver
 	// WarpUserGovernanceReader answers Warp's describe_user_limits: what an
 	// access profile lets one person spend. Nil on OSS builds, which have no
 	// per-user governance, so Warp does not offer the tool; set by the
@@ -655,11 +652,8 @@ func (s *BifrostHTTPServer) heldUnaligned(kind livestore.Kind, id string) bool {
 	case livestore.KindVirtualKey:
 		rec, ok := live.Collections.VirtualKeys.Get(id)
 		return ok && !rec.CalendarAligned
-	case livestore.KindTeam:
-		rec, ok := live.Collections.Teams.Get(id)
-		return ok && !rec.CalendarAligned
-	case livestore.KindCustomer:
-		rec, ok := live.Collections.Customers.Get(id)
+	case livestore.KindEntity:
+		rec, ok := live.Collections.Entities.Get(id)
 		return ok && !rec.CalendarAligned
 	case livestore.KindModelConfig:
 		rec, ok := live.Collections.ModelConfigs.Get(id)
@@ -908,108 +902,56 @@ func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string) err
 	return s.removeGoverned(ctx, livestore.KindVirtualKey, id)
 }
 
-// ReloadTeam brings a written team into memory and returns its row as the database holds it, as
-// ReloadVirtualKey returns a key's. The row is read first through lib.ReadDBRowWithRetries with
-// opts, so a caller whose refresh waits for a row not readable yet waits for it there too. The team
-// is then refreshed in the live store, which re-reads its budgets, rate limit and the keys under it
-// with it. The live store is refreshed even without the governance plugin, whose absence is still
-// the error returned.
-// A write switching calendar alignment on has its limits' open windows moved first; see
-// adoptCalendarBeforeRefresh.
-func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableTeam, error) {
+// ReloadEntity brings a written record into memory and returns its row as the database holds it, as
+// ReloadVirtualKey returns a key's. The row is read first through lib.ReadDBRowWithRetries with opts,
+// so a caller whose refresh waits for a row not readable yet waits for it there too. The record is
+// then refreshed in the live store, which re-reads its budgets, rate limit, links and the keys it owns
+// with it. The live store is refreshed even without the governance plugin, whose absence is still the
+// error returned. A write switching calendar alignment on has its limits' open windows moved first;
+// see adoptCalendarBeforeRefresh.
+func (s *BifrostHTTPServer) ReloadEntity(ctx context.Context, entityType, id string, opts ...livestore.RefreshOption) (*tables.TableEntity, error) {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
-	preloadedTeam, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableTeam, error) {
-		return s.Config.ConfigStore.GetTeam(ctx, id)
+	key := registry.EntityKey(entityType, id)
+	record, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableEntity, error) {
+		return s.Config.ConfigStore.GetEntity(ctx, entityType, id)
 	}, opts...)
 	if err != nil {
-		logger.Error("failed to load relationships for created team: %v", err)
 		return nil, err
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
-	if pluginErr == nil && preloadedTeam != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedTeam.CalendarAligned && s.heldUnaligned(livestore.KindTeam, id), preloadedTeam.Budgets, preloadedTeam.RateLimitID)
+	if pluginErr == nil && record != nil {
+		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), record.CalendarAligned && s.heldUnaligned(livestore.KindEntity, key), record.Budgets, record.RateLimitID())
 	}
-	refreshErr := s.refreshRow(ctx, livestore.KindTeam, id, opts...)
+	refreshErr := s.refreshRow(ctx, livestore.KindEntity, key, opts...)
 	if pluginErr != nil {
 		return nil, pluginErr
 	}
 	if refreshErr != nil {
-		logger.Error("failed to reload team %s: %v", id, refreshErr)
+		logger.Error("failed to reload %s %s: %v", entityType, id, refreshErr)
 		return nil, refreshErr
 	}
-	return preloadedTeam, nil
+	return record, nil
 }
 
-// RemoveTeam drops a deleted team from memory, without reading its row, with its budgets and rate
-// limit; the keys under it are re-read with the team cleared; see removeGoverned.
-func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string) error {
-	return s.removeGoverned(ctx, livestore.KindTeam, id)
-}
-
-// ReloadEntityLinks re-reads every stored link between records into the live store, which rebuilds
-// the organization graph from them. A link write names no record the store holds yet, so the whole
-// kind is listed, with its removals standing.
-func (s *BifrostHTTPServer) ReloadEntityLinks(ctx context.Context) error {
-	if s.Config == nil || s.Config.LiveStore == nil {
-		return fmt.Errorf("live store not found")
-	}
-	return s.Config.LiveStore.RefreshKind(ctx, livestore.KindEntityLink)
-}
-// ReloadEntity brings a written record into memory, with the budgets and rate limit it holds and the
-// keys it owns through the owner pair.
-func (s *BifrostHTTPServer) ReloadEntity(ctx context.Context, entityType, id string) error {
-	return s.refreshRow(ctx, livestore.KindEntity, registry.EntityKey(entityType, id))
-}
-
-// RemoveEntity drops a deleted record from memory without reading it: its limits go with it, the keys
-// it owned are re-read with the owner cleared, and its links are re-read, since the delete removed them.
+// RemoveEntity drops a deleted record from memory without reading its row, with its budgets, rate
+// limit and links; the keys it owned are re-read with the owner cleared; see removeGoverned.
 func (s *BifrostHTTPServer) RemoveEntity(ctx context.Context, entityType, id string) error {
-	if err := s.removeRecord(ctx, livestore.KindEntity, registry.EntityKey(entityType, id)); err != nil {
+	return s.removeGoverned(ctx, livestore.KindEntity, registry.EntityKey(entityType, id))
+}
+
+// ReloadEntityGraph re-reads every entity type and link into the live store, which rebuilds the
+// organization graph from them: for changes to the types themselves, which name no single record.
+func (s *BifrostHTTPServer) ReloadEntityGraph(ctx context.Context) error {
+	live, err := s.liveStore()
+	if err != nil {
 		return err
 	}
-	return s.ReloadEntityLinks(ctx)
-}
-
-
-// ReloadCustomer brings a written customer into memory and returns its row as the database holds
-// it, as ReloadVirtualKey returns a key's. The row is read first through lib.ReadDBRowWithRetries
-// with opts, as ReloadTeam reads its own. The customer is then refreshed in the live store, which
-// re-reads its budgets and rate limit with it. The live store is refreshed even without the
-// governance plugin, whose absence is still the error returned.
-// A write switching calendar alignment on has its limits' open windows moved first; see
-// adoptCalendarBeforeRefresh.
-func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableCustomer, error) {
-	if s.Config == nil || s.Config.ConfigStore == nil {
-		return nil, fmt.Errorf("config store not found")
+	if err := live.RefreshKind(ctx, livestore.KindEntityType); err != nil {
+		return err
 	}
-	preloadedCustomer, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableCustomer, error) {
-		return s.Config.ConfigStore.GetCustomer(ctx, id)
-	}, opts...)
-	if err != nil {
-		return nil, err
-	}
-	governancePlugin, pluginErr := s.getGovernancePlugin()
-	if pluginErr == nil && preloadedCustomer != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedCustomer.CalendarAligned && s.heldUnaligned(livestore.KindCustomer, id), preloadedCustomer.Budgets, preloadedCustomer.RateLimitID)
-	}
-	refreshErr := s.refreshRow(ctx, livestore.KindCustomer, id, opts...)
-	if pluginErr != nil {
-		return nil, pluginErr
-	}
-	if refreshErr != nil {
-		logger.Error("failed to reload customer %s: %v", id, refreshErr)
-		return nil, refreshErr
-	}
-	return preloadedCustomer, nil
-}
-
-// RemoveCustomer drops a deleted customer from memory, without reading its row, with its budgets
-// and rate limit; the teams and keys under it are re-read with the customer cleared; see
-// removeGoverned.
-func (s *BifrostHTTPServer) RemoveCustomer(ctx context.Context, id string) error {
-	return s.removeGoverned(ctx, livestore.KindCustomer, id)
+	return live.RefreshKind(ctx, livestore.KindEntityLink)
 }
 
 // ModelConfigIndexKey reports the spelling the governance store indexes a model config
@@ -3059,7 +3001,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	}
 	governancePlugin, _ := lib.FindPluginAs[schemas.LLMPlugin](s.Config, governancePluginName)
 	if governancePlugin != nil {
-		if h, ok := CreateHandler(handlers.NewGovernanceHandler(managers, s.Config.ConfigStore, s.Config.LiveStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver, s.VirtualKeyBusinessUnitResolver)); ok {
+		if h, ok := CreateHandler(handlers.NewGovernanceHandler(managers, s.Config.ConfigStore, s.Config.LiveStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver)); ok {
 			s.GovernanceHandler = h
 			h.SetExternalGovernanceBatchResolver(s.ExternalGovernanceBatchResolver)
 			h.SetExternalEntityGovernanceResolver(s.ExternalEntityGovernanceResolver)

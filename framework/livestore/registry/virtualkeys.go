@@ -11,7 +11,7 @@ import (
 )
 
 // VirtualKey is one virtual key as request handling reads it. What other records own is named by
-// ID: the team, customer and business unit it sits under, and its budgets and rate limit, whose
+// ID: the record or user that owns it, and its budgets and rate limit, whose
 // settings and usage live with those records. What it may use is its grant set, named by ID and
 // shared with every owner granted the same; what funds each provider it may use stays here.
 type VirtualKey struct {
@@ -28,11 +28,7 @@ type VirtualKey struct {
 	CalendarAligned        bool
 	DisableContentLogging  *bool
 	Metadata               map[string]string
-	TeamID                 string
-	CustomerID             string
-	BusinessUnitID         string
-	// OwnerType and OwnerID are the key's owner pair: the same owner as the column above for a team,
-	// customer or business unit, and the only name of any other owner (a user, a record of another type).
+	// OwnerType and OwnerID are the key's owner: an entity record of any type, or a user.
 	OwnerType, OwnerID string
 	CreatedByUserID    string
 	RateLimitID        string
@@ -51,8 +47,8 @@ const (
 	VirtualKeyByPreviousValue = "prev_value"
 	// VirtualKeyByCreator lists the keys a user created, by created_by_user_id.
 	VirtualKeyByCreator = "creator"
-	// VirtualKeyByBusinessUnit lists the keys a business unit owns, by business_unit_id.
-	VirtualKeyByBusinessUnit = "business_unit"
+	// VirtualKeyByOwner lists the keys an entity record owns, by its EntityKey.
+	VirtualKeyByOwner = "owner"
 )
 
 // HasActivePreviousValue reports whether the key still accepts its retired value at now.
@@ -85,15 +81,6 @@ func VirtualKeyPreviousValue(k *VirtualKey) []string {
 // VirtualKeyCreator is the user who created a key, "" for none.
 func VirtualKeyCreator(k *VirtualKey) string { return k.CreatedByUserID }
 
-// VirtualKeyBusinessUnitID is the business unit that owns a key, "" for none.
-func VirtualKeyBusinessUnitID(k *VirtualKey) string { return k.BusinessUnitID }
-
-// VirtualKeyTeamID is the team a key sits under, "" for none.
-func VirtualKeyTeamID(k *VirtualKey) string { return k.TeamID }
-
-// VirtualKeyCustomerID is the customer a key sits under directly, "" for none.
-func VirtualKeyCustomerID(k *VirtualKey) string { return k.CustomerID }
-
 // VirtualKeysPage reads up to limit virtual keys with IDs after the cursor, in ID order, and returns
 // the next cursor, "" after the last page.
 func VirtualKeysPage(ctx context.Context, db *gorm.DB, after string, limit int) ([]*VirtualKey, string, error) {
@@ -111,21 +98,7 @@ func VirtualKeysByID(ctx context.Context, db *gorm.DB, ids []string) ([]*Virtual
 	return readVirtualKeys(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
 }
 
-// VirtualKeyIDsByTeams returns the IDs of the virtual keys under these teams. A team's refresh
-// reads only the IDs: reading a key binds its ID again in every grant preload, so the store reads
-// the keys themselves by ID, in batches, however many a team has.
-func VirtualKeyIDsByTeams(ctx context.Context, db *gorm.DB, teamIDs []string) ([]string, error) {
-	return virtualKeyIDsWhere(ctx, db, "team_id", teamIDs)
-}
-
-// VirtualKeyIDsByCustomers returns the IDs of the virtual keys directly under these customers, for a
-// customer's refresh, as VirtualKeyIDsByTeams does for a team's.
-func VirtualKeyIDsByCustomers(ctx context.Context, db *gorm.DB, customerIDs []string) ([]string, error) {
-	return virtualKeyIDsWhere(ctx, db, "customer_id", customerIDs)
-}
-
-// VirtualKeyEntityOwner is the entity record that owns a key through its owner pair alone, "" when
-// none does: a key a column names an owner for, owned by a user, or unowned.
+// VirtualKeyEntityOwner is the entity record that owns a key, "" for a key a user owns or no one does.
 func VirtualKeyEntityOwner(k *VirtualKey) string {
 	if k.OwnerType == "user" {
 		return ""
@@ -173,9 +146,6 @@ func VirtualKeyFromTable(t *tables.TableVirtualKey, budgetIDs []string, virtualM
 		CalendarAligned:       t.CalendarAligned,
 		DisableContentLogging: t.DisableContentLogging,
 		Metadata:              t.Metadata,
-		TeamID:                deref(t.TeamID),
-		CustomerID:            deref(t.CustomerID),
-		BusinessUnitID:        deref(t.BusinessUnitID),
 		OwnerType:             deref(t.OwnerType),
 		OwnerID:               deref(t.OwnerID),
 		CreatedByUserID:       deref(t.CreatedByUserID),

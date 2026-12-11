@@ -111,10 +111,10 @@ func lockClientConfigRow(tx *gorm.DB) error {
 	}
 }
 
-// budgetNamesNoOwner reports whether a budget write names none of the owner columns.
+// budgetNamesNoOwner reports whether a budget write names no owner: no owner column and no owner pair.
 func budgetNamesNoOwner(budget *tables.TableBudget) bool {
-	return budget.TeamID == nil && budget.VirtualKeyID == nil && budget.ProviderConfigID == nil &&
-		budget.ModelConfigID == nil && budget.CustomerID == nil && budget.BusinessUnitID == nil
+	return budget.VirtualKeyID == nil && budget.ProviderConfigID == nil && budget.ModelConfigID == nil &&
+		(budget.OwnerType == nil || budget.OwnerID == nil)
 }
 
 // lockBudgetOwner locks the owning governance parent before mutating a budget row.
@@ -136,20 +136,8 @@ func lockBudgetOwner(ctx context.Context, txDB *gorm.DB, budget tables.TableBudg
 			}
 			return err
 		}
-	case budget.TeamID != nil && *budget.TeamID != "":
-		var team tables.TableTeam
-		if err := dbForUpdate(txDB.WithContext(ctx)).First(&team, "id = ?", *budget.TeamID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrNotFound
-			}
-			return err
-		}
-	case budget.CustomerID != nil && *budget.CustomerID != "":
-		var customer tables.TableCustomer
-		if err := dbForUpdate(txDB.WithContext(ctx)).First(&customer, "id = ?", *budget.CustomerID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrNotFound
-			}
+	case budget.OwnerType != nil && budget.OwnerID != nil && isEntityOwnerType(*budget.OwnerType):
+		if err := lockEntityRow(ctx, txDB, *budget.OwnerType, *budget.OwnerID); err != nil {
 			return err
 		}
 	}
@@ -3657,136 +3645,9 @@ func (s *RDBConfigStore) GetRedactedVirtualKeys(ctx context.Context, ids []strin
 	return virtualKeys, nil
 }
 
-// GetRedactedTeams returns the id and name of each team in ids, honouring any
-// QueryScope on ctx. An empty ids returns nothing (never every team).
-func (s *RDBConfigStore) GetRedactedTeams(ctx context.Context, ids []string) ([]tables.TableTeam, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	var teams []tables.TableTeam
-	db := s.ScopedDB(ctx)
-	if err := db.Select("id, name").Where(queryscope.InStrings(db, "governance_teams.id", ids)).Find(&teams).Error; err != nil {
-		return nil, err
-	}
-	return teams, nil
-}
-
-// GetRedactedCustomers returns the id and name of each customer in ids,
-// honouring any QueryScope on ctx. An empty ids returns nothing.
-func (s *RDBConfigStore) GetRedactedCustomers(ctx context.Context, ids []string) ([]tables.TableCustomer, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	var customers []tables.TableCustomer
-	db := s.ScopedDB(ctx)
-	if err := db.Select("id, name").Where(queryscope.InStrings(db, "governance_customers.id", ids)).Find(&customers).Error; err != nil {
-		return nil, err
-	}
-	return customers, nil
-}
-
-// preloadCustomerRelations preloads the customer relations for a virtual key.
-func preloadCustomerRelations(db *gorm.DB, prefix string) *gorm.DB {
-	relation := func(name string) string {
-		if prefix == "" {
-			return name
-		}
-		return prefix + name
-	}
-	return preloadCustomerRelationsWithoutVirtualKeys(db, prefix).
-		Preload(relation("VirtualKeys"))
-}
-
-// preloadCustomerRelationsWithoutVirtualKeys preloads every customer relation
-// except VirtualKeys. The paginated list path uses this and reports
-// VirtualKeyCount instead, so a customer with thousands of keys doesn't drag
-// them all into a page of 25 rows.
-func preloadCustomerRelationsWithoutVirtualKeys(db *gorm.DB, prefix string) *gorm.DB {
-	relation := func(name string) string {
-		if prefix == "" {
-			return name
-		}
-		return prefix + name
-	}
-	return db.
-		Preload(relation("Teams")).
-		Preload(relation("Teams.Budgets")).
-		Preload(relation("Budgets")).
-		Preload(relation("RateLimit"))
-}
-
-// attachCustomerVirtualKeyCounts populates VirtualKeyCount on each customer
-// using a single grouped count, avoiding an N+1 over the customers in a page.
-// The customers passed in have already been narrowed by any QueryScope on ctx,
-// so counting their keys unscoped exposes nothing the caller can't already see.
-func (s *RDBConfigStore) attachCustomerVirtualKeyCounts(ctx context.Context, customers []tables.TableCustomer) error {
-	if len(customers) == 0 {
-		return nil
-	}
-	ids := make([]string, 0, len(customers))
-	for i := range customers {
-		ids = append(ids, customers[i].ID)
-	}
-	var rows []struct {
-		CustomerID string
-		Count      int
-	}
-	if err := s.DB().WithContext(ctx).
-		Model(&tables.TableVirtualKey{}).
-		Select("customer_id, COUNT(*) AS count").
-		Where("customer_id IN ?", ids).
-		Group("customer_id").
-		Scan(&rows).Error; err != nil {
-		return err
-	}
-	countByCustomer := make(map[string]int, len(rows))
-	for _, row := range rows {
-		countByCustomer[row.CustomerID] = row.Count
-	}
-	for i := range customers {
-		customers[i].VirtualKeyCount = countByCustomer[customers[i].ID]
-	}
-	return nil
-}
-
-// attachCustomerTeamCounts sets TeamCount on each customer with one grouped COUNT,
-// so list responses report the count without loading the teams themselves.
-func (s *RDBConfigStore) attachCustomerTeamCounts(ctx context.Context, customers []tables.TableCustomer) error {
-	if len(customers) == 0 {
-		return nil
-	}
-	ids := make([]string, 0, len(customers))
-	for i := range customers {
-		ids = append(ids, customers[i].ID)
-	}
-	var rows []struct {
-		CustomerID string
-		Count      int
-	}
-	if err := s.DB().WithContext(ctx).
-		Model(&tables.TableTeam{}).
-		Select("customer_id, COUNT(*) AS count").
-		Where("customer_id IN ?", ids).
-		Group("customer_id").
-		Scan(&rows).Error; err != nil {
-		return err
-	}
-	countByCustomer := make(map[string]int, len(rows))
-	for _, row := range rows {
-		countByCustomer[row.CustomerID] = row.Count
-	}
-	for i := range customers {
-		customers[i].TeamCount = countByCustomer[customers[i].ID]
-	}
-	return nil
-}
-
 // preloadVirtualKeyBaseRelations preloads the base relationships for a virtual key.
 func preloadVirtualKeyBaseRelations(db *gorm.DB) *gorm.DB {
 	return db.
-		Preload("Team").
-		Preload("Team.Customer").
-		Preload("Customer").
 		Preload("Budgets").
 		Preload("RateLimit").
 		Preload("ProviderConfigs").
@@ -3803,7 +3664,7 @@ func preloadVirtualKeyBaseRelations(db *gorm.DB) *gorm.DB {
 
 // preloadVirtualKeyDetailRelations preloads the detail relationships for a virtual key.
 func preloadVirtualKeyDetailRelations(db *gorm.DB) *gorm.DB {
-	return preloadCustomerRelations(preloadVirtualKeyBaseRelations(db), "Customer.")
+	return preloadVirtualKeyBaseRelations(db)
 }
 
 // virtualKeyInternalPageSize is the bounded page size used when loading every
@@ -3998,21 +3859,12 @@ func VirtualKeySearchTerm(search string) string {
 // clauses of their own (enterprise adds the assigned user, whose link table it
 // alone knows about) without restating these three.
 //
-// Subqueries rather than joins: a join against teams/customers would multiply
-// rows. The subqueries go through
-// Model() so GORM's soft-delete scope applies and a deleted team cannot
-// resurrect its keys into the results.
+// A subquery rather than a join: a join against the owner records would multiply rows and collide
+// with the budget_spent sort join.
 func VirtualKeySearchConditions(db *gorm.DB, search string) *gorm.DB {
 	term := VirtualKeySearchTerm(search)
-	teamIDs := db.Model(&tables.TableTeam{}).
-		Select("id").
-		Where("LOWER(name) LIKE ?", term)
-	customerIDs := db.Model(&tables.TableCustomer{}).
-		Select("id").
-		Where("LOWER(name) LIKE ?", term)
 	return db.Where("LOWER(governance_virtual_keys.name) LIKE ?", term).
-		Or("governance_virtual_keys.team_id IN (?)", teamIDs).
-		Or("governance_virtual_keys.customer_id IN (?)", customerIDs).
+		Or("EXISTS (SELECT 1 FROM governance_entities e WHERE e.entity_type = governance_virtual_keys.owner_type AND e.id = governance_virtual_keys.owner_id AND LOWER(e.name) LIKE ?)", term).
 		Or(`LOWER(governance_virtual_keys.metadata) LIKE ? ESCAPE '\'`, virtualKeyMetadataSearchTerm(search))
 }
 
@@ -4133,17 +3985,9 @@ func (s *RDBConfigStore) getVirtualKeysWindow(ctx context.Context, db *gorm.DB, 
 	// result set; the enterprise store overrides this method to honour it.
 	var assignmentClauses []string
 	var assignmentArgs []interface{}
-	if params.CustomerID != "" {
-		assignmentClauses = append(assignmentClauses, "customer_id = ?")
-		assignmentArgs = append(assignmentArgs, params.CustomerID)
-	}
-	if params.TeamID != "" {
-		assignmentClauses = append(assignmentClauses, "team_id = ?")
-		assignmentArgs = append(assignmentArgs, params.TeamID)
-	}
-	if params.BusinessUnitID != "" {
-		assignmentClauses = append(assignmentClauses, "business_unit_id = ?")
-		assignmentArgs = append(assignmentArgs, params.BusinessUnitID)
+	for _, owner := range params.Owners {
+		assignmentClauses = append(assignmentClauses, "(owner_type = ? AND owner_id = ?)")
+		assignmentArgs = append(assignmentArgs, owner.Type, owner.ID)
 	}
 	if params.UserID != "" {
 		assignmentClauses = append(assignmentClauses, "1 = 0")
@@ -4384,7 +4228,7 @@ func (s *RDBConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *table
 				virtualKey.RateLimitID = nil
 			}
 		}
-		columns := []string{"name", "description", "value", "is_active", "expires_at", "delete_after_expire", "team_id", "customer_id", "business_unit_id", "rate_limit_id", "calendar_aligned", "allow_all_providers", "disable_content_logging", "config_hash", "updated_at", "encryption_status", "value_hash", "previous_value", "previous_value_hash", "previous_value_expires_at", "rotated_at"}
+		columns := []string{"name", "description", "value", "is_active", "expires_at", "delete_after_expire", "owner_type", "owner_id", "rate_limit_id", "calendar_aligned", "allow_all_providers", "disable_content_logging", "config_hash", "updated_at", "encryption_status", "value_hash", "previous_value", "previous_value_hash", "previous_value_expires_at", "rotated_at"}
 		// Nil metadata means the caller did not set it (a config.json entry without a metadata
 		// field, or an update of other fields), so the stored metadata is kept. An empty map is an
 		// explicit clear and is written (as NULL, see BeforeSave). Decided here, before BeforeSave
@@ -5362,386 +5206,6 @@ func (s *RDBConfigStore) DeleteVirtualKeyMCPConfig(ctx context.Context, id uint,
 	return txDB.WithContext(ctx).Delete(&tables.TableVirtualKeyMCPConfig{}, "id = ?", id).Error
 }
 
-const teamSelectWithVKCount = "governance_teams.*, (SELECT COUNT(*) FROM governance_virtual_keys WHERE team_id = governance_teams.id) AS virtual_key_count"
-
-// GetTeams retrieves all teams from the database.
-//
-// When ctx carries a QueryScope, the query is narrowed to teams the
-// caller is allowed to see.
-func (s *RDBConfigStore) GetTeams(ctx context.Context, customerID string) ([]tables.TableTeam, error) {
-	// Preload relationships for complete information
-	query := s.ScopedDB(ctx).
-		Select(teamSelectWithVKCount).
-		Preload("Customer").Preload("Budgets").Preload("RateLimit")
-	// Optional filtering by customer
-	if customerID != "" {
-		query = query.Where("customer_id = ?", customerID)
-	}
-	var teams []tables.TableTeam
-	if err := query.Order("created_at ASC").Find(&teams).Error; err != nil {
-		return nil, err
-	}
-	return teams, nil
-}
-
-// GetTeamsPaginated retrieves teams with pagination, filtering, and search support.
-//
-// When ctx carries a QueryScope, the query is narrowed to teams the
-// caller is allowed to see.
-func (s *RDBConfigStore) GetTeamsPaginated(ctx context.Context, params TeamsQueryParams) ([]tables.TableTeam, int64, error) {
-	baseQuery := s.ScopedDB(ctx).Model(&tables.TableTeam{})
-
-	if params.CustomerID != "" {
-		baseQuery = baseQuery.Where("customer_id = ?", params.CustomerID)
-	}
-	if params.Search != "" {
-		search := "%" + strings.ToLower(params.Search) + "%"
-		baseQuery = baseQuery.Where("LOWER(name) LIKE ?", search)
-	}
-
-	var totalCount int64
-	if err := baseQuery.Count(&totalCount).Error; err != nil {
-		return nil, 0, err
-	}
-
-	limit := params.Limit
-	offset := params.Offset
-	if limit <= 0 {
-		limit = 25
-	}
-	if offset < 0 {
-		offset = 0
-	}
-
-	var teams []tables.TableTeam
-	if err := baseQuery.
-		Select(teamSelectWithVKCount).
-		Preload("Customer").Preload("Budgets").Preload("RateLimit").
-		Order("created_at ASC, id ASC").
-		Offset(offset).Limit(limit).
-		Find(&teams).Error; err != nil {
-		return nil, 0, err
-	}
-
-	return teams, totalCount, nil
-}
-
-// GetTeam retrieves a specific team from the database.
-//
-// When ctx carries a QueryScope, a team that doesn't satisfy the scope
-// returns ErrNotFound; the caller cannot distinguish "doesn't exist"
-// from "not visible," matching the leak-prevention contract used by
-// the other governance entities.
-func (s *RDBConfigStore) GetTeam(ctx context.Context, id string, tx ...*gorm.DB) (*tables.TableTeam, error) {
-	var team tables.TableTeam
-	if err := s.ScopedDB(ctx, tx...).
-		Select(teamSelectWithVKCount).
-		Preload("Customer").Preload("Budgets").Preload("RateLimit").
-		First(&team, "governance_teams.id = ?", id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	return &team, nil
-}
-
-// GetTeamByName retrieves a team by name. When customerID is non-empty the lookup is scoped to that customer
-func (s *RDBConfigStore) GetTeamByName(ctx context.Context, name string, customerID string) (*tables.TableTeam, error) {
-	var team tables.TableTeam
-	q := s.DB().WithContext(ctx).
-		Select(teamSelectWithVKCount).
-		Preload("Customer").Preload("Budgets").Preload("RateLimit").
-		Where("name = ?", name)
-	if customerID != "" {
-		q = q.Where("customer_id = ?", customerID)
-	}
-
-	if err := q.First(&team).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	return &team, nil
-}
-
-// GetTeamBySourceID retrieves a team by its source ID.
-func (s *RDBConfigStore) GetTeamBySourceID(ctx context.Context, sourceID string) (*tables.TableTeam, error) {
-	sourceID = strings.TrimSpace(sourceID)
-	if sourceID == "" {
-		return nil, ErrNotFound
-	}
-	var team tables.TableTeam
-	if err := s.DB().WithContext(ctx).
-		Select(teamSelectWithVKCount).
-		Preload("Customer").Preload("Budgets").Preload("RateLimit").
-		Where("source_id = ?", sourceID).
-		First(&team).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	return &team, nil
-}
-
-// CreateTeam creates a new team in the database.
-func (s *RDBConfigStore) CreateTeam(ctx context.Context, team *tables.TableTeam, tx ...*gorm.DB) error {
-	var txDB *gorm.DB
-	if len(tx) > 0 {
-		txDB = tx[0]
-	} else {
-		txDB = s.DB()
-	}
-	if err := txDB.WithContext(ctx).Create(team).Error; err != nil {
-		return s.parseGormError(err)
-	}
-	return nil
-}
-
-// UpdateTeam updates an existing team in the database.
-func (s *RDBConfigStore) UpdateTeam(ctx context.Context, team *tables.TableTeam, tx ...*gorm.DB) error {
-	var txDB *gorm.DB
-	if len(tx) > 0 {
-		txDB = tx[0]
-	} else {
-		txDB = s.DB()
-	}
-	// created_at is immutable: Save writes every column, so a caller passing a row it
-	// didn't read from the DB (e.g. a config.json reload) would otherwise zero it out.
-	// A missing row is not an error here — this also serves create-or-update callers,
-	// so fall through to Save and let it insert.
-	if team.ID != "" {
-		var existing tables.TableTeam
-		if err := txDB.WithContext(ctx).Select("created_at").First(&existing, "id = ?", team.ID).Error; err == nil {
-			team.CreatedAt = existing.CreatedAt
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-	}
-	// Save would write the preloaded Customer back and copy its id over CustomerID, so a team
-	// moved to another customer (or detached) would snap back; loaded virtual keys would likewise be
-	// repointed at this team. Budgets and the rate limit are still saved with the team, which config
-	// sync relies on for inline declarations.
-	if err := txDB.WithContext(ctx).Omit("Customer", "VirtualKeys").Save(team).Error; err != nil {
-		return s.parseGormError(err)
-	}
-	return nil
-}
-
-// DeleteTeam deletes a team from the database.
-// Owned budgets cascade via the governance_budgets.team_id FK.
-// Rate limit is a sibling row (team holds a FK to it) — deleted explicitly.
-func (s *RDBConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) error {
-	if len(tx) == 0 || tx[0] == nil {
-		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
-			return s.DeleteTeam(ctx, id, transaction)
-		})
-	}
-
-	txDB := tx[0]
-	var team tables.TableTeam
-	if err := dbForUpdate(txDB.WithContext(ctx)).Preload("RateLimit").First(&team, "id = ?", id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
-		}
-		return err
-	}
-	// Set team_id to null for all virtual keys associated with the team
-	if err := txDB.WithContext(ctx).Model(&tables.TableVirtualKey{}).Where("team_id = ?", id).Update("team_id", nil).Error; err != nil {
-		return err
-	}
-	rateLimitID := team.RateLimitID
-	// Delete the team - owned budgets cascade via FK on governance_budgets.team_id
-	if err := txDB.WithContext(ctx).Delete(&tables.TableTeam{}, "id = ?", id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
-		}
-		return err
-	}
-	if err := tables.DeleteEntityRecord(txDB.WithContext(ctx), tables.EntityTypeTeam, id); err != nil {
-		return err
-	}
-	// Delete the team's rate limit if it exists
-	if rateLimitID != nil {
-		if err := txDB.WithContext(ctx).Delete(&tables.TableRateLimit{}, "id = ?", *rateLimitID).Error; err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// GetCustomers retrieves all customers from the database.
-//
-// When ctx carries a QueryScope, the query is narrowed to customers
-// the caller is allowed to see.
-func (s *RDBConfigStore) GetCustomers(ctx context.Context) ([]tables.TableCustomer, error) {
-	var customers []tables.TableCustomer
-	if err := preloadCustomerRelations(s.ScopedDB(ctx), "").
-		Order("created_at ASC").
-		Find(&customers).Error; err != nil {
-		return nil, err
-	}
-	for i := range customers {
-		customers[i].VirtualKeyCount = len(customers[i].VirtualKeys)
-	}
-	return customers, nil
-}
-
-// GetCustomersPaginated retrieves customers with pagination and optional
-// search filtering.
-//
-// When ctx carries a QueryScope, the query is narrowed to customers
-// the caller is allowed to see.
-func (s *RDBConfigStore) GetCustomersPaginated(ctx context.Context, params CustomersQueryParams) ([]tables.TableCustomer, int64, error) {
-	baseQuery := s.ScopedDB(ctx).Model(&tables.TableCustomer{})
-	if params.Search != "" {
-		search := "%" + strings.ToLower(params.Search) + "%"
-		baseQuery = baseQuery.Where("LOWER(name) LIKE ?", search)
-	}
-	var totalCount int64
-	if err := baseQuery.Count(&totalCount).Error; err != nil {
-		return nil, 0, err
-	}
-	limit := params.Limit
-	offset := params.Offset
-	if limit <= 0 {
-		limit = 25
-	} else if limit > 100 {
-		limit = 100
-	}
-	if offset < 0 {
-		offset = 0
-	}
-	var customers []tables.TableCustomer
-	if err := baseQuery.
-		Preload("Budgets").
-		Preload("RateLimit").
-		Order("created_at ASC, id ASC").
-		Offset(offset).Limit(limit).
-		Find(&customers).Error; err != nil {
-		return nil, 0, err
-	}
-	if err := s.attachCustomerVirtualKeyCounts(ctx, customers); err != nil {
-		return nil, 0, err
-	}
-	if err := s.attachCustomerTeamCounts(ctx, customers); err != nil {
-		return nil, 0, err
-	}
-	return customers, totalCount, nil
-}
-
-// GetCustomer retrieves a specific customer from the database.
-//
-// When ctx carries a QueryScope, a customer that doesn't satisfy the
-// scope returns ErrNotFound; the caller cannot distinguish "doesn't
-// exist" from "not visible," matching the leak-prevention contract
-// used by the other governance entities.
-func (s *RDBConfigStore) GetCustomer(ctx context.Context, id string, tx ...*gorm.DB) (*tables.TableCustomer, error) {
-	var customer tables.TableCustomer
-	if err := preloadCustomerRelations(s.ScopedDB(ctx, tx...), "").
-		First(&customer, "governance_customers.id = ?", id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	customer.VirtualKeyCount = len(customer.VirtualKeys)
-	return &customer, nil
-}
-
-// CreateCustomer creates a new customer in the database.
-func (s *RDBConfigStore) CreateCustomer(ctx context.Context, customer *tables.TableCustomer, tx ...*gorm.DB) error {
-	var txDB *gorm.DB
-	if len(tx) > 0 {
-		txDB = tx[0]
-	} else {
-		txDB = s.DB()
-	}
-	if err := txDB.WithContext(ctx).Create(customer).Error; err != nil {
-		return s.parseGormError(err)
-	}
-	return nil
-}
-
-// UpdateCustomer updates an existing customer in the database.
-func (s *RDBConfigStore) UpdateCustomer(ctx context.Context, customer *tables.TableCustomer, tx ...*gorm.DB) error {
-	var txDB *gorm.DB
-	if len(tx) > 0 {
-		txDB = tx[0]
-	} else {
-		txDB = s.DB()
-	}
-	// created_at is immutable: Save writes every column, so a caller passing a row it
-	// didn't read from the DB (e.g. a config.json reload) would otherwise zero it out.
-	// A missing row is not an error here — this also serves create-or-update callers,
-	// so fall through to Save and let it insert.
-	if customer.ID != "" {
-		var existing tables.TableCustomer
-		if err := txDB.WithContext(ctx).Select("created_at").First(&existing, "id = ?", customer.ID).Error; err == nil {
-			customer.CreatedAt = existing.CreatedAt
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-	}
-	// Saving the loaded teams and virtual keys would repoint each one's customer_id at this
-	// customer, including one that moved to another customer after this row was read. Budgets and
-	// the rate limit are still saved with the customer, which config sync relies on for inline
-	// declarations.
-	if err := txDB.WithContext(ctx).Omit("Teams", "VirtualKeys").Save(customer).Error; err != nil {
-		return s.parseGormError(err)
-	}
-	return nil
-}
-
-// DeleteCustomer deletes a customer from the database.
-func (s *RDBConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) error {
-	if len(tx) == 0 || tx[0] == nil {
-		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
-			return s.DeleteCustomer(ctx, id, transaction)
-		})
-	}
-
-	txDB := tx[0]
-	var customer tables.TableCustomer
-	if err := dbForUpdate(txDB.WithContext(ctx)).Preload("RateLimit").First(&customer, "id = ?", id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
-		}
-		return err
-	}
-	// Null out customer_id on associated VKs and teams before deleting the customer row.
-	if err := txDB.WithContext(ctx).Model(&tables.TableVirtualKey{}).Where("customer_id = ?", id).Update("customer_id", nil).Error; err != nil {
-		return err
-	}
-	// Set customer_id to null for all teams associated with the customer
-	if err := txDB.WithContext(ctx).Model(&tables.TableTeam{}).Where("customer_id = ?", id).Update("customer_id", nil).Error; err != nil {
-		return err
-	}
-	rateLimitID := customer.RateLimitID
-	// Explicitly delete owned budgets before the customer row. FK cascades cannot
-	// be relied on across all dialects for constraints added to pre-existing tables.
-	if err := txDB.WithContext(ctx).Where("customer_id = ?", id).Delete(&tables.TableBudget{}).Error; err != nil {
-		return err
-	}
-	if err := txDB.WithContext(ctx).Delete(&tables.TableCustomer{}, "id = ?", id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
-		}
-		return err
-	}
-	if err := tables.DeleteEntityRecord(txDB.WithContext(ctx), tables.EntityTypeCustomer, id); err != nil {
-		return err
-	}
-	if rateLimitID != nil {
-		if err := txDB.WithContext(ctx).Delete(&tables.TableRateLimit{}, "id = ?", *rateLimitID).Error; err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // GetRateLimits retrieves all rate limits from the database.
 func (s *RDBConfigStore) GetRateLimits(ctx context.Context) ([]tables.TableRateLimit, error) {
 	var rateLimits []tables.TableRateLimit
@@ -5984,11 +5448,8 @@ func (s *RDBConfigStore) UpdateBudget(ctx context.Context, budget *tables.TableB
 		if ownerBudget.ProviderConfigID == nil {
 			ownerBudget.ProviderConfigID = existing.ProviderConfigID
 		}
-		if ownerBudget.TeamID == nil {
-			ownerBudget.TeamID = existing.TeamID
-		}
-		if ownerBudget.CustomerID == nil {
-			ownerBudget.CustomerID = existing.CustomerID
+		if ownerBudget.OwnerType == nil || ownerBudget.OwnerID == nil {
+			ownerBudget.OwnerType, ownerBudget.OwnerID = existing.OwnerType, existing.OwnerID
 		}
 		if err := lockBudgetOwner(ctx, txDB, ownerBudget); err != nil {
 			return err
@@ -6012,12 +5473,11 @@ func (s *RDBConfigStore) UpdateBudget(ctx context.Context, budget *tables.TableB
 		budget.CurrentUsage = existing.CurrentUsage
 		budget.LastReset = existing.LastReset
 		budget.UsageResetEpoch = existing.UsageResetEpoch
-		// A write that names no owner at all keeps the business unit the row already has: a budget a
-		// unit links by budget_id is written here naming no owner, and saving the row as given would
-		// detach it from its unit with nothing on the unit's side to notice. A write that names any
-		// owner is an ownership change and is applied as given.
+		// A write that names no owner at all keeps the owner the row already has: config.json writes a
+		// budget by id without its holder, and saving it as given would detach it from the record that
+		// holds it. A write that names any owner is an ownership change and is applied as given.
 		if budgetNamesNoOwner(budget) {
-			budget.BusinessUnitID = existing.BusinessUnitID
+			budget.OwnerType, budget.OwnerID = existing.OwnerType, existing.OwnerID
 		}
 		// Preserve MC ownership if already migrated; config.json sync would otherwise revert it.
 		if existing.ModelConfigID != nil {
@@ -7078,8 +6538,6 @@ func (s *RDBConfigStore) DeleteModelConfig(ctx context.Context, id string, tx ..
 // GetGovernanceConfig retrieves the governance configuration from the database.
 func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context) (*GovernanceConfig, error) {
 	var virtualKeys []tables.TableVirtualKey
-	var teams []tables.TableTeam
-	var customers []tables.TableCustomer
 	var budgets []tables.TableBudget
 	var rateLimits []tables.TableRateLimit
 	var modelConfigs []tables.TableModelConfig
@@ -7093,12 +6551,13 @@ func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context) (*GovernanceCo
 		return nil, err
 	}
 	virtualKeys = loadedVKs
-	if err := s.DB().WithContext(ctx).
-		Select(teamSelectWithVKCount).
-		Find(&teams).Error; err != nil {
+	// The organization: every record with the limits it holds, and every link.
+	entities, _, err := s.GetEntities(ctx, EntitiesQueryParams{WithLimits: true, WithCounts: true})
+	if err != nil {
 		return nil, err
 	}
-	if err := s.DB().WithContext(ctx).Find(&customers).Error; err != nil {
+	entityLinks, err := s.GetEntityLinks(ctx, EntityLinksQueryParams{})
+	if err != nil {
 		return nil, err
 	}
 	if err := s.DB().WithContext(ctx).Find(&budgets).Error; err != nil {
@@ -7124,7 +6583,7 @@ func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context) (*GovernanceCo
 		return nil, err
 	}
 	// Check if any config is present
-	if len(virtualKeys) == 0 && len(teams) == 0 && len(customers) == 0 && len(budgets) == 0 && len(rateLimits) == 0 && len(modelConfigs) == 0 && len(providers) == 0 && len(governanceConfigs) == 0 && len(routingRules) == 0 && len(pricingOverrides) == 0 {
+	if len(virtualKeys) == 0 && len(entities) == 0 && len(budgets) == 0 && len(rateLimits) == 0 && len(modelConfigs) == 0 && len(providers) == 0 && len(governanceConfigs) == 0 && len(routingRules) == 0 && len(pricingOverrides) == 0 {
 		return nil, nil
 	}
 	var authConfig *AuthConfig
@@ -7204,8 +6663,10 @@ func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context) (*GovernanceCo
 	}
 	return &GovernanceConfig{
 		VirtualKeys:              virtualKeys,
-		Teams:                    teams,
-		Customers:                customers,
+		Entities:                 entities,
+		EntityLinks:              entityLinks,
+		Teams:                    teamConfigsOf(entities, entityLinks),
+		Customers:                customerConfigsOf(entities),
 		Budgets:                  budgets,
 		RateLimits:               rateLimits,
 		ModelConfigs:             modelConfigs,
@@ -11598,4 +11059,26 @@ func deleteDiscoveriesOfCredentials(tx *gorm.DB, credentials *gorm.DB, table str
 		return fmt.Errorf("failed to delete the per-user discoveries of swept %s: %w", table, err)
 	}
 	return nil
+}
+
+// teamConfigsOf reads the stored team records in the config shape, for the config.json merge.
+func teamConfigsOf(records []tables.TableEntity, links []tables.TableEntityLink) []TeamConfig {
+	var out []TeamConfig
+	for _, record := range records {
+		if record.EntityType == tables.EntityTypeTeam {
+			out = append(out, TeamConfigFromRecord(record, links))
+		}
+	}
+	return out
+}
+
+// customerConfigsOf reads the stored customer records in the config shape.
+func customerConfigsOf(records []tables.TableEntity) []CustomerConfig {
+	var out []CustomerConfig
+	for _, record := range records {
+		if record.EntityType == tables.EntityTypeCustomer {
+			out = append(out, CustomerConfigFromRecord(record))
+		}
+	}
+	return out
 }

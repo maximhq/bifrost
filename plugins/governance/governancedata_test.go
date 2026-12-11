@@ -11,25 +11,26 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // TestGovernanceDataFromRowsServesFullRowsWithLiveUsage checks the snapshot admin reads serve: rows
-// carry every column the config store holds (a key's description and creation time, a team's
-// customer), every key is listed once under its ID, during a rotation's grace period and when its
-// value names an environment variable that no longer resolves too, teams count each of their keys
-// once, and budgets carry the usage charged since the rows were read.
+// carry every column the config store holds (a key's description and creation time, its owner's
+// name), every key is listed once under its ID, during a rotation's grace period and when its
+// value names an environment variable that no longer resolves too, records count each of their
+// keys once, and budgets carry the usage charged since the rows were read.
 func TestGovernanceDataFromRowsServesFullRowsWithLiveUsage(t *testing.T) {
 	ctx := context.Background()
 	customer := buildCustomer("cust-1", "Acme", nil)
 	team := buildTeam("team-1", "Platform", nil)
-	team.CustomerID = &customer.ID
 	budget := buildBudget("vk-budget", 100, "1d")
 	vk := buildVirtualKeyWithBudget("vk-1", "sk-bf-current", "rotating key", budget)
 	vk.Description = "kept in the row only"
-	vk.TeamID = &team.ID
+	ownedBy(vk, team)
 	grace := time.Now().Add(time.Hour)
 	vk.PreviousValue = *schemas.NewSecretVar("sk-bf-previous")
 	vk.PreviousValueExpiresAt = &grace
@@ -37,8 +38,8 @@ func TestGovernanceDataFromRowsServesFullRowsWithLiveUsage(t *testing.T) {
 	fromEnv := buildVirtualKey("vk-env", "env.GOVERNANCE_TEST_KEY_VALUE", "key read from the environment", true)
 
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Customers:   []configstoreTables.TableCustomer{*customer},
-		Teams:       []configstoreTables.TableTeam{*team},
+		Entities:    []configstoreTables.TableEntity{*customer, *team},
+		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk, *fromEnv},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil)
@@ -59,12 +60,12 @@ func TestGovernanceDataFromRowsServesFullRowsWithLiveUsage(t *testing.T) {
 	assert.False(t, current.CreatedAt.IsZero(), "the row's creation time is served")
 	require.Len(t, current.Budgets, 1)
 	assert.Equal(t, 12.5, current.Budgets[0].CurrentUsage, "budgets carry live usage")
-	require.NotNil(t, current.Team)
-	assert.Equal(t, "Platform", current.Team.Name)
-	require.Contains(t, data.Teams, "team-1")
-	assert.Equal(t, int64(1), data.Teams["team-1"].VirtualKeyCount, "a team counts each of its keys once")
-	require.NotNil(t, data.Teams["team-1"].Customer)
-	assert.Equal(t, "Acme", data.Teams["team-1"].Customer.Name)
+	require.NotNil(t, current.Owner)
+	assert.Equal(t, "Platform", current.Owner.Name)
+	require.Contains(t, data.Entities[schemas.EntityTypeTeam], "team-1")
+	assert.Equal(t, int64(1), data.Entities[schemas.EntityTypeTeam]["team-1"].VirtualKeyCount, "a record counts each of its keys once")
+	require.Contains(t, data.Entities[schemas.EntityTypeCustomer], "cust-1")
+	assert.Equal(t, "Acme", data.Entities[schemas.EntityTypeCustomer]["cust-1"].Name)
 	assert.Equal(t, 12.5, data.Budgets[budget.ID].CurrentUsage)
 }
 
@@ -231,7 +232,7 @@ func TestLimitHooksWrapLimitChanges(t *testing.T) {
 }
 
 // TestGetGovernanceDataHoldsTheRecords checks the snapshot a governance store hands out: the
-// collections' own records of every key, team, customer and model config, each list in ID order and
+// collections' own records of every key, entity record and model config, each list in ID order and
 // a key whose value could not be resolved included, and every budget and rate limit with the usage
 // charged since it was loaded.
 func TestGetGovernanceDataHoldsTheRecords(t *testing.T) {
@@ -241,8 +242,10 @@ func TestGetGovernanceDataHoldsTheRecords(t *testing.T) {
 	budget := buildBudget("vk-budget", 100, "1d")
 	rateLimit := buildRateLimit("mc-rate-limit", 1000, 10)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Customers: []configstoreTables.TableCustomer{*buildCustomer("cust-2", "Second", nil), *buildCustomer("cust-1", "First", nil)},
-		Teams:     []configstoreTables.TableTeam{*buildTeam("team-2", "Second", nil), *buildTeam("team-1", "First", nil)},
+		Entities: []configstoreTables.TableEntity{
+			*buildCustomer("cust-2", "Second", nil), *buildCustomer("cust-1", "First", nil),
+			*buildTeam("team-2", "Second", nil), *buildTeam("team-1", "First", nil),
+		},
 		VirtualKeys: []configstoreTables.TableVirtualKey{
 			*buildVirtualKeyWithBudget("vk-2", "sk-bf-resolved", "resolved", budget),
 			*buildVirtualKey("vk-1", "env."+valueEnv, "from env", true),
@@ -266,17 +269,15 @@ func TestGetGovernanceDataHoldsTheRecords(t *testing.T) {
 		assert.Same(t, record, snapshot.VirtualKeys[i], "the snapshot holds the collection's own record of %s, in ID order", id)
 	}
 	assert.Empty(t, snapshot.VirtualKeys[0].Value, "a key whose value could not be resolved is still held")
-	require.Len(t, snapshot.Teams, 2)
-	for i, id := range []string{"team-1", "team-2"} {
-		record, ok := collections.Teams.Get(id)
-		require.True(t, ok, id)
-		assert.Same(t, record, snapshot.Teams[i], "team %s", id)
+	records := []entitygraph.Ref{
+		{Type: schemas.EntityTypeCustomer, ID: "cust-1"}, {Type: schemas.EntityTypeCustomer, ID: "cust-2"},
+		{Type: schemas.EntityTypeTeam, ID: "team-1"}, {Type: schemas.EntityTypeTeam, ID: "team-2"},
 	}
-	require.Len(t, snapshot.Customers, 2)
-	for i, id := range []string{"cust-1", "cust-2"} {
-		record, ok := collections.Customers.Get(id)
-		require.True(t, ok, id)
-		assert.Same(t, record, snapshot.Customers[i], "customer %s", id)
+	require.Len(t, snapshot.Entities, len(records))
+	for i, ref := range records {
+		record, ok := collections.Entities.Get(registry.EntityKey(ref.Type, ref.ID))
+		require.True(t, ok, ref.ID)
+		assert.Same(t, record, snapshot.Entities[i], "record %s %s, ordered by type then ID", ref.Type, ref.ID)
 	}
 	require.Len(t, snapshot.ModelConfigs, 1)
 	modelConfig, ok := collections.ModelConfigs.Get("mc-1")
