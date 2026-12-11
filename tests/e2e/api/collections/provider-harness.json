@@ -392376,6 +392376,13 @@
                   "pm.test('returns valid anthropic message response', function () {",
                   "  pm.expect(body.type, JSON.stringify(body)).to.eql('message');",
                   "  pm.expect(body.content, JSON.stringify(body)).to.be.an('array').and.not.be.empty;",
+                  "});",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('forwarded raw request preserves thinking.type and output_config.effort', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 400)).to.be.an('object');",
+                  "  pm.expect((rr.thinking || {}).type, JSON.stringify(rr)).to.eql('adaptive');",
+                  "  pm.expect((rr.output_config || {}).effort, JSON.stringify(rr)).to.eql('high');",
                   "});"
                 ]
               }
@@ -392391,6 +392398,10 @@
               {
                 "key": "User-Agent",
                 "value": "claude-cli/2.1.0 (external, cli)"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
               }
             ],
             "body": {
@@ -392424,6 +392435,22 @@
                   "pm.test('streams anthropic SSE events', function () {",
                   "  pm.expect(rawText).to.include('message_start');",
                   "  pm.expect(rawText).to.include('message_stop');",
+                  "});",
+                  "var rr = null;",
+                  "rawText.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (!line.startsWith('data:')) { return; }",
+                  "  var payload = line.slice(5).trim();",
+                  "  if (!payload || payload === '[DONE]') { return; }",
+                  "  try {",
+                  "    var evt = JSON.parse(payload);",
+                  "    var cand = (evt.extra_fields || {}).raw_request;",
+                  "    if (cand) { rr = typeof cand === 'string' ? JSON.parse(cand) : cand; }",
+                  "  } catch (e) {}",
+                  "});",
+                  "pm.test('streamed forwarded raw request preserves thinking.type and output_config.effort', function () {",
+                  "  pm.expect(rr, 'raw_request missing from SSE frames: ' + rawText.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect((rr.thinking || {}).type, JSON.stringify(rr)).to.eql('adaptive');",
+                  "  pm.expect((rr.output_config || {}).effort, JSON.stringify(rr)).to.eql('high');",
                   "});"
                 ]
               }
@@ -392439,6 +392466,10 @@
               {
                 "key": "User-Agent",
                 "value": "claude-cli/2.1.0 (external, cli)"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
               }
             ],
             "body": {

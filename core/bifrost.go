@@ -6605,7 +6605,6 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 
 	// "pipeline-pre" overhead phase: the LLM pre-hook pipeline glue (loop + pool
 	// around the per-plugin spans that nest inside it), previously part of the residual.
-	bifrost.prepareCustomAnthropicPassthroughBeforePreHooks(ctx, provider, req)
 	preMutateSnap := snapshotTypedRequestForPassthroughCheck(ctx, req)
 	prePipeSpan := bifrost.startCoreSpan(ctx, "pipeline-pre")
 	pipeline := bifrost.getPluginPipeline()
@@ -6901,7 +6900,6 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 
 	// "pipeline-pre" overhead phase: the LLM pre-hook pipeline glue (loop + pool
 	// around the per-plugin spans that nest inside it), mirroring tryRequest.
-	bifrost.prepareCustomAnthropicPassthroughBeforePreHooks(ctx, provider, req)
 	preMutateSnap := snapshotTypedRequestForPassthroughCheck(ctx, req)
 	prePipeSpan := bifrost.startCoreSpan(ctx, "pipeline-pre")
 	// RequestType, Provider, OriginalModelRequested, and ResolvedModelUsed are always
@@ -8365,17 +8363,6 @@ func typedRequestChangedSinceSnapshot(before []byte, after *schemas.BifrostReque
 		afterBytes, _ = json.Marshal(after.ChatRequest)
 	}
 	return !bytes.Equal(before, afterBytes)
-}
-
-func (bifrost *Bifrost) prepareCustomAnthropicPassthroughBeforePreHooks(ctx *schemas.BifrostContext, provider schemas.ModelProvider, req *schemas.BifrostRequest) {
-	if ctx == nil || req == nil || bifrost.account == nil || provider == "" || IsStandardProvider(provider) {
-		return
-	}
-	config, err := bifrost.account.GetConfigForProvider(provider)
-	if err != nil || config == nil || config.CustomProviderConfig == nil || config.CustomProviderConfig.BaseProviderType != schemas.Anthropic {
-		return
-	}
-	enableAnthropicPassthroughForCustomBaseProvider(ctx, config.CustomProviderConfig.BaseProviderType, config, req)
 }
 
 // enableAnthropicPassthroughForCustomBaseProvider enables raw Anthropic passthrough for

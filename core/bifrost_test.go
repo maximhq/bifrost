@@ -12611,6 +12611,30 @@ func TestEnableAnthropicPassthroughForCustomBaseProvider(t *testing.T) {
 		}
 	})
 
+	t.Run("snapshot detects pre-hook mutation before late raw decision", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+
+		req := newReqWithRaw()
+		req.ResponsesRequest.Params = &schemas.ResponsesParameters{}
+		snap := snapshotTypedRequestForPassthroughCheck(ctx, req)
+		if len(snap) == 0 {
+			t.Fatal("expected non-empty snapshot when UseRawRequestBody is unset")
+		}
+
+		maxTokens := 256
+		req.ResponsesRequest.Params.MaxOutputTokens = &maxTokens
+		if !typedRequestChangedSinceSnapshot(snap, req) {
+			t.Fatal("expected typedRequestChangedSinceSnapshot to detect MaxOutputTokens mutation")
+		}
+		ctx.SetValue(customAnthropicPreHookMutatedKey, true)
+
+		enableAnthropicPassthroughForCustomBaseProvider(ctx, schemas.Anthropic, customAnthropicCfg, req)
+		if got, set := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !set || got {
+			t.Fatalf("expected UseRawRequestBody explicitly set to false after pre-hook mutation, got set=%v val=%v", set, got)
+		}
+	})
+
 	t.Run("skips for non-anthropic custom base provider", func(t *testing.T) {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
