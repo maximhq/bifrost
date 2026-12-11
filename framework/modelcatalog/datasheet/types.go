@@ -250,6 +250,10 @@ type Options struct {
 	InputCostPerCustomSpeechAudioTokenVoiceLive    *float64 `json:"input_cost_per_custom_speech_audio_token_voice_live,omitempty"`
 	OutputCostPerCustomSpeechAudioTokenVoiceLive   *float64 `json:"output_cost_per_custom_speech_audio_token_voice_live,omitempty"`
 
+	// Realtime avatar rates, per billable second an avatar runs.
+	OutputCostPerAvatarSecond       *float64 `json:"output_cost_per_avatar_second,omitempty"`
+	OutputCostPerCustomAvatarSecond *float64 `json:"output_cost_per_custom_avatar_second,omitempty"` // Falls back to OutputCostPerAvatarSecond
+
 	// Resolution-banded video output rates, matched on the short edge of the response's
 	// size. Absent band falls back to OutputCostPerVideoPerSecond, then OutputCostPerSecond.
 	OutputCostPerVideoPerSecond480p  *float64 `json:"output_cost_per_video_per_second_480p,omitempty"`
@@ -446,6 +450,7 @@ type costInput struct {
 	videoStatus       schemas.VideoStatus
 	ocrProcessedPages *int
 	ocrIsAnnotated    *bool
+	avatar            *schemas.AvatarUsage
 	// containerIdentifierString, when non-empty, replaces the actual requested/resolved
 	// model names during pricing lookup. Used for request types whose cost is not
 	// tied to a specific model. Currently only used for container creates.
@@ -950,6 +955,9 @@ func convertEntryToTablePricing(modelKey string, entry Entry) configstoreTables.
 		InputCostPerCustomSpeechAudioTokenVoiceLive:    entry.InputCostPerCustomSpeechAudioTokenVoiceLive,
 		OutputCostPerCustomSpeechAudioTokenVoiceLive:   entry.OutputCostPerCustomSpeechAudioTokenVoiceLive,
 
+		OutputCostPerAvatarSecond:       entry.OutputCostPerAvatarSecond,
+		OutputCostPerCustomAvatarSecond: entry.OutputCostPerCustomAvatarSecond,
+
 		OutputCostPerVideoPerSecond480p:  entry.OutputCostPerVideoPerSecond480p,
 		OutputCostPerVideoPerSecond720p:  entry.OutputCostPerVideoPerSecond720p,
 		OutputCostPerVideoPerSecond1024p: entry.OutputCostPerVideoPerSecond1024p,
@@ -1104,6 +1112,9 @@ func convertTablePricingToEntry(pricing *configstoreTables.TableModelPricing) *E
 		OutputCostPerStandardSpeechAudioTokenVoiceLive: pricing.OutputCostPerStandardSpeechAudioTokenVoiceLive,
 		InputCostPerCustomSpeechAudioTokenVoiceLive:    pricing.InputCostPerCustomSpeechAudioTokenVoiceLive,
 		OutputCostPerCustomSpeechAudioTokenVoiceLive:   pricing.OutputCostPerCustomSpeechAudioTokenVoiceLive,
+
+		OutputCostPerAvatarSecond:       pricing.OutputCostPerAvatarSecond,
+		OutputCostPerCustomAvatarSecond: pricing.OutputCostPerCustomAvatarSecond,
 
 		OutputCostPerVideoPerSecond480p:  pricing.OutputCostPerVideoPerSecond480p,
 		OutputCostPerVideoPerSecond720p:  pricing.OutputCostPerVideoPerSecond720p,

@@ -46,6 +46,7 @@ Every key object supports these fields:
 | `enabled` | boolean | Set to `false` to keep the key configured but skip it during key selection. Same as the **Enabled** toggle in the UI. New keys default to `true`; omitting it on an existing key keeps the stored value (for example a UI toggle) |
 | `aliases` | object | Map logical name → actual model name for this key |
 | `use_for_batch_api` | boolean | Mark key as eligible for batch API calls |
+| `service_tier` | string | Service tier sent on chat completions and responses requests this key serves, in place of any `service_tier` the request sets; the request's own tier applies only when neither the key nor the alias sets one. An alias's `service_tier` overrides the key's. Allowed values by provider: openai `auto`, `default`, `flex`, `priority`, `fast`, `ultrafast`; azure `auto`, `default`, `flex`, `priority`; anthropic `auto`, `default`; vertex and gemini `default`, `flex`, `priority`. Other providers reject it. A provider still drops a tier the requested model does not support |
 | `oauth_key_config` | object | Mint the bearer from an OAuth token endpoint instead of carrying a static `value`. `openai` and custom providers on the `openai` base only. See below |
 
 ### OAuth-minted keys (`oauth_key_config`)
@@ -472,6 +473,33 @@ When only `region` is set, Bifrost inherits credentials from the AWS SDK default
 }
 ```
 
+**Which S3 locations virtual-key requests may name.** Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may name only the locations a key allows. This covers file upload, list, retrieve, delete and content, a batch job's input and output, and `s3://` images, documents and video sent to Converse or Nova embeddings (typed or as a raw body).
+
+- A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets, inside the prefix when one is set.
+- A key that lists no buckets refuses every S3 location a virtual-key request names, with a 403 that names the bucket. Bifrost logs one warning per provider at startup, naming such keys.
+- To keep accepting any bucket on a key that lists none, set `allow_any_bucket`. It has no effect on a key that lists buckets.
+- A batch job's input and output must both pass on the key that signs the job, and so must every location the inline records name. `output_s3_uri` is still required: Bifrost does not fill it from a default bucket.
+- Records inside an input file (`input_file_id`) are not read by Bifrost: AWS reads their media from the input's location.
+- The role a batch job runs as comes from the key: a virtual-key request may set `role_arn` in `extra_params` only to the key's `batch_role_arn`, and a key without one refuses a caller role with a 403 naming `batch_role_arn`.
+- Batch results and job counts are read from the output of the job the caller names, so that output must pass on the key that reads it.
+- A raw request body whose S3 locations cannot be read (empty, not JSON, or nested deeper than 128 levels) is refused with a 403, unless the key lists no buckets and sets `allow_any_bucket`.
+- When several keys could serve a request, Bifrost picks only among the keys that allow every location it names, read the same way as when the request is sent. A request pinned to one key is checked on that key.
+- Tool schemas and arguments, tool-result JSON, inline rerank documents and maps keyed by names the caller picks (`requestMetadata`, `promptVariables`, agent session attributes) are data, so an entry in them named like `s3Uri` is not checked. Image and document sources inside a tool result are still checked.
+- Requests without a virtual key (direct keys, no governance) keep the old behavior.
+
+```json
+{
+  "bedrock_key_config": {
+    "region": "us-east-1",
+    "access_key": "env.AWS_ACCESS_KEY_ID",
+    "secret_key": "env.AWS_SECRET_ACCESS_KEY",
+    "batch_s3_config": {
+      "allow_any_bucket": true
+    }
+  }
+}
+```
+
 </Tab>
 
 <Tab title="AWS Bedrock Mantle">
@@ -667,6 +695,29 @@ Omit `service_account_email` to call Vertex AI as the federated principal direct
 
 </Tab>
 </Tabs>
+
+**Files and Batch API - GCS bucket list:**
+
+`batch_gcs_config` lists the Cloud Storage buckets a key serves for file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's `prefix` when one is set. A `prefix` names a folder: `jobs` and `jobs/` both mean objects under `jobs/`. A request for any other location is refused with a `403` before Bifrost reads or writes Cloud Storage. Batch results first look up the job on Vertex to learn its output folder. The list also covers every value that starts with `gs://` in a request Bifrost sends to a Gemini, Veo, Imagen or embeddings model, such as a file input on chat, Responses, Interactions or embeddings, a Veo or Imagen input, and a Veo or Imagen output folder. A batch job's input file is read and each of its lines is checked the same way; an input over 100 MiB, or one named with a wildcard, is refused with a `400`. Large payload mode streams the request body to Vertex without reading it, so `gs://` URIs in that body are not checked. The raw `/vertex` passthrough route is not checked either. A key that lists no buckets accepts whichever bucket the request names.
+
+```json
+{
+  "vertex_key_config": {
+    "project_id": "my-gcp-project",
+    "region": "us-central1",
+    "batch_gcs_config": {
+      "buckets": [
+        {
+          "bucket_name": "my-vertex-batch-bucket",
+          "prefix": "batch/"
+        }
+      ]
+    }
+  }
+}
+```
+
+The list applies to file upload, list, retrieve, delete and content, to a batch job's input and output locations, and to a `gs://` file or image named in a chat or Responses request: one Bifrost reads itself for a Claude model, and one it forwards for Vertex to read for a Gemini model. A `gs://` URI inside a request sent through the GenAI route as written is not checked.
 
 </Tab>
 

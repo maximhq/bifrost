@@ -2,8 +2,12 @@ package mcp
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,11 +51,9 @@ func TestComputeDiscoveryHash_CoversToolMetadata(t *testing.T) {
 // registered callback's whole purpose (persist to DB, resync the local MCP
 // server) is wasted work when nothing actually changed.
 func TestSetClientDiscovery_UnchangedTools_DoesNotFireCallback(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := &schemas.MCPClientConfig{ID: "client-1", Name: "client-one"}
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config}
-	m.mu.Unlock()
+	putClient(m, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config})
 
 	tools := map[string]schemas.ChatTool{"echo": {Type: "function"}}
 
@@ -80,10 +82,11 @@ func TestWriteBackTools_UnchangedTools_DoesNotFireCallback(t *testing.T) {
 	manager := &MCPManager{
 		discoveryStore: NewDiscoveryStore(nil, nil),
 		logger:         &MockLogger{},
-		clientMap:      map[string]*schemas.MCPClientState{},
+		account:        newTestAccount(),
+		clientMap:      map[string]*clientConn{},
 	}
 	state, config := newSyncTestClientState("client-checker", "checker-client", schemas.MCPAuthTypeHeaders)
-	manager.clientMap[config.ID] = state
+	putClient(manager, state)
 
 	callCount := 0
 	manager.SetDiscoveryChangeCallback(func(clientID, name string, discovery *schemas.MCPDiscovery) {
@@ -102,15 +105,15 @@ func TestWriteBackTools_UnchangedTools_DoesNotFireCallback(t *testing.T) {
 	assert.Equal(t, 2, callCount, "the server legitimately losing all its tools is still a genuine change")
 }
 
-// TestAddClient_RestoreFromConfig_SeedsHashSoSubsequentIdenticalDiscoveryNoOps
-// pins that restoring already-known tools from DB (which deliberately
-// doesn't fire the callback, per TestAddClient_RestoreFromConfig_
+// TestAddClient_RestoreFromStore_SeedsHashSoSubsequentIdenticalDiscoveryNoOps
+// pins that adding a client whose discovery the store already holds (which
+// deliberately doesn't fire the callback, per TestAddClient_RestoreFromStore_
 // DoesNotFireToolsChangeCallback in toolschangecallback_test.go) still seeds
 // LastDiscoveryHash — otherwise the first real discovery after a restart would
 // look like a "change" even when it rediscovers the exact same tools,
 // causing a needless persist/resync immediately after every boot.
-func TestAddClient_RestoreFromConfig_SeedsHashSoSubsequentIdenticalDiscoveryNoOps(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+func TestAddClient_RestoreFromStore_SeedsHashSoSubsequentIdenticalDiscoveryNoOps(t *testing.T) {
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	t.Cleanup(func() { _ = m.Cleanup() })
 
 	callCount := 0
@@ -118,7 +121,6 @@ func TestAddClient_RestoreFromConfig_SeedsHashSoSubsequentIdenticalDiscoveryNoOp
 		callCount++
 	})
 
-	restoredTools := map[string]schemas.ChatTool{"tool-a": {Type: "function"}}
 	config := &schemas.MCPClientConfig{
 		ID:                "restore-seed-client",
 		Name:              "restore_seed_client",
@@ -126,14 +128,63 @@ func TestAddClient_RestoreFromConfig_SeedsHashSoSubsequentIdenticalDiscoveryNoOp
 		ConnectionString:  schemas.NewSecretVar("https://example.invalid/mcp"),
 		AuthType:          schemas.MCPAuthTypePerUserHeaders,
 		PerUserHeaderKeys: []string{"X-User-Token"},
-		DiscoveredTools:   restoredTools,
 	}
-	require.NoError(t, m.AddClient(context.Background(), config))
-	require.Equal(t, 0, callCount, "restoring from config must not itself fire")
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"tool-a": {Type: "function"}}}))
+	require.NoError(t, addClient(context.Background(), m, config))
+	require.Equal(t, 0, callCount, "adding a client the store already holds must not itself fire")
 
 	// Simulate the periodic checker rediscovering the exact same tools right
 	// after boot — must not fire, since nothing actually changed from what
 	// was restored.
 	m.SetClientDiscovery(config.ID, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"tool-a": {Type: "function"}}})
 	assert.Equal(t, 0, callCount, "rediscovering the exact tools that were just restored must not fire")
+}
+
+// TestAddClient_StoreRestoredDiscoveryWithoutTools_SeedsHash pins the same seeding for a saved
+// discovery that has no tools: the discovery store already holds what the client's row saved, as
+// a store filled from the rows at startup does, and a saved discovery with only resources, only
+// resource templates or only prompts still seeds LastDiscoveryHash. Rediscovering exactly what was
+// saved then fires no change callback and the hosted MCP server is not resynced for it. Each saved
+// discovery has the empty tool map a row reads back after a discovery that found no tools.
+func TestAddClient_StoreRestoredDiscoveryWithoutTools_SeedsHash(t *testing.T) {
+	cases := map[string]func() *schemas.MCPDiscovery{
+		"resources only": func() *schemas.MCPDiscovery {
+			return &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{}, Resources: []mcpgo.Resource{mcpgo.NewResource("file:///handbook.md", "handbook")}}
+		},
+		"resource templates only": func() *schemas.MCPDiscovery {
+			return &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{}, ResourceTemplates: []mcpgo.ResourceTemplate{mcpgo.NewResourceTemplate("repo://{name}", "repo")}}
+		},
+		"prompts only": func() *schemas.MCPDiscovery {
+			return &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{}, Prompts: []mcpgo.Prompt{mcpgo.NewPrompt("docs-review")}}
+		},
+	}
+	for name, saved := range cases {
+		t.Run(name, func(t *testing.T) {
+			// Unreachable, so the first discovery addClient runs for a client without tools fails
+			// and the identical rediscovery below is the only one.
+			down := httptest.NewServer(http.NotFoundHandler())
+			down.Close()
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+			t.Cleanup(func() { _ = m.Cleanup() })
+			var callCount atomic.Int32
+			m.SetDiscoveryChangeCallback(func(string, string, *schemas.MCPDiscovery) { callCount.Add(1) })
+
+			config := &schemas.MCPClientConfig{
+				ID: "store-restored", Name: "docs", AuthType: schemas.MCPAuthTypeHeaders, ConnectionType: schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar(down.URL), ToolsToExecute: []string{"*"}, NeedsSessionStickiness: schemas.Ptr(false),
+			}
+			require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, saved()))
+			require.NoError(t, addClient(context.Background(), m, config))
+			restored, ok := snapshotClientState(m, config.ID)
+			require.True(t, ok)
+			assert.Equal(t, computeDiscoveryHash(saved()), restored.LastDiscoveryHash, "adding the client must seed the hash from what the store holds")
+			require.Equal(t, int32(0), callCount.Load(), "adding the client must not itself fire")
+
+			m.SetClientDiscovery(config.ID, saved())
+			assert.Equal(t, int32(0), callCount.Load(), "rediscovering exactly what the store held must not fire")
+			rediscovered, ok := snapshotClientState(m, config.ID)
+			require.True(t, ok)
+			assert.Equal(t, restored.LastDiscoveryHash, rediscovered.LastDiscoveryHash, "an identical rediscovery must not change the hash")
+		})
+	}
 }

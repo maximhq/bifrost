@@ -2,6 +2,7 @@ package databricks_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,7 +21,10 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/internal/llmtests"
 	"github.com/maximhq/bifrost/core/providers/databricks"
+	"github.com/maximhq/bifrost/core/providers/gemini"
+	"github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 )
 
 func TestDatabricks(t *testing.T) {
@@ -2070,4 +2075,399 @@ func TestDatabricksDecisionWithoutAnswersFails(t *testing.T) {
 	if bErr == nil || bErr.Error == nil || bErr.Error.Message != "databricks returned no answers" {
 		t.Errorf("got %+v, %+v; want the no-answers error", resp, bErr)
 	}
+}
+
+// geminiSignatureBytes stands in for the opaque bytes behind a Gemini thought signature, about as
+// long as a real one. The 0xfb 0xff 0xbf run makes its standard and URL-safe base64 spellings differ.
+var geminiSignatureBytes = strings.Repeat("gemini-thought-\xfb\xff\xbf-signature ", 8)
+
+var (
+	geminiSignature       = base64.StdEncoding.EncodeToString([]byte(geminiSignatureBytes))
+	geminiSignatureCallID = "get_weather_ts_" + base64.RawURLEncoding.EncodeToString([]byte(geminiSignatureBytes))
+)
+
+var (
+	geminiToolCallResponse = `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"get_weather","type":"function","thoughtSignature":"` + geminiSignature + `","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+
+	geminiToolCallStream = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"get_weather","type":"function","thoughtSignature":"` + geminiSignature + `","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":null}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}` + "\n\n" +
+		"data: [DONE]\n\n"
+)
+
+// geminiWorkspace is a Model Serving workspace serving a Gemini endpoint. It declines the
+// Responses surface, answers a chat turn without a tool result with a get_weather call that
+// carries a thought signature, answers one with a tool result in text, and keeps every chat
+// body it receives.
+type geminiWorkspace struct {
+	mu     sync.Mutex
+	bodies [][]byte
+}
+
+func (w *geminiWorkspace) handler(t *testing.T) http.HandlerFunc {
+	return func(rw http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+		switch r.URL.Path {
+		case "/serving-endpoints/responses":
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(http.StatusBadRequest)
+			_, _ = rw.Write([]byte(passthroughUnsupportedBody))
+		case "/serving-endpoints/chat/completions":
+			w.mu.Lock()
+			w.bodies = append(w.bodies, body)
+			w.mu.Unlock()
+			stream := gjson.GetBytes(body, "stream").Bool()
+			callsTool := !gjson.GetBytes(body, `messages.#(role=="tool")`).Exists()
+			switch {
+			case callsTool && stream:
+				rw.Header().Set("Content-Type", "text/event-stream")
+				_, _ = rw.Write([]byte(geminiToolCallStream))
+			case callsTool:
+				rw.Header().Set("Content-Type", "application/json")
+				_, _ = rw.Write([]byte(geminiToolCallResponse))
+			case stream:
+				rw.Header().Set("Content-Type", "text/event-stream")
+				_, _ = rw.Write([]byte(stubChatStream))
+			default:
+				rw.Header().Set("Content-Type", "application/json")
+				_, _ = rw.Write([]byte(stubChatResponse))
+			}
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			rw.WriteHeader(http.StatusNotFound)
+		}
+	}
+}
+
+func (w *geminiWorkspace) lastBody() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.bodies) == 0 {
+		return nil
+	}
+	return w.bodies[len(w.bodies)-1]
+}
+
+func newGeminiWorkspace(t *testing.T) (*databricks.DatabricksProvider, *geminiWorkspace, schemas.Key) {
+	t.Helper()
+	workspace := &geminiWorkspace{}
+	provider, server := newStubProvider(t, workspace.handler(t))
+	key := schemas.Key{
+		Models: []string{"*"},
+		Value:  *schemas.NewSecretVar("dapi-test"),
+		DatabricksKeyConfig: &schemas.DatabricksKeyConfig{
+			WorkspaceURL: *schemas.NewSecretVar(serverHost(t, server)),
+		},
+	}
+	return provider, workspace, key
+}
+
+// assertThoughtSignatureOnWire checks that a replayed turn reached Databricks the way Databricks
+// returned it: the signature in the tool call's thoughtSignature field, and the call and its
+// result paired by the bare id.
+func assertThoughtSignatureOnWire(t *testing.T, body []byte) {
+	t.Helper()
+	toolCall := gjson.GetBytes(body, `messages.#(role=="assistant").tool_calls.0`)
+	if got := toolCall.Get("thoughtSignature").String(); got != geminiSignature {
+		t.Errorf("thoughtSignature on the wire: got %q, want %q\nbody: %s", got, geminiSignature, body)
+	}
+	if got := toolCall.Get("id").String(); got != "get_weather" {
+		t.Errorf("tool call id on the wire: got %q, want get_weather", got)
+	}
+	if got := gjson.GetBytes(body, `messages.#(role=="tool").tool_call_id`).String(); got != "get_weather" {
+		t.Errorf("tool result id on the wire: got %q, want get_weather", got)
+	}
+	if details := gjson.GetBytes(body, `messages.#(role=="assistant").reasoning_details`); details.Exists() {
+		t.Errorf("reasoning_details must not reach Databricks: %s", details.Raw)
+	}
+}
+
+// assertSignatureDetail checks that details carry the reasoning.encrypted entry for the get_weather call at index.
+func assertSignatureDetail(t *testing.T, details []schemas.ChatReasoningDetails, index int) {
+	t.Helper()
+	for _, detail := range details {
+		if detail.ID != nil && *detail.ID == "tool_call_get_weather" {
+			if detail.Type != schemas.BifrostReasoningDetailsTypeEncrypted || detail.Index != index ||
+				detail.Signature == nil || *detail.Signature != geminiSignature {
+				t.Errorf("reasoning_details entry: got %+v, want reasoning.encrypted at index %d carrying the signature", detail, index)
+			}
+			return
+		}
+	}
+	t.Errorf("no reasoning_details entry for tool_call_get_weather in %+v", details)
+}
+
+// TestDatabricksGeminiThoughtSignatureChat pins the thought-signature round trip on the chat
+// surface: Databricks returns it as tool_calls[].thoughtSignature, the client receives it inside
+// the tool call id after "_ts_" (as the Gemini provider returns it), and the next turn sends it
+// back to Databricks as thoughtSignature. It also pins a model switch in each direction.
+func TestDatabricksGeminiThoughtSignatureChat(t *testing.T) {
+	t.Parallel()
+	provider, workspace, key := newGeminiWorkspace(t)
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const model = "databricks-gemini-3-8-flash"
+	user := schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("What is the weather in Paris?")}}
+	toolResult := func(id string) schemas.ChatMessage {
+		return schemas.ChatMessage{
+			Role:            schemas.ChatMessageRoleTool,
+			ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new(id)},
+			Content:         &schemas.ChatMessageContent{ContentStr: new(`{"temp_c":18}`)},
+		}
+	}
+	request := func(model string, input ...schemas.ChatMessage) *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{Provider: schemas.Databricks, Model: model, Input: input}
+	}
+	// clientReplay decodes a turn the way the OpenAI-compatible routes do.
+	clientReplay := func(t *testing.T, toolCallJSON, toolCallID string, assistantFields ...string) []schemas.ChatMessage {
+		t.Helper()
+		var openaiReq openai.OpenAIChatRequest
+		body := `{"model":"m","messages":[{"role":"user","content":"What is the weather in Paris?"},` +
+			`{"role":"assistant","content":null,` + strings.Join(append(assistantFields, ""), ",") + `"tool_calls":[` + toolCallJSON + `]},` +
+			`{"role":"tool","tool_call_id":` + strconv.Quote(toolCallID) + `,"content":"{\"temp_c\":18}"}]}`
+		if err := json.Unmarshal([]byte(body), &openaiReq); err != nil {
+			t.Fatalf("decode client request: %v", err)
+		}
+		return openai.ConvertOpenAIMessagesToBifrostMessages(openaiReq.Messages)
+	}
+	clientToolCall := func(id string) string {
+		return `{"id":` + strconv.Quote(id) + `,"type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}`
+	}
+
+	t.Run("response carries the signature in the id and the replay sends it back", func(t *testing.T) {
+		resp, bErr := provider.ChatCompletion(ctx, key, request(model, user))
+		if bErr != nil {
+			t.Fatalf("ChatCompletion returned an error: %v", bErr.Error)
+		}
+		message := resp.Choices[0].Message
+		toolCall := message.ChatAssistantMessage.ToolCalls[0]
+		if toolCall.ID == nil || *toolCall.ID != geminiSignatureCallID {
+			t.Errorf("tool call id: got %v, want %q", toolCall.ID, geminiSignatureCallID)
+		}
+		wire, err := json.Marshal(toolCall)
+		if err != nil {
+			t.Fatalf("marshal tool call: %v", err)
+		}
+		if gjson.GetBytes(wire, "thoughtSignature").Exists() {
+			t.Errorf("the client must see the signature only in the id: %s", wire)
+		}
+		assertSignatureDetail(t, message.ChatAssistantMessage.ReasoningDetails, 0)
+
+		if _, bErr := provider.ChatCompletion(ctx, key, request(model, user, *message, toolResult(*toolCall.ID))); bErr != nil {
+			t.Fatalf("replay returned an error: %v", bErr.Error)
+		}
+		assertThoughtSignatureOnWire(t, workspace.lastBody())
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		stream, bErr := provider.ChatCompletionStream(ctx, noopPostHook, nil, key, request(model, user))
+		if bErr != nil {
+			t.Fatalf("ChatCompletionStream returned an error: %v", bErr.Error)
+		}
+		var id string
+		var details []schemas.ChatReasoningDetails
+		for chunk := range stream {
+			if chunk.BifrostChatResponse == nil {
+				continue
+			}
+			for _, choice := range chunk.BifrostChatResponse.Choices {
+				if choice.ChatStreamResponseChoice == nil || choice.Delta == nil {
+					continue
+				}
+				details = append(details, choice.Delta.ReasoningDetails...)
+				for _, toolCall := range choice.Delta.ToolCalls {
+					if wire, err := json.Marshal(toolCall); err != nil || gjson.GetBytes(wire, "thoughtSignature").Exists() {
+						t.Errorf("the client must see the signature only in the id: %s", wire)
+					}
+					if toolCall.ID != nil {
+						id = *toolCall.ID
+					}
+				}
+			}
+		}
+		if id != geminiSignatureCallID {
+			t.Errorf("streamed tool call id: got %q, want %q", id, geminiSignatureCallID)
+		}
+		assertSignatureDetail(t, details, 1)
+	})
+
+	t.Run("OpenAI SDK replay", func(t *testing.T) {
+		input := clientReplay(t, clientToolCall(geminiSignatureCallID), geminiSignatureCallID)
+		if _, bErr := provider.ChatCompletion(ctx, key, request(model, input...)); bErr != nil {
+			t.Fatalf("ChatCompletion returned an error: %v", bErr.Error)
+		}
+		assertThoughtSignatureOnWire(t, workspace.lastBody())
+	})
+
+	t.Run("a client that shortens the id replays the signature from reasoning_details", func(t *testing.T) {
+		detail := `"reasoning_details":[{"type":"reasoning.encrypted","index":0,"id":"tool_call_get_weather","signature":` + strconv.Quote(geminiSignature) + `}]`
+		input := clientReplay(t, clientToolCall("get_weather"), "get_weather", detail)
+		if _, bErr := provider.ChatCompletion(ctx, key, request(model, input...)); bErr != nil {
+			t.Fatalf("ChatCompletion returned an error: %v", bErr.Error)
+		}
+		assertThoughtSignatureOnWire(t, workspace.lastBody())
+	})
+
+	t.Run("switching to another Databricks model sends neither the signature nor the signed id", func(t *testing.T) {
+		input := clientReplay(t, clientToolCall(geminiSignatureCallID), geminiSignatureCallID)
+		if _, bErr := provider.ChatCompletion(ctx, key, request("databricks-claude-sonnet-4-5", input...)); bErr != nil {
+			t.Fatalf("ChatCompletion returned an error: %v", bErr.Error)
+		}
+		body := workspace.lastBody()
+		toolCall := gjson.GetBytes(body, `messages.#(role=="assistant").tool_calls.0`)
+		if toolCall.Get("thoughtSignature").Exists() {
+			t.Errorf("a non-Gemini endpoint must not receive thoughtSignature: %s", toolCall.Raw)
+		}
+		if got := toolCall.Get("id").String(); got != "get_weather" {
+			t.Errorf("tool call id on the wire: got %q, want get_weather", got)
+		}
+		if got := gjson.GetBytes(body, `messages.#(role=="tool").tool_call_id`).String(); got != "get_weather" {
+			t.Errorf("tool result id on the wire: got %q, want get_weather", got)
+		}
+	})
+
+	t.Run("switching from another model sends Google's placeholder for the unsigned call", func(t *testing.T) {
+		input := clientReplay(t, clientToolCall("call_abc"), "call_abc")
+		if _, bErr := provider.ChatCompletion(ctx, key, request(model, input...)); bErr != nil {
+			t.Fatalf("ChatCompletion returned an error: %v", bErr.Error)
+		}
+		toolCall := gjson.GetBytes(workspace.lastBody(), `messages.#(role=="assistant").tool_calls.0`)
+		if got := toolCall.Get("thoughtSignature").String(); got != "skip_thought_signature_validator" {
+			t.Errorf("thoughtSignature on the wire: got %q, want the placeholder\ntool call: %s", got, toolCall.Raw)
+		}
+		if got := toolCall.Get("id").String(); got != "call_abc" {
+			t.Errorf("tool call id on the wire: got %q, want call_abc", got)
+		}
+	})
+}
+
+// TestDatabricksGeminiThoughtSignatureResponses pins the round trip on the Responses surface,
+// which Databricks serves through chat completions: the signature rides in the function call's
+// call_id after "_ts_" (the convention the GenAI route reads), and a replayed call_id is split
+// back into the bare id and thoughtSignature on the chat wire.
+func TestDatabricksGeminiThoughtSignatureResponses(t *testing.T) {
+	t.Parallel()
+	provider, workspace, key := newGeminiWorkspace(t)
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const model = "databricks-gemini-3-8-flash"
+
+	t.Run("call_id carries the signature and the replay sends it back", func(t *testing.T) {
+		resp, bErr := provider.Responses(ctx, key, responsesRequest(model))
+		if bErr != nil {
+			t.Fatalf("Responses returned an error: %v", bErr.Error)
+		}
+		var callID string
+		for _, item := range resp.Output {
+			if item.Type != nil && *item.Type == schemas.ResponsesMessageTypeFunctionCall && item.ResponsesToolMessage != nil && item.CallID != nil {
+				callID = *item.CallID
+			}
+			if item.Type != nil && *item.Type == schemas.ResponsesMessageTypeReasoning {
+				t.Errorf("the signature entry must not add a reasoning item: %+v", item)
+			}
+		}
+		if callID != geminiSignatureCallID {
+			t.Errorf("function_call call_id: got %q, want %q", callID, geminiSignatureCallID)
+		}
+
+		replay := responsesRequest(model)
+		replay.Input = append(replay.Input,
+			schemas.ResponsesMessage{
+				Type: new(schemas.ResponsesMessageTypeFunctionCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: new(geminiSignatureCallID), Name: new("get_weather"), Arguments: new(`{"city":"Paris"}`),
+				},
+			},
+			schemas.ResponsesMessage{
+				Type: new(schemas.ResponsesMessageTypeFunctionCallOutput),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: new(geminiSignatureCallID),
+					Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: new(`{"temp_c":18}`)},
+				},
+			},
+		)
+		if _, bErr := provider.Responses(ctx, key, replay); bErr != nil {
+			t.Fatalf("replay returned an error: %v", bErr.Error)
+		}
+		assertThoughtSignatureOnWire(t, workspace.lastBody())
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		stream, bErr := provider.ResponsesStream(ctx, noopPostHook, nil, key, responsesRequest(model))
+		if bErr != nil {
+			t.Fatalf("ResponsesStream returned an error: %v", bErr.Error)
+		}
+		var callID string
+		for chunk := range stream {
+			if chunk.BifrostResponsesStreamResponse == nil || chunk.BifrostResponsesStreamResponse.Item == nil {
+				continue
+			}
+			item := chunk.BifrostResponsesStreamResponse.Item
+			if item.Type != nil && *item.Type == schemas.ResponsesMessageTypeFunctionCall && item.ResponsesToolMessage != nil && item.CallID != nil {
+				callID = *item.CallID
+			}
+		}
+		if callID != geminiSignatureCallID {
+			t.Errorf("streamed function_call call_id: got %q, want %q", callID, geminiSignatureCallID)
+		}
+	})
+}
+
+// TestDatabricksGeminiThoughtSignatureGenAI pins the round trip through the GenAI route: the
+// functionCall part a Google SDK client receives carries the signature, and replaying that part
+// unchanged sends the signature back to Databricks.
+func TestDatabricksGeminiThoughtSignatureGenAI(t *testing.T) {
+	t.Parallel()
+	provider, workspace, key := newGeminiWorkspace(t)
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const model = "databricks-gemini-3-8-flash"
+	const tools = `"tools":[{"functionDeclarations":[{"name":"get_weather","description":"Get weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]}]`
+	const userTurn = `{"role":"user","parts":[{"text":"What is the weather in Paris?"}]}`
+	generate := func(t *testing.T, body string) *gemini.GenerateContentResponse {
+		t.Helper()
+		var geminiReq gemini.GeminiGenerationRequest
+		if err := json.Unmarshal([]byte(body), &geminiReq); err != nil {
+			t.Fatalf("decode GenAI request: %v", err)
+		}
+		bifrostReq := geminiReq.ToBifrostResponsesRequest(ctx)
+		bifrostReq.Provider = schemas.Databricks
+		bifrostReq.Model = model
+		resp, bErr := provider.Responses(ctx, key, bifrostReq)
+		if bErr != nil {
+			t.Fatalf("Responses returned an error: %v", bErr.Error)
+		}
+		return gemini.ToGeminiResponsesResponse(resp)
+	}
+
+	first := generate(t, `{"contents":[`+userTurn+`],`+tools+`}`)
+	if len(first.Candidates) == 0 || first.Candidates[0].Content == nil {
+		t.Fatalf("no candidate content: %+v", first)
+	}
+	modelTurn := first.Candidates[0].Content
+	var callPart *gemini.Part
+	for _, part := range modelTurn.Parts {
+		if part != nil && part.FunctionCall != nil {
+			callPart = part
+		}
+	}
+	if callPart == nil {
+		t.Fatalf("no functionCall part in %+v", modelTurn.Parts)
+	}
+	if string(callPart.ThoughtSignature) != geminiSignatureBytes {
+		t.Errorf("functionCall part thoughtSignature: got %q, want %q", callPart.ThoughtSignature, geminiSignatureBytes)
+	}
+
+	modelTurnJSON, err := json.Marshal(modelTurn)
+	if err != nil {
+		t.Fatalf("marshal model turn: %v", err)
+	}
+	functionResponse := `{"role":"user","parts":[{"functionResponse":{"id":` + strconv.Quote(callPart.FunctionCall.ID) + `,"name":"get_weather","response":{"temp_c":18}}}]}`
+	generate(t, `{"contents":[`+userTurn+`,`+string(modelTurnJSON)+`,`+functionResponse+`],`+tools+`}`)
+	assertThoughtSignatureOnWire(t, workspace.lastBody())
 }

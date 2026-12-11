@@ -137,12 +137,24 @@ func IsPassthroughStreamPath(method, path string) bool {
 	return ok && route.streaming
 }
 
+// IsPassthroughAgentPath reports whether a passthrough request is InvokeAgent, the one forwarded operation that runs a
+// conversation turn.
+func IsPassthroughAgentPath(method, path string) bool {
+	route, ok := matchBedrockPassthroughRoute(method, path)
+	return ok && route.operation == "InvokeAgent"
+}
+
 // buildPassthroughRequest checks the request against the allow-list, resolves the service host from the
 // key's region (or its endpoint overrides), and authenticates it.
 func (provider *BedrockProvider) buildPassthroughRequest(ctx *schemas.BifrostContext, key schemas.Key, req *schemas.BifrostPassthroughRequest) (*http.Request, bedrockPassthroughRoute, *schemas.BifrostError) {
 	route, ok := matchBedrockPassthroughRoute(req.Method, req.Path)
 	if !ok {
 		return nil, route, providerUtils.NewBifrostBadRequestError("bedrock passthrough only forwards POST InvokeAgent, Retrieve and ApplyGuardrail requests")
+	}
+	// InvokeAgent files name s3Location sources AWS reads on the caller's behalf, and the body
+	// is forwarded as the caller wrote it.
+	if bifrostErr := checkCallerBodyS3Locations(ctx, key, req.Body); bifrostErr != nil {
+		return nil, route, bifrostErr
 	}
 
 	config := key.BedrockKeyConfig

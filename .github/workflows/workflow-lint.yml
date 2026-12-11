@@ -10,6 +10,39 @@ on:
       - ".github/workflows/**"
       - "**/go.mod"
       - "**/version"
+      - "transports/docker-entrypoint.sh"
+      - "transports/docker-entrypoint.test.sh"
+      - "transports/docker-healthcheck.test.sh"
+      - "transports/Dockerfile"
+      - "transports/Dockerfile.local"
+      - "transports/Dockerfile.redhat"
+      - "transports/docker-node-base.test.sh"
+      - ".nvmrc"
+      - "deploy/**"
+      - "tests/e2e/api/package.json"
+      - "tests/e2e/api/package-lock.json"
+      - "examples/k8s/examples/values-ingress-named.yaml"
+      - "examples/k8s/examples/values-ingress-legacy.yaml"
+      - "examples/configs/withnginxreverseproxy/docker-compose.yml"
+      - "terraform/examples/*/terraform.tfvars.example"
+      - "terraform/examples/*.test.sh"
+      - "helm-charts/**"
+      - "terraform/**"
+      - ".do/**"
+      - "app.json"
+      - "heroku.yml"
+      - "render.yaml"
+      - "README.md"
+      - "docs/quickstart/gateway/setting-up.mdx"
+      - "docs/deployment-guides/platforms/koyeb.mdx"
+      - "docs/deployment-guides/platforms/digitalocean.mdx"
+      - "docs/deployment-guides/platforms/heroku.mdx"
+      - "docs/deployment-guides/ecs.mdx"
+      - "docs/deployment-guides/fly.mdx"
+      - "docs/deployment-guides/platforms/cloud-run.mdx"
+      - "docs/deployment-guides/platforms/eks.mdx"
+      - "docs/deployment-guides/platforms/gke.mdx"
+      - "docs/deployment-guides/platforms/aks.mdx"
 
 permissions:
   contents: read
@@ -33,7 +66,10 @@ jobs:
             api.github.com:443
             files.pythonhosted.org:443
             github.com:443
+            nodejs.org:443
+            objects.githubusercontent.com:443
             pypi.org:443
+            raw.githubusercontent.com:443
             release-assets.githubusercontent.com:443
 
       - name: Checkout repository
@@ -51,6 +87,14 @@ jobs:
           python3 -m pip install --user --disable-pip-version-check \
             --require-hashes -r .github/workflows/requirements/pyyaml.txt
 
+      # The proxy e2e job is held to the rows its manifest selects, which the check
+      # builds with the harness runner's own augment and filter scripts (Node, no
+      # npm dependencies).
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
+
       - name: Check egress allowlists
         run: ./.github/workflows/scripts/check-egress-allowlist.sh
 
@@ -63,6 +107,9 @@ jobs:
       - name: Check test-ref resolver
         run: ./.github/workflows/scripts/resolve-test-ref.test.sh
 
+      - name: Check vLLM RunPod setup and teardown
+        run: ./.github/workflows/scripts/setup-vllm-runpod.test.sh
+
       - name: Check Docker Compose installer
         run: bash ./.github/workflows/scripts/install-docker-compose.test.sh
 
@@ -71,3 +118,179 @@ jobs:
 
       - name: Check apt HTTPS source rewriter
         run: bash ./.github/workflows/scripts/apt-sources-https.test.sh
+
+      - name: Check deploy template tag bump
+        run: bash ./.github/workflows/scripts/bump-deploy-image-tags.test.sh
+
+      - name: Check the E2E API lockfile integrity
+        run: bash ./.github/workflows/scripts/e2e-api-lock.test.sh
+
+      - name: Check Docker entrypoint config bootstrap
+        run: bash ./transports/docker-entrypoint.test.sh
+
+      - name: Check Docker image health-check port selection
+        run: bash ./transports/docker-healthcheck.test.sh
+
+      - name: Check the UI build stage Node base image
+        run: bash ./transports/docker-node-base.test.sh
+
+      - name: Check the AWS one-click deploy script
+        run: bash ./deploy/aws/deploy.test.sh
+
+      - name: Check the GCP one-click deploy script
+        run: bash ./deploy/gcp/deploy.test.sh
+
+      - name: Check the Azure one-click deploy script
+        run: bash ./deploy/azure/deploy.test.sh
+
+      - name: Check the Fly.io one-click deploy script
+        run: bash ./deploy/fly/deploy.test.sh
+
+      - name: Check the Heroku, DigitalOcean and Koyeb templates
+        run: bash ./deploy/templates.test.sh
+
+      - name: Check the Cloud Shell checkout one-liners
+        run: bash ./deploy/checkout.test.sh
+
+      - name: Check the EKS one-click deploy script
+        run: bash ./deploy/eks/deploy.test.sh
+
+      - name: Check the GKE one-click deploy script
+        run: bash ./deploy/gke/deploy.test.sh
+
+      - name: Check the AKS one-click deploy script
+        run: bash ./deploy/aks/deploy.test.sh
+
+  # Release script tests that need pinned tools and a local registry:2. A job of
+  # its own, so they run even when a step of check-egress-allowlist fails.
+  release-script-tests:
+    name: Release scripts (Helm, images, signing guards)
+    environment: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || !contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association)) && 'pr-testing' || 'ci-trusted-branch' }}
+    runs-on: builder-8-32
+    timeout-minutes: 25
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            auth.docker.io:443
+            files.pythonhosted.org:443
+            get.helm.sh:443
+            github.com:443
+            production.cloudflare.docker.com:443
+            pypi.org:443
+            registry-1.docker.io:443
+            release-assets.githubusercontent.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install PyYAML
+        run: |
+          python3 -m pip install --user --disable-pip-version-check \
+            --require-hashes -r .github/workflows/requirements/pyyaml.txt
+
+      - name: Install release test tools
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/release-tools/bin"
+          dl="$RUNNER_TEMP/release-tools/dl"
+          mkdir -p "$bin" "$dl"
+          curl -fsSL -o "$dl/helm.tgz" https://get.helm.sh/helm-v4.0.0-linux-amd64.tar.gz
+          echo "c77e9e7c1cc96e066bd240d190d1beed9a6b08060b2043ef0862c4f865eca08f  $dl/helm.tgz" | sha256sum -c -
+          tar -xzf "$dl/helm.tgz" -C "$dl" linux-amd64/helm
+          install -m 0755 "$dl/linux-amd64/helm" "$bin/helm"
+          curl -fsSL -o "$dl/gitleaks.tgz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $dl/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$dl/gitleaks.tgz" -C "$dl" gitleaks
+          install -m 0755 "$dl/gitleaks" "$bin/gitleaks"
+          {
+            echo "HELM_BIN=$bin/helm"
+            echo "GITLEAKS_BIN=$bin/gitleaks"
+          } >> "$GITHUB_ENV"
+
+      - name: Install cosign
+        run: ./.github/workflows/scripts/install-cosign.sh
+
+      - name: Check the Helm chart publish script
+        run: bash ./.github/workflows/scripts/update-helm-index.test.sh
+
+      - name: Check that signing never gates an existing release job
+        run: bash ./.github/workflows/scripts/release-signing-lint.test.sh
+
+      - name: Check the Helm chart signing script
+        run: bash ./.github/workflows/scripts/sign-helm-chart.test.sh
+
+      - name: Check the egress allowlist guards
+        run: bash ./.github/workflows/scripts/check-egress-allowlist.test.sh
+
+      - name: Check the multi-arch image index scripts
+        run: bash ./.github/workflows/scripts/create-docker-manifest.test.sh
+
+      - name: Check the image signing and repair scripts
+        run: bash ./.github/workflows/scripts/sign-docker-image.test.sh
+
+      - name: Check the release commit checkout
+        run: bash ./.github/workflows/scripts/checkout-release-commit.test.sh
+
+      - name: Check the release record and its lookup
+        run: bash ./.github/workflows/scripts/release-record.test.sh
+
+      - name: Check the release manifest signing script
+        run: bash ./.github/workflows/scripts/release-manifest.test.sh
+
+      - name: Check the CLI binary signing wiring
+        run: bash ./.github/workflows/scripts/release-cli-signing.test.sh
+
+      # A chart change that keeps a released version fails here, not on main.
+      - name: Check the chart version against its released archive
+        if: github.event_name == 'pull_request'
+        run: |
+          PATH="$(dirname "$HELM_BIN"):$PATH" MODE=check \
+            ./.github/workflows/scripts/update-helm-index.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
+  trivy-acceptances:
+    name: Written misconfiguration acceptances hold under the pinned trivy
+    # Same environment rule as check-egress-allowlist above.
+    environment: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || !contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association)) && 'pr-testing' || 'ci-trusted-branch' }}
+    runs-on: builder-8-32
+    timeout-minutes: 10
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            release-assets.githubusercontent.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      # The scan uses the misconfiguration checks embedded in this release
+      # (--skip-check-update), so after this download it needs no network.
+      - name: Download trivy
+        env:
+          TRIVY_VERSION: "0.77.0"
+          TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/trivy"
+          curl -fsSL -o "${RUNNER_TEMP}/trivy/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  ${RUNNER_TEMP}/trivy/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/trivy/trivy.tar.gz" -C "${RUNNER_TEMP}/trivy" trivy
+          echo "TRIVY=${RUNNER_TEMP}/trivy/trivy" >> "${GITHUB_ENV}"
+
+      - name: Check the misconfiguration acceptances
+        run: bash ./.github/workflows/scripts/trivy-acceptances.test.sh
