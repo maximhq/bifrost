@@ -29,12 +29,17 @@ const (
 	MaxContentSummaryBytes     = 2048
 	defaultMaxUploadQueueBytes = 1 << 30 // 1 GiB
 	// has_object flips are batched when the inner store implements
-	// hasObjectMarker: a batch is written at markBatchSize rows or every
-	// markFlushInterval, whichever comes first.
-	markBatchSize     = 512
-	markFlushInterval = 100 * time.Millisecond
-	markQueueSize     = 4096
-	markMaxAttempts   = 3
+	// hasObjectMarker; markWorkerOptions describes each limit.
+	markMutationInterval  = 5 * time.Second
+	markStatementCap      = 512
+	markStatementMaxBytes = 256 << 10
+	markBufferCap         = 50_000
+	markBackoffMin        = 10 * time.Second
+	markBackoffMax        = 5 * time.Minute
+	markCloseBudget       = 30 * time.Second
+	markStatementTimeout  = 30 * time.Second
+	// markTupleOverhead is the rendered SQL of one mark's tuple besides its id and key.
+	markTupleOverhead = 64
 )
 
 // hasObjectMarker is implemented by inner stores that set has_object on many
@@ -53,8 +58,49 @@ type hasObjectMark struct {
 	logID     string
 	timestamp time.Time
 	key       string
-	attempts  int
-	retryAt   time.Time
+}
+
+// markWorkerOptions are the limits of the has_object mark worker.
+type markWorkerOptions struct {
+	interval     time.Duration    // time between passes; each pass sends at most one statement per table
+	statementCap int              // most marks in one statement
+	maxBytes     int              // most estimated SQL bytes in one statement (markSQLBytes)
+	bufferCap    int              // most marks held, pending plus in flight
+	backoffMin   time.Duration    // first pause of a table after a failed statement
+	backoffMax   time.Duration    // longest pause of a table
+	closeBudget  time.Duration    // longest Close spends on the final pass
+	now          func() time.Time // clock of the backoff
+	tick         <-chan time.Time // wakes the worker; nil means a ticker at interval
+	afterPass    func()           // called after each worker pass and its tick drain; nil in production
+}
+
+// defaultMarkWorkerOptions returns the production limits of the mark worker.
+func defaultMarkWorkerOptions() markWorkerOptions {
+	return markWorkerOptions{
+		interval:     markMutationInterval,
+		statementCap: markStatementCap,
+		maxBytes:     markStatementMaxBytes,
+		bufferCap:    markBufferCap,
+		backoffMin:   markBackoffMin,
+		backoffMax:   markBackoffMax,
+		closeBudget:  markCloseBudget,
+		now:          time.Now,
+	}
+}
+
+// markTables are the tables the mark worker flips has_object on, in pass order.
+var markTables = [...]string{"logs", "mcp_tool_logs", "agent_logs", "relay_logs"}
+
+// markBuffer holds the has_object flips the mark worker has not finished,
+// per table, and each table's backoff.
+type markBuffer struct {
+	mu      sync.Mutex
+	pending [len(markTables)][]hasObjectMark
+	held    int                  // pending plus in flight
+	heldBy  [len(markTables)]int // held, per table; each table may hold at most half of bufferCap
+	closed  bool
+	backoff [len(markTables)]time.Duration // current pause after the last failure; 0 after a success
+	retryAt [len(markTables)]time.Time     // the table gets no statement before this
 }
 
 type uploadKind uint8
@@ -129,7 +175,10 @@ type HybridLogStore struct {
 	// offloadErrorRawBodies: error_details is DB-resident only through databaseResidentPayloadFields, so its raw bodies are offloaded.
 	offloadErrorRawBodies bool
 	marker                hasObjectMarker    // nil: each upload worker flips has_object itself, one row at a time
-	markQueue             chan hasObjectMark // pending flips, read by markWorker; nil when marker is nil
+	marks                 markBuffer         // flips waiting for markWorker; unused when marker is nil
+	markOpts              markWorkerOptions  // limits of markWorker
+	markStop              chan struct{}      // closed by Close to stop markWorker
+	markCancel            context.CancelFunc // cancels markWorker's statements when Close runs out of time
 	markWG                sync.WaitGroup
 	mirror                *objectMirror // copies logs matching an object storage route; nil without routes
 
@@ -167,6 +216,17 @@ var databaseResidentPayloadFields = []string{"error_details", "guardrail_debug"}
 // databaseResidentPayloadFields. Pass nil to offload every other payload field. excludeRequestTypes lists log
 // object types whose rows are written to the DB unchanged and never uploaded.
 func newHybridLogStore(inner LogStore, objects objectstore.ObjectStore, prefix string, logger schemas.Logger, excludeFields []string, excludeRequestTypes []string) *HybridLogStore {
+	return newHybridLogStoreWith(inner, objects, prefix, logger, excludeFields, excludeRequestTypes, defaultMarkWorkerOptions())
+}
+
+// newHybridLogStoreWithMarkOptions creates a HybridLogStore that offloads every
+// payload field, with the given mark worker limits.
+func newHybridLogStoreWithMarkOptions(inner LogStore, objects objectstore.ObjectStore, prefix string, logger schemas.Logger, opts markWorkerOptions) *HybridLogStore {
+	return newHybridLogStoreWith(inner, objects, prefix, logger, nil, nil, opts)
+}
+
+// newHybridLogStoreWith is newHybridLogStore with the mark worker limits given.
+func newHybridLogStoreWith(inner LogStore, objects objectstore.ObjectStore, prefix string, logger schemas.Logger, excludeFields []string, excludeRequestTypes []string, opts markWorkerOptions) *HybridLogStore {
 	excluded := make(map[string]struct{}, len(excludeFields)+len(databaseResidentPayloadFields))
 	for _, f := range databaseResidentPayloadFields {
 		excluded[f] = struct{}{}
@@ -203,9 +263,18 @@ func newHybridLogStore(inner LogStore, objects objectstore.ObjectStore, prefix s
 	}
 	if marker, ok := inner.(hasObjectMarker); ok {
 		h.marker = marker
-		h.markQueue = make(chan hasObjectMark, markQueueSize)
+		h.markOpts = opts
+		h.markStop = make(chan struct{})
+		tick := opts.tick
+		var ticker *time.Ticker
+		if tick == nil {
+			ticker = time.NewTicker(opts.interval)
+			tick = ticker.C
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		h.markCancel = cancel
 		h.markWG.Add(1)
-		go h.markWorker()
+		go h.markWorker(ctx, tick, ticker)
 	}
 	return h
 }
@@ -417,13 +486,13 @@ func (h *HybridLogStore) processUpload(work *uploadWork) {
 	h.mirrorUpload(work)
 
 	// Mark the DB row as having an object. A batching store takes the flip off
-	// this worker, which goes straight on to its next Put; Close drains the
-	// queue after the upload workers exit, so the send cannot hit a closed channel.
+	// this worker without waiting: when the mark buffer is full the flip is
+	// dropped and counted, so a worker never holds its payload for the marker.
 	// A row moving here from another store flips here too: a relay row's payload_reference changes with the flip,
 	// which the batched marker does not write.
 	relayMove := work.kind == uploadKindRelayMerge && work.source != nil
-	if h.markQueue != nil && work.source == nil {
-		h.markQueue <- hasObjectMark{kind: work.kind, logID: work.logID, timestamp: work.timestamp, key: work.key}
+	if h.marker != nil && work.source == nil {
+		h.enqueueMark(hasObjectMark{kind: work.kind, logID: work.logID, timestamp: work.timestamp, key: work.key})
 		return
 	}
 	// Otherwise flip it here, with a fresh context so that a slow Put doesn't
@@ -479,134 +548,215 @@ func (h *HybridLogStore) processUpload(work *uploadWork) {
 
 // markTable is the table whose has_object column an upload of kind sets.
 func markTable(kind uploadKind) string {
+	return markTables[markTableIndex(kind)]
+}
+
+// markTableIndex is the index in markTables of the table an upload of kind flips.
+func markTableIndex(kind uploadKind) int {
 	switch kind {
 	case uploadKindMCP:
-		return "mcp_tool_logs"
+		return 1
 	case uploadKindAgent:
-		return "agent_logs"
+		return 2
 	case uploadKindRelay, uploadKindRelayMerge:
-		return "relay_logs"
+		return 3
 	default:
-		return "logs"
+		return 0
 	}
 }
 
-// markWorker batches has_object flips for a hasObjectMarker store. A failed
-// batch, and a non-relay id with no row yet, is retried with the same 1s, 2s
-// backoff the per-row path uses, without holding up newer flips. On Close it
-// flushes what is left once and gives up on anything that still fails.
-func (h *HybridLogStore) markWorker() {
+// markSQLBytes estimates the SQL one mark adds to a has_object statement: its
+// id, its key where the statement matches on it (agent_logs), and the fixed
+// rest of its tuple. O(1).
+func markSQLBytes(m hasObjectMark) int {
+	n := len(m.logID) + markTupleOverhead
+	if m.kind == uploadKindAgent {
+		n += len(m.key)
+	}
+	return n
+}
+
+// enqueueMark hands a flip to the mark worker without blocking. It reports
+// false, and counts the flip as a dropped upload, when the buffer already holds
+// opts.bufferCap flips (in flight included), its table already holds half of
+// them (so a table in backoff cannot starve the others), or Close has stopped
+// admission. The object stays written with the row's flag false. O(1) amortized.
+func (h *HybridLogStore) enqueueMark(m hasObjectMark) bool {
+	b, i := &h.marks, markTableIndex(m.kind)
+	b.mu.Lock()
+	ok := !b.closed && b.held < h.markOpts.bufferCap && b.heldBy[i] < max(h.markOpts.bufferCap/2, 1)
+	if ok {
+		b.pending[i] = append(b.pending[i], m)
+		b.held, b.heldBy[i] = b.held+1, b.heldBy[i]+1
+	}
+	b.mu.Unlock()
+	if !ok {
+		h.dropMarks(1)
+	}
+	return ok
+}
+
+// pendingMarks returns the flips held by the mark worker, pending plus in flight.
+func (h *HybridLogStore) pendingMarks() int {
+	h.marks.mu.Lock()
+	defer h.marks.mu.Unlock()
+	return h.marks.held
+}
+
+// dropMarks counts n flips that were not applied as dropped uploads. The
+// objects and their route copies are written; only the rows' has_object flag
+// is lost.
+func (h *HybridLogStore) dropMarks(n int) {
+	h.droppedUploads.Add(int64(n))
+}
+
+// markWorker runs one markPass per tick until Close stops it. A tick that
+// arrives while a pass runs is discarded, so a slow statement is never followed
+// by a catch-up pass: each table gets at most one statement per interval.
+func (h *HybridLogStore) markWorker(ctx context.Context, tick <-chan time.Time, ticker *time.Ticker) {
 	defer h.markWG.Done()
-	ticker := time.NewTicker(markFlushInterval)
-	defer ticker.Stop()
-	batch := make([]hasObjectMark, 0, markBatchSize)
-	var retries []hasObjectMark
+	if ticker != nil {
+		defer ticker.Stop()
+	}
 	for {
 		select {
-		case m, ok := <-h.markQueue:
-			if !ok {
-				h.flushMarks(append(batch, retries...), true)
-				return
-			}
-			batch = append(batch, m)
-			if len(batch) < markBatchSize {
-				continue
-			}
-		case <-ticker.C:
+		case <-h.markStop:
+			return
+		case <-tick:
 		}
-		now := time.Now()
-		waiting := retries[:0]
-		for _, m := range retries {
-			if m.retryAt.After(now) {
-				waiting = append(waiting, m)
-			} else {
-				batch = append(batch, m)
-			}
+		h.markPass(ctx)
+		select {
+		case <-tick:
+		default:
 		}
-		retries = waiting
-		if len(batch) > 0 {
-			retries = append(retries, h.flushMarks(batch, false)...)
-			batch = batch[:0]
+		if h.markOpts.afterPass != nil {
+			h.markOpts.afterPass()
 		}
 	}
 }
 
-// flushMarks writes one batch of flips, one MarkHasObject call per table, and
-// returns the flips to retry later. When final is set nothing is retried.
-func (h *HybridLogStore) flushMarks(batch []hasObjectMark, final bool) []hasObjectMark {
-	if len(batch) == 0 {
-		return nil
-	}
-	byTable := make(map[string][]hasObjectMark, 1)
-	for _, m := range batch {
-		t := markTable(m.kind)
-		byTable[t] = append(byTable[t], m)
-	}
-	var retry []hasObjectMark
-	// missing means the row was not found, as opposed to the write failing.
-	// Every hybrid create inserts the row before it queues the upload, so a row
-	// still missing when the retries run out was deleted while its flip waited.
-	// The delete skipped the object because has_object was still false, so it
-	// is removed here rather than leaving a deleted log's content in storage.
-	giveUpOrRetry := func(m hasObjectMark, missing bool) {
-		m.attempts++
-		if final || m.attempts >= markMaxAttempts {
-			if missing {
-				h.deleteObject(m.key, m.logID)
-				return
-			}
-			h.logger.Error("objectstore: failed to set has_object for log %s after %d attempts; payload orphaned in object store", m.logID, m.attempts)
-			h.droppedUploads.Add(1)
+// markPass sends at most one statement per table that has pending flips and is
+// not backing off, one table after another. A statement takes the oldest
+// flips, up to opts.statementCap of them and opts.maxBytes of estimated SQL
+// (at least one); the rest wait for a later pass. It stops early once ctx is
+// done. O(flips sent).
+func (h *HybridLogStore) markPass(ctx context.Context) {
+	for i := range markTables {
+		if ctx.Err() != nil {
 			return
 		}
-		m.retryAt = time.Now().Add(time.Duration(1<<(m.attempts-1)) * time.Second)
-		retry = append(retry, m)
-	}
-	for table, marks := range byTable {
-		rows := make([]HasObjectMark, len(marks))
-		for i, m := range marks {
-			rows[i] = HasObjectMark{ID: m.logID, Timestamp: m.timestamp, Key: m.key, StoreID: h.id}
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		result, err := h.marker.MarkHasObject(ctx, table, rows)
-		cancel()
-		if err != nil {
-			h.logger.Warn("objectstore: failed to set has_object for %d %s rows: %v", len(marks), table, err)
-			for _, m := range marks {
-				giveUpOrRetry(m, false)
-			}
-			continue
-		}
-		// A superseded object belongs to no row: the update that replaced it
-		// already pointed the row elsewhere and deleted what it could see.
-		for _, key := range result.Superseded {
-			h.deleteObject(key, "")
-		}
-		if len(result.Missing) == 0 {
-			continue
-		}
-		absent := make(map[string]struct{}, len(result.Missing))
-		for _, id := range result.Missing {
-			absent[id] = struct{}{}
-		}
-		for _, m := range marks {
-			if _, ok := absent[m.logID]; !ok {
-				continue
-			}
-			if m.kind == uploadKindRelay || m.kind == uploadKindRelayMerge {
-				// The row was deleted while its body was uploading, and DeleteRelayLogs found no
-				// object to remove yet, so remove it here instead of leaving it orphaned.
-				delCtx, delCancel := context.WithTimeout(context.Background(), 30*time.Second)
-				if delErr := h.objects.Delete(delCtx, m.key); delErr != nil {
-					h.logger.Warn("objectstore: failed to delete object %s of deleted relay log %s: %v", m.key, m.logID, delErr)
-				}
-				delCancel()
-				continue
-			}
-			giveUpOrRetry(m, true)
+		if batch := h.takeMarkBatch(i); len(batch) > 0 {
+			h.sendMarks(ctx, i, batch)
 		}
 	}
-	return retry
+}
+
+// takeMarkBatch removes the next statement's flips for table i from the
+// buffer, or returns nil when the table has none or is backing off. The flips
+// stay counted in held until sendMarks releases them.
+func (h *HybridLogStore) takeMarkBatch(i int) []hasObjectMark {
+	b := &h.marks
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	pending := b.pending[i]
+	if len(pending) == 0 || h.markOpts.now().Before(b.retryAt[i]) {
+		return nil
+	}
+	n, size := 0, 0
+	for n < len(pending) && n < h.markOpts.statementCap {
+		next := markSQLBytes(pending[n])
+		if n > 0 && size+next > h.markOpts.maxBytes {
+			break
+		}
+		size += next
+		n++
+	}
+	batch := append([]hasObjectMark(nil), pending[:n]...)
+	clear(pending[:n])
+	if n == len(pending) {
+		b.pending[i] = nil
+	} else {
+		b.pending[i] = pending[n:]
+	}
+	return batch
+}
+
+// sendMarks sends one has_object statement for table i, once. A failed
+// statement is logged once and its flips are counted as dropped, never
+// retried, and the table backs off: no statement for opts.backoffMin, doubling
+// after each further failure up to opts.backoffMax, reset by a success. Other
+// tables are not delayed. A statement abandoned at its timeout may have been
+// submitted, so its outcome is unknown: the server may still apply it, and the
+// count can overstate the loss. The backoff bounds the rate at which mutations are
+// submitted, not how many the server has still to finish. A flip the store reports as missing or superseded
+// leaves its object in place: a lagging replica can report a row that exists
+// as missing, and an orphaned object is left to the bucket's lifecycle rule.
+func (h *HybridLogStore) sendMarks(ctx context.Context, i int, batch []hasObjectMark) {
+	rows := make([]HasObjectMark, len(batch))
+	for j, m := range batch {
+		rows[j] = HasObjectMark{ID: m.logID, Timestamp: m.timestamp, Key: m.key, StoreID: h.id}
+	}
+	stmtCtx, cancel := context.WithTimeout(ctx, markStatementTimeout)
+	_, err := h.marker.MarkHasObject(stmtCtx, markTables[i], rows)
+	cancel()
+	b := &h.marks
+	b.mu.Lock()
+	b.held, b.heldBy[i] = b.held-len(batch), b.heldBy[i]-len(batch)
+	if err != nil {
+		b.backoff[i] = min(max(2*b.backoff[i], h.markOpts.backoffMin), h.markOpts.backoffMax)
+		b.retryAt[i] = h.markOpts.now().Add(b.backoff[i])
+	} else {
+		b.backoff[i], b.retryAt[i] = 0, time.Time{}
+	}
+	b.mu.Unlock()
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			h.logger.Warn("objectstore: has_object statement for %d %s rows timed out; it may have been submitted and its outcome is unknown, not retried", len(batch), markTables[i])
+		} else {
+			h.logger.Warn("objectstore: failed to set has_object for %d %s rows, not retried: %v", len(batch), markTables[i], err)
+		}
+		h.dropMarks(len(batch))
+	}
+}
+
+// closeMarks stops the mark worker once the upload workers have exited: it
+// stops admission, waits for a running pass, then makes one final pass under
+// one budget, the earlier of ctx's deadline and opts.closeBudget. A pass still
+// running when the budget ends has its statement cancelled. Tables backing off
+// are skipped, and every flip left is counted as dropped and released.
+func (h *HybridLogStore) closeMarks(ctx context.Context) {
+	h.marks.mu.Lock()
+	h.marks.closed = true
+	h.marks.mu.Unlock()
+	budget, cancel := context.WithTimeout(ctx, h.markOpts.closeBudget)
+	defer cancel()
+	close(h.markStop)
+	done := make(chan struct{})
+	go func() {
+		h.markWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-budget.Done():
+		h.markCancel()
+		<-done
+	}
+	h.markCancel()
+	h.markPass(budget)
+	b := &h.marks
+	b.mu.Lock()
+	left := 0
+	for i := range b.pending {
+		left += len(b.pending[i])
+		b.pending[i], b.heldBy[i] = nil, 0
+	}
+	b.held -= left
+	b.mu.Unlock()
+	if left > 0 {
+		h.logger.Error("objectstore: shutdown left %d has_object flips unapplied; their objects stay without the flag", left)
+		h.dropMarks(left)
+	}
 }
 
 // deleteObject removes a local object no row references any more, in both
@@ -1931,10 +2081,9 @@ func (h *HybridLogStore) Close(ctx context.Context) error {
 		// Still wait for workers to finish so we don't close dependencies mid-flight.
 		<-done
 	}
-	// The upload workers were the only senders, so the flip queue can close now.
-	if h.markQueue != nil {
-		close(h.markQueue)
-		h.markWG.Wait()
+	// The upload workers were the only senders, so the mark worker can stop now.
+	if h.markStop != nil {
+		h.closeMarks(ctx)
 	}
 	// The upload workers hand copies to the mirror, so it drains after them.
 	h.mirror.close(ctx)
