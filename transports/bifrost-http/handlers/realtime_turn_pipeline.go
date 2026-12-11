@@ -608,6 +608,14 @@ func newRealtimeTurnErrorEventPayload(bifrostErr *schemas.BifrostError) []byte {
 			Param:   errorParam,
 		},
 	}
+	if fields := bifrostErr.ExtraFields; fields.RequestType == schemas.SpeechStreamRequest && fields.RoutingInfo.Provider != "" {
+		payload.Error.Provider = fields.RoutingInfo.Provider
+		payload.Error.Model = fields.RoutingInfo.Model
+		if alias := fields.RoutingInfo.ResolvedKeyAlias; alias != nil {
+			payload.Error.Model = alias.ModelID
+		}
+		payload.Error.RequestType = fields.RequestType
+	}
 	if data, err := schemas.Marshal(payload); err == nil {
 		return data
 	}

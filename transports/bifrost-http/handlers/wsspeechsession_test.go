@@ -93,10 +93,13 @@ func startSpeechRelayWithSession(t *testing.T, idleTimeout time.Duration, speech
 	run := &speechSessionRun{clientConn: clientConn, speech: session, idleTimeout: idleTimeout, text: newSpeechSessionText()}
 	done := make(chan error, 1)
 	go func() {
-		done <- runRealtimeRelays(bifrostSide, run.relayClient, run.relayEvents, func() {
+		frames, stopReader := readSpeechSessionFrames(clientConn)
+		err := runRealtimeRelays(bifrostSide, func() error { return run.relayClient(nil, frames) }, run.relayEvents, func() {
 			_ = clientConn.Close()
 			_ = speech.Close()
 		})
+		stopReader()
+		done <- err
 	}()
 	return &speechRelayFixture{speech: speech, run: run, app: app, done: done}
 }
@@ -197,7 +200,76 @@ type meteredSpeechSession struct {
 	submitted int
 }
 
+func TestSpeechSessionSetupHandoff(t *testing.T) {
+	frames := make(chan speechSessionFrame)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finish := bufferSpeechSessionSetup(frames, cancel)
+	for _, text := range []string{"first", "second"} {
+		frames <- speechSessionFrame{messageType: ws.TextMessage, data: []byte(text)}
+	}
+	pending, failure := finish()
+	require.Nil(t, failure)
+	require.NoError(t, ctx.Err())
+	require.Len(t, pending, 2)
+	require.Equal(t, "first", string(pending[0].data))
+	require.Equal(t, "second", string(pending[1].data))
+}
+
+func TestSpeechSessionSetupCancelsDialOnClientClose(t *testing.T) {
+	server, client, cleanup := dialRealtimeTestConn(t)
+	defer cleanup()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	frames, stop := readSpeechSessionFrames(newRealtimeClientConn(server))
+	defer stop()
+	finish := bufferSpeechSessionSetup(frames, cancel)
+	sendFrame(t, client, `{"type":"speech.flush"}`)
+	require.NoError(t, client.Close())
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("the provider dial outlived the disconnected client")
+	}
+	pending, failure := finish()
+	require.Nil(t, failure)
+	require.Len(t, pending, 1)
+}
+
+func TestSpeechSessionOpenErrorRouting(t *testing.T) {
+	bErr := newRealtimeWireBifrostError(400, "invalid_request_error", "a Timbre voice is required")
+	bErr.ExtraFields.RequestType = schemas.SpeechStreamRequest
+	bErr.PopulateRoutingInfo(schemas.RoutingInfo{Provider: schemas.Gnani, Model: "my-timbre", ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "timbre-v3.0"}})
+	var event schemas.BifrostRealtimeEvent
+	require.NoError(t, json.Unmarshal(newRealtimeTurnErrorEventPayload(bErr), &event))
+	require.Equal(t, schemas.RTEventError, event.Type)
+	require.Equal(t, "invalid_request_error", event.Error.Type)
+	require.Equal(t, bErr.Error.Message, event.Error.Message)
+	require.Equal(t, schemas.Gnani, event.Error.Provider)
+	require.Equal(t, "timbre-v3.0", event.Error.Model)
+	require.Equal(t, schemas.SpeechStreamRequest, event.Error.RequestType)
+}
+
 func (m meteredSpeechSession) SubmittedCharacters() int { return m.submitted }
+
+func TestSpeechSessionSetupBoundsPipelinedFrames(t *testing.T) {
+	frames := make(chan speechSessionFrame)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finish := bufferSpeechSessionSetup(frames, cancel)
+	for range speechSessionMaxSetupFrames + 1 {
+		frames <- speechSessionFrame{messageType: ws.TextMessage}
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("provider setup continued after reaching its input limit")
+	}
+	pending, failure := finish()
+	require.Len(t, pending, speechSessionMaxSetupFrames)
+	require.NotNil(t, failure)
+	require.Equal(t, 400, *failure.StatusCode)
+}
 
 func TestSpeechSessionMeteredSettlement(t *testing.T) {
 	for _, tc := range []struct {

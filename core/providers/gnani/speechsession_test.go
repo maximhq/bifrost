@@ -15,15 +15,19 @@ import (
 )
 
 type timbreSocket struct {
-	writes chan []byte
-	reads  chan string
-	closed chan struct{}
-	once   sync.Once
+	writes    chan []byte
+	reads     chan string
+	closed    chan struct{}
+	once      sync.Once
+	readLimit int64
+	firstRead chan int64
+	readOnce  sync.Once
 }
 
 func newTimbreSocket() *timbreSocket {
-	return &timbreSocket{writes: make(chan []byte, 4), reads: make(chan string, 8), closed: make(chan struct{})}
+	return &timbreSocket{writes: make(chan []byte, 4), reads: make(chan string, 8), closed: make(chan struct{}), firstRead: make(chan int64, 1)}
 }
+func (s *timbreSocket) SetReadLimit(limit int64) { s.readLimit = limit }
 func (s *timbreSocket) WriteMessage(_ int, data []byte) error {
 	select {
 	case s.writes <- data:
@@ -33,6 +37,7 @@ func (s *timbreSocket) WriteMessage(_ int, data []byte) error {
 	}
 }
 func (s *timbreSocket) ReadMessage() (int, []byte, error) {
+	s.readOnce.Do(func() { s.firstRead <- s.readLimit })
 	select {
 	case data := <-s.reads:
 		return 1, []byte(data), nil
@@ -147,6 +152,10 @@ func TestTimbreSessionCancelAndRedial(t *testing.T) {
 	require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventSegmentDone).Segment)
 	require.NoError(t, s.End())
 	timbreNext(t, s, schemas.SpeechSessionEventAudioDone)
+	for _, socket := range []*timbreSocket{old, next} {
+		// Both readers have already delivered audio by this point.
+		require.EqualValues(t, (2<<20)+(16<<10), <-socket.firstRead)
+	}
 }
 func TestTimbreSessionCancelBeforeFlush(t *testing.T) {
 	socket := newTimbreSocket()

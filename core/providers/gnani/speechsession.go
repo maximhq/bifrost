@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	timbreSegmentChars  = 2048
-	timbreMaxSegments   = 32
-	timbreMaxAudioBytes = 2 << 20 // maximum base64 characters in one audio event
+	timbreSegmentChars    = 2048
+	timbreMaxSegments     = 32
+	timbreMaxAudioBytes   = 2 << 20                          // maximum base64 characters in one audio event
+	timbreMaxMessageBytes = timbreMaxAudioBytes + (16 << 10) // includes the JSON envelope
 )
 
 var _ schemas.SpeechSessionProvider = (*GnaniProvider)(nil)
@@ -195,7 +196,7 @@ func validTimbreBase64(audio string) bool {
 }
 
 func (p *timbrePlayback) receive(frame []byte) error {
-	if len(frame) > timbreMaxAudioBytes+16384 {
+	if len(frame) > timbreMaxMessageBytes {
 		return errors.New("audio frame exceeds the Timbre session size limit")
 	}
 	var msg struct {
@@ -284,6 +285,9 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 	var writing <-chan error
 	var afterEvent *schemas.BifrostSpeechSessionEvent
 	attach := func(c schemas.RealtimeUpstream) {
+		if socket, ok := c.(interface{ SetReadLimit(int64) }); ok {
+			socket.SetReadLimit(timbreMaxMessageBytes)
+		}
 		p.conn = c
 		p.lastChunk = -1
 		p.awaitingAck = false

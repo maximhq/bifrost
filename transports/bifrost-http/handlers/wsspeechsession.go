@@ -28,6 +28,7 @@ const (
 	speechSessionConfigTimeout   = 15 * time.Second
 	speechSessionIdleTimeout     = 5 * time.Minute
 	speechSessionMaxMessageBytes = 1 << 20
+	speechSessionMaxSetupFrames  = 128
 )
 
 const speechSessionAuthRefusalMessage = "authentication is required for speech sessions. Provide a virtual key (x-bf-vk or an sk-bf- bearer token)."
@@ -172,13 +173,29 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 		sessionReq.Model = aliasConfig.ModelID
 	}
 
+	frames, stopReader := readSpeechSessionFrames(clientConn)
+	defer stopReader()
+	finishSetup := bufferSpeechSessionSetup(frames, cancel)
 	speech, bifrostErr := provider.OpenSpeechSession(ctx, key, &sessionReq, h.dialer(req.Provider, key))
+	pending, inputErr := finishSetup()
+	if speech != nil {
+		defer func() { _ = speech.Close() }()
+	}
+	if inputErr != nil {
+		failure = inputErr
+		clientConn.writeRealtimeError(failure)
+		return
+	}
+	if ctx.Err() != nil {
+		return // The client disconnected during the upgrade.
+	}
 	if bifrostErr != nil {
+		bifrostErr.ExtraFields.RequestType = schemas.SpeechStreamRequest
+		bifrostErr.PopulateRoutingInfo(schemas.BuildRoutingInfo(ctx, req.Provider, req.Model, key))
 		failure = bifrostErr
 		clientConn.writeRealtimeError(failure)
 		return
 	}
-	defer speech.Close()
 
 	format, sampleRate := speech.AudioFormat()
 	run = &speechSessionRun{clientConn: clientConn, speech: speech, idleTimeout: speechSessionIdleTimeout, text: unit.text}
@@ -190,7 +207,7 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 		return
 	}
 
-	logErr := runRealtimeRelays(clientConn.conn, run.relayClient, run.relayEvents, func() {
+	logErr := runRealtimeRelays(clientConn.conn, func() error { return run.relayClient(pending, frames) }, run.relayEvents, func() {
 		// The client side closes first, it marks the teardown, so the read this close ends is not reported as a provider failure.
 		_ = clientConn.Close()
 		_ = speech.Close()
@@ -339,14 +356,20 @@ type speechSessionFrame struct {
 	err         error
 }
 
-// readFrames reads the client connection on its own goroutine, so the relay can also wait on its idle
-// timer: closing a hijacked connection does not interrupt a pending read. It stops when the client
-// does or when stop closes.
-func (r *speechSessionRun) readFrames(stop <-chan struct{}) <-chan speechSessionFrame {
+// One reader owns the client connection from provider setup through the last relay event.
+func readSpeechSessionFrames(client *realtimeClientConn) (<-chan speechSessionFrame, func()) {
 	frames := make(chan speechSessionFrame, 1)
+	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(done)
+		defer close(frames)
 		for {
-			messageType, data, err := r.clientConn.ReadMessage()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			messageType, data, err := client.ReadMessage()
 			select {
 			case frames <- speechSessionFrame{messageType, data, err}:
 			case <-stop:
@@ -357,24 +380,70 @@ func (r *speechSessionRun) readFrames(stop <-chan struct{}) <-chan speechSession
 			}
 		}
 	}()
-	return frames
+	return frames, func() {
+		close(stop)
+		// fasthttp recycles the hijacked socket when serve returns. Interrupt and join its reader first.
+		_ = client.conn.SetReadDeadline(time.Now())
+		<-done
+	}
+}
+
+// Buffer pipelined commands while the provider opens. A disconnect cancels the same context
+// used by the dial. The caller takes ownership of the buffered commands when the open returns.
+func bufferSpeechSessionSetup(frames <-chan speechSessionFrame, cancel context.CancelFunc) func() ([]speechSessionFrame, *schemas.BifrostError) {
+	opened, done := make(chan struct{}), make(chan struct{})
+	var pending []speechSessionFrame
+	var failure *schemas.BifrostError
+	go func() {
+		defer close(done)
+		totalBytes := 0
+		for {
+			select {
+			case <-opened:
+				return
+			case frame, ok := <-frames:
+				if !ok || frame.err != nil {
+					cancel()
+					return
+				}
+				totalBytes += len(frame.data)
+				if len(pending) >= speechSessionMaxSetupFrames || totalBytes > speechSessionMaxMessageBytes {
+					failure = newRealtimeWireBifrostError(400, "invalid_request_error", "too much input before speech.session.created")
+					cancel()
+					return
+				}
+				pending = append(pending, frame)
+			}
+		}
+	}()
+	return func() ([]speechSessionFrame, *schemas.BifrostError) {
+		close(opened)
+		<-done
+		return pending, failure
+	}
 }
 
 // relayClient applies the client's events to the provider session until the client leaves or stays silent
 // for the idle timeout.
-func (r *speechSessionRun) relayClient() error {
-	stop := make(chan struct{})
-	defer close(stop)
-	frames := r.readFrames(stop)
+func (r *speechSessionRun) relayClient(pending []speechSessionFrame, frames <-chan speechSessionFrame) error {
 	idle := time.NewTimer(r.idleTimeout)
 	defer idle.Stop()
 	for {
 		var frame speechSessionFrame
-		select {
-		case frame = <-frames:
-		case <-idle.C:
-			r.clientConn.writeRealtimeError(newRealtimeWireBifrostError(408, "timeout_error", "the speech session was idle for too long"))
-			return nil
+		if len(pending) > 0 {
+			frame, pending[0] = pending[0], speechSessionFrame{}
+			pending = pending[1:]
+		} else {
+			select {
+			case f, ok := <-frames:
+				if !ok {
+					return nil
+				}
+				frame = f
+			case <-idle.C:
+				r.clientConn.writeRealtimeError(newRealtimeWireBifrostError(408, "timeout_error", "the speech session was idle for too long"))
+				return nil
+			}
 		}
 		messageType, message, err := frame.messageType, frame.data, frame.err
 		if err != nil {
