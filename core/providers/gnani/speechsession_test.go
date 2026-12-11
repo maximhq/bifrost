@@ -174,6 +174,7 @@ func TestTimbreSessionFailures(t *testing.T) {
 	for name, frame := range map[string]string{
 		"base64":             `{"type":"audio","data":{"chunk_index":0,"audio":"?"}}`,
 		"data after padding": `{"type":"audio","data":{"chunk_index":0,"audio":"` + strings.Repeat("A", 1020) + `AQI=AAAA"}}`,
+		"newlines only":      `{"type":"audio","data":{"chunk_index":0,"audio":"\r\n"}}`,
 		"excess padding":     `{"type":"audio","data":{"chunk_index":0,"audio":"A==="}}`,
 		"short quantum":      `{"type":"audio","data":{"chunk_index":0,"audio":"QQ="}}`,
 		"order":              `{"type":"audio","data":{"chunk_index":6,"audio":"AQI="}}`,
@@ -228,6 +229,35 @@ func TestTimbreSessionFailures(t *testing.T) {
 		require.NoError(t, s.Close())
 		require.Nil(t, s.Err())
 		require.Error(t, s.SendText("late"))
+	})
+}
+
+func TestTimbreSynthesisIdleTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = time.Duration(schemas.DefaultStreamIdleTimeoutInSeconds) * time.Second
+		socket := newTimbreSocket()
+		s := timbreSessionFor(t, socket)
+		time.Sleep(2 * timeout) // An open session can wait for text.
+		require.NoError(t, s.SendText("hello"))
+		require.NoError(t, s.Flush())
+		socket.written(t)
+		time.Sleep(timeout - time.Second)
+		socket.reads <- `{"type":"start"}`
+		synctest.Wait()
+		time.Sleep(timeout - time.Second)
+		socket.reads <- `{"type":"audio","data":{"chunk_index":0,"audio":"AQI="}}`
+		synctest.Wait()
+		time.Sleep(2 * timeout) // A slow event consumer does not time out the provider.
+		timbreNext(t, s, schemas.SpeechSessionEventAudioDelta)
+		time.Sleep(timeout / 2)
+		require.NoError(t, s.SendText("queued"))
+		time.Sleep(timeout/2 + time.Second)
+		synctest.Wait()
+		require.NotNil(t, s.Err(), "client commands must not extend the upstream timeout")
+		require.Equal(t, 504, *s.Err().StatusCode)
+		require.Equal(t, schemas.RequestTimedOut, *s.Err().Error.Type)
+		_, open := <-socket.closed
+		require.False(t, open)
 	})
 }
 

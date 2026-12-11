@@ -557,7 +557,8 @@ func TestGnaniTimbreSpeechSession(t *testing.T) {
 			require.Equal(t, "pcm", created[0].Get("session.response_format").String())
 			require.EqualValues(t, 16000, created[0].Get("session.sample_rate").Int())
 			c.send(speechText("This text is cancelled before synthesis."), speechCancel())
-			c.until("speech.cancelled")
+			cancelled := c.expect("speech.cancelled")
+			require.EqualValues(t, 1, cancelled[0].Get("segment").Int())
 			c.send(speechText("Good morning."), speechFlush(), speechText("Welcome home."), speechEnd())
 			for segment := 2; segment <= 3; segment++ {
 				audioBytes := untilSegmentDone(t, c, segment)
