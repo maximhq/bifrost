@@ -2,10 +2,8 @@ package gnani
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -180,6 +178,20 @@ func (p *timbrePlayback) start(submitted *atomic.Int64) (<-chan error, error) {
 	return done, nil
 }
 
+// Timbre supplies standard padded base64. Like encoding/base64, ignore CR and LF.
+// The client receives the encoded payload, so validating its alphabet, padding
+// and four-character groups avoids allocating a decoded copy of every audio frame.
+func validTimbreBase64(audio string) bool {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\r\n"
+	payload := strings.TrimRight(audio, "=\r\n")
+	if strings.TrimLeft(payload, alphabet) != "" {
+		return false
+	}
+	padding := strings.Count(audio[len(payload):], "=")
+	length := len(audio) - strings.Count(audio, "\r") - strings.Count(audio, "\n")
+	return padding <= 2 && length%4 == 0
+}
+
 func (p *timbrePlayback) receive(frame []byte) error {
 	if len(frame) > timbreMaxAudioBytes+16384 {
 		return errors.New("audio frame exceeds the Timbre session size limit")
@@ -244,9 +256,8 @@ func (p *timbrePlayback) receive(frame []byte) error {
 		if msg.Data.Final || msg.Data.Audio == "" || len(msg.Data.Audio) > timbreMaxAudioBytes {
 			return errors.New("invalid Timbre audio chunk")
 		}
-		// Discard validated bytes as they are decoded. The gateway forwards the encoded audio.
-		if _, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(msg.Data.Audio))); err != nil {
-			return fmt.Errorf("invalid Timbre base64 audio: %w", err)
+		if !validTimbreBase64(msg.Data.Audio) {
+			return errors.New("invalid Timbre base64 audio")
 		}
 		p.event = &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventAudioDelta, Segment: p.active, Audio: msg.Data.Audio}
 	default:
