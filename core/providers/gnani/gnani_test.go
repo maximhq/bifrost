@@ -158,6 +158,18 @@ func TestGnaniModelRestrictions(t *testing.T) {
 		ids = append(ids, m.ID)
 	}
 	require.ElementsMatch(t, []string{"gnani/evon-v3.5", "gnani/my-evon"}, ids)
+	key.Models = []string{"my-evon", "other", "ghost"}
+	key.Aliases = schemas.KeyAliases{"regex:^my-(.+)$": {ModelID: "$1-v3.5"}, "regex:^other$": {ModelID: "unknown"}}
+	result, err = provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{})
+	require.Nil(t, err)
+	require.Len(t, result.Data, 1)
+	require.Equal(t, "gnani/my-evon", result.Data[0].ID)
+	require.Equal(t, "evon-v3.5", *result.Data[0].Alias)
+	key.BlacklistedModels = []string{"my-evon"}
+	result, err = provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{})
+	require.Nil(t, err)
+	require.Empty(t, result.Data)
+	key.Models = []string{"*"}
 	key.Aliases = nil
 	key.BlacklistedModels = []string{"evon-v3.5"}
 	result, err = provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{})
@@ -210,11 +222,119 @@ func TestEvonResponsesWebSearchAndTokenBudget(t *testing.T) {
 	_, bErr = p.Responses(ctx, schemas.Key{}, req)
 	require.NotNil(t, bErr)
 	require.Equal(t, 400, *bErr.StatusCode)
-	wrongModel := chatRequest()
-	wrongModel.Model = "prisma-v3.0"
-	_, bErr = p.ChatCompletion(ctx, schemas.Key{}, wrongModel)
-	require.NotNil(t, bErr)
-	require.Equal(t, 400, *bErr.StatusCode)
+
+}
+
+func TestEvonForwardsNewModelIDs(t *testing.T) {
+	const model = "evon-next"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || gjson.GetBytes(body, "model").Str != model {
+			t.Errorf("expected model %q on the wire, got %s (%v)", model, body, err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"message":"unknown Evon model","code":"model_not_found"}}`)
+	}))
+	defer server.Close()
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	p := providerFor(t, server.URL)
+	req := chatRequest()
+	req.Model = model
+	_, err := p.ChatCompletion(ctx, schemas.Key{}, req)
+	require.NotNil(t, err)
+	require.Equal(t, http.StatusNotFound, *err.StatusCode)
+	_, err = p.ChatCompletionStream(ctx, nil, nil, schemas.Key{}, req)
+	require.NotNil(t, err)
+	require.Equal(t, http.StatusNotFound, *err.StatusCode)
+	_, err = p.Responses(ctx, schemas.Key{}, req.ToResponsesRequest())
+	require.NotNil(t, err)
+	require.Equal(t, http.StatusNotFound, *err.StatusCode)
+	_, err = p.ResponsesStream(ctx, nil, nil, schemas.Key{}, req.ToResponsesRequest())
+	require.NotNil(t, err)
+	require.Equal(t, http.StatusNotFound, *err.StatusCode)
+}
+
+func TestEvonCitationOffsetsExcludeMarkdownCode(t *testing.T) {
+	const answer = "पुणे [1] `arr[1]`\n```go\narr[1]\n```\nपुणे [1]"
+	encoded, err := json.Marshal(answer)
+	require.NoError(t, err)
+	body := strings.Replace(completion, `"पुणे [1] आहे [1]"`, string(encoded), 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	p := providerFor(t, server.URL)
+	chat, bErr := p.ChatCompletion(ctx, schemas.Key{}, chatRequest())
+	require.Nil(t, bErr)
+	annotations := chat.Choices[0].Message.Annotations
+	require.Len(t, annotations, 2)
+	response, bErr := p.Responses(ctx, schemas.Key{}, chatRequest().ToResponsesRequest())
+	require.Nil(t, bErr)
+	var output []schemas.ResponsesOutputMessageContentTextAnnotation
+	for _, item := range response.Output {
+		for _, part := range item.Content.ContentBlocks {
+			if part.Type == schemas.ResponsesOutputMessageContentTypeText {
+				output = part.Annotations
+			}
+		}
+	}
+	require.Len(t, output, 2)
+	for i, start := range []int{5, len([]rune(answer)) - 3} {
+		require.Equal(t, start, annotations[i].URLCitation.StartIndex)
+		require.Equal(t, start, *output[i].StartIndex)
+		require.Equal(t, start+3, *output[i].EndIndex)
+		require.Equal(t, "url_citation", output[i].Type)
+		require.Equal(t, "Pune", *output[i].Title)
+		require.Equal(t, "https://example.org/pune", *output[i].URL)
+	}
+}
+
+func TestEvonResponsesStreamRetainsSourceOnlyFrames(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, choice := range []string{
+			`{"delta":{"role":"assistant"}}`,
+			`{"delta":{"web_search":{"sources":[{"id":1,"title":"Pune","url":"https://example.org/pune"}]}}}`,
+			`{"delta":{"content":"पुणे [1]"}}`,
+			`{"delta":{},"finish_reason":"stop"}`,
+		} {
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"c1\",\"model\":\"evon-v3.5\",\"choices\":[%s]}\n\n", choice)
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	hooks := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return r, e
+	}
+	stream, err := providerFor(t, server.URL).ResponsesStream(ctx, hooks, nil, schemas.Key{}, chatRequest().ToResponsesRequest())
+	require.Nil(t, err)
+	var citations []string
+	var results []schemas.SearchResult
+	var completed *schemas.BifrostResponsesResponse
+	for chunk := range stream {
+		require.Nil(t, chunk.BifrostError)
+		event := chunk.BifrostResponsesStreamResponse
+		require.NotNil(t, event)
+		if event.Type == schemas.ResponsesStreamResponseTypeCompleted {
+			completed = event.Response
+		} else {
+			citations = append(citations, event.Citations...)
+			results = append(results, event.SearchResults...)
+		}
+	}
+	require.Equal(t, []string{"https://example.org/pune"}, citations)
+	require.Len(t, results, 1)
+	require.Equal(t, "Pune", results[0].Title)
+	require.NotNil(t, completed)
+	require.Equal(t, citations, completed.Citations)
+	require.Equal(t, results, completed.SearchResults)
 }
 
 func TestEvonUpstreamErrors(t *testing.T) {
@@ -246,7 +366,7 @@ func TestGnani(t *testing.T) {
 	// The live account permits one active request. Finish each stream before the next call.
 	t.Setenv("SKIP_PARALLEL_TESTS", "true")
 	llmtests.RunAllComprehensiveTests(t, client, ctx, llmtests.ComprehensiveTestConfig{
-		Provider: schemas.Gnani, ChatModel: "evon-v3.5",
+		Provider: schemas.Gnani, ChatModel: "evon-v3.5", ResponsesMaxOutputTokens: new(512),
 		Scenarios: llmtests.TestScenarios{SimpleChat: true, MultiTurnConversation: true, ToolCalls: true, ToolCallsStreaming: true, End2EndToolCalling: true, ListModels: true},
 	})
 	// The general stream fixture stops after 101 chunks and its Responses reasoning fixture
@@ -310,6 +430,52 @@ func TestGnani(t *testing.T) {
 			}
 			require.True(t, completed)
 			require.Contains(t, answer.String(), "42")
+		})
+	}
+}
+
+func TestEvonStreamCancellationClosesUpstream(t *testing.T) {
+	for _, responses := range []bool{false, true} {
+		t.Run(fmt.Sprintf("responses=%v", responses), func(t *testing.T) {
+			disconnected := make(chan struct{})
+			stop := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n")
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+					close(disconnected)
+				case <-stop:
+				}
+			}))
+			defer server.Close()
+			defer close(stop)
+			ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			hooks := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				return r, e
+			}
+			p := providerFor(t, server.URL)
+			var stream chan *schemas.BifrostStreamChunk
+			var err *schemas.BifrostError
+			if responses {
+				stream, err = p.ResponsesStream(ctx, hooks, nil, schemas.Key{}, chatRequest().ToResponsesRequest())
+			} else {
+				stream, err = p.ChatCompletionStream(ctx, hooks, nil, schemas.Key{}, chatRequest())
+			}
+			require.Nil(t, err)
+			chunk := <-stream
+			require.NotNil(t, chunk)
+			require.Nil(t, chunk.BifrostError)
+			cancel()
+			select {
+			case <-disconnected:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the upstream connection stayed open after cancellation")
+			}
+			for range stream {
+			}
 		})
 	}
 }

@@ -73,8 +73,8 @@ func chatAuthHeader(key schemas.Key) map[string]string {
 
 // ChatCompletion performs a chat completion request to the Gnani API.
 func (provider *GnaniProvider) ChatCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
-	if request == nil || request.Model != "evon-v3.5" {
-		return nil, providerUtils.NewBifrostBadRequestError("Gnani chat requires model evon-v3.5")
+	if request == nil {
+		return nil, providerUtils.NewBifrostBadRequestError("chat request is required")
 	}
 	return openai.HandleOpenAIChatCompletionRequest(
 		ctx,
@@ -95,8 +95,8 @@ func (provider *GnaniProvider) ChatCompletion(ctx *schemas.BifrostContext, key s
 
 // ChatCompletionStream performs a streaming chat completion request to the Gnani API.
 func (provider *GnaniProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	if request == nil || request.Model != "evon-v3.5" {
-		return nil, providerUtils.NewBifrostBadRequestError("Gnani chat requires model evon-v3.5")
+	if request == nil {
+		return nil, providerUtils.NewBifrostBadRequestError("chat request is required")
 	}
 	return openai.HandleOpenAIChatCompletionStreaming(
 		ctx,
@@ -131,9 +131,7 @@ func (provider *GnaniProvider) Responses(ctx *schemas.BifrostContext, key schema
 		return nil, err
 	}
 
-	response := chatResponse.ToBifrostResponsesResponse()
-
-	return response, nil
+	return chatResponse.ToBifrostResponsesResponse(), nil
 }
 
 // ResponsesStream performs a streaming responses request to the Gnani API.

@@ -81,7 +81,8 @@ func RunToolCallsTest(t *testing.T, client *bifrost.Bifrost, ctx context.Context
 				Model:    testConfig.ChatModel,
 				Input:    responsesMessages,
 				Params: &schemas.ResponsesParameters{
-					Tools: []schemas.ResponsesTool{*responsesTool},
+					MaxOutputTokens: testConfig.ResponsesMaxOutputTokens,
+					Tools:           []schemas.ResponsesTool{*responsesTool},
 				},
 			}
 			return client.ResponsesRequest(bfCtx, responsesReq)
@@ -224,7 +225,8 @@ func RunToolCallsWithEmptyPropertiesTest(t *testing.T, client *bifrost.Bifrost, 
 				Model:    testConfig.ChatModel,
 				Input:    responsesMessages,
 				Params: &schemas.ResponsesParameters{
-					Tools: []schemas.ResponsesTool{*responsesTool},
+					MaxOutputTokens: testConfig.ResponsesMaxOutputTokens,
+					Tools:           []schemas.ResponsesTool{*responsesTool},
 					ToolChoice: &schemas.ResponsesToolChoice{
 						ResponsesToolChoiceStr: bifrost.Ptr("required"),
 					},
@@ -362,7 +364,8 @@ func RunToolCallsWithNilPropertiesTest(t *testing.T, client *bifrost.Bifrost, ct
 				Model:    testConfig.ChatModel,
 				Input:    responsesMessages,
 				Params: &schemas.ResponsesParameters{
-					Tools: []schemas.ResponsesTool{*responsesTool},
+					MaxOutputTokens: testConfig.ResponsesMaxOutputTokens,
+					Tools:           []schemas.ResponsesTool{*responsesTool},
 					ToolChoice: &schemas.ResponsesToolChoice{
 						ResponsesToolChoiceStr: bifrost.Ptr("required"),
 					},

@@ -72,10 +72,10 @@ test("an unattributable folder falls back to the row's own signals", () => {
 
 test("Gnani requests on the OpenAI route count for the Gnani provider", () => {
   const match = makeMatchProvider((provider) => ["openai", "gnani"].includes(provider));
-  const folder = "Gnani AI";
+  const folder = "451. Gnani AI [SERIAL]";
   const row = { name: "Evon chat", request: { url: { raw: "{{baseUrl}}/v1/chat/completions" } } };
   assert.strictEqual(providerOfItem(row, [folder], match), "gnani");
-  assert.strictEqual(providerOfLogLine("post http://localhost/openai/v1/audio/speech [200 ok]", folder, match), "gnani");
+  assert.strictEqual(providerOfLogLine("post http://localhost/openai/v1/chat/completions [200 ok]", folder, match), "gnani");
 });
 
 test("a Hugging Face folder is attributed to its harness partition", () => {

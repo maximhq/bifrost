@@ -334,6 +334,10 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   // A [PROVIDER:x] tag on the row or a folder decides outright, before any keyword can claim it.
   const tagged = taggedProviderOf(item, ancestorNames);
   if (tagged) return tagged === provider;
+  // A Gnani model or its numbered harness folder identifies the upstream even if a prompt names another provider.
+  const isGnani = (ancestorNames || []).some((name) => /^\d+\. Gnani AI\b/.test(name)) ||
+    /"model"\s*:\s*"gnani\//.test(item.request?.body?.raw || "");
+  if (isGnani || provider === "gnani") return isGnani && provider === "gnani";
   // A request that names a known provider in a "provider" form field belongs to that provider
   // only. Its URL can match another provider's route keyword (an Azure upload posts to
   // /openai/v1/files), and that keyword must not pull it into the other partition.
@@ -404,9 +408,6 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (provider === "coreweave_forge") return isCoreWeaveForge;
   if (isCoreWeaveForge) return false;
 
-  // The Gnani folder also exercises the OpenAI-compatible routes.
-  if ((ancestorNames || []).includes("Gnani AI") || /"model"\s*:\s*"gnani\//.test(item.request?.body?.raw || "")) return provider === "gnani";
-  if (provider === "gnani") return false;
   // Soniox rows on the OpenAI drop-in routes carry the openai keywords in their URL, so route them exclusively to soniox.
   // A Soniox row is known by its model prefix, name, URL or folder; prose in a request body is not identity.
   const isSoniox =
