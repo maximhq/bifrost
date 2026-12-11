@@ -1333,6 +1333,17 @@ ingress:
         - bifrost.example.com
 ```
 
+### Network Policy Configuration
+
+| Parameter                         | Description                                                                                                                                                                                                                 | Default             |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `networkPolicy.enabled`           | **[Upcoming]** Create NetworkPolicies for the Bifrost pods and the stores this chart deploys. The bundled stores then accept connections only from the Bifrost pods.                                                         | `false`             |
+| `networkPolicy.allowExternal`     | **[Upcoming]** Accept connections to the Bifrost API port from any source. When `false`, only `networkPolicy.ingressFrom` can connect.                                                                                      | `true`              |
+| `networkPolicy.ingressFrom`       | **[Upcoming]** NetworkPolicyPeers that can reach the Bifrost API port (and the Redis exporter) when `allowExternal` is `false`. Must be empty while `allowExternal` is `true`; the chart fails otherwise.                     | `[]`                |
+| `networkPolicy.egress.enabled`    | **[Upcoming]** Restrict the Bifrost pods' egress. DNS, the bundled stores, cluster peers and the ports of configured external stores (PostgreSQL, pgvector, Redis, Qdrant, Weaviate, ClickHouse) are always allowed.         | `false`             |
+| `networkPolicy.egress.ports`      | **[Upcoming]** Additional NetworkPolicyPorts the Bifrost pods can connect to, e.g. self-hosted models, MCP servers, OTLP (4317) or Vault (8200).                                                                            | `[{port: 443, protocol: TCP}]` |
+| `networkPolicy.egress.to`         | **[Upcoming]** NetworkPolicyPeers for `egress.ports`. Empty allows any destination.                                                                                                                                         | `[]`                |
+
 ### Auto-scaling Configuration
 
 ```yaml
