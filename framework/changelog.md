@@ -1,4 +1,5 @@
 - feat: MCP clients accept a description, stored in a new config_mcp_clients.description column (migration add_mcp_client_description_column)
+- fix: routing_targets and model_router_targets get an id primary key (migration add_target_tables_primary_key), so routing rule and model router target writes no longer fail with SQLSTATE 55000 on PostgreSQL databases whose publications publish deletes
 - fix: log rows are serialized when queued and drop their parsed payloads, so the logging write queue holds only serialized bytes
 - fix: passthrough log parsing reads Vertex meta and openai publisher Responses bodies as OpenAI Responses
 - chore: upgraded core to v1.20.0
