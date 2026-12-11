@@ -1631,6 +1631,8 @@
 			"input_cost_per_query": "リランク / クエリ",
 			"code_interpreter_cost_per_session": "コードインタープリター / セッション",
 			"inference_geo_us_multiplier": "推論リージョン US 係数",
+			"regional_processing_uplift_multiplier_us": "地域処理 US 係数",
+			"regional_processing_uplift_multiplier_eu": "地域処理 EU 係数",
 			"cost_per_request": "固定料金 / リクエスト",
 			"off_peak_cost_multiplier": "オフピーク係数",
 			"input_cost_per_character": "入力 / 文字",

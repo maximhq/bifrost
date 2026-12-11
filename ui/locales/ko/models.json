@@ -1631,6 +1631,8 @@
 			"input_cost_per_query": "리랭크 / 쿼리",
 			"code_interpreter_cost_per_session": "코드 인터프리터 / 세션",
 			"inference_geo_us_multiplier": "추론 지역(US) 배수",
+			"regional_processing_uplift_multiplier_us": "지역 처리(US) 배수",
+			"regional_processing_uplift_multiplier_eu": "지역 처리(EU) 배수",
 			"cost_per_request": "정액 요금 / 요청",
 			"off_peak_cost_multiplier": "비혼잡 시간 배수",
 			"input_cost_per_character": "입력 / 문자",

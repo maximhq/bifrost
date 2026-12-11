@@ -1631,6 +1631,8 @@
 			"input_cost_per_query": "重排序 / 查詢",
 			"code_interpreter_cost_per_session": "程式碼直譯器 / 工作階段",
 			"inference_geo_us_multiplier": "推論地區（美國）倍率",
+			"regional_processing_uplift_multiplier_us": "區域處理（美國）倍率",
+			"regional_processing_uplift_multiplier_eu": "區域處理（歐盟）倍率",
 			"cost_per_request": "固定費用 / 請求",
 			"off_peak_cost_multiplier": "離峰倍率",
 			"input_cost_per_character": "輸入 / 字元",

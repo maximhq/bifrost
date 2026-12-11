@@ -1631,6 +1631,8 @@
 			"input_cost_per_query": "重排序 / 查询",
 			"code_interpreter_cost_per_session": "代码解释器 / 会话",
 			"inference_geo_us_multiplier": "推理地域美国倍率",
+			"regional_processing_uplift_multiplier_us": "区域处理美国倍率",
+			"regional_processing_uplift_multiplier_eu": "区域处理欧盟倍率",
 			"cost_per_request": "固定费用 / 请求",
 			"off_peak_cost_multiplier": "非高峰倍率",
 			"input_cost_per_character": "输入 / 字符",

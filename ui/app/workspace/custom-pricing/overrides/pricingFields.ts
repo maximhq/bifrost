@@ -467,6 +467,18 @@ export const PRICING_FIELDS = [
 		requestTypeGroups: ["chat"],
 	},
 	{
+		key: "regional_processing_uplift_multiplier_us",
+		labelKey: "customPricing.fields.regional_processing_uplift_multiplier_us",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
+		key: "regional_processing_uplift_multiplier_eu",
+		labelKey: "customPricing.fields.regional_processing_uplift_multiplier_eu",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
 		key: "cost_per_request",
 		labelKey: "customPricing.fields.cost_per_request",
 		group: "chat",
@@ -905,7 +917,8 @@ export type PricingFieldUnit = "token" | "character" | "currency" | "multiplier"
  * priced per second and per image.
  */
 export function pricingFieldUnit(key: string): PricingFieldUnit {
-	if (key.endsWith("_multiplier")) return "multiplier";
+	// A multiplier key may end in a region suffix (`_multiplier_us`).
+	if (/_multiplier(_[a-z]+)?$/.test(key)) return "multiplier";
 	const withoutContextTier = key.replace(/_above_\d+k_tokens/g, "");
 	// Before the token check: character-priced fields are scaled per 1M like
 	// token pricing, but naming their unit "tokens" contradicts their label.
