@@ -56,7 +56,8 @@
           "  var __expectedStatus = __rn.match(/\\[EXPECT-([1-5][0-9]{2})\\]/);",
           "  var __status = __expectedStatus ? Number(__expectedStatus[1]) : 200;",
           "  pm.test('Status code is ' + __status, function () {",
-          "      pm.expect(pm.response.code, 'expected HTTP ' + __status + ', got ' + pm.response.code).to.equal(__status);",
+          "    var detail = pm.response.code === __status ? '' : ': ' + pm.response.text().slice(0, 300);",
+          "    pm.expect(pm.response.code, 'expected HTTP ' + __status + ', got ' + pm.response.code + detail).to.equal(__status);",
           "  });",
           "}",
           "",
@@ -392969,7 +392970,9 @@
           "script": {
             "type": "text/javascript",
             "exec": [
-              "if (pm.environment.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+              "if (pm.environment.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }",
+              "const vk = pm.environment.get('bifrostVirtualKey');",
+              "if (vk) { pm.request.headers.upsert({ key: 'x-bf-vk', value: vk }); }"
             ]
           }
         }
@@ -392998,11 +393001,11 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
-                  "const data = pm.response.text().split(/\\r?\\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim());",
-                  "pm.test('Stream completes', () => pm.expect(data.at(-1)).to.equal('[DONE]'));",
-                  "const frames = data.filter(line => line && line !== '[DONE]').map(line => JSON.parse(line));",
-                  "pm.test('One finish reason', () => pm.expect(frames.flatMap(f => f.choices || []).map(c => c.finish_reason).filter(Boolean)).to.eql(['stop']));",
-                  "pm.test('One citation', () => pm.expect(frames.flatMap(f => f.citations || [])).to.eql(['https://example.org/source']));"
+                  "const ssePayloads = pm.response.text().split(/\\r?\\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim());",
+                  "pm.test('Stream completes', () => pm.expect(ssePayloads[ssePayloads.length - 1]).to.equal('[DONE]'));",
+                  "const citationFrames = ssePayloads.filter(line => line && line !== '[DONE]').map(line => JSON.parse(line));",
+                  "pm.test('One finish reason', () => pm.expect(citationFrames.flatMap(f => f.choices || []).map(c => c.finish_reason).filter(Boolean)).to.eql(['stop']));",
+                  "pm.test('One citation', () => pm.expect(citationFrames.flatMap(f => f.citations || [])).to.eql(['https://example.org/source']));"
                 ]
               }
             }
