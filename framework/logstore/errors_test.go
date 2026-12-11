@@ -121,3 +121,18 @@ func TestIsTransientWriteErrorClickHouseRowLevelCodes(t *testing.T) {
 		require.False(t, IsTransientWriteError(chException(code, name)), "code %d %s must not be transient", code, name)
 	}
 }
+
+// TestIsTransientWriteErrorClickHouseHTTPProtocol pins the same classification
+// for a gateway that talks to ClickHouse over HTTP: the driver returns an
+// *HTTPError that unwraps to the server's *Exception, so a timeout is still
+// retried whole and a data error still takes the row-isolating fallback.
+func TestIsTransientWriteErrorClickHouseHTTPProtocol(t *testing.T) {
+	httpErr := func(code int32, name string) error {
+		return fmt.Errorf("write logs: %w", &clickhouse.HTTPError{StatusCode: 500, Err: &clickhouse.Exception{Code: code, Name: name}})
+	}
+	require.True(t, IsTransientWriteError(httpErr(159, "TIMEOUT_EXCEEDED")), "an HTTP timeout exception is transient")
+	require.True(t, IsTransientWriteError(httpErr(242, "TABLE_IS_READ_ONLY")), "an HTTP read-only table exception is transient")
+	require.False(t, IsTransientWriteError(httpErr(53, "TYPE_MISMATCH")), "an HTTP data error is not transient")
+	require.False(t, IsTransientWriteError(&clickhouse.HTTPError{StatusCode: 503, Err: errors.New("response body: \"busy\"")}),
+		"an HTTP error without a server exception is not classified by its text")
+}
