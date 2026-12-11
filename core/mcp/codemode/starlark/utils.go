@@ -275,7 +275,6 @@ func generatePythonErrorHints(errorMessage string, serverKeys []string) []string
 			hints = append(hints, fmt.Sprintf("Variable '%s' is not defined.", undefinedVar))
 			hints = append(hints, "Note: Each executeToolCode call runs in a fresh scope — no variables persist between calls.")
 			if len(serverKeys) > 0 {
-				hints = append(hints, fmt.Sprintf("Available server keys: %s", strings.Join(serverKeys, ", ")))
 				hints = append(hints, "Access tools using: server_name.tool_name(param=\"value\")")
 			}
 		}
@@ -287,15 +286,9 @@ func generatePythonErrorHints(errorMessage string, serverKeys []string) []string
 	} else if strings.Contains(errorMessage, "not callable") {
 		hints = append(hints, "You're trying to call something that is not a function.")
 		hints = append(hints, "Ensure you're using the correct tool name.")
-		if len(serverKeys) > 0 {
-			hints = append(hints, fmt.Sprintf("Available server keys: %s", strings.Join(serverKeys, ", ")))
-		}
 		hints = append(hints, "Use readToolFile to see available tools for a server.")
 	} else {
 		hints = append(hints, "Check the error message above for details.")
-		if len(serverKeys) > 0 {
-			hints = append(hints, fmt.Sprintf("Available server keys: %s", strings.Join(serverKeys, ", ")))
-		}
 		hints = append(hints, "Use: result = server_name.tool_name(param=\"value\")")
 		hints = append(hints, "Access dict values with brackets: result[\"key\"]")
 	}
@@ -407,6 +400,49 @@ func embeddedResourceText(resource mcp.ResourceContents) string {
 		return schemas.MediaPlaceholder(orKind(contents.MIMEType, "resource "+contents.URI), len(contents.Blob))
 	}
 	return "[embedded resource returned by the tool, not shown]"
+}
+
+// fencedText wraps model-facing text in a Markdown code fence. Code mode output
+// is plain text: .pyi comments and listing headers start with "#", which
+// Markdown-rendering clients otherwise draw as headings. The fence never
+// collides with the content because it outgrows every backtick run. content is
+// kept as is, so a caller that counted or selected its lines gets every one of
+// them back; callers trim a trailing newline they do not want shown.
+func fencedText(content, language string) string {
+	longest, run := 0, 0
+	for i := range len(content) {
+		if content[i] == '`' {
+			run++
+			if run > longest {
+				longest = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	fenceLen := max(3, longest+1)
+	var sb strings.Builder
+	sb.Grow(2*fenceLen + len(language) + len(content) + 2)
+	for range fenceLen {
+		sb.WriteByte('`')
+	}
+	sb.WriteString(language)
+	sb.WriteByte('\n')
+	sb.WriteString(content)
+	sb.WriteByte('\n')
+	for range fenceLen {
+		sb.WriteByte('`')
+	}
+	return sb.String()
+}
+
+// availableServersLine returns the one-line server footer for a failed
+// executeToolCode run, or "" when no server is bound.
+func availableServersLine(serverKeys []string) string {
+	if len(serverKeys) == 0 {
+		return ""
+	}
+	return "\n\nAvailable servers: " + strings.Join(serverKeys, ", ")
 }
 
 // createToolResponseMessage creates a tool response message with the execution result.
