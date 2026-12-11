@@ -426,6 +426,8 @@
 			"emptyResult": "結果なし",
 			"noBatchRequestOrResultDetailsWereCapturedFor": "この行について、バッチリクエストや結果の詳細は記録されませんでした。",
 			"contentLoggingHasBeenDisabledForThisRequest": "このリクエストに対してコンテンツの記録は無効化されています。",
+			"contentWithheldForYourRole": "あなたのロールではこのリクエストのメトリクスは表示できますが、メッセージや生の JSON は表示できません。",
+			"mcpContentWithheldForYourRole": "あなたのロールではこのツール呼び出しのメトリクスは表示できますが、引数や結果は表示できません。",
 			"showAllMessages": "すべてのメッセージを表示",
 			"clearAll": "すべてクリア",
 			"requestBody": "リクエストボディ",

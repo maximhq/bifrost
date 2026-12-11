@@ -426,6 +426,8 @@
 			"emptyResult": "空结果",
 			"noBatchRequestOrResultDetailsWereCapturedFor": "此记录未捕获批处理请求或结果详情。",
 			"contentLoggingHasBeenDisabledForThisRequest": "此请求已禁用内容日志。",
+			"contentWithheldForYourRole": "你的角色可以查看此请求的指标，但无法查看其消息或原始 JSON。",
+			"mcpContentWithheldForYourRole": "你的角色可以查看此工具调用的指标，但无法查看其参数或结果。",
 			"showAllMessages": "显示所有消息",
 			"clearAll": "全部清除",
 			"requestBody": "请求体",

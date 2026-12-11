@@ -426,6 +426,8 @@
 			"emptyResult": "빈 결과",
 			"noBatchRequestOrResultDetailsWereCapturedFor": "이 행에 대해 일괄 요청 또는 결과 세부정보가 캡처되지 않았어요.",
 			"contentLoggingHasBeenDisabledForThisRequest": "이 요청에 대한 콘텐츠 로깅이 비활성화되었어요.",
+			"contentWithheldForYourRole": "현재 역할로는 이 요청의 지표는 볼 수 있지만 메시지나 원본 JSON은 볼 수 없어요.",
+			"mcpContentWithheldForYourRole": "현재 역할로는 이 도구 호출의 지표는 볼 수 있지만 인수나 결과는 볼 수 없어요.",
 			"showAllMessages": "모든 메시지 표시",
 			"clearAll": "모두 지우기",
 			"requestBody": "요청 본문",

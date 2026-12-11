@@ -443,6 +443,8 @@
 			"emptyResult": "Пустой результат",
 			"noBatchRequestOrResultDetailsWereCapturedFor": "Для этой строки не зафиксированы сведения о пакетном запросе или результате.",
 			"contentLoggingHasBeenDisabledForThisRequest": "Журналирование содержимого для этого запроса отключено.",
+			"contentWithheldForYourRole": "Ваша роль позволяет видеть метрики этого запроса, но не его сообщения и исходный JSON.",
+			"mcpContentWithheldForYourRole": "Ваша роль позволяет видеть метрики этого вызова инструмента, но не его аргументы и результат.",
 			"showAllMessages": "Показать все сообщения",
 			"clearAll": "Очистить все",
 			"requestBody": "Тело запроса",
