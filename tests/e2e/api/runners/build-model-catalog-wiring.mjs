@@ -90,7 +90,7 @@ function listModelsAssertLines(sid, { subset = [], superset = [], absent = [], a
     `var expectAbsentVars = ${JSON.stringify(absentVars)};`,
     `var expectEmpty = ${empty ? "true" : "false"};`,
     `var expectNonEmpty = ${nonEmpty ? "true" : "false"};`,
-    "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+    "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code + ' body ' + pm.response.text()); }",
     "var body = pm.response.json();",
     "var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
     "  .map(function (m) { return m.name; });",
@@ -111,6 +111,29 @@ function listModelsAssertLines(sid, { subset = [], superset = [], absent = [], a
 }
 
 // Use a discovered model so the blacklist check survives upstream model retirements.
+// GET /v1/models rows for the provider: each name in `marked` carries the decisions output
+// modality and each name in `unmarked` is listed without it.
+function decisionModalityAssertLines(sid, { marked = [], unmarked = [] }) {
+  return [
+    `var providerName = ${jsProviderName(sid)};`,
+    `var expectMarked = ${JSON.stringify(marked)};`,
+    `var expectUnmarked = ${JSON.stringify(unmarked)};`,
+    "if (pm.response.code !== 200) { throw new Error('/v1/models status ' + pm.response.code + ' body ' + pm.response.text()); }",
+    "var rows = pm.response.json().data || [];",
+    "function modalitiesOf(name) {",
+    "  var row = rows.filter(function (m) { return m.id === providerName + '/' + name; })[0];",
+    "  if (!row) { throw new Error('model ' + name + ' not listed in ' + JSON.stringify(rows.map(function (m) { return m.id; }))); }",
+    "  return (row.architecture && row.architecture.output_modalities) || [];",
+    "}",
+    "expectMarked.forEach(function (m) {",
+    "  if (modalitiesOf(m).indexOf('decisions') < 0) { throw new Error('expected ' + m + ' marked with the decisions modality'); }",
+    "});",
+    "expectUnmarked.forEach(function (m) {",
+    "  if (modalitiesOf(m).indexOf('decisions') >= 0) { throw new Error('expected ' + m + ' without the decisions modality'); }",
+    "});",
+  ];
+}
+
 function captureModelAssertLines(sid, varName) {
   return [
     `var providerName = ${jsProviderName(sid)};`,
@@ -227,6 +250,12 @@ function expandScenario(sc) {
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "1000" }, ...(step.query || [])];
         items.push(item(nextId("assert-models"), name, request("GET", url(["api", "models"], query), null),
           events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(sid, step), cleanupName))));
+        break;
+      }
+      case "assertDecisionModalities": {
+        const name = uniq(step.label);
+        items.push(item(nextId("assert-decision-modalities"), name, request("GET", url(["v1", "models"], [{ key: "provider", value: seg }]), null),
+          events(pollPrerequest(step.waitSeconds), pollTest(name, decisionModalityAssertLines(sid, step), cleanupName))));
         break;
       }
       case "captureModel": {
@@ -538,6 +567,37 @@ const GLOBAL_SCENARIOS = [
       { type: "saveDatasheetOverride", model: "gemini-2.5-flash", paramsPatch: { supports_decisions: false }, label: "update to supports_decisions=false" },
       { type: "assertModels", query: [{ key: "decisions", value: "true" }], absent: ["gemini-2.5-flash"], waitSeconds: 2, label: "decisions=true leaves the model out once supports_decisions=false" },
       { type: "assertModels", subset: ["gemini-2.5-flash"], waitSeconds: 1, label: "the unfiltered read still lists it" },
+      { type: "cleanup" },
+    ],
+  },
+  // GET /v1/models marks a key alias with the decisions output modality only when every enabled key
+  // that may serve it points it at a decision-only model. The catalog's alias index keeps one owner
+  // per alias (the last enabled key, here the decision key), so a marker read from it alone would
+  // mark judge although a request for it can go through the chat key.
+  {
+    id: "decisions-alias-every-key",
+    title: "Decision marker on a key alias follows every serving key",
+    description:
+      "A custom Gemini provider allowing decisions has a chat key mapping judge to gemini-3-flash and, added " +
+      "last, a decision key mapping judge and sole-judge to gemini-decision-1. GET /v1/models lists judge " +
+      "without the decisions output modality and sole-judge with it.",
+    provider: PROVIDERS.find((p) => p.type === "gemini"),
+    steps: [
+      {
+        type: "addProvider",
+        allowedRequests: { list_models: true, decisions: true },
+        keys: [
+          key({ id: "chat", models: ["judge"], aliases: { judge: "gemini-3-flash" } }),
+          key({ id: "decision", models: ["*"], aliases: { judge: "gemini-decision-1", "sole-judge": "gemini-decision-1" } }),
+        ],
+      },
+      {
+        type: "assertDecisionModalities",
+        marked: ["sole-judge"],
+        unmarked: ["judge"],
+        waitSeconds: 2,
+        label: "an alias one serving key maps to a chat model stays unmarked; one every key maps to a decision model is marked",
+      },
       { type: "cleanup" },
     ],
   },

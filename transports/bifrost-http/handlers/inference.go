@@ -1087,7 +1087,7 @@ func (h *CompletionHandler) modelRetrieve(ctx *fasthttp.RequestCtx) {
 
 	h.config.ModelCatalog.EnrichModelRetrieveResponse(resp)
 	if resp != nil {
-		tagDecisionModel(h.config, &resp.Model)
+		tagDecisionModel(h.config, new(keyEntriesByProvider), &resp.Model)
 		lib.ApplyBifrostResponseHeaders(ctx, bifrostCtx, resp.ExtraFields)
 	}
 	SendJSON(ctx, resp)

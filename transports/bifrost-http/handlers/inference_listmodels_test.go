@@ -559,7 +559,7 @@ func TestModelRetrieveTarget(t *testing.T) {
 
 // TestTagDecisionModels pins which /v1/models rows carry the decisions output
 // modality: a model its provider serves on the decisions endpoint and on nothing
-// else, by the strict rule decisionRuleFor documents. A model that also serves chat
+// else, by the strict rule lib.Config.ServesOnlyDecisions documents. A model that also serves chat
 // and a row that already reports the modality are left as they are, and the
 // architecture a row arrived with is never written through.
 func TestTagDecisionModels(t *testing.T) {
@@ -675,6 +675,40 @@ func TestTagDecisionModelsChecksEveryKeysAlias(t *testing.T) {
 				require.Equal(t, want[row.ID], got, row.ID)
 			}
 		})
+	}
+}
+
+// TestTagDecisionModelsAzureAliasFollowsModelName pins that an Azure alias named as a
+// Microsoft decision model is tagged by its alias name only when its target is an
+// opaque deployment: a ModelName in the gpt-6-luna family sends it to the OpenAI
+// decisions route, whose models also serve chat, so it stays untagged.
+func TestTagDecisionModelsAzureAliasFollowsModelName(t *testing.T) {
+	schemas.SetCapabilityResolver(func(schemas.ModelProvider, string) *schemas.ModelCapabilities { return nil })
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	config := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Azure: {}}, nil)
+	catalog := catalogForTest(t, nil)
+	catalog.SetKeyConfigForProvider(schemas.Azure, []schemas.Key{{ID: "azure-key", Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{
+		"Microsoft-Decision-1": {ModelID: "luna-deployment", ModelName: schemas.Ptr("gpt-6-luna")},
+		"Microsoft-Decision-2": {ModelID: "opaque-deployment"},
+	}}})
+	config.ModelCatalog = catalog
+	resp := &schemas.BifrostListModelsResponse{Data: []schemas.Model{
+		{ID: "azure/Microsoft-Decision-1"}, {ID: "azure/Microsoft-Decision-2"},
+	}}
+
+	tagDecisionModels(config, resp)
+
+	want := map[string][]string{
+		"azure/Microsoft-Decision-1": nil,
+		"azure/Microsoft-Decision-2": {"decisions"},
+	}
+	for _, row := range resp.Data {
+		var got []string
+		if row.Architecture != nil {
+			got = row.Architecture.OutputModalities
+		}
+		require.Equal(t, want[row.ID], got, row.ID)
 	}
 }
 

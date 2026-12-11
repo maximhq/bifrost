@@ -11714,19 +11714,21 @@ func grantableAgentNames(ctx context.Context, store configstore.ConfigStore, gra
 // SupportsDecisions reports whether the listed model serves decisions natively,
 // by the rule the provider's Decision call gates on, so the listing neither
 // offers a model the request would reject nor hides one it would serve. A
-// custom provider is gated by its allowed requests alone: every model when it
+// custom provider is gated by its allowed requests: every model when it
 // allows decisions on a base that serves them (Typesafe, serving Laya, Nimble,
 // or Clef, OpenAI, exposing /v1/decisions, or vLLM and SGLang, serving
 // /v1/systemone for every loaded model), since its server rejects a
-// model it does not serve. A custom provider on the Gemini base lists only
-// Gemini Decision models, as its Decision gates them, since the same server
-// serves chat models too. Typesafe lists every model, and any other provider
+// model it does not serve. A custom provider on the Gemini base is gated as
+// Gemini is, by a datasheet row for the provider's own name and otherwise by
+// the Gemini Decision name, since its Decision checks both for custom
+// providers too. Typesafe lists every model, and any other provider
 // a model the datasheet marks supports_decisions, or without a row the
 // provider's name-based fallback (the gpt-6-luna family on OpenAI, a TypeSafe
 // System One model on OpenRouter, a Clef model on Cloudflare, a decider model on
-// Perplexity, a System One model on Ollama, a decision-models/ slug on Baseten,
-// a Gemini Decision model on Gemini, Rune on Fireworks, a Microsoft decision model or the
-// gpt-6-luna family on Azure, which serves it on /openai/v1/decisions). vLLM
+// Perplexity, a System One model on Ollama, an ai_decide or System One model on
+// Databricks, a decision-models/ slug on Baseten, a Gemini Decision model on
+// Gemini, Rune on Fireworks, a Microsoft decision model or the gpt-6-luna
+// family on Azure, which serves it on /openai/v1/decisions). vLLM
 // and SGLang serve decisions for every model they load, so every listed model qualifies.
 // Any other provider hosting gpt-6-luna serves it as a chat model (OpenRouter
 // serves its decisions under its own id, openai/gpt-6-luna-decisions, marked by
@@ -11734,16 +11736,26 @@ func grantableAgentNames(ctx context.Context, store configstore.ConfigStore, gra
 // request path checks it; on Azure the alias is the model name and its target a
 // deployment name of the user's choosing, so the alias name is checked too.
 func (c *Config) SupportsDecisions(provider schemas.ModelProvider, model string) bool {
-	if custom := c.customDecisionProviderConfig(provider); custom != nil {
-		return custom.IsOperationAllowed(schemas.DecisionRequest) &&
-			(custom.BaseProviderType == schemas.Typesafe || custom.BaseProviderType == schemas.OpenAI ||
-				custom.BaseProviderType == schemas.VLLM || custom.BaseProviderType == schemas.SGL ||
-				(custom.BaseProviderType == schemas.Gemini && schemas.IsGeminiDecisionModel(c.decisionAliasTarget(provider, model))))
-	}
-	if provider == schemas.Typesafe || provider == schemas.VLLM || provider == schemas.SGL {
-		return true
-	}
-	return nativeDecisionModel(provider, model, c.decisionAliasTarget(provider, model))
+	return c.decisionRuleFor(provider, model, c.decisionAliasTarget(provider, model)).serves()
+}
+
+// ServesOnlyDecisions reports whether the provider serves the listed model on
+// its decisions endpoint and on nothing else, when a request for it sends
+// target (the model a key alias points at, see AliasTarget, or listed itself).
+// The rule is SupportsDecisions's, narrowed to a model dedicated to decisions:
+// Typesafe (and a custom provider on its base) serves nothing else; otherwise
+// only a name in the provider's dedicated decision-model family qualifies (the
+// fallbacks except gpt-6-luna, which OpenAI and Azure serve on chat too), and a
+// datasheet row marking it supports_decisions=false still withholds it. A
+// datasheet row marking a model supports_decisions=true does not make it
+// dedicated, as the same row marks models that also serve chat. vLLM and
+// SGLang serve chat for every model they load, and a custom provider on the
+// OpenAI base serves chat beside decisions, so none of their models is
+// dedicated. The datasheet is consulted only for a dedicated model, so a full
+// listing does not load a capability record per row.
+func (c *Config) ServesOnlyDecisions(provider schemas.ModelProvider, listed, target string) bool {
+	rule := c.decisionRuleFor(provider, listed, target)
+	return rule.dedicated && rule.serves()
 }
 
 // UsesDecisionClassifier checks the model capability. A custom provider or a
@@ -11760,7 +11772,11 @@ func (c *Config) UsesDecisionClassifier(provider schemas.ModelProvider, listed s
 	if row := schemas.ResolveModelCaps(provider, model).Record(); row != nil && row.SupportsDecisions != nil {
 		return *row.SupportsDecisions
 	}
-	return base == schemas.Typesafe || nativeDecisionModel(base, listed, model)
+	if base == schemas.Typesafe {
+		return true
+	}
+	fallback, _ := nativeDecisionModel(base, listed, model)
+	return schemas.ResolveModelCaps(base, model).SupportsDecisions(fallback)
 }
 
 // SupportsClassifierScore accepts a native Decisions model or a text model for stage 1.
@@ -11768,32 +11784,90 @@ func (c *Config) SupportsClassifierScore(provider schemas.ModelProvider, listed 
 	return c.UsesDecisionClassifier(provider, listed) || c.SupportsClassifierText(provider, listed)
 }
 
-func nativeDecisionModel(provider schemas.ModelProvider, listed, model string) bool {
-	var fallback bool
-	switch {
-	case provider == schemas.OpenAI:
-		fallback = schemas.DefaultSupportsDecisions(model)
-	case provider == schemas.Azure:
-		fallback = schemas.IsMicrosoftDecisionModel(listed) || schemas.IsMicrosoftDecisionModel(model) ||
-			schemas.DefaultSupportsDecisions(listed) || schemas.DefaultSupportsDecisions(model)
-	case provider == schemas.OpenRouter:
-		fallback = schemas.IsTypesafeModel(model)
-	case provider == schemas.Cloudflare:
-		fallback = schemas.IsClefModel(model)
-	case provider == schemas.Perplexity:
-		fallback = schemas.IsPerplexityDeciderModel(model)
-	case provider == schemas.Ollama:
-		fallback = schemas.IsOllamaDecisionModel(model)
-	case provider == schemas.Databricks:
-		fallback = schemas.IsDatabricksDecisionModel(model)
-	case provider == schemas.Baseten:
-		fallback = schemas.IsBasetenDecisionModel(model)
-	case provider == schemas.Gemini:
-		fallback = schemas.IsGeminiDecisionModel(model)
-	case provider == schemas.Fireworks:
-		fallback = schemas.IsFireworksDecisionModel(model)
+// decisionRule is how a provider's Decision call treats one listed model.
+type decisionRule struct {
+	provider  schemas.ModelProvider
+	model     string // the model the request path checks: a key alias resolved to its target
+	settled   bool   // the verdict does not consult the datasheet; it is held in served
+	served    bool
+	fallback  bool // the name-based verdict when the datasheet has no supports_decisions row
+	dedicated bool // the model serves nothing but decisions when it serves them
+}
+
+// decisionRuleFor returns the rule the provider's Decision call gates the listed
+// model on when a request for it sends target (see SupportsDecisions).
+func (c *Config) decisionRuleFor(provider schemas.ModelProvider, listed, target string) decisionRule {
+	rule := decisionRule{provider: provider, model: target}
+	if custom := c.customDecisionProviderConfig(provider); custom != nil {
+		rule.settled = true
+		if !custom.IsOperationAllowed(schemas.DecisionRequest) {
+			return rule
+		}
+		switch custom.BaseProviderType {
+		case schemas.Typesafe:
+			rule.served, rule.dedicated = true, true
+		case schemas.OpenAI, schemas.VLLM, schemas.SGL:
+			rule.served = true
+		case schemas.Gemini:
+			rule.settled = false
+			rule.dedicated = schemas.IsGeminiDecisionModel(target)
+			rule.fallback = rule.dedicated
+		}
+		return rule
 	}
-	return schemas.ResolveModelCaps(provider, model).SupportsDecisions(fallback)
+	switch provider {
+	case schemas.Typesafe:
+		rule.settled, rule.served, rule.dedicated = true, true, true
+	case schemas.VLLM, schemas.SGL:
+		rule.settled, rule.served = true, true
+	default:
+		rule.fallback, rule.dedicated = nativeDecisionModel(provider, listed, target)
+	}
+	return rule
+}
+
+// serves reports whether the provider serves the model on its decisions endpoint.
+func (r decisionRule) serves() bool {
+	if r.settled {
+		return r.served
+	}
+	return schemas.ResolveModelCaps(r.provider, r.model).SupportsDecisions(r.fallback)
+}
+
+// nativeDecisionModel returns a built-in provider's name-based verdict on the
+// model, used when the datasheet has no supports_decisions row, and whether the
+// name is in the provider's dedicated decision-model family, which serves
+// nothing but decisions. listed is the name a caller sends and model the one
+// the request path checks for it. On Azure an alias named as a Microsoft
+// decision model is dedicated only when neither name is in the gpt-6-luna
+// family, since Azure's Decision sends such a deployment to the OpenAI
+// decisions route, whose models also serve chat.
+func nativeDecisionModel(provider schemas.ModelProvider, listed, model string) (fallback, dedicated bool) {
+	switch provider {
+	case schemas.OpenAI:
+		return schemas.DefaultSupportsDecisions(model), false
+	case schemas.Azure:
+		openAI := schemas.DefaultSupportsDecisions(listed) || schemas.DefaultSupportsDecisions(model)
+		microsoft := schemas.IsMicrosoftDecisionModel(listed) || schemas.IsMicrosoftDecisionModel(model)
+		return openAI || microsoft, microsoft && !openAI
+	case schemas.OpenRouter:
+		dedicated = schemas.IsTypesafeModel(model)
+	case schemas.Cloudflare:
+		dedicated = schemas.IsClefModel(model)
+	case schemas.Perplexity:
+		dedicated = schemas.IsPerplexityDeciderModel(model)
+	case schemas.Ollama:
+		dedicated = schemas.IsOllamaDecisionModel(model)
+	case schemas.Databricks:
+		dedicated = schemas.IsDatabricksDecisionModel(model)
+	case schemas.Baseten:
+		dedicated = schemas.IsBasetenDecisionModel(model)
+	case schemas.Gemini:
+		dedicated = schemas.IsGeminiDecisionModel(model)
+	case schemas.Fireworks:
+		dedicated = schemas.IsFireworksDecisionModel(model)
+	}
+	return dedicated, dedicated
 }
 
 // customDecisionProviderConfig returns the provider's custom configuration, or nil for
@@ -11806,9 +11880,7 @@ func (c *Config) customDecisionProviderConfig(provider schemas.ModelProvider) *s
 	return p.Config.CustomProviderConfig
 }
 
-// decisionAliasTarget returns the model a key alias points at, in the order the
-// request path resolves it (schemas.ResolveCanonicalModel): the alias's
-// ModelName, then its ModelID. A name that is not an alias is returned as is.
+// decisionAliasTarget returns the model a key alias points at (see AliasTarget).
 // The listing names key aliases as models, and a capability lookup on the
 // alias itself finds nothing, so it is resolved through the catalog's alias
 // index first, as GetModelCapabilityEntryForModel does for the details listing.
@@ -11821,11 +11893,21 @@ func (c *Config) decisionAliasTarget(provider schemas.ModelProvider, model strin
 	if !ok {
 		return model
 	}
-	if name := owner.Config.ModelName; name != nil && *name != "" {
+	return AliasTarget(&owner.Config, model)
+}
+
+// AliasTarget returns the model an alias points at, in the order the request
+// path resolves it (schemas.ResolveCanonicalModel): the alias's ModelName, then
+// its ModelID, or model itself when there is no alias or it names neither.
+func AliasTarget(alias *schemas.AliasConfig, model string) string {
+	if alias == nil {
+		return model
+	}
+	if name := alias.ModelName; name != nil && *name != "" {
 		return *name
 	}
-	if owner.Config.ModelID != "" {
-		return owner.Config.ModelID
+	if alias.ModelID != "" {
+		return alias.ModelID
 	}
 	return model
 }
