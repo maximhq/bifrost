@@ -508,6 +508,28 @@ func computeContainerCreationCost(pricing *configstoreTables.TableModelPricing) 
 	return totalOnlyCost(*pricing.CodeInterpreterCostPerSession)
 }
 
+// readsStoredRun reports whether a request only read or cancelled a stored run that job accounting settles.
+func readsStoredRun(requestType schemas.RequestType, result *schemas.BifrostResponse) bool {
+	switch requestType {
+	case schemas.ResponsesRetrieveRequest, schemas.ResponsesCancelRequest:
+		return result.ResponsesResponse != nil && result.ResponsesResponse.ProviderJob != nil
+	case schemas.ResponsesRetrieveStreamRequest:
+		stream := result.ResponsesStreamResponse
+		return stream != nil && stream.Response != nil && stream.Response.ProviderJob != nil
+	}
+	return false
+}
+
+// responsesReadReportsCost reports whether a Responses retrieve, streamed retrieve or cancel
+// carries a cost its provider reported on the usage.
+func responsesReadReportsCost(result *schemas.BifrostResponse) bool {
+	response := result.ResponsesResponse
+	if response == nil && result.ResponsesStreamResponse != nil {
+		response = result.ResponsesStreamResponse.Response
+	}
+	return response != nil && response.Usage != nil && response.Usage.Cost != nil
+}
+
 // calculateBaseCost extracts usage from the response and routes to the appropriate compute function.
 func (s *Store) calculateBaseCost(result *schemas.BifrostResponse, scopes LookupScopes) *schemas.BifrostCost {
 	extraFields := result.GetExtraFields()
@@ -542,6 +564,23 @@ func (s *Store) calculateBaseCost(result *schemas.BifrostResponse, scopes Lookup
 	// governance budgets.
 	if requestType == schemas.VideoRetrieveRequest {
 		return nil
+	}
+	// The same holds for a stored run: a Gemini Interaction's every read and cancel repeats the run's full
+	// usage. The run is billed once, by job accounting, under the create. A response no run covers is priced
+	// as before.
+	if readsStoredRun(requestType, result) {
+		return nil
+	}
+	// A stored Responses response repeats its usage on every read once it has finished,
+	// including what its server tools used, and a tool is priced at its own model, so it would
+	// price here even though the read names no model. The work was charged when it ran: from
+	// the create, or for a background response from its settlement, which prices it as a create.
+	// A read that carries a cost its provider reported keeps it, as above.
+	switch requestType {
+	case schemas.ResponsesRetrieveRequest, schemas.ResponsesRetrieveStreamRequest, schemas.ResponsesCancelRequest:
+		if !responsesReadReportsCost(result) {
+			return nil
+		}
 	}
 
 	// Extract usage data from the response (passthrough and native paths unified)
@@ -854,6 +893,7 @@ func (s *Store) computeCostFromInput(input costInput, routingInfo schemas.Routin
 	switch requestType {
 	case schemas.ChatCompletionRequest, schemas.TextCompletionRequest, schemas.ResponsesRequest, schemas.RealtimeRequest, schemas.CompactionRequest:
 		cost = computeTextCost(pricing, input.usage, input.tier)
+		cost = cost.Add(computeAvatarCost(pricing, input.avatar))
 	case schemas.BatchResultsRequest:
 		cost = computeBatchTextCost(pricing, input.usage, input.tier)
 	case schemas.EmbeddingRequest:
@@ -893,8 +933,8 @@ func (s *Store) computeCostFromInput(input costInput, routingInfo schemas.Routin
 	// the resolved pricing row carries one. It maps to no token category, so it
 	// folds into the input side (InputCostDetails.RequestCost) and the total.
 	// Deliberately added after the off-peak scaling: a flat per-request fee is
-	// not a usage charge and is not discounted. A live billing window is not a request.
-	if pricing.CostPerRequest != nil && requestType != schemas.LiveRequest {
+	// not a usage charge and is not discounted. A live billing window is not a request, nor is avatar time.
+	if pricing.CostPerRequest != nil && requestType != schemas.LiveRequest && input.avatar == nil {
 		if cost == nil {
 			cost = &schemas.BifrostCost{}
 		}
@@ -929,6 +969,7 @@ func extractCostInput(result *schemas.BifrostResponse) costInput {
 	case result.ResponsesResponse != nil && result.ResponsesResponse.Usage != nil:
 		input.usage = responsesUsageToBifrostUsage(result.ResponsesResponse.Usage)
 		input.audioSeconds = input.usage.AudioSeconds
+		input.avatar = result.ResponsesResponse.Usage.Avatar
 		input.tier = tierFromResponse(result.ResponsesResponse.ServiceTier, result.ResponsesResponse.Speed, result.ResponsesResponse.InferenceGeo)
 		if details := result.ResponsesResponse.Usage.InputTokensDetails; details != nil {
 			input.audioTokenDetails = &schemas.TranscriptionUsageInputTokenDetails{
@@ -2136,6 +2177,23 @@ func computeLiveCost(pricing *configstoreTables.TableModelPricing, seconds *floa
 	return newInputOutputCostWithDetails(cost, 0, &schemas.InputCostDetails{AudioCost: cost}, nil)
 }
 
+// computeAvatarCost bills realtime avatar time at the model's avatar rates. Custom avatar time falls back
+// to the standard rate when the custom rate is unset.
+func computeAvatarCost(pricing *configstoreTables.TableModelPricing, avatar *schemas.AvatarUsage) *schemas.BifrostCost {
+	if avatar == nil || avatar.Seconds <= 0 {
+		return nil
+	}
+	rate := pricing.OutputCostPerAvatarSecond
+	if avatar.Tier == schemas.AvatarTierCustom && pricing.OutputCostPerCustomAvatarSecond != nil {
+		rate = pricing.OutputCostPerCustomAvatarSecond
+	}
+	if rate == nil {
+		return nil
+	}
+	cost := avatar.Seconds * *rate
+	return newInputOutputCostWithDetails(0, cost, nil, &schemas.OutputCostDetails{AvatarCost: cost})
+}
+
 // computeOCRCost handles OCR requests, billing per page processed.
 // ocr_cost_per_page covers base processing; annotation_cost_per_page is added when set.
 func computeOCRCost(pricing *configstoreTables.TableModelPricing, ocrProcessedPages *int, ocrIsAnnotated *bool) *schemas.BifrostCost {
@@ -2755,12 +2813,12 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	// Realtime voice rates take precedence over responses/chat rates for the
 	// same model. Retain those existing lookups when no realtime row exists.
 	if requestType == schemas.RealtimeRequest {
-		if pricing, ok := s.pricingData[makeKeyNormalized(model, provider, "realtime")]; ok {
+		if pricing, ok := s.pricingData.Get(makeKeyNormalized(model, provider, "realtime")); ok {
 			return &pricing, true
 		}
 	}
 
-	pricing, ok := s.pricingData[makeKeyNormalized(model, provider, mode)]
+	pricing, ok := s.pricingData.Get(makeKeyNormalized(model, provider, mode))
 	if ok {
 		return &pricing, true
 	}
@@ -2768,7 +2826,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	// Lookup in vertex if gemini not found
 	if provider == string(schemas.Gemini) {
 		s.logger.Debug("primary lookup failed, trying vertex provider for the same model")
-		pricing, ok = s.pricingData[makeKeyNormalized(model, "vertex", mode)]
+		pricing, ok = s.pricingData.Get(makeKeyNormalized(model, "vertex", mode))
 		if ok {
 			return &pricing, true
 		}
@@ -2776,7 +2834,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 		// Lookup in the counterpart chat/responses mode if this model's row is filed under the other one
 		if hasFallbackMode {
 			s.logger.Debug("secondary lookup failed, trying vertex provider for the same model in %s mode", fallbackMode)
-			pricing, ok = s.pricingData[makeKeyNormalized(model, "vertex", fallbackMode)]
+			pricing, ok = s.pricingData.Get(makeKeyNormalized(model, "vertex", fallbackMode))
 			if ok {
 				return &pricing, true
 			}
@@ -2788,7 +2846,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 		if strings.Contains(model, "/") {
 			modelWithoutProvider := strings.SplitN(model, "/", 2)[1]
 			s.logger.Debug("primary lookup failed, trying vertex provider for the same model with provider/model format %s", modelWithoutProvider)
-			pricing, ok = s.pricingData[makeKeyNormalized(modelWithoutProvider, "vertex", mode)]
+			pricing, ok = s.pricingData.Get(makeKeyNormalized(modelWithoutProvider, "vertex", mode))
 			if ok {
 				return &pricing, true
 			}
@@ -2796,7 +2854,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 			// Lookup in the counterpart chat/responses mode if this model's row is filed under the other one
 			if hasFallbackMode {
 				s.logger.Debug("secondary lookup failed, trying vertex provider for the same model in %s mode", fallbackMode)
-				pricing, ok = s.pricingData[makeKeyNormalized(modelWithoutProvider, "vertex", fallbackMode)]
+				pricing, ok = s.pricingData.Get(makeKeyNormalized(modelWithoutProvider, "vertex", fallbackMode))
 				if ok {
 					return &pricing, true
 				}
@@ -2824,7 +2882,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 		}
 		if vendorPrefix != "" {
 			s.logger.Debug("primary lookup failed, trying with %s prefix for the same model", vendorPrefix)
-			pricing, ok = s.pricingData[makeKeyNormalized(vendorPrefix+model, provider, mode)]
+			pricing, ok = s.pricingData.Get(makeKeyNormalized(vendorPrefix+model, provider, mode))
 			if ok {
 				return &pricing, true
 			}
@@ -2832,7 +2890,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 			// Lookup in the counterpart chat/responses mode if this model's row is filed under the other one
 			if hasFallbackMode {
 				s.logger.Debug("secondary lookup failed, trying the same prefixed model in %s mode", fallbackMode)
-				pricing, ok = s.pricingData[makeKeyNormalized(vendorPrefix+model, provider, fallbackMode)]
+				pricing, ok = s.pricingData.Get(makeKeyNormalized(vendorPrefix+model, provider, fallbackMode))
 				if ok {
 					return &pricing, true
 				}
@@ -2843,7 +2901,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	// Lookup in the counterpart chat/responses mode if this model's row is filed under the other one
 	if hasFallbackMode {
 		s.logger.Debug("primary lookup failed, trying the same model in %s mode", fallbackMode)
-		pricing, ok = s.pricingData[makeKeyNormalized(model, provider, fallbackMode)]
+		pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, fallbackMode))
 		if ok {
 			return &pricing, true
 		}
@@ -2852,7 +2910,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	// The feed files GPT Live models under the Realtime API's mode.
 	if requestType == schemas.LiveRequest {
 		s.logger.Debug("primary lookup failed, trying realtime mode for the same voice model")
-		pricing, ok = s.pricingData[makeKeyNormalized(model, provider, "realtime")]
+		pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, "realtime"))
 		if ok {
 			return &pricing, true
 		}
@@ -2863,7 +2921,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 		requestType == schemas.ImageEditStreamRequest ||
 		requestType == schemas.ImageVariationRequest {
 		s.logger.Debug("primary lookup failed, trying image generation provider for the same model")
-		pricing, ok = s.pricingData[makeKeyNormalized(model, provider, normalizeRequestType(schemas.ImageGenerationRequest))]
+		pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, normalizeRequestType(schemas.ImageGenerationRequest)))
 		if ok {
 			return &pricing, true
 		}
@@ -2873,17 +2931,17 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	if hasFallbackMode && requestType != schemas.DecisionRequest {
 		imageMode := normalizeRequestType(schemas.ImageGenerationRequest)
 		s.logger.Debug("primary lookup failed, trying image generation mode for the same model")
-		if pricing, ok = s.pricingData[makeKeyNormalized(model, provider, imageMode)]; ok {
+		if pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, imageMode)); ok {
 			return &pricing, true
 		}
 		if provider == string(schemas.Gemini) {
-			if pricing, ok = s.pricingData[makeKeyNormalized(model, "vertex", imageMode)]; ok {
+			if pricing, ok = s.pricingData.Get(makeKeyNormalized(model, "vertex", imageMode)); ok {
 				return &pricing, true
 			}
 		}
 		// Vertex "publisher/model" form, matching the prefix strip above
 		if provider == string(schemas.Vertex) && strings.Contains(model, "/") {
-			if pricing, ok = s.pricingData[makeKeyNormalized(strings.SplitN(model, "/", 2)[1], provider, imageMode)]; ok {
+			if pricing, ok = s.pricingData.Get(makeKeyNormalized(strings.SplitN(model, "/", 2)[1], provider, imageMode)); ok {
 				return &pricing, true
 			}
 		}
@@ -2894,13 +2952,13 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	// 2. Try the base "container" model in chat mode (default rate when no memory-specific entry exists)
 	if requestType == schemas.ContainerCreateRequest {
 		s.logger.Debug("primary lookup failed, trying chat mode for container create pricing")
-		pricing, ok = s.pricingData[makeKeyNormalized(model, provider, normalizeRequestType(schemas.ChatCompletionRequest))]
+		pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, normalizeRequestType(schemas.ChatCompletionRequest)))
 		if ok {
 			return &pricing, true
 		}
 		if model != "container" {
 			s.logger.Debug("memory-specific container pricing not found, falling back to base container entry")
-			pricing, ok = s.pricingData[makeKeyNormalized("container", provider, normalizeRequestType(schemas.ChatCompletionRequest))]
+			pricing, ok = s.pricingData.Get(makeKeyNormalized("container", provider, normalizeRequestType(schemas.ChatCompletionRequest)))
 			if ok {
 				return &pricing, true
 			}
@@ -3257,6 +3315,7 @@ func scaleUsageCost(cost *schemas.BifrostCost, m float64) {
 		d.ImageCost *= m
 		d.ReasoningCost *= m
 		d.CitationCost *= m
+		d.AvatarCost *= m
 		cost.OutputCost *= m
 		cost.OutputCost += d.SearchQueriesCost
 	} else {

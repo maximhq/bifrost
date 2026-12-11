@@ -3,9 +3,12 @@ package websocket
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	ws "github.com/fasthttp/websocket"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestSessionPendingInputsAcrossLongConversation releases each turn without retaining completed IDs.
@@ -364,6 +367,175 @@ func TestSessionRecordRealtimeEchoedInput(t *testing.T) {
 			t.Fatalf("ids = %q, want [x]", got)
 		}
 	})
+}
+
+func TestRealtimeAvatarTime(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	at := func(seconds float64) time.Time { return t0.Add(time.Duration(seconds * float64(time.Second))) }
+	newAvatar := func(idleLimit time.Duration) *RealtimeAvatar {
+		a := &RealtimeAvatar{}
+		a.Configure(false, idleLimit, t0)
+		return a
+	}
+
+	t.Run("idle time past the limit is not billed", func(t *testing.T) {
+		a := newAvatar(5 * time.Minute)
+		a.Start(at(2))
+		a.Speaking(at(5.9))
+		a.Idle(at(9.7))
+		a.Stop(at(405.9))
+		assert.Equal(t, 307700*time.Millisecond, a.Active, "billing ends five minutes after the avatar went idle")
+		assert.False(t, a.Running())
+	})
+	t.Run("a session shorter than the idle limit bills in full", func(t *testing.T) {
+		a := newAvatar(5 * time.Minute)
+		a.Start(at(2))
+		a.Speaking(at(5.9))
+		a.Idle(at(9.7))
+		a.Stop(at(11.5))
+		assert.Equal(t, 9500*time.Millisecond, a.Active)
+	})
+	t.Run("an avatar that never speaks bills up to the idle limit", func(t *testing.T) {
+		a := newAvatar(5 * time.Minute)
+		a.Start(at(0))
+		a.Stop(at(600))
+		assert.Equal(t, 5*time.Minute, a.Active)
+	})
+	t.Run("speech restarts the idle limit", func(t *testing.T) {
+		a := newAvatar(5 * time.Minute)
+		a.Start(at(0))
+		a.Speaking(at(1))
+		a.Idle(at(2))
+		a.Speaking(at(250))
+		a.Idle(at(260))
+		a.Idle(at(270))
+		a.Stop(at(700))
+		assert.Equal(t, 560*time.Second, a.Active)
+	})
+	t.Run("speech after the limit starts a new run", func(t *testing.T) {
+		a := newAvatar(5 * time.Minute)
+		a.Start(at(0))
+		a.Speaking(at(400))
+		assert.True(t, a.Running())
+		a.Idle(at(410))
+		a.Stop(at(420))
+		assert.Equal(t, 320*time.Second, a.Active, "300 s until the limit, then 20 s from the new speech")
+	})
+	t.Run("without an idle limit time runs until stop", func(t *testing.T) {
+		a := newAvatar(0)
+		a.Start(at(0))
+		a.Stop(at(600))
+		assert.Equal(t, 600*time.Second, a.Active)
+	})
+	t.Run("a restarted avatar adds to the time already billed", func(t *testing.T) {
+		a := newAvatar(5 * time.Minute)
+		a.Start(at(0))
+		a.Start(at(5))
+		a.Stop(at(10))
+		a.Stop(at(20))
+		a.Start(at(30))
+		a.Stop(at(31.5))
+		assert.Equal(t, 11500*time.Millisecond, a.Active)
+	})
+	t.Run("idle and speech before the avatar runs are ignored", func(t *testing.T) {
+		a := newAvatar(5 * time.Minute)
+		a.Idle(at(0))
+		a.Speaking(at(1))
+		assert.False(t, a.Running())
+		assert.True(t, a.IdleSince.IsZero())
+	})
+}
+
+func TestRealtimeAvatarConfigureSplitsOnKindChange(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	unit := &RealtimeTurnPluginState{RequestID: "avatar-standard"}
+
+	a := &RealtimeAvatar{}
+	_, split := a.Configure(true, 5*time.Minute, t0)
+	assert.False(t, split, "a kind set before any time accrued has nothing to settle")
+	_, split = a.Configure(false, 5*time.Minute, t0)
+	assert.False(t, split)
+
+	a.Start(t0)
+	a.Unit = unit
+	_, split = a.Configure(false, 5*time.Minute, t0.Add(5*time.Second))
+	assert.False(t, split, "the same kind keeps its unit")
+
+	ended, split := a.Configure(true, 5*time.Minute, t0.Add(10*time.Second))
+	require.True(t, split)
+	assert.Same(t, unit, ended.Unit)
+	assert.False(t, ended.Custom)
+	assert.Equal(t, 10*time.Second, ended.Active)
+	assert.True(t, a.Running(), "the avatar goes on under the new kind")
+	assert.True(t, a.Custom)
+	assert.Nil(t, a.Unit, "the new kind needs its own unit")
+	assert.Equal(t, 5*time.Minute, a.IdleLimit)
+
+	a.Stop(t0.Add(15 * time.Second))
+	assert.Equal(t, 5*time.Second, a.Active)
+}
+
+func TestRealtimeAvatarKindChangeKeepsIdleState(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	at := func(seconds float64) time.Time { return t0.Add(time.Duration(seconds * float64(time.Second))) }
+	newAvatar := func() *RealtimeAvatar {
+		a := &RealtimeAvatar{Unit: &RealtimeTurnPluginState{}}
+		a.Configure(false, 5*time.Minute, t0)
+		return a
+	}
+
+	t.Run("a speaking avatar keeps speaking under the new kind", func(t *testing.T) {
+		a := newAvatar()
+		a.Start(at(0))
+		a.Speaking(at(1))
+		ended, split := a.Configure(true, 5*time.Minute, at(10))
+		require.True(t, split)
+		assert.Equal(t, 10*time.Second, ended.Active)
+		a.Stop(at(400))
+		assert.Equal(t, 390*time.Second, a.Active, "no idle event, so the new kind bills until the end")
+	})
+	t.Run("an idle avatar keeps its idle cutoff", func(t *testing.T) {
+		a := newAvatar()
+		a.Start(at(0))
+		a.Speaking(at(1))
+		a.Idle(at(100))
+		ended, split := a.Configure(true, 5*time.Minute, at(250))
+		require.True(t, split)
+		assert.Equal(t, 250*time.Second, ended.Active)
+		a.Stop(at(700))
+		assert.Equal(t, 150*time.Second, a.Active, "billing still ends 300 s after the avatar went idle at 100 s")
+	})
+	t.Run("an avatar past its idle cutoff bills nothing more until it speaks", func(t *testing.T) {
+		a := newAvatar()
+		a.Start(at(0))
+		ended, split := a.Configure(true, 5*time.Minute, at(450))
+		require.True(t, split)
+		assert.Equal(t, 300*time.Second, ended.Active)
+		a.Speaking(at(500))
+		a.Stop(at(520))
+		assert.Equal(t, 20*time.Second, a.Active)
+	})
+}
+
+func TestSessionCloseLeavesRealtimeAvatarToItsOwner(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	s := NewSession(nil)
+	cleanups := 0
+	unit := &RealtimeTurnPluginState{Cleanup: func() { cleanups++ }}
+	s.UpdateRealtimeAvatar(func(a *RealtimeAvatar) {
+		a.Start(t0)
+		a.Unit = unit
+	})
+	s.Close()
+	assert.Zero(t, cleanups, "close does not release a unit its owner still has to settle")
+
+	var avatar RealtimeAvatar
+	s.UpdateRealtimeAvatar(func(a *RealtimeAvatar) {
+		a.Stop(t0.Add(12 * time.Second))
+		avatar = *a
+	})
+	assert.Same(t, unit, avatar.Unit)
+	assert.Equal(t, 12*time.Second, avatar.Active, "the time up to the end still counts after close")
 }
 
 func newTestConn() *ws.Conn {

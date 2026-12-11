@@ -10,6 +10,9 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -22,7 +25,7 @@ type rotationTestGovernanceManager struct {
 	store configstore.ConfigStore
 }
 
-func (m rotationTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m rotationTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	return m.store.GetVirtualKey(ctx, id)
 }
 
@@ -85,7 +88,8 @@ func TestRotateVirtualKeyRevokesItsOAuthGrants(t *testing.T) {
 		ExpiresAt: time.Now().Add(time.Minute), CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}).Error)
 
-	rotator := NewVirtualKeyRotator(store, rotationTestGovernanceManager{store: store})
+	rotator, err := NewVirtualKeyRotator(store, rotationTestGovernanceManager{store: store}, livestoretest.Loaded(t))
+	require.NoError(t, err)
 	rotated, err := rotator.RotateVirtualKey(ctx, "vk-rotated")
 	require.NoError(t, err)
 
@@ -128,7 +132,9 @@ func TestRotateVirtualKeyLeavesKeyUntouchedWhenGrantRevocationFails(t *testing.T
 	}
 	manager := &mockRotateGovernanceManager{store: store}
 
-	_, err := NewVirtualKeyRotator(store, manager).RotateVirtualKey(context.Background(), "vk-1")
+	rotator, err := NewVirtualKeyRotator(store, manager, livestoretest.Loaded(t))
+	require.NoError(t, err)
+	_, err = rotator.RotateVirtualKey(context.Background(), "vk-1")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "grants table unavailable")
@@ -159,7 +165,9 @@ func TestRotateVirtualKeyRollsBackGrantRevocationWhenKeyUpdateFails(t *testing.T
 	seedRotationRefreshToken(t, rdb, "grant-1", string(schemas.MCPAuthModeVK), "vk-rotated")
 
 	store := failingUpdateStore{rdb}
-	_, err := NewVirtualKeyRotator(store, rotationTestGovernanceManager{store: rdb}).RotateVirtualKey(ctx, "vk-rotated")
+	rotator, err := NewVirtualKeyRotator(store, rotationTestGovernanceManager{store: rdb}, livestoretest.Loaded(t))
+	require.NoError(t, err)
+	_, err = rotator.RotateVirtualKey(ctx, "vk-rotated")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "virtual key write failed")
@@ -168,4 +176,17 @@ func TestRotateVirtualKeyRollsBackGrantRevocationWhenKeyUpdateFails(t *testing.T
 	stored, err := rdb.GetVirtualKey(ctx, "vk-rotated")
 	require.NoError(t, err)
 	assert.Equal(t, "sk-bf-vk-rotated", stored.Value.GetValue())
+}
+
+// TestVKRotationCooldownReadsTheClientSettingsRecord checks that the rotation cooldown is the
+// client settings record's value, read on each call, and never read from the config store, whose
+// test double has no client settings to read.
+func TestVKRotationCooldownReadsTheClientSettingsRecord(t *testing.T) {
+	cfg := libtest.WithSettings(t, libtest.Config(t, nil, nil), libtest.Settings{Client: &configstore.ClientConfig{VKRotationCooldown: schemas.Duration(5 * time.Minute)}})
+	rotator, err := NewVirtualKeyRotator(&mockRotateConfigStore{}, nil, cfg.LiveStore)
+	require.NoError(t, err)
+	assert.Equal(t, 5*time.Minute, rotator.VKRotationCooldown(context.Background()))
+
+	libtest.SaveClientSettings(t, cfg, func(cc *configstore.ClientConfig) { cc.VKRotationCooldown = schemas.Duration(time.Minute) })
+	assert.Equal(t, time.Minute, rotator.VKRotationCooldown(context.Background()), "a settings change applies to the next rotation")
 }

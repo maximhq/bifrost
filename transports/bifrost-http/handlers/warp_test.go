@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/maximhq/bifrost/framework/warp"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
@@ -98,7 +100,7 @@ func newTopicsTestHandler(t *testing.T) (*WarpHandler, *fakeSidekiqStore, logsto
 	}}
 	jobs := newFakeSidekiqStore()
 	runner := sidekiq.New(jobs, &mockLogger{}, 1, "")
-	service := warp.NewService(nil, warp.WithConfigStore(config), warp.WithLogReader(handlerBackfillReader{topics: topics}), warp.WithVectorStore(handlerVectorStore{}), warp.WithEmbeddingExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+	service := warpServiceForTest(t, nil, warp.WithConfigStore(config), warp.WithLogReader(handlerBackfillReader{topics: topics}), warp.WithVectorStore(handlerVectorStore{}), warp.WithEmbeddingExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
 		return &schemas.BifrostEmbeddingResponse{Data: []schemas.EmbeddingData{{Embedding: schemas.EmbeddingStruct{EmbeddingArray: []float64{0, 1}}}}}, nil
 	}))
 	service.RegisterBackfill(runner)
@@ -129,8 +131,8 @@ func (s *recordingWarpStore) UpsertWarpConfig(_ context.Context, config *tables.
 	return nil
 }
 
-func newTestWarpHandler(store *recordingWarpStore) *WarpHandler {
-	return &WarpHandler{service: warp.NewService(nil, warp.WithConfigStore(store))}
+func newTestWarpHandler(t testing.TB, store *recordingWarpStore) *WarpHandler {
+	return &WarpHandler{service: warpServiceForTest(t, nil, warp.WithConfigStore(store))}
 }
 
 const validWarpConfigJSON = `{"enabled":true,"provider":"openai","model":"gpt-4o","embedding_provider":"openai","embedding_model":"text-embedding-3-small","embedding_dimension":1536,"log_vector_store_namespace":"BifrostWarpLogs"}`
@@ -154,7 +156,7 @@ func adminCtx(body string) *fasthttp.RequestCtx {
 }
 
 func TestWarpConfigPutRequiresLocalAdmin(t *testing.T) {
-	handler := newTestWarpHandler(&recordingWarpStore{})
+	handler := newTestWarpHandler(t, &recordingWarpStore{})
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBodyString(validWarpConfigJSON)
 	handler.putConfig(ctx)
@@ -165,7 +167,7 @@ func TestWarpConfigPutRequiresLocalAdmin(t *testing.T) {
 func TestWarpConfigPutRejectsMalformedBody(t *testing.T) {
 	store := &recordingWarpStore{}
 	ctx := adminCtx(`{not json`)
-	newTestWarpHandler(store).putConfig(ctx)
+	newTestWarpHandler(t, store).putConfig(ctx)
 
 	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
 	require.Empty(t, store.upserted)
@@ -176,7 +178,7 @@ func TestWarpConfigPutRejectsMalformedBody(t *testing.T) {
 func TestWarpConfigPutMapsValidationTo400(t *testing.T) {
 	store := &recordingWarpStore{}
 	ctx := adminCtx(`{"enabled":true,"provider":"","model":"gpt-4o"}`)
-	newTestWarpHandler(store).putConfig(ctx)
+	newTestWarpHandler(t, store).putConfig(ctx)
 
 	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
 	require.Contains(t, string(ctx.Response.Body()), "provider is required")
@@ -185,7 +187,7 @@ func TestWarpConfigPutMapsValidationTo400(t *testing.T) {
 
 // A store with no Warp support is a supported deployment: 503, not 500.
 func TestWarpConfigWithoutStoreIs503(t *testing.T) {
-	handler := &WarpHandler{service: warp.NewService(nil)}
+	handler := &WarpHandler{service: warpServiceForTest(t, nil)}
 	ctx := &fasthttp.RequestCtx{}
 	handler.getConfig(ctx)
 	require.Equal(t, fasthttp.StatusServiceUnavailable, ctx.Response.StatusCode())
@@ -198,7 +200,7 @@ func TestWarpConfigWithoutStoreIs503(t *testing.T) {
 func TestWarpConfigPutWithoutVectorStoreIs503(t *testing.T) {
 	store := &recordingWarpStore{}
 	ctx := adminCtx(validWarpConfigJSON)
-	newTestWarpHandler(store).putConfig(ctx)
+	newTestWarpHandler(t, store).putConfig(ctx)
 	require.Equal(t, fasthttp.StatusServiceUnavailable, ctx.Response.StatusCode())
 	require.Contains(t, string(ctx.Response.Body()), string(schemas.WarpUnavailableNoVectorStore))
 }
@@ -206,7 +208,7 @@ func TestWarpConfigPutWithoutVectorStoreIs503(t *testing.T) {
 // The wire shape the settings page depends on: a key reference is a plain
 // field, and defaults are resolved rather than sent as zero.
 func TestWarpConfigGetBodyShape(t *testing.T) {
-	handler := newTestWarpHandler(&recordingWarpStore{row: &tables.TableWarpConfig{
+	handler := newTestWarpHandler(t, &recordingWarpStore{row: &tables.TableWarpConfig{
 		ID: tables.WarpConfigRowID, Enabled: true, Provider: "openai", Model: "gpt-4o", APIKeyID: "key-abc",
 		EmbeddingProvider: "openai", EmbeddingModel: "text-embedding-3-small", EmbeddingDimension: 1536,
 		LogVectorStoreNamespace: schemas.WarpDefaultLogVectorStoreNamespace,
@@ -318,7 +320,7 @@ func TestWarpTopicsStartNeedsALogStore(t *testing.T) {
 	jobs := newFakeSidekiqStore()
 	runner := sidekiq.New(jobs, &mockLogger{}, 1, "")
 	defer runner.Shutdown()
-	service := warp.NewService(nil, warp.WithConfigStore(config), warp.WithLogReader(handlerBackfillReader{}), warp.WithVectorStore(handlerVectorStore{}))
+	service := warpServiceForTest(t, nil, warp.WithConfigStore(config), warp.WithLogReader(handlerBackfillReader{}), warp.WithVectorStore(handlerVectorStore{}))
 	defer service.Shutdown()
 	handler := &WarpHandler{service: service, sidekiqRunner: runner, backfillStore: jobs}
 
@@ -614,7 +616,7 @@ func TestWarpSnapshotCarriesQueryScope(t *testing.T) {
 	ctx.SetUserValue(schemas.BifrostContextKeyQueryScope, scope)
 	ctx.SetUserValue(schemas.BifrostContextKeyUserID, "u-1")
 
-	snapshot, cancel, err := snapshotWarpContext(ctx, time.Second)
+	snapshot, cancel, err := snapshotWarpContext(ctx, time.Second, "")
 	require.NoError(t, err)
 	defer cancel()
 	carried := queryscope.FromContext(snapshot)
@@ -634,7 +636,7 @@ func TestWarpSnapshotCarriesSettledGrant(t *testing.T) {
 	ctx.SetUserValue(schemas.BifrostContextKeyUserID, "u-1")
 	ctx.SetUserValue(schemas.BifrostContextKeyUserEmail, "u1@example.com")
 
-	snapshot, cancel, err := snapshotWarpContext(ctx, time.Second)
+	snapshot, cancel, err := snapshotWarpContext(ctx, time.Second, "")
 	require.NoError(t, err)
 	defer cancel()
 	g := warp.NewGrantFromContext(snapshot)
@@ -645,7 +647,7 @@ func TestWarpSnapshotCarriesSettledGrant(t *testing.T) {
 
 	// A deployment with no auth still settles an identity - "nobody" - which is
 	// distinct from never having been settled.
-	anonymous, cancelAnonymous, err := snapshotWarpContext(&fasthttp.RequestCtx{}, time.Second)
+	anonymous, cancelAnonymous, err := snapshotWarpContext(&fasthttp.RequestCtx{}, time.Second, "")
 	require.NoError(t, err)
 	defer cancelAnonymous()
 	require.NotNil(t, warp.NewGrantFromContext(anonymous))
@@ -661,7 +663,7 @@ func TestWarpSnapshotSettlesAFreshGrantPerCall(t *testing.T) {
 	ctx.SetUserValue(schemas.BifrostContextKeyUserID, "u-1")
 	ctx.SetUserValue(schemas.BifrostContextKeyUserName, "Suresh")
 
-	snapshot, cancel, err := snapshotWarpContext(ctx, time.Second)
+	snapshot, cancel, err := snapshotWarpContext(ctx, time.Second, "")
 	require.NoError(t, err)
 	defer cancel()
 	ctx.ResetUserValues()
@@ -689,7 +691,7 @@ func TestWarpSnapshotGrantCarriesHeaderVirtualKey(t *testing.T) {
 			set(&ctx.Request.Header)
 			ctx.SetUserValue(schemas.BifrostContextKeyUserID, "u-1")
 
-			snapshot, cancel, err := snapshotWarpContext(ctx, time.Second)
+			snapshot, cancel, err := snapshotWarpContext(ctx, time.Second, "")
 			require.NoError(t, err)
 			defer cancel()
 			identity := warp.NewGrantFromContext(snapshot).Identity()
@@ -702,7 +704,7 @@ func TestWarpSnapshotGrantCarriesHeaderVirtualKey(t *testing.T) {
 	// A bearer that is not a virtual key (a dashboard session token) is not one.
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Authorization", "Bearer session-token")
-	snapshot, cancel, err := snapshotWarpContext(ctx, time.Second)
+	snapshot, cancel, err := snapshotWarpContext(ctx, time.Second, "")
 	require.NoError(t, err)
 	defer cancel()
 	require.Empty(t, warp.NewGrantFromContext(snapshot).Identity().Credential().Value)
@@ -717,11 +719,11 @@ func TestWarpSnapshotGrantCarriesHeaderVirtualKey(t *testing.T) {
 // A grant the snapshot drops, settles without its user, or settles past a
 // presented key breaks the chat or widens it, and either shows up here.
 func TestWarpChatGovernsTheDashboardCallerEndToEnd(t *testing.T) {
-	store, err := governance.NewLocalGovernanceStore(context.Background(), &mockLogger{}, nil, &configstore.GovernanceConfig{}, nil, nil)
+	live := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: false}}), nil, nil).LiveStore
+	store, err := governance.NewLocalGovernanceStore(context.Background(), &mockLogger{}, nil, live, nil)
 	require.NoError(t, err)
-	isVkMandatory := false
-	plugin, err := governance.InitFromStore(context.Background(), &governance.Config{IsVkMandatory: &isVkMandatory},
-		&mockLogger{}, store, nil, nil, nil, nil)
+	plugin, err := governance.InitFromStore(context.Background(), &governance.Config{},
+		&mockLogger{}, store, nil, nil, nil, live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -737,7 +739,7 @@ func TestWarpChatGovernsTheDashboardCallerEndToEnd(t *testing.T) {
 	}
 	chat := func(t *testing.T, ctx *fasthttp.RequestCtx) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 		t.Helper()
-		snapshot, cancel, err := snapshotWarpContext(ctx, time.Second)
+		snapshot, cancel, err := snapshotWarpContext(ctx, time.Second, "")
 		require.NoError(t, err)
 		defer cancel()
 		// The agent runs after the handler returns, so the request is gone by
@@ -772,7 +774,7 @@ func TestWarpChatGovernsTheDashboardCallerEndToEnd(t *testing.T) {
 		// The control: it is Warp's model-call context that admits the user, not
 		// the grant, so the same settled grant on any other request is still
 		// held to an access it does not have.
-		snapshot, cancel, err := snapshotWarpContext(signedIn(), time.Second)
+		snapshot, cancel, err := snapshotWarpContext(signedIn(), time.Second, "")
 		require.NoError(t, err)
 		defer cancel()
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -814,7 +816,7 @@ func TestWarpChatGovernsTheDashboardCallerEndToEnd(t *testing.T) {
 func TestWarpSnapshotFailsClosedOnUnusableScope(t *testing.T) {
 	t.Run("absent scope is allowed", func(t *testing.T) {
 		ctx := &fasthttp.RequestCtx{}
-		snapshot, cancel, err := snapshotWarpContext(ctx, time.Second)
+		snapshot, cancel, err := snapshotWarpContext(ctx, time.Second, "")
 		require.NoError(t, err, "an OSS deployment has no scope wrapper and must still work")
 		defer cancel()
 		require.Nil(t, queryscope.FromContext(snapshot))
@@ -823,7 +825,7 @@ func TestWarpSnapshotFailsClosedOnUnusableScope(t *testing.T) {
 	t.Run("wrong type fails closed", func(t *testing.T) {
 		ctx := &fasthttp.RequestCtx{}
 		ctx.SetUserValue(schemas.BifrostContextKeyQueryScope, "not-a-scope")
-		_, cancel, err := snapshotWarpContext(ctx, time.Second)
+		_, cancel, err := snapshotWarpContext(ctx, time.Second, "")
 		if cancel != nil {
 			defer cancel()
 		}
@@ -833,7 +835,7 @@ func TestWarpSnapshotFailsClosedOnUnusableScope(t *testing.T) {
 	t.Run("nil scope of the right type fails closed", func(t *testing.T) {
 		ctx := &fasthttp.RequestCtx{}
 		ctx.SetUserValue(schemas.BifrostContextKeyQueryScope, queryscope.QueryScope(nil))
-		_, cancel, err := snapshotWarpContext(ctx, time.Second)
+		_, cancel, err := snapshotWarpContext(ctx, time.Second, "")
 		if cancel != nil {
 			defer cancel()
 		}
@@ -851,7 +853,7 @@ func TestWarpSnapshotFailsClosedOnUnusableScope(t *testing.T) {
 // reason the dashboard already branches on, so "present but unusable" and
 // "absent" stay distinguishable without making the state permanent.
 func TestWarpChatRouteIsRegisteredWithoutALogReader(t *testing.T) {
-	handler := newTestWarpHandler(&recordingWarpStore{})
+	handler := newTestWarpHandler(t, &recordingWarpStore{})
 	require.False(t, handler.service.CanChat(), "precondition: no log reader, so Warp cannot answer")
 
 	router := router.New()
@@ -1106,7 +1108,7 @@ func rbacAdminCtx(body string) *fasthttp.RequestCtx {
 func TestWarpAdminRoutesAdmitRBACAuthorizedCaller(t *testing.T) {
 	store := &recordingWarpStore{}
 	putCtx := rbacAdminCtx(validWarpConfigJSON)
-	(&WarpHandler{service: warp.NewService(nil, warp.WithConfigStore(store), warp.WithVectorStore(handlerVectorStore{}))}).putConfig(putCtx)
+	(&WarpHandler{service: warpServiceForTest(t, nil, warp.WithConfigStore(store), warp.WithVectorStore(handlerVectorStore{}))}).putConfig(putCtx)
 	require.NotEqual(t, fasthttp.StatusForbidden, putCtx.Response.StatusCode(), string(putCtx.Response.Body()))
 
 	handler, jobs, cleanup := newBackfillTestHandler(t)
@@ -1136,7 +1138,7 @@ func TestWarpAdminRoutesAdmitRBACAuthorizedCaller(t *testing.T) {
 func TestWarpAdminRoutesRejectZeroRoleID(t *testing.T) {
 	handler, _, cleanup := newBackfillTestHandler(t)
 	defer cleanup()
-	calls := []func(*fasthttp.RequestCtx){handler.startBackfill, handler.backfillStatus, handler.cancelBackfill, newTestWarpHandler(&recordingWarpStore{}).putConfig}
+	calls := []func(*fasthttp.RequestCtx){handler.startBackfill, handler.backfillStatus, handler.cancelBackfill, newTestWarpHandler(t, &recordingWarpStore{}).putConfig}
 	for _, call := range calls {
 		ctx := &fasthttp.RequestCtx{}
 		ctx.SetUserValue(schemas.BifrostContextKeyUserID, "someone")
@@ -1181,7 +1183,7 @@ func TestWarpJobMatchesNamespace(t *testing.T) {
 // on takes effect on the next request - routes are registered once at startup,
 // so the flag has to be read per request rather than at registration.
 func TestWarpRoutesAre404WhileFeatureFlagIsOff(t *testing.T) {
-	handler := newTestWarpHandler(&recordingWarpStore{})
+	handler := newTestWarpHandler(t, &recordingWarpStore{})
 	enabled := false
 	handler.enabled = func() bool { return enabled }
 
@@ -1280,7 +1282,7 @@ func int64Ptr(v int64) *int64 { return &v }
 
 // warpModelsHandler serves chat over a config that exposes one model beside the
 // default, and records where each model call was addressed.
-func warpModelsHandler(calls *[]schemas.BifrostResponsesRequest) *WarpHandler {
+func warpModelsHandler(t testing.TB, calls *[]schemas.BifrostResponsesRequest) *WarpHandler {
 	additional := `[{"provider":"anthropic","model":"claude-sonnet-5","api_key_id":"key-anthropic"}]`
 	store := &recordingWarpStore{row: &tables.TableWarpConfig{
 		ID: tables.WarpConfigRowID, Enabled: true, Provider: "openai", Model: "gpt-4o", AdditionalModels: &additional,
@@ -1292,7 +1294,7 @@ func warpModelsHandler(calls *[]schemas.BifrostResponsesRequest) *WarpHandler {
 		// The turn ends on this error; the test only needs to see the address.
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "scripted stop"}}
 	}
-	service := warp.NewService(nil, warp.WithConfigStore(store), warp.WithLogReader(handlerBackfillReader{}), warp.WithChatFunc(chat), warp.WithBifrostMCP(true))
+	service := warpServiceForTest(t, nil, warp.WithConfigStore(store), warp.WithLogReader(handlerBackfillReader{}), warp.WithChatFunc(chat), warp.WithBifrostMCP(true))
 	service.SetManagementTools(handlerManagementTools{catalog: warp.NewManagementCatalog([]warp.ManagementTool{
 		{Name: "listRoutingRules", Description: "List routing rules.", InputSchema: `{"type":"object","properties":{}}`},
 	})})
@@ -1313,7 +1315,7 @@ func (handlerManagementTools) Call(context.Context, *warp.ManagementCatalog, str
 // the panel can show the setup state before anyone asks.
 func TestWarpChatRefusedWithoutBifrostMCP(t *testing.T) {
 	var calls []schemas.BifrostResponsesRequest
-	handler := warpModelsHandler(&calls)
+	handler := warpModelsHandler(t, &calls)
 	handler.service.SetManagementTools(handlerManagementTools{})
 
 	ctx := &fasthttp.RequestCtx{}
@@ -1332,7 +1334,7 @@ func TestWarpChatRefusedWithoutBifrostMCP(t *testing.T) {
 	require.Equal(t, gjson.False, gjson.GetBytes(configCtx.Response.Body(), "bifrost_mcp_available").Type, string(configCtx.Response.Body()))
 
 	configCtx = &fasthttp.RequestCtx{}
-	warpModelsHandler(&calls).getConfig(configCtx)
+	warpModelsHandler(t, &calls).getConfig(configCtx)
 	require.True(t, gjson.GetBytes(configCtx.Response.Body(), "bifrost_mcp_available").Bool())
 }
 
@@ -1341,7 +1343,7 @@ func TestWarpChatRefusedWithoutBifrostMCP(t *testing.T) {
 // false, so the dashboard hides the Bifrost MCP setup step.
 func TestWarpChatAnswersWithoutBifrostMCPWhenDecoupled(t *testing.T) {
 	var calls []schemas.BifrostResponsesRequest
-	coupled := warpModelsHandler(&calls)
+	coupled := warpModelsHandler(t, &calls)
 	store := &recordingWarpStore{row: &tables.TableWarpConfig{
 		ID: tables.WarpConfigRowID, Enabled: true, Provider: "openai", Model: "gpt-4o",
 		EmbeddingProvider: "openai", EmbeddingModel: "text-embedding-3-small", EmbeddingDimension: 1536,
@@ -1351,7 +1353,7 @@ func TestWarpChatAnswersWithoutBifrostMCPWhenDecoupled(t *testing.T) {
 		calls = append(calls, *request)
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "scripted stop"}}
 	}
-	service := warp.NewService(nil, warp.WithConfigStore(store), warp.WithLogReader(handlerBackfillReader{}), warp.WithChatFunc(chat))
+	service := warpServiceForTest(t, nil, warp.WithConfigStore(store), warp.WithLogReader(handlerBackfillReader{}), warp.WithChatFunc(chat))
 	service.SetManagementTools(handlerManagementTools{})
 	handler := &WarpHandler{service: service}
 
@@ -1376,7 +1378,7 @@ func TestWarpChatAnswersWithoutBifrostMCPWhenDecoupled(t *testing.T) {
 // page writes the list back whole.
 func TestWarpConfigRoundTripsAdditionalModels(t *testing.T) {
 	store := &recordingWarpStore{}
-	handler := &WarpHandler{service: warp.NewService(nil, warp.WithConfigStore(store), warp.WithVectorStore(handlerVectorStore{}))}
+	handler := &WarpHandler{service: warpServiceForTest(t, nil, warp.WithConfigStore(store), warp.WithVectorStore(handlerVectorStore{}))}
 	ctx := adminCtx(`{"enabled":true,"provider":"openai","model":"gpt-4o","additional_models":[{"provider":"anthropic","model":"claude-sonnet-5","api_key_id":"key-anthropic"},{"provider":"openai","model":"gpt-4o-mini"}],"embedding_provider":"openai","embedding_model":"text-embedding-3-small","embedding_dimension":1536,"log_vector_store_namespace":"BifrostWarpLogs"}`)
 	handler.putConfig(ctx)
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
@@ -1409,7 +1411,7 @@ func TestWarpConfigRoundTripsAdditionalModels(t *testing.T) {
 // role cannot change which models Warp offers.
 func TestWarpConfigPutRefusesModelChangesFromNonAdmins(t *testing.T) {
 	store := &recordingWarpStore{}
-	handler := &WarpHandler{service: warp.NewService(nil, warp.WithConfigStore(store), warp.WithVectorStore(handlerVectorStore{}))}
+	handler := &WarpHandler{service: warpServiceForTest(t, nil, warp.WithConfigStore(store), warp.WithVectorStore(handlerVectorStore{}))}
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBodyString(`{"enabled":true,"provider":"openai","model":"gpt-4o","additional_models":[{"provider":"anthropic","model":"claude-sonnet-5"}],"embedding_provider":"openai","embedding_model":"text-embedding-3-small","embedding_dimension":1536,"log_vector_store_namespace":"BifrostWarpLogs"}`)
 	handler.putConfig(ctx)
@@ -1432,7 +1434,7 @@ func TestWarpChatRunsOnTheRequestedModel(t *testing.T) {
 			var calls []schemas.BifrostResponsesRequest
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetBodyString(test.body)
-			warpModelsHandler(&calls).chat(ctx)
+			warpModelsHandler(t, &calls).chat(ctx)
 			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 			require.NotEmpty(t, calls)
 			require.Equal(t, test.wantProvider, calls[0].Provider)
@@ -1448,8 +1450,244 @@ func TestWarpChatRefusesAModelThatIsNotExposed(t *testing.T) {
 	var calls []schemas.BifrostResponsesRequest
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBodyString(`{"messages":[{"role":"user","content":"hi"}],"provider":"openai","model":"gpt-5","stream":false}`)
-	warpModelsHandler(&calls).chat(ctx)
+	warpModelsHandler(t, &calls).chat(ctx)
 	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
 	require.Contains(t, string(ctx.Response.Body()), "model is not available for warp")
 	require.Empty(t, calls)
+}
+
+// BF-2990: with inference auth enforced, the local admin - who signs in with the
+// admin password and is no user - could not use Warp: the dashboard cannot attach
+// a virtual key and the session is not an inference credential. Warp's settings
+// now name a virtual key its model calls present for a caller with no identity
+// of their own, so that caller is served and governed by the key. Driven end to
+// end, as above: the dashboard request's snapshot, Warp's model-call context and
+// the governance pre-hook, with the mandatory-credential check on.
+func TestWarpChatPresentsWarpVirtualKeyForACallerWithNoIdentity(t *testing.T) {
+	active := true
+	warpKey := tables.TableVirtualKey{
+		ID: "vk-warp", Name: "warp", Value: *schemas.NewSecretVar("sk-bf-warp"), IsActive: &active,
+		ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai", AllowedModels: []string{"*"}, Weight: new(1.0)}},
+	}
+	live := libtest.FileOnlyGovernance(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: true}}), nil, nil,
+		&configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{warpKey}}).LiveStore
+	store, err := governance.NewLocalGovernanceStore(context.Background(), &mockLogger{}, nil, live, nil)
+	require.NoError(t, err)
+	plugin, err := governance.InitFromStore(context.Background(), &governance.Config{},
+		&mockLogger{}, store, nil, nil, nil, live)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+	handler := &WarpHandler{live: live}
+
+	// governed records what governance attributed the call to.
+	var governed string
+	govern := func(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+		_, shortCircuit, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: req})
+		require.NoError(t, err)
+		// Read off the grant, the authoritative record of who the call was attributed to.
+		if g := ctx.Grant(); g != nil {
+			if identity := g.Identity(); identity != nil {
+				if vk := identity.VirtualKey(); vk != nil {
+					governed = vk.ID
+				}
+			}
+		}
+		if shortCircuit != nil {
+			return nil, shortCircuit.Error
+		}
+		return &schemas.BifrostResponsesResponse{}, nil
+	}
+	chat := func(t *testing.T, ctx *fasthttp.RequestCtx, warpVirtualKeyID string, provider schemas.ModelProvider) *schemas.BifrostError {
+		t.Helper()
+		governed = ""
+		presented, err := handler.warpVirtualKey(ctx, warpVirtualKeyID)
+		require.NoError(t, err)
+		snapshot, cancel, err := snapshotWarpContext(ctx, time.Second, presented)
+		require.NoError(t, err)
+		defer cancel()
+		ctx.ResetUserValues()
+		ctx.Request.Reset()
+		_, bifrostErr := warp.NewChat(govern, &schemas.WarpConfig{VirtualKeyID: warpVirtualKeyID}, "conv-1")(snapshot,
+			&schemas.BifrostResponsesRequest{Provider: provider, Model: "gpt-4o"})
+		return bifrostErr
+	}
+	// What the auth middleware leaves for the admin password login: no user, no credential.
+	localAdmin := func() *fasthttp.RequestCtx {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.SetUserValue(schemas.BifrostContextKeySessionToken, "session-token")
+		ctx.SetUserValue(schemas.IsLocalAdminContextKey, true)
+		return ctx
+	}
+
+	t.Run("the local admin is served on Warp's key", func(t *testing.T) {
+		bifrostErr := chat(t, localAdmin(), "vk-warp", schemas.OpenAI)
+
+		require.Nil(t, bifrostErr, "the local admin must not be told to send a virtual key: %+v", bifrostErr)
+		require.Equal(t, "vk-warp", governed, "the call is governed and attributed as Warp's key")
+	})
+
+	t.Run("the key's own permits apply", func(t *testing.T) {
+		bifrostErr := chat(t, localAdmin(), "vk-warp", schemas.Anthropic)
+
+		require.NotNil(t, bifrostErr, "Warp's key allows only openai")
+		require.Equal(t, schemas.ErrorTypePolicyProviderBlocked, bifrostErr.ExtraFields.ErrorType)
+	})
+
+	t.Run("a signed-in user is not given Warp's key", func(t *testing.T) {
+		// Option A: someone with an identity of their own is governed as themselves.
+		ctx := &fasthttp.RequestCtx{}
+		ctx.SetUserValue(schemas.BifrostContextKeyUserID, "u-1")
+		ctx.SetUserValue(schemas.BifrostContextKeyAuthCredential, grant.NewCredential(grant.CredentialSessionToken, "session-token"))
+
+		bifrostErr := chat(t, ctx, "vk-warp", schemas.OpenAI)
+
+		require.Nil(t, bifrostErr, "%+v", bifrostErr)
+		require.Empty(t, governed, "the user's call must not be attributed to Warp's key")
+	})
+
+	t.Run("a virtual key the request presents still goes first", func(t *testing.T) {
+		ctx := localAdmin()
+		ctx.Request.Header.Set("x-bf-vk", "sk-bf-nobody")
+
+		bifrostErr := chat(t, ctx, "vk-warp", schemas.OpenAI)
+
+		require.NotNil(t, bifrostErr)
+		require.Contains(t, bifrostErr.Error.Message, "access not found", "a dead key is not rescued by Warp's")
+	})
+
+	t.Run("with no key set, the refusal is declared as governance's own", func(t *testing.T) {
+		bifrostErr := chat(t, localAdmin(), "", schemas.OpenAI)
+
+		require.NotNil(t, bifrostErr)
+		require.NotNil(t, bifrostErr.Type)
+		require.Equal(t, "virtual_key_required", *bifrostErr.Type)
+		require.Equal(t, schemas.ErrorTypePolicyAccessDenied, bifrostErr.ExtraFields.ErrorType)
+	})
+
+	t.Run("a deleted key is reported before the turn starts", func(t *testing.T) {
+		_, err := handler.warpVirtualKey(localAdmin(), "vk-deleted")
+
+		require.ErrorIs(t, err, errWarpVirtualKeyMissing)
+	})
+}
+
+// warpServiceForTest builds a Warp service over store with a fresh live store, failing the test
+// on an error.
+func warpServiceForTest(t testing.TB, store configstore.ConfigStore, opts ...warp.Option) *warp.Service {
+	t.Helper()
+	service, err := warp.NewService(store, liveStoreForTest(t), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service
+}
+
+// newIndexingWarpService returns a Warp service with a working log indexer: the test config, a no-op
+// vector store, and an embedder that sends each embedded text to the returned channel.
+func newIndexingWarpService(t *testing.T) (*warp.Service, <-chan string) {
+	t.Helper()
+	var row tables.TableWarpConfig
+	if err := sonic.Unmarshal([]byte(validWarpConfigJSON), &row); err != nil {
+		t.Fatalf("parse Warp config: %v", err)
+	}
+	embedded := make(chan string, 1)
+	embed := func(_ *schemas.BifrostContext, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+		embedded <- *request.Input[0].Content[0].Text
+		vector := make([]float64, row.EmbeddingDimension)
+		return &schemas.BifrostEmbeddingResponse{Data: []schemas.EmbeddingData{{Embedding: schemas.EmbeddingStruct{EmbeddingArray: vector}}}}, nil
+	}
+	service := warpServiceForTest(t, nil, warp.WithConfigStore(&recordingWarpStore{row: &row}), warp.WithVectorStore(handlerVectorStore{}), warp.WithEmbeddingExecutor(embed))
+	t.Cleanup(service.Shutdown)
+	if !service.IndexesLogs() {
+		t.Fatal("test service has no log indexer")
+	}
+	return service, embedded
+}
+
+// TestWarpIndexLogHandsQueuedRowsToTheIndexer pins that a row from the logging writer, which arrives
+// serialized with its parsed payloads dropped, is embedded exactly as the same row with its parsed
+// messages intact: the indexer builds its text from the opening question, the latest question and the
+// reply. Without indexLog rebuilding the messages, the indexer falls back to the stored search summary
+// and embeds different text; without the IndexLog call nothing is embedded at all.
+func TestWarpIndexLogHandsQueuedRowsToTheIndexer(t *testing.T) {
+	service, embedded := newIndexingWarpService(t)
+	handler := &WarpHandler{service: service, enabled: func() bool { return true }}
+
+	opening, followUp, answer := "how do tides work?", "and why are there two a day?", "the moon's gravity pulls the oceans."
+	chatRow := func(id string) *logstore.Log {
+		return &logstore.Log{
+			ID:     id,
+			Object: "chat.completion",
+			Status: "success",
+			InputHistoryParsed: []schemas.ChatMessage{
+				{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &opening}},
+				{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &answer}},
+				{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &followUp}},
+			},
+			OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &answer}},
+		}
+	}
+	waitForEmbedding := func(what string) string {
+		select {
+		case text := <-embedded:
+			return text
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the indexer never embedded the %s", what)
+			return ""
+		}
+	}
+
+	handler.indexLog(context.Background(), chatRow("parsed-row"))
+	want := waitForEmbedding("row with parsed messages")
+	if !strings.Contains(want, opening) || !strings.Contains(want, followUp) {
+		t.Fatalf("reference text = %q, want both questions in it", want)
+	}
+
+	queued := chatRow("queued-row")
+	// What the logging writer does when it queues the row.
+	if err := queued.SerializeFields(); err != nil {
+		t.Fatalf("SerializeFields() error = %v", err)
+	}
+	logstore.ClearParsedPayload(queued)
+	handler.indexLog(context.Background(), queued)
+	if got := waitForEmbedding("queued row"); got != want {
+		t.Fatalf("queued row embedded as %q, want the same text as the row with parsed messages: %q", got, want)
+	}
+}
+
+// TestWarpIndexLogSkipsDeserializeForRowsItCannotIndex pins that an enabled Warp leaves a queued row
+// the indexer would reject (here an embedding request) as the writer sent it, so an embedding's
+// payload-sized input and output are not parsed again only to be thrown away.
+func TestWarpIndexLogSkipsDeserializeForRowsItCannotIndex(t *testing.T) {
+	entry := &logstore.Log{ID: "queued-embedding", Object: "embedding", Status: "success",
+		EmbeddingInput: `[{"content":[{"type":"text","text":"hi"}]}]`, EmbeddingOutput: `[{"index":0,"object":"embedding","embedding":[0.5]}]`}
+	service, _ := newIndexingWarpService(t)
+	handler := &WarpHandler{service: service, enabled: func() bool { return true }}
+	handler.indexLog(context.Background(), entry)
+	if entry.EmbeddingInputParsed != nil || entry.EmbeddingOutputParsed != nil {
+		t.Fatalf("Warp parsed an embedding row it cannot index: input=%+v output=%+v", entry.EmbeddingInputParsed, entry.EmbeddingOutputParsed)
+	}
+}
+
+// TestWarpIndexLogSkipsDeserializeWithoutAnIndexer pins that an enabled Warp with no log indexer
+// (no vector store configured) leaves a queued chat row as the writer sent it: IndexLog would do
+// nothing with it, so parsing its messages again is wasted work.
+func TestWarpIndexLogSkipsDeserializeWithoutAnIndexer(t *testing.T) {
+	entry := &logstore.Log{ID: "queued-chat", Object: "chat.completion", Status: "success", InputHistory: `[{"role":"user","content":"hi"}]`}
+	handler := &WarpHandler{service: warpServiceForTest(t, nil), enabled: func() bool { return true }}
+	handler.indexLog(context.Background(), entry)
+	if entry.InputHistoryParsed != nil {
+		t.Fatalf("Warp without an indexer parsed the row: %+v", entry.InputHistoryParsed)
+	}
+}
+
+// TestWarpIndexLogSkipsDeserializeWhileDisabled pins that a disabled Warp leaves queued rows as the
+// writer sent them, so turning the flag off costs no re-parsing on the log path.
+func TestWarpIndexLogSkipsDeserializeWhileDisabled(t *testing.T) {
+	entry := &logstore.Log{ID: "queued-row", InputHistory: `[{"role":"user","content":"hi"}]`}
+	handler := &WarpHandler{service: warpServiceForTest(t, nil), enabled: func() bool { return false }}
+	handler.indexLog(context.Background(), entry)
+	if entry.InputHistoryParsed != nil {
+		t.Fatalf("disabled Warp parsed the row: %+v", entry.InputHistoryParsed)
+	}
 }

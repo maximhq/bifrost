@@ -1,10 +1,13 @@
 package configstore
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,16 +21,33 @@ func TestGenerateVirtualKeyHashCoversRelayAccess(t *testing.T) {
 	base := tables.TableVirtualKey{ID: "vk-1", Name: "prod", Value: *schemas.NewSecretVar("sk-bf-1")}
 	plain := hash(base)
 
+	// The deprecated relay_grants hashes as it did before routes existed (pinned against main), so
+	// a config.json key that still uses it never resyncs on upgrade.
 	granted := base
 	granted.RelayGrants = []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily"}, {RelayName: "exa"}}
+	require.Equal(t, "d18ed12bed65d1724376baefb514531bbc8d0de8e83c61316fd16e646a15d53d", hash(granted), "the relay_grants hash changed")
 	reordered := base
 	reordered.RelayGrants = []tables.TableVirtualKeyRelayGrant{{RelayName: "exa"}, {RelayName: "tavily"}}
 	require.NotEqual(t, plain, hash(granted), "declared grants are a change")
 	require.Equal(t, hash(granted), hash(reordered), "file order does not move the hash")
-
 	cleared := base
 	cleared.RelayGrants = []tables.TableVirtualKeyRelayGrant{}
 	require.NotEqual(t, hash(granted), hash(cleared), "clearing the grants is a change")
+
+	all := base
+	all.RelayConfigs = []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily", Routes: schemas.WhiteList{"*"}}}
+	some := base
+	some.RelayConfigs = []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily", Routes: schemas.WhiteList{"11111111-1111-4111-8111-111111111111"}}}
+	none := base
+	none.RelayConfigs = []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily"}}
+	allBoth := base
+	allBoth.RelayConfigs = []tables.TableVirtualKeyRelayGrant{{RelayName: "exa", Routes: schemas.WhiteList{"*"}}, {RelayName: "tavily", Routes: schemas.WhiteList{"*"}}}
+	require.Equal(t, hash(granted), hash(allBoth), "relay_configs granting the same whole relays keeps the relay_grants hash")
+	require.NotEqual(t, hash(all), hash(some), "the route list is part of the declaration")
+	require.NotEqual(t, hash(all), hash(none), "no routes is not every route")
+	both := all
+	both.RelayGrants = granted.RelayGrants
+	require.Equal(t, hash(all), hash(both), "relay_configs wins, so relay_grants beside it is not hashed")
 }
 
 // TestGenerateRelayHash pins the relay hash formula and what moves it. The expected value is
@@ -97,6 +117,12 @@ func TestGenerateRelayHash(t *testing.T) {
 		},
 		"skip_route_check":     func(c *schemas.RelayConfig) { c.SkipRouteCheck = true },
 		"ignore_upstream_cost": func(c *schemas.RelayConfig) { c.IgnoreUpstreamCost = true },
+		"body_overrides": func(c *schemas.RelayConfig) {
+			c.BodyOverrides = map[string]json.RawMessage{"include_usage": json.RawMessage("true")}
+		},
+		"route body_overrides": func(c *schemas.RelayConfig) {
+			c.Routes[0].BodyOverrides = map[string]json.RawMessage{"include_usage": json.RawMessage("true")}
+		},
 	}
 	for name, change := range changes {
 		cfg := testRelay("tavily")
@@ -184,6 +210,58 @@ func TestGenerateClientConfigHash_BifrostURLAndAllowWritesAreUnambiguous(t *test
 	require.Equal(t, "66ee28323ac8b742b63ca063f251b2f585209a32980345cf26dd0b81298ddf4c", unsetHash, "both unset keeps the hash configs had before the fields existed")
 }
 
+// browser_base_url changes the hash only when set, so a config.json edit to it
+// reaches the stored config while configs without it keep their hash, and an
+// issuer ending in the browser field's text cannot hash like that field set.
+func TestGenerateClientConfigHash_OAuth2BrowserBaseURL(t *testing.T) {
+	hashOf := func(issuer string, browser *schemas.SecretVar) string {
+		c := ClientConfig{OAuth2ServerConfig: &tables.OAuth2ServerConfig{IssuerURL: schemas.NewSecretVar(issuer), BrowserBaseURL: browser}}
+		h, err := c.GenerateClientConfigHash()
+		require.NoError(t, err)
+		return h
+	}
+	hashWith := func(browser *schemas.SecretVar) string { return hashOf("https://tunnel.example.com", browser) }
+	unset := hashWith(nil)
+	require.Equal(t, unset, hashWith(schemas.NewSecretVar("")), "an empty value hashes like no value")
+	set := hashWith(schemas.NewSecretVar("https://bifrost.corp.example.com"))
+	require.NotEqual(t, unset, set)
+	require.NotEqual(t, set, hashWith(schemas.NewSecretVar("https://other.corp.example.com")))
+	require.NotEqual(t,
+		hashOf("https://issuer.example/oauth2BrowserBaseURL:27:val:https://browser.example", nil),
+		hashOf("https://issuer.example/", schemas.NewSecretVar("https://browser.example")))
+}
+
+// additional_issuer_urls changes the hash only when set, and the order and
+// value of each entry count.
+func TestGenerateClientConfigHash_OAuth2AdditionalIssuers(t *testing.T) {
+	hashWith := func(issuers ...string) string {
+		oc := &tables.OAuth2ServerConfig{IssuerURL: schemas.NewSecretVar("https://corp.example.com")}
+		for _, i := range issuers {
+			oc.AdditionalIssuerURLs = append(oc.AdditionalIssuerURLs, schemas.NewSecretVar(i))
+		}
+		h, err := (&ClientConfig{OAuth2ServerConfig: oc}).GenerateClientConfigHash()
+		require.NoError(t, err)
+		return h
+	}
+	unset := hashWith()
+	one := hashWith("https://a.example.com")
+	require.NotEqual(t, unset, one)
+	require.NotEqual(t, one, hashWith("https://b.example.com"))
+	require.NotEqual(t, hashWith("https://a.example.com", "https://b.example.com"), hashWith("https://b.example.com", "https://a.example.com"))
+
+	// A primary ending in an entry's text must not hash like that entry configured.
+	absorbed, err := (&ClientConfig{OAuth2ServerConfig: &tables.OAuth2ServerConfig{
+		IssuerURL: schemas.NewSecretVar("https://corp.example.com/oauth2AdditionalIssuerURL:25:val:https://a.example.com"),
+	}}).GenerateClientConfigHash()
+	require.NoError(t, err)
+	framed, err := (&ClientConfig{OAuth2ServerConfig: &tables.OAuth2ServerConfig{
+		IssuerURL:            schemas.NewSecretVar("https://corp.example.com/"),
+		AdditionalIssuerURLs: []*schemas.SecretVar{schemas.NewSecretVar("https://a.example.com")},
+	}}).GenerateClientConfigHash()
+	require.NoError(t, err)
+	require.NotEqual(t, absorbed, framed)
+}
+
 // The entity access profile mode is part of what decides whether a changed config.json replaces the
 // stored client config: intersect must change the hash, while unset and an explicit union must hash
 // the same,
@@ -198,4 +276,170 @@ func TestGenerateClientConfigHashCoversEntityAccessProfileMode(t *testing.T) {
 	unset := hash("")
 	require.Equal(t, unset, hash(tables.EntityAccessProfileModeUnion), "union is the default and hashes as unset")
 	require.NotEqual(t, unset, hash(tables.EntityAccessProfileModeIntersect), "intersect is a change")
+}
+
+func TestUpdateClientConfig_ObjectStorageTagsRoundTrip(t *testing.T) {
+	t.Setenv("BIFROST_TEST_TAG_ENV", "prod")
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	var tags tables.ObjectStorageTags
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"logs": [{"key": "provider", "field": "provider"}, {"key": "env", "value": "env.BIFROST_TEST_TAG_ENV"}],
+		"mcp_logs": []
+	}`), &tags))
+	require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{ObjectStorageTags: tags}))
+
+	got, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.Len(t, got.ObjectStorageTags["logs"], 2)
+	assert.Equal(t, "provider", got.ObjectStorageTags["logs"][0].Field)
+	env := got.ObjectStorageTags["logs"][1].Value
+	require.NotNil(t, env)
+	assert.True(t, env.IsFromEnv())
+	assert.Equal(t, "env.BIFROST_TEST_TAG_ENV", env.GetRawRef())
+	assert.Equal(t, "prod", env.GetValue())
+	mcp, ok := got.ObjectStorageTags["mcp_logs"]
+	assert.True(t, ok, "an empty table must survive the round trip, it means no tags")
+	assert.Empty(t, mcp)
+}
+
+func TestUpdateClientConfig_ObjectStorageTagsStoresEnvReferenceNotValue(t *testing.T) {
+	t.Setenv("BIFROST_TEST_TAG_ENV", "resolved-env-value")
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	tags := tables.ObjectStorageTags{"logs": {
+		{Key: "env", Value: schemas.NewSecretVar("env.BIFROST_TEST_TAG_ENV")},
+		{Key: "team", Value: schemas.NewSecretVar("platform")},
+	}}
+	require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{ObjectStorageTags: tags}))
+
+	var row tables.TableClientConfig
+	require.NoError(t, store.DB().WithContext(ctx).First(&row).Error)
+	assert.NotContains(t, row.ObjectStorageTagsJSON, "resolved-env-value", "the env var's value never reaches the database")
+	assert.Contains(t, row.ObjectStorageTagsJSON, "env.BIFROST_TEST_TAG_ENV")
+	assert.Contains(t, row.ObjectStorageTagsJSON, "platform", "a literal value is stored as written")
+
+	got, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.Len(t, got.ObjectStorageTags["logs"], 2)
+	assert.Equal(t, "resolved-env-value", got.ObjectStorageTags["logs"][0].Value.GetValue(), "the reference resolves again on read")
+	assert.Equal(t, "platform", got.ObjectStorageTags["logs"][1].Value.GetValue())
+}
+
+// A literal that happens to look like a reference stays a literal across the round trip: storing it as a
+// bare string would make the reader resolve it as an env var.
+func TestUpdateClientConfig_ObjectStorageTagsLiteralThatLooksLikeAReferenceStaysLiteral(t *testing.T) {
+	t.Setenv("production", "resolved-from-env")
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	literal := &schemas.SecretVar{Val: "env.production", SecretType: schemas.SecretTypePlainText}
+	tags := tables.ObjectStorageTags{"logs": {{Key: "env", Value: literal}}}
+	require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{ObjectStorageTags: tags}))
+
+	got, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.Len(t, got.ObjectStorageTags["logs"], 1)
+	value := got.ObjectStorageTags["logs"][0].Value
+	require.NotNil(t, value)
+	assert.False(t, value.IsFromSecret(), "a literal is read back as a literal")
+	assert.Equal(t, "env.production", value.GetValue())
+
+	// The usual shapes keep their compact storage form.
+	plain := tables.ObjectStorageTags{"logs": {{Key: "team", Value: schemas.NewSecretVar("platform")}, {Key: "e", Value: schemas.NewSecretVar("env.BIFROST_TEST_TAG_UNSET")}}}
+	stored, err := plain.StorageJSON()
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"logs":[{"key":"team","value":"platform"},{"key":"e","value":"env.BIFROST_TEST_TAG_UNSET"}]}`, stored)
+}
+
+func TestUpdateClientConfig_ObjectStorageTagsUnsetStaysNil(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{}))
+	got, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.Nil(t, got.ObjectStorageTags)
+}
+
+func TestClientConfigRedacted_MasksEnvTagValues(t *testing.T) {
+	t.Setenv("BIFROST_TEST_TAG_ENV", "prod")
+	cfg := ClientConfig{ObjectStorageTags: tables.ObjectStorageTags{"logs": {
+		{Key: "env", Value: schemas.NewSecretVar("env.BIFROST_TEST_TAG_ENV")},
+		{Key: "team", Value: schemas.NewSecretVar("platform")},
+	}}}
+	out := cfg.Redacted()
+	assert.NotEqual(t, "prod", out.ObjectStorageTags["logs"][0].Value.GetValue())
+	assert.Equal(t, "env.BIFROST_TEST_TAG_ENV", out.ObjectStorageTags["logs"][0].Value.GetRawRef())
+	assert.Equal(t, "platform", out.ObjectStorageTags["logs"][1].Value.GetValue())
+	assert.Equal(t, "prod", cfg.ObjectStorageTags["logs"][0].Value.GetValue(), "redaction must not touch the original")
+}
+
+func TestClientConfigHash_ObjectStorageTags(t *testing.T) {
+	base, err := (&ClientConfig{}).GenerateClientConfigHash()
+	require.NoError(t, err)
+
+	t.Setenv("BIFROST_TEST_TAG_ENV", "prod")
+	withEnv := &ClientConfig{ObjectStorageTags: tables.ObjectStorageTags{"logs": {{Key: "env", Value: schemas.NewSecretVar("env.BIFROST_TEST_TAG_ENV")}}}}
+	h1, err := withEnv.GenerateClientConfigHash()
+	require.NoError(t, err)
+	assert.NotEqual(t, base, h1)
+
+	t.Setenv("BIFROST_TEST_TAG_ENV", "staging")
+	withEnv2 := &ClientConfig{ObjectStorageTags: tables.ObjectStorageTags{"logs": {{Key: "env", Value: schemas.NewSecretVar("env.BIFROST_TEST_TAG_ENV")}}}}
+	h2, err := withEnv2.GenerateClientConfigHash()
+	require.NoError(t, err)
+	assert.Equal(t, h1, h2, "the hash follows the env ref, not its value")
+}
+
+// cachedReadHashLimit is a rate limit with every hashed field set.
+func cachedReadHashLimit() tables.TableRateLimit {
+	tokens, requests := int64(5000), int64(50)
+	tokenWindow, requestWindow := "1h", "1d"
+	return tables.TableRateLimit{
+		ID:                   "rl-hash",
+		TokenMaxLimit:        &tokens,
+		TokenResetDuration:   &tokenWindow,
+		RequestMaxLimit:      &requests,
+		RequestResetDuration: &requestWindow,
+	}
+}
+
+// TestGenerateRateLimitHashIsStable pins the rate limit hash formula. The expected value is fixed: a
+// change to it means every rate limit stored with the old hash re-syncs from config.json on the next
+// start, overwriting its dashboard edits, so it must be deliberate.
+func TestGenerateRateLimitHashIsStable(t *testing.T) {
+	got, err := GenerateRateLimitHash(cachedReadHashLimit())
+	require.NoError(t, err)
+	require.Equal(t, "d51c5aed45a0b2bc8c48e613f6d334ee44d0d74c7dfec8eb589a889626f7f6a7", got)
+}
+
+// TestGenerateRateLimitHashCoversExcludeCachedReadTokens: leaving cached reads out of a limit is a
+// config change, so it moves the hash; a limit that leaves the flag off hashes as it always has.
+func TestGenerateRateLimitHashCoversExcludeCachedReadTokens(t *testing.T) {
+	plain, err := GenerateRateLimitHash(cachedReadHashLimit())
+	require.NoError(t, err)
+
+	excluded := cachedReadHashLimit()
+	excluded.ExcludeCachedReadTokens = true
+	flagged, err := GenerateRateLimitHash(excluded)
+	require.NoError(t, err)
+	require.NotEqual(t, plain, flagged, "turning the flag on is a change")
+
+	excluded.ExcludeCachedReadTokens = false
+	cleared, err := GenerateRateLimitHash(excluded)
+	require.NoError(t, err)
+	require.Equal(t, plain, cleared, "the flag off hashes exactly as a limit without it")
+}
+
+// TestRateLimitFromConfigJSONWithoutTheCachedReadFlagKeepsItsHash pins how a config.json rate limit
+// written before exclude_cached_read_tokens existed loads: it decodes as counting cached reads and
+// hashes to the value every earlier build stored, so the next start finds it unchanged and does not
+// overwrite edits made since.
+func TestRateLimitFromConfigJSONWithoutTheCachedReadFlagKeepsItsHash(t *testing.T) {
+	var rl tables.TableRateLimit
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"rl-hash","token_max_limit":5000,"token_reset_duration":"1h","request_max_limit":50,"request_reset_duration":"1d"}`), &rl))
+	require.False(t, rl.ExcludeCachedReadTokens, "an old limit counts cached reads")
+	got, err := GenerateRateLimitHash(rl)
+	require.NoError(t, err)
+	require.Equal(t, "d51c5aed45a0b2bc8c48e613f6d334ee44d0d74c7dfec8eb589a889626f7f6a7", got)
 }

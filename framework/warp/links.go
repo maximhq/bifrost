@@ -70,7 +70,7 @@ var logsPageParams = map[string]struct{}{
 	"content_search": {}, "request_id": {}, "min_latency": {}, "max_latency": {}, "min_cost": {}, "max_cost": {},
 	"min_tokens": {}, "max_tokens": {},
 	"start_time": {}, "end_time": {}, "limit": {}, "offset": {}, "sort_by": {}, "order": {}, "polling": {},
-	"period": {}, "missing_cost_only": {}, "cache_hit_types": {}, "metadata_filters": {}, "selected_log": {},
+	"period": {}, "missing_cost_only": {}, "safeguard_classifier_only": {}, "cache_hit_types": {}, "metadata_filters": {}, "selected_log": {},
 	"grouped": {}, "agent_names": {}, "agent_correlation_id": {},
 }
 
@@ -295,10 +295,11 @@ func failuresLink(filters *logstore.SearchFilters, totalRequests int64, successR
 // so a query narrowed by one cannot be reproduced there: the link would open
 // every failure beside a count of seventeen. Such a result gets no link - each
 // row still carries its own - rather than one that is silently wider. The same
-// holds for guardrail_outcomes, which only the Guardrail Incidents view reads.
+// holds for the guardrail filters, which only the Guardrail Incidents view reads.
 func linkableInLogsView(filters *logstore.SearchFilters) bool {
 	return len(filters.ErrorTypes) == 0 && len(filters.ErrorCodes) == 0 && len(filters.StatusCodes) == 0 &&
-		len(filters.GuardrailOutcomes) == 0
+		len(filters.GuardrailOutcomes) == 0 && len(filters.GuardrailActions) == 0 && len(filters.GuardrailRuleIDs) == 0 &&
+		len(filters.GuardrailProfileIDs) == 0 && len(filters.GuardrailPhases) == 0
 }
 
 // setLogsLink puts logs_link on a result when there is one to give.
@@ -390,6 +391,9 @@ func logsViewLink(filters *logstore.SearchFilters) string {
 	}
 	if filters.MissingCostOnly {
 		values.Set("missing_cost_only", "true")
+	}
+	if filters.SafeguardClassifierOnly {
+		values.Set("safeguard_classifier_only", "true")
 	}
 	if len(filters.MetadataFilters) > 0 {
 		// The page reads this one as a JSON object. encoding/json rather than
