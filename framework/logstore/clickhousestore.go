@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -59,9 +60,10 @@ type ClickHouseLogStore struct {
 	// behaviour. Set once at startup, before any such write, so it is read
 	// without synchronization.
 	locker                 DistributedLocker
-	idLookupIgnoredIndexes string   // non-id skip indexes on the id-read tables; see idLookupContext
-	idLookupSkipIndexes    bool     // false when that list could not be read, so id reads never use skip indexes under FINAL
-	retentionCutoffs       sync.Map // table -> cutoff of its last retention delete; see chRetentionDelete
+	idLookupIgnoredIndexes string      // non-id skip indexes on the id-read tables; see idLookupContext
+	idLookupSkipIndexes    bool        // false when that list could not be read, so id reads never use skip indexes under FINAL
+	rmwBudgetRefused       atomic.Bool // the server's settings constraints refused max_execution_time; see rmwRead
+	retentionCutoffs       sync.Map    // table -> cutoff of its last retention delete; see chRetentionDelete
 }
 
 // warpHistoryLockKey is the shared lock for one owner's Warp history. Hashed
@@ -268,7 +270,7 @@ func (s *ClickHouseLogStore) chReinsert(ctx context.Context, v interface{}) erro
 // logical batch inserted at a different timestamp. Chunked callers therefore
 // carry their own batch-wide seen-id set and never hand the same id to two
 // calls; this function's duplicate skipping only covers one call's entries.
-func chFilterMissing[T any](ctx context.Context, db *gorm.DB, table string, entries []*T, idOf func(*T) string, tsOf func(*T) time.Time) ([]*T, error) {
+func chFilterMissing[T any](ctx context.Context, s *ClickHouseLogStore, table string, entries []*T, idOf func(*T) string, tsOf func(*T) time.Time) ([]*T, error) {
 	ids := make([]string, 0, len(entries))
 	var minTS, maxTS time.Time
 	boundable := true
@@ -292,16 +294,19 @@ func chFilterMissing[T any](ctx context.Context, db *gorm.DB, table string, entr
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	q := db.WithContext(ctx).Table(table).Where("id IN ?", ids)
-	if boundable {
-		// Bind epoch millis, not time.Time: the GORM ClickHouse driver formats
-		// time args as toDateTime('...') at SECONDS precision, silently dropping
-		// the sub-second part - a BETWEEN on the raw values would miss every row
-		// whose DateTime64(3) timestamp has a non-zero millisecond component.
-		q = q.Where("timestamp BETWEEN fromUnixTimestamp64Milli(?) AND fromUnixTimestamp64Milli(?)", minTS.UnixMilli(), maxTS.UnixMilli())
-	}
 	var existing []string
-	if err := q.Pluck("id", &existing).Error; err != nil {
+	if err := s.rmwRead(ctx, false, func(readCtx context.Context) error {
+		q := s.db.WithContext(readCtx).Table(table).Where("id IN ?", ids)
+		if boundable {
+			// Bind epoch millis, not time.Time: the GORM ClickHouse driver formats
+			// time args as toDateTime('...') at SECONDS precision, silently dropping
+			// the sub-second part - a BETWEEN on the raw values would miss every row
+			// whose DateTime64(3) timestamp has a non-zero millisecond component.
+			q = q.Where("timestamp BETWEEN fromUnixTimestamp64Milli(?) AND fromUnixTimestamp64Milli(?)", minTS.UnixMilli(), maxTS.UnixMilli())
+		}
+		existing = existing[:0]
+		return q.Pluck("id", &existing).Error
+	}); err != nil {
 		return nil, err
 	}
 	seen := make(map[string]struct{}, len(existing))
@@ -330,7 +335,7 @@ func (s *ClickHouseLogStore) CreateIfNotExists(ctx context.Context, entry *Log) 
 		return fmt.Errorf("log entry is nil")
 	}
 	defer s.lockRMW("logs", entry.ID)()
-	missing, err := chFilterMissing(ctx, s.db, "logs", []*Log{entry}, func(l *Log) string { return l.ID }, func(l *Log) time.Time { return l.Timestamp })
+	missing, err := chFilterMissing(ctx, s, "logs", []*Log{entry}, func(l *Log) string { return l.ID }, func(l *Log) time.Time { return l.Timestamp })
 	if err != nil {
 		return err
 	}
@@ -371,7 +376,7 @@ func (s *ClickHouseLogStore) BatchCreateIfNotExists(ctx context.Context, entries
 			return nil
 		}
 		defer s.lockRMWBatch("logs", ids)()
-		missing, err := chFilterMissing(ctx, s.db, "logs", fresh, func(l *Log) string { return l.ID }, func(l *Log) time.Time { return l.Timestamp })
+		missing, err := chFilterMissing(ctx, s, "logs", fresh, func(l *Log) string { return l.ID }, func(l *Log) time.Time { return l.Timestamp })
 		if err != nil {
 			return err
 		}
@@ -408,7 +413,7 @@ func (s *ClickHouseLogStore) BatchCreateAgentLogsIfNotExists(ctx context.Context
 			return nil
 		}
 		defer s.lockRMWBatch("agent_logs", ids)()
-		missing, err := chFilterMissing(ctx, s.db, "agent_logs", fresh, func(l *AgentLog) string { return l.ID }, func(l *AgentLog) time.Time { return l.Timestamp })
+		missing, err := chFilterMissing(ctx, s, "agent_logs", fresh, func(l *AgentLog) string { return l.ID }, func(l *AgentLog) time.Time { return l.Timestamp })
 		if err != nil {
 			return err
 		}
@@ -605,7 +610,7 @@ func (s *ClickHouseLogStore) BatchCreateMCPToolLogsIfNotExists(ctx context.Conte
 			return nil
 		}
 		defer s.lockRMWBatch("mcp_tool_logs", ids)()
-		missing, err := chFilterMissing(ctx, s.db, "mcp_tool_logs", fresh, func(l *MCPToolLog) string { return l.ID }, func(l *MCPToolLog) time.Time { return l.Timestamp })
+		missing, err := chFilterMissing(ctx, s, "mcp_tool_logs", fresh, func(l *MCPToolLog) string { return l.ID }, func(l *MCPToolLog) time.Time { return l.Timestamp })
 		if err != nil {
 			return err
 		}
@@ -653,17 +658,192 @@ func chMutableSkipIndexes(ctx context.Context, db *gorm.DB) (string, error) {
 // other index stays off: the access scope and hidden-type predicates on these
 // reads filter on columns an update can change (user_id, team_id, ...).
 //
+// When ctx has a deadline, the read also carries max_execution_time: the time
+// left, rounded up, between 1s and chRMWReadBudget (the driver does not derive
+// it from the deadline), with timeout_overflow_mode=throw so a read that hits
+// it fails rather than returning partial rows, unless the server's settings
+// profile refused those settings before (rmwRead). Without a deadline it
+// carries none.
+//
 // WithSettings replaces any settings already on ctx rather than merging them,
-// and the driver writes max_execution_time into the map, so it is built per call.
+// so a read that also needs a time budget builds both together (see
+// rmwReadContext).
 func (s *ClickHouseLogStore) idLookupContext(ctx context.Context) context.Context {
-	if !s.idLookupSkipIndexes {
+	return chWithSettings(ctx, s.idLookupReadSettings(ctx))
+}
+
+// idRead runs one id read under idLookupContext, built when the read starts
+// so its budget is the time left then. A read that carries a budget and is
+// refused for a settings constraint (code 452) runs once more with the
+// skip-index settings alone, and the refusal is remembered as for
+// read-modify-write reads (noteBudgetRefusal).
+func (s *ClickHouseLogStore) idRead(ctx context.Context, read func(context.Context) error) error {
+	settings := s.idLookupReadSettings(ctx)
+	attempted, _ := settings["max_execution_time"].(int)
+	err := read(chWithSettings(ctx, settings))
+	if attempted == 0 || !isClickHouseSettingConstraint(err) {
+		return err
+	}
+	err = read(chWithSettings(ctx, s.idLookupSettings()))
+	s.noteBudgetRefusal(err, attempted)
+	return err
+}
+
+// chWithSettings returns ctx carrying settings, or ctx itself when there are none.
+func chWithSettings(ctx context.Context, settings clickhouse.Settings) context.Context {
+	if len(settings) == 0 {
 		return ctx
+	}
+	return clickhouse.Context(ctx, clickhouse.WithSettings(settings))
+}
+
+// idLookupReadSettings returns the settings idLookupContext puts on ctx.
+func (s *ClickHouseLogStore) idLookupReadSettings(ctx context.Context) clickhouse.Settings {
+	settings := s.idLookupSettings()
+	if deadline, ok := ctx.Deadline(); ok && !s.rmwBudgetRefused.Load() {
+		if settings == nil {
+			settings = clickhouse.Settings{}
+		}
+		settings["max_execution_time"] = chBudgetSeconds(time.Until(deadline), chRMWReadBudget)
+		settings["timeout_overflow_mode"] = "throw"
+	}
+	return settings
+}
+
+// idLookupSettings returns a fresh copy of the skip-index settings an id read
+// uses under FINAL, or nil when the store could not read its skip-index list.
+func (s *ClickHouseLogStore) idLookupSettings() clickhouse.Settings {
+	if !s.idLookupSkipIndexes {
+		return nil
 	}
 	settings := clickhouse.Settings{"use_skip_indexes_if_final": 1}
 	if s.idLookupIgnoredIndexes != "" {
 		settings["ignore_data_skipping_indices"] = s.idLookupIgnoredIndexes
 	}
-	return clickhouse.Context(ctx, clickhouse.WithSettings(settings))
+	return settings
+}
+
+// chRMWReadBudget is the max_execution_time sent with one read of a
+// read-modify-write cycle. ClickHouse checks it at processing points, so a read
+// can run somewhat past it inside one processing step; it is the server
+// setting, not a hard bound on how long the caller waits.
+const chRMWReadBudget = 30 * time.Second
+
+// chBudgetSeconds returns the max_execution_time, in whole seconds, for a read
+// with left time remaining on its caller's deadline: left capped at budget
+// first (so a distant deadline cannot overflow the rounding), then rounded up
+// to whole seconds and never below 1.
+func chBudgetSeconds(left, budget time.Duration) int {
+	left = min(left, budget)
+	return max(int((left+time.Second-1)/time.Second), 1)
+}
+
+// chCodeSettingConstraintViolation is the ClickHouse exception code for a
+// setting a settings profile constraint does not allow.
+const chCodeSettingConstraintViolation = 452
+
+// rmwRead runs one read of a read-modify-write cycle under the context
+// rmwReadContext builds for it, so each read gets its own budget from the time
+// left when it starts. When the server refuses that read for a settings
+// constraint (code 452), the read runs once more without the budget and its
+// own result is returned. Only when that read completed (a result, or no row
+// found) does the store log one Error naming the limit it attempted and send no
+// budget on later reads; a read refused with 452 too (a constraint on another
+// setting), cancelled, timed out or cut by a connection error proves nothing
+// and changes nothing.
+func (s *ClickHouseLogStore) rmwRead(ctx context.Context, skipIndexes bool, read func(context.Context) error) error {
+	readCtx, attempted, err := s.rmwReadContext(ctx, skipIndexes)
+	if err != nil {
+		return err
+	}
+	err = read(readCtx)
+	if attempted == 0 || !isClickHouseSettingConstraint(err) {
+		return err
+	}
+	readCtx, _, err = chRMWReadContext(ctx, s.rmwSkipIndexSettings(skipIndexes), 0)
+	if err != nil {
+		return err
+	}
+	err = read(readCtx)
+	s.noteBudgetRefusal(err, attempted)
+	return err
+}
+
+// noteBudgetRefusal remembers that the server refused a budget of attempted
+// seconds when err, the result of the read sent without it, shows that read
+// completed (a result or no row found), and logs that once. Any other error
+// proves nothing and changes nothing.
+func (s *ClickHouseLogStore) noteBudgetRefusal(err error, attempted int) {
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return
+	}
+	if s.rmwBudgetRefused.CompareAndSwap(false, true) && s.logger != nil {
+		s.logger.Error(fmt.Sprintf("logstore: the ClickHouse settings profile does not allow max_execution_time=%d with timeout_overflow_mode=throw, so reads run without a server-side time limit; allow both in the profile's constraints and restart Bifrost to restore the limit", attempted))
+	}
+}
+
+// isClickHouseSettingConstraint reports whether err carries ClickHouse code
+// 452, a setting a settings profile constraint does not allow.
+func isClickHouseSettingConstraint(err error) bool {
+	var exc *clickhouse.Exception
+	return errors.As(err, &exc) && exc.Code == chCodeSettingConstraintViolation
+}
+
+// rmwReadContext builds the context of one read of a read-modify-write cycle:
+// the id skip-index settings when skipIndexes is set, plus the time budget of
+// chRMWReadContext unless the server refused it before. attempted is the
+// max_execution_time it set, 0 when none.
+func (s *ClickHouseLogStore) rmwReadContext(ctx context.Context, skipIndexes bool) (readCtx context.Context, attempted int, err error) {
+	budget := chRMWReadBudget
+	if s.rmwBudgetRefused.Load() {
+		budget = 0
+	}
+	return chRMWReadContext(ctx, s.rmwSkipIndexSettings(skipIndexes), budget)
+}
+
+// rmwSkipIndexSettings returns the id skip-index settings when skipIndexes is
+// set, else nil.
+func (s *ClickHouseLogStore) rmwSkipIndexSettings(skipIndexes bool) clickhouse.Settings {
+	if !skipIndexes {
+		return nil
+	}
+	return s.idLookupSettings()
+}
+
+// chRMWReadContext returns ctx carrying settings plus, when budget is
+// positive, max_execution_time: the smaller of budget and the time left on
+// ctx's deadline, rounded up to whole seconds and never below 1. The reads of
+// a read-modify-write cycle run on writer goroutines whose contexts often
+// carry no deadline, and the driver does not turn a deadline into a server
+// setting, so without this a slow or lagging server would hold the read, and
+// the RMW locks around it, for as long as the socket allows. The server
+// stops the query at its next check once the budget is spent (it checks at
+// processing points, so the read can run somewhat past it), with an error even
+// when a profile sets timeout_overflow_mode to break (the budget sets it to throw):
+// partial rows would read as missing ids or skipped updates. An already finished ctx
+// returns its error and no query is sent. settings is not modified. seconds
+// is the max_execution_time set, 0 when none.
+func chRMWReadContext(ctx context.Context, settings clickhouse.Settings, budget time.Duration) (readCtx context.Context, seconds int, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	merged := make(clickhouse.Settings, len(settings)+1)
+	for k, v := range settings {
+		merged[k] = v
+	}
+	if budget > 0 {
+		left := budget
+		if deadline, ok := ctx.Deadline(); ok {
+			left = time.Until(deadline)
+		}
+		seconds = chBudgetSeconds(left, budget)
+		merged["max_execution_time"] = seconds
+		merged["timeout_overflow_mode"] = "throw" // a profile's "break" would return partial rows without an error
+	}
+	if len(merged) == 0 {
+		return ctx, 0, nil
+	}
+	return clickhouse.Context(ctx, clickhouse.WithSettings(merged)), seconds, nil
 }
 
 // FindByID overrides the RDB lookup. A bare `WHERE id = ?` cannot use the
@@ -672,15 +852,16 @@ func (s *ClickHouseLogStore) idLookupContext(ctx context.Context) context.Contex
 // (LogTimestampContextKey) bounds the lookup to the granules around it; with no
 // hint, or one that matches nothing, the id bloom filter does the pruning.
 func (s *ClickHouseLogStore) FindByID(ctx context.Context, id string) (*Log, error) {
-	idCtx := s.idLookupContext(ctx)
 	var log Log
 	if ts, ok := logTimestampFromContext(ctx); ok {
-		err := s.scopedLogsDB(idCtx).
-			Where("id = ?", id).
-			// Epoch millis, not time.Time: the driver binds time args at second precision (see chFilterMissing).
-			Where("timestamp BETWEEN fromUnixTimestamp64Milli(?) AND fromUnixTimestamp64Milli(?)",
-				ts.Add(-chLogTimestampWindow).UnixMilli(), ts.Add(chLogTimestampWindow).UnixMilli()).
-			First(&log).Error
+		err := s.idRead(ctx, func(readCtx context.Context) error {
+			return s.scopedLogsDB(readCtx).
+				Where("id = ?", id).
+				// Epoch millis, not time.Time: the driver binds time args at second precision (see chFilterMissing).
+				Where("timestamp BETWEEN fromUnixTimestamp64Milli(?) AND fromUnixTimestamp64Milli(?)",
+					ts.Add(-chLogTimestampWindow).UnixMilli(), ts.Add(chLogTimestampWindow).UnixMilli()).
+				First(&log).Error
+		})
 		if err == nil {
 			return s.withChildAggregates(ctx, log), nil
 		}
@@ -688,7 +869,9 @@ func (s *ClickHouseLogStore) FindByID(ctx context.Context, id string) (*Log, err
 			return nil, err
 		}
 	}
-	if err := s.scopedLogsDB(idCtx).Where("id = ?", id).First(&log).Error; err != nil {
+	if err := s.idRead(ctx, func(readCtx context.Context) error {
+		return s.scopedLogsDB(readCtx).Where("id = ?", id).First(&log).Error
+	}); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -746,7 +929,9 @@ func (s *ClickHouseLogStore) withChildAggregates(ctx context.Context, log Log) *
 			Where("timestamp BETWEEN fromUnixTimestamp64Milli(?) AND fromUnixTimestamp64Milli(?)", lo.UnixMilli(), hi.UnixMilli())
 	}
 	rows := []Log{log}
-	if err := s.attachChildAggregatesWhere(s.idLookupContext(ctx), rows, SearchFilters{}, narrow); err != nil {
+	if err := s.idRead(ctx, func(readCtx context.Context) error {
+		return s.attachChildAggregatesWhere(readCtx, rows, SearchFilters{}, narrow)
+	}); err != nil {
 		s.logger.Warn(fmt.Sprintf("logstore: child aggregates unavailable for log %s, returning it without them: %s", log.ID, err))
 		return &log
 	}
@@ -763,14 +948,15 @@ func (s *ClickHouseLogStore) withChildAggregates(ctx context.Context, log Log) *
 // around the row, the same way FindByID does. With no hint, or one that
 // matches nothing, it falls back to the id alone.
 func (s *ClickHouseLogStore) chFindForUpdate(ctx context.Context, dst any, id string) error {
-	idCtx := s.idLookupContext(ctx)
 	if ts, ok := logTimestampFromContext(ctx); ok {
-		err := s.db.WithContext(idCtx).
-			Where("id = ?", id).
-			// Epoch millis, not time.Time: the driver binds time args at second precision (see chFilterMissing).
-			Where("timestamp BETWEEN fromUnixTimestamp64Milli(?) AND fromUnixTimestamp64Milli(?)",
-				ts.Add(-chLogTimestampWindow).UnixMilli(), ts.Add(chLogTimestampWindow).UnixMilli()).
-			First(dst).Error
+		err := s.rmwRead(ctx, true, func(readCtx context.Context) error {
+			return s.db.WithContext(readCtx).
+				Where("id = ?", id).
+				// Epoch millis, not time.Time: the driver binds time args at second precision (see chFilterMissing).
+				Where("timestamp BETWEEN fromUnixTimestamp64Milli(?) AND fromUnixTimestamp64Milli(?)",
+					ts.Add(-chLogTimestampWindow).UnixMilli(), ts.Add(chLogTimestampWindow).UnixMilli()).
+				First(dst).Error
+		})
 		if err == nil {
 			return nil
 		}
@@ -778,7 +964,9 @@ func (s *ClickHouseLogStore) chFindForUpdate(ctx context.Context, dst any, id st
 			return err
 		}
 	}
-	if err := s.db.WithContext(idCtx).Where("id = ?", id).First(dst).Error; err != nil {
+	if err := s.rmwRead(ctx, true, func(readCtx context.Context) error {
+		return s.db.WithContext(readCtx).Where("id = ?", id).First(dst).Error
+	}); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrNotFound
 		}
@@ -895,11 +1083,10 @@ func chMarkHasObject[T any](ctx context.Context, s *ClickHouseLogStore, table st
 			}
 		}
 		defer s.lockRMWBatch(table, ids)()
-		idCtx := s.idLookupContext(ctx)
 		var rows []*T
 		if bounded {
 			// Epoch millis, not time.Time: the driver binds time args at second precision (see chFilterMissing).
-			if err := s.db.WithContext(idCtx).Where("id IN ?", ids).
+			if err := s.db.WithContext(s.idLookupContext(ctx)).Where("id IN ?", ids).
 				Where("timestamp BETWEEN fromUnixTimestamp64Milli(?) AND fromUnixTimestamp64Milli(?)",
 					lo.Add(-chLogTimestampWindow).UnixMilli(), hi.Add(chLogTimestampWindow).UnixMilli()).
 				Find(&rows).Error; err != nil {
@@ -919,7 +1106,7 @@ func chMarkHasObject[T any](ctx context.Context, s *ClickHouseLogStore, table st
 		}
 		if len(rest) > 0 {
 			var more []*T
-			if err := s.db.WithContext(idCtx).Where("id IN ?", rest).Find(&more).Error; err != nil {
+			if err := s.db.WithContext(s.idLookupContext(ctx)).Where("id IN ?", rest).Find(&more).Error; err != nil {
 				return err
 			}
 			for _, r := range more {
@@ -992,7 +1179,10 @@ func (s *ClickHouseLogStore) BulkUpdateCost(ctx context.Context, updates map[str
 		if err := func() error {
 			defer s.lockRMWBatch("logs", chunk)()
 			var rows []*Log
-			if err := s.db.WithContext(s.idLookupContext(ctx)).Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			if err := s.rmwRead(ctx, true, func(readCtx context.Context) error {
+				rows = rows[:0]
+				return s.db.WithContext(readCtx).Where("id IN ?", chunk).Find(&rows).Error
+			}); err != nil {
 				return err
 			}
 			if len(rows) == 0 {
@@ -1043,7 +1233,10 @@ func (s *ClickHouseLogStore) BatchUpdate(ctx context.Context, entries []*Log) er
 	return forEachRMWChunk(ids, func(chunk []string) error {
 		defer s.lockRMWBatch("logs", chunk)()
 		var rows []*Log
-		if err := s.db.WithContext(s.idLookupContext(ctx)).Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+		if err := s.rmwRead(ctx, true, func(readCtx context.Context) error {
+			rows = rows[:0]
+			return s.db.WithContext(readCtx).Where("id IN ?", chunk).Find(&rows).Error
+		}); err != nil {
 			return err
 		}
 		if len(rows) == 0 {
@@ -2026,7 +2219,7 @@ func (s *ClickHouseLogStore) BatchCreateRelayLogsIfNotExists(ctx context.Context
 			return nil
 		}
 		defer s.lockRMWBatch("relay_logs", ids)()
-		missing, err := chFilterMissing(ctx, s.db, "relay_logs", fresh, func(l *RelayLog) string { return l.ID }, func(l *RelayLog) time.Time { return l.Timestamp })
+		missing, err := chFilterMissing(ctx, s, "relay_logs", fresh, func(l *RelayLog) string { return l.ID }, func(l *RelayLog) time.Time { return l.Timestamp })
 		if err != nil {
 			return err
 		}

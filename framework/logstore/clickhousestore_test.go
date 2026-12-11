@@ -2,9 +2,11 @@ package logstore
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"github.com/ClickHouse/clickhouse-go/v2"
+	"math"
 	"net"
 	"os"
 	"reflect"
@@ -3018,4 +3020,589 @@ func TestClickHouseHTTPProtocolReadsAndWrites(t *testing.T) {
 	require.NotNil(t, row.ObjectStoreID)
 	assert.Equal(t, "eu", *row.ObjectStoreID)
 	assert.Equal(t, int64(1), chCountRows(t, store.db, "logs", id))
+}
+
+// --- Server-side time budget on read-modify-write reads ---
+
+// chLoggedQuery is one statement the server recorded in system.query_log,
+// with the per-query settings the client sent that this suite checks.
+type chLoggedQuery struct {
+	Kind             string
+	Query            string
+	MaxExecutionTime string
+	SkipIndexesFinal string
+	IgnoredIndexes   string
+}
+
+// chQueriesMentioning flushes the server's query log and returns, in start
+// order, every client statement in this database whose text contains marker.
+// Ids are bound into the statement text, so a unique id marks the statements
+// one store call sent.
+func chQueriesMentioning(t *testing.T, store *ClickHouseLogStore, marker string) []chLoggedQuery {
+	t.Helper()
+	require.NoError(t, store.db.Exec("SYSTEM FLUSH LOGS").Error)
+	var rows []chLoggedQuery
+	require.NoError(t, store.db.Raw(`SELECT toString(query_kind) AS kind, query,
+			Settings['max_execution_time'] AS max_execution_time,
+			Settings['use_skip_indexes_if_final'] AS skip_indexes_final,
+			Settings['ignore_data_skipping_indices'] AS ignored_indexes
+		FROM system.query_log
+		WHERE type = 'QueryStart' AND is_initial_query AND current_database = currentDatabase()
+			AND position(query, ?) > 0 AND position(query, 'system.query_log') = 0
+		ORDER BY event_time_microseconds`, marker).Scan(&rows).Error)
+	return rows
+}
+
+// chQueriesOfKind filters logged statements to one query kind ("Select", "Insert").
+func chQueriesOfKind(qs []chLoggedQuery, kind string) []chLoggedQuery {
+	var out []chLoggedQuery
+	for _, q := range qs {
+		if q.Kind == kind {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// chUniqueID returns an id no earlier run of the suite has written, so it can
+// mark the statements of one store call in the server's query log.
+func chUniqueID(prefix string) string {
+	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+}
+
+// chSeedLog inserts one log row through the store and returns it.
+func chSeedLog(t *testing.T, store *ClickHouseLogStore, id string) *Log {
+	t.Helper()
+	entry := chTestLog(id, time.Now().UTC().Truncate(time.Millisecond))
+	require.NoError(t, store.BatchCreateIfNotExists(context.Background(), []*Log{entry}))
+	return entry
+}
+
+// chServerMicros returns the server clock in microseconds, the clock
+// system.query_log stamps statements with.
+func chServerMicros(t *testing.T, store *ClickHouseLogStore) int64 {
+	t.Helper()
+	var us int64
+	require.NoError(t, store.db.Raw("SELECT toUnixTimestamp64Micro(now64(6))").Scan(&us).Error)
+	return us
+}
+
+// chCapture runs fn and returns the SELECTs whose text contains marker that
+// fn sent, and every INSERT into logs the server started while fn ran. A
+// native-protocol INSERT carries its rows as data blocks, not in the statement
+// text, so inserts are found by time window instead of by marker; the
+// ClickHouse tests in this package do not run in parallel.
+func chCapture(t *testing.T, store *ClickHouseLogStore, marker string, fn func()) (selects, inserts []chLoggedQuery) {
+	t.Helper()
+	before := len(chQueriesMentioning(t, store, marker))
+	t0 := chServerMicros(t, store)
+	fn()
+	t1 := chServerMicros(t, store)
+	qs := chQueriesMentioning(t, store, marker)
+	if before <= len(qs) {
+		qs = qs[before:]
+	}
+	selects = chQueriesOfKind(qs, "Select")
+	require.NoError(t, store.db.Raw(`SELECT toString(query_kind) AS kind, query,
+			Settings['max_execution_time'] AS max_execution_time,
+			Settings['use_skip_indexes_if_final'] AS skip_indexes_final,
+			Settings['ignore_data_skipping_indices'] AS ignored_indexes
+		FROM system.query_log
+		WHERE type = 'QueryStart' AND is_initial_query AND current_database = currentDatabase()
+			AND query_kind = 'Insert' AND has(tables, currentDatabase() || '.logs')
+			AND toUnixTimestamp64Micro(event_time_microseconds) BETWEEN ? AND ?
+		ORDER BY event_time_microseconds`, t0, t1).Scan(&inserts).Error)
+	return selects, inserts
+}
+
+// chIsExistenceProbe reports whether q is the id-only existence probe
+// chFilterMissing sends before an insert (it reads the id column alone).
+func chIsExistenceProbe(q chLoggedQuery) bool {
+	return strings.HasPrefix(q.Query, "SELECT `id` FROM")
+}
+
+// TestClickHouseReadModifyWriteSelectsCarryExecutionBudget pins the server-side
+// time budget on the reads of a read-modify-write (the existence probe before
+// an insert, the row read before an update, a batch update and a cost
+// backfill). Under a context with no deadline each such SELECT carries
+// max_execution_time equal to the store budget (30s), so a slow or lagging
+// server cancels the read itself instead of leaving the socket waiting; under
+// a shorter caller deadline it carries the remaining time rounded up, never
+// below 1s. The id skip-index settings stay on the reads that use them, and
+// ordinary reads and inserts carry no budget.
+func TestClickHouseReadModifyWriteSelectsCarryExecutionBudget(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+
+	// requireBudget asserts every SELECT carries want and no INSERT carries a budget.
+	requireBudget := func(t *testing.T, selects, inserts []chLoggedQuery, want string) {
+		t.Helper()
+		require.NotEmpty(t, selects, "expected at least one read-modify-write SELECT")
+		for _, q := range selects {
+			assert.Equal(t, want, q.MaxExecutionTime, "read-modify-write SELECT must carry max_execution_time=%s: %s", want, q.Query)
+		}
+		for _, q := range inserts {
+			assert.Empty(t, q.MaxExecutionTime, "INSERT must not carry max_execution_time: %s", q.Query)
+		}
+	}
+	// requireBudgetWithin asserts every read-modify-write SELECT carries a
+	// max_execution_time between low and high seconds, for budgets taken from a
+	// caller deadline that a slow runner may have shortened, and that no INSERT
+	// carries one.
+	requireBudgetWithin := func(t *testing.T, selects, inserts []chLoggedQuery, low, high int) {
+		t.Helper()
+		require.NotEmpty(t, selects, "expected at least one read-modify-write SELECT")
+		for _, q := range selects {
+			got, err := strconv.Atoi(q.MaxExecutionTime)
+			require.NoError(t, err, "read-modify-write SELECT must carry max_execution_time: %s", q.Query)
+			assert.True(t, got >= low && got <= high, "max_execution_time=%d must be within [%d, %d]: %s", got, low, high, q.Query)
+		}
+		for _, q := range inserts {
+			assert.Empty(t, q.MaxExecutionTime, "INSERT must not carry max_execution_time: %s", q.Query)
+		}
+	}
+	// requireSkipIndexes asserts the row reads (not the existence probe) keep the id skip-index setting.
+	requireSkipIndexes := func(t *testing.T, selects []chLoggedQuery) {
+		t.Helper()
+		require.True(t, store.idLookupSkipIndexes, "the test server must report its skip-index list")
+		require.NotEmpty(t, store.idLookupIgnoredIndexes, "the logs table must have a skip index on a mutable column")
+		rowReads := 0
+		for _, q := range selects {
+			if chIsExistenceProbe(q) {
+				continue
+			}
+			rowReads++
+			assert.Equal(t, "1", q.SkipIndexesFinal, "id lookup must keep use_skip_indexes_if_final: %s", q.Query)
+			assert.Equal(t, store.idLookupIgnoredIndexes, q.IgnoredIndexes, "id lookup must keep ignoring every skip index not on id: %s", q.Query)
+		}
+		require.NotZero(t, rowReads, "expected a row read among %+v", selects)
+	}
+
+	t.Run("ExistenceProbeNoDeadline", func(t *testing.T) {
+		id := chUniqueID("rmw-probe")
+		selects, inserts := chCapture(t, store, id, func() {
+			require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{chTestLog(id, time.Now().UTC())}))
+		})
+		require.NotEmpty(t, inserts, "the insert must have run")
+		requireBudget(t, selects, inserts, "30")
+	})
+
+	t.Run("FindForUpdateNoDeadline", func(t *testing.T) {
+		id := chUniqueID("rmw-update")
+		chSeedLog(t, store, id)
+		selects, inserts := chCapture(t, store, id, func() {
+			require.NoError(t, store.Update(ctx, id, map[string]any{"status": "success"}))
+		})
+		require.NotEmpty(t, inserts, "the re-insert must have run")
+		requireBudget(t, selects, inserts, "30")
+		requireSkipIndexes(t, selects)
+	})
+
+	t.Run("BatchUpdateNoDeadline", func(t *testing.T) {
+		id := chUniqueID("rmw-batch")
+		seed := chSeedLog(t, store, id)
+		patch := *seed
+		patch.Status = "success"
+		selects, inserts := chCapture(t, store, id, func() {
+			require.NoError(t, store.BatchUpdate(ctx, []*Log{&patch}))
+		})
+		require.NotEmpty(t, inserts, "the write must have run")
+		requireBudget(t, selects, inserts, "30")
+		requireSkipIndexes(t, selects)
+	})
+
+	t.Run("BulkUpdateCostNoDeadline", func(t *testing.T) {
+		id := chUniqueID("rmw-cost")
+		chSeedLog(t, store, id)
+		selects, inserts := chCapture(t, store, id, func() {
+			require.NoError(t, store.BulkUpdateCost(ctx, map[string]CostUpdate{id: {Total: 1.5, Input: 1, Output: 0.5}}))
+		})
+		require.NotEmpty(t, inserts, "the write must have run")
+		requireBudget(t, selects, inserts, "30")
+		requireSkipIndexes(t, selects)
+	})
+
+	t.Run("ShorterCallerDeadline", func(t *testing.T) {
+		id := chUniqueID("rmw-deadline")
+		chSeedLog(t, store, id)
+		var low int
+		selects, inserts := chCapture(t, store, id, func() {
+			dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			require.NoError(t, store.Update(dctx, id, map[string]any{"status": "success"}))
+			deadline, _ := dctx.Deadline()
+			low = int(math.Ceil(time.Until(deadline).Seconds()))
+		})
+		// The read sends the time left rounded up: at most 10, and at least what
+		// remained once the call returned.
+		requireBudgetWithin(t, selects, inserts, max(low, 1), 10)
+		requireSkipIndexes(t, selects)
+	})
+
+	t.Run("SubSecondCallerDeadline", func(t *testing.T) {
+		id := chUniqueID("rmw-subsecond")
+		selects, inserts := chCapture(t, store, id, func() {
+			dctx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+			defer cancel()
+			require.NoError(t, store.BatchCreateIfNotExists(dctx, []*Log{chTestLog(id, time.Now().UTC())}))
+		})
+		require.NotEmpty(t, inserts, "the write must have run")
+		requireBudget(t, selects, inserts, "1")
+	})
+
+	t.Run("ExpiredContextSendsNoQuery", func(t *testing.T) {
+		dctx, cancel := context.WithCancel(ctx)
+		cancel()
+		id := chUniqueID("rmw-expired")
+		selects, inserts := chCapture(t, store, id, func() {
+			require.ErrorIs(t, store.BatchCreateIfNotExists(dctx, []*Log{chTestLog(id, time.Now().UTC())}), context.Canceled)
+		})
+		assert.Empty(t, selects, "an expired context must send no query")
+		assert.Empty(t, inserts, "an expired context must send no insert")
+
+		uid := chUniqueID("rmw-expired-update")
+		chSeedLog(t, store, uid)
+		selects, inserts = chCapture(t, store, uid, func() {
+			require.ErrorIs(t, store.Update(dctx, uid, map[string]any{"status": "success"}), context.Canceled)
+		})
+		assert.Empty(t, selects, "an expired context must send no query")
+		assert.Empty(t, inserts, "an expired context must send no insert")
+	})
+
+	t.Run("OrdinaryReadCarriesNoBudget", func(t *testing.T) {
+		id := chUniqueID("rmw-read")
+		chSeedLog(t, store, id)
+		selects, _ := chCapture(t, store, id, func() {
+			_, err := store.FindByID(ctx, id)
+			require.NoError(t, err)
+		})
+		require.NotEmpty(t, selects)
+		for _, q := range selects {
+			assert.Empty(t, q.MaxExecutionTime, "an ordinary read must not carry max_execution_time: %s", q.Query)
+		}
+	})
+
+	t.Run("OrdinaryReadCarriesTheCallerDeadline", func(t *testing.T) {
+		id := chUniqueID("rmw-read-deadline")
+		chSeedLog(t, store, id)
+		low := 1
+		selects, _ := chCapture(t, store, id, func() {
+			dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			_, err := store.FindByID(dctx, id)
+			require.NoError(t, err)
+			deadline, _ := dctx.Deadline()
+			low = max(int(math.Ceil(time.Until(deadline).Seconds())), 1)
+		})
+		lookups := 0
+		for _, q := range selects {
+			if strings.Contains(q.Query, "WHERE id = ") {
+				lookups++
+				got, err := strconv.Atoi(q.MaxExecutionTime)
+				require.NoError(t, err, "the id lookup under a deadline carries max_execution_time: %s", q.Query)
+				assert.True(t, got >= low && got <= 10, "the id lookup carries the time left, within [%d, 10], got %d: %s", low, got, q.Query)
+			}
+		}
+		require.NotZero(t, lookups, "expected the id lookup among %+v", selects)
+		dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		// throw is the server default, so the query log does not show it; the
+		// settings the lookup sends must carry it to override a profile's break.
+		assert.Equal(t, "throw", store.idLookupReadSettings(dctx)["timeout_overflow_mode"], "the id lookup fails at its limit rather than returning partial rows")
+		assert.NotContains(t, store.idLookupReadSettings(ctx), "timeout_overflow_mode", "without a deadline there is no limit and nothing to override")
+	})
+
+	t.Run("FallbackReadGetsItsOwnBudget", func(t *testing.T) {
+		id := chUniqueID("rmw-fallback")
+		chSeedLog(t, store, id)
+		slow := openSecondClickHouseStore(t, store, "", "", testLogger{})
+		// The hinted read misses (the hint is an hour off) and takes 2.5s, so
+		// the id-only read after it starts with about 7.5s of the caller's 10s left.
+		require.NoError(t, slow.db.Callback().Query().After("gorm:query").Register("test:slow-hinted-read", func(tx *gorm.DB) {
+			if strings.Contains(tx.Statement.SQL.String(), "timestamp BETWEEN") {
+				time.Sleep(2500 * time.Millisecond)
+			}
+		}))
+		selects, _ := chCapture(t, store, id, func() {
+			dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			require.NoError(t, slow.Update(withLogTimestamp(dctx, time.Now().Add(time.Hour)), id, map[string]any{"status": "success"}))
+		})
+		require.Len(t, selects, 2, "a hinted read and the id-only fallback: %+v", selects)
+		assert.Contains(t, selects[0].Query, "timestamp BETWEEN")
+		hinted, err := strconv.Atoi(selects[0].MaxExecutionTime)
+		require.NoError(t, err, "the hinted read carries a budget: %+v", selects[0])
+		assert.LessOrEqual(t, hinted, 10, "the hinted read gets at most the caller's 10s")
+		fallback, err := strconv.Atoi(selects[1].MaxExecutionTime)
+		require.NoError(t, err, "the fallback read carries a budget: %+v", selects[1])
+		assert.Positive(t, fallback)
+		assert.LessOrEqual(t, fallback, hinted-2, "the fallback read's budget is what was left when it started, not the hinted read's %ds", hinted)
+	})
+
+	t.Run("ConstrainedProfileRunsReadsWithoutBudget", func(t *testing.T) {
+		user := chConstrainedUser(t, store, "max_execution_time MAX 20")
+		logger := &chErrorCountingLogger{}
+		constrained := openSecondClickHouseStore(t, store, user, "pw", logger)
+
+		// The first read the profile refuses is an update of an absent id: the
+		// read without the budget completes and finds no row.
+		absent := chUniqueID("rmw-constrained-absent")
+		require.ErrorIs(t, constrained.Update(ctx, absent, map[string]any{"status": "success"}), ErrNotFound, "the read's own result is returned")
+		assert.True(t, constrained.rmwBudgetRefused.Load(), "a completed read that finds no row is enough to remember the refusal")
+		assert.Equal(t, int32(1), logger.errors.Load(), "one Error names the constraint")
+
+		id := chUniqueID("rmw-constrained")
+		chSeedLog(t, store, id)
+		var reads atomic.Int32
+		require.NoError(t, constrained.db.Callback().Query().After("gorm:query").Register("test:count-reads", func(*gorm.DB) { reads.Add(1) }))
+		selects, _ := chCapture(t, store, id, func() {
+			require.NoError(t, constrained.Update(ctx, id, map[string]any{"status": "success"}), "a refused budget must not stop the update")
+		})
+		assert.Equal(t, int32(1), reads.Load(), "after the refusal an update sends one read, not a refused read and a retry")
+		require.NotEmpty(t, selects)
+		for _, q := range selects {
+			assert.Empty(t, q.MaxExecutionTime, "the read that ran carries no budget: %s", q.Query)
+		}
+		row, err := store.FindByID(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, "success", row.Status)
+		assert.Equal(t, int32(1), logger.errors.Load(), "still one Error, not one per read")
+	})
+
+	t.Run("IDReadRetriesWithoutRefusedBudget", func(t *testing.T) {
+		user := chConstrainedUser(t, store, "max_execution_time MAX 20")
+		logger := &chErrorCountingLogger{}
+		constrained := openSecondClickHouseStore(t, store, user, "pw", logger)
+		id := chUniqueID("id-read-refused")
+		chSeedLog(t, store, id)
+		dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		row, err := constrained.FindByID(dctx, id)
+		require.NoError(t, err, "an id read under a deadline the profile refuses runs again without the budget")
+		assert.Equal(t, id, row.ID)
+		assert.True(t, constrained.rmwBudgetRefused.Load(), "the refusal is remembered")
+		assert.Equal(t, int32(1), logger.errors.Load())
+	})
+
+	t.Run("IDReadFallbackGetsItsOwnBudget", func(t *testing.T) {
+		id := chUniqueID("id-read-fallback")
+		chSeedLog(t, store, id)
+		slow := openSecondClickHouseStore(t, store, "", "", testLogger{})
+		// The hinted read misses (the hint is an hour off) and takes 2.5s, so
+		// the id-only read after it starts with about 7.5s of the caller's 10s left.
+		require.NoError(t, slow.db.Callback().Query().After("gorm:query").Register("test:slow-hinted-id-read", func(tx *gorm.DB) {
+			if strings.Contains(tx.Statement.SQL.String(), "timestamp BETWEEN") {
+				time.Sleep(2500 * time.Millisecond)
+			}
+		}))
+		selects, _ := chCapture(t, store, id, func() {
+			dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			_, err := slow.FindByID(withLogTimestamp(dctx, time.Now().Add(time.Hour)), id)
+			require.NoError(t, err)
+		})
+		var lookups []chLoggedQuery
+		for _, q := range selects {
+			if strings.Contains(q.Query, "WHERE id = ") {
+				lookups = append(lookups, q)
+			}
+		}
+		require.Len(t, lookups, 2, "a hinted read and the id-only fallback: %+v", selects)
+		hinted, err := strconv.Atoi(lookups[0].MaxExecutionTime)
+		require.NoError(t, err, "the hinted read carries a budget: %+v", lookups[0])
+		assert.LessOrEqual(t, hinted, 10, "the hinted read gets at most the caller's 10s")
+		fallback, err := strconv.Atoi(lookups[1].MaxExecutionTime)
+		require.NoError(t, err, "the fallback carries a budget: %+v", lookups[1])
+		assert.Positive(t, fallback)
+		assert.LessOrEqual(t, fallback, hinted-2, "the fallback's budget is what was left when it started, not the hinted read's %ds", hinted)
+	})
+
+	t.Run("RepeatedUnrelatedRefusalSetsNothing", func(t *testing.T) {
+		user := chConstrainedUser(t, store, "use_skip_indexes_if_final READONLY")
+		logger := &chErrorCountingLogger{}
+		constrained := openSecondClickHouseStore(t, store, user, "pw", logger)
+		require.True(t, constrained.idLookupSkipIndexes, "the row read sends use_skip_indexes_if_final")
+		id := chUniqueID("rmw-unrelated")
+		chSeedLog(t, store, id)
+		err := constrained.Update(ctx, id, map[string]any{"status": "success"})
+		require.Error(t, err)
+		assert.True(t, isClickHouseSettingConstraint(err), "the refusal of the other setting is returned: %v", err)
+		assert.False(t, constrained.rmwBudgetRefused.Load(), "a refusal the read without the budget repeats does not drop the budget")
+		assert.Zero(t, logger.errors.Load())
+	})
+
+	t.Run("BudgetedReadAtItsLimitFailsUnderABreakProfile", func(t *testing.T) {
+		user := chConstrainedUser(t, store, "timeout_overflow_mode = 'break'")
+		constrained := openSecondClickHouseStore(t, store, user, "pw", testLogger{})
+		const slow = "SELECT count() FROM numbers(1000000000000)"
+		// Positive control: under this profile, a limit alone stops the read
+		// early and reports no error.
+		// Each scan gets a client deadline well past its one-second server
+		// limit, so a server that stops enforcing the limit fails the test
+		// promptly instead of waiting for the driver's read timeout.
+		var partial int64
+		breakClientCtx, cancelBreak := context.WithTimeout(ctx, 30*time.Second)
+		defer cancelBreak()
+		breakCtx := clickhouse.Context(breakClientCtx, clickhouse.WithSettings(clickhouse.Settings{"max_execution_time": 1}))
+		require.NoError(t, constrained.db.WithContext(breakCtx).Raw(slow).Scan(&partial).Error, "the profile's break mode returns without an error")
+		// The store's budget sets timeout_overflow_mode=throw, so the same read fails.
+		throwClientCtx, cancelThrow := context.WithTimeout(ctx, 30*time.Second)
+		defer cancelThrow()
+		budgetCtx, seconds, err := chRMWReadContext(throwClientCtx, nil, time.Second)
+		require.NoError(t, err)
+		require.Equal(t, 1, seconds)
+		var n int64
+		err = constrained.db.WithContext(budgetCtx).Raw(slow).Scan(&n).Error
+		require.Error(t, err, "a budgeted read that hits its limit must fail, not return %d partial rows", n)
+		var exc *clickhouse.Exception
+		require.ErrorAs(t, err, &exc)
+		assert.Equal(t, int32(159), exc.Code, "TIMEOUT_EXCEEDED")
+	})
+
+	t.Run("ProfileForbiddingThrowFallsBackWithoutBudget", func(t *testing.T) {
+		user := chConstrainedUser(t, store, "timeout_overflow_mode = 'break' READONLY")
+		logger := &chErrorCountingLogger{}
+		constrained := openSecondClickHouseStore(t, store, user, "pw", logger)
+		id := chUniqueID("rmw-no-throw")
+		chSeedLog(t, store, id)
+		require.NoError(t, constrained.Update(ctx, id, map[string]any{"status": "success"}), "the read runs again without the budget")
+		row, err := store.FindByID(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, "success", row.Status)
+		assert.True(t, constrained.rmwBudgetRefused.Load(), "the refusal of timeout_overflow_mode is remembered like a refused limit")
+		assert.Equal(t, int32(1), logger.errors.Load())
+	})
+}
+
+// TestCHBudgetSeconds pins the rounding of a read budget from the time left on
+// the caller's deadline, with exact durations: rounded up to whole seconds,
+// never below 1, and capped at the budget before rounding so a deadline the
+// rounding would overflow still gets the full budget.
+func TestCHBudgetSeconds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		left time.Duration
+		want int
+	}{
+		{"sub-second rounds up to 1", 900 * time.Millisecond, 1},
+		{"already passed is 1", -time.Second, 1},
+		{"exact seconds stay", 8 * time.Second, 8},
+		{"fraction rounds up", 7*time.Second + time.Millisecond, 8},
+		{"longer than the budget is the budget", time.Hour, 30},
+		{"largest duration is the budget", time.Duration(math.MaxInt64), 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, chBudgetSeconds(tc.left, chRMWReadBudget))
+		})
+	}
+	t.Run("distant deadline on the id lookup", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Duration(math.MaxInt64)))
+		defer cancel()
+		store := &ClickHouseLogStore{}
+		assert.Equal(t, 30, store.idLookupReadSettings(ctx)["max_execution_time"])
+		_, seconds, err := chRMWReadContext(ctx, nil, chRMWReadBudget)
+		require.NoError(t, err)
+		assert.Equal(t, 30, seconds)
+	})
+}
+
+// chConstrainedUser creates a settings profile with the given constraint and a
+// user on it with read, insert and ALTER grants on the test database, both
+// dropped with the test, and returns the user (password "pw"). It skips when
+// the test user cannot manage access, and fails in CI.
+func chConstrainedUser(t *testing.T, store *ClickHouseLogStore, constraint string) string {
+	t.Helper()
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+	profile, user := "bifrost_test_rmw_profile_"+suffix, "bifrost_test_rmw_user_"+suffix
+	if err := store.db.Exec("CREATE SETTINGS PROFILE " + profile + " SETTINGS " + constraint).Error; err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("the ClickHouse test user cannot create settings profiles (CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT in tests/docker-compose.yml): %v", err)
+		}
+		t.Skipf("the ClickHouse test user cannot create settings profiles; these cases need the clickhouse service of tests/docker-compose.yml (access management on), recreated: %v", err)
+	}
+	t.Cleanup(func() { _ = store.db.Exec("DROP SETTINGS PROFILE IF EXISTS " + profile).Error })
+	require.NoError(t, store.db.Exec("CREATE USER "+user+" IDENTIFIED WITH plaintext_password BY 'pw' SETTINGS PROFILE '"+profile+"'").Error)
+	t.Cleanup(func() { _ = store.db.Exec("DROP USER IF EXISTS " + user).Error })
+	require.NoError(t, store.db.Exec("GRANT SELECT, INSERT, ALTER ON `"+chEscapeIdentifier(clickhouseTestConfig().Database.GetValue())+"`.* TO "+user).Error)
+	return user
+}
+
+// TestClickHouseRMWReadLatchesOnlyAfterACompletedRetry pins when a refused
+// budget (code 452) is remembered: only when the read sent without it
+// completed, with a result or with no row found. A retry cancelled, timed out
+// or cut by a connection error proves nothing: its error is returned and the
+// budget stays on.
+func TestClickHouseRMWReadLatchesOnlyAfterACompletedRetry(t *testing.T) {
+	refused := &clickhouse.Exception{Code: chCodeSettingConstraintViolation, Name: "SETTING_CONSTRAINT_VIOLATION"}
+	cases := []struct {
+		name  string
+		retry error
+		latch bool
+	}{
+		{"Result", nil, true},
+		{"NoRowFound", gorm.ErrRecordNotFound, true},
+		{"Cancelled", context.Canceled, false},
+		{"DeadlineExceeded", context.DeadlineExceeded, false},
+		{"BadConnection", driver.ErrBadConn, false},
+		{"NetworkError", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset")}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			logger := &chErrorCountingLogger{}
+			s := &ClickHouseLogStore{RDBLogStore: &RDBLogStore{logger: logger}}
+			calls := 0
+			err := s.rmwRead(context.Background(), false, func(context.Context) error {
+				calls++
+				if calls == 1 {
+					return refused
+				}
+				return c.retry
+			})
+			assert.Equal(t, 2, calls, "the refused read runs once more without the budget")
+			if c.retry == nil {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, c.retry, "the retry's own result is returned")
+			}
+			assert.Equal(t, c.latch, s.rmwBudgetRefused.Load())
+			if c.latch {
+				assert.Equal(t, int32(1), logger.errors.Load())
+			} else {
+				assert.Zero(t, logger.errors.Load())
+			}
+		})
+	}
+}
+
+// chErrorCountingLogger is a test logger that counts Error lines.
+type chErrorCountingLogger struct {
+	testLogger
+	errors atomic.Int32
+}
+
+// Error counts the line.
+func (l *chErrorCountingLogger) Error(string, ...any) { l.errors.Add(1) }
+
+// openSecondClickHouseStore opens another ClickHouse log store on the test
+// server, as user (the test user when empty), sharing direct's schema and
+// skip-index settings, with its own GORM instance so a test can add callbacks.
+func openSecondClickHouseStore(t *testing.T, direct *ClickHouseLogStore, user, password string, logger schemas.Logger) *ClickHouseLogStore {
+	t.Helper()
+	cfg := clickhouseTestConfig()
+	if user != "" {
+		cfg.Username = schemas.NewSecretVar(user)
+		cfg.Password = schemas.NewSecretVar(password)
+	}
+	dsn, err := buildClickHouseDSN(cfg)
+	require.NoError(t, err)
+	db, err := gorm.Open(clickhousedriver.Open(dsn), &gorm.Config{Logger: gormlogger.Discard})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	return &ClickHouseLogStore{
+		RDBLogStore:            &RDBLogStore{db: db, logger: logger},
+		idLookupIgnoredIndexes: direct.idLookupIgnoredIndexes,
+		idLookupSkipIndexes:    direct.idLookupSkipIndexes,
+	}
 }
