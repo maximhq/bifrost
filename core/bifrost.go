@@ -8773,12 +8773,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					// Uses the per-attempt snapshot — capturing the outer resolvedModel by
 					// reference would let a later retry's alias bleed into this attempt's chunks.
 					if result != nil {
-						result.PopulateExtraFields(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel)
-						result.PopulateRoutingInfo(perAttemptRoutingInfo)
+						result.PopulateExtraFieldsWithRouting(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel, perAttemptRoutingInfo)
 					}
 					if err != nil {
-						err.PopulateExtraFields(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel)
-						err.PopulateRoutingInfo(perAttemptRoutingInfo)
+						err.PopulateExtraFieldsWithRouting(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel, perAttemptRoutingInfo)
 						// Keyless providers keep no trail of their own, as in the retry loop.
 						if keyProvider != nil {
 							stampEndedStreamAttempt(ctx, err)
@@ -8800,12 +8798,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						streamEnded.Store(true)
 					}
 					if bifrostErr != nil {
-						bifrostErr.PopulateExtraFields(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel)
-						bifrostErr.PopulateRoutingInfo(perAttemptRoutingInfo)
+						bifrostErr.PopulateExtraFieldsWithRouting(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel, perAttemptRoutingInfo)
 						resp = nil // Errors take precedence in the emitted chunk.
 					} else if resp != nil {
-						resp.PopulateExtraFields(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel)
-						resp.PopulateRoutingInfo(perAttemptRoutingInfo)
+						resp.PopulateExtraFieldsWithRouting(attemptRequestType, provider.GetProviderKey(), originalModelRequested, attemptResolvedModel, perAttemptRoutingInfo)
 					}
 					if startup.ObserveResult(ctx, resp, bifrostErr) {
 						readyHeldStreamCommit(ctx)
@@ -8906,8 +8902,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 
 		// No plugin has seen this stream end: end it here, so it ends even if the caller has left.
 		if IsStreamRequestType(req.RequestType) && bifrostError != nil && heldBackError.Load() {
-			bifrostError.PopulateExtraFields(req.RequestType, provider.GetProviderKey(), originalModelRequested, resolvedModel)
-			bifrostError.PopulateRoutingInfo(attemptRoutingInfo)
+			bifrostError.PopulateExtraFieldsWithRouting(req.RequestType, provider.GetProviderKey(), originalModelRequested, resolvedModel, attemptRoutingInfo)
 			if recovered, recoveredErr := bifrost.runStreamErrorPostHooks(req.Context, bifrostError); recoveredErr != nil {
 				bifrostError = recoveredErr
 				req.streamPostHooksRan = true
@@ -8921,8 +8916,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			// Time the field population as "miscellaneous", then stamp sentAt just before
 			// the send so "worker-handoff" measures only the goroutine hop, not this work.
 			miscSpan := bifrost.startCoreSpan(req.Context, "miscellaneous")
-			bifrostError.PopulateExtraFields(req.RequestType, provider.GetProviderKey(), originalModelRequested, resolvedModel)
-			bifrostError.PopulateRoutingInfo(attemptRoutingInfo)
+			bifrostError.PopulateExtraFieldsWithRouting(req.RequestType, provider.GetProviderKey(), originalModelRequested, resolvedModel, attemptRoutingInfo)
 			bifrost.endCoreSpan(miscSpan)
 			req.sentAt = time.Now()
 
@@ -8954,8 +8948,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			// the send so "worker-handoff" measures only the goroutine hop, not this work.
 			miscSpan := bifrost.startCoreSpan(req.Context, "miscellaneous")
 			if result != nil {
-				result.PopulateExtraFields(req.RequestType, provider.GetProviderKey(), originalModelRequested, resolvedModel)
-				result.PopulateRoutingInfo(attemptRoutingInfo)
+				result.PopulateExtraFieldsWithRouting(req.RequestType, provider.GetProviderKey(), originalModelRequested, resolvedModel, attemptRoutingInfo)
 			}
 			bifrost.endCoreSpan(miscSpan)
 			req.sentAt = time.Now()
