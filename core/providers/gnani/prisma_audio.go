@@ -5,10 +5,10 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"golang.org/x/sync/semaphore"
 )
 
 // Prisma consumes 512 mono int16 samples per frame, at the speed they would
@@ -27,32 +27,42 @@ type prismaAudioWriter struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	queue     chan prismaWrite
-	queued    atomic.Int64
+	capacity  *semaphore.Weighted
+	writeMu   sync.Mutex
 	done      chan struct{}
 	closeOnce sync.Once
 }
 
 func newPrismaAudioWriter(ctx context.Context, socket schemas.RealtimeUpstream, rate int) *prismaAudioWriter {
 	ctx, cancel := context.WithCancel(ctx)
-	w := &prismaAudioWriter{RealtimeUpstream: socket, ctx: ctx, cancel: cancel, queue: make(chan prismaWrite, 128), done: make(chan struct{})}
+	w := &prismaAudioWriter{RealtimeUpstream: socket, ctx: ctx, cancel: cancel, queue: make(chan prismaWrite, 128), capacity: semaphore.NewWeighted(maxPrismaQueuedBytes), done: make(chan struct{})}
 	go w.run(time.Second * (prismaFrameBytes / 2) / time.Duration(rate))
 	return w
 }
 
 func (w *prismaAudioWriter) WriteMessage(kind int, data []byte) error {
-	if err := w.ctx.Err(); err != nil {
-		return err
+	// Keep one append and any following commit in order across a capacity wait.
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	if kind != 2 && len(data) > maxPrismaQueuedBytes {
+		return errors.New("control message exceeds the Prisma queue limit")
 	}
-	n := int64(len(data))
-	if w.queued.Add(n) <= maxPrismaQueuedBytes {
+	for {
+		n := min(len(data), maxPrismaQueuedBytes)
+		if err := w.capacity.Acquire(w.ctx, int64(n)); err != nil {
+			return err
+		}
 		select {
-		case w.queue <- prismaWrite{kind, bytes.Clone(data)}:
+		case w.queue <- prismaWrite{kind, bytes.Clone(data[:n])}:
+		case <-w.ctx.Done():
+			w.capacity.Release(int64(n))
+			return w.ctx.Err()
+		}
+		data = data[n:]
+		if len(data) == 0 {
 			return nil
-		default:
 		}
 	}
-	w.queued.Add(-n)
-	return errors.New("realtime audio queue for Prisma is full")
 }
 
 func (w *prismaAudioWriter) stop() {
@@ -72,12 +82,13 @@ func (w *prismaAudioWriter) run(interval time.Duration) {
 	var frame [prismaFrameBytes]byte
 	var used int
 	var next time.Time
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	send := func() error {
 		if wait := time.Until(next); wait > 0 {
-			timer := time.NewTimer(wait)
+			timer.Reset(wait)
 			select {
 			case <-w.ctx.Done():
-				timer.Stop()
 				return w.ctx.Err()
 			case <-timer.C:
 			}
@@ -119,7 +130,7 @@ func (w *prismaAudioWriter) run(interval time.Duration) {
 					return
 				}
 			}
-			w.queued.Add(-int64(len(msg.data)))
+			w.capacity.Release(int64(len(msg.data)))
 		}
 	}
 }

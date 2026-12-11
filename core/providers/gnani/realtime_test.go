@@ -8,6 +8,7 @@ import (
 	"io"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -80,7 +81,6 @@ func TestPrismaRealtimeHandshakeAndAudio(t *testing.T) {
 			}
 			require.Equal(t, data, pcm[:len(data)])
 			require.Equal(t, make([]byte, len(pcm)-len(data)), pcm[len(data):])
-			require.Error(t, w.WriteMessage(2, make([]byte, 1<<20+1)))
 			cancel()
 			require.NoError(t, w.Close())
 			require.Error(t, w.WriteMessage(2, data))
@@ -157,4 +157,112 @@ func TestPrismaRealtimeEvents(t *testing.T) {
 	require.Empty(t, client(final))
 	require.Equal(t, "error", gjson.GetBytes(client(`{"type":"error","message":"session expired"}`)[0], "type").String())
 	require.Empty(t, tr.Close(1001, "session expired").Client)
+}
+
+// synctest runs the production pacer on a virtual clock, so a full minute
+// of audio can pass through the same socket and translator in a unit test.
+func TestPrismaRecordedMinute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+		defer cancel()
+		p := providerFor(t, "https://example.org")
+		socket := &prismaSocket{make(chan prismaWrite)}
+		w, err := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{}, "prisma-v3.0", "transcription", nil, func(*schemas.BifrostContext, string, map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+			return socket, nil
+		})
+		require.Nil(t, err)
+		defer func() { require.NoError(t, w.Close()) }()
+		tr, err := p.NewRealtimeTranslator(ctx, schemas.Key{}, "prisma-v3.0")
+		require.Nil(t, err)
+		tr.Open()
+		pcm := bytes.Repeat([]byte{0x34, 0x12}, 60*16000)
+		reply := make(chan []byte, 1)
+		go func() {
+			var received []byte
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case msg := <-socket.writes:
+					if msg.kind == 2 {
+						received = append(received, msg.data...)
+						continue
+					}
+					if bytes.Equal(pcm, received) && string(msg.data) == `{"type":"commit"}` {
+						reply <- []byte(`{"type":"transcript","utterance_id":"a","text":"a full minute","audio_duration_ms":60000}`)
+					} else {
+						reply <- nil
+					}
+					return
+				}
+			}
+		}()
+		require.NoError(t, w.WriteMessage(2, pcm))
+		require.NoError(t, w.WriteMessage(1, []byte(`{"type":"commit"}`)))
+		msg := <-reply
+		require.NotEmpty(t, msg)
+		out, parseErr := tr.ToClient(msg)
+		require.NoError(t, parseErr)
+		last := out.Client[len(out.Client)-1]
+		require.Equal(t, "conversation.item.input_audio_transcription.completed", gjson.GetBytes(last, "type").String())
+		require.Equal(t, "a full minute", gjson.GetBytes(last, "transcript").String())
+	})
+}
+
+func TestPrismaReplaysNegotiatedSettings(t *testing.T) {
+	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+	defer cancel()
+	p := providerFor(t, "https://example.org")
+	frames := [][]byte{[]byte(`{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":8000}}}}}`), []byte(`{"type":"input_audio_buffer.append","audio":"AQI="}`), prismaUpdate("prisma-v3.0", "en", 16000)}
+	socket := &prismaSocket{make(chan prismaWrite, 1)}
+	w, err := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{}, "prisma-v3.0", "transcription", frames, func(_ *schemas.BifrostContext, _ string, h map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+		require.Equal(t, "16000", h["x-sample-rate"])
+		return socket, nil
+	})
+	require.Nil(t, err)
+	defer func() { require.NoError(t, w.Close()) }()
+	tr, err := p.NewRealtimeTranslator(ctx, schemas.Key{}, "prisma-v3.0")
+	require.Nil(t, err)
+	tr.Open()
+	for i, frame := range frames {
+		e, err := schemas.ParseRealtimeEvent(frame)
+		require.NoError(t, err)
+		out, err := tr.ToProvider(e)
+		require.NoError(t, err)
+		if i == 1 {
+			require.Len(t, out.Provider, 1)
+			require.Equal(t, []byte{1, 2}, []byte(out.Provider[0]))
+		} else {
+			require.Empty(t, out.Provider)
+		}
+	}
+	connected, parseErr := tr.ToClient([]byte(`{"type":"connected"}`))
+	require.NoError(t, parseErr)
+	require.Len(t, connected.Client, 2)
+}
+
+func TestPrismaBlockedAppendCancels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+		defer cancel()
+		socket := &prismaSocket{make(chan prismaWrite)}
+		p := providerFor(t, "https://example.org")
+		w, err := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{}, "prisma-v3.0", "transcription", nil, func(*schemas.BifrostContext, string, map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+			return socket, nil
+		})
+		require.Nil(t, err)
+		require.NoError(t, w.WriteMessage(2, make([]byte, 1<<20)))
+		result := make(chan error, 1)
+		go func() { result <- w.WriteMessage(2, []byte{1, 2}) }()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("append returned before space was available: %v", err)
+		default:
+		}
+		cancel()
+		require.ErrorIs(t, <-result, context.Canceled)
+		<-socket.writes // release the fake upstream's blocked first write
+		require.NoError(t, w.Close())
+	})
 }

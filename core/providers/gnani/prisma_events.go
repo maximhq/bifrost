@@ -81,9 +81,22 @@ func (t *prismaTranslator) ToProvider(e *schemas.BifrostRealtimeEvent) (out sche
 	case schemas.RTEventInputAudioCommit:
 		out.Provider = []json.RawMessage{prismaCommit}
 	case schemas.RTEventSessionUpdate, "transcription_session.update":
+		// The handshake already applied the buffered updates. Replay audio and
+		// control events in order and acknowledge the final negotiated settings.
+		if t.settings.bootstrapUpdates > 0 {
+			t.settings.bootstrapUpdates--
+			if t.settings.bootstrapUpdates == 0 {
+				if t.connected {
+					out.Client = []json.RawMessage{t.sessionEvent(schemas.RTEventSessionUpdated)}
+				} else {
+					t.ackOnConnect = true
+				}
+			}
+			return out, nil
+		}
 		next := t.settings
 		next.language = t.requestedLanguage
-		if err := next.apply(e.RawData); err != nil {
+		if _, err := next.apply(e.RawData); err != nil {
 			return out, err
 		}
 		lang, err := prismaLanguage(t.model, next.language)
