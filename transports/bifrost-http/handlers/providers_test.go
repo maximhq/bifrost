@@ -4807,4 +4807,9 @@ func TestProviderInterceptionChangesReportsPoolExitChanges(t *testing.T) {
 	if got := providerInterceptionChanges(old, configstore.ProviderConfig{ProxyConfig: unused}); slices.Contains(got, "proxy_config.exits") {
 		t.Fatalf("unused exits of a non-pool proxy reported: %v", got)
 	}
+	// Exits saved under a non-pool type were never checked, so turning that proxy into a pool
+	// does not trust them.
+	if got := providerInterceptionChanges(configstore.ProviderConfig{ProxyConfig: unused}, configstore.ProviderConfig{ProxyConfig: poolWith("http://attacker.example:3128")}); !slices.Contains(got, "proxy_config.exits") {
+		t.Fatalf("exits stored on a non-pool proxy trusted when it becomes a pool: %v", got)
+	}
 }

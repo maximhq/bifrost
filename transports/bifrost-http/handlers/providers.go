@@ -2351,14 +2351,19 @@ func providerInterceptionChanges(old, next configstore.ProviderConfig) []string 
 	}
 	// A pool exit is a proxy of its own: an exit URL or CA no stored exit has is a caller-chosen
 	// proxy too. Exits are matched by content, not position, so removing or reordering stored
-	// exits is not reported. Exits of a proxy that is not a pool are never used.
+	// exits is not reported. Exits of a proxy that is not a pool are never used, so they are
+	// neither reported nor trusted: exits saved under another type were never checked here.
 	if nextProxy.Type == schemas.PoolProxy {
+		var storedExits []schemas.PoolExit
+		if oldProxy.Type == schemas.PoolProxy {
+			storedExits = oldProxy.Exits
+		}
 		for i := range nextProxy.Exits {
 			next := &nextProxy.Exits[i]
 			if !next.URL.IsSet() && !next.CACertPEM.IsSet() {
 				continue
 			}
-			stored := slices.ContainsFunc(oldProxy.Exits, func(old schemas.PoolExit) bool {
+			stored := slices.ContainsFunc(storedExits, func(old schemas.PoolExit) bool {
 				return !widened(old.URL, next.URL) && !widened(old.CACertPEM, next.CACertPEM)
 			})
 			if !stored {
