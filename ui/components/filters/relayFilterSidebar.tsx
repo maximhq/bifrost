@@ -238,6 +238,7 @@ export function RelayFilterSidebar({ filters, onFiltersChange }: RelayFilterSide
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 						filterKey="virtual_key_ids"
+						includeUnassigned
 						useFilterData={useGetRelayLogFilterDataQuery}
 						dimension="virtual_keys"
 						title={t("relayLogs.fields.virtualKey")}
@@ -248,6 +249,7 @@ export function RelayFilterSidebar({ filters, onFiltersChange }: RelayFilterSide
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 						filterKey="user_ids"
+						includeUnassigned
 						useFilterData={useGetRelayLogFilterDataQuery}
 						dimension="users"
 						title={t("labels.user")}
@@ -259,6 +261,7 @@ export function RelayFilterSidebar({ filters, onFiltersChange }: RelayFilterSide
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 						filterKey="team_ids"
+						includeUnassigned
 						useFilterData={useGetRelayLogFilterDataQuery}
 						dimension="teams"
 						title={t("relayLogs.filters.teams")}
@@ -270,6 +273,7 @@ export function RelayFilterSidebar({ filters, onFiltersChange }: RelayFilterSide
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 						filterKey="customer_ids"
+						includeUnassigned
 						useFilterData={useGetRelayLogFilterDataQuery}
 						dimension="customers"
 						title={t("relayLogs.filters.customers")}
@@ -281,6 +285,7 @@ export function RelayFilterSidebar({ filters, onFiltersChange }: RelayFilterSide
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 						filterKey="business_unit_ids"
+						includeUnassigned
 						useFilterData={useGetRelayLogFilterDataQuery}
 						dimension="business_units"
 						title={t("relayLogs.filters.businessUnits")}
@@ -292,6 +297,7 @@ export function RelayFilterSidebar({ filters, onFiltersChange }: RelayFilterSide
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 						filterKey="project_ids"
+						includeUnassigned
 						useFilterData={useGetRelayLogFilterDataQuery}
 						dimension="projects"
 						title={t("relayLogs.filters.projects")}
