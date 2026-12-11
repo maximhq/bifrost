@@ -2397,6 +2397,7 @@ type BifrostResponseExtraFields struct {
 	RoutingMetadata           *BifrostRoutingMetadata   `json:"routing_metadata,omitempty"`
 	GuardrailDebug            *BifrostGuardrailMetadata `json:"guardrail_debug,omitempty"`
 	Cost                      *BifrostCost              `json:"cost,omitempty"`         // Bifrost's computed cost, set only when send-back-cost is on
+	InjectedToolCost          *BifrostCost              `json:"-"`                      // cost of the provider-injected tool calls the response's turns ran, added into Cost
 	ParseErrors               []BatchError              `json:"parse_errors,omitempty"` // errors encountered while parsing JSONL batch results
 	ConvertedRequestType      RequestType               `json:"converted_request_type,omitempty"`
 	DroppedCompatPluginParams []string                  `json:"dropped_compat_plugin_params,omitempty"` // params dropped by the compat plugin based on model catalog
@@ -2834,6 +2835,7 @@ type BifrostErrorExtraFields struct {
 	BilledUsage         *BifrostLLMUsage       `json:"billed_usage,omitempty"`
 	ProviderJob         *BifrostPassthroughJob `json:"-"`              // a stored run the failed request started, settled by job accounting in place of BilledUsage
 	Cost                *BifrostCost           `json:"cost,omitempty"` // Bifrost's computed cost of the failed request, set only when send-back-cost is on
+	InjectedToolCost    *BifrostCost           `json:"-"`              // cost of the provider-injected tool calls run before the failure, added into Cost
 	NativeErrorResponse json.RawMessage        `json:"-"`              // provider error body verbatim for native drop-in routes; never serialized
 
 	// ErrorType is this failure's normalized classification, declared by whoever

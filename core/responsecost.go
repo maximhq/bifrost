@@ -23,12 +23,18 @@ func (bifrost *Bifrost) responseCostEnabled(ctx *schemas.BifrostContext) bool {
 }
 
 // withResponseCost returns resp with its cost attached, or resp unchanged when
-// the setting is off, the cost is already set, or nothing is billable.
+// the setting is off, the cost is already set, or nothing is billable. The cost
+// includes the provider-injected tool calls the response's turns ran, which
+// were priced when they executed.
 func (bifrost *Bifrost) withResponseCost(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse) *schemas.BifrostResponse {
-	if resp == nil || !bifrost.responseCostEnabled(ctx) || resp.GetExtraFields().Cost != nil {
+	if resp == nil || !bifrost.responseCostEnabled(ctx) {
 		return resp
 	}
-	cost := ctx.CalculateCostBreakdown(withRequestRoutingMetadata(ctx, resp))
+	extraFields := resp.GetExtraFields()
+	if extraFields.Cost != nil {
+		return resp
+	}
+	cost := ctx.CalculateCostBreakdown(withRequestRoutingMetadata(ctx, resp)).Add(extraFields.InjectedToolCost)
 	if cost == nil || cost.TotalCost <= 0 {
 		return resp
 	}
@@ -79,6 +85,8 @@ func (bifrost *Bifrost) WithErrorCost(ctx *schemas.BifrostContext, err *schemas.
 // withErrorCost returns err with its cost attached, or err unchanged when the
 // setting is off, the cost is already set, nothing is billable, or err only
 // tells the stream to drop a chunk (a plugin's skip), which no client receives.
+// Like withResponseCost, the cost includes the provider-injected tool calls run
+// before the failure.
 func (bifrost *Bifrost) withErrorCost(ctx *schemas.BifrostContext, err *schemas.BifrostError) *schemas.BifrostError {
 	if err == nil || !bifrost.responseCostEnabled(ctx) || err.ExtraFields.Cost != nil {
 		return err
@@ -86,7 +94,7 @@ func (bifrost *Bifrost) withErrorCost(ctx *schemas.BifrostContext, err *schemas.
 	if err.StreamControl != nil && err.StreamControl.SkipStream != nil && *err.StreamControl.SkipStream {
 		return err
 	}
-	cost := ctx.CalculateErrorCostBreakdown(err)
+	cost := ctx.CalculateErrorCostBreakdown(err).Add(err.ExtraFields.InjectedToolCost)
 	if cost == nil || cost.TotalCost <= 0 {
 		return err
 	}

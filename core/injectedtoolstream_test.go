@@ -127,6 +127,28 @@ func TestInjectedChatStream_TextThenInjectedCallThenAnswer(t *testing.T) {
 	}
 }
 
+// The cost of the injected calls a stream ran, which advance adds to the session after each
+// turn, reaches the client's terminal chunk only, for send-back cost to add when it prices it.
+func TestInjectedChatStream_TerminalChunkCarriesInjectedToolCost(t *testing.T) {
+	s := newInjectedChatStream(testInjectedSet(t))
+	turn1 := feed(s, "turn-1",
+		chatDelta{role: "assistant", text: "Searching."},
+		chatDelta{call: callStart(0, "c1", "web_search")},
+		chatDelta{finish: "tool_calls", usage: usage(10)},
+	)
+	s.endTurn()
+	cost := &schemas.BifrostCost{AdditionalCost: 0.002, AdditionalCostDetails: &schemas.AdditionalCostDetails{MCPCost: 0.002}, TotalCost: 0.002}
+	s.toolCost = s.toolCost.Add(cost)
+
+	turn2 := feed(s, "turn-2", chatDelta{text: "Sunny."}, chatDelta{finish: "stop", usage: usage(20)})
+	for _, e := range append(turn1, turn2[:len(turn2)-1]...) {
+		assert.Nil(t, e.resp.ExtraFields.InjectedToolCost, "only the terminal chunk carries the cost")
+	}
+	last := turn2[len(turn2)-1]
+	require.True(t, last.terminal)
+	assert.Equal(t, cost, last.resp.ExtraFields.InjectedToolCost)
+}
+
 func TestInjectedChatStream_ClientCallBeforeInjectedCallIsDropped(t *testing.T) {
 	s := newInjectedChatStream(testInjectedSet(t))
 	emits := feed(s, "t",
@@ -625,6 +647,40 @@ func TestInjectedResponsesStream_FailureEventCarriesEarlierUsage(t *testing.T) {
 	require.Len(t, emits, 1)
 	require.NotNil(t, emits[0].event.Response.Usage)
 	assert.Equal(t, 13, emits[0].event.Response.Usage.InputTokens, "the failure bills the finished turn too")
+}
+
+// The Responses stream puts the injected calls' cost on its terminal event: response.completed
+// when the last turn finishes, or the failure event that ends the stream instead.
+func TestInjectedResponsesStream_TerminalEventCarriesInjectedToolCost(t *testing.T) {
+	cost := &schemas.BifrostCost{AdditionalCost: 0.002, AdditionalCostDetails: &schemas.AdditionalCostDetails{MCPCost: 0.002}, TotalCost: 0.002}
+	for _, failure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure %v", failure), func(t *testing.T) {
+			s := newInjectedResponsesStream(testInjectedSet(t))
+			t1 := &responsesEvents{respID: "resp_1"}
+			turn1 := feedResponses(s, t1.created(),
+				t1.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, responsesFunctionCall("c1", "web_search")),
+				t1.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, responsesFunctionCall("c1", "web_search")),
+				t1.completed(10),
+			)
+			for _, e := range turn1 {
+				assert.Nil(t, e.event.ExtraFields.InjectedToolCost)
+			}
+			s.endTurn()
+			s.toolCost = s.toolCost.Add(cost)
+
+			t2 := &responsesEvents{respID: "resp_2"}
+			end := t2.completed(20)
+			if failure {
+				end = t2.ev(schemas.ResponsesStreamResponseTypeFailed)
+				end.Response = &schemas.BifrostResponsesResponse{ID: schemas.Ptr("resp_2")}
+			}
+			emits := feedResponses(s, end)
+			require.NotEmpty(t, emits)
+			last := emits[len(emits)-1]
+			require.True(t, last.terminal)
+			assert.Equal(t, cost, last.event.ExtraFields.InjectedToolCost)
+		})
+	}
 }
 
 // A streaming Responses request that defers tools on gpt-4o (no native tool search)

@@ -437,7 +437,8 @@ func remapResponsesToolChoice(choice *schemas.ResponsesToolChoice, replaced map[
 // injected tools or maxDepth turns have run.
 //
 // The client sees one response: the final turn's, with every earlier turn's text in
-// front of it and usage summed across turns. A turn that mixes injected and client
+// front of it, usage summed across turns, and the injected calls' cost in
+// InjectedToolCost for send-back cost to add. A turn that mixes injected and client
 // calls drops the client calls before re-asking, since providers require every call in
 // an assistant turn to be answered and only the client can answer its own. The model
 // re-issues them in a later turn, which comes back to the client untouched.
@@ -445,15 +446,16 @@ func runInjectedChatLoop(
 	original *schemas.BifrostChatRequest,
 	set *injectedToolSet,
 	dispatch func(*schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError),
-	exec func(schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage,
+	exec func(schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost),
 ) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
 	turn := applyInjectedToolsChat(original, set)
 	var usage *schemas.BifrostLLMUsage
+	var toolCost *schemas.BifrostCost
 	var priorText []string
 	for depth := 1; ; depth++ {
 		resp, bifrostErr := dispatch(turn)
 		if bifrostErr != nil {
-			billEarlierTurns(bifrostErr, usage)
+			billEarlierTurns(bifrostErr, usage, toolCost)
 			return nil, bifrostErr
 		}
 		msg := firstChatMessage(resp)
@@ -473,6 +475,7 @@ func runInjectedChatLoop(
 			}
 			stripInjectedCallsFromOtherChoices(resp, set)
 			resp.Usage = schemas.MergeBifrostLLMUsage(usage, resp.Usage)
+			resp.ExtraFields.InjectedToolCost = toolCost
 			prependChatText(resp, priorText)
 			return resp, nil
 		}
@@ -490,7 +493,9 @@ func runInjectedChatLoop(
 		next.Input = make([]schemas.ChatMessage, 0, len(turn.Input)+1+len(injected))
 		next.Input = append(next.Input, turn.Input...)
 		next.Input = append(next.Input, assistant)
-		for _, result := range executeInjectedCalls(injected, exec) {
+		results, cost := executeInjectedCalls(injected, exec)
+		toolCost = toolCost.Add(cost)
+		for _, result := range results {
 			next.Input = append(next.Input, *result)
 		}
 		turn = &next
@@ -504,16 +509,17 @@ func runInjectedResponsesLoop(
 	original *schemas.BifrostResponsesRequest,
 	set *injectedToolSet,
 	dispatch func(*schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError),
-	exec func(schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage,
+	exec func(schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost),
 ) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 	original = set.responsesRequest(original)
 	turn := firstResponsesTurn(original, set)
 	var usage *schemas.BifrostLLMUsage
+	var toolCost *schemas.BifrostCost
 	var priorItems []schemas.ResponsesMessage
 	for depth := 1; ; depth++ {
 		resp, bifrostErr := dispatch(turn)
 		if bifrostErr != nil {
-			billEarlierTurns(bifrostErr, usage)
+			billEarlierTurns(bifrostErr, usage, toolCost)
 			return nil, bifrostErr
 		}
 		var injected []schemas.ChatAssistantMessageToolCall
@@ -532,11 +538,13 @@ func runInjectedResponsesLoop(
 			}
 			resp.Output = output
 			resp.Usage = schemas.MergeBifrostLLMUsage(usage, resp.Usage.ToBifrostLLMUsage()).ToResponsesResponseUsage()
+			resp.ExtraFields.InjectedToolCost = toolCost
 			return resp, nil
 		}
 		usage = schemas.MergeBifrostLLMUsage(usage, resp.Usage.ToBifrostLLMUsage())
 
-		results := executeInjectedCalls(injected, exec)
+		results, cost := executeInjectedCalls(injected, exec)
+		toolCost = toolCost.Add(cost)
 		next := *turn
 		next.Params = relaxForcedResponsesChoice(nextResponsesTools(original, turn, set, depth+1).Params)
 		next.Input = make([]schemas.ResponsesMessage, 0, len(turn.Input)+len(resp.Output)+len(injected))
@@ -668,19 +676,25 @@ func topLevelCall(item schemas.ResponsesMessage) bool {
 }
 
 // executeInjectedCalls runs the calls in parallel and returns their results in call
-// order, which is the order providers expect tool results in.
-func executeInjectedCalls(calls []schemas.ChatAssistantMessageToolCall, exec func(schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage) []*schemas.ChatMessage {
+// order, which is the order providers expect tool results in, and the sum of their
+// costs (nil when none carried one).
+func executeInjectedCalls(calls []schemas.ChatAssistantMessageToolCall, exec func(schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost)) ([]*schemas.ChatMessage, *schemas.BifrostCost) {
 	results := make([]*schemas.ChatMessage, len(calls))
+	costs := make([]*schemas.BifrostCost, len(calls))
 	var wg sync.WaitGroup
 	for i, call := range calls {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i] = exec(call)
+			results[i], costs[i] = exec(call)
 		}()
 	}
 	wg.Wait()
-	return results
+	var total *schemas.BifrostCost
+	for _, cost := range costs {
+		total = total.Add(cost)
+	}
+	return results, total
 }
 
 func isFunctionCall(item schemas.ResponsesMessage) bool {
@@ -800,14 +814,20 @@ func relaxForcedResponsesChoice(params *schemas.ResponsesParameters) *schemas.Re
 	return &cp
 }
 
-// billEarlierTurns adds the usage of turns that already finished to an error that ends
-// the request. The provider bills only the turn it was serving, but every earlier turn
-// was consumed too, and governance billing and logging read BilledUsage off the error.
-func billEarlierTurns(bifrostErr *schemas.BifrostError, earlier *schemas.BifrostLLMUsage) {
-	if bifrostErr == nil || earlier == nil {
+// billEarlierTurns adds the usage of turns that already finished, and the cost of the
+// injected calls they ran, to an error that ends the request. The provider bills only
+// the turn it was serving, but every earlier turn was consumed too, and governance
+// billing and logging read BilledUsage off the error; send-back cost adds toolCost.
+func billEarlierTurns(bifrostErr *schemas.BifrostError, earlier *schemas.BifrostLLMUsage, toolCost *schemas.BifrostCost) {
+	if bifrostErr == nil {
 		return
 	}
-	bifrostErr.ExtraFields.BilledUsage = schemas.MergeBifrostLLMUsage(earlier, bifrostErr.ExtraFields.BilledUsage)
+	if earlier != nil {
+		bifrostErr.ExtraFields.BilledUsage = schemas.MergeBifrostLLMUsage(earlier, bifrostErr.ExtraFields.BilledUsage)
+	}
+	if toolCost != nil {
+		bifrostErr.ExtraFields.InjectedToolCost = toolCost.Add(bifrostErr.ExtraFields.InjectedToolCost)
+	}
 }
 
 func chatMessageText(msg *schemas.ChatMessage) string {
@@ -939,7 +959,7 @@ func toolItemsInHistory(input []schemas.ResponsesMessage) (additionalTools, sear
 // turn goes to the same provider, model and key; plugins see only the final response.
 func (bifrost *Bifrost) runInjectedTools(provider schemas.Provider, config *schemas.ProviderConfig, req *ChannelMessage, key schemas.Key, set *injectedToolSet) (*schemas.BifrostResponse, *schemas.BifrostError) {
 	ctx := req.Context
-	exec := func(call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+	exec := func(call schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost) {
 		return bifrost.executeInjectedCall(ctx, set, call)
 	}
 	switch req.RequestType {
@@ -972,12 +992,16 @@ func (bifrost *Bifrost) runInjectedTools(provider schemas.Provider, config *sche
 // permits do not refuse a tool the operator configured. A failure goes back to the
 // model as an error result rather than failing the request: the model can answer
 // without search, and a search outage must not become an outage of the provider.
-func (bifrost *Bifrost) executeInjectedCall(ctx *schemas.BifrostContext, set *injectedToolSet, call schemas.ChatAssistantMessageToolCall) *schemas.ChatMessage {
+//
+// The cost is the send-back cost the MCP plugin gate priced the call at: nil when the
+// setting is off, the tool has no price, the call failed, or it is the gateway's own
+// tool search.
+func (bifrost *Bifrost) executeInjectedCall(ctx *schemas.BifrostContext, set *injectedToolSet, call schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostCost) {
 	// From here the attempt has side effects a retry would repeat, and its response is
 	// assembled from several turns (see BifrostContextKeyInjectedToolsExecuted).
 	ctx.SetValue(schemas.BifrostContextKeyInjectedToolsExecuted, true)
 	if set.search != nil && call.Function.Name != nil && *call.Function.Name == toolsearch.ToolName {
-		return set.search.Execute(call)
+		return set.search.Execute(call), nil
 	}
 	toolCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	toolCtx.SetValue(schemas.BifrostContextKeyMCPLogID, uuid.New().String())
@@ -985,7 +1009,7 @@ func (bifrost *Bifrost) executeInjectedCall(ctx *schemas.BifrostContext, set *in
 	mcpvouch.Set(toolCtx, schemas.MCPToolCallKindInjected, target.clientName, target.toolName)
 	result, bifrostErr := bifrost.MCPManager.ExecuteChatTool(toolCtx, &call)
 	if bifrostErr == nil && result != nil {
-		return result.ChatMessage
+		return result.ChatMessage, result.ExtraFields.Cost
 	}
 	message := "tool execution failed"
 	if bifrostErr != nil {
@@ -995,7 +1019,7 @@ func (bifrost *Bifrost) executeInjectedCall(ctx *schemas.BifrostContext, set *in
 		Role:            schemas.ChatMessageRoleTool,
 		Content:         &schemas.ChatMessageContent{ContentStr: &message},
 		ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: call.ID, IsError: new(true)},
-	}
+	}, nil
 }
 
 // mcpInjectedCall returns call renamed from the model-facing name to the prefixed MCP
