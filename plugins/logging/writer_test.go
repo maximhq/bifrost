@@ -89,12 +89,12 @@ func makeTestAgentLog(id string) *logstore.AgentLog {
 }
 
 // TestProcessBatchConnectionErrorDoesNotFanOutPerRow pins the writer's error
-// handling from issue #7843: when the whole-batch insert fails for a reason
-// that is not specific to any row (here the database is unreachable), retrying
-// each row as its own INSERT cannot succeed either. It only multiplies the
-// failed statements by the batch size, which is what let the write queue back
-// up and the heap grow. Such a batch must be retried whole a bounded number of
-// times and then counted as dropped, never fanned out row by row.
+// handling when the whole-batch insert fails for a reason that is not specific
+// to any row (here the database is unreachable): retrying each row as its own
+// INSERT cannot succeed either. It only multiplies the failed statements by
+// the batch size, which lets the write queue back up and the heap grow. Such a
+// batch is retried whole, paced by the writer's backoff, until its rows age
+// out (counted as dropped by age), never fanned out row by row.
 func TestProcessBatchConnectionErrorDoesNotFanOutPerRow(t *testing.T) {
 	connRefused := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
 	store := &failingBatchStore{
@@ -106,6 +106,8 @@ func TestProcessBatchConnectionErrorDoesNotFanOutPerRow(t *testing.T) {
 		t.Fatalf("Init() error = %v", err)
 	}
 	t.Cleanup(func() { _ = plugin.Cleanup() })
+	clock := &fakeWriterClock{now: time.Unix(1_800_000_000, 0)}
+	plugin.setWriterClock(clock)
 
 	const N = 50
 	batch := make([]*writeQueueEntry, 0, N)
@@ -120,11 +122,12 @@ func TestProcessBatchConnectionErrorDoesNotFanOutPerRow(t *testing.T) {
 			t.Fatalf("connection-level batch failure fanned out to a %d-row insert; attempts were %v", size, sizes)
 		}
 	}
-	if len(sizes) > 4 {
-		t.Fatalf("expected a bounded number of whole-batch attempts, got %d", len(sizes))
+	if len(sizes) < 2 || len(sizes) > maxPacedAttempts() {
+		t.Fatalf("expected paced whole-batch attempts until the rows aged out, got %d", len(sizes))
 	}
-	if dropped := plugin.droppedRequests.Load(); dropped != N {
-		t.Fatalf("expected %d dropped requests after retries were exhausted, got %d", N, dropped)
+	requireBackoffSteps(t, clock.pauses())
+	if dropped, aged := plugin.droppedRequests.Load(), plugin.writerCounters().DroppedByAge; dropped != N || aged != N {
+		t.Fatalf("expected %d rows dropped by age, got %d dropped, %d by age", N, dropped, aged)
 	}
 }
 
@@ -236,9 +239,10 @@ func clickHouseCodeErr(code int32, name string) error {
 
 // TestProcessBatchClickHouseTimeoutRetriesWholeBatch pins the writer's handling
 // of a ClickHouse query timeout (code 159). The timeout describes the server,
-// not any row, so the batch is retried whole exactly batchWriteAttempts times,
-// never split into single-row writes (each of which would wait on the same slow
-// server), and then dropped and counted as one drop per row.
+// not any row, so the batch is retried whole under the writer's paced
+// recovery, never split into single-row writes (each of which would wait on
+// the same slow server), until its rows age out and are counted as dropped by
+// age, one drop per row.
 func TestProcessBatchClickHouseTimeoutRetriesWholeBatch(t *testing.T) {
 	store := &failingBatchStore{
 		LogStore: newTestStore(t),
@@ -249,6 +253,8 @@ func TestProcessBatchClickHouseTimeoutRetriesWholeBatch(t *testing.T) {
 		t.Fatalf("Init() error = %v", err)
 	}
 	t.Cleanup(func() { _ = plugin.Cleanup() })
+	clock := &fakeWriterClock{now: time.Unix(1_800_000_000, 0)}
+	plugin.setWriterClock(clock)
 
 	const N = 40
 	batch := make([]*writeQueueEntry, 0, N)
@@ -269,16 +275,19 @@ func TestProcessBatchClickHouseTimeoutRetriesWholeBatch(t *testing.T) {
 	if single != 0 {
 		t.Fatalf("a ClickHouse timeout must not fall back to single-row writes; got %d single-row writes (attempts %v)", single, sizes)
 	}
-	if len(sizes) != batchWriteAttempts {
-		t.Fatalf("expected exactly %d whole-batch attempts, got %d (attempts %v)", batchWriteAttempts, len(sizes), sizes)
+	// Every attempt after the first follows one pause, and the last pause ends
+	// with the rows past their retention.
+	if len(sizes) < 2 || len(sizes) != len(clock.pauses()) {
+		t.Fatalf("expected paced whole-batch attempts, one per backoff step, got %d attempts and %d pauses", len(sizes), len(clock.pauses()))
 	}
+	requireBackoffSteps(t, clock.pauses())
 	for _, size := range sizes {
 		if size != N {
 			t.Fatalf("every attempt must carry the whole batch of %d, got attempts %v", N, sizes)
 		}
 	}
-	if dropped := plugin.droppedRequests.Load(); dropped != N {
-		t.Fatalf("expected %d dropped requests, got %d", N, dropped)
+	if dropped, aged := plugin.droppedRequests.Load(), plugin.writerCounters().DroppedByAge; dropped != N || aged != N {
+		t.Fatalf("expected %d rows dropped by age, got %d dropped, %d by age", N, dropped, aged)
 	}
 }
 
@@ -3982,12 +3991,12 @@ func (s *panickingMCPInsertStore) BatchCreateMCPToolLogsIfNotExists(context.Cont
 
 // TestRealtimeTranscriptRequeuedUntilAttemptsRunOut: a transcript correction
 // whose turn is not written yet goes back to the queue (the same entry, one
-// more attempt) and is dropped and counted once after batchWriteAttempts.
+// more attempt) and is dropped and counted once after realtimeRequeueAttempts.
 func TestRealtimeTranscriptRequeuedUntilAttemptsRunOut(t *testing.T) {
 	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: newTestStore(t), writeQueue: make(chan *writeQueueEntry, 2)}
 	update := &realtimeInputUpdate{sessionStartedAt: time.Now().Add(-time.Minute), connectionID: "rt-missing", itemID: "item-1", transcript: "hello"}
 	entry := &writeQueueEntry{realtimeInput: update}
-	for attempt := 1; attempt < batchWriteAttempts; attempt++ {
+	for attempt := 1; attempt < realtimeRequeueAttempts; attempt++ {
 		plugin.processBatch(context.Background(), []*writeQueueEntry{entry})
 		if len(plugin.writeQueue) != 1 {
 			t.Fatalf("attempt %d: expected the correction requeued, got %d entries", attempt, len(plugin.writeQueue))
@@ -5671,9 +5680,9 @@ func TestChargeReturnsToZero(t *testing.T) {
 		p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
 		p.enqueueRealtimeInputUpdate(&realtimeInputUpdate{sessionStartedAt: time.Now().Add(-time.Minute), connectionID: "zero-rt", itemID: "i", transcript: bigText(16 << 10)})
 		charged := p.writerCounters().ChargedBytes
-		for attempt := 1; attempt <= batchWriteAttempts; attempt++ {
+		for attempt := 1; attempt <= realtimeRequeueAttempts; attempt++ {
 			drainAndWrite(p)
-			if attempt < batchWriteAttempts && p.writerCounters().ChargedBytes != charged {
+			if attempt < realtimeRequeueAttempts && p.writerCounters().ChargedBytes != charged {
 				t.Fatalf("a requeue keeps the charge: attempt %d charged %d, want %d", attempt, p.writerCounters().ChargedBytes, charged)
 			}
 		}
@@ -6819,6 +6828,630 @@ func TestCallbacksKeepTheirOrderAcrossBatches(t *testing.T) {
 	}
 }
 
+// fakeWriterClock is a monotonic clock whose Sleep advances it at once and
+// records each pause; onSleep, when set, runs before the pause is applied.
+type fakeWriterClock struct {
+	mu      sync.Mutex
+	now     time.Time
+	sleeps  []time.Duration
+	onSleep func(d time.Duration)
+}
+
+// Now returns the fake time.
+func (c *fakeWriterClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+
+// Sleep records d and advances the clock by it, or returns ctx's error.
+func (c *fakeWriterClock) Sleep(ctx context.Context, d time.Duration) error {
+	if c.onSleep != nil {
+		c.onSleep(d)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.sleeps = append(c.sleeps, d)
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+	return nil
+}
+
+// advance moves the fake clock forward by d.
+func (c *fakeWriterClock) advance(d time.Duration) { c.mu.Lock(); c.now = c.now.Add(d); c.mu.Unlock() }
+
+// pauses returns the recorded pauses.
+func (c *fakeWriterClock) pauses() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.sleeps...)
+}
+
+// pacedPlugin returns a plugin on store with the fake clock installed.
+func pacedPlugin(t *testing.T, store logstore.LogStore) (*LoggerPlugin, *fakeWriterClock) {
+	t.Helper()
+	p := limitedPlugin(t, store, 256<<20, 1000)
+	clock := &fakeWriterClock{now: time.Unix(1_800_000_000, 0)}
+	p.setWriterClock(clock)
+	return p, clock
+}
+
+// midFallbackStore rejects every insert of more than one row with a row-level
+// error and refuses the one-row calls numbered failFrom to failTo with a
+// transient error. It counts calls made without a deadline.
+type midFallbackStore struct {
+	logstore.LogStore
+	mu               sync.Mutex
+	calls, noDL      int
+	failFrom, failTo int
+}
+
+// BatchCreateIfNotExists rejects batches and refuses the numbered calls.
+func (s *midFallbackStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	s.mu.Lock()
+	s.calls++
+	call := s.calls
+	if _, ok := ctx.Deadline(); !ok {
+		s.noDL++
+	}
+	s.mu.Unlock()
+	if len(entries) > 1 {
+		return errors.New("bad row")
+	}
+	if call >= s.failFrom && call <= s.failTo {
+		return fmt.Errorf("write logs: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+	}
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// TestPerRowFallbackRetriesTransientFailuresPaced: when a row-level error
+// sends a batch to the per-row fallback and the store then fails
+// transiently, every row is retried paced under the call cap, and written
+// once the store is back; a written row resets the backoff.
+func TestPerRowFallbackRetriesTransientFailuresPaced(t *testing.T) {
+	store := &midFallbackStore{LogStore: newTestStore(t), failFrom: 12, failTo: 21}
+	p, clock := pacedPlugin(t, store)
+	for i := 0; i < 100; i++ {
+		p.enqueueLogEntry(makeTestLog(fmt.Sprintf("fallback-%d", i)), nil)
+	}
+	drainAndWrite(p)
+	if got := p.droppedRequests.Load(); got != 0 {
+		t.Fatalf("dropped %d rows, want 0: the store came back well within retention", got)
+	}
+	if got := countLogs(t, store.LogStore); got != 100 {
+		t.Fatalf("wrote %d rows, want 100", got)
+	}
+	if store.noDL != 0 {
+		t.Fatalf("%d store calls ran without a deadline", store.noDL)
+	}
+	if p.pacer.step != 0 {
+		t.Fatalf("backoff step %s after the store recovered, want reset", p.pacer.step)
+	}
+	// Ten failing calls, each followed by a pause doubling from the first step.
+	pauses := clock.pauses()
+	if len(pauses) != 10 {
+		t.Fatalf("%d pauses, want one after each of the 10 transient failures: %v", len(pauses), pauses)
+	}
+	requireBackoffSteps(t, pauses)
+}
+
+// flakySearchStore fails the first fails searches with a refused connection
+// and counts searches made without a deadline.
+type flakySearchStore struct {
+	logstore.LogStore
+	fails, calls, noDL int
+}
+
+// SearchLogs fails the first searches transiently.
+func (s *flakySearchStore) SearchLogs(ctx context.Context, filters logstore.SearchFilters, pagination logstore.PaginationOptions) (*logstore.SearchResult, error) {
+	s.calls++
+	if _, ok := ctx.Deadline(); !ok {
+		s.noDL++
+	}
+	if s.calls <= s.fails {
+		return nil, fmt.Errorf("search: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+	}
+	return s.LogStore.SearchLogs(ctx, filters, pagination)
+}
+
+// TestRealtimeCorrectionGoesThroughWriterRecovery: a transcript correction
+// whose store call fails transiently is retried paced under the call cap and
+// applied once the store is back, and one whose batch is cancelled is handed
+// back to the drain instead of being dropped.
+func TestRealtimeCorrectionGoesThroughWriterRecovery(t *testing.T) {
+	store := &flakySearchStore{LogStore: newTestStore(t), fails: 2}
+	p, clock := pacedPlugin(t, store)
+	turn := realtimeTranscriptFixture(t, p, "connection-flaky", "turn-flaky", false)
+	if err := store.LogStore.BatchCreateIfNotExists(context.Background(), []*logstore.Log{turn}); err != nil {
+		t.Fatal(err)
+	}
+	p.EnqueueRealtimeTranscript("connection-flaky", time.Now().Add(-time.Hour), "first", "late words", "")
+	if left := p.processBatch(context.Background(), []*writeQueueEntry{<-p.writeQueue}); len(left) != 0 {
+		t.Fatalf("handed back %d entries", len(left))
+	}
+	got, err := store.LogStore.FindByID(context.Background(), turn.ID)
+	if err != nil || !strings.Contains(got.InputHistory, "late words") {
+		t.Fatalf("correction not applied after transient failures (err %v)", err)
+	}
+	if p.droppedRequests.Load() != 0 || store.noDL != 0 || len(clock.pauses()) != 2 {
+		t.Fatalf("dropped %d, %d searches without a deadline, %d pauses; want 0, 0 and one pause after each of the 2 failures", p.droppedRequests.Load(), store.noDL, len(clock.pauses()))
+	}
+	requireBackoffSteps(t, clock.pauses())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	p.EnqueueRealtimeTranscript("connection-flaky", time.Now().Add(-time.Hour), "second", "more words", "")
+	entry := <-p.writeQueue
+	if left := p.processBatch(ctx, []*writeQueueEntry{entry}); len(left) != 1 || left[0] != entry {
+		t.Fatalf("a cancelled batch handed back %d entries, want the correction", len(left))
+	}
+	if p.droppedRequests.Load() != 0 {
+		t.Fatal("a correction interrupted by cancellation was counted as dropped")
+	}
+}
+
+// failNTimes returns a fail function that fails the first n calls with a
+// refused connection.
+func failNTimes(n int32) func(int) error {
+	var calls atomic.Int32
+	return func(int) error {
+		if calls.Add(1) <= n {
+			return fmt.Errorf("write logs: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+		}
+		return nil
+	}
+}
+
+// requireBackoffSteps checks each pause against 250ms doubling to 30s with 20% jitter.
+func requireBackoffSteps(t *testing.T, pauses []time.Duration) {
+	t.Helper()
+	step := writeBackoffMin
+	for i, d := range pauses {
+		lo, hi := time.Duration(float64(step)*0.8), time.Duration(float64(step)*1.2)
+		if d < lo || d > hi {
+			t.Fatalf("pause %d = %s, want %s within 20%% (pauses %v)", i, d, step, pauses)
+		}
+		step = min(2*step, writeBackoffMax)
+	}
+}
+
+// maxPacedAttempts is the most store attempts paced recovery can make for a
+// row before it ages out: one, plus every pause that fits in the retention
+// when each is as short as the jitter allows.
+func maxPacedAttempts() int {
+	attempts, elapsed, step := 1, time.Duration(0), time.Duration(0)
+	for {
+		if step == 0 {
+			step = writeBackoffMin
+		} else {
+			step = min(2*step, writeBackoffMax)
+		}
+		elapsed += time.Duration(float64(step) * (1 - writeBackoffJitter))
+		if elapsed > writeRowRetention {
+			return attempts
+		}
+		attempts++
+	}
+}
+
+// TestPacedRecoveryManyTransientFailuresLoseNothing: six transient failures and
+// then a success lose no row; the pauses follow the backoff steps.
+func TestPacedRecoveryManyTransientFailuresLoseNothing(t *testing.T) {
+	store := &failingBatchStore{LogStore: newTestStore(t), fail: failNTimes(6)}
+	p, clock := pacedPlugin(t, store)
+	for i := 0; i < 10; i++ {
+		p.enqueueLogEntry(makeTestLog(fmt.Sprintf("paced-%d", i)), nil)
+	}
+	drainAndWrite(p)
+	if got := p.droppedRequests.Load(); got != 0 {
+		t.Fatalf("dropped %d rows", got)
+	}
+	if got := countLogs(t, store.LogStore); got != 10 {
+		t.Fatalf("persisted %d rows, want 10", got)
+	}
+	pauses := clock.pauses()
+	if len(pauses) != 6 {
+		t.Fatalf("expected one pause per failure, got %v", pauses)
+	}
+	requireBackoffSteps(t, pauses)
+}
+
+// TestRowOlderThanRetentionDroppedByAge: a row that waited in the queue longer
+// than 10 minutes from admission is dropped by age before any attempt, and so
+// are rows that age out while the store keeps failing; attempts stay paced.
+func TestRowOlderThanRetentionDroppedByAge(t *testing.T) {
+	t.Run("waited in the queue", func(t *testing.T) {
+		store := &failingBatchStore{LogStore: newTestStore(t), fail: func(int) error { return nil }}
+		p, clock := pacedPlugin(t, store)
+		p.enqueueLogEntry(makeTestLog("aged-in-queue"), nil)
+		clock.advance(writeRowRetention + time.Second)
+		drainAndWrite(p)
+		if len(store.sizes()) != 0 {
+			t.Fatalf("an expired row must not be sent, attempts %v", store.sizes())
+		}
+		if p.writerCounters().DroppedByAge != 1 || p.droppedRequests.Load() != 1 {
+			t.Fatalf("counters %+v, dropped %d; want one age drop", p.writerCounters(), p.droppedRequests.Load())
+		}
+	})
+	t.Run("aged during failures", func(t *testing.T) {
+		store := &failingBatchStore{LogStore: newTestStore(t), fail: failNTimes(1 << 30)}
+		p, clock := pacedPlugin(t, store)
+		for i := 0; i < 4; i++ {
+			p.enqueueLogEntry(makeTestLog(fmt.Sprintf("aged-%d", i)), nil)
+		}
+		drainAndWrite(p)
+		if p.writerCounters().DroppedByAge != 4 || p.droppedRequests.Load() != 4 {
+			t.Fatalf("counters %+v, dropped %d; want 4 age drops", p.writerCounters(), p.droppedRequests.Load())
+		}
+		var waited time.Duration
+		for _, d := range clock.pauses() {
+			waited += d
+		}
+		// The last wait can be one backoff step longer than writeBackoffMax by its jitter.
+		if waited > writeRowRetention+time.Duration(float64(writeBackoffMax)*(1+writeBackoffJitter)) || len(store.sizes()) > maxPacedAttempts() {
+			t.Fatalf("waited %s over %d attempts; recovery must stay paced and end at retention", waited, len(store.sizes()))
+		}
+		if got := p.writerCounters().ChargedBytes; got != 0 {
+			t.Fatalf("charged bytes after age drops = %d", got)
+		}
+	})
+}
+
+// deadlineRecordingStore fails its first call as if the store call cap had
+// expired, recording the deadline it was given, then writes normally.
+type deadlineRecordingStore struct {
+	logstore.LogStore
+	mu        sync.Mutex
+	deadlines []time.Time // zero for a call without a deadline
+	calledAt  []time.Time
+}
+
+// BatchCreateIfNotExists records ctx's deadline and when the call ran.
+func (s *deadlineRecordingStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	s.mu.Lock()
+	deadline, _ := ctx.Deadline()
+	s.deadlines = append(s.deadlines, deadline)
+	s.calledAt = append(s.calledAt, time.Now())
+	first := len(s.deadlines) == 1
+	s.mu.Unlock()
+	if first {
+		return context.DeadlineExceeded
+	}
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// TestStoreCallCapLeavesRowsOutstanding: each store call runs under a 60 s cap;
+// when the cap expires the attempt counts as failed and its rows stay
+// outstanding for the next attempt.
+func TestStoreCallCapLeavesRowsOutstanding(t *testing.T) {
+	store := &deadlineRecordingStore{LogStore: newTestStore(t)}
+	p, _ := pacedPlugin(t, store)
+	p.enqueueLogEntry(makeTestLog("capped"), nil)
+	started := time.Now()
+	drainAndWrite(p)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.deadlines) != 2 {
+		t.Fatalf("expected a failed and a successful attempt, got %d", len(store.deadlines))
+	}
+	// Each deadline is set between the start of the write and the call, so it
+	// lies within the cap of both, however the test is scheduled.
+	for i, deadline := range store.deadlines {
+		if deadline.Before(started.Add(writeStoreCallLimit)) || deadline.After(store.calledAt[i].Add(writeStoreCallLimit)) {
+			t.Fatalf("attempt %d: deadline %s, want the 60 s cap from a time between %s and %s", i+1, deadline.Format(time.StampMilli), started.Format(time.StampMilli), store.calledAt[i].Format(time.StampMilli))
+		}
+	}
+	// The second attempt gets a deadline of its own, set after the first call.
+	if !store.deadlines[1].After(store.calledAt[0].Add(writeStoreCallLimit)) {
+		t.Fatalf("the second attempt's deadline %s was set before the first call ran", store.deadlines[1].Format(time.StampMilli))
+	}
+	if got := p.droppedRequests.Load(); got != 0 {
+		t.Fatalf("an expired store call must not drop its rows, dropped %d", got)
+	}
+}
+
+// TestBackoffPersistsAcrossBatches: while the store keeps failing, the next
+// batch's first write waits for the next allowed time the previous batch set,
+// instead of starting a fresh retry cycle, so attempts stay at one per backoff
+// step. The first batch ends (Cleanup cancels it) right after a failure, with
+// that time still ahead. The step persists too: the next batch's own failure
+// waits the second step, not the first.
+func TestBackoffPersistsAcrossBatches(t *testing.T) {
+	var clock *fakeWriterClock
+	var mu sync.Mutex
+	var calls []time.Time
+	failFirst := failNTimes(2)
+	store := &failingBatchStore{LogStore: newTestStore(t), fail: func(size int) error {
+		mu.Lock()
+		calls = append(calls, clock.Now())
+		mu.Unlock()
+		return failFirst(size)
+	}}
+	p, c := pacedPlugin(t, store)
+	clock = c
+	ctx, cancel := context.WithCancel(context.Background())
+	clock.onSleep = func(time.Duration) { cancel() }
+	p.enqueueLogEntry(makeTestLog("across-a"), nil)
+	if left := p.processBatch(ctx, []*writeQueueEntry{<-p.writeQueue}); len(left) != 1 {
+		t.Fatalf("handed back %d entries, want the failed row", len(left))
+	}
+	next := p.pacer.nextAllowed
+	if !next.After(clock.Now()) {
+		t.Fatalf("next allowed %s is not after now %s", next, clock.Now())
+	}
+	clock.onSleep = nil
+	p.enqueueLogEntry(makeTestLog("across-b"), nil)
+	if left := p.processBatch(context.Background(), []*writeQueueEntry{<-p.writeQueue}); len(left) != 0 {
+		t.Fatalf("handed back %d entries", len(left))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 3 {
+		t.Fatalf("store calls at %v, want one in the first batch and two in the next", calls)
+	}
+	if calls[1].Before(next) {
+		t.Fatalf("the next batch's first store call ran at %s, before the next allowed time %s", calls[1], next)
+	}
+	if gap := calls[2].Sub(calls[1]); float64(gap) < float64(2*writeBackoffMin)*(1-writeBackoffJitter) {
+		t.Fatalf("the next batch retried after %s, want the second backoff step (about %s)", gap, 2*writeBackoffMin)
+	}
+}
+
+// TestParentCancellationHandsRowsToTheDrain: when Cleanup cancels the writer
+// while it waits to retry, the rows not written yet are handed back for the
+// drain; rows already written are not.
+func TestParentCancellationHandsRowsToTheDrain(t *testing.T) {
+	store := &failingBatchStore{LogStore: newTestStore(t), fail: func(int) error { return nil }, agentFail: failNTimes(1 << 30)}
+	p, clock := pacedPlugin(t, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	clock.onSleep = func(time.Duration) { cancel() }
+	p.enqueueLogEntry(makeTestLog("cancel-llm"), nil)
+	p.enqueueAgentLogEntry(makeTestAgentLog("cancel-agent"))
+	var batch []*writeQueueEntry
+	for len(p.writeQueue) > 0 {
+		batch = append(batch, <-p.writeQueue)
+	}
+	unwritten := p.processBatch(ctx, batch)
+	if len(unwritten) != 1 || unwritten[0].agentLog == nil {
+		t.Fatalf("expected only the agent row handed back, got %d entries", len(unwritten))
+	}
+	if _, err := store.LogStore.FindByID(context.Background(), "cancel-llm"); err != nil {
+		t.Fatalf("the LLM row written before the cancellation is not stored: %v", err)
+	}
+	if got := p.droppedRequests.Load(); got != 0 {
+		t.Fatalf("rows handed to the drain are not dropped, dropped %d", got)
+	}
+}
+
+// relayFlakyStore confirms relay update "a" and refuses every other update
+// once with a transient error before confirming it.
+type relayFlakyStore struct {
+	logstore.LogStore
+	refused map[string]bool
+}
+
+// UpdateRelayLog confirms a, refuses the others once.
+func (s *relayFlakyStore) UpdateRelayLog(ctx context.Context, id string, u map[string]any) error {
+	if id == "a" || s.refused[id] {
+		return nil
+	}
+	s.refused[id] = true
+	return fmt.Errorf("update: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+}
+
+// TestRelayUpdateConfirmedResetsTheBackoff: a relay update a store call
+// confirms resets the writer backoff, like any confirmed write, so the
+// transient failure of the next update in the same chunk waits the first step
+// again, not the step the failures before it reached.
+func TestRelayUpdateConfirmedResetsTheBackoff(t *testing.T) {
+	store := &relayFlakyStore{LogStore: newTestStore(t), refused: map[string]bool{}}
+	p, clock := pacedPlugin(t, store)
+	p.pacer.step = writeBackoffMax // the store was failing before
+	for _, id := range []string{"a", "b"} {
+		p.enqueueEndpointLogUpdate(&relayLogUpdate{id: id, updates: map[string]any{"status": "success"}})
+	}
+	p.safeProcessBatch(context.Background(), p.takeQueued(nil))
+	pauses := clock.pauses()
+	if len(pauses) == 0 {
+		t.Fatal("b's retry did not wait for the backoff")
+	}
+	if last := pauses[len(pauses)-1]; last > time.Duration(float64(writeBackoffMin)*(1+writeBackoffJitter)) {
+		t.Fatalf("b's retry waited %s, want the first step (%s) after a's confirmed write", last, writeBackoffMin)
+	}
+	if got := p.droppedRequests.Load(); got != 0 {
+		t.Fatalf("dropped %d", got)
+	}
+}
+
+// migrationRecordingStore fails its first insert transiently, holds the
+// migration lock until a gate probe has seen it held, and records whether the
+// lock was held at each insert.
+type migrationRecordingStore struct {
+	logstore.LogStore
+	migrating  atomic.Bool
+	probedHeld atomic.Int32 // gate probes that saw the lock held
+	mu         sync.Mutex
+	heldAt     []bool
+}
+
+// MigrationInProgress reports the simulated migration lock and counts the
+// probes that see it held.
+func (s *migrationRecordingStore) MigrationInProgress(context.Context) bool {
+	held := s.migrating.Load()
+	if held {
+		s.probedHeld.Add(1)
+	}
+	return held
+}
+
+// BatchCreateIfNotExists records the lock state; the first call fails and
+// takes the lock, which it releases once a probe has seen it held (or after
+// 10s, so a writer that never probes fails the test instead of hanging).
+func (s *migrationRecordingStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	s.mu.Lock()
+	s.heldAt = append(s.heldAt, s.migrating.Load())
+	first := len(s.heldAt) == 1
+	s.mu.Unlock()
+	if first {
+		s.migrating.Store(true)
+		go func() {
+			for deadline := time.Now().Add(10 * time.Second); s.probedHeld.Load() == 0 && time.Now().Before(deadline); {
+				time.Sleep(time.Millisecond)
+			}
+			s.migrating.Store(false)
+		}()
+		return fmt.Errorf("write logs: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})
+	}
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// TestPacedRecoveryWaitsForTheMigrationGate: a retry does not write while
+// another node holds the migration lock; it resumes once the lock clears.
+func TestPacedRecoveryWaitsForTheMigrationGate(t *testing.T) {
+	shrinkMaintenanceTimers(t, 10*time.Millisecond, time.Minute)
+	store := &migrationRecordingStore{LogStore: newTestStore(t)}
+	p, _ := pacedPlugin(t, store)
+	p.enqueueLogEntry(makeTestLog("gated-retry"), nil)
+	drainAndWrite(p)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.heldAt) != 2 || store.heldAt[0] {
+		t.Fatalf("writes with the lock held %v, want a failed first attempt and one retry after the lock cleared", store.heldAt)
+	}
+	if store.probedHeld.Load() == 0 {
+		t.Fatal("the retry never probed the gate while the lock was held")
+	}
+	for i, held := range store.heldAt[1:] {
+		if held {
+			t.Fatalf("retry %d wrote while the migration lock was held", i+1)
+		}
+	}
+	if got := p.droppedRequests.Load(); got != 0 {
+		t.Fatalf("dropped %d", got)
+	}
+}
+
+// gateStore reports a simulated migration lock and records, for each insert,
+// whether the lock was held.
+type gateStore struct {
+	logstore.LogStore
+	migrating atomic.Bool
+	mu        sync.Mutex
+	heldAt    []bool
+}
+
+// MigrationInProgress reports the simulated lock.
+func (s *gateStore) MigrationInProgress(context.Context) bool { return s.migrating.Load() }
+
+// BatchCreateIfNotExists records the lock state and writes the rows.
+func (s *gateStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	s.mu.Lock()
+	s.heldAt = append(s.heldAt, s.migrating.Load())
+	s.mu.Unlock()
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// TestPacedWriteRechecksAfterEveryWait: a batch that waits for the backoff
+// before its first attempt checks the migration gate, cancellation and its
+// rows' age when the wait ends, never against the time it expects to write,
+// and the drain checks age before it writes too.
+func TestPacedWriteRechecksAfterEveryWait(t *testing.T) {
+	t.Run("migration starting during the wait", func(t *testing.T) {
+		shrinkMaintenanceTimers(t, 10*time.Millisecond, time.Minute)
+		store := &gateStore{LogStore: newTestStore(t)}
+		p, clock := pacedPlugin(t, store)
+		p.pacer.failed(clock.Now())
+		clock.onSleep = func(time.Duration) {
+			store.migrating.Store(true)
+			go func() { time.Sleep(100 * time.Millisecond); store.migrating.Store(false) }()
+		}
+		p.enqueueLogEntry(makeTestLog("gated-first"), nil)
+		drainAndWrite(p)
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if len(store.heldAt) != 1 || store.heldAt[0] {
+			t.Fatalf("writes while locked %v, want one write after the lock cleared", store.heldAt)
+		}
+	})
+	t.Run("cancelled while waiting past retention", func(t *testing.T) {
+		store := &failingBatchStore{LogStore: newTestStore(t), fail: func(int) error { return nil }}
+		p, clock := pacedPlugin(t, store)
+		p.pacer.step, p.pacer.nextAllowed = writeBackoffMax, clock.Now().Add(writeRowRetention+time.Minute)
+		ctx, cancel := context.WithCancel(context.Background())
+		clock.onSleep = func(time.Duration) { cancel() }
+		p.enqueueLogEntry(makeTestLog("still-live"), nil)
+		entry := <-p.writeQueue
+		if left := p.processBatch(ctx, []*writeQueueEntry{entry}); len(left) != 1 {
+			t.Fatalf("handed back %d entries, want the live row for the drain", len(left))
+		}
+		if got := p.droppedRequests.Load(); got != 0 {
+			t.Fatalf("dropped %d: a row still within retention was dropped against a future time", got)
+		}
+	})
+	t.Run("drain", func(t *testing.T) {
+		store := &failingBatchStore{LogStore: newTestStore(t), fail: func(int) error { return nil }}
+		p, clock := pacedPlugin(t, store)
+		p.enqueueLogEntry(makeTestLog("aged-at-drain"), nil)
+		clock.advance(writeRowRetention + time.Second)
+		p.draining.Store(true)
+		drainAndWrite(p)
+		if len(store.sizes()) != 0 || p.writerCounters().DroppedByAge != 1 {
+			t.Fatalf("attempts %v, counters %+v; the drain must not send an expired row", store.sizes(), p.writerCounters())
+		}
+	})
+}
+
+// TestPacerResetsAfterABatchIsWritten: once a batch is written after transient
+// failures, the next failure starts again from the smallest step.
+func TestPacerResetsAfterABatchIsWritten(t *testing.T) {
+	store := &failingBatchStore{LogStore: newTestStore(t), fail: failNTimes(3)}
+	p, _ := pacedPlugin(t, store)
+	p.enqueueLogEntry(makeTestLog("reset-a"), nil)
+	drainAndWrite(p)
+	if p.pacer.step != 0 || !p.pacer.nextAllowed.IsZero() {
+		t.Fatalf("pacer %+v after a written batch, want reset", p.pacer)
+	}
+}
+
+// TestBackoffStepsAreJittered: the pauses of many failures at the same step
+// differ from one another, so writers that failed together do not retry
+// together.
+func TestBackoffStepsAreJittered(t *testing.T) {
+	var w writePacer
+	now := time.Unix(1_800_000_000, 0)
+	pauses := map[time.Duration]bool{}
+	for i := 0; i < 50; i++ {
+		w.succeeded()
+		w.failed(now)
+		pauses[w.nextAllowed.Sub(now)] = true
+	}
+	if len(pauses) < 2 {
+		t.Fatalf("every pause was %v: no jitter", pauses)
+	}
+}
+
+// TestRowAgingDuringTheMigrationWaitIsNotSent: a row that passes its retention
+// while the writer waits for another node's migration lock is dropped by age,
+// not sent.
+func TestRowAgingDuringTheMigrationWaitIsNotSent(t *testing.T) {
+	shrinkMaintenanceTimers(t, 10*time.Millisecond, time.Minute)
+	store := &gateStore{LogStore: newTestStore(t)}
+	p, clock := pacedPlugin(t, store)
+	p.pacer.failed(clock.Now())
+	clock.onSleep = func(time.Duration) {
+		store.migrating.Store(true)
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			clock.advance(writeRowRetention + time.Minute)
+			store.migrating.Store(false)
+		}()
+	}
+	p.enqueueLogEntry(makeTestLog("aged-in-migration"), nil)
+	drainAndWrite(p)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.heldAt) != 0 || p.writerCounters().DroppedByAge != 1 {
+		t.Fatalf("writes %v, counters %+v; want no write and one age drop", store.heldAt, p.writerCounters())
+	}
+}
+
 // nestedObjectSchema returns a JSON schema whose properties nest levels object
 // levels deep; with anyOf, the innermost object is one branch of an anyOf.
 func nestedObjectSchema(levels int, anyOf bool) string {
@@ -7111,4 +7744,319 @@ func TestRelayUpdatePrefixNotReplayed(t *testing.T) {
 	if !reflect.DeepEqual(store.calls, want) {
 		t.Fatalf("UpdateRelayLog calls %v, want %v (a written prefix is not replayed)", store.calls, want)
 	}
+}
+
+// TestProcessBatchClickHouseOverloadRetriedWhole: ClickHouse 252 (too many
+// parts) and 241 (memory limit exceeded) describe the server, not a row, so a
+// batch that hits one is retried whole and lands, never fanned out per row.
+func TestProcessBatchClickHouseOverloadRetriedWhole(t *testing.T) {
+	for _, c := range []struct {
+		code int32
+		name string
+	}{{252, "TOO_MANY_PARTS"}, {241, "MEMORY_LIMIT_EXCEEDED"}} {
+		t.Run(c.name, func(t *testing.T) {
+			var calls atomic.Int32
+			store := &failingBatchStore{
+				LogStore: newTestStore(t),
+				fail: func(int) error {
+					if calls.Add(1) == 1 {
+						return clickHouseCodeErr(c.code, c.name)
+					}
+					return nil
+				},
+			}
+			plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 1)}
+			const N = 10
+			batch := make([]*writeQueueEntry, 0, N)
+			for i := 0; i < N; i++ {
+				batch = append(batch, &writeQueueEntry{log: makeTestLog(fmt.Sprintf("ch-%d-%d", c.code, i))})
+			}
+			plugin.processBatch(context.Background(), batch)
+			if sizes := store.sizes(); !reflect.DeepEqual(sizes, []int{N, N}) {
+				t.Fatalf("expected one failed and one successful whole-batch attempt, got attempts %v", sizes)
+			}
+			if got := plugin.droppedRequests.Load(); got != 0 {
+				t.Fatalf("expected no drop, got %d", got)
+			}
+		})
+	}
+}
+
+// TestProcessBatchTransientFailuresBeyondThreeAttemptsLoseNothing: a store that
+// fails transiently four times and then recovers loses no row; recovery is
+// paced and bounded by the rows' age, not by an attempt count.
+func TestProcessBatchTransientFailuresBeyondThreeAttemptsLoseNothing(t *testing.T) {
+	connRefused := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	var calls atomic.Int32
+	store := &failingBatchStore{
+		LogStore: newTestStore(t),
+		fail: func(int) error {
+			if calls.Add(1) <= 4 {
+				return fmt.Errorf("write logs: %w", connRefused)
+			}
+			return nil
+		},
+	}
+	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 1)}
+	const N = 20
+	batch := make([]*writeQueueEntry, 0, N)
+	for i := 0; i < N; i++ {
+		batch = append(batch, &writeQueueEntry{log: makeTestLog(fmt.Sprintf("recover-%d", i))})
+	}
+	if unwritten := plugin.processBatch(context.Background(), batch); len(unwritten) != 0 {
+		t.Fatalf("expected every row written, %d handed back", len(unwritten))
+	}
+	if got := plugin.droppedRequests.Load(); got != 0 {
+		t.Fatalf("a store that recovers after 4 transient failures must lose nothing, dropped %d", got)
+	}
+	if got := countLogs(t, store.LogStore); got != N {
+		t.Fatalf("expected %d rows persisted, got %d", N, got)
+	}
+}
+
+// outageStore refuses every insert with a transient error while its outage
+// flag is set, then writes through and counts how often each row was written.
+type outageStore struct {
+	logstore.LogStore
+	outage  atomic.Bool
+	mu      sync.Mutex
+	written map[string]int
+	refused atomic.Int64
+}
+
+// down reports whether the store is still in its outage.
+func (s *outageStore) down() bool { return s.outage.Load() }
+
+// writes returns how many row writes the store has recorded.
+func (s *outageStore) writes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, c := range s.written {
+		n += c
+	}
+	return n
+}
+
+// record counts one write of each row ID.
+func (s *outageStore) record(ids []string) {
+	s.mu.Lock()
+	for _, id := range ids {
+		s.written[id]++
+	}
+	s.mu.Unlock()
+}
+
+// BatchCreateIfNotExists refuses LLM rows during the outage and records them after it.
+func (s *outageStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	if s.down() {
+		s.refused.Add(1)
+		return sqlite3.Error{Code: sqlite3.ErrBusy}
+	}
+	if err := s.LogStore.BatchCreateIfNotExists(ctx, entries); err != nil {
+		return err
+	}
+	ids := make([]string, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, e.ID)
+	}
+	s.record(ids)
+	return nil
+}
+
+// BatchCreateMCPToolLogsIfNotExists refuses MCP rows during the outage and records them after it.
+func (s *outageStore) BatchCreateMCPToolLogsIfNotExists(ctx context.Context, entries []*logstore.MCPToolLog) error {
+	if s.down() {
+		s.refused.Add(1)
+		return sqlite3.Error{Code: sqlite3.ErrBusy}
+	}
+	if err := s.LogStore.BatchCreateMCPToolLogsIfNotExists(ctx, entries); err != nil {
+		return err
+	}
+	ids := make([]string, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, e.ID)
+	}
+	s.record(ids)
+	return nil
+}
+
+// TestWriterStaysWithinItsLimitThroughAStoreOutage runs many producers against
+// a small byte limit while the store is down and then recovers. The charged
+// bytes never pass the limit, the live heap stays within about twice the
+// limit, every row is either written once or counted dropped once, callbacks
+// run once per written row unless shed, and the charge returns to zero.
+func TestWriterStaysWithinItsLimitThroughAStoreOutage(t *testing.T) {
+	const (
+		limit     = 8 << 20
+		payload   = 16 << 10
+		producers = 8
+		sending   = 3 * time.Second
+	)
+	store := &outageStore{LogStore: newTestStore(t), written: map[string]int{}}
+	store.outage.Store(true)
+	cfg := &logstore.WriterConfig{MaxBatchSize: 200, BatchInterval: "20ms", WriteQueueCapacity: 100000, WriteQueueMaxBytes: limit}
+	plugin, err := Init(context.Background(), &Config{Writer: cfg}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	// Teardown is registered before any worker starts, so a failed assertion
+	// still stops the writer and the sampler; the normal path runs the same.
+	var cleanupErr error
+	cleanup := sync.OnceFunc(func() { cleanupErr = plugin.Cleanup() })
+	t.Cleanup(cleanup)
+
+	runtime.GC()
+	var base runtime.MemStats
+	runtime.ReadMemStats(&base)
+	var maxCharged, maxHeap atomic.Int64
+	stopSampling := make(chan struct{})
+	sampled := make(chan struct{})
+	stopSampler := sync.OnceFunc(func() { close(stopSampling); <-sampled })
+	t.Cleanup(stopSampler)
+	go func() {
+		defer close(sampled)
+		tick := time.NewTicker(2 * time.Millisecond)
+		defer tick.Stop()
+		lastHeap := time.Time{}
+		for {
+			select {
+			case <-stopSampling:
+				return
+			case <-tick.C:
+			}
+			if c := plugin.writerCounters().ChargedBytes; c > maxCharged.Load() {
+				maxCharged.Store(c)
+			}
+			if time.Since(lastHeap) >= 100*time.Millisecond {
+				lastHeap = time.Now()
+				runtime.GC()
+				var m runtime.MemStats
+				runtime.ReadMemStats(&m)
+				if live := int64(m.HeapAlloc) - int64(base.HeapAlloc); live > maxHeap.Load() {
+					maxHeap.Store(live)
+				}
+			}
+		}
+	}()
+
+	// The store stays down until the writer has refused a write to it and the
+	// limit has refused a row, then recovers; a separate bound fails the test
+	// if that state is never reached.
+	// Producers keep sending until the store recovers, then for sending more:
+	// a slow run cannot stop them before the limit fills.
+	released := make(chan struct{})
+	var backpressure atomic.Bool
+	var writtenAtRelease, sendUntil atomic.Int64
+	go func() {
+		defer close(released)
+		defer func() {
+			writtenAtRelease.Store(int64(store.writes()))
+			store.outage.Store(false)
+			sendUntil.Store(time.Now().Add(sending).UnixNano())
+		}()
+		bound := time.Now().Add(10 * time.Second)
+		for time.Now().Before(bound) {
+			if store.refused.Load() > 0 && plugin.writerCounters().RefusedCapacity > 0 {
+				backpressure.Store(true)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	var sent atomic.Int64
+	var callbacks sync.Map
+	var wg sync.WaitGroup
+	for g := 0; g < producers; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				if until := sendUntil.Load(); until != 0 && time.Now().UnixNano() > until {
+					return
+				}
+				if i%4 == 3 {
+					id := fmt.Sprintf("soak-mcp-%d-%d", g, i)
+					plugin.enqueueMCPToolLogEntry(&logstore.MCPToolLog{ID: id, RequestID: id, ToolName: "soak", Status: "success", Timestamp: time.Now(), CreatedAt: time.Now(), Result: strings.Repeat("r", payload)}, nil)
+				} else {
+					id := fmt.Sprintf("soak-llm-%d-%d", g, i)
+					row := makeTestLog(id)
+					row.InputHistory = strings.Repeat("i", payload)
+					plugin.enqueueLogEntry(row, func(entry *logstore.Log) {
+						n, _ := callbacks.LoadOrStore(entry.ID, new(atomic.Int64))
+						n.(*atomic.Int64).Add(1)
+					})
+				}
+				sent.Add(1)
+				time.Sleep(5 * time.Millisecond)
+			}
+		}(g)
+	}
+	wg.Wait()
+	<-released
+	if !backpressure.Load() {
+		t.Fatalf("the outage never refused a store write (%d) and a row at the limit (%d capacity refusals) together", store.refused.Load(), plugin.writerCounters().RefusedCapacity)
+	}
+	// The live writer resumes once the store recovers: rows were queued when
+	// backpressure was seen, so it writes some before Cleanup's drain runs.
+	for deadline := time.Now().Add(10 * time.Second); int64(store.writes()) <= writtenAtRelease.Load(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the writer wrote nothing after the store recovered")
+		}
+	}
+	if cleanup(); cleanupErr != nil {
+		t.Fatalf("Cleanup() error = %v", cleanupErr)
+	}
+	// The callback worker may still be running the last callback it took.
+	waitFor(t, "the last callback to finish", func() bool { return plugin.callbackChargedBytes() == 0 })
+	stopSampler()
+
+	c := plugin.writerCounters()
+	if maxCharged.Load() > limit || c.ChargedBytesHighWater > limit {
+		t.Fatalf("charged bytes reached %d (high water %d), limit %d", maxCharged.Load(), c.ChargedBytesHighWater, limit)
+	}
+	if heap := maxHeap.Load(); heap > 2*limit+(2<<20) {
+		t.Fatalf("live heap grew by %d bytes, want at most about twice the limit (%d)", heap, 2*limit)
+	}
+	if store.refused.Load() == 0 || c.RefusedCapacity == 0 {
+		t.Fatalf("the outage must refuse writes (%d) and fill the limit (%d capacity refusals)", store.refused.Load(), c.RefusedCapacity)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	llmWritten := 0
+	for id, n := range store.written {
+		if n != 1 {
+			t.Fatalf("row %s written %d times", id, n)
+		}
+		if strings.HasPrefix(id, "soak-llm-") {
+			llmWritten++
+		}
+	}
+	dropped := plugin.droppedRequests.Load()
+	if int64(len(store.written))+dropped != sent.Load() {
+		t.Fatalf("written %d + dropped %d != sent %d", len(store.written), dropped, sent.Load())
+	}
+	if dropped != c.RefusedCapacity+c.RefusedOversize+c.RefusedUnsizable+c.DroppedByAge {
+		t.Fatalf("dropped %d, but refusals and age drops add up to %d", dropped, c.RefusedCapacity+c.RefusedOversize+c.RefusedUnsizable+c.DroppedByAge)
+	}
+	ran := int64(0)
+	callbacks.Range(func(key, value any) bool {
+		if _, ok := store.written[key.(string)]; !ok {
+			t.Errorf("callback ran for %s, which was not written", key)
+		}
+		if n := value.(*atomic.Int64).Load(); n != 1 {
+			t.Errorf("callback for %s ran %d times", key, n)
+		}
+		ran++
+		return true
+	})
+	if ran+c.ShedCallbacks != int64(llmWritten) {
+		t.Fatalf("callbacks ran %d and %d were shed, want one per written LLM row (%d)", ran, c.ShedCallbacks, llmWritten)
+	}
+	if c := plugin.writerCounters(); c.ChargedBytes != 0 || plugin.callbackChargedBytes() != 0 {
+		t.Fatalf("charged bytes after Cleanup = %d (callbacks %d), want 0", c.ChargedBytes, plugin.callbackChargedBytes())
+	}
+	t.Logf("sent %d, written %d, dropped %d (capacity %d), store refusals %d, callbacks %d, shed %d, max charged %d, max live heap %d, limit %d",
+		sent.Load(), len(store.written), dropped, c.RefusedCapacity, store.refused.Load(), ran, c.ShedCallbacks, maxCharged.Load(), maxHeap.Load(), limit)
 }

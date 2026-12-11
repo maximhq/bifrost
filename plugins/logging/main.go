@@ -1490,6 +1490,9 @@ type LoggerPlugin struct {
 	wakeRequested             atomic.Bool                    // A wake is waiting for the writer (see wake)
 	callbacks                 callbackQueue                  // Completion callbacks of written rows, run in order by one worker
 	callbackBytes             atomic.Int64                   // Charged bytes held by queued and running callbacks, inside the byte limit
+	clock                     writerClock                    // Time source of admission times and recovery pauses; nil is the wall clock
+	pacer                     writePacer                     // Writer-wide backoff of the paced recovery (pacedWrite)
+	draining                  atomic.Bool                    // Set by drainPending: writes keep the drain's short policy
 	admissionStats            admissionStats                 // Refusal, age and callback counters reported by writerCounters
 	deferredUsageSem          chan struct{}                  // Limits concurrent deferred usage DB updates
 	deferredUsageWatchSem     chan struct{}                  // Caps goroutines parked on a deferred-usage channel (see scheduleDeferredUsageUpdate)
@@ -3154,6 +3157,7 @@ func (p *LoggerPlugin) Cleanup() error {
 // nothing is left or the deadline passes. Runs synchronously under a wall-clock deadline;
 // remaining entries past the deadline are counted as dropped.
 func (p *LoggerPlugin) drainPending() {
+	p.draining.Store(true)
 	deadline := time.Now().Add(cleanupDrainTimeout)
 	batch := p.recoveredBatch
 	p.recoveredBatch = nil
