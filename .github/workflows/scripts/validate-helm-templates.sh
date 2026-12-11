@@ -1786,6 +1786,204 @@ check_docs "licenseCheck: binding follows a custom serviceAccount.name" \
 assert subjects == [{"kind": "ServiceAccount", "name": "gateway-sa", "namespace": "bf-ns"}], "subjects: %r" % subjects' \
   --namespace bf-ns --set serviceAccount.name=gateway-sa
 
+# check_httproute renders the chart and runs a Python assertion against the single
+# HTTPRoute document (bound to `route`).
+check_httproute() {
+  local test_name=$1
+  local assertion=$2
+  shift 2
+  # stderr kept apart so a helm warning never ends up in the parsed YAML
+  if ! helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 "$@" \
+    > /tmp/helm-template-output.yaml 2> /tmp/helm-template-stderr; then
+    report_result "$test_name" 1
+    echo -e "${YELLOW}  Error output:${NC}"
+    head -10 /tmp/helm-template-stderr | sed 's/^/    /'
+    return
+  fi
+  local reason
+  reason=$(ASSERTION="$assertion" python3 -c '
+import os, yaml
+docs = [d for d in yaml.safe_load_all(open("/tmp/helm-template-output.yaml")) if d]
+routes = [d for d in docs if d.get("kind") == "HTTPRoute"]
+if len(routes) != 1:
+    print("expected exactly one HTTPRoute, got %d" % len(routes))
+else:
+    route = routes[0]
+    try:
+        exec(os.environ["ASSERTION"])
+    except AssertionError as e:
+        print(str(e) or "assertion failed")
+    except Exception as e:
+        print("%s: %s" % (type(e).__name__, e))
+' 2>&1 || true)
+  if [ -z "$reason" ]; then
+    report_result "$test_name" 0
+  else
+    report_result "$test_name" 1
+    echo -e "${YELLOW}  $reason${NC}"
+  fi
+}
+
+test_name="httpRoute: omitted by default"
+if helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 \
+  > /tmp/helm-template-output.yaml 2>&1; then
+  if grep -q '^kind: HTTPRoute' /tmp/helm-template-output.yaml; then
+    report_result "$test_name" 1
+    echo -e "${YELLOW}  HTTPRoute rendered without being enabled${NC}"
+  else
+    report_result "$test_name" 0
+  fi
+else
+  report_result "$test_name" 1
+  head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+fi
+
+check_httproute "httpRoute: no rules routes every path to the service" \
+  'spec = route["spec"]
+assert spec["parentRefs"] == [{"name": "gw", "namespace": "gateway-system", "sectionName": "https"}], spec["parentRefs"]
+assert spec["hostnames"] == ["bifrost.example.com"], spec["hostnames"]
+assert spec["rules"] == [{"matches": [{"path": {"type": "PathPrefix", "value": "/"}}], "backendRefs": [{"name": "bifrost", "port": 8080}]}], spec["rules"]' \
+  --set httpRoute.enabled=true \
+  --set 'httpRoute.parentRefs[0].name=gw' --set 'httpRoute.parentRefs[0].namespace=gateway-system' \
+  --set 'httpRoute.parentRefs[0].sectionName=https' --set 'httpRoute.hostnames[0]=bifrost.example.com'
+
+cat > "$VALUES_DIR/httproute-rules.yaml" << 'VALS'
+httpRoute:
+  enabled: true
+  labels:
+    team: platform
+  annotations:
+    example.com/owner: platform
+  parentRefs:
+    - name: gw
+  hostnames:
+    - bifrost.example.com
+  rules:
+    - matches:
+        - path: {type: Exact, value: /}
+        - path: {type: PathPrefix, value: /workspace}
+      timeouts:
+        request: "0s"
+    - matches:
+        - path: {type: PathPrefix, value: /api}
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - {name: X-Route, value: api}
+VALS
+
+check_httproute "httpRoute: rules keep matches, filters and timeouts, all sent to the service" \
+  'meta = route["metadata"]
+assert meta["labels"]["team"] == "platform" and meta["labels"]["app.kubernetes.io/name"] == "bifrost", meta["labels"]
+assert meta["annotations"] == {"example.com/owner": "platform"}, meta.get("annotations")
+rules = route["spec"]["rules"]
+assert len(rules) == 2, rules
+assert [m["path"] for m in rules[0]["matches"]] == [{"type": "Exact", "value": "/"}, {"type": "PathPrefix", "value": "/workspace"}], rules[0]
+assert rules[0]["timeouts"] == {"request": "0s"} and "filters" not in rules[0], rules[0]
+assert rules[1]["filters"][0]["type"] == "RequestHeaderModifier" and "timeouts" not in rules[1], rules[1]
+assert all(r["backendRefs"] == [{"name": "bifrost", "port": 8080}] for r in rules), rules' \
+  -f "$VALUES_DIR/httproute-rules.yaml"
+
+cat > "$VALUES_DIR/httproute-redirect.yaml" << 'VALS'
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: gw
+      sectionName: http
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+VALS
+
+check_httproute "httpRoute: a RequestRedirect rule has no backendRefs" \
+  'rule = route["spec"]["rules"][0]
+assert rule["filters"][0]["type"] == "RequestRedirect", rule
+assert "backendRefs" not in rule, rule' \
+  -f "$VALUES_DIR/httproute-redirect.yaml"
+
+expect_render_failure "httpRoute: parentRefs need a name" "at '/httpRoute/parentRefs/0': missing property 'name'" \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].namespace=gateway-system'
+
+expect_render_failure "httpRoute: enabled needs a parentRef" "at '/httpRoute': missing property 'parentRefs'" \
+  --set httpRoute.enabled=true --set 'httpRoute.hostnames[0]=bifrost.example.com'
+
+expect_render_failure "httpRoute: enabled refuses an empty parentRefs list" "at '/httpRoute/parentRefs': minItems: got 0, want 1" \
+  --set httpRoute.enabled=true --set-json 'httpRoute.parentRefs=[]'
+
+expect_render_failure "httpRoute: unsupported rule keys are refused, not dropped" "additional properties 'backendRefs' not allowed" \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' --set 'httpRoute.rules[0].backendRefs[0].name=other'
+
+check_httproute "httpRoute: user labels override chart labels without duplicates; rule name kept" \
+  'labels = route["metadata"]["labels"]
+assert labels["app.kubernetes.io/name"] == "other", labels
+raw = [d for d in open("/tmp/helm-template-output.yaml").read().split("\n---") if "kind: HTTPRoute" in d][0]
+assert raw.count("app.kubernetes.io/name:") == 1, "duplicate label key in HTTPRoute metadata"
+assert route["spec"]["rules"][0]["name"] == "api", route["spec"]["rules"]
+assert route["spec"]["rules"][0]["backendRefs"] == [{"name": "bifrost", "port": 8080}], route["spec"]["rules"]' \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' \
+  --set 'httpRoute.labels.app\.kubernetes\.io/name=other' --set 'httpRoute.rules[0].name=api'
+
+check_httproute "httpRoute: rule names that look like numbers or booleans stay strings" \
+  'names = [r["name"] for r in route["spec"]["rules"]]
+assert names == ["123", "true"], "names: %r" % names' \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' \
+  --set-string 'httpRoute.rules[0].name=123' --set-string 'httpRoute.rules[1].name=true'
+
+# check_notes renders NOTES.txt (helm template skips it, and helm install --dry-run
+# may still need a cluster) from a copy of the chart where it is wrapped in a named
+# template, and checks that each expected line is printed.
+check_notes() {
+  local test_name=$1
+  local expected=$2
+  shift 2
+  local chart notes
+  chart=$(mktemp -d)
+  cp -r ./helm-charts/bifrost/. "$chart"
+  { echo '{{- define "bifrost.notesTest" }}'; cat "$chart/templates/NOTES.txt"; echo '{{- end }}'; } \
+    > "$chart/templates/_notes_test.tpl"
+  echo 'notes: {{ include "bifrost.notesTest" . | quote }}' > "$chart/templates/zz-notes-test.yaml"
+  rm "$chart/templates/NOTES.txt"
+  if ! notes=$(helm template bifrost "$chart" --set image.tag=v1.0.0 "$@" \
+    --show-only templates/zz-notes-test.yaml 2> /tmp/helm-template-stderr \
+    | python3 -c 'import sys, yaml; print(yaml.safe_load(sys.stdin)["notes"])'); then
+    rm -rf "$chart"
+    report_result "$test_name" 1
+    head -10 /tmp/helm-template-stderr | sed 's/^/    /'
+    return
+  fi
+  rm -rf "$chart"
+  local line
+  while IFS= read -r line; do
+    if ! grep -qF -- "$line" <<< "$notes"; then
+      report_result "$test_name" 1
+      echo -e "${YELLOW}  missing from NOTES: ${line}${NC}"
+      return
+    fi
+  done <<< "$expected"
+  report_result "$test_name" 0
+}
+
+check_notes "httpRoute: NOTES list wildcard hostnames with how to reach them" \
+  'bifrost.example.com
+*.example.com  (wildcard: use a hostname it matches that resolves to the Gateway)' \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' \
+  --set 'httpRoute.hostnames[0]=bifrost.example.com' --set 'httpRoute.hostnames[1]=*.example.com'
+
+check_notes "httpRoute: NOTES point to the Gateway address without hostnames" \
+  "No hostname is set: use the Gateway's address." \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw'
+
+check_notes "httpRoute: NOTES show the HTTPRoute when every named ingress is disabled" \
+  'Bifrost is exposed by an HTTPRoute
+bifrost.example.com' \
+  --set-json 'ingress={"public":{"enabled":false,"hosts":[{"host":"public.example.com"}]}}' \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' \
+  --set 'httpRoute.hostnames[0]=bifrost.example.com'
+
 # Cleanup
 rm -f /tmp/helm-template-output.yaml
 

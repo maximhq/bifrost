@@ -10,6 +10,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ### Upcoming
 
+- Added `httpRoute` to expose Bifrost with a Gateway API `HTTPRoute` instead of an `Ingress`: `parentRefs` (required when enabled), `hostnames`, `labels`, `annotations` and `rules`, each rule taking `name`, `matches`, `filters` and `timeouts`. With no rules, one `PathPrefix /` rule is rendered. Builds on #3649.
 - Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
 
 ### 2.1.53
@@ -1331,6 +1332,36 @@ ingress:
     - secretName: bifrost-tls
       hosts:
         - bifrost.example.com
+```
+
+### Gateway API (HTTPRoute) Configuration
+
+An alternative to the Ingress, for clusters running a Gateway API implementation
+(Envoy Gateway, Istio, Cilium, Traefik, ...). TLS is terminated by the Gateway
+listener. Every rule is sent to the Bifrost service, except a rule with a
+`RequestRedirect` filter, which redirects and has no backend; with no `rules`, the
+route matches every path. Use `matches` to expose only some paths (for example the UI and
+management API, not inference or `/metrics`), and `timeouts` for streamed responses.
+`timeouts` needs the Gateway API CRDs at v1.2 or later (standard channel) and a
+controller that supports the extended HTTPRoute timeouts feature; otherwise the
+route can be refused, or streamed responses stay subject to the controller's timeout.
+
+```yaml
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: shared-gateway
+      namespace: gateway-system
+      sectionName: https
+  hostnames:
+    - bifrost.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      timeouts:
+        request: "0s"
 ```
 
 ### Auto-scaling Configuration
