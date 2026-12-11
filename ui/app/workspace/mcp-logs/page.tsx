@@ -19,6 +19,7 @@ import type { MCPToolLogEntry, MCPToolLogFilters, Pagination } from "@/lib/types
 import { dateUtils } from "@/lib/types/logs";
 import { getLiveToggleState } from "@/lib/utils/timeRange";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
+import { permittedContentSearch } from "@/lib/utils/logContentSearch";
 import { useLocation } from "@tanstack/react-router";
 import { AlertCircle } from "lucide-react";
 import { parseAsSafeString } from "@/lib/queryParamsParser";
@@ -38,6 +39,8 @@ export default function MCPLogsPage() {
 	const hasCheckedEmptyState = useRef(false);
 	const hasDeleteAccess = useRbac(RbacResource.MCPLogs, RbacOperation.Delete);
 	const hasRevealAccess = useRbac(RbacResource.Logs, RbacOperation.Reveal);
+	// The search box only searches tool arguments and results, which the server refuses without MCPLogs ViewContent.
+	const canSearchContent = useRbac(RbacResource.MCPLogs, RbacOperation.ViewContent);
 
 	const [deleteLogs] = useDeleteMCPLogsMutation();
 	// Lazy query kept only for handleLogNavigate (fetches adjacent pages on demand)
@@ -115,7 +118,7 @@ export default function MCPLogsPage() {
 			session_id: urlState.session_id,
 			agent_correlation_id: urlState.agent_correlation_id,
 			round_trip_id: urlState.round_trip_id,
-			content_search: urlState.content_search,
+			content_search: permittedContentSearch(urlState.content_search, canSearchContent),
 			...(urlState.period
 				? { period: urlState.period }
 				: {
@@ -140,6 +143,7 @@ export default function MCPLogsPage() {
 			urlState.agent_correlation_id,
 			urlState.round_trip_id,
 			urlState.content_search,
+			canSearchContent,
 			urlState.period,
 			urlState.start_time,
 			urlState.end_time,
@@ -514,6 +518,7 @@ export default function MCPLogsPage() {
 					<div className="bg-card flex min-w-0 flex-1 flex-col gap-2 overflow-hidden rounded-md border">
 						<div className="@container/mcp-logs-header p-4 pb-0">
 							<McpHeaderView
+								canSearchContent={canSearchContent}
 								filters={filters}
 								onFiltersChange={setFilters}
 								period={urlState.period}

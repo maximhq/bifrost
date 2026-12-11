@@ -885,6 +885,7 @@ export interface LogEntry {
 	raw_request?: string; // Raw provider request
 	raw_response?: string; // Raw provider response
 	content_hidden?: boolean; // true when content logging was disabled for this request, so no content is served back
+	content_withheld?: boolean; // true when the caller lacks Logs:ViewContent, so the server stripped content from this response
 	is_large_payload_request?: boolean; // true if request used large payload streaming
 	is_large_payload_response?: boolean; // true if response used large payload streaming
 	passthrough_request_body?: string; // Raw passthrough request body (UTF-8)
@@ -1542,6 +1543,7 @@ export interface MCPToolLogEntry {
 	metadata?: Record<string, unknown>;
 	plugin_logs?: string; // JSON string of plugin execution logs grouped by plugin name
 	redaction_mapping?: RedactionMapping; // Present on detail responses only when the caller has Logs:Reveal
+	content_withheld?: boolean; // true when the caller lacks MCPLogs:ViewContent, so arguments and results were stripped
 	created_at: string; // ISO string format
 	virtual_key?: VirtualKey;
 	user_agent?: string; // Raw HTTP User-Agent of the calling client

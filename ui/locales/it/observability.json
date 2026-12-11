@@ -431,6 +431,8 @@
 			"emptyResult": "Risultato vuoto",
 			"noBatchRequestOrResultDetailsWereCapturedFor": "Nessun dettaglio della richiesta batch o del risultato è stato acquisito per questa riga.",
 			"contentLoggingHasBeenDisabledForThisRequest": "La registrazione dei contenuti è stata disattivata per questa richiesta.",
+			"contentWithheldForYourRole": "Il tuo ruolo può vedere le metriche di questa richiesta, ma non i suoi messaggi né il JSON grezzo.",
+			"mcpContentWithheldForYourRole": "Il tuo ruolo può vedere le metriche di questa chiamata allo strumento, ma non i suoi argomenti né il risultato.",
 			"showAllMessages": "Mostra tutti i messaggi",
 			"clearAll": "Cancella tutto",
 			"requestBody": "Corpo della richiesta",

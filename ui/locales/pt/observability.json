@@ -431,6 +431,8 @@
 			"emptyResult": "Resultado vazio",
 			"noBatchRequestOrResultDetailsWereCapturedFor": "Nenhuma solicitação de lote ou detalhes do resultado foram capturados para esta linha.",
 			"contentLoggingHasBeenDisabledForThisRequest": "O registo de conteúdo foi desabilitado para esta solicitação.",
+			"contentWithheldForYourRole": "A sua função pode ver as métricas deste pedido, mas não as mensagens nem o JSON bruto.",
+			"mcpContentWithheldForYourRole": "A sua função pode ver as métricas desta chamada de ferramenta, mas não os argumentos nem o resultado.",
 			"showAllMessages": "Mostrar todas as mensagens",
 			"clearAll": "Limpar tudo",
 			"requestBody": "Organismo de Pedido",

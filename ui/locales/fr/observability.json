@@ -409,6 +409,8 @@
 			"emptyResult": "Résultat vide",
 			"noBatchRequestOrResultDetailsWereCapturedFor": "Aucun détail de requête par lot ou de résultat n'a été capturé pour cette ligne.",
 			"contentLoggingHasBeenDisabledForThisRequest": "La journalisation du contenu a été désactivée pour cette requête.",
+			"contentWithheldForYourRole": "Votre rôle peut voir les métriques de cette requête, mais pas ses messages ni le JSON brut.",
+			"mcpContentWithheldForYourRole": "Votre rôle peut voir les métriques de cet appel d'outil, mais pas ses arguments ni son résultat.",
 			"showAllMessages": "Afficher tous les messages",
 			"clearAll": "Tout effacer",
 			"requestBody": "Corps de la requête",
