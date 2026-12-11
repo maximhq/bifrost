@@ -360,8 +360,8 @@ func TestProbeDecision_ChecksThePinnedKeysAlias(t *testing.T) {
 	}
 	catalog.SetKeyConfigForProvider(schemas.OpenAI, keys)
 	h.config.ModelCatalog = catalog
-	if target := h.aliasTarget(schemas.OpenAI, "judge"); target != "gpt-4o" {
-		t.Fatalf("catalog alias target got %q, want the chat key's gpt-4o", target)
+	if owner, ok := catalog.ResolveAlias(schemas.OpenAI, "judge"); !ok || owner.Config.ModelID != "gpt-4o" {
+		t.Fatalf("catalog alias got %+v, want the chat key's gpt-4o", owner)
 	}
 
 	status, body := probeDecisionForTest(h, schemas.OpenAI, `{"model":"judge","key_id":"decision-key"}`)
@@ -722,6 +722,38 @@ func TestDecisionProbeSecrets_IncludesEveryKeyCredential(t *testing.T) {
 			if strings.Contains(value, secret) {
 				t.Fatalf("%s leaks %q: %q", field, secret, value)
 			}
+		}
+	}
+}
+
+// TestDecisionProbeSecrets_FollowsTheAPIRedaction pins that the scrub list is
+// whatever the management API masks, not a hand list per key type: a proxy
+// password and the Azure tenant and client IDs are scrubbed, while a plain-text
+// region the API shows as is stays in the error, as does a key's alias target.
+func TestDecisionProbeSecrets_FollowsTheAPIRedaction(t *testing.T) {
+	config := &configstore.ProviderConfig{
+		ProxyConfig: &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://proxy.internal:3128"), Password: schemas.NewSecretVar("proxy-password-secret")},
+	}
+	keys := []schemas.Key{{
+		ID:     "azure",
+		Value:  *schemas.NewSecretVar("azure-api-key-secret"),
+		Models: schemas.WhiteList{"*"},
+		AzureKeyConfig: &schemas.AzureKeyConfig{
+			Endpoint: *schemas.NewSecretVar("https://myres.openai.azure.com"),
+			ClientID: schemas.NewSecretVar("azure-client-id-value"),
+			TenantID: schemas.NewSecretVar("azure-tenant-id-value"),
+		},
+		Aliases: schemas.KeyAliases{"judge": {ModelID: "gpt-6-luna", Region: schemas.NewSecretVar("eastus2")}},
+	}}
+	secrets := decisionProbeSecrets(config, keys)
+	for _, want := range []string{"proxy-password-secret", "azure-api-key-secret", "azure-client-id-value", "azure-tenant-id-value"} {
+		if !slices.Contains(secrets, want) {
+			t.Fatalf("secrets %q miss %q", secrets, want)
+		}
+	}
+	for _, kept := range []string{"https://myres.openai.azure.com", "eastus2", "gpt-6-luna", "judge", "*"} {
+		if slices.Contains(secrets, kept) {
+			t.Fatalf("secrets %q hold %q, which the API shows as is", secrets, kept)
 		}
 	}
 }

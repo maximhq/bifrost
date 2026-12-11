@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -104,18 +105,18 @@ func (h *ProviderHandler) probeDecision(ctx *fasthttp.RequestCtx) {
 	// A probe pinned to a key sends that key's alias target; two keys can map
 	// the same alias to different models, and the catalog keeps only one of them.
 	keyID := strings.TrimSpace(payload.KeyID)
-	var target string
+	supported := false
 	if keyID != "" {
 		i := slices.IndexFunc(keys, func(key schemas.Key) bool { return key.ID == keyID })
 		if i < 0 {
 			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("key %q is not configured for provider %q", keyID, provider))
 			return
 		}
-		target = keyAliasTarget(keys[i], model)
+		supported = h.config.SupportsDecisionsFor(provider, model, lib.AliasTarget(keys[i].Aliases.ResolveConfig(model), model))
 	} else {
-		target = h.aliasTarget(provider, model)
+		supported = h.config.SupportsDecisions(provider, model)
 	}
-	if !h.supportsDecisionsAs(provider, model, target) {
+	if !supported {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("model %q is not served on the decisions endpoint of provider %q", model, provider))
 		return
 	}
@@ -174,21 +175,6 @@ func decisionProbeTimeout(config *configstore.ProviderConfig) time.Duration {
 		seconds = config.NetworkConfig.DefaultRequestTimeoutInSeconds
 	}
 	return time.Duration(seconds) * time.Second
-}
-
-// keyAliasTarget returns the model key sends for model, in the order
-// aliasTarget resolves it: the key's own alias's ModelName, then its ModelID,
-// or model itself when the key defines no alias for it.
-func keyAliasTarget(key schemas.Key, model string) string {
-	if alias := key.Aliases.ResolveConfig(model); alias != nil {
-		if alias.ModelName != nil && *alias.ModelName != "" {
-			return *alias.ModelName
-		}
-		if alias.ModelID != "" {
-			return alias.ModelID
-		}
-	}
-	return model
 }
 
 // decisionProbeAnswerProbabilityTolerance is how far a probability
@@ -301,14 +287,16 @@ func decisionProbeErrorFrom(bifrostErr *schemas.BifrostError, secrets []string) 
 	return out
 }
 
-// decisionProbeSecrets lists the provider's credential values to scrub: each
-// key's value and the secrets its provider config authenticates with (client
-// secrets, private keys, AWS access and secret keys and session tokens, Vertex
-// service account credentials, an inline identity token, OAuth extra token
-// parameters), plus the extra header values. Bearer tokens minted from these
-// live in each provider's own token cache, which the handler cannot read, so
-// they are not listed. Empty values are skipped, since scrubbing "" would
-// insert the marker between every character.
+// decisionProbeSecrets lists the provider's credential values to scrub: every
+// value the management API masks when it shows the provider's keys and config
+// (configstore.RedactedKey and ProviderConfig.Redacted), found by comparing each
+// with its redacted copy, so a credential field a new key type adds is scrubbed
+// as soon as the API masks it. Identifiers the API shows as they are, such as a
+// plain-text region or endpoint, are kept. A Vertex service account JSON is
+// never echoed whole, so its secret fields are listed on their own as well.
+// Bearer tokens minted from these live in each provider's own token cache,
+// which the handler cannot read, so they are not listed. Empty values are
+// skipped, since scrubbing "" would insert the marker between every character.
 func decisionProbeSecrets(config *configstore.ProviderConfig, keys []schemas.Key) []string {
 	var secrets []string
 	add := func(value string) {
@@ -316,23 +304,12 @@ func decisionProbeSecrets(config *configstore.ProviderConfig, keys []schemas.Key
 			secrets = append(secrets, value)
 		}
 	}
-	addPtr := func(value *schemas.SecretVar) {
-		if value != nil {
-			add(value.GetValue())
-		}
-	}
 	for i := range keys {
-		key := &keys[i]
-		add(key.Value.GetValue())
-		if c := key.AzureKeyConfig; c != nil {
-			addPtr(c.ClientSecret)
-		}
-		if c := key.VertexKeyConfig; c != nil {
-			credentials := c.AuthCredentials.GetValue()
-			add(credentials)
-			// A service account JSON is never echoed whole; its secret fields might be.
+		redacted := configstore.RedactedKey(keys[i])
+		collectMaskedValues(reflect.ValueOf(&keys[i]).Elem(), reflect.ValueOf(&redacted).Elem(), add)
+		if c := keys[i].VertexKeyConfig; c != nil {
 			var fields map[string]any
-			if sonic.UnmarshalString(credentials, &fields) == nil {
+			if sonic.UnmarshalString(c.AuthCredentials.GetValue(), &fields) == nil {
 				for _, name := range []string{"private_key", "private_key_id", "client_secret", "refresh_token"} {
 					if value, ok := fields[name].(string); ok {
 						add(value)
@@ -340,41 +317,45 @@ func decisionProbeSecrets(config *configstore.ProviderConfig, keys []schemas.Key
 				}
 			}
 		}
-		if c := key.BedrockKeyConfig; c != nil {
-			add(c.AccessKey.GetValue())
-			add(c.SecretKey.GetValue())
-			addPtr(c.SessionToken)
-		}
-		if c := key.BedrockMantleKeyConfig; c != nil {
-			add(c.AccessKey.GetValue())
-			add(c.SecretKey.GetValue())
-			addPtr(c.SessionToken)
-		}
-		if c := key.SageMakerKeyConfig; c != nil {
-			add(c.AccessKey.GetValue())
-			add(c.SecretKey.GetValue())
-			addPtr(c.SessionToken)
-		}
-		if c := key.DatabricksKeyConfig; c != nil {
-			addPtr(c.ClientSecret)
-		}
-		if c := key.OAuthKeyConfig; c != nil {
-			addPtr(c.ClientSecret)
-			addPtr(c.PrivateKey)
-			for _, value := range c.ExtraParams {
-				add(value)
-			}
-		}
-		if c := key.AnthropicKeyConfig; c != nil && c.WorkloadIdentity != nil && c.WorkloadIdentity.IdentitySource != nil {
-			addPtr(c.WorkloadIdentity.IdentitySource.Token)
-		}
 	}
-	if config.NetworkConfig != nil {
-		for _, header := range config.NetworkConfig.ExtraHeaders {
-			add(header.GetValue())
-		}
+	if config != nil {
+		collectMaskedValues(reflect.ValueOf(config).Elem(), reflect.ValueOf(config.Redacted()).Elem(), add)
 	}
 	return secrets
+}
+
+// collectMaskedValues walks original and its redacted copy, which have the same
+// type, and passes add each string of original that the copy changed. Fields
+// the copy leaves out (nil there) are skipped: the API does not show them, but
+// that is not a credential mask.
+func collectMaskedValues(original, redacted reflect.Value, add func(string)) {
+	switch original.Kind() {
+	case reflect.String:
+		if original.String() != redacted.String() {
+			add(original.String())
+		}
+	case reflect.Pointer:
+		if !original.IsNil() && !redacted.IsNil() {
+			collectMaskedValues(original.Elem(), redacted.Elem(), add)
+		}
+	case reflect.Struct:
+		for i := range original.NumField() {
+			if original.Type().Field(i).IsExported() {
+				collectMaskedValues(original.Field(i), redacted.Field(i), add)
+			}
+		}
+	case reflect.Map:
+		iter := original.MapRange()
+		for iter.Next() {
+			if value := redacted.MapIndex(iter.Key()); value.IsValid() {
+				collectMaskedValues(iter.Value(), value, add)
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for i := range min(original.Len(), redacted.Len()) {
+			collectMaskedValues(original.Index(i), redacted.Index(i), add)
+		}
+	}
 }
 
 // redactDecisionProbeURL masks the userinfo and query values of a URL found in

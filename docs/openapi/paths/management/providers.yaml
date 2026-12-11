@@ -590,7 +590,9 @@ provider-decisions-probe:
       deadline, the provider's request timeout, passed while the probe waited for queue
       space or for the provider; `502` (`provider_connection_failed`) when the provider
       could not be reached; and `502` when the answer was unusable (a refusal or a missing
-      or out-of-range probability). In every case the endpoint itself answers HTTP `200`.
+      or out-of-range probability). A provider answer Bifrost cannot convert (such as a
+      Databricks `ai_decide` body with no answers) fails with `500`. In every case the
+      endpoint itself answers HTTP `200`.
       The request is rejected with `400` before anything is sent when
       `model` is missing, the model is not served on the provider's decisions endpoint,
       or `key_id` is not one of the provider's keys, and with `404` when the provider is
@@ -621,7 +623,7 @@ provider-decisions-probe:
       - BasicAuth: []
     responses:
       '200':
-        description: The probe was sent; `ok` reports whether the route answered
+        description: Probe outcome; `ok` reports whether the route returned a usable answer
         content:
           application/json:
             schema:
