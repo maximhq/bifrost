@@ -38,12 +38,6 @@
 # they connect signed from boot. Each belongs to one test, which its id names, and
 # points at a fleet server of the same name that the test sets up.
 #
-# mcp.tool_manager_config.code_mode_discovery_ranker can only be set at boot, so
-# config.json points it at POST /rank on fleet server inf90's REST surface, with a
-# token file holding inf90-ranker-token. INF-90 adds inf90 and scripts what the
-# ranker answers; while inf90 does not exist every ranker call fails and
-# listToolFiles(query=...) uses its lexical ranking.
-#
 # Bifrost is built with the harness tag and started with BIFROST_HARNESS_CLIENT_METADATA_PRIVATE_ALLOWLIST
 # 127.0.0.1, so its OAuth server fetches Client ID Metadata Documents from the fleet over http: real
 # clients' documents, served from fleet routes, then sign in as those clients. Any other private host
@@ -344,7 +338,6 @@ start_wellknown_as() {
 
 write_config() {
     local dir="$1"
-    printf 'inf90-ranker-token' > "$dir/inf90-ranker-token"
     cat > "$dir/config.json" <<EOF
 {
   "\$schema": "https://www.getbifrost.ai/schema",
@@ -384,8 +377,7 @@ write_config() {
     { "client_id": "auth75-h", "name": "auth75h", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/mcp", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
     { "client_id": "auth75-s", "name": "auth75s", "connection_type": "sse", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/sse", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
     { "client_id": "auth75-o", "name": "auth75o", "connection_type": "openapi", "openapi_config": { "spec_file": "auth75-pets.json", "base_url": "http://127.0.0.1:$CHAOS_PORT/s/auth75o/rest" }, "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1", "service": "execute-api" }, "tools_to_execute": [] }
-  ],
-  "tool_manager_config": { "code_mode_discovery_ranker": { "url": "http://127.0.0.1:$CHAOS_PORT/s/inf90/rest/rank", "token_file": "$dir/inf90-ranker-token", "timeout_seconds": 5 } } },
+  ] },
   "providers": {
     "openai": { "keys": [{ "name": "openai-mock", "value": "sk-mock", "models": ["*"], "weight": 1 }],
       "network_config": { "base_url": "http://127.0.0.1:$CHAOS_PORT/s/llm/llm/openai", "max_retries": 0, "default_request_timeout_in_seconds": 30 } },
@@ -416,13 +408,11 @@ start_bifrost() {
     # The admin password and setup token are well-known test values, so the server must not
     # inherit a wider BIFROST_HOST (such as 0.0.0.0) from the caller's environment.
     # AUTH-67: the default AWS credential chain is the fleet's fake account (Pod Identity and STS), never the caller's.
-    # The discovery ranker comes from config.json only; a caller's ranker variables would redirect it.
     AWS_ACCESS_KEY_ID="" AWS_SECRET_ACCESS_KEY="" AWS_ACCESS_KEY="" AWS_SECRET_KEY="" AWS_SESSION_TOKEN="" AWS_PROFILE="" AWS_ROLE_ARN="" AWS_WEB_IDENTITY_TOKEN_FILE="" \
     AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true \
     AWS_CONTAINER_CREDENTIALS_RELATIVE_URI="" AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE="" \
     AWS_CONTAINER_CREDENTIALS_FULL_URI="http://127.0.0.1:$CHAOS_PORT/aws/credentials" AWS_CONTAINER_AUTHORIZATION_TOKEN="chaos-pod-identity" \
     AWS_ENDPOINT_URL_STS="http://127.0.0.1:$CHAOS_PORT/aws/sts" AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=false \
-    BIFROST_CODE_MODE_DISCOVERY_RANKER_URL="" BIFROST_CODE_MODE_DISCOVERY_RANKER_TOKEN_FILE="" \
     MCP_E2E_HEADER_KEY="mcp-e2e-header-key" BIFROST_SETUP_TOKEN="$SETUP_TOKEN" BIFROST_HARNESS_CLIENT_METADATA_PRIVATE_ALLOWLIST="127.0.0.1" BIFROST_HARNESS_OAUTH_HOSTS="private.proxy.test=127.0.0.1,chaos.proxy.test=,blocked.proxy.test=,dark.proxy.test=,doc.proxy.test=" "$BIFROST_BINARY" --app-dir "$SERVER_DIR" --host 127.0.0.1 --port "$PORT" --log-level info > "$log" 2>&1 &
     SERVER_PID=$!
     local elapsed=0

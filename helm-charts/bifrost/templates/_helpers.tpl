@@ -1913,20 +1913,6 @@ false
 {{- /* Render the key even when empty, so an explicit [] clears a stored allowlist. */}}
 {{- $_ := set $tmConfig "oauth_private_allowlist" (.Values.bifrost.mcp.toolManagerConfig.oauthPrivateAllowlist | default list) }}
 {{- end }}
-{{- if hasKey .Values.bifrost.mcp.toolManagerConfig "codeModeDiscoveryRanker" }}
-{{- with .Values.bifrost.mcp.toolManagerConfig.codeModeDiscoveryRanker }}
-{{- if .url }}
-{{- $ranker := dict "url" .url }}
-{{- if .tokenFile }}
-{{- $_ := set $ranker "token_file" .tokenFile }}
-{{- end }}
-{{- if .timeoutSeconds }}
-{{- $_ := set $ranker "timeout_seconds" .timeoutSeconds }}
-{{- end }}
-{{- $_ := set $tmConfig "code_mode_discovery_ranker" $ranker }}
-{{- end }}
-{{- end }}
-{{- end }}
 {{- if $tmConfig }}
 {{- $_ := set $mcpConfig "tool_manager_config" $tmConfig }}
 {{- end }}

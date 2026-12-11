@@ -1674,28 +1674,6 @@
                     "type": "string"
                   },
                   "description": "Hostnames, IP addresses, or CIDR ranges (no scheme or port) the MCP OAuth chain (discovery, dynamic client registration, token requests) may reach when they resolve to a loopback or private address. Applies only to MCP servers added by an authenticated admin or declared in config. Link-local and cloud metadata addresses are always refused and cannot be listed. Renders into mcp.tool_manager_config.oauth_private_allowlist."
-                },
-                "codeModeDiscoveryRanker": {
-                  "type": "object",
-                  "description": "Optional external HTTP ranker for listToolFiles(query=...). Bifrost POSTs the query and the tools the caller can already see, and falls back to its built-in lexical ranking on any failure. Read at startup only. Renders into mcp.tool_manager_config.code_mode_discovery_ranker.",
-                  "additionalProperties": false,
-                  "properties": {
-                    "url": {
-                      "type": "string",
-                      "description": "http or https endpoint that receives the ranking request. Empty disables the external ranker."
-                    },
-                    "tokenFile": {
-                      "type": "string",
-                      "description": "Optional file inside the pod holding a bearer token for the ranker, read on every request. Requires an https url unless the url is loopback."
-                    },
-                    "timeoutSeconds": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 30,
-                      "description": "Bound on one ranking call in seconds. 0 uses the default of 5.",
-                      "default": 0
-                    }
-                  }
                 }
               }
             },

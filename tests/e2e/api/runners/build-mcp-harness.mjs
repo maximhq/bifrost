@@ -6074,7 +6074,7 @@ const shortlistIs = (header, files) => A.custom(`the shortlist starts ${lit(head
   `pm.expect(text.indexOf(${lit(header)}), 'body: ' + pm.response.text()).to.equal(0);`,
   `pm.expect(files).to.eql(${lit(files)});`,
 ]);
-const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_message "Post a message to a chat channel", search_messages "Search past chat messages", create_issue "Open an issue in the tracker") and dsb (send_message "Send a message") registered as code-mode clients dsa and dsb, auth none, per call, tools_to_execute ["*"]; mcp_code_mode_binding_level "tool", then "server". The boot config points the discovery ranker at fleet server inf90 (see INF-90), which only INF-90 adds, so here every ranker call fails and queries use the built-in lexical ranking.`, [
+const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_message "Post a message to a chat channel", search_messages "Search past chat messages", create_issue "Open an issue in the tracker") and dsb (send_message "Send a message") registered as code-mode clients dsa and dsb, auth none, per call, tools_to_execute ["*"]; mcp_code_mode_binding_level "tool", then "server".`, [
   ...serveTools("INF-89", "dsa", INF89_DSA, "send_message, search_messages and create_issue"),
   ...serveTools("INF-89", "dsb", [{ name: "send_message", description: "Send a message" }], "send_message"),
   createClient("INF-89", httpClient("inf-89-dsa", "dsa", "dsa", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register dsa as a code-mode client"),
@@ -6083,7 +6083,7 @@ const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_
   putConfig("INF-89", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
   listQuery("INF-89", "a query ranks the matching tools first, at most limit files", { query: "post a message to a chat channel", limit: 2 }, [A.custom("a lexical shortlist of exactly dsa's then dsb's send_message", [
     SHORTLIST,
-    "pm.expect(text, 'body: ' + pm.response.text()).to.match(/^# Ranked shortlist for this query \\(lexical match\\): \\d+ of \\d+ tools visible to this caller matched\\.\\n# The discovery ranker was not used \\(it did not return a usable answer\\)\\./);",
+    "pm.expect(text, 'body: ' + pm.response.text()).to.match(/^# Ranked shortlist for this query \\(lexical match\\): \\d+ of \\d+ tools visible to this caller matched\\./);",
     "pm.expect(text).to.include('# Not exhaustive: call listToolFiles without query for the complete listing.');",
     "pm.expect(files).to.eql(['servers/dsa/send_message.pyi', 'servers/dsb/send_message.pyi']);",
   ])]),
@@ -6106,49 +6106,6 @@ const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_
   restoreConfig("INF-89"),
   deleteClient("INF-89", "inf-89-dsa"),
   deleteClient("INF-89", "inf-89-dsb"),
-]);
-
-// INF-90: the boot config (run-newman-mcp-harness-tests.sh) sets mcp.tool_manager_config.code_mode_discovery_ranker to
-// POST /rank on fleet server inf90's REST surface, with a token_file holding "inf90-ranker-token". The ranker response
-// must echo the request's revision, a hash of the visible catalogue, so the first ranker request is read back from the
-// fleet's REST log and its revision kept as inf90_rev for the valid answer.
-const INF90_RANK = (route) => mockPost("INF-90", "inf90", "routes/set", `setup: inf90's POST /rank ${route.title}`, { routes: [{ method: "POST", path: "/rank", ...route.route }] });
-const INF90_QUERY = { query: "post a message to a chat channel" };
-const INF90_LEXICAL = shortlistIs("# Ranked shortlist for this query (lexical match): 2 of 3 tools visible to this caller matched.\n# The discovery ranker was not used (it did not return a usable answer).", ["servers/inf90/send_message.pyi", "servers/inf90/search_messages.pyi"]);
-const INF90 = folder("INF-90 External discovery ranker", `Setup: inf90 (send_message "Post a message to a chat channel", search_messages "Search past chat messages", create_issue "Open an issue in the tracker") registered as code-mode client inf90, auth none, per call, tools_to_execute ["*"]; mcp_code_mode_binding_level "tool"; every query carries x-bf-mcp-include-clients inf90, so the caller sees exactly these three tools. The boot config points the discovery ranker at inf90's REST POST /rank with a bearer token file; each case sets what that route answers: a stale revision, a malformed body, a valid ranking that orders create_issue before search_messages and scores send_message 0, then HTTP 500.`, [
-  ...serveTools("INF-90", "inf90", INF89_DSA, "send_message, search_messages and create_issue"),
-  createClient("INF-90", httpClient("inf-90-c", "inf90", "inf90", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register inf90 as a code-mode client"),
-  readConfig("INF-90"),
-  putConfig("INF-90", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
-  INF90_RANK({ title: "answers a stale revision with an otherwise valid ranking", route: { json: { version: 1, revision: "stale", sufficient: 0.9, candidates: [
-    { id: "servers/inf90/send_message.pyi", relevance: 0 },
-    { id: "servers/inf90/search_messages.pyi", relevance: 0.4 },
-    { id: "servers/inf90/create_issue.pyi", relevance: 0.9 },
-  ] } } }),
-  resetCounters("INF-90", "inf90"),
-  listQuery("INF-90", "a ranker answer for another revision falls back to the lexical shortlist", INF90_QUERY, [INF90_LEXICAL], [inc("clients", "inf90")]),
-  mockGet("INF-90", "inf90", "the ranker got one request with the bearer token, the query and the three visible tools", [A.custom("one POST /rank with version 1, the query, the token and the candidates in lexical order", [
-    "var calls = ((pm.response.json().rest || {}).calls || []);",
-    "pm.expect(calls.length, 'body: ' + pm.response.text()).to.equal(1);",
-    "pm.expect([calls[0].method, calls[0].path, calls[0].headers.Authorization]).to.eql(['POST', '/rank', 'Bearer inf90-ranker-token']);",
-    "var req = JSON.parse(calls[0].body);",
-    "pm.expect([req.version, req.query]).to.eql([1, 'post a message to a chat channel']);",
-    "pm.expect(req.revision).to.match(/^[0-9a-f]+$/);",
-    "pm.expect(req.candidates.map(function (c) { return c.id; })).to.eql(['servers/inf90/send_message.pyi', 'servers/inf90/search_messages.pyi', 'servers/inf90/create_issue.pyi']);",
-  ])], ["var calls = ((pm.response.json().rest || {}).calls || []); if (calls.length) { pm.collectionVariables.set('inf90_rev', JSON.parse(calls[0].body).revision); }"]),
-  INF90_RANK({ title: "answers a malformed body", route: { body: "{\"version\":1," } }),
-  listQuery("INF-90", "a malformed ranker answer falls back to the lexical shortlist", INF90_QUERY, [INF90_LEXICAL], [inc("clients", "inf90")]),
-  INF90_RANK({ title: "ranks create_issue before search_messages and send_message 0 for the captured revision", route: { json: { version: 1, revision: "{{inf90_rev}}", sufficient: 0.9, candidates: [
-    { id: "servers/inf90/send_message.pyi", relevance: 0 },
-    { id: "servers/inf90/search_messages.pyi", relevance: 0.4 },
-    { id: "servers/inf90/create_issue.pyi", relevance: 0.9 },
-  ] } } }),
-  listQuery("INF-90", "a valid ranker answer orders the shortlist and drops tools scored 0", INF90_QUERY, [shortlistIs("# Ranked shortlist for this query (discovery ranker): 3 of 3 tools visible to this caller were ranked.", ["servers/inf90/create_issue.pyi", "servers/inf90/search_messages.pyi"])], [inc("clients", "inf90")]),
-  INF90_RANK({ title: "fails with HTTP 500", route: { status: 500, body: "ranker down" } }),
-  listQuery("INF-90", "a failed ranker request falls back to the lexical shortlist", INF90_QUERY, [INF90_LEXICAL], [inc("clients", "inf90")]),
-  restoreConfig("INF-90"),
-  deleteClient("INF-90", "inf-90-c"),
-  request("INF-90", "teardown: remove inf90", "POST", "/control", { base: CHAOS, noAuth: true, body: { remove: "inf90" }, asserts: [A.status(200)] }),
 ]);
 
 // ================================================================ provider-injected tools on the mock LLM
@@ -15348,7 +15305,7 @@ const collection = {
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF89, INF90]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF89]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
