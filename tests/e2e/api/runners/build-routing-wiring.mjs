@@ -925,7 +925,7 @@ const SCENARIOS = [
         key({ id: "k1", models: ["catwiring-{{run_id}}-evon"], aliases: { "regex:^catwiring-{{run_id}}-(.+)$": "$1-v3.5" } }),
       ] },
       { type: "route", model: "catwiring-{{run_id}}-evon", useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "key serves the expanded alias" },
-      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 400, expectErrorSubstr: "no keys found that support model", label: "key rejects a direct request for the target" },
+      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 400, expectErrorType: "no_key_supports_model", expectErrorSubstr: "no keys found that support model", label: "key rejects a direct request for the target" },
       { type: "cleanup" },
     ],
   },
