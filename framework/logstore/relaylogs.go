@@ -409,11 +409,19 @@ var relayLogSortColumns = map[string]string{
 
 func (s *RDBLogStore) applyRelayLogFilters(query *gorm.DB, f RelayLogFilters) *gorm.DB {
 	for column, values := range map[string][]string{
-		"relay_name": f.EndpointNames, "method": f.Methods, "status": f.Statuses, "kind": f.Kinds,
-		"virtual_key_id": f.VirtualKeyIDs, "user_id": f.UserIDs, "project_id": f.ProjectIDs, "app": f.Apps,
+		"relay_name": f.EndpointNames, "method": f.Methods, "status": f.Statuses, "kind": f.Kinds, "app": f.Apps,
 	} {
 		if len(values) > 0 {
 			query = query.Where(column+" IN ?", values)
+		}
+	}
+	// Single-owner dimensions, where "unassigned" matches a call with no owner, as on logs.
+	for column, values := range map[string][]string{
+		"virtual_key_id": f.VirtualKeyIDs, "user_id": f.UserIDs, "project_id": f.ProjectIDs,
+	} {
+		if len(values) > 0 {
+			sql, args := scalarDimensionFilterSQL(column, values)
+			query = query.Where(sql, args...)
 		}
 	}
 	// A call settled under several teams, customers or business units matches on any of them, as
