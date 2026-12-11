@@ -40,8 +40,12 @@ type WSResponsesHandler struct {
 	upgrader     ws.FastHTTPUpgrader
 }
 
-// NewWSResponsesHandler creates a new WebSocket Responses handler.
-func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSResponsesHandler {
+// NewWSResponsesHandler creates a new WebSocket Responses handler. client, config and pool are
+// required.
+func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) (*WSResponsesHandler, error) {
+	if err := requireWSDependencies("ws responses", client, config, pool); err != nil {
+		return nil, err
+	}
 	maxConns := config.WebSocketConfig.MaxConnections
 
 	return &WSResponsesHandler{
@@ -58,10 +62,29 @@ func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bf
 				if origin == "" {
 					return true
 				}
-				return IsOriginAllowed(origin, config.ClientConfig.AllowedOrigins)
+				return IsOriginAllowed(origin, config.ClientSettings().AllowedOrigins)
 			},
 		},
+	}, nil
+}
+
+// requireWSDependencies returns the missing-dependency error for the first of a WebSocket
+// handler's required dependencies that is nil (client, config with its WebSocket config and
+// its live store, pool), naming handler, or nil when all are set.
+func requireWSDependencies(handler string, client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) error {
+	switch {
+	case client == nil:
+		return MissingDependency(handler, "client")
+	case config == nil:
+		return MissingDependency(handler, "config")
+	case pool == nil:
+		return MissingDependency(handler, "pool")
+	case config.WebSocketConfig == nil:
+		return MissingDependency(handler, "config.WebSocketConfig")
+	case config.LiveStore == nil:
+		return MissingDependency(handler, "config.LiveStore")
 	}
+	return nil
 }
 
 // Close gracefully shuts down all active WebSocket responses sessions.
@@ -93,9 +116,7 @@ func (h *WSResponsesHandler) endSession(conn *ws.Conn) {
 	if session := h.sessions.Get(conn); session != nil {
 		if upstream := session.Upstream(); upstream != nil {
 			session.SetUpstream(nil)
-			if h.pool != nil {
-				h.pool.Discard(upstream)
-			}
+			h.pool.Discard(upstream)
 		}
 	}
 	h.sessions.Remove(conn)
@@ -206,8 +227,8 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 		return
 	}
 
-	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(provider); cfgErr == nil &&
-		providerCfg.OpenAIConfig != nil && providerCfg.OpenAIConfig.DisableStore {
+	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(provider)); ok &&
+		stored.Config.OpenAIConfig != nil && stored.Config.OpenAIConfig.DisableStore {
 		event.Store = schemas.Ptr(false)
 	} else {
 		event.Store = schemas.Ptr(true)
@@ -321,8 +342,8 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	upstreamFromPool := true
 
 	var proxyConfig *schemas.ProxyConfig
-	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(req.Provider); cfgErr == nil && providerCfg != nil {
-		proxyConfig = providerCfg.ProxyConfig
+	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(req.Provider)); ok {
+		proxyConfig = stored.Config.ProxyConfig
 	}
 
 	// Validate the pinned upstream matches the current request's provider/key.
@@ -566,9 +587,9 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 func resolveWSStreamIdleTimeout(config *lib.Config, provider schemas.ModelProvider) time.Duration {
 	idleTimeoutSeconds := schemas.DefaultStreamIdleTimeoutInSeconds
 	if config != nil {
-		if providerCfg, err := config.GetProviderConfigRaw(provider); err == nil && providerCfg != nil &&
-			providerCfg.NetworkConfig != nil && providerCfg.NetworkConfig.StreamIdleTimeoutInSeconds > 0 {
-			idleTimeoutSeconds = providerCfg.NetworkConfig.StreamIdleTimeoutInSeconds
+		if stored, ok := config.LiveStore.Collections.Providers.Get(string(provider)); ok &&
+			stored.Config.NetworkConfig != nil && stored.Config.NetworkConfig.StreamIdleTimeoutInSeconds > 0 {
+			idleTimeoutSeconds = stored.Config.NetworkConfig.StreamIdleTimeoutInSeconds
 		}
 	}
 	if idleTimeoutSeconds <= 0 {
@@ -824,6 +845,9 @@ func (h *WSResponsesHandler) convertEventToRequest(event *schemas.WebSocketRespo
 			params.Text = &text
 		}
 	}
+	if event.AccessPrograms != nil {
+		params.AccessPrograms = event.AccessPrograms
+	}
 	if event.Metadata != nil {
 		var metadata map[string]any
 		if err := sonic.Unmarshal(event.Metadata, &metadata); err == nil {
@@ -1046,23 +1070,33 @@ func (h *WSResponsesHandler) executeHTTPBridge(
 // writeWSError sends a JSON error event to a WebSocket write target.
 // Accepts either a raw *ws.Conn (pre-session) or a *bfws.Session (mutex-protected).
 func writeWSError(w wsWriter, status int, code, message string) {
-	event := schemas.WebSocketErrorEvent{
-		Type:   schemas.WSEventError,
-		Status: status,
-		Error: &schemas.WebSocketErrorBody{
-			Code:    code,
-			Message: message,
-		},
-	}
-	data, err := sonic.Marshal(event)
+	data, err := wsErrorEvent(status, code, message)
 	if err != nil {
 		return
 	}
 	w.WriteMessage(ws.TextMessage, data)
 }
 
+// wsErrorEvent encodes the JSON error event writeWSError sends.
+func wsErrorEvent(status int, code, message string) ([]byte, error) {
+	return sonic.Marshal(schemas.WebSocketErrorEvent{
+		Type:   schemas.WSEventError,
+		Status: status,
+		Error: &schemas.WebSocketErrorBody{
+			Code:    code,
+			Message: message,
+		},
+	})
+}
+
 // writeWSBifrostError converts a BifrostError to a WS error event.
 func writeWSBifrostError(w wsWriter, bifrostErr *schemas.BifrostError) {
+	status, code, msg := wsBifrostErrorFields(bifrostErr)
+	writeWSError(w, status, code, msg)
+}
+
+// wsBifrostErrorFields is the status, code and message a BifrostError is sent as on a WS error event.
+func wsBifrostErrorFields(bifrostErr *schemas.BifrostError) (int, string, string) {
 	status := 500
 	if bifrostErr.StatusCode != nil && *bifrostErr.StatusCode > 0 {
 		status = *bifrostErr.StatusCode
@@ -1079,7 +1113,7 @@ func writeWSBifrostError(w wsWriter, bifrostErr *schemas.BifrostError) {
 			msg = bifrostErr.Error.Message
 		}
 	}
-	writeWSError(w, status, code, msg)
+	return status, code, msg
 }
 
 // wsResponsesKnownFields lists the fields explicitly handled by WebSocketResponsesEvent.
@@ -1100,6 +1134,7 @@ var wsResponsesKnownFields = map[string]bool{
 	"metadata":             true,
 	"text":                 true,
 	"truncation":           true,
+	"access_programs":      true,
 }
 
 // rewriteUpstreamEvent modifies the raw JSON event for upstream consumption:

@@ -30,6 +30,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { OverheadBreakdown } from "@/components/logs/overheadBreakdown";
 import { TruncatedLabel } from "@/components/ui/truncatedLabel";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import { MESSAGE_ROLES, useMessageRoleFilterPreference } from "@/lib/hooks/useMessageRoleFilterPreference";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -48,7 +49,7 @@ import {
 	Status,
 } from "@/lib/constants/logs";
 import { getLogRoutingPanel } from "@/lib/registries/logs";
-import { useGetLogsQuery, useGetProvidersQuery, useGetUserAgentMappingsQuery } from "@/lib/store";
+import { useGetLogsQuery, useGetProvidersQuery } from "@/lib/store";
 import { COMPLEXITY_MECHANISM_LABELS } from "@/lib/types/complexityRouter";
 import {
 	BatchRequestCounts,
@@ -87,6 +88,7 @@ import CollapsibleBox from "../views/collapsibleBox";
 import ImageView from "../views/imageView";
 import LogChatMessageView, { LogChatFileBlockView } from "../views/logChatMessageView";
 import LogEntryDetailsView from "../views/logEntryDetailsView";
+import { SafeguardsBadge, SafeguardsDetail, safeguardToolNames } from "../views/safeguardsDetail";
 import LogLevelTabs from "../views/logLevelTabs";
 import OCRView from "../views/ocrView";
 import PassthroughBodyBox from "../views/passthroughBodyBox";
@@ -99,6 +101,9 @@ import {
 	decisionQuestions,
 	extractProviderErrorMessage,
 	findLastPendingClientCallIndex,
+	formatGuardrailUsageUnits,
+	getExternalGuardrailCost,
+	isExternalGuardrailCall,
 	nextSessionLookupStart,
 	isShownMetadataKey,
 	parseRoutingDecisionLine,
@@ -346,6 +351,7 @@ const OUTPUT_COST_LABELS: [keyof OutputCostDetails, ParseKeys<"observability">][
 	["reasoning_cost", "logs.detail.costDetails.reasoning"],
 	["citation_cost", "logs.detail.costDetails.citations"],
 	["search_queries_cost", "logs.detail.costDetails.webSearch"],
+	["avatar_cost", "logs.detail.costDetails.avatar"],
 ];
 
 // Lists the non-zero cost categories; undefined when there are none or text is the only one.
@@ -753,16 +759,7 @@ export function LogDetailView({
 
 	const selectedPromptDisplayName = resolvedSelectedPromptName ?? log.selected_prompt_name ?? "";
 
-	const { data: userAgentMappingsData } = useGetUserAgentMappingsQuery();
-	const customAppIcons = useMemo(() => {
-		const icons: Record<string, string> = {};
-		for (const mapping of userAgentMappingsData?.mappings ?? []) {
-			if (mapping.app && mapping.logo && mapping.logo_mime) {
-				icons[mapping.app] = `data:${mapping.logo_mime};base64,${mapping.logo}`;
-			}
-		}
-		return icons;
-	}, [userAgentMappingsData?.mappings]);
+	const customAppIcons = useCustomAppIcons();
 
 	const isContainer = isContainerOperation(log.object);
 	const detectedApp = log.app ? mapAppToClientApp(log.app) : log.user_agent ? mapUserAgentToApp(log.user_agent) : null;
@@ -774,6 +771,8 @@ export function LogDetailView({
 	// A downstream build can draw its own routing record at the top of the Routing tab.
 	const RoutingPanel = getLogRoutingPanel();
 	const isPassthrough = isPassthroughLog(log);
+	const judgeGuardrailCost = log.cost_breakdown?.additional_cost_details?.guardrail_cost ?? 0;
+	const externalGuardrailCost = getExternalGuardrailCost(log.guardrail_debug?.judge_calls);
 	const isRealtimeTurn = log.object === "realtime.turn";
 	const isRealtimeTranscription =
 		isRealtimeTurn && log.metadata?.realtime_event_type === "conversation.item.input_audio_transcription.completed";
@@ -1099,6 +1098,7 @@ export function LogDetailView({
 								</Badge>
 								{showsPassthroughTag(log) && <PassthroughTag testId="logdetails-passthrough-tag" />}
 								<StatusPill status={log.status as Status} />
+								<SafeguardsBadge log={log} />
 								{statusCode != null && (
 									<Badge
 										variant="outline"
@@ -2003,11 +2003,16 @@ export function LogDetailView({
 												value={formatCostPrecise(log.cost_breakdown?.additional_cost)}
 											/>
 										)}
-										{(log.cost_breakdown?.additional_cost_details?.guardrail_cost ?? 0) > 0 && (
+										{judgeGuardrailCost + externalGuardrailCost > 0 && (
 											<LogEntryDetailsView
 												className="w-full"
 												label={t("logs.detail.guardrailCost")}
-												value={formatCostPrecise(log.cost_breakdown?.additional_cost_details?.guardrail_cost)}
+												value={formatCostPrecise(judgeGuardrailCost + externalGuardrailCost)}
+												tooltip={
+													externalGuardrailCost > 0
+														? t("logs.detail.externalGuardrailCostNote", { cost: formatCostPrecise(externalGuardrailCost) })
+														: undefined
+												}
 											/>
 										)}
 										{(log.cost_breakdown?.additional_cost_details?.semantic_cache_cost ?? 0) > 0 && (
@@ -2491,9 +2496,33 @@ export function LogDetailView({
 												{call.judge_model && (
 													<LogEntryDetailsView className="w-full" label={t("logs.detail.judgeModel")} value={call.judge_model} />
 												)}
-												<LogEntryDetailsView className="w-full" label={t("logs.detail.promptTokens")} value={call.prompt_tokens ?? 0} />
-												<LogEntryDetailsView className="w-full" label={t("labels.completionTokens")} value={call.completion_tokens ?? 0} />
-												<LogEntryDetailsView className="w-full" label={t("logs.stats.totalTokens")} value={call.total_tokens ?? 0} />
+												{/* External guardrail services bill in usage units, not tokens. */}
+												{(!isExternalGuardrailCall(call) || (call.total_tokens ?? 0) > 0) && (
+													<>
+														<LogEntryDetailsView className="w-full" label={t("logs.detail.promptTokens")} value={call.prompt_tokens ?? 0} />
+														<LogEntryDetailsView
+															className="w-full"
+															label={t("labels.completionTokens")}
+															value={call.completion_tokens ?? 0}
+														/>
+														<LogEntryDetailsView className="w-full" label={t("logs.stats.totalTokens")} value={call.total_tokens ?? 0} />
+													</>
+												)}
+												{isExternalGuardrailCall(call) && (
+													<>
+														<LogEntryDetailsView
+															className="w-full"
+															label={t("logs.detail.estimatedCost")}
+															value={formatCostPrecise(call.estimated_cost)}
+															tooltip={t("logs.detail.estimatedCostTooltip")}
+														/>
+														<LogEntryDetailsView
+															className="w-full md:col-span-3"
+															label={t("logs.detail.usageUnits")}
+															value={formatGuardrailUsageUnits(call.usage_units)}
+														/>
+													</>
+												)}
 												{call.reason && (
 													<LogEntryDetailsView className="w-full md:col-span-3" label={t("logs.detail.reason")} value={call.reason} />
 												)}
@@ -2546,6 +2575,15 @@ export function LogDetailView({
 											</div>
 										))}
 									</div>
+								</div>
+							</>
+						)}
+						{!isContainer && (log.safeguards?.outcome || log.safeguards?.stage) && (
+							<>
+								<DottedSeparator />
+								<div className="space-y-4" data-testid="logdetails-safeguards">
+									<BlockHeader title={t("logs.detail.safeguards")} />
+									<SafeguardsDetail safeguards={log.safeguards} toolNames={safeguardToolNames(log)} />
 								</div>
 							</>
 						)}

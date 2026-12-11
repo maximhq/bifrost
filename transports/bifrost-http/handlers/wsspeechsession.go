@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,14 +48,18 @@ type WSSpeechSessionHandler struct {
 	sessions *bfws.SessionManager
 }
 
-// NewWSSpeechSessionHandler creates a new speech session WebSocket handler.
-func NewWSSpeechSessionHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSSpeechSessionHandler {
+// NewWSSpeechSessionHandler creates a new speech session WebSocket handler. client, config and
+// pool are required.
+func NewWSSpeechSessionHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) (*WSSpeechSessionHandler, error) {
+	if err := requireWSDependencies("ws speech session", client, config, pool); err != nil {
+		return nil, err
+	}
 	return &WSSpeechSessionHandler{
 		client:   client,
 		config:   config,
 		pool:     pool,
 		sessions: bfws.NewSessionManager(config.WebSocketConfig.MaxConnections),
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the speech session endpoint.
@@ -78,7 +83,7 @@ func (h *WSSpeechSessionHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	setupHeaders := captureSessionHeaders(ctx)
 	preReqCtx, cancel := createBifrostContextFromHeaders(h.config, setupHeaders)
 	preReqCtx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.SpeechStreamRequest)
-	if h.config.ClientConfig.EnforceAuthOnInference && !governance.PresentedAnyCredential(preReqCtx) {
+	if h.config.ClientSettings().EnforceAuthOnInference && !governance.PresentedAnyCredential(preReqCtx) {
 		cancel()
 		SendBifrostError(ctx, newRealtimeWireBifrostError(401, "invalid_request_error", speechSessionAuthRefusalMessage))
 		return
@@ -91,7 +96,7 @@ func (h *WSSpeechSessionHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		WriteBufferSize: 4096,
 		CheckOrigin: func(ctx *fasthttp.RequestCtx) bool {
 			origin := string(ctx.Request.Header.Peek("Origin"))
-			return origin == "" || IsOriginAllowed(origin, h.config.ClientConfig.AllowedOrigins)
+			return origin == "" || IsOriginAllowed(origin, h.config.ClientSettings().AllowedOrigins)
 		},
 	}
 	err := upgrader.Upgrade(ctx, func(conn *ws.Conn) {
@@ -209,7 +214,7 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 func (h *WSSpeechSessionHandler) resolveTarget(preReqCtx *schemas.BifrostContext, req *schemas.BifrostSpeechRequest) (schemas.SpeechSessionProvider, *schemas.BifrostError) {
 	preReq := &schemas.BifrostRequest{RequestType: schemas.SpeechStreamRequest, SpeechRequest: req}
 	h.client.RunPreRequestHooks(preReqCtx, preReq)
-	if h.config.ClientConfig.EnforceAuthOnInference && !governance.PresentedCredentialResolved(preReqCtx) {
+	if h.config.ClientSettings().EnforceAuthOnInference && !governance.PresentedCredentialResolved(preReqCtx) {
 		return nil, newRealtimeWireBifrostError(401, "invalid_request_error", realtimeUnresolvedCredentialMessage)
 	}
 	providerKey, model, _ := preReq.GetRequestFields()
@@ -218,17 +223,37 @@ func (h *WSSpeechSessionHandler) resolveTarget(preReqCtx *schemas.BifrostContext
 	}
 	provider, ok := h.client.GetProviderByKey(providerKey).(schemas.SpeechSessionProvider)
 	if !ok {
-		return nil, newRealtimeWireBifrostError(400, "invalid_request_error", "provider does not support incremental speech: "+string(providerKey))
+		return nil, newRealtimeWireBifrostError(400, "invalid_request_error", h.noIncrementalSpeechMessage(providerKey))
 	}
 	req.Provider, req.Model = providerKey, model
 	return provider, nil
 }
 
+// noIncrementalSpeechMessage refuses a provider that takes no text incrementally and names the configured ones that do.
+func (h *WSSpeechSessionHandler) noIncrementalSpeechMessage(providerKey schemas.ModelProvider) string {
+	message := "provider does not support incremental speech: " + string(providerKey)
+	configured, err := h.client.GetConfiguredProviders()
+	if err != nil {
+		return message
+	}
+	var capable []string
+	for _, key := range configured {
+		if _, ok := h.client.GetProviderByKey(key).(schemas.SpeechSessionProvider); ok {
+			capable = append(capable, string(key))
+		}
+	}
+	if len(capable) == 0 {
+		return message
+	}
+	slices.Sort(capable)
+	return message + "; it is available for " + strings.Join(capable, ", ")
+}
+
 // dialer opens a provider connection through the pool, which counts it and applies the provider's proxy.
 func (h *WSSpeechSessionHandler) dialer(providerKey schemas.ModelProvider, key schemas.Key) schemas.SpeechSessionDialer {
 	var proxyConfig *schemas.ProxyConfig
-	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(providerKey); cfgErr == nil && providerCfg != nil {
-		proxyConfig = providerCfg.ProxyConfig
+	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
+		proxyConfig = stored.Config.ProxyConfig
 	}
 	return func(_ *schemas.BifrostContext, url string, headers map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
 		upstream, err := h.pool.Get(bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: url}, mapToHTTPHeader(headers), proxyConfig)

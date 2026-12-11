@@ -23,6 +23,12 @@
 		"circuitBreaker": "Circuit Breaker",
 		"pricingOverrides": "Pricing Overrides",
 		"modelSettings": "Model Settings",
+		"finops": "FinOps",
+		"finopsOverview": "Overview",
+		"finopsConnections": "Connections",
+		"finopsExplorer": "Cost Explorer",
+		"finopsForecast": "Forecast",
+		"finopsAnomalies": "Anomalies",
 		"mcpGateway": "MCP Servers",
 		"mcpCatalog": "MCP Catalog",
 		"mcpLibrary": "MCP Library",
@@ -67,6 +73,7 @@
 		"caching": "Caching",
 		"security": "Security",
 		"warp": "Warp",
+		"gateways": "Gateways",
 		"proxy": "Proxy",
 		"apiKeys": "API Keys",
 		"performanceTuning": "Performance Tuning",
@@ -80,9 +87,10 @@
 		"agentSettings": "Agent Settings",
 		"orgChart": "Org Chart",
 		"incidents": "Incidents",
-		"cluster": "Cluster",
+		"systemHealth": "System Health",
 		"clusterNodes": "Nodes",
 		"clusterStorage": "Storage",
+		"inMemoryData": "In-Memory Data",
 		"skills": "Skills",
 		"skillsSettings": "Skills Settings"
 	},
@@ -106,6 +114,7 @@
 		"circuitBreaker": "Automatic fallback when primary endpoints fail",
 		"pricingOverrides": "Scoped pricing overrides",
 		"modelSettings": "Model and routing configuration",
+		"finops": "AI spend across every provider account",
 		"mcpGateway": "MCP configuration",
 		"mcpCatalog": "MCP tool catalog",
 		"mcpLibrary": "Install curated MCP servers",
@@ -150,6 +159,7 @@
 		"caching": "Caching configuration",
 		"security": "Security settings",
 		"warp": "Warp agent configuration",
+		"gateways": "Coding-client sign-in",
 		"proxy": "Proxy configuration",
 		"apiKeys": "API keys management",
 		"performanceTuning": "Performance tuning settings",
@@ -163,11 +173,12 @@
 		"agentSettings": "Agent Gateway configuration",
 		"orgChart": "Budgets and usage across business units, teams and users",
 		"guardrailIncidents": "Requests blocked or flagged by guardrails",
-		"cluster": "Monitor the Bifrost cluster",
+		"systemHealth": "Monitor nodes, storage and in-memory data",
 		"clusterNodes": "Node health, CPU, memory and request rate",
 		"clusterStorage": "Config and logs store databases, pools and slow queries",
+		"inMemoryData": "Entries and estimated size of what each node keeps in memory",
 		"clusterIncidents": "Memory, message delivery and database incidents",
-		"clusterSettings": "Monitoring, sample retention and memory threshold",
+		"clusterSettings": "Snapshots, monitoring, sample retention and memory threshold",
 		"adaptiveRoutingIncidents": "Adaptive routing incidents",
 		"skills": "Manage skills and marketplace settings",
 		"skillsSettings": "Skills marketplace configuration"
@@ -322,6 +333,7 @@
 		"promptRepository": "Prompt Repository",
 		"modelProviders": "Model Providers",
 		"routingTree": "Routing Tree",
+		"systemHealthSettings": "System Health Settings",
 		"userProvisioning": "User Provisioning"
 	},
 	"error": {
@@ -430,6 +442,10 @@
 			"indexStatusUnavailable": "Index status unavailable",
 			"askAdminTurnOn": "Ask an administrator to turn Warp on.",
 			"askAdminSetUp": "Ask an administrator to set Warp up.",
+			"needsBifrostMCP": "Warp needs the Bifrost MCP",
+			"needsBifrostMCPHint": "Set the Bifrost URL so Warp can read this deployment's configuration.",
+			"setUpBifrostMCP": "Set up",
+			"askAdminBifrostMCP": "Ask an administrator to set up the Bifrost MCP for Warp.",
 			"sendsWhenFinished": "Sends when this answer finishes",
 			"remove": "Remove"
 		},
@@ -453,7 +469,15 @@
 			"label": "Question",
 			"skip": "Skip",
 			"orType": "Or type your own answer below.",
-			"skipAnswer": "Use your best judgement and say what you assumed."
+			"skipAnswer": "Use your best judgement and say what you assumed.",
+			"confirm": {
+				"subtitle": "Warp will make this change once you confirm.",
+				"destructiveSubtitle": "Warp will make this change once you confirm. Check it carefully.",
+				"cannotUndo": "This cannot be undone.",
+				"noArguments": "No arguments.",
+				"cancel": "Cancel",
+				"confirm": "Confirm"
+			}
 		},
 		"message": {
 			"whatThisCovers": "What this covers",
@@ -544,6 +568,11 @@
 			}
 		},
 		"errors": {
+			"no_bifrost_mcp": {
+				"summary": "Warp isn't set up on this deployment.",
+				"cause": "Warp needs the Bifrost MCP to read this deployment's configuration, and it is not loaded.",
+				"suggestions": ["Ask an administrator to set the Bifrost URL in Client settings."]
+			},
 			"not_configured": {
 				"summary": "Warp is not configured yet.",
 				"cause": "No provider and model are set, or Warp is switched off in settings.",

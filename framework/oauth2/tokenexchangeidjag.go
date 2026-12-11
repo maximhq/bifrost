@@ -14,7 +14,8 @@ import (
 	"github.com/maximhq/bifrost/core/providers/utils/tokencache"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/lrucache"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 )
 
 // Wire values for the Cross App Access (ID-JAG) profile of token exchange.
@@ -25,6 +26,8 @@ const (
 	// resourceEndpointTTL bounds how long a discovered upstream token endpoint
 	// is reused before discovery runs again.
 	resourceEndpointTTL = time.Hour
+	// resourceEndpointsTable names the state table of discovered endpoints.
+	resourceEndpointsTable = "oauth2_resource_endpoints"
 )
 
 // resourceEndpoint is a cached leg-2 token endpoint for one MCP client URL.
@@ -58,31 +61,56 @@ var errNoAdminRenewSubject = errors.New("admin ID-JAG credential has no identity
 // longer an active Bifrost user, so it is not renewed in their name.
 var errAdminInactive = errors.New("the admin who verified this ID-JAG credential is no longer an active Bifrost user")
 
-// idjagGrantCache holds the ID-JAGs kept for reuse in a bounded LRU, so idle
-// (user, MCP client) pairs cannot grow it without limit. An expired grant is
-// a miss and is dropped on lookup.
+// idjagGrantCache holds the ID-JAGs kept for reuse. A grant is dropped when it expires, so idle
+// (user, MCP client) pairs cannot grow it without limit, and an expired grant read before then is a
+// miss.
 type idjagGrantCache struct {
-	cache *lrucache.Cache[*idjagGrant]
+	cache *livestore.Cache[*idjagGrant]
 }
 
-// newIDJAGGrantCache returns a grant cache bounded to capacity entries.
-func newIDJAGGrantCache(capacity int) *idjagGrantCache {
-	return &idjagGrantCache{cache: lrucache.New(capacity, lrucache.WithValidator(func(g *idjagGrant) bool {
-		return g != nil && time.Now().Before(g.expiresAt)
-	}))}
+// newIDJAGGrantCache creates the grant cache in live.
+func newIDJAGGrantCache(live *livestore.Store) (*idjagGrantCache, error) {
+	// Concurrent requests for one grant share one exchange and its result or error, as the cache
+	// this replaced did.
+	// caller-keyed: Cross App Access grants
+	cache, err := live.NewCache[*idjagGrant](context.Background(), idjagGrantsCache,
+		livestore.WithSharedFills[*idjagGrant](),
+		livestore.WithValidator(func(g *idjagGrant) bool { return g != nil && time.Now().Before(g.expiresAt) }),
+		livestore.WithCacheTTL(func(g *idjagGrant) time.Duration {
+			if g == nil || g.expiresAt.IsZero() {
+				return 0
+			}
+			if ttl := time.Until(g.expiresAt); ttl > 0 {
+				return ttl
+			}
+			return -1
+		}),
+		livestore.WithCacheLabels(idjagGrantLabels))
+	if err != nil {
+		return nil, err
+	}
+	return &idjagGrantCache{cache: cache}, nil
+}
+
+// idjagGrantLabels files a held grant under its user and its MCP client, read from its key, so the
+// user's removal (Store.DeleteByLabel with registry.CallerLabel) and a client-level change drop it
+// without a sweep.
+func idjagGrantLabels(key string, _ *idjagGrant) []string {
+	parts, ok := livestore.DecodeKey(key, 2)
+	if !ok {
+		return nil
+	}
+	return []string{registry.CallerLabel(schemas.MCPAuthModeUser, parts[0]), mcpClientLabel(parts[1])}
 }
 
 // encode is the cache key for k; EncodeKey keeps a user ID from forging the
 // boundary with the client ID.
 func (k idjagGrantKey) encode() string {
-	return lrucache.EncodeKey(k.userID, k.clientID)
+	return livestore.EncodeKey(k.userID, k.clientID)
 }
 
 // load returns the held grant for key while it is still usable.
 func (c *idjagGrantCache) load(key idjagGrantKey) (*idjagGrant, bool) {
-	if c == nil {
-		return nil, false
-	}
 	return c.cache.Get(key.encode())
 }
 
@@ -95,7 +123,7 @@ var errGrantNotHeld = errors.New("id-jag grant not held")
 // eviction landing while the identity provider answers (client deleted, user
 // removed, forced refresh) keeps that grant from being held.
 func (c *idjagGrantCache) issue(ctx context.Context, key idjagGrantKey, issueFn func() (*idjagGrant, error)) (*idjagGrant, error) {
-	if c == nil || key.userID == "" {
+	if key.userID == "" {
 		return issueFn()
 	}
 	grant, err := c.cache.Fill(ctx, key.encode(), func() (*idjagGrant, string, error) {
@@ -113,21 +141,12 @@ func (c *idjagGrantCache) issue(ctx context.Context, key idjagGrantKey, issueFn 
 
 // delete drops the grant held for key.
 func (c *idjagGrantCache) delete(key idjagGrantKey) {
-	if c == nil {
-		return
-	}
 	c.cache.Evict(key.encode())
 }
 
-// evictWhere drops every held grant whose key matches.
-func (c *idjagGrantCache) evictWhere(match func(idjagGrantKey) bool) {
-	if c == nil {
-		return
-	}
-	c.cache.EvictWhere(func(raw string) bool {
-		parts, ok := lrucache.DecodeKey(raw, 2)
-		return ok && match(idjagGrantKey{userID: parts[0], clientID: parts[1]})
-	})
+// evictByMCPClient drops every grant held for the MCP client.
+func (c *idjagGrantCache) evictByMCPClient(mcpClientID string) {
+	c.cache.EvictByLabel(mcpClientLabel(mcpClientID))
 }
 
 // cachedIDJAG returns the held grant for key while it is still usable.
@@ -137,11 +156,6 @@ func (p *OAuth2Provider) cachedIDJAG(key idjagGrantKey) *idjagGrant {
 	}
 	grant, _ := p.idjagGrants.load(key)
 	return grant
-}
-
-// evictIDJAGGrants drops every held grant the predicate matches.
-func (p *OAuth2Provider) evictIDJAGGrants(match func(idjagGrantKey) bool) {
-	p.idjagGrants.evictWhere(match)
 }
 
 // idjagExpiry is when a grant stops being re-presented: the earlier of the
@@ -307,7 +321,7 @@ func (p *OAuth2Provider) redeemIDJAG(ctx context.Context, config *schemas.MCPCli
 	form := url.Values{}
 	form.Set("grant_type", grantTypeJWTBearer)
 	form.Set("assertion", assertion)
-	opts, err := resourceClientAuth(form, cfg, clientID, upstream)
+	opts, err := upstreamClientAuthForm(form, cfg.ResourceClientAuth(), clientID, upstream.endpoint, upstream.authMethods)
 	if err != nil {
 		return nil, fmt.Errorf("authenticate to the upstream authorization server for MCP client %s: %w", config.Name, err)
 	}
@@ -327,21 +341,22 @@ func (p *OAuth2Provider) redeemIDJAG(ctx context.Context, config *schemas.MCPCli
 	return response, nil
 }
 
-// resourceClientAuth adds Bifrost's client authentication at the upstream
-// authorization server to form, returning any request options it needs: a
-// client assertion signed with the configured key (RFC 7523 §2.2; audience the
+// upstreamClientAuthForm adds Bifrost's client authentication at an upstream
+// token endpoint to form, returning any request options it needs: a client
+// assertion signed with the configured key (RFC 7523 §2.2; audience the
 // configured one, else the token endpoint); else the client secret, sent as
-// resource_client_auth_method says or, when unset, with HTTP Basic unless the
-// upstream admits only the body; else client_id alone for a public client.
-func resourceClientAuth(form url.Values, cfg *schemas.MCPTokenExchangeConfig, clientID string, upstream resourceEndpoint) ([]tokenRequestOption, error) {
-	if cfg.UsesResourcePrivateKey() {
+// auth.Method says or, when unset, with HTTP Basic unless authMethods (the
+// server's token_endpoint_auth_methods_supported) admits only the body; else
+// client_id alone for a public client.
+func upstreamClientAuthForm(form url.Values, auth schemas.UpstreamClientAuth, clientID, tokenEndpoint string, authMethods []string) ([]tokenRequestOption, error) {
+	if auth.UsesPrivateKey() {
 		clientAssertion, err := tokencache.SignAssertion(tokencache.JWTBearerConfig{
-			PrivateKeyPEM: cfg.ResourcePrivateKey.GetValue(),
+			PrivateKeyPEM: auth.PrivateKey.GetValue(),
 			Issuer:        clientID,
 			Subject:       clientID,
-			Audience:      cmp.Or(strings.TrimSpace(cfg.ResourceAssertionAudience), upstream.endpoint),
-			KeyID:         cfg.ResourceKeyID,
-			Algorithm:     cfg.ResourceSigningAlgorithm,
+			Audience:      cmp.Or(strings.TrimSpace(auth.AssertionAudience), tokenEndpoint),
+			KeyID:         auth.KeyID,
+			Algorithm:     auth.SigningAlgorithm,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("sign the client assertion: %w", err)
@@ -351,11 +366,11 @@ func resourceClientAuth(form url.Values, cfg *schemas.MCPTokenExchangeConfig, cl
 		form.Set("client_assertion", clientAssertion)
 		return nil, nil
 	}
-	switch secret := strings.TrimSpace(cfg.ResourceClientSecret.GetValue()); {
+	switch secret := strings.TrimSpace(auth.ClientSecret.GetValue()); {
 	case secret == "":
 		form.Set("client_id", clientID)
-	case cfg.ResourceClientAuthMethod == schemas.ResourceClientAuthPost,
-		cfg.ResourceClientAuthMethod == "" && onlyClientSecretPost(upstream.authMethods):
+	case auth.Method == schemas.ClientSecretPost,
+		auth.Method == "" && onlyClientSecretPost(authMethods):
 		form.Set("client_id", clientID)
 		form.Set("client_secret", secret)
 	default:
@@ -418,10 +433,9 @@ func (p *OAuth2Provider) resourceTokenEndpoint(ctx context.Context, config *sche
 	if !schemas.IsHTTPSOrLoopbackURL(issuer) {
 		return resourceEndpoint{}, fmt.Errorf("MCP client %s: token_exchange.audience %q is not an https URL to discover its authorization server from; set token_exchange.resource_token_endpoint", config.Name, issuer)
 	}
-	if v, ok := p.resourceEndpoints.Load(config.ID); ok {
-		cached := v.(resourceEndpoint)
+	if cached, ok := p.resourceEndpoints.Get(config.ID); ok {
 		if cached.issuer == issuer && time.Since(cached.fetchedAt) < resourceEndpointTTL {
-			return cached, nil
+			return *cached, nil
 		}
 	}
 	metadata, err := fetchSingleAuthServerMetadata(ctx, issuer, hasTokenEndpoint, false)
@@ -446,7 +460,7 @@ func (p *OAuth2Provider) resourceTokenEndpoint(ctx context.Context, config *sche
 		return resourceEndpoint{}, fmt.Errorf("authorization server for MCP client %s does not support the jwt-bearer grant needed to redeem an ID-JAG", config.Name)
 	}
 	discovered := resourceEndpoint{issuer: issuer, endpoint: metadata.TokenURL, authMethods: metadata.TokenAuthMethods, fetchedAt: time.Now()}
-	p.resourceEndpoints.Store(config.ID, discovered)
+	p.resourceEndpoints.Put(config.ID, &discovered)
 	return discovered, nil
 }
 

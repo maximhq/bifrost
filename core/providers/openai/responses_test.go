@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 func TestToOpenAIResponsesRequest_PreservesNamedOutputWithoutCallID(t *testing.T) {
@@ -2770,6 +2772,106 @@ func TestToOpenAIResponsesRequest_StripsThoughtSignatureFromCallID(t *testing.T)
 	}
 }
 
+// TestToOpenAIResponsesRequest_EncryptedFunctionArgsOnlyToOpenAI checks a replayed encrypted_function_args
+// reaches OpenAI and no other host, as Codex does, and that the caller's history keeps it.
+func TestToOpenAIResponsesRequest_EncryptedFunctionArgsOnlyToOpenAI(t *testing.T) {
+	type host struct {
+		provider schemas.ModelProvider
+		base     schemas.ModelProvider // set for a custom provider
+		keep     bool
+	}
+	hosts := []host{
+		{provider: schemas.OpenAI, keep: true},
+		{provider: schemas.Azure},
+		{provider: schemas.BedrockMantle},
+		{provider: schemas.Bedrock},
+		{provider: schemas.Vertex},
+		{provider: schemas.XAI},
+		{provider: schemas.OpenRouter},
+		{provider: schemas.Fireworks},
+		{provider: schemas.Perplexity},
+		{provider: schemas.Databricks},
+		{provider: schemas.Baseten},
+		{provider: schemas.BytePlus},
+		{provider: schemas.GithubCopilot},
+		{provider: schemas.VLLM},
+		{provider: "my-openai-compatible", base: schemas.OpenAI},
+	}
+	input := func(args []string) []schemas.ResponsesMessage {
+		return []schemas.ResponsesMessage{
+			{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: new("spawn a worker")}},
+			{Type: new(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: new("call_1"), Name: new("spawn_agent"), Namespace: new("collaboration"),
+				Arguments: new(`{"message":"read clue-a.txt"}`), EncryptedFunctionArgs: new(args)}},
+			{Type: new(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: new("call_1"), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: new("spawned")}}},
+		}
+	}
+	for _, h := range hosts {
+		for name, args := range map[string][]string{"plaintext": {}, "encrypted": {"message"}} {
+			t.Run(string(h.provider)+"/"+name, func(t *testing.T) {
+				ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+				defer cancel()
+				if h.base != "" {
+					ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, h.base)
+				}
+				req := &schemas.BifrostResponsesRequest{Provider: h.provider, Model: "gpt-5.4-mini", Input: input(args)}
+				compact := &schemas.BifrostCompactionRequest{Provider: h.provider, Model: "gpt-5.4-mini", Input: input(args)}
+
+				result := ToOpenAIResponsesRequest(ctx, req)
+				require.NotNil(t, result)
+				body, err := sonic.Marshal(result.Input)
+				require.NoError(t, err)
+				compacted, err := sonic.Marshal(ToOpenAICompactionRequest(ctx, compact).Input)
+				require.NoError(t, err)
+
+				for label, sent := range map[string][]byte{"responses": body, "compaction": compacted} {
+					require.Equal(t, h.keep, strings.Contains(string(sent), `"encrypted_function_args"`), "%s body: %s", label, sent)
+				}
+				require.Equal(t, args, *req.Input[1].ResponsesToolMessage.EncryptedFunctionArgs, "caller's history was mutated")
+			})
+		}
+	}
+}
+
+// TestToOpenAIResponsesRequest_DropsForeignCustomToolCallItemID checks a custom_tool_call id must begin with "ctc".
+func TestToOpenAIResponsesRequest_DropsForeignCustomToolCallItemID(t *testing.T) {
+	for _, tc := range []struct {
+		itemID string
+		keep   bool
+	}{{"fc_x", false}, {"ctc_x", true}} {
+		t.Run(tc.itemID, func(t *testing.T) {
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-5-mini",
+				Input: []schemas.ResponsesMessage{{
+					ID:   schemas.Ptr(tc.itemID),
+					Type: schemas.Ptr(schemas.ResponsesMessageTypeCustomToolCall),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						CallID:                  schemas.Ptr("call_1"),
+						Name:                    schemas.Ptr("code_exec"),
+						ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: "print(1)"},
+					},
+				}},
+			}
+			ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+			defer cancel()
+			converted := ToOpenAIResponsesRequest(ctx, req)
+			got := converted.Input.OpenAIResponsesRequestInputArray[0]
+			if tc.keep != (got.ID != nil && *got.ID == tc.itemID) || (!tc.keep && got.ID != nil) {
+				t.Errorf("id = %v, keep = %v", got.ID, tc.keep)
+			}
+			if got.ResponsesToolMessage == nil || got.ResponsesToolMessage.CallID == nil || *got.ResponsesToolMessage.CallID != "call_1" {
+				t.Error("call_id changed")
+			}
+			if req.Input[0].ID == nil || *req.Input[0].ID != tc.itemID {
+				t.Error("original id was mutated")
+			}
+		})
+	}
+}
+
 // TestToOpenAIResponsesRequest_DropsForeignFunctionCallItemID verifies that a
 // replayed function_call item whose id does not begin with "fc" (e.g. Gemini
 // streaming reuses the "<id>_ts_<sig>" call id as the item id) has its id dropped
@@ -3876,6 +3978,49 @@ func TestToOpenAIResponsesRequest_ContextManagement_ProviderGating(t *testing.T)
 	}
 }
 
+// TestOpenAIResponsesRetrieveAndDelete pins the OpenAI wire of the shared lifecycle
+// handlers: method, path, query and bearer auth out, and the parsed body or upstream error back.
+func TestOpenAIResponsesRetrieveAndDelete(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	received := make(chan string, 1)
+	go fasthttp.Serve(ln, func(ctx *fasthttp.RequestCtx) { //nolint:errcheck
+		received <- string(ctx.Method()) + " " + string(ctx.Request.Header.RequestURI()) + " " + string(ctx.Request.Header.Peek("Authorization"))
+		ctx.SetContentType("application/json")
+		switch {
+		case strings.HasSuffix(string(ctx.Path()), "/resp_missing"):
+			ctx.SetStatusCode(fasthttp.StatusNotFound)
+			ctx.SetBodyString(`{"error":{"message":"Response with id 'resp_missing' not found.","type":"invalid_request_error"}}`)
+		case string(ctx.Method()) == fasthttp.MethodDelete:
+			ctx.SetBodyString(`{"id":"resp_1","object":"response.deleted","deleted":true}`)
+		default:
+			ctx.SetBodyString(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-5","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`)
+		}
+	})
+	provider := &OpenAIProvider{client: &fasthttp.Client{}, networkConfig: schemas.NetworkConfig{BaseURL: "http://" + ln.Addr().String()}}
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-test")}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	retrieved, bifrostErr := provider.ResponsesRetrieve(ctx, key, &schemas.BifrostResponsesRetrieveRequest{ResponseID: "resp_1", Include: []string{"reasoning.encrypted_content"}})
+	require.Nil(t, bifrostErr)
+	require.Equal(t, "GET /v1/responses/resp_1?include=reasoning.encrypted_content Bearer sk-test", <-received)
+	require.Equal(t, "resp_1", *retrieved.ID)
+	require.Equal(t, 5, retrieved.Usage.TotalTokens)
+	require.Equal(t, schemas.OpenAI, retrieved.ExtraFields.Provider)
+
+	deleted, bifrostErr := provider.ResponsesDelete(ctx, key, &schemas.BifrostResponsesDeleteRequest{ResponseID: "resp_1"})
+	require.Nil(t, bifrostErr)
+	require.Equal(t, "DELETE /v1/responses/resp_1 Bearer sk-test", <-received)
+	require.True(t, deleted.Deleted)
+
+	_, bifrostErr = provider.ResponsesRetrieve(ctx, key, &schemas.BifrostResponsesRetrieveRequest{ResponseID: "resp_missing"})
+	<-received
+	require.NotNil(t, bifrostErr)
+	require.Equal(t, fasthttp.StatusNotFound, *bifrostErr.StatusCode)
+	require.Contains(t, bifrostErr.Error.Message, "not found")
+}
+
 func TestBuildResponsesRetrieveQuery_Stream(t *testing.T) {
 	t.Run("emits stream=true and other params when set", func(t *testing.T) {
 		req := &schemas.BifrostResponsesRetrieveRequest{
@@ -4744,7 +4889,7 @@ func TestFilterUnsupportedToolsKeepsShell(t *testing.T) {
 		},
 	}
 
-	req.filterUnsupportedTools(true, schemas.OpenAI)
+	req.filterUnsupportedTools(true, schemas.OpenAI, schemas.ModelCaps{})
 
 	if len(req.Tools) != 1 || req.Tools[0].Type != schemas.ResponsesToolTypeShell {
 		t.Fatalf("shell tool must survive the filter; got %+v", req.Tools)
@@ -5093,7 +5238,7 @@ func TestFilterUnsupportedToolsDropsShellOnBedrockMantle(t *testing.T) {
 
 	t.Run("dropped on bedrock_mantle", func(t *testing.T) {
 		req := newReq()
-		req.filterUnsupportedTools(true, schemas.BedrockMantle)
+		req.filterUnsupportedTools(true, schemas.BedrockMantle, schemas.ModelCaps{})
 		got := types(req.Tools)
 		for _, toolType := range got {
 			if toolType == schemas.ResponsesToolTypeShell {
@@ -5109,7 +5254,7 @@ func TestFilterUnsupportedToolsDropsShellOnBedrockMantle(t *testing.T) {
 
 	t.Run("kept on openai", func(t *testing.T) {
 		req := newReq()
-		req.filterUnsupportedTools(true, schemas.OpenAI)
+		req.filterUnsupportedTools(true, schemas.OpenAI, schemas.ModelCaps{})
 		if got := types(req.Tools); len(got) != 3 || got[0] != schemas.ResponsesToolTypeShell {
 			t.Fatalf("shell must survive on openai; got %v", got)
 		}
@@ -5156,6 +5301,117 @@ func TestApplyPatchReplayKeepsStatus(t *testing.T) {
 	}
 }
 
+// TestFilterUnsupportedToolsVertexKeepsOnlyClientTools pins that Vertex's openai publisher,
+// which runs no hosted tools, receives only tools the client executes, that the dropped types
+// are reported, and that a tool_choice naming a dropped tool is cleared or pruned.
+func TestFilterUnsupportedToolsVertexKeepsOnlyClientTools(t *testing.T) {
+	fn := schemas.ResponsesTool{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("get_weather"), ResponsesToolFunction: &schemas.ResponsesToolFunction{}}
+	clientSearch := schemas.ResponsesTool{Type: schemas.ResponsesToolTypeToolSearch, ResponsesToolToolSearch: &schemas.ResponsesToolToolSearch{Execution: schemas.Ptr(schemas.ToolSearchExecutionClient)}}
+	kept := []schemas.ResponsesTool{
+		fn,
+		{Type: schemas.ResponsesToolTypeCustom, Name: schemas.Ptr("run_sql")},
+		{Type: schemas.ResponsesToolTypeShell},
+		clientSearch,
+	}
+	hosted := []schemas.ResponsesToolType{
+		schemas.ResponsesToolTypeWebSearch, schemas.ResponsesToolTypeWebSearchPreview, schemas.ResponsesToolTypeFileSearch,
+		schemas.ResponsesToolTypeCodeInterpreter, schemas.ResponsesToolTypeImageGeneration, schemas.ResponsesToolTypeMCP,
+		schemas.ResponsesToolTypeComputer, schemas.ResponsesToolTypeComputerUsePreview, schemas.ResponsesToolTypeApplyPatch,
+		schemas.ResponsesToolTypeLocalShell, schemas.ResponsesToolTypeProgrammaticToolCalling, schemas.ResponsesToolTypeWebFetch,
+		schemas.ResponsesToolTypeMemory, schemas.ResponsesToolTypeToolSearch,
+	}
+	tools := append([]schemas.ResponsesTool{}, kept...)
+	wantDropped := make([]string, 0, len(hosted))
+	for _, toolType := range hosted {
+		tools = append(tools, schemas.ResponsesTool{Type: toolType})
+		wantDropped = append(wantDropped, string(toolType))
+	}
+
+	req := &OpenAIResponsesRequest{ResponsesParameters: schemas.ResponsesParameters{Tools: tools}}
+	dropped := req.filterUnsupportedTools(true, schemas.Vertex, schemas.ModelCaps{})
+	require.Equal(t, wantDropped, dropped)
+	require.Len(t, req.Tools, len(kept))
+	for i := range kept {
+		require.Equal(t, kept[i].Type, req.Tools[i].Type)
+	}
+
+	// OpenAI itself keeps every one of these tools and reports nothing.
+	openAIReq := &OpenAIResponsesRequest{ResponsesParameters: schemas.ResponsesParameters{Tools: append([]schemas.ResponsesTool{}, tools...)}}
+	require.Empty(t, openAIReq.filterUnsupportedTools(true, schemas.OpenAI, schemas.ModelCaps{}))
+
+	choiceFor := func(choice *schemas.ResponsesToolChoice) *schemas.ResponsesToolChoice {
+		r := &OpenAIResponsesRequest{ResponsesParameters: schemas.ResponsesParameters{
+			Tools:      []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}, {Type: schemas.ResponsesToolTypeMCP}, fn},
+			ToolChoice: choice,
+		}}
+		r.filterUnsupportedTools(true, schemas.Vertex, schemas.ModelCaps{})
+		return r.ToolChoice
+	}
+	t.Run("choice naming a dropped tool is cleared", func(t *testing.T) {
+		require.Nil(t, choiceFor(&schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{Type: schemas.ResponsesToolChoiceTypeWebSearchPreview}}))
+		require.Nil(t, choiceFor(&schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{Type: "web_search"}}))
+	})
+	t.Run("choice naming a kept tool stays", func(t *testing.T) {
+		choice := &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{Type: schemas.ResponsesToolChoiceTypeFunction, Name: schemas.Ptr("get_weather")}}
+		require.Same(t, choice, choiceFor(choice))
+		required := &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr("required")}
+		require.Same(t, required, choiceFor(required))
+	})
+	t.Run("allowed_tools loses only the dropped entries", func(t *testing.T) {
+		original := &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+			Type: schemas.ResponsesToolChoiceTypeAllowedTools, Mode: schemas.Ptr("required"),
+			Tools: []schemas.ResponsesToolChoiceAllowedToolDef{{Type: "web_search"}, {Type: "mcp", ServerLabel: schemas.Ptr("deepwiki")}, {Type: "function", Name: schemas.Ptr("get_weather")}},
+		}}
+		got := choiceFor(original)
+		require.NotNil(t, got)
+		require.Equal(t, []schemas.ResponsesToolChoiceAllowedToolDef{{Type: "function", Name: schemas.Ptr("get_weather")}}, got.ResponsesToolChoiceStruct.Tools)
+		require.Len(t, original.ResponsesToolChoiceStruct.Tools, 3, "the caller's tool_choice must not be modified")
+		require.Nil(t, choiceFor(&schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+			Type: schemas.ResponsesToolChoiceTypeAllowedTools, Tools: []schemas.ResponsesToolChoiceAllowedToolDef{{Type: "web_search"}},
+		}}))
+	})
+}
+
+// TestFilterUnsupportedToolsVertexFollowsDatasheet pins that a datasheet record for the model on
+// Vertex turns a hosted tool back on without a release, and that each tool reads its own flag.
+func TestFilterUnsupportedToolsVertexFollowsDatasheet(t *testing.T) {
+	hosted := []schemas.ResponsesToolType{
+		schemas.ResponsesToolTypeWebSearch, schemas.ResponsesToolTypeWebSearchPreview, schemas.ResponsesToolTypeFileSearch,
+		schemas.ResponsesToolTypeCodeInterpreter, schemas.ResponsesToolTypeImageGeneration, schemas.ResponsesToolTypeMCP,
+		schemas.ResponsesToolTypeComputer, schemas.ResponsesToolTypeComputerUsePreview, schemas.ResponsesToolTypeApplyPatch,
+		schemas.ResponsesToolTypeProgrammaticToolCalling, schemas.ResponsesToolTypeWebFetch, schemas.ResponsesToolTypeMemory,
+		schemas.ResponsesToolTypeToolSearch, schemas.ResponsesToolTypeLocalShell,
+	}
+	filter := func(caps schemas.ModelCaps) []string {
+		tools := make([]schemas.ResponsesTool, 0, len(hosted))
+		for _, toolType := range hosted {
+			tools = append(tools, schemas.ResponsesTool{Type: toolType})
+		}
+		req := &OpenAIResponsesRequest{ResponsesParameters: schemas.ResponsesParameters{Tools: tools}}
+		return req.filterUnsupportedTools(true, schemas.Vertex, caps)
+	}
+
+	t.Run("every flag on keeps every hosted tool but local_shell and the Anthropic-only web_fetch and memory", func(t *testing.T) {
+		installCapabilityRecord(t, "gpt-6.2-sol", &schemas.ModelCapabilities{
+			SupportsWebSearch: new(true), SupportsFileSearch: new(true), SupportsCodeExecution: new(true),
+			SupportsImageGenTool: new(true), SupportsMCP: new(true), SupportsComputerUse: new(true),
+			SupportsApplyPatch: new(true), SupportsProgrammaticToolCalling: new(true), SupportsWebFetch: new(true),
+			SupportsMemoryTool: new(true), SupportsToolSearch: new(true),
+		})
+		require.Equal(t, []string{
+			string(schemas.ResponsesToolTypeWebFetch), string(schemas.ResponsesToolTypeMemory), string(schemas.ResponsesToolTypeLocalShell),
+		}, filter(schemas.ResolveModelCaps(schemas.Vertex, "gpt-6.2-sol")))
+	})
+	t.Run("one flag on keeps only that tool", func(t *testing.T) {
+		installCapabilityRecord(t, "gpt-6.2-sol", &schemas.ModelCapabilities{SupportsWebSearch: new(true)})
+		dropped := filter(schemas.ResolveModelCaps(schemas.Vertex, "gpt-6.2-sol"))
+		require.NotContains(t, dropped, string(schemas.ResponsesToolTypeWebSearch))
+		require.NotContains(t, dropped, string(schemas.ResponsesToolTypeWebSearchPreview))
+		require.Contains(t, dropped, string(schemas.ResponsesToolTypeCodeInterpreter))
+		require.Len(t, dropped, len(hosted)-2)
+	})
+}
+
 func TestFilterUnsupportedToolsKeepsBareOpenAITools(t *testing.T) {
 	req := &OpenAIResponsesRequest{
 		ResponsesParameters: schemas.ResponsesParameters{
@@ -5166,7 +5422,7 @@ func TestFilterUnsupportedToolsKeepsBareOpenAITools(t *testing.T) {
 		},
 	}
 
-	req.filterUnsupportedTools(true, schemas.OpenAI)
+	req.filterUnsupportedTools(true, schemas.OpenAI, schemas.ModelCaps{})
 
 	if len(req.Tools) != 2 {
 		t.Fatalf("both bare tools must survive the filter; got %+v", req.Tools)
@@ -5413,6 +5669,36 @@ func BenchmarkToOpenAIResponsesRequestInput(b *testing.B) {
 				_ = ToOpenAIResponsesRequest(nil, req)
 			}
 		})
+	}
+}
+
+// BenchmarkToOpenAIResponsesRequestEncryptedFunctionArgs measures a 20-call history on OpenAI and on Azure,
+// with and without encrypted_function_args on the calls.
+func BenchmarkToOpenAIResponsesRequestEncryptedFunctionArgs(b *testing.B) {
+	history := func(withField bool) []schemas.ResponsesMessage {
+		var input []schemas.ResponsesMessage
+		for range 20 {
+			call := &schemas.ResponsesToolMessage{CallID: new("call_bench"), Name: new("spawn_agent"), Arguments: new(`{"message":"go"}`)}
+			if withField {
+				call.EncryptedFunctionArgs = new([]string{})
+			}
+			input = append(input,
+				schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: call},
+				schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: new("call_bench"), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: new("ok")}}})
+		}
+		return input
+	}
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure} {
+		for name, withField := range map[string]bool{"without_field": false, "with_field": true} {
+			b.Run(string(provider)+"/"+name, func(b *testing.B) {
+				req := &schemas.BifrostResponsesRequest{Provider: provider, Model: "gpt-5.4-mini", Input: history(withField)}
+				b.ReportAllocs()
+				for b.Loop() {
+					_ = ToOpenAIResponsesRequest(nil, req)
+				}
+			})
+		}
 	}
 }
 
@@ -5740,6 +6026,173 @@ func TestToOpenAIResponsesRequest_MessageItemWithEncryptedContent(t *testing.T) 
 				require.Len(t, reasoningItems, 1, "the reasoning item must still be replayed: %s", wire)
 				require.JSONEq(t, `"gAAAA-reasoning"`, string(reasoningItems[0]["encrypted_content"]), "a separate reasoning item keeps its token: %s", wire)
 			}
+		})
+	}
+}
+
+// Codex replays function_call items carrying encrypted_content, which decodes into the
+// embedded ResponsesReasoning; the request then went out with summary:null and OpenAI
+// rejected it with "Unknown parameter: 'input[N].summary'".
+func TestToOpenAIResponsesRequest_FunctionCallItemWithEncryptedContent(t *testing.T) {
+	const output = `{"type":"function_call_output","call_id":"call_1","output":"done"}`
+	tests := []struct {
+		name          string
+		call          string
+		wantEncrypted string
+	}{
+		{name: "codex replay with encrypted_content and summary null", call: `{"type":"function_call","id":"fc_keep","status":"completed","call_id":"call_1","name":"spawn_agent","namespace":"collaboration","arguments":"{\"task_name\":\"reader\"}","summary":null,"encrypted_content":"gAAAA-call"}`, wantEncrypted: `"gAAAA-call"`},
+		{name: "empty summary array without encrypted_content", call: `{"type":"function_call","id":"fc_keep","status":"completed","call_id":"call_1","name":"spawn_agent","arguments":"{\"task_name\":\"reader\"}","summary":[]}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := `{"model":"gpt-5-mini","input":[{"role":"user","content":"hi"},` + tt.call + `,` + output + `]}`
+			var request OpenAIResponsesRequest
+			require.NoError(t, sonic.Unmarshal([]byte(body), &request))
+			bifrostRequest := request.ToBifrostResponsesRequest(nil)
+			bifrostRequest.Provider = schemas.OpenAI
+
+			wire, err := sonic.Marshal(ToOpenAIResponsesRequest(nil, bifrostRequest))
+			require.NoError(t, err)
+			var payload struct {
+				Input []map[string]json.RawMessage `json:"input"`
+			}
+			require.NoError(t, sonic.Unmarshal(wire, &payload))
+
+			var item map[string]json.RawMessage
+			for _, in := range payload.Input {
+				if string(in["type"]) == `"function_call"` {
+					item = in
+				}
+			}
+			require.NotNil(t, item, "function_call must not be dropped: %s", wire)
+			require.NotContains(t, item, "summary", "OpenAI rejects summary on a function_call item: %s", wire)
+			if tt.wantEncrypted != "" {
+				require.JSONEq(t, tt.wantEncrypted, string(item["encrypted_content"]), "encrypted_content must survive: %s", wire)
+			}
+			require.JSONEq(t, `"call_1"`, string(item["call_id"]))
+			require.JSONEq(t, `"{\"task_name\":\"reader\"}"`, string(item["arguments"]))
+		})
+	}
+}
+
+// TestToOpenAIResponsesRequest_AccessPrograms_ProviderGating pins OpenAI's
+// Daybreak access_programs selector. It is an OpenAI-only body field, so it must
+// reach api.openai.com (and a custom provider whose base is OpenAI) as sent,
+// including an empty object, and must not reach the other backends that reuse
+// this converter, which do not define it and would reject or ignore it.
+func TestToOpenAIResponsesRequest_AccessPrograms_ProviderGating(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		base     schemas.ModelProvider
+		params   string
+		want     string // expected access_programs JSON on the wire, "" for absent
+	}{
+		{"openai forwards daybreak_blue", schemas.OpenAI, "", `{"access_programs":{"cyber":"daybreak_blue"}}`, `{"cyber":"daybreak_blue"}`},
+		{"openai forwards explicit standard", schemas.OpenAI, "", `{"access_programs":{"cyber":"standard"}}`, `{"cyber":"standard"}`},
+		{"openai forwards empty object", schemas.OpenAI, "", `{"access_programs":{}}`, `{}`},
+		{"custom provider on openai base forwards it", "my-openai", schemas.OpenAI, `{"access_programs":{"cyber":"daybreak_red"}}`, `{"cyber":"daybreak_red"}`},
+		{"openai without it sends nothing", schemas.OpenAI, "", `{}`, ""},
+		{"openai forwards a misspelled member for OpenAI to reject", schemas.OpenAI, "", `{"access_programs":{"cyebr":"daybreak_red"}}`, `{"cyebr":"daybreak_red"}`},
+		{"azure drops it", schemas.Azure, "", `{"access_programs":{"cyber":"daybreak_blue"}}`, ""},
+		{"xai drops it", schemas.XAI, "", `{"access_programs":{"cyber":"daybreak_blue"}}`, ""},
+		{"openrouter drops it", schemas.OpenRouter, "", `{"access_programs":{"cyber":"daybreak_blue"}}`, ""},
+		{"bedrock mantle drops it", schemas.BedrockMantle, "", `{"access_programs":{"cyber":"daybreak_blue"}}`, ""},
+		{"custom provider on azure base drops it", "my-azure", schemas.Azure, `{"access_programs":{"cyber":"daybreak_blue"}}`, ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var params schemas.ResponsesParameters
+			require.NoError(t, sonic.Unmarshal([]byte(tc.params), &params))
+			req := &schemas.BifrostResponsesRequest{
+				Provider: tc.provider,
+				Model:    "gpt-6-sol",
+				Input: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+				}},
+				Params: &params,
+			}
+			ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+			defer cancel()
+			if tc.base != "" {
+				ctx.SetValue(schemas.BifrostContextKeyIsCustomProvider, true)
+				ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, tc.base)
+			}
+
+			out := ToOpenAIResponsesRequest(ctx, req)
+			require.NotNil(t, out)
+			body, err := out.MarshalJSON()
+			require.NoError(t, err)
+
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(body, &fields))
+			got, present := fields["access_programs"]
+			if tc.want == "" {
+				require.False(t, present, "access_programs must not reach %s: %s", tc.provider, body)
+			} else {
+				require.True(t, present, "access_programs missing for %s: %s", tc.provider, body)
+				require.JSONEq(t, tc.want, string(got))
+			}
+			// Dropping it for one provider must not clear the caller's params: a
+			// fallback to OpenAI reuses the same request.
+			if strings.Contains(tc.params, "access_programs") {
+				kept, err := sonic.Marshal(params)
+				require.NoError(t, err)
+				require.Contains(t, string(kept), `"access_programs"`, "converter must not clear the caller's params")
+			}
+		})
+	}
+}
+
+// TestOpenAIResponsesRequest_AccessProgramsNativeRoute pins the /openai/v1/responses
+// ingress: the OpenAI SDK body is decoded into OpenAIResponsesRequest, turned into
+// the neutral request, and must come back out on the OpenAI wire unchanged.
+func TestOpenAIResponsesRequest_AccessProgramsNativeRoute(t *testing.T) {
+	var in OpenAIResponsesRequest
+	require.NoError(t, sonic.Unmarshal([]byte(`{"model":"openai/gpt-6-cyber","input":"hi","safety_identifier":"user-1","access_programs":{"cyber":"daybreak_red"}}`), &in))
+	bifrostReq := in.ToBifrostResponsesRequest(nil)
+	require.NotNil(t, bifrostReq)
+	require.NotNil(t, bifrostReq.Params.AccessPrograms)
+	require.Equal(t, "daybreak_red", *bifrostReq.Params.AccessPrograms.Cyber)
+
+	body, err := ToOpenAIResponsesRequest(nil, bifrostReq).MarshalJSON()
+	require.NoError(t, err)
+	require.Contains(t, string(body), `"access_programs":{"cyber":"daybreak_red"}`)
+}
+
+// The Responses path applies the same root-union gate as chat (rootUnionParams in chat_test.go).
+func TestToOpenAIResponsesRequest_RootSchemaComposition(t *testing.T) {
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		model    string
+		kept     bool
+	}{
+		{schemas.OpenAI, "gpt-4o-mini", false},
+		{schemas.Azure, "gpt-4.1", false},
+		{schemas.OpenAI, "o3", false},
+		{schemas.OpenAI, "gpt-5-mini", true},
+		{schemas.Azure, "gpt-5.2", true},
+		{schemas.OpenAI, "gpt-5.4-mini", true},
+		{schemas.OpenAI, "gpt-5.6-luna", true},
+	} {
+		t.Run(string(tc.provider)+"/"+tc.model, func(t *testing.T) {
+			params := rootUnionParams(t)
+			result := ToOpenAIResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.BifrostResponsesRequest{
+				Provider: tc.provider,
+				Model:    tc.model,
+				Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+				Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
+					Type:                  schemas.ResponsesToolTypeFunction,
+					Name:                  new("fetch_report"),
+					ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: params},
+				}}},
+			})
+			require.NotNil(t, result)
+			require.Len(t, result.Tools, 1)
+			requireRootUnion(t, result.Tools[0].ResponsesToolFunction.Parameters, tc.kept)
+			require.Len(t, params.OneOf, 2, "the caller's schema must not be mutated")
 		})
 	}
 }

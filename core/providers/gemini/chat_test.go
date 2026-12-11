@@ -1,11 +1,13 @@
 package gemini_test
 
 import (
+	"encoding/json"
 	"math"
 	"strings"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/providers/gemini"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -623,4 +625,235 @@ func TestToGeminiChatCompletionRequest_ToolResultNamesMedia(t *testing.T) {
 	assert.Contains(t, response, "chart below")
 	assert.Contains(t, response, "[image/png")
 	assert.Contains(t, response, "[audio/mp3")
+}
+
+func chatRequestWithSeed(seed *int) *schemas.BifrostChatRequest {
+	return &schemas.BifrostChatRequest{
+		Provider: schemas.Gemini,
+		Model:    "gemini-2.5-flash",
+		Input: []schemas.ChatMessage{
+			{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hello")},
+			},
+		},
+		Params: &schemas.ChatParameters{Seed: seed},
+	}
+}
+
+func TestToGeminiChatCompletionRequest_ForwardsSeed(t *testing.T) {
+	geminiReq, err := gemini.ToGeminiChatCompletionRequest(nil, chatRequestWithSeed(schemas.Ptr(42)))
+	require.NoError(t, err)
+	require.NotNil(t, geminiReq)
+	require.NotNil(t, geminiReq.GenerationConfig.Seed)
+	assert.Equal(t, int32(42), *geminiReq.GenerationConfig.Seed)
+}
+
+func TestToGeminiChatCompletionRequest_ForwardsZeroSeed(t *testing.T) {
+	geminiReq, err := gemini.ToGeminiChatCompletionRequest(nil, chatRequestWithSeed(schemas.Ptr(0)))
+	require.NoError(t, err)
+	require.NotNil(t, geminiReq.GenerationConfig.Seed)
+	assert.Equal(t, int32(0), *geminiReq.GenerationConfig.Seed)
+}
+
+func TestToGeminiChatCompletionRequest_OmitsSeedWhenUnset(t *testing.T) {
+	geminiReq, err := gemini.ToGeminiChatCompletionRequest(nil, chatRequestWithSeed(nil))
+	require.NoError(t, err)
+	assert.Nil(t, geminiReq.GenerationConfig.Seed)
+}
+
+func TestToGeminiChatCompletionRequest_RejectsSeedOutsideInt32(t *testing.T) {
+	for _, seed := range []int{math.MaxInt32 + 1, math.MinInt32 - 1} {
+		_, err := gemini.ToGeminiChatCompletionRequest(nil, chatRequestWithSeed(schemas.Ptr(seed)))
+		require.Error(t, err, "seed %d", seed)
+		assert.Contains(t, err.Error(), "seed must be between")
+		assert.True(t, providerUtils.IsInvalidRequestError(err), "seed %d must be a caller error, not an internal one", seed)
+	}
+}
+
+func BenchmarkToGeminiChatCompletionRequest_Seed(b *testing.B) {
+	req := chatRequestWithSeed(schemas.Ptr(42))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := gemini.ToGeminiChatCompletionRequest(nil, req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func responsesRequestWithSeed(seed any) *schemas.BifrostResponsesRequest {
+	return &schemas.BifrostResponsesRequest{
+		Provider: schemas.Gemini,
+		Model:    "gemini-2.5-flash",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+		}},
+		Params: &schemas.ResponsesParameters{ExtraParams: map[string]any{"seed": seed}},
+	}
+}
+
+func TestToGeminiResponsesRequest_ForwardsSeed(t *testing.T) {
+	for _, seed := range []int{0, 42, math.MaxInt32, math.MinInt32} {
+		geminiReq, err := gemini.ToGeminiResponsesRequest(nil, responsesRequestWithSeed(float64(seed)))
+		require.NoError(t, err, "seed %d", seed)
+		require.NotNil(t, geminiReq.GenerationConfig.Seed, "seed %d", seed)
+		assert.Equal(t, int32(seed), *geminiReq.GenerationConfig.Seed)
+	}
+}
+
+func TestToGeminiResponsesRequest_RejectsSeedOutsideInt32(t *testing.T) {
+	for _, seed := range []int{math.MaxInt32 + 1, math.MinInt32 - 1} {
+		_, err := gemini.ToGeminiResponsesRequest(nil, responsesRequestWithSeed(seed))
+		require.Error(t, err, "seed %d", seed)
+		assert.Contains(t, err.Error(), "seed must be between")
+		assert.True(t, providerUtils.IsInvalidRequestError(err), "seed %d must be a caller error, not an internal one", seed)
+	}
+}
+
+// Gemini 2.x sees no parameters in a root oneOf, and Gemini 3 reads one only in AUTO mode
+// (ANY and VALIDATED answer 400), so a union carrying every parameter is flattened unless a
+// datasheet row says the model accepts it; then it goes as declared, with no empty
+// properties beside it. Probed against the Gemini API 2026-11-27.
+func TestToGeminiRequests_RootSchemaComposition(t *testing.T) {
+	const union = `{"type":"object","oneOf":[
+		{"type":"object","properties":{"kind":{"type":"string","const":"sales"},"region":{"type":"string"}},"required":["kind"]},
+		{"type":"object","properties":{"kind":{"type":"string","const":"inventory"},"warehouse":{"type":"string"}},"required":["kind"]}]}`
+	params := func(t *testing.T) *schemas.ToolFunctionParameters {
+		var p schemas.ToolFunctionParameters
+		require.NoError(t, schemas.Unmarshal([]byte(union), &p))
+		return &p
+	}
+	requireSchema := func(t *testing.T, raw []byte, kept bool) {
+		t.Helper()
+		if kept {
+			require.Equal(t, int64(2), gjson.GetBytes(raw, "oneOf.#").Int(), "the union must reach Gemini as declared: %s", raw)
+			require.False(t, gjson.GetBytes(raw, "properties").Exists(), "an empty properties beside the union hides it from Gemini: %s", raw)
+			return
+		}
+		require.False(t, gjson.GetBytes(raw, "oneOf").Exists(), "the union must be flattened: %s", raw)
+		require.Equal(t, `["kind","region","warehouse"]`, gjson.GetBytes(raw, "@this.properties|@keys").Raw)
+	}
+	chat := func(t *testing.T, provider schemas.ModelProvider, model string) []byte {
+		req, err := gemini.ToGeminiChatCompletionRequest(nil, &schemas.BifrostChatRequest{
+			Provider: provider, Model: model,
+			Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+			Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "fetch_report", Parameters: params(t)}}}},
+		})
+		require.NoError(t, err)
+		raw, ok := req.Tools[0].FunctionDeclarations[0].ParametersJSONSchema.(json.RawMessage)
+		require.True(t, ok, "parametersJsonSchema is not raw JSON")
+		return raw
+	}
+	responses := func(t *testing.T, provider schemas.ModelProvider, model string) []byte {
+		req, err := gemini.ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+			Provider: provider, Model: model,
+			Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+			Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
+				Type: schemas.ResponsesToolTypeFunction, Name: new("fetch_report"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: params(t)},
+			}}},
+		})
+		require.NoError(t, err)
+		raw, ok := req.Tools[0].FunctionDeclarations[0].ParametersJSONSchema.(json.RawMessage)
+		require.True(t, ok, "parametersJsonSchema is not raw JSON")
+		return raw
+	}
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		model    string
+		kept     bool
+	}{
+		{schemas.Gemini, "gemini-2.5-flash", false},
+		{schemas.Vertex, "gemini-2.5-pro", false},
+		{schemas.Gemini, "gemini-3.8-flash", false},
+		{schemas.Vertex, "gemini-3.7-flash", false},
+	} {
+		t.Run(string(tc.provider)+"/"+tc.model, func(t *testing.T) {
+			requireSchema(t, chat(t, tc.provider, tc.model), tc.kept)
+			requireSchema(t, responses(t, tc.provider, tc.model), tc.kept)
+		})
+	}
+
+	t.Run("a union beside root properties is sent as declared", func(t *testing.T) {
+		var p schemas.ToolFunctionParameters
+		require.NoError(t, schemas.Unmarshal([]byte(`{"type":"object","properties":{"query":{"type":"string"}},"anyOf":[{"type":"object","minProperties":1}],"required":["query"]}`), &p))
+		req, err := gemini.ToGeminiChatCompletionRequest(nil, &schemas.BifrostChatRequest{
+			Provider: schemas.Gemini, Model: "gemini-2.5-flash",
+			Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+			Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "search", Parameters: &p}}}},
+		})
+		require.NoError(t, err)
+		raw, _ := req.Tools[0].FunctionDeclarations[0].ParametersJSONSchema.(json.RawMessage)
+		require.Equal(t, int64(1), gjson.GetBytes(raw, "anyOf.#").Int(), "%s", raw)
+		require.True(t, gjson.GetBytes(raw, "properties.query").Exists(), "%s", raw)
+	})
+
+	t.Run("datasheet row overrides the fallback", func(t *testing.T) {
+		rows := map[string]bool{"gemini-2.5-flash": true, "gemini-3.8-flash": true}
+		schemas.SetCapabilityResolver(func(_ schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+			if supported, ok := rows[model]; ok {
+				return &schemas.ModelCapabilities{SupportsRootSchemaComposition: new(supported)}
+			}
+			return nil
+		})
+		t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+		requireSchema(t, chat(t, schemas.Gemini, "gemini-2.5-flash"), true)
+		requireSchema(t, responses(t, schemas.Vertex, "gemini-3.8-flash"), true)
+		requireSchema(t, chat(t, schemas.Gemini, "gemini-3.7-flash"), false)
+	})
+}
+
+func TestVertexChatRecursiveToolParameters(t *testing.T) {
+	const parameters = `{"type":"object","required":["filter"],"properties":{"filter":{"$ref":"#/$defs/Filter"}},"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter"}}]}}}`
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		bounded  bool
+	}{{schemas.Vertex, true}, {schemas.Gemini, true}} {
+		t.Run(string(tc.provider), func(t *testing.T) {
+			var params schemas.ChatParameters
+			require.NoError(t, schemas.Unmarshal([]byte(`{"tools":[{"type":"function","function":{"name":"search_records","parameters":`+parameters+`}}]}`), &params))
+			req := &schemas.BifrostChatRequest{
+				Provider: tc.provider,
+				Model:    "gemini-4-carbon",
+				Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("find records")}}},
+				Params:   &params,
+			}
+			out, err := gemini.ToGeminiChatCompletionRequest(nil, req)
+			require.NoError(t, err)
+			wire := string(out.Tools[0].FunctionDeclarations[0].ParametersJSONSchema.(json.RawMessage))
+			if !tc.bounded {
+				assert.Contains(t, wire, `"$ref"`)
+				return
+			}
+			assert.NotContains(t, wire, `"$ref"`)
+			assert.JSONEq(t, `["filter"]`, gjson.Get(wire, "required").Raw)
+			assert.Equal(t, "string", gjson.Get(wire, "properties.filter.anyOf.1.additionalProperties.anyOf.0.type").String())
+		})
+	}
+}
+
+// BenchmarkToBifrostChatCompletionStreamWholeFunctionCall measures the common stream shape:
+// thought text, then a function call sent whole, then the finish chunk.
+func BenchmarkToBifrostChatCompletionStreamWholeFunctionCall(b *testing.B) {
+	var chunks []*gemini.GenerateContentResponse
+	for _, raw := range []string{
+		`{"candidates":[{"content":{"role":"model","parts":[{"text":"Looking up the weather.","thought":true}]}}],"modelVersion":"gemini-3.7-flash"}`,
+		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","id":"c1","args":{"city":"Paris","days":3}},"thoughtSignature":"c2lnbmF0dXJl"}]}}],"modelVersion":"gemini-3.7-flash"}`,
+		`{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":5,"totalTokenCount":10},"modelVersion":"gemini-3.7-flash"}`,
+	} {
+		var chunk gemini.GenerateContentResponse
+		require.NoError(b, json.Unmarshal([]byte(raw), &chunk))
+		chunks = append(chunks, &chunk)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		state := gemini.NewGeminiStreamState()
+		for _, chunk := range chunks {
+			if _, bErr, _ := chunk.ToBifrostChatCompletionStream(state); bErr != nil {
+				b.Fatal(bErr)
+			}
+		}
+	}
 }

@@ -316,9 +316,23 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 			}
 		}
 
+		if request.Params != nil {
+			jsonBody, err = setRawServiceTier(jsonBody, request.Params.ServiceTier)
+			if err != nil {
+				return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+			}
+		}
+
 		jsonBody, err = StripUnsupportedFieldsFromRawBody(jsonBody, cfg.Provider, capModel)
 		if err != nil {
 			return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+		}
+
+		if !cfg.IsCountTokens {
+			jsonBody, err = applyRawDropBlockRetry(ctx, jsonBody, cfg.Provider)
+			if err != nil {
+				return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+			}
 		}
 
 		jsonBody, err = ApplyDefaultEagerInputStreamingToRawBody(jsonBody, cfg.Provider, capModel)
@@ -439,6 +453,9 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 		// body and the headers describing it decided from the same bytes on
 		// both paths.
 		restoreNativeAnthropicRequestSurface(ctx, reqBody, request.Params, cfg.Provider, capModel)
+		if !cfg.IsCountTokens {
+			applyDropBlockRetry(ctx, reqBody, cfg.Provider)
+		}
 
 		AddMissingBetaHeadersToContext(ctx, reqBody, cfg.Provider)
 
@@ -462,6 +479,7 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 				if err != nil {
 					return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
 				}
+				addBetaHeadersForMergedExtraParams(ctx, jsonBody, cfg.Provider, capModel)
 			}
 		}
 
@@ -677,9 +695,23 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 			}
 		}
 
+		if request.Params != nil {
+			jsonBody, err = setRawServiceTier(jsonBody, request.Params.ServiceTier)
+			if err != nil {
+				return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+			}
+		}
+
 		jsonBody, err = StripUnsupportedFieldsFromRawBody(jsonBody, cfg.Provider, capModel)
 		if err != nil {
 			return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+		}
+
+		if !cfg.IsCountTokens {
+			jsonBody, err = applyRawDropBlockRetry(ctx, jsonBody, cfg.Provider)
+			if err != nil {
+				return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
+			}
 		}
 
 		jsonBody, err = ApplyDefaultEagerInputStreamingToRawBody(jsonBody, cfg.Provider, capModel)
@@ -763,6 +795,9 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 		// Anthropic model names, not Bifrost aliases.
 		stripUnsupportedAnthropicFields(reqBody, cfg.Provider, capModel)
 		applyDefaultEagerInputStreaming(reqBody, cfg.Provider, capModel)
+		if !cfg.IsCountTokens {
+			applyDropBlockRetry(ctx, reqBody, cfg.Provider)
+		}
 
 		AddMissingBetaHeadersToContext(ctx, reqBody, cfg.Provider)
 
@@ -786,6 +821,7 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 				if err != nil {
 					return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
 				}
+				addBetaHeadersForMergedExtraParams(ctx, jsonBody, cfg.Provider, capModel)
 			}
 		}
 
@@ -994,4 +1030,20 @@ func moveCachePrefixKeysLast(body []byte) []byte {
 		}
 	}
 	return append(out, '}')
+}
+
+// addBetaHeadersForMergedExtraParams re-derives beta headers from the body after the
+// ExtraParams passthrough merge. The typed derivation runs before the merge, so a field
+// that only arrives through the merge (thinking.block_binding, for one) would otherwise
+// reach the wire without the beta it needs. It goes through the raw-body probe, which
+// scans messages for signals instead of decoding them, with model set to the canonical
+// name so capability gates match it rather than a Bifrost alias. Derivation dedupes by
+// prefix, so headers already added are not repeated. Only reached when passthrough is on
+// and there are extra params to merge.
+func addBetaHeadersForMergedExtraParams(ctx *schemas.BifrostContext, jsonBody []byte, provider schemas.ModelProvider, capModel string) {
+	probeBody, err := providerUtils.SetJSONField(jsonBody, "model", capModel)
+	if err != nil {
+		return
+	}
+	_ = AddMissingBetaHeadersToContextFromRawBody(ctx, probeBody, provider)
 }

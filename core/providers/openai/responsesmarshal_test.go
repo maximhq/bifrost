@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
 
@@ -242,6 +244,27 @@ func TestNormalizeReasoningEffortHonorsProviderCapabilityRecord(t *testing.T) {
 	if got := normalizeReasoningEffort(schemas.VLLM, caps, schemas.ReasoningEffortXHigh); got != schemas.ReasoningEffortHigh {
 		t.Fatalf("normalizeReasoningEffort(vllm, xhigh) with record = %q, want high", got)
 	}
+}
+
+// TestOpenAIRequestsOmitReasoningBlockBinding: reasoning.block_binding is Anthropic's
+// thinking.block_binding, so neither OpenAI wire shape may carry it.
+func TestOpenAIRequestsOmitReasoningBlockBinding(t *testing.T) {
+	binding := &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: schemas.Ptr("drop_block")}
+	responses, err := (&OpenAIResponsesRequest{
+		Model: "gpt-5", Input: OpenAIResponsesRequestInput{OpenAIResponsesRequestInputStr: schemas.Ptr("hi")},
+		ResponsesParameters: schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high"), BlockBinding: binding}},
+	}).MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, "high", gjson.GetBytes(responses, "reasoning.effort").String())
+	require.False(t, gjson.GetBytes(responses, "reasoning.block_binding").Exists(), "responses body: %s", responses)
+
+	chat, err := (&OpenAIChatRequest{
+		Model: "gpt-5", Messages: []OpenAIMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		ChatParameters: schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr("high"), BlockBinding: binding}},
+	}).MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, "high", gjson.GetBytes(chat, "reasoning_effort").String())
+	require.False(t, strings.Contains(string(chat), "block_binding"), "chat body: %s", chat)
 }
 
 func TestOpenAIResponsesRequest_MarshalJSON_InputStringForm(t *testing.T) {
@@ -2534,6 +2557,199 @@ func TestToOpenAIResponsesRequest_RequestLevelCacheTTL(t *testing.T) {
 	}
 }
 
+// TestToOpenAIResponsesRequest_PreGPT56DropsPromptCacheOptions pins that every host
+// A dropped prewarm turns a cache-warming request into a billed generation, and a dropped
+// background_options runs a discounted 2h/8h request at the standard rate.
+func TestToOpenAIResponsesRequest_PrewarmAndBackgroundOptionsReachWire(t *testing.T) {
+	const body = `{"model":"%s","input":"hi","background":true,` +
+		`"background_options":{"completion_window":"2h","continuation_id":"run-1"},` +
+		`"prompt_cache_options":{"prewarm":true,"comparison_response_id":"resp_123","ttl":"30m"}}`
+	for _, model := range []string{"openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "azure/gpt-6.2-sol"} {
+		t.Run(model, func(t *testing.T) {
+			var wire OpenAIResponsesRequest
+			if err := sonic.UnmarshalString(fmt.Sprintf(body, model), &wire); err != nil {
+				t.Fatal(err)
+			}
+			_, raw := marshalResponses(t, wire.ToBifrostResponsesRequest(nil))
+			for path, want := range map[string]string{
+				"prompt_cache_options.prewarm":                "true",
+				"prompt_cache_options.comparison_response_id": "resp_123",
+				"prompt_cache_options.ttl":                    "30m",
+				"background_options.completion_window":        "2h",
+				"background_options.continuation_id":          "run-1",
+			} {
+				if got := gjson.Get(raw, path).String(); got != want {
+					t.Errorf("%s = %q, want %q; raw=%s", path, got, want, raw)
+				}
+			}
+		})
+	}
+
+	t.Run("datasheet can mark background_options unsupported", func(t *testing.T) {
+		installCapabilityRecord(t, "gpt-6.2-sol", &schemas.ModelCapabilities{UnsupportedFields: map[string]bool{"background_options": true}})
+		var wire OpenAIResponsesRequest
+		if err := sonic.UnmarshalString(fmt.Sprintf(body, "openai/gpt-6.2-sol"), &wire); err != nil {
+			t.Fatal(err)
+		}
+		bifrostReq := wire.ToBifrostResponsesRequest(nil)
+		_, raw := marshalResponses(t, bifrostReq)
+		if gjson.Get(raw, "background_options").Exists() {
+			t.Errorf("background_options must be dropped; raw=%s", raw)
+		}
+		if caller, _ := sonic.MarshalString(bifrostReq.Params); !gjson.Get(caller, "background_options").Exists() {
+			t.Error("caller params must not be mutated")
+		}
+	})
+
+	t.Run("absent stays absent", func(t *testing.T) {
+		var wire OpenAIResponsesRequest
+		if err := sonic.UnmarshalString(`{"model":"openai/gpt-6.2-sol","input":"hi"}`, &wire); err != nil {
+			t.Fatal(err)
+		}
+		_, raw := marshalResponses(t, wire.ToBifrostResponsesRequest(nil))
+		if gjson.Get(raw, "background_options").Exists() || gjson.Get(raw, "prompt_cache_options").Exists() {
+			t.Errorf("nothing may be synthesized; raw=%s", raw)
+		}
+	})
+}
+
+// drops prompt_cache_options below gpt-5.6, the first generation documented to accept
+// it, and keeps it on any host serving gpt-5.6 or later.
+func TestToOpenAIResponsesRequest_PreGPT56DropsPromptCacheOptions(t *testing.T) {
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		model    string
+		keep     bool
+	}{
+		{schemas.OpenAI, "gpt-5-mini", false},
+		{schemas.OpenAI, "gpt-5.5", false},
+		{schemas.Azure, "gpt-4o", false},
+		{schemas.OpenAI, "gpt-5.6-luna", true},
+		{schemas.Azure, "gpt-6-luna", true},
+		{schemas.OpenRouter, "openai/gpt-4o-mini", false},
+		{schemas.BedrockMantle, "openai.gpt-5.6-luna", true},
+		{schemas.BedrockMantle, "openai.gpt-oss-120b", false},
+		{schemas.Bedrock, "openai.gpt-oss-120b", false},
+		{schemas.Groq, "openai/gpt-oss-20b", false},
+		{schemas.XAI, "grok-4", false},
+	} {
+		t.Run(string(tc.provider)+"/"+tc.model, func(t *testing.T) {
+			opts := &schemas.PromptCacheOptions{Mode: new("implicit")}
+			req := &schemas.BifrostResponsesRequest{
+				Provider: tc.provider,
+				Model:    tc.model,
+				Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+				Params:   &schemas.ResponsesParameters{PromptCacheOptions: opts},
+			}
+			_, raw := marshalResponses(t, req)
+			if got := gjson.Get(raw, "prompt_cache_options").Exists(); got != tc.keep {
+				t.Errorf("prompt_cache_options present = %v, want %v; raw=%s", got, tc.keep, raw)
+			}
+			if req.Params.PromptCacheOptions != opts {
+				t.Error("caller PromptCacheOptions must not be mutated")
+			}
+		})
+	}
+
+	// A custom provider reports its own name; the model gate applies all the same.
+	for _, base := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure, schemas.Groq} {
+		t.Run("custom "+string(base)+" base", func(t *testing.T) {
+			ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+			defer cancel()
+			ctx.SetValue(schemas.BifrostContextKeyIsCustomProvider, true)
+			ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, base)
+			for _, tc := range []struct {
+				model string
+				keep  bool
+			}{{"gpt-5-mini", false}, {"gpt-5.6-luna", true}} {
+				out := ToOpenAIResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+					Provider: "my-" + base,
+					Model:    tc.model,
+					Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+					Params:   &schemas.ResponsesParameters{PromptCacheOptions: &schemas.PromptCacheOptions{Mode: new("implicit")}},
+				})
+				if got := out.PromptCacheOptions != nil; got != tc.keep {
+					t.Errorf("%s: prompt_cache_options present = %v, want %v", tc.model, got, tc.keep)
+				}
+			}
+		})
+	}
+}
+
+// TestToOpenAIResponsesRequest_PromptCacheOptionsCatalogRow is the Responses counterpart
+// of TestToOpenAIChatRequest_PromptCacheOptionsCatalogRow.
+func TestToOpenAIResponsesRequest_PromptCacheOptionsCatalogRow(t *testing.T) {
+	installCapabilityRecord(t, "gpt-5.6-luna", &schemas.ModelCapabilities{
+		UnsupportedFields: map[string]bool{schemas.FieldPromptCacheOptions: true},
+	})
+	_, raw := marshalResponses(t, &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-5.6-luna",
+		Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+		Params:   &schemas.ResponsesParameters{PromptCacheOptions: &schemas.PromptCacheOptions{Mode: new("implicit")}},
+	})
+	if gjson.Get(raw, "prompt_cache_options").Exists() {
+		t.Errorf("catalog row ignored; raw=%s", raw)
+	}
+}
+
+// TestToOpenAIResponsesRequest_OpenRouterOmitsImplicitCacheMode pins that OpenRouter's
+// Responses endpoint, which accepts prompt_cache_options only with mode "explicit" (live
+// 400 "expected \"explicit\"" for implicit, for no mode with ttl or prewarm, 2026-11-26),
+// receives the object only in explicit mode. Implicit caching is what OpenRouter does when
+// the object is absent, so dropping it degrades the request instead of failing it.
+func TestToOpenAIResponsesRequest_OpenRouterOmitsImplicitCacheMode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts *schemas.PromptCacheOptions
+		want string
+	}{
+		{"implicit only", &schemas.PromptCacheOptions{Mode: new("implicit")}, ""},
+		{"implicit with ttl", &schemas.PromptCacheOptions{Mode: new("implicit"), TTL: new("30m")}, ""},
+		{"implicit with prewarm", &schemas.PromptCacheOptions{Mode: new("implicit"), Prewarm: new(true)}, ""},
+		{"implicit with comparison id", &schemas.PromptCacheOptions{Mode: new("implicit"), ComparisonResponseID: new("resp_1")}, ""},
+		{"no mode with ttl", &schemas.PromptCacheOptions{TTL: new("5m")}, ""},
+		{"no mode with prewarm", &schemas.PromptCacheOptions{Prewarm: new(true)}, ""},
+		{"explicit", &schemas.PromptCacheOptions{Mode: new("explicit")}, `{"mode":"explicit"}`},
+		{"explicit with prewarm and ttl", &schemas.PromptCacheOptions{Mode: new("explicit"), TTL: new("5m"), Prewarm: new(true)}, `{"mode":"explicit","ttl":"5m","prewarm":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenRouter,
+				Model:    "openai/gpt-5.6",
+				Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+				Params:   &schemas.ResponsesParameters{PromptCacheOptions: tc.opts},
+			}
+			before, err := json.Marshal(tc.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, raw := marshalResponses(t, req)
+			if got := gjson.Get(raw, "prompt_cache_options").Raw; got != tc.want {
+				t.Errorf("prompt_cache_options = %s, want %s; raw=%s", got, tc.want, raw)
+			}
+			after, err := json.Marshal(req.Params.PromptCacheOptions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if req.Params.PromptCacheOptions != tc.opts || string(after) != string(before) {
+				t.Errorf("caller PromptCacheOptions must not be mutated: before %s, after %s", before, after)
+			}
+		})
+	}
+
+	// OpenAI itself keeps the explicit default it was sent.
+	_, raw := marshalResponses(t, &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-5.6-luna",
+		Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+		Params:   &schemas.ResponsesParameters{PromptCacheOptions: &schemas.PromptCacheOptions{Mode: new("implicit")}},
+	})
+	if got := gjson.Get(raw, "prompt_cache_options.mode").String(); got != "implicit" {
+		t.Errorf("openai: mode = %q, want implicit; raw=%s", got, raw)
+	}
+}
+
 // TestToOpenAIResponsesRequest_PreGPT56Unaffected pins the negative. Earlier OpenAI
 // models have no prompt_cache_breakpoint field at all, so translating into it would
 // send an unknown key; the serializer's existing strip is the right behaviour there.
@@ -2579,6 +2795,71 @@ func TestToOpenAIResponsesRequest_CacheBreakpointGateReadsDatasheet(t *testing.T
 		}
 		if _, present := m["prompt_cache_options"]; present {
 			t.Errorf("an enabled breakpoint must not switch the request to explicit-only caching; raw=%s", raw)
+		}
+	})
+}
+
+// TestToOpenAIResponsesRequest_VertexCacheBreakpointDefaultsOff pins that GPT-6 on Vertex,
+// which rejects prompt_cache_breakpoint and prompt_cache_options, gets neither while its
+// datasheet says nothing: cache_control is stripped and the caller's prompt_cache_options is
+// dropped, while prompt_cache_key and prompt_cache_retention pass through. A datasheet true
+// turns both on.
+func TestToOpenAIResponsesRequest_VertexCacheBreakpointDefaultsOff(t *testing.T) {
+	cacheParams := func() *schemas.ResponsesParameters {
+		return &schemas.ResponsesParameters{
+			PromptCacheOptions:   &schemas.PromptCacheOptions{Mode: schemas.Ptr("implicit")},
+			PromptCacheKey:       schemas.Ptr("session-1"),
+			PromptCacheRetention: schemas.Ptr("24h"),
+		}
+	}
+
+	// The caller marks the second block with a breakpoint of its own.
+	callerBreakpoint := func(req *schemas.BifrostResponsesRequest) {
+		req.Input[0].Content.ContentBlocks[1].PromptCacheBreakpoint = &schemas.PromptCacheBreakpoint{Mode: schemas.Ptr(PromptCacheBreakpointModeExplicit)}
+	}
+
+	t.Run("no_row", func(t *testing.T) {
+		req := gpt56CacheReq(schemas.Vertex, "gpt-6.2-sol")
+		req.Params = cacheParams()
+		callerBreakpoint(req)
+		m, raw := marshalResponses(t, req)
+		if _, present := firstBlock(t, m, 1, raw)["prompt_cache_breakpoint"]; present {
+			t.Errorf("a caller's own prompt_cache_breakpoint must not reach Vertex; raw=%s", raw)
+		}
+		if req.Input[0].Content.ContentBlocks[1].PromptCacheBreakpoint == nil {
+			t.Errorf("the caller's request must be left as it was")
+		}
+		marked := firstBlock(t, m, 0, raw)
+		if _, present := marked["prompt_cache_breakpoint"]; present {
+			t.Errorf("Vertex must not receive prompt_cache_breakpoint; raw=%s", raw)
+		}
+		if _, present := marked["cache_control"]; present {
+			t.Errorf("cache_control must not reach Vertex; raw=%s", raw)
+		}
+		if _, present := m["prompt_cache_options"]; present {
+			t.Errorf("Vertex must not receive prompt_cache_options; raw=%s", raw)
+		}
+		if m["prompt_cache_key"] != "session-1" || m["prompt_cache_retention"] != "24h" {
+			t.Errorf("prompt_cache_key and prompt_cache_retention must pass through; raw=%s", raw)
+		}
+	})
+
+	t.Run("datasheet_true", func(t *testing.T) {
+		installProviderCapabilityRecords(t, "gpt-6.2-sol", map[schemas.ModelProvider]*schemas.ModelCapabilities{
+			schemas.Vertex: {SupportsPromptCacheBreakpoint: new(true)},
+		})
+		req := gpt56CacheReq(schemas.Vertex, "gpt-6.2-sol")
+		req.Params = cacheParams()
+		callerBreakpoint(req)
+		m, raw := marshalResponses(t, req)
+		if _, present := firstBlock(t, m, 0, raw)["prompt_cache_breakpoint"]; !present {
+			t.Errorf("datasheet true must enable the breakpoint on Vertex; raw=%s", raw)
+		}
+		if _, present := firstBlock(t, m, 1, raw)["prompt_cache_breakpoint"]; !present {
+			t.Errorf("datasheet true must keep the caller's own breakpoint on Vertex; raw=%s", raw)
+		}
+		if _, present := m["prompt_cache_options"]; !present {
+			t.Errorf("datasheet true must keep the caller's prompt_cache_options on Vertex; raw=%s", raw)
 		}
 	})
 }
@@ -2924,6 +3205,62 @@ func TestOpenAIResponsesRequest_MarshalJSON_StripsMediaResolution(t *testing.T) 
 	// The source request is shared across retries and fallbacks, so sanitizing must copy.
 	if input.OpenAIResponsesRequestInputArray[0].Content.ContentBlocks[0].MediaResolution == nil {
 		t.Error("sanitization must not mutate the caller's request")
+	}
+}
+
+// Gemini's per-part video_metadata rides on the same shared block as media_resolution, so a
+// /genai video request that falls back to OpenAI must have it stripped for the same reason.
+func TestOpenAIResponsesRequest_MarshalJSON_StripsVideoMetadata(t *testing.T) {
+	messageType := schemas.ResponsesMessageTypeMessage
+	role := schemas.ResponsesInputMessageRoleUser
+	fileURL := "https://www.youtube.com/watch?v=abc123"
+	callID := "call_1"
+	videoBlock := func() schemas.ResponsesMessageContentBlock {
+		return schemas.ResponsesMessageContentBlock{
+			Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+			ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+			VideoMetadata:                         &schemas.VideoMetadata{StartOffset: new("2s"), EndOffset: new("12s")},
+		}
+	}
+
+	input := OpenAIResponsesRequestInput{
+		OpenAIResponsesRequestInputArray: []schemas.ResponsesMessage{
+			{
+				Type:    &messageType,
+				Role:    &role,
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{videoBlock()}},
+			},
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: &callID,
+					Output: &schemas.ResponsesToolMessageOutputStruct{
+						ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{videoBlock()},
+					},
+				},
+			},
+		},
+	}
+
+	data, err := input.MarshalJSON()
+	if err != nil {
+		t.Fatalf("MarshalJSON returned error: %v", err)
+	}
+	if strings.Contains(string(data), "video_metadata") {
+		t.Errorf("video_metadata must not reach OpenAI's wire, got: %s", string(data))
+	}
+	// Each block is checked at its own path, so dropping either one fails.
+	for _, path := range []string{"0.content.0.file_url", "1.output.0.file_url"} {
+		if got := gjson.GetBytes(data, path).String(); got != fileURL {
+			t.Errorf("%s = %q, want %q: stripping video_metadata must not drop the file, got: %s", path, got, fileURL, string(data))
+		}
+	}
+	// The source request is shared across retries and fallbacks, so neither block may be mutated.
+	if input.OpenAIResponsesRequestInputArray[0].Content.ContentBlocks[0].VideoMetadata == nil {
+		t.Error("sanitization must not mutate the caller's message block")
+	}
+	if input.OpenAIResponsesRequestInputArray[1].ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[0].VideoMetadata == nil {
+		t.Error("sanitization must not mutate the caller's tool-output block")
 	}
 }
 
@@ -3503,5 +3840,193 @@ func assertFunctionCallOutputFileIsDataURL(t *testing.T, pdf string, fileType *s
 	}
 	if strings.Contains(raw, "file_type") {
 		t.Fatalf("file_type must not reach OpenAI; raw=%s", raw)
+	}
+}
+
+// A Gemini server search replays with its definitions on the output item and no references on the
+// call. The supplied output is kept, so the tools it loaded are there for the call that follows.
+func TestToOpenAIResponsesRequest_KeepsSuppliedToolSearchOutput(t *testing.T) {
+	input := []schemas.ResponsesMessage{
+		toolSearchUserTurn(),
+		{
+			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeToolSearchCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("ts_1"), Execution: schemas.Ptr("server"), Arguments: schemas.Ptr(`{"query":"fx"}`)},
+		},
+		{
+			Type:                  schemas.Ptr(schemas.ResponsesMessageTypeToolSearchOutput),
+			ToolSearchOutputTools: json.RawMessage(`[{"type":"function","name":"convert_currency","parameters":{"type":"object","properties":{}}}]`),
+			ResponsesToolMessage:  &schemas.ResponsesToolMessage{CallID: schemas.Ptr("ts_1"), Execution: schemas.Ptr("server")},
+		},
+	}
+	raw, _, wireInput := toolSearchWire(t, schemas.OpenAI, "gpt-6-sol", []schemas.ResponsesTool{deferredWeatherTool()}, input)
+	outs := wireItemsOfType(wireInput, "tool_search_output")
+	if len(outs) != 1 || outs[0].Get("tools.0.name").String() != "convert_currency" || outs[0].Get("execution").String() != "server" {
+		t.Fatalf("want one hosted tool_search_output with the supplied definition, got %s", raw)
+	}
+	if outs[0].Get("call_id").Exists() {
+		t.Errorf("a hosted output carries no call_id: %s", outs[0].Raw)
+	}
+}
+
+// A caller that replays Gemini's signed search items sends them as JSON, which is kept verbatim. They
+// are rebuilt in OpenAI's hosted shape, which has no call_id, with the definitions the search loaded.
+// An item without a signature is the caller's own OpenAI item and stays as it was sent.
+func TestToOpenAIResponsesRequest_RebuildsSignedToolSearchReplay(t *testing.T) {
+	decode := func(items ...string) []schemas.ResponsesMessage {
+		input := []schemas.ResponsesMessage{toolSearchUserTurn()}
+		for _, itemJSON := range items {
+			var item schemas.ResponsesMessage
+			if err := schemas.Unmarshal([]byte(itemJSON), &item); err != nil {
+				t.Fatal(err)
+			}
+			input = append(input, item)
+		}
+		return input
+	}
+	const tools = `"tools":[{"type":"function","name":"convert_currency","parameters":{"type":"object","properties":{}}}]`
+	input := decode(
+		`{"type":"tool_search_call","id":"ts_1","call_id":"ts_1","execution":"server","status":"completed","arguments":{"function_names":["convert_currency"]},"encrypted_content":"c2ln"}`,
+		`{"type":"tool_search_output","call_id":"ts_1","execution":"server","status":"completed",`+tools+`,"encrypted_content":"c2ln"}`,
+		`{"type":"function_call","call_id":"fc_1","name":"convert_currency","arguments":"{}"}`,
+		`{"type":"function_call","call_id":"fc_2","name":"get_time","arguments":"{}"}`,
+	)
+	raw, _, wireInput := toolSearchWire(t, schemas.OpenAI, "gpt-6-sol", []schemas.ResponsesTool{deferredWeatherTool()}, input)
+	calls, outs := wireItemsOfType(wireInput, "tool_search_call"), wireItemsOfType(wireInput, "tool_search_output")
+	if len(calls) != 1 || len(outs) != 1 {
+		t.Fatalf("want one call and one output, got %s", raw)
+	}
+	if calls[0].Get("call_id").Exists() || outs[0].Get("call_id").Exists() || strings.Contains(string(raw), "c2ln") {
+		t.Errorf("hosted items carry no call_id and no signature: %s", raw)
+	}
+	if calls[0].Get("arguments.function_names.0").String() != "convert_currency" || outs[0].Get("tools.0.name").String() != "convert_currency" {
+		t.Errorf("the search and the definitions it loaded are kept: %s", raw)
+	}
+	if !outs[0].Get("tools.0.defer_loading").Bool() {
+		t.Errorf("OpenAI refuses a loaded tool that is not deferred: %s", raw)
+	}
+
+	fcs := wireItemsOfType(wireInput, "function_call")
+	if len(fcs) != 2 || fcs[0].Get("namespace").String() != "convert_currency" || fcs[1].Get("namespace").Exists() {
+		t.Errorf("a call to a loaded function names its namespace, and no other call does: %s", raw)
+	}
+	if input[3].ResponsesToolMessage != nil && input[3].Namespace != nil {
+		t.Errorf("the caller's items are not modified")
+	}
+
+	// The pair is found by the id its items share, before a long one is shortened for OpenAI.
+	long := "ts_" + strings.Repeat("x", 20) + "_ts_" + strings.Repeat("s", MaxToolCallIDLength)
+	raw, _, wireInput = toolSearchWire(t, schemas.OpenAI, "gpt-6-sol", []schemas.ResponsesTool{deferredWeatherTool()}, decode(
+		`{"type":"tool_search_call","call_id":"`+long+`","execution":"server","status":"completed","arguments":{"function_names":["convert_currency"]},"encrypted_content":"c2ln"}`,
+		`{"type":"tool_search_output","call_id":"`+long+`","execution":"server","status":"completed",`+tools+`}`))
+	if outs := wireItemsOfType(wireInput, "tool_search_output"); len(outs) != 1 || outs[0].Get("call_id").Exists() {
+		t.Errorf("the output of a signed call with a long id is rebuilt too: %s", raw)
+	}
+
+	// A pair is rebuilt whole when either item is signed.
+	const callItem, outputItem = `{"type":"tool_search_call","call_id":"ts_1","execution":"server","status":"completed","arguments":{"function_names":["convert_currency"]}`, `{"type":"tool_search_output","call_id":"ts_1","execution":"server","status":"completed",` + tools
+	for _, pair := range [][]string{{callItem + `,"encrypted_content":"c2ln"}`, outputItem + `}`}, {callItem + `}`, outputItem + `,"encrypted_content":"c2ln"}`}} {
+		raw, _, wireInput := toolSearchWire(t, schemas.OpenAI, "gpt-6-sol", []schemas.ResponsesTool{deferredWeatherTool()}, decode(append(pair, `{"type":"function_call","call_id":"fc_1","name":"convert_currency","arguments":"{}"}`)...))
+		outs, fcs := wireItemsOfType(wireInput, "tool_search_output"), wireItemsOfType(wireInput, "function_call")
+		if len(wireItemsOfType(wireInput, "tool_search_call")) != 1 || len(outs) != 1 || outs[0].Get("call_id").Exists() || outs[0].Get("tools.0.name").String() != "convert_currency" || fcs[0].Get("namespace").String() != "convert_currency" {
+			t.Errorf("one signed item of a pair: %s", raw)
+		}
+	}
+
+	const own = `{"type":"tool_search_output","id":"tso_1","call_id":null,"execution":"server","status":"completed",` + tools + `}`
+	raw, _, _ = toolSearchWire(t, schemas.OpenAI, "gpt-6-sol", []schemas.ResponsesTool{deferredWeatherTool()}, decode(own))
+	if !strings.Contains(string(raw), own) {
+		t.Errorf("an unsigned item is sent as it came: %s", raw)
+	}
+}
+
+// A Gemini tool search item's signature goes only to Google. It is removed on OpenAI egress from
+// the typed field and from the bytes a verbatim item is re-emitted from, for every model.
+func TestToOpenAIResponsesRequest_StripsToolSearchSignature(t *testing.T) {
+	for _, model := range []string{"gpt-4o", "gpt-6-sol"} {
+		for _, itemJSON := range []string{
+			`{"type":"tool_search_output","execution":"server","call_id":"ts_1","status":"completed","tools":[{"type":"function","name":"f"}],"encrypted_content":"c2ln"}`,
+			`{"type":"tool_search_call","execution":"server","call_id":"ts_1","status":"completed","arguments":{"query":"x"},"encrypted_content":"c2ln"}`,
+		} {
+			var item schemas.ResponsesMessage
+			if err := schemas.Unmarshal([]byte(itemJSON), &item); err != nil {
+				t.Fatal(err)
+			}
+			input := []schemas.ResponsesMessage{toolSearchUserTurn(), item}
+			raw, _, _ := toolSearchWire(t, schemas.OpenAI, model, []schemas.ResponsesTool{deferredWeatherTool()}, input)
+			if strings.Contains(string(raw), "c2ln") {
+				t.Errorf("%s: the signature reached OpenAI: %s", model, raw)
+			}
+			kept, err := schemas.Marshal(input[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(kept), "c2ln") {
+				t.Errorf("the caller's item lost its signature: %s", kept)
+			}
+		}
+	}
+}
+
+func TestClaudeHistoryLongMessageID(t *testing.T) {
+	long := "msg_" + strings.Repeat("a", 61) + "_item_0"
+	short := "msg_" + strings.Repeat("b", 60)
+	role := schemas.ResponsesInputMessageRoleAssistant
+	req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-5", Input: []schemas.ResponsesMessage{
+		{ID: &long, Role: &role, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Earlier answer")}},
+		{ID: &short, Role: &role, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Another answer")}},
+	}}
+	out := ToOpenAIResponsesRequest(nil, req)
+	raw, err := schemas.MarshalSorted(out)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), long)
+	require.Contains(t, string(raw), short)
+	require.Contains(t, string(raw), "Earlier answer")
+	require.Equal(t, long, *req.Input[0].ID)
+}
+
+// BenchmarkOpenAIResponsesInputMarshal measures the input marshal, which strips Gemini-only block
+// fields, on a message and a tool output without them and with video_metadata.
+func BenchmarkOpenAIResponsesInputMarshal(b *testing.B) {
+	build := func(vm *schemas.VideoMetadata) OpenAIResponsesRequestInput {
+		fileURL, text, callID := "https://example.com/clip.mp4", "describe", "call_1"
+		file := func() schemas.ResponsesMessageContentBlock {
+			return schemas.ResponsesMessageContentBlock{
+				Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+				ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+				VideoMetadata:                         vm,
+			}
+		}
+		return OpenAIResponsesRequestInput{OpenAIResponsesRequestInputArray: []schemas.ResponsesMessage{
+			{
+				Type: new(schemas.ResponsesMessageTypeMessage),
+				Role: new(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: &text}, file(),
+				}},
+			},
+			{
+				Type: new(schemas.ResponsesMessageTypeFunctionCallOutput),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: &callID,
+					Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{file()}},
+				},
+			},
+		}}
+	}
+	for _, c := range []struct {
+		name  string
+		input OpenAIResponsesRequestInput
+	}{
+		{"no_gemini_fields", build(nil)},
+		{"video_metadata", build(&schemas.VideoMetadata{StartOffset: new("2s"), EndOffset: new("12s")})},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := c.input.MarshalJSON(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

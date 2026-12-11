@@ -2564,6 +2564,7 @@ func TestWarpToolsAcceptEveryLogsFilter(t *testing.T) {
 	notAnArgument := map[string]string{
 		"roots_only":     "a display mode of the Logs page (grouped), not a question about traffic",
 		"group_sessions": "a display mode of the Logs page (sessions collapsed), not a question about traffic",
+		"model_group_by": "controls aggregation in model rankings and histograms",
 		"ranking_limit":  "set from each tool's own limit argument",
 	}
 	var schema struct {
@@ -2588,7 +2589,7 @@ func TestWarpToolsAcceptEveryLogsFilter(t *testing.T) {
 		"routing_engine_used": []any{"loadbalancing"}, "complexity_tiers": []any{"COMPLEX"}, "complexity_mechanisms": []any{"semantic"},
 		"tool_call_names": []any{"get_weather"}, "user_agents": []any{"curl/8"},
 		"metadata_filters": map[string]any{"env": "prod"}, "session_id": "sess-1", "parent_request_id": "req-0", "request_id": "req-1",
-		"missing_cost_only": true, "agent_names": []any{"support-bot"}, "agent_correlation_id": "corr-1",
+		"missing_cost_only": true, "safeguard_classifier_only": true, "agent_names": []any{"support-bot"}, "agent_correlation_id": "corr-1",
 		"model_router_ids": []any{"support"},
 	}, Now())
 	require.NoError(t, err)
@@ -2606,13 +2607,14 @@ func TestWarpToolsAcceptEveryLogsFilter(t *testing.T) {
 	require.Equal(t, "req-0", filters.ParentRequestID)
 	require.Equal(t, "req-1", filters.RequestID)
 	require.True(t, filters.MissingCostOnly)
+	require.True(t, filters.SafeguardClassifierOnly)
 	require.Equal(t, []string{"support-bot"}, filters.AgentNames)
 	require.Equal(t, "corr-1", filters.AgentCorrelationID)
 
 	// Refused, not dropped.
 	for _, bad := range []map[string]any{
 		{"metadata_filters": map[string]any{"env": 1}}, {"metadata_filters": "env=prod"}, {"metadata_filters": map[string]any{}},
-		{"session_id": "  "}, {"request_id": 7}, {"missing_cost_only": "yes"},
+		{"session_id": "  "}, {"request_id": 7}, {"missing_cost_only": "yes"}, {"safeguard_classifier_only": 1},
 	} {
 		_, err := parseFilters(bad, Now())
 		require.Error(t, err, "%v", bad)
@@ -2655,7 +2657,11 @@ func TestWarpRanksAndLinksRoutingDimensions(t *testing.T) {
 
 	content := systemInstructions(&schemas.WarpConfig{}, true)
 	require.Contains(t, content, "Per routing rule, provider key, alias, routing engine, complexity tier or tool call: query_usage_by")
+	// Without the management tools, how a rule is configured is out of reach.
 	require.Contains(t, content, "how a routing rule is configured")
+	// With them, it is a management-tool question, not a traffic one.
+	withManagement := systemInstructionsFor(&schemas.WarpConfig{}, toolAvailability{semantic: true, management: true})
+	require.Contains(t, withManagement, "A question about how something is configured goes to the management tools")
 }
 
 // A row says which rule, key and alias handled it, so a list of requests can be

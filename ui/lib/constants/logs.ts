@@ -36,6 +36,7 @@ export const KnownProvidersNames = [
 	"wafer",
 	"minimax",
 	"byteplus",
+	"machgen",
 	"baseten",
 	"kimchi",
 	"databricks",
@@ -84,6 +85,11 @@ export const EmbeddingSupportedProviders: readonly ProviderName[] = [
 	"kimchi",
 	"github-copilot",
 ] as const;
+
+// Built-in providers whose Bifrost implementation rejects chat requests (Chat
+// Completions and Responses). Also checked against a custom provider's base type,
+// since the base decides what the provider can serve.
+export const ChatUnsupportedProviders: readonly ProviderName[] = ["elevenlabs", "machgen", "runway", "soniox", "typesafe"] as const;
 
 export const Statuses = ["success", "error", "processing", "cancelled"] as const;
 
@@ -200,6 +206,7 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	wafer: "Wafer",
 	minimax: "MiniMax",
 	byteplus: "BytePlus",
+	machgen: "MachGen",
 	baseten: "Baseten",
 	kimchi: "Kimchi",
 	databricks: "Databricks",
@@ -542,3 +549,10 @@ export const ComplexityTierColors = {
 } as const;
 
 export type Status = (typeof Statuses)[number];
+
+/**
+ * Filter value for the team, customer, business unit, user, virtual key and project filters that
+ * matches entries with no owner on that dimension: the rows the dashboard rankings count as
+ * "Unassigned", which use this same id.
+ */
+export const UNASSIGNED_FILTER_ID = "unassigned";
