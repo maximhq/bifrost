@@ -946,14 +946,11 @@ type VertexRAGStore struct {
 }
 
 // FileSearch is a tool to retrieve knowledge from Semantic Retrieval corpora (File Search stores).
+// A store name looks like `fileSearchStores/my-file-search-store-123`.
 type FileSearch struct {
-	// Optional. The names of the file_search_stores to retrieve from.
-	// Example: `fileSearchStores/my-file-search-store-123`
-	FileSearchStoreNames []string `json:"fileSearchStoreNames,omitempty"`
-	// Optional. The number of semantic retrieval chunks to retrieve.
-	TopK *int32 `json:"topK,omitempty"`
-	// Optional. Metadata filter to apply to the semantic retrieval documents and chunks.
-	MetadataFilter string `json:"metadataFilter,omitempty"`
+	FileSearchStoreNames []string `json:"fileSearchStoreNames,omitempty"` // Optional. Names of the file_search_stores to retrieve from.
+	TopK                 *int32   `json:"topK,omitempty"`                 // Optional. Number of semantic retrieval chunks to retrieve.
+	MetadataFilter       string   `json:"metadataFilter,omitempty"`       // Optional. Metadata filter for the retrieved documents and chunks.
 
 	raw json.RawMessage // ingress bytes, see nativeToolJSON
 }

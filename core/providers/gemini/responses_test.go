@@ -4204,3 +4204,101 @@ func BenchmarkConvertGeminiContentsToResponsesMessages_SignedFunctionCalls(b *te
 		convertGeminiContentsToResponsesMessages(contents)
 	}
 }
+
+func groundedResponse(finish FinishReason, gm *GroundingMetadata) *GenerateContentResponse {
+	return &GenerateContentResponse{
+		ModelVersion: "gemini-3.6-flash",
+		Candidates: []*Candidate{{
+			Content:           &Content{Role: "model", Parts: []*Part{{Text: "answer"}}},
+			FinishReason:      finish,
+			GroundingMetadata: gm,
+		}},
+	}
+}
+
+func TestWebOnlyGroundingIsNotStashedInProviderExtraFields(t *testing.T) {
+	gm := &GroundingMetadata{
+		WebSearchQueries: []string{"q"},
+		SearchEntryPoint: &SearchEntryPoint{RenderedContent: "<div>x</div>"},
+		GroundingChunks:  []*GroundingChunk{{Web: &GroundingChunkWeb{URI: "https://a.example", Title: "A"}}},
+		GroundingSupports: []*GroundingSupport{{
+			Segment:               &Segment{Text: "answer", EndIndex: 6},
+			GroundingChunkIndices: []int32{0},
+		}},
+	}
+	b := groundedResponse(FinishReasonStop, gm).ToResponsesBifrostResponsesResponse()
+	assert.NotContains(t, b.ProviderExtraFields, "groundingMetadata")
+
+	back := ToGeminiResponsesResponse(b)
+	got := back.Candidates[0].GroundingMetadata
+	require.NotNil(t, got)
+	assert.Equal(t, gm.GroundingChunks, got.GroundingChunks)
+	assert.Equal(t, gm.WebSearchQueries, got.WebSearchQueries)
+	require.NotNil(t, got.SearchEntryPoint)
+	assert.Equal(t, "<div>x</div>", got.SearchEntryPoint.RenderedContent)
+}
+
+func TestRAGGroundingStashIsSlimAndRoundTrips(t *testing.T) {
+	gm := &GroundingMetadata{
+		RetrievalQueries: []string{"q"},
+		SearchEntryPoint: &SearchEntryPoint{RenderedContent: "<div>x</div>"},
+		GroundingChunks: []*GroundingChunk{{RetrievedContext: &GroundingChunkRetrievedContext{
+			DocumentName: "doc", Title: "T", Text: "chunk text",
+		}}},
+	}
+	b := groundedResponse(FinishReasonStop, gm).ToResponsesBifrostResponsesResponse()
+	stashed, ok := b.ProviderExtraFields["groundingMetadata"].(*GroundingMetadata)
+	require.True(t, ok)
+	assert.Nil(t, stashed.SearchEntryPoint)
+	assert.Equal(t, "chunk text", stashed.GroundingChunks[0].RetrievedContext.Text)
+	assert.NotNil(t, gm.SearchEntryPoint, "the source metadata must not be mutated")
+
+	back := ToGeminiResponsesResponse(b)
+	got := back.Candidates[0].GroundingMetadata
+	require.NotNil(t, got)
+	assert.Equal(t, "chunk text", got.GroundingChunks[0].RetrievedContext.Text)
+	assert.Equal(t, []string{"q"}, got.RetrievalQueries)
+}
+
+func TestRecitationCandidateKeepsGroundingAndCitations(t *testing.T) {
+	gm := &GroundingMetadata{GroundingChunks: []*GroundingChunk{{RetrievedContext: &GroundingChunkRetrievedContext{
+		DocumentName: "doc", Text: "chunk text",
+	}}}}
+	g := groundedResponse(FinishReasonRecitation, gm)
+	g.Candidates[0].CitationMetadata = &CitationMetadata{}
+	g.Candidates = append(g.Candidates, &Candidate{Index: 1, FinishReason: FinishReasonStop})
+
+	b := g.ToResponsesBifrostResponsesResponse()
+	assert.Contains(t, b.ProviderExtraFields, "groundingMetadata")
+	assert.Contains(t, b.ProviderExtraFields, "citationMetadata")
+	assert.Contains(t, b.ProviderExtraFields, "additionalCandidates")
+}
+
+func TestBuildGroundingMetadataIgnoresForeignAnnotationIndex(t *testing.T) {
+	call := &schemas.ResponsesMessage{
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			Action: &schemas.ResponsesToolMessageActionStruct{
+				ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+					Query: schemas.Ptr("q"),
+					Sources: []schemas.ResponsesWebSearchToolCallActionSearchSource{
+						{Type: "url", URL: "https://example.com/a"},
+						{Type: "url", URL: "https://example.com/b"},
+					},
+				},
+			},
+		},
+	}
+	annotations := []schemas.ResponsesOutputMessageContentTextAnnotation{{
+		Type:       "url_citation",
+		Index:      schemas.Ptr(0),
+		URL:        schemas.Ptr("https://example.com/b"),
+		Text:       schemas.Ptr("seg"),
+		StartIndex: schemas.Ptr(0),
+		EndIndex:   schemas.Ptr(3),
+	}}
+
+	gm := buildGroundingMetadataFromWebSearch(call, annotations, nil)
+	require.NotNil(t, gm)
+	require.Len(t, gm.GroundingSupports, 1)
+	assert.Equal(t, []int32{1}, gm.GroundingSupports[0].GroundingChunkIndices)
+}

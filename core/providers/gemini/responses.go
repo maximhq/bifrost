@@ -354,10 +354,18 @@ func (response *GenerateContentResponse) ToResponsesBifrostResponsesResponse() *
 				}
 				// A blocked first candidate says nothing about the others; carry them so
 				// ToGeminiResponsesResponse still returns every candidate.
+				blockedExtra := map[string]interface{}{}
+				if grounding := groundingMetadataForExtraFields(candidate.GroundingMetadata); grounding != nil {
+					blockedExtra["groundingMetadata"] = grounding
+				}
+				if candidate.CitationMetadata != nil {
+					blockedExtra["citationMetadata"] = candidate.CitationMetadata
+				}
 				if len(response.Candidates) > 1 {
-					bifrostResp.ProviderExtraFields = map[string]interface{}{
-						"additionalCandidates": response.Candidates[1:],
-					}
+					blockedExtra["additionalCandidates"] = response.Candidates[1:]
+				}
+				if len(blockedExtra) > 0 {
+					bifrostResp.ProviderExtraFields = blockedExtra
 				}
 
 				return bifrostResp
@@ -402,8 +410,8 @@ func (response *GenerateContentResponse) ToResponsesBifrostResponsesResponse() *
 		if candidate.URLContextMetadata != nil {
 			extraFields["urlContextMetadata"] = candidate.URLContextMetadata
 		}
-		if candidate.GroundingMetadata != nil {
-			extraFields["groundingMetadata"] = candidate.GroundingMetadata
+		if grounding := groundingMetadataForExtraFields(candidate.GroundingMetadata); grounding != nil {
+			extraFields["groundingMetadata"] = grounding
 		}
 		if candidate.CitationMetadata != nil {
 			extraFields["citationMetadata"] = candidate.CitationMetadata
@@ -939,7 +947,7 @@ func buildGeminiTerminalCandidate(
 			candidate.URLContextMetadata = urlContext
 		}
 		if grounding := extractGeminiGroundingMetadata(bifrostResp.ProviderExtraFields["groundingMetadata"]); grounding != nil {
-			candidate.GroundingMetadata = grounding
+			candidate.GroundingMetadata = withSearchEntryPoint(grounding, lastRenderedContent)
 		}
 		if citations := extractGeminiCitationMetadata(bifrostResp.ProviderExtraFields["citationMetadata"]); citations != nil {
 			candidate.CitationMetadata = citations
@@ -953,6 +961,42 @@ func buildGeminiTerminalCandidate(
 	}
 
 	return candidate
+}
+
+// groundingMetadataForExtraFields returns the part of groundingMetadata that the neutral
+// web_search_call item and url_citation annotations cannot rebuild, or nil when
+// buildGroundingMetadataFromWebSearch reproduces it. Metadata made only of web and image
+// chunks is rebuildable. Anything else (retrieved-context or maps chunks, retrieval
+// metadata or queries) is kept as a shallow copy without searchEntryPoint, which is
+// restored from the rendered_content message. retrievedContext.text stays because the
+// neutral source has no field for it.
+func groundingMetadataForExtraFields(m *GroundingMetadata) *GroundingMetadata {
+	if m == nil {
+		return nil
+	}
+	rebuildable := m.GoogleMapsWidgetContextToken == "" && m.RetrievalMetadata == nil &&
+		len(m.RetrievalQueries) == 0 && len(m.SourceFlaggingUris) == 0
+	for _, chunk := range m.GroundingChunks {
+		if chunk == nil || chunk.Maps != nil || chunk.RetrievedContext != nil || (chunk.Web == nil && chunk.Image == nil) {
+			rebuildable = false
+			break
+		}
+	}
+	if rebuildable {
+		return nil
+	}
+	slim := *m
+	slim.SearchEntryPoint = nil
+	return &slim
+}
+
+func withSearchEntryPoint(m *GroundingMetadata, renderedContent *string) *GroundingMetadata {
+	if m == nil || m.SearchEntryPoint != nil || renderedContent == nil || *renderedContent == "" {
+		return m
+	}
+	restored := *m
+	restored.SearchEntryPoint = &SearchEntryPoint{RenderedContent: *renderedContent}
+	return &restored
 }
 
 // extractGeminiGroundingMetadata decodes a *GroundingMetadata value from ProviderExtraFields.
@@ -1465,7 +1509,7 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 					candidate.URLContextMetadata = urlContext
 				}
 				if grounding := extractGeminiGroundingMetadata(bifrostResp.Response.ProviderExtraFields["groundingMetadata"]); grounding != nil {
-					candidate.GroundingMetadata = grounding
+					candidate.GroundingMetadata = withSearchEntryPoint(grounding, state.RenderedContent)
 				}
 				if citations := extractGeminiCitationMetadata(bifrostResp.Response.ProviderExtraFields["citationMetadata"]); citations != nil {
 					candidate.CitationMetadata = citations
@@ -3112,10 +3156,12 @@ func closeGeminiOpenItems(state *GeminiResponsesStreamState, groundingMetadata *
 	if state.URLContextMetadata != nil {
 		extraFields["urlContextMetadata"] = state.URLContextMetadata
 	}
-	if groundingMetadata != nil {
-		extraFields["groundingMetadata"] = groundingMetadata
-	} else if state.GroundingMetadata != nil {
-		extraFields["groundingMetadata"] = state.GroundingMetadata
+	if grounding := groundingMetadataForExtraFields(groundingMetadata); grounding != nil {
+		extraFields["groundingMetadata"] = grounding
+	} else if groundingMetadata == nil {
+		if grounding := groundingMetadataForExtraFields(state.GroundingMetadata); grounding != nil {
+			extraFields["groundingMetadata"] = grounding
+		}
 	}
 	if state.CitationMetadata != nil {
 		extraFields["citationMetadata"] = state.CitationMetadata
@@ -3941,8 +3987,8 @@ const geminiNativeToolsExtraParamKey = "gemini_native_tools"
 // geminiNativeOnlyTools returns, for each tools[] entry, a copy holding only the tool kinds
 // convertGeminiToolsToResponsesTools cannot express (retrieval with vertexAiSearch /
 // vertexRagStore / externalApi, fileSearch, googleSearchRetrieval, enterpriseWebSearch,
-// googleMaps, urlContext, computerUse). Dropping them silently turned a grounded /genai
-// request into an ungrounded 200, so they are carried verbatim and Google judges them.
+// googleMaps, urlContext, computerUse). The neutral schema cannot represent these tools
+// losslessly, so they are carried verbatim and Google validates them.
 // Returns nil when there are none, so requests without such tools pay nothing.
 func geminiNativeOnlyTools(tools []Tool) []Tool {
 	var native []Tool
@@ -6414,7 +6460,8 @@ func buildGroundingMetadataFromWebSearch(webSearchCall *schemas.ResponsesMessage
 
 		// Map annotation to chunk indices, preferring explicit source index, then (URL, Title), then URL.
 		var candidateIndices []int32
-		if annotation.Index != nil && *annotation.Index >= 0 && *annotation.Index < len(sourceToChunkIdx) && sourceToChunkIdx[*annotation.Index] >= 0 {
+		if annotation.Index != nil && *annotation.Index >= 0 && *annotation.Index < len(sourceToChunkIdx) && sourceToChunkIdx[*annotation.Index] >= 0 &&
+			(annotation.URL == nil || action.Sources[*annotation.Index].URL == *annotation.URL) {
 			candidateIndices = []int32{sourceToChunkIdx[*annotation.Index]}
 		} else if annotation.URL != nil {
 			candidateIndices = urlToIndexMap[*annotation.URL]
