@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -3119,6 +3121,258 @@ func TestVFSLookupsIgnoreServersOutsideCodeMode(t *testing.T) {
 	msg, err = mode.handleReadToolFile(context.Background(), vfsToolCall(t, map[string]string{"fileName": "servers/nope.pyi"}))
 	if content, isError := vfsToolResponse(t, msg, err); !isError || strings.Contains(content, "codey.report") {
 		t.Fatalf("a miss must list code mode servers only, got (isError=%v):\n%s", isError, content)
+	}
+}
+
+func describedTool(name, description string, params ...string) schemas.ChatTool {
+	properties := schemas.NewOrderedMap()
+	for _, p := range params {
+		properties.Set(p, map[string]interface{}{"type": "string", "description": p + " value"})
+	}
+	return schemas.ChatTool{Function: &schemas.ChatToolFunction{
+		Name:        name,
+		Description: schemas.Ptr(description),
+		Parameters:  &schemas.ToolFunctionParameters{Type: "object", Properties: properties},
+	}}
+}
+
+// newServersCodeMode builds a tool-level code mode whose clients are the named code mode
+// servers, with no tools yet.
+func newServersCodeMode(servers ...string) (*StarlarkCodeMode, *testClientManager) {
+	mode := NewStarlarkCodeMode(&codemcp.CodeModeConfig{BindingLevel: schemas.CodeModeBindingLevelTool, ToolExecutionTimeout: time.Second}, nil)
+	manager := &testClientManager{clients: map[string]*schemas.MCPClientState{}, tools: map[string][]schemas.ChatTool{}}
+	for _, name := range servers {
+		manager.clients[name] = &schemas.MCPClientState{Name: name, ExecutionConfig: &schemas.MCPClientConfig{ID: name + "-id", Name: name, IsCodeModeClient: true}}
+	}
+	mode.clientManager = manager
+	return mode, manager
+}
+
+func readFileContent(t *testing.T, mode *StarlarkCodeMode, fileName string) string {
+	t.Helper()
+	msg, err := mode.handleReadToolFile(context.Background(), schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-read"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Arguments: fmt.Sprintf(`{"fileName":%q}`, fileName)},
+	})
+	if err != nil || msg == nil || msg.Content == nil || msg.Content.ContentStr == nil {
+		t.Fatalf("readToolFile(%s) failed: %v", fileName, err)
+	}
+	return *msg.Content.ContentStr
+}
+
+func getToolDocsContent(t *testing.T, mode *StarlarkCodeMode, server, tool string) string {
+	t.Helper()
+	msg, err := mode.handleGetToolDocs(context.Background(), schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-docs"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Arguments: fmt.Sprintf(`{"server":%q,"tool":%q}`, server, tool)},
+	})
+	if err != nil || msg == nil || msg.Content == nil || msg.Content.ContentStr == nil {
+		t.Fatalf("getToolDocs(%s, %s) failed: %v", server, tool, err)
+	}
+	return *msg.Content.ContentStr
+}
+
+// listedServerFiles returns the files listToolFiles lists for server, as servers/<server>/<file>.
+func listedServerFiles(t *testing.T, mode *StarlarkCodeMode, server string) []string {
+	t.Helper()
+	msg, err := mode.handleListToolFiles(context.Background(), schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr("call-list")})
+	if err != nil || msg == nil || msg.Content == nil || msg.Content.ContentStr == nil {
+		t.Fatalf("listToolFiles failed: %v", err)
+	}
+	// The listing renders a server directory as "  <server>/" followed by its
+	// files, one level deeper.
+	var files []string
+	inServer := false
+	for _, line := range strings.Split(*msg.Content.ContentStr, "\n") {
+		switch {
+		case line == "  "+server+"/":
+			inServer = true
+		case inServer && strings.HasPrefix(line, "    "):
+			files = append(files, "servers/"+server+"/"+strings.TrimSpace(line))
+		default:
+			inServer = false
+		}
+	}
+	return files
+}
+
+// Colliding tools each get a callable name that names exactly that tool: the
+// listed file, the def name and the getToolDocs name in its stub, and the
+// executeToolCode binding all reach the same tool, whatever order the tools
+// are listed in.
+func TestCollidingToolNamesStayConsistent(t *testing.T) {
+	mode, manager := newServersCodeMode("crm")
+	byEmail := describedTool("crm-get-user", "Fetch a user by email", "email")
+	byID := describedTool("crm-get_user", "Look up a user record", "id")
+	byName := describedTool("crm-Get User", "Find a user by name", "name")
+	suffixed := describedTool("crm-get_user_2", "List user groups", "group")
+	descriptions := []string{"Fetch a user by email", "Look up a user record", "Find a user by name", "List user groups"}
+	defLine := regexp.MustCompile(`(?m)^def (\w+)\(`)
+	docsName := regexp.MustCompile(`getToolDocs\(server="crm", tool="([^"]+)"\)`)
+
+	for _, tools := range [][]schemas.ChatTool{{byEmail, byID, byName, suffixed}, {suffixed, byName, byID, byEmail}} {
+		manager.tools["crm"] = tools
+		files := listedServerFiles(t, mode, "crm")
+		if len(files) != len(tools) {
+			t.Fatalf("expected one file per crm tool, got %v", files)
+		}
+		bindings := map[string][]string{}
+		for _, tool := range tools {
+			bindings["crm"] = append(bindings["crm"], tool.Function.Name)
+		}
+		seen := map[string]bool{}
+		for _, file := range files {
+			stub := readFileContent(t, mode, file)
+			// readToolFile matches file names case-insensitively, so the
+			// uppercase path must read the same stub, suffixed names included.
+			upper := "servers/crm/" + strings.ToUpper(strings.TrimSuffix(strings.TrimPrefix(file, "servers/crm/"), ".pyi")) + ".pyi"
+			if got := readFileContent(t, mode, upper); got != stub {
+				t.Fatalf("%s reads another stub than %s:\n%s\nwant:\n%s", upper, file, got, stub)
+			}
+			description := ""
+			for _, d := range descriptions {
+				if strings.Contains(stub, d) {
+					if description != "" {
+						t.Fatalf("%s documents more than one tool:\n%s", file, stub)
+					}
+					description = d
+				}
+			}
+			if description == "" || seen[description] {
+				t.Fatalf("%s does not document its own tool:\n%s", file, stub)
+			}
+			seen[description] = true
+			def := defLine.FindStringSubmatch(stub)
+			if def == nil || "servers/crm/"+def[1]+".pyi" != file {
+				t.Fatalf("%s: def name does not match the file:\n%s", file, stub)
+			}
+			docs := docsName.FindStringSubmatch(stub)
+			if docs == nil || docs[1] != def[1] {
+				t.Fatalf("%s: getToolDocs guidance does not name the tool:\n%s", file, stub)
+			}
+			if doc := getToolDocsContent(t, mode, "crm", docs[1]); !strings.Contains(doc, description) {
+				t.Fatalf("getToolDocs(%s) documents another tool:\n%s", docs[1], doc)
+			}
+			if doc := getToolDocsContent(t, mode, "crm", strings.ToUpper(docs[1])); !strings.Contains(doc, description) {
+				t.Fatalf("getToolDocs(%s) documents another tool:\n%s", strings.ToUpper(docs[1]), doc)
+			}
+			var called string
+			result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), "result = crm."+def[1]+"()", bindings,
+				func(_ context.Context, _, tool string, _ map[string]interface{}, _ func(string)) (interface{}, error) {
+					called = tool
+					return "ok", nil
+				})
+			if result.Errors != nil {
+				t.Fatalf("crm.%s failed: %+v", def[1], result.Errors)
+			}
+			for _, tool := range tools {
+				if tool.Function.Name == called && *tool.Function.Description != description {
+					t.Fatalf("crm.%s called %s, but its stub documents %q", def[1], called, description)
+				}
+			}
+		}
+	}
+}
+
+// A raw name that is itself a valid identifier names its own tool both in the
+// sandbox and in getToolDocs: Get_User is crm-Get_User's raw name, so the
+// hyphen alias of crm-Get-User must not take it.
+func TestExactRawIdentifierBindsItsOwnTool(t *testing.T) {
+	mode, manager := newServersCodeMode("crm")
+	byEmail := describedTool("crm-Get-User", "Fetch a user by email", "email")
+	byID := describedTool("crm-Get_User", "Look up a user record", "id")
+	for _, tools := range [][]schemas.ChatTool{{byEmail, byID}, {byID, byEmail}} {
+		manager.tools["crm"] = tools
+		if doc := getToolDocsContent(t, mode, "crm", "Get_User"); !strings.Contains(doc, "Look up a user record") {
+			t.Fatalf("getToolDocs(Get_User) documents another tool:\n%s", doc)
+		}
+		var called string
+		result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), "result = crm.Get_User()",
+			map[string][]string{"crm": {tools[0].Function.Name, tools[1].Function.Name}},
+			func(_ context.Context, _, tool string, _ map[string]interface{}, _ func(string)) (interface{}, error) {
+				called = tool
+				return "ok", nil
+			})
+		if result.Errors != nil || called != "crm-Get_User" {
+			t.Fatalf("crm.Get_User() called %q (errors %+v), want crm-Get_User", called, result.Errors)
+		}
+	}
+}
+
+// A hyphen alias that executeToolCode binds documents the tool it calls, not
+// another tool whose alias only matches when case is ignored: crm.Get_User
+// calls crm-Get-User, whichever order the server lists the two tools in.
+func TestBoundHyphenAliasDocumentsItsOwnTool(t *testing.T) {
+	mode, manager := newServersCodeMode("crm")
+	byEmail := describedTool("crm-GET-USER", "Fetch a user by email", "email")
+	byID := describedTool("crm-Get-User", "Look up a user record", "id")
+	for _, tools := range [][]schemas.ChatTool{{byEmail, byID}, {byID, byEmail}} {
+		manager.tools["crm"] = tools
+		var called string
+		result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), "result = crm.Get_User()",
+			map[string][]string{"crm": {tools[0].Function.Name, tools[1].Function.Name}},
+			func(_ context.Context, _, tool string, _ map[string]interface{}, _ func(string)) (interface{}, error) {
+				called = tool
+				return "ok", nil
+			})
+		if result.Errors != nil || called != "crm-Get-User" {
+			t.Fatalf("crm.Get_User() called %q (errors %+v), want crm-Get-User", called, result.Errors)
+		}
+		if doc := getToolDocsContent(t, mode, "crm", "Get_User"); !strings.Contains(doc, "Look up a user record") {
+			t.Fatalf("getToolDocs(Get_User) documents another tool:\n%s", doc)
+		}
+		if stub := readFileContent(t, mode, "servers/crm/Get_User.pyi"); !strings.Contains(stub, "Look up a user record") {
+			t.Fatalf("readToolFile(servers/crm/Get_User.pyi) reads another tool:\n%s", stub)
+		}
+	}
+}
+
+// A case-insensitive reference names only the tool whose callable name it
+// lowercases to: SEARCH reads crm-search, not crm-ſearch, even though Unicode
+// case folding maps ſ (U+017F) to s, in both listing orders. Uppercase
+// suffixed names are covered by TestCollidingToolNamesStayConsistent.
+func TestCaseInsensitiveReferenceIgnoresUnicodeFolding(t *testing.T) {
+	mode, manager := newServersCodeMode("crm")
+	longS := describedTool("crm-ſearch", "Search with a long s", "q")
+	plain := describedTool("crm-search", "Search the plain way", "q")
+	for _, tools := range [][]schemas.ChatTool{{longS, plain}, {plain, longS}} {
+		manager.tools["crm"] = tools
+		if stub := readFileContent(t, mode, "servers/crm/SEARCH.pyi"); !strings.Contains(stub, "Search the plain way") {
+			t.Fatalf("readToolFile(servers/crm/SEARCH.pyi) with order %s, %s reads another tool:\n%s", tools[0].Function.Name, tools[1].Function.Name, stub)
+		}
+		if doc := getToolDocsContent(t, mode, "crm", "SEARCH"); !strings.Contains(doc, "Search the plain way") {
+			t.Fatalf("getToolDocs(SEARCH) with order %s, %s documents another tool:\n%s", tools[0].Function.Name, tools[1].Function.Name, doc)
+		}
+	}
+}
+
+// Servers whose names differ only by case: the listed path or server name
+// reads that exact server's file and docs, not an ambiguity error or whichever
+// server map iteration reaches first.
+func TestCaseDistinctServersReadExactServer(t *testing.T) {
+	mode, manager := newServersCodeMode("crm", "CRM")
+	manager.tools["crm"] = []schemas.ChatTool{describedTool("crm-lookup", "Fetch a user by email", "email")}
+	manager.tools["CRM"] = []schemas.ChatTool{describedTool("CRM-lookup", "Look up a user record", "id")}
+	for server, description := range map[string]string{"crm": "Fetch a user by email", "CRM": "Look up a user record"} {
+		files := listedServerFiles(t, mode, server)
+		if len(files) != 1 || files[0] != "servers/"+server+"/lookup.pyi" {
+			t.Fatalf("listToolFiles lists %v for %s", files, server)
+		}
+		for range 20 {
+			if stub := readFileContent(t, mode, files[0]); !strings.Contains(stub, description) {
+				t.Fatalf("readToolFile(%s) did not read %s's tool:\n%s", files[0], server, stub)
+			}
+			if doc := getToolDocsContent(t, mode, server, "lookup"); !strings.Contains(doc, description) {
+				t.Fatalf("getToolDocs(%s, lookup) did not document %s's tool:\n%s", server, server, doc)
+			}
+		}
+	}
+	// A name that matches neither exactly is still ambiguous.
+	if stub := readFileContent(t, mode, "servers/Crm/lookup.pyi"); !strings.Contains(stub, "Multiple servers match") {
+		t.Fatalf("readToolFile(servers/Crm/lookup.pyi) was not reported as ambiguous:\n%s", stub)
+	}
+	if doc := getToolDocsContent(t, mode, "Crm", "lookup"); !strings.Contains(doc, "Multiple servers match") {
+		t.Fatalf("getToolDocs(Crm, lookup) was not reported as ambiguous:\n%s", doc)
 	}
 }
 

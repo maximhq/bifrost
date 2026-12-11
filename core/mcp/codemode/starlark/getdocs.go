@@ -72,24 +72,35 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	var matchedClientName string
 	var matchedTool *schemas.ChatTool
 	requestedServer := serverName
-	match := func(servers []string) {
+	match := func(servers []string) *schemas.ChatMessage {
 		var toolCandidates []string
 		serverName, toolCandidates = normalizeDocsArgs(requestedServer, toolName, servers)
-		for clientName, tools := range availableToolsPerClient {
-			if len(tools) == 0 || !strings.EqualFold(clientName, serverName) || !s.isCodeModeServer(ctx, clientName) {
-				continue
+		clientName, candidates := s.matchCodeModeServer(ctx, availableToolsPerClient, serverName)
+		if len(candidates) > 1 {
+			errorMsg := fmt.Sprintf("Multiple servers match '%s':\n", serverName)
+			for _, name := range candidates {
+				errorMsg += fmt.Sprintf("  - %s\n", name)
 			}
-			matchedClientName = clientName
-			for _, candidate := range toolCandidates {
-				if matchedTool = findToolReference(tools, clientName, candidate); matchedTool != nil {
-					break
-				}
-			}
-			return
+			errorMsg += "\nUse the exact server name from listToolFiles."
+			return createToolResponseMessage(toolCall, errorMsg, true)
 		}
+		if clientName == "" {
+			return nil
+		}
+		matchedClientName = clientName
+		tools := availableToolsPerClient[clientName]
+		for _, candidate := range toolCandidates {
+			if i := findToolReference(tools, candidate, clientName); i >= 0 {
+				matchedTool = &tools[i]
+				break
+			}
+		}
+		return nil
 	}
 	servers := serverNames(availableToolsPerClient)
-	match(servers)
+	if resp := match(servers); resp != nil {
+		return resp, nil
+	}
 
 	// Handle server not found
 	if matchedClientName == "" {
@@ -97,7 +108,9 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 		// names again against the code mode servers alone before reporting the miss.
 		codeModeServers := s.codeModeServers(ctx, availableToolsPerClient)
 		if len(codeModeServers) < len(servers) {
-			match(codeModeServers)
+			if resp := match(codeModeServers); resp != nil {
+				return resp, nil
+			}
 		}
 		if matchedClientName == "" {
 			errorMsg := fmt.Sprintf("Server '%s' not found. Available servers are:\n", serverName)
@@ -111,10 +124,11 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	// Handle tool not found
 	if matchedTool == nil {
 		tools := availableToolsPerClient[matchedClientName]
+		names := callableChatToolNames(matchedClientName, tools)
 		var availableTools []string
 		for _, tool := range tools {
 			if tool.Function != nil {
-				availableTools = append(availableTools, getCanonicalToolName(matchedClientName, tool.Function.Name))
+				availableTools = append(availableTools, names[tool.Function.Name])
 			}
 		}
 		errorMsg := fmt.Sprintf("Tool '%s' not found in server '%s'. Available tools are:\n", toolName, matchedClientName)
@@ -125,19 +139,9 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	}
 
 	// Generate detailed documentation using generateTypeDefinitions
-	docContent := generateTypeDefinitions(matchedClientName, []schemas.ChatTool{*matchedTool}, true, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
+	docContent := generateTypeDefinitions(matchedClientName, []schemas.ChatTool{*matchedTool}, callableChatToolNames(matchedClientName, availableToolsPerClient[matchedClientName]), true, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
 
 	return createToolResponseMessage(toolCall, docContent, false), nil
-}
-
-// findToolReference returns the tool in tools that toolName refers to, or nil.
-func findToolReference(tools []schemas.ChatTool, clientName, toolName string) *schemas.ChatTool {
-	for i, tool := range tools {
-		if tool.Function != nil && matchesToolReference(toolName, clientName, tool.Function.Name) {
-			return &tools[i]
-		}
-	}
-	return nil
 }
 
 // normalizeDocsArgs lets getToolDocs accept the spellings readToolFile does: server as
@@ -188,13 +192,14 @@ func stripServerPrefix(tool, server string) string {
 // generateTypeDefinitions generates Python documentation with docstrings from ChatTool schemas.
 // jsonModuleAvailable says whether the sandbox's json module is reachable, so the docs only point at
 // json.decode when a script can call it.
-func generateTypeDefinitions(clientName string, tools []schemas.ChatTool, isToolLevel bool, instructions string, jsonModuleAvailable bool) string {
+// names maps each raw tool name to its callable name (see callableToolNames).
+func generateTypeDefinitions(clientName string, tools []schemas.ChatTool, names map[string]string, isToolLevel bool, instructions string, jsonModuleAvailable bool) string {
 	var sb strings.Builder
 
 	// Write comprehensive header
 	sb.WriteString("# ============================================================================\n")
 	if isToolLevel && len(tools) == 1 && tools[0].Function != nil {
-		sb.WriteString(fmt.Sprintf("# Documentation for %s.%s tool\n", clientName, getCanonicalToolName(clientName, tools[0].Function.Name)))
+		sb.WriteString(fmt.Sprintf("# Documentation for %s.%s tool\n", clientName, names[tools[0].Function.Name]))
 	} else {
 		sb.WriteString(fmt.Sprintf("# Documentation for %s MCP server\n", clientName))
 	}
@@ -239,7 +244,7 @@ func generateTypeDefinitions(clientName string, tools []schemas.ChatTool, isTool
 		}
 
 		originalToolName := tool.Function.Name
-		toolName := getCanonicalToolName(clientName, originalToolName)
+		toolName := names[originalToolName]
 		description := ""
 		if tool.Function.Description != nil {
 			description = *tool.Function.Description
