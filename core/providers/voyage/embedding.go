@@ -128,6 +128,29 @@ func readEmbeddingOptions(name string, model voyageModel, params *schemas.Embedd
 	return opts, nil
 }
 
+// followRawBody makes the response decoding follow a raw request body, which is what Voyage answers:
+// output_dtype and input_type come from the body, not from the typed request, which a raw body
+// may not match. A body that is not available (large-payload passthrough) leaves the options as
+// they are.
+func (o *embeddingOptions) followRawBody(ctx *schemas.BifrostContext, body []byte) {
+	if len(body) == 0 {
+		return
+	}
+	if raw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !raw {
+		return
+	}
+	o.dtypeRequested = schemas.EmbeddingEncodingFloat
+	switch dtype := providerUtils.GetJSONField(body, "output_dtype").String(); dtype {
+	case schemas.EmbeddingEncodingInt8, schemas.EmbeddingEncodingUint8, schemas.EmbeddingEncodingBinary, schemas.EmbeddingEncodingUbinary:
+		o.dtypeRequested = dtype
+	}
+	o.inputType = nil
+	switch inputType := providerUtils.GetJSONField(body, "input_type").String(); inputType {
+	case inputTypeQuery, inputTypeDocument:
+		o.inputType = &inputType
+	}
+}
+
 // singleText returns the text of an input item that is exactly one text part: the only shape the
 // text and contextualized endpoints take.
 func singleText(index int, item schemas.EmbeddingInputItem) (string, error) {

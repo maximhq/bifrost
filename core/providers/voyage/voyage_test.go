@@ -424,6 +424,36 @@ func TestVoyageErrorBodyIsParsed(t *testing.T) {
 
 func TestEmbeddingOutputEncodings(t *testing.T) {
 	t.Parallel()
+	t.Run("a raw body decides the dtype of the reply", func(t *testing.T) {
+		t.Parallel()
+		s := newStub(t, http.StatusOK, `{"object":"list","data":[{"object":"embedding","embedding":[-3,4,127],"index":0}],"model":"voyage-4","usage":{"total_tokens":2}}`)
+		request := embeddingRequest("voyage-4", textInput("a"), nil)
+		request.RawRequestBody = []byte(`{"model":"voyage-4","input":["a"],"output_dtype":"int8"}`)
+		rawCtx := ctx()
+		rawCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+		resp, bifrostErr := s.provider(t).Embedding(rawCtx, testKey, request)
+		if bifrostErr != nil {
+			t.Fatalf("Embedding: %v", bifrostErr.Error.Message)
+		}
+		if got := resp.Data[0]; got.EncodingFormat != "int8" || len(got.Embedding.EmbeddingInt8Array) != 3 {
+			t.Errorf("entry = %+v, want an int8 vector labelled int8", got)
+		}
+	})
+	t.Run("a raw query body returns flat contextualized vectors", func(t *testing.T) {
+		t.Parallel()
+		s := newStub(t, http.StatusOK, `{"object":"list","data":[{"object":"list","index":0,"data":[{"object":"embedding","embedding":[0.1,0.2],"index":0}]}],"model":"voyage-context-4","usage":{"total_tokens":2}}`)
+		request := embeddingRequest("voyage-context-4", textInput("q"), nil)
+		request.RawRequestBody = []byte(`{"model":"voyage-context-4","inputs":[["q"]],"input_type":"query"}`)
+		rawCtx := ctx()
+		rawCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+		resp, bifrostErr := s.provider(t).Embedding(rawCtx, testKey, request)
+		if bifrostErr != nil {
+			t.Fatalf("Embedding: %v", bifrostErr.Error.Message)
+		}
+		if got := resp.Data[0]; len(got.Embedding.EmbeddingArray) != 2 || len(got.Chunks) != 0 {
+			t.Errorf("entry = %+v, want one flat vector and no chunks", got)
+		}
+	})
 	t.Run("int8 vectors keep their dtype", func(t *testing.T) {
 		t.Parallel()
 		s := newStub(t, http.StatusOK, `{"object":"list","data":[{"object":"embedding","embedding":[-3,4,127],"index":0}],"model":"voyage-4","usage":{"total_tokens":2}}`)
