@@ -392360,8 +392360,8 @@
       ]
     },
     {
-      "name": "451. Provider User-Agent opt-out over the API (provider-user-agent-optout) [SERIAL]",
-      "description": "Provider clients send a bifrost/<version> User-Agent unless client_config.disable_provider_user_agent is true. The clients read it when they are built, so a change is stored and reported as needing a restart, not applied live. This folder pins the API contract: the stored value defaults to a boolean, a save that sets it records the restart reason, a save that omits the key keeps the stored opt-out, and an explicit null is refused with 400 instead of silently re-enabling the header. The outbound header itself is pinned by the core/network Go tests, because the harness cannot see what a live provider receives. The openai keyword is only a harness filter label; no provider calls are made, and cleanup writes the original client config back.",
+      "name": "495. Provider User-Agent opt-out over the API (provider-user-agent-optout) [SERIAL]",
+      "description": "Provider clients send a bifrost/<version> User-Agent unless client_config.disable_provider_user_agent is true. The clients read it when they are built, so a change is stored and reported as needing a restart, not applied live. This folder pins the API contract: the stored value defaults to a boolean, a save that turns it on records the restart reason (the folder saves false first, so that save is always a change whatever the gateway started with), a save that omits the key keeps the stored opt-out, and an explicit null is refused with 400 instead of silently re-enabling the header. The outbound header itself is pinned by the core/network Go tests, because the harness cannot see what a live provider receives. The openai keyword is only a harness filter label; no provider calls are made, and cleanup writes the original client config back.",
       "item": [
         {
           "name": "openai setup: read the stored client config - provider-user-agent-optout",
@@ -392400,6 +392400,59 @@
                   "key": "from_db",
                   "value": "true"
                 }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai start from the User-Agent on - provider-user-agent-optout",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('uaOptoutClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - provider-user-agent-optout', function () { pm.expect(saved, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!saved && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(saved || '{}');",
+                  "cc.disable_provider_user_agent = false;",
+                  "pm.variables.set('uaOptoutBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('provider-user-agent-optout: the opt-out is saved as false first, so the next save is always a change', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{uaOptoutBody}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
               ]
             }
           }

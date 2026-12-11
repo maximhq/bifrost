@@ -444,8 +444,8 @@ bifrost:
     #     - { key: env, value: env.DEPLOY_ENV }
     disableDbPingsInHealth: false
     dumpErrorsInConsoleLogs: false
-    # disableProviderUserAgent -- Stop sending the bifrost/<version> User-Agent on provider API calls,
-    # so providers get the HTTP library default instead. Takes effect on restart.
+    # disableProviderUserAgent -- Stop sending the bifrost/<version> User-Agent on provider API calls
+    # and relay requests, so they get the HTTP library default instead. Takes effect on restart.
     # disableProviderUserAgent: false
     # Global webhook delivery settings; per-endpoint tuning lives on each bifrost.webhooks[] entry.
     # webhookConfig:

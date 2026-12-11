@@ -132,11 +132,11 @@ bifrost:
 
 ## Provider User-Agent
 
-Requests to provider APIs carry a `bifrost/<version>` User-Agent, so a provider can tell the traffic comes from Bifrost. A provider that sets its own User-Agent keeps it.
+Requests to provider APIs carry a `bifrost/<version>` User-Agent, so a provider can tell the traffic comes from Bifrost. A provider that sets its own User-Agent keeps it. The same applies to [relay](/relays/configuration) requests (`/relay/*`) whose caller sends no User-Agent, and to remote files Bifrost downloads to pass inline to a provider (Bedrock, Anthropic on Vertex).
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `bifrost.client.disableProviderUserAgent` | Send the HTTP library's default User-Agent to providers instead of `bifrost/<version>` | `false` |
+| `bifrost.client.disableProviderUserAgent` | Send the HTTP library's default User-Agent to providers and relays instead of `bifrost/<version>` | `false` |
 
 Provider clients read this setting when they are built, so a change takes effect after a restart.
 

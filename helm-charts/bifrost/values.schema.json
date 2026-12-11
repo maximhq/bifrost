@@ -920,7 +920,7 @@
             },
             "disableProviderUserAgent": {
               "type": "boolean",
-              "description": "Stop sending the bifrost/<version> User-Agent on provider API calls, so providers get the HTTP library default instead. Takes effect on restart.",
+              "description": "Stop sending the bifrost/<version> User-Agent on provider API calls and relay requests, so they get the HTTP library default instead. Takes effect on restart.",
               "default": false
             },
             "webhookConfig": {
