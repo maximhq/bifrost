@@ -261,12 +261,12 @@ func ClearPayload(l *Log) {
 	l.RoutingEngineLogs = ""
 	l.PluginLogs = ""
 
-	clearParsedPayload(l)
+	ClearParsedPayload(l)
 }
 
-// clearParsedPayload clears the Parsed virtual fields so SerializeFields
+// ClearParsedPayload clears the Parsed virtual fields so SerializeFields
 // won't re-serialize them over the TEXT columns.
-func clearParsedPayload(l *Log) {
+func ClearParsedPayload(l *Log) {
 	l.InputHistoryParsed = nil
 	l.ResponsesInputHistoryParsed = nil
 	l.OutputMessageParsed = nil
