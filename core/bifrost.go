@@ -6127,14 +6127,17 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		// tryRequest can stamp the response before post-hooks, where logging reads it.
 		ctx.SetValue(schemas.BifrostContextKeyRequestStartTime, time.Now())
 	}
+	var deliveryAbandoned bool
 	// Backstop for the returned body if a post-hook replaced the response.
 	defer func() {
-		ctx.StampUpstreamLatency()
+		if !deliveryAbandoned {
+			ctx.StampUpstreamLatency()
+		}
 		populateLatencyExtraFields(ctx, resp)
 	}()
 
 	if continuation != nil && continuation.Provider != "" && continuation.Model != "" {
-		resp, bifrostErr = bifrost.continueOnServedRoute(ctx, req, continuation)
+		resp, bifrostErr = bifrost.continueOnServedRoute(ctx, req, continuation, &deliveryAbandoned)
 		if bifrostErr == nil {
 			served = &schemas.Route{Provider: continuation.Provider, Model: continuation.Model}
 			servedFallback = continuation.IsFallback
@@ -6186,7 +6189,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 
 	bifrost.logger.Debug("primary provider %s with model %s and %d fallbacks", provider, model, len(fallbacks))
 
-	primaryResult, primaryErr := bifrost.tryRequest(ctx, req)
+	primaryResult, primaryErr := bifrost.tryRequest(ctx, req, &deliveryAbandoned)
 	primaryHeaders, _ := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string)
 	if primaryErr != nil {
 		// GetErrorString, not %v on the error itself: BifrostError.String marshals the
@@ -6254,7 +6257,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		}
 
 		// Try the fallback provider
-		result, fallbackErr := bifrost.tryRequest(ctx, fallbackReq)
+		result, fallbackErr := bifrost.tryRequest(ctx, fallbackReq, &deliveryAbandoned)
 		// Layer on Primary/IsFallback — the per-attempt code populates only
 		// attempt-level RoutingInfo (Provider/Model/Key/ResolvedKeyAlias);
 		// fallback-relative signals belong to the orchestrator scope.
@@ -6307,7 +6310,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 //
 // When turn 1 was served by a fallback, the turn keeps that fallback's index and identity, and
 // gets its own fallback request ID so it is logged as its own attempt rather than over turn 1's.
-func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, servedRoute *schemas.RoutingInfo) (*schemas.BifrostResponse, *schemas.BifrostError) {
+func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, servedRoute *schemas.RoutingInfo, deliveryAbandoned *bool) (*schemas.BifrostResponse, *schemas.BifrostError) {
 	if !servedRoute.IsFallback {
 		ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 0)
 	} else {
@@ -6325,7 +6328,7 @@ func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *
 	req.SetFallbacks(nil)
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("MCP agent continuation pinned to %s/%s, the route that served the first turn", servedRoute.Provider, servedRoute.Model))
 
-	result, bifrostErr := bifrost.tryRequest(ctx, req)
+	result, bifrostErr := bifrost.tryRequest(ctx, req, deliveryAbandoned)
 	if servedRoute.IsFallback {
 		var primaryProvider schemas.ModelProvider
 		var primaryModel string
@@ -6542,7 +6545,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 
 // tryRequest is a generic function that handles common request processing logic
 // It consolidates queue setup, plugin pipeline execution, enqueue logic, and response handling
-func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostResponse, *schemas.BifrostError) {
+func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, deliveryAbandoned *bool) (*schemas.BifrostResponse, *schemas.BifrostError) {
 	// Each attempt gets its own log row; mark where its window begins.
 	ctx.MarkAttemptStart()
 	provider, model, _ := req.GetRequestFields()
@@ -6796,10 +6799,11 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 				return onError(bifrostErrVal)
 			}
 		}
-		// Abandoned: the worker now owns the message. It bills the terminal value
-		// when it arrives and returns the message to the pool, so it must not be
+		// The worker owns the message and final trace timing. It bills the terminal
+		// value when it arrives and returns the message to the pool, so it must not be
 		// touched here (releasing it now would let the next request reuse channels
 		// the worker is still about to write to).
+		*deliveryAbandoned = true
 		provider, model, _ := req.GetRequestFields()
 		bifrostErr := newBifrostCtxDoneError(ctx, "waiting for provider response")
 		bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
@@ -9030,7 +9034,8 @@ func (bifrost *Bifrost) billAbandonedTerminal(req *ChannelMessage, result *schem
 	if req == nil || req.Context == nil {
 		return
 	}
-	if IsStreamRequestType(req.RequestType) {
+	streaming := IsStreamRequestType(req.RequestType)
+	if streaming {
 		if bifrostErr != nil && !req.streamPostHooksRan {
 			_, _ = bifrost.runStreamErrorPostHooks(req.Context, bifrostErr)
 		}
@@ -9046,18 +9051,23 @@ func (bifrost *Bifrost) billAbandonedTerminal(req *ChannelMessage, result *schem
 		drainAndAttachPluginLogs(req.Context)
 	}
 	// Every writer has finished, so complete the trace here: one snapshot, all connectors.
-	bifrost.completeAbandonedTrace(req.Context)
+	bifrost.completeAbandonedTrace(req.Context, streaming)
 }
 
 // Ends the root span and flushes a trace whose completion the transport skipped,
 // mirroring the streaming trace completer.
-func (bifrost *Bifrost) completeAbandonedTrace(ctx *schemas.BifrostContext) {
+func (bifrost *Bifrost) completeAbandonedTrace(ctx *schemas.BifrostContext, streaming bool) {
 	tracer, traceID, err := GetTracerFromContext(ctx)
 	if err != nil || tracer == nil {
 		return
 	}
 	// Completing before the transport attaches its plugin logs would drop them.
 	tracer.AwaitTransportHandoff(traceID)
+	// The worker owns final timing after delivery has been abandoned.
+	ctx.StampUpstreamLatency()
+	if streaming {
+		ctx.StampStreamOverhead()
+	}
 	if rootHandle := tracer.GetSpanHandleByID(traceID, nil); rootHandle != nil {
 		tracer.EndSpan(rootHandle, schemas.SpanStatusError, "client disconnected before response")
 	}
@@ -9079,7 +9089,7 @@ func (bifrost *Bifrost) completeAbandonedTrace(ctx *schemas.BifrostContext) {
 func (bifrost *Bifrost) drainAbandonedStream(ctx *schemas.BifrostContext, stream chan *schemas.BifrostStreamChunk) {
 	if stream == nil {
 		if ctx != nil {
-			bifrost.completeAbandonedTrace(ctx)
+			bifrost.completeAbandonedTrace(ctx, true)
 		}
 		return
 	}
@@ -9087,7 +9097,7 @@ func (bifrost *Bifrost) drainAbandonedStream(ctx *schemas.BifrostContext, stream
 		for range stream { //nolint:revive // draining; the chunks are deliberately discarded
 		}
 		if ctx != nil {
-			bifrost.completeAbandonedTrace(ctx)
+			bifrost.completeAbandonedTrace(ctx, true)
 		}
 	}()
 }
