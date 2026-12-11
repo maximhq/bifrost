@@ -29,7 +29,7 @@ const sseKeepAlive = 15 * time.Second
 // is known to reach that tool. Only then does a well-formed exchange reach the
 // protocol layer.
 func (s *Server) ServeStreamableHTTP(w http.ResponseWriter, r *http.Request) {
-	s.counters.request()
+	s.counters.request(r.Header)
 
 	switch r.Method {
 	case http.MethodPost:
@@ -72,6 +72,13 @@ func (s *Server) failRequest(w http.ResponseWriter, f Faults) bool {
 		// once something is accepting on the port but nothing is serving.
 		s.counters.faulted()
 		hijackClose(w)
+		return true
+	case f.RedirectTo != "":
+		// Before Status, since a redirect is the more specific answer: it
+		// names where the client should go instead.
+		s.counters.faulted()
+		w.Header().Set("Location", f.RedirectTo)
+		w.WriteHeader(f.redirectStatus())
 		return true
 	case f.Status != 0:
 		s.counters.faulted()
@@ -181,7 +188,7 @@ func (s *Server) servePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res := s.Handle(&req, sessionID, identity, f)
+	res := s.HandleWithHeaders(&req, sessionID, identity, f, r.Header)
 
 	if res.NewSession != nil {
 		w.Header().Set(HeaderSessionID, res.NewSession.ID)
@@ -221,11 +228,41 @@ func (s *Server) writeHandled(w http.ResponseWriter, res handleResult, f Faults,
 		return
 	}
 
+	// A 2026-07-28 rejection carries its own status and comes before any work, so it reports no progress.
+	rejected := modern && res.Response.Error != nil && modernErrorStatus(res.Response.Error.Code) != http.StatusOK
+	if len(res.Notifications) > 0 && !rejected {
+		if writeStream(w, res.Notifications, res.Response) {
+			s.counters.progressCall(res.ProgressTool)
+		}
+		return
+	}
 	if modern {
 		writeModern(w, res.Response)
 		return
 	}
 	writeJSON(w, http.StatusOK, res.Response)
+}
+
+// writeStream answers as an SSE stream: the notifications in order, then resp. It reports whether
+// any notification was written.
+func writeStream(w http.ResponseWriter, notifications [][]byte, resp *response) (sentProgress bool) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		return false
+	}
+	for i, msg := range append(notifications, payload) {
+		if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", msg); err != nil {
+			return sentProgress
+		}
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		sentProgress = sentProgress || i < len(notifications)
+	}
+	return sentProgress
 }
 
 // serveDelete ends the named session. Clients use this to shut down cleanly,

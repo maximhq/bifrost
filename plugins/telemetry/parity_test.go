@@ -94,7 +94,7 @@ func TestUserLabelsAreOptIn(t *testing.T) {
 		dims[n] = true
 	}
 	for _, name := range userLabelNames {
-		if containsLabel(defaultBifrostLabelNames, name) {
+		if schemas.MetricLabelIn(defaultBifrostLabelNames, name) {
 			t.Errorf("%q is in the default label set; it must stay behind user_labels_enabled", name)
 		}
 		if !dims[name] {

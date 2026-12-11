@@ -4,6 +4,7 @@ import {
 	CLOUDFLARE_DECISION_MODEL,
 	DATABRICKS_DECISION_MODEL,
 	DEFAULT_DECISION_MODEL,
+	FIREWORKS_DECISION_MODEL,
 	GEMINI_DECISION_MODEL,
 	NADIR_DECISION_MODEL,
 	OPENAI_DECISION_MODEL,
@@ -65,7 +66,7 @@ export function decisionProviderIconKey(provider: ModelProvider): ProviderIconTy
 }
 
 // isDecisionProvider reports a provider that answers /v1/decisions natively:
-// Typesafe, OpenRouter, Cloudflare (Clef), Perplexity, Ollama, Azure
+// Typesafe, OpenRouter, Cloudflare (Clef), Perplexity, Ollama, Fireworks (Rune), Azure
 // (Microsoft-Decision-1), Nadir (complexity tiers), Databricks (ai_decide, System One), Baseten (its
 // decision-models/ deployments), vLLM and SGLang (every model they load), OpenAI or
 // a custom provider built on it (their decision models, such as gpt-6-luna), Gemini
@@ -83,6 +84,7 @@ export function isDecisionProvider(provider: ModelProvider): boolean {
 		provider.name === "cloudflare" ||
 		provider.name === "perplexity" ||
 		provider.name === "ollama" ||
+		provider.name === "fireworks" ||
 		provider.name === "azure" ||
 		provider.name === "databricks" ||
 		provider.name === "baseten" ||
@@ -117,8 +119,8 @@ export function selfHostedModelGroups(providerName: string): SelfHostedModelGrou
 }
 
 // defaultDecisionModel is the model a newly selected provider starts on: Jev's
-// latest alias (named per provider), Clef Flash on Cloudflare, Azure's and
-// Nadir's classifier, Databricks' decision models, OpenAI's and Gemini's decision
+// latest alias (named per provider), Clef Flash on Cloudflare, Rune on Fireworks,
+// Azure's and Nadir's classifier, Databricks' decision models, OpenAI's and Gemini's decision
 // models (a custom provider built on either starts empty, as only its listing says
 // what it serves), the Clef model a custom provider's Cloudflare URL serves, or
 // the first checkpoint of the model a self-hosted provider is named after (Laya
@@ -129,6 +131,7 @@ export function defaultDecisionModel(provider: ModelProvider | undefined): strin
 	if (provider?.name === "openrouter") return OPENROUTER_DECISION_MODEL;
 	if (provider?.name === "cloudflare") return CLOUDFLARE_DECISION_MODEL;
 	if (provider?.name === "perplexity") return PERPLEXITY_DECISION_MODEL;
+	if (provider?.name === "fireworks") return FIREWORKS_DECISION_MODEL;
 	if (provider?.name === "ollama") return "";
 	if (provider?.name === "vllm" || provider?.name === "sgl") return "";
 	if (provider?.name === "azure") return AZURE_DECISION_MODEL;
@@ -149,5 +152,5 @@ export function defaultDecisionModel(provider: ModelProvider | undefined): strin
 export function listsDecisionModels(provider: ModelProvider | undefined, providerName: string): boolean {
 	if (provider ? isOpenAIDecisionProvider(provider) : providerName === "openai") return true;
 	if (provider ? isGeminiDecisionProvider(provider) : providerName === "gemini") return true;
-	return ["openrouter", "cloudflare", "perplexity", "ollama", "azure", "databricks", "baseten", "vllm", "sgl"].includes(providerName);
+	return ["openrouter", "cloudflare", "perplexity", "ollama", "fireworks", "azure", "databricks", "baseten", "vllm", "sgl"].includes(providerName);
 }

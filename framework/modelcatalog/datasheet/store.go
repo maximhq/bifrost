@@ -32,6 +32,12 @@ type Config struct {
 	URL                string
 	ModelParametersURL string
 	SyncInterval       time.Duration
+	// URLPublicOnly and ModelParametersURLPublicOnly are set for a URL that was
+	// saved through the API. Such a URL was accepted under the public-address
+	// rule, so every sync fetches it under that rule too. False is the
+	// config.json rule: private-network hosts and file:// are allowed.
+	URLPublicOnly                bool
+	ModelParametersURLPublicOnly bool
 }
 
 func (c Config) resolved() Config {
@@ -62,6 +68,8 @@ type Store struct {
 	mu                     sync.RWMutex
 	pricingData            *livestore.Table[string, configstoreTables.TableModelPricing] // model|provider|mode → row
 	baseModelIndex         *livestore.Table[string, string]                              // model → canonical base name
+	modelKeys              *livestore.Table[string, []string]                            // model|provider| → its pricing keys, sorted
+	familyKeys             *livestore.Table[string, string]                              // EncodeKey(base model, provider) → key a family lookup picks
 	supportedResponseTypes *livestore.Table[string, []string]                            // model → [chat_completion, responses, …]
 	supportedParams        *livestore.Table[string, []string]                            // model → [temperature, top_p, …]
 	modelParameterKeys     slot[[]string]                                                // usable parameter rows, including empty allowlists
@@ -112,6 +120,9 @@ type Store struct {
 	modelParametersURL string
 	syncInterval       time.Duration
 	lastSyncedAt       time.Time
+	// Whether url / modelParametersURL was saved through the API (see Config).
+	urlPublicOnly       bool
+	paramsURLPublicOnly bool
 
 	// ownedStore is the live store a test store made for itself; Close closes it.
 	ownedStore *livestore.Store
@@ -126,11 +137,13 @@ func New(configStore configstore.ConfigStore, live *livestore.Store, logger sche
 	}
 	cfg = cfg.resolved()
 	s := &Store{
-		configStore:        configStore,
-		logger:             logger,
-		url:                cfg.URL,
-		modelParametersURL: cfg.ModelParametersURL,
-		syncInterval:       cfg.SyncInterval,
+		configStore:         configStore,
+		logger:              logger,
+		url:                 cfg.URL,
+		modelParametersURL:  cfg.ModelParametersURL,
+		syncInterval:        cfg.SyncInterval,
+		urlPublicOnly:       cfg.URLPublicOnly,
+		paramsURLPublicOnly: cfg.ModelParametersURLPublicOnly,
 	}
 	if err := s.createTables(live); err != nil {
 		return nil, err
@@ -146,6 +159,8 @@ func (s *Store) UpdateSyncConfig(cfg Config) {
 	s.url = cfg.URL
 	s.modelParametersURL = cfg.ModelParametersURL
 	s.syncInterval = cfg.SyncInterval
+	s.urlPublicOnly = cfg.URLPublicOnly
+	s.paramsURLPublicOnly = cfg.ModelParametersURLPublicOnly
 	s.syncCfgMu.Unlock()
 }
 
@@ -161,6 +176,21 @@ func (s *Store) ModelParametersURL() string {
 	s.syncCfgMu.RLock()
 	defer s.syncCfgMu.RUnlock()
 	return s.modelParametersURL
+}
+
+// URLPublicOnly reports whether the pricing URL was saved through the API and
+// is therefore fetched under the public-address rule.
+func (s *Store) URLPublicOnly() bool {
+	s.syncCfgMu.RLock()
+	defer s.syncCfgMu.RUnlock()
+	return s.urlPublicOnly
+}
+
+// ModelParametersURLPublicOnly is URLPublicOnly for the model-parameters URL.
+func (s *Store) ModelParametersURLPublicOnly() bool {
+	s.syncCfgMu.RLock()
+	defer s.syncCfgMu.RUnlock()
+	return s.paramsURLPublicOnly
 }
 
 // SyncInterval returns the minimum elapsed time between background syncs.
@@ -390,74 +420,97 @@ func (s *Store) IsTextCompletionSupported(model string, provider schemas.ModelPr
 
 // --- Private capability helpers (caller holds mu) ---
 
+// capabilityModes are the modes a capability lookup prefers, in order. Every other mode ranks
+// after them.
+var capabilityModes = [...]string{
+	normalizeRequestType(schemas.ChatCompletionRequest),
+	normalizeRequestType(schemas.ResponsesRequest),
+	normalizeRequestType(schemas.TextCompletionRequest),
+}
+
 func (s *Store) capabilityEntryForExactUnsafe(model string, provider schemas.ModelProvider) *Entry {
-	preferredModes := []schemas.RequestType{
-		schemas.ChatCompletionRequest,
-		schemas.ResponsesRequest,
-		schemas.TextCompletionRequest,
-	}
-	for _, mode := range preferredModes {
-		key := makeKeyNormalized(model, string(provider), normalizeRequestType(mode))
-		if pricing, ok := s.pricingData.Get(key); ok {
+	for _, mode := range capabilityModes {
+		if pricing, ok := s.pricingData.Get(makeKeyNormalized(model, string(provider), mode)); ok {
 			return convertTablePricingToEntry(&pricing)
 		}
 	}
-
-	prefix := makeKeyNormalized(model, string(provider), "")
-	var matchingKeys []string
-	for key := range tableEntries(s.pricingData) {
-		if strings.HasPrefix(key, prefix) {
-			matchingKeys = append(matchingKeys, key)
+	keys, _ := s.modelKeys.Get(makeKeyNormalized(model, string(provider), ""))
+	var key string
+	for _, candidate := range keys {
+		if key == "" || capabilityKeyBefore(candidate, key) {
+			key = candidate
 		}
 	}
-	return s.selectCapabilityEntryFromKeysUnsafe(matchingKeys)
+	if key == "" {
+		return nil
+	}
+	return s.capabilityEntryForKeyUnsafe(key)
 }
 
 func (s *Store) capabilityEntryForFamilyUnsafe(baseModel string, provider schemas.ModelProvider) *Entry {
 	if baseModel == "" {
 		return nil
 	}
-	var matchingKeys []string
-	for key, pricing := range tableEntries(s.pricingData) {
-		if normalizeProvider(pricing.Provider) != string(provider) {
-			continue
-		}
-		if s.baseModelNameUnsafe(pricing.Model) != baseModel {
-			continue
-		}
-		matchingKeys = append(matchingKeys, key)
-	}
-	return s.selectCapabilityEntryFromKeysUnsafe(matchingKeys)
-}
-
-func (s *Store) selectCapabilityEntryFromKeysUnsafe(matchingKeys []string) *Entry {
-	if len(matchingKeys) == 0 {
+	key, ok := s.familyKeys.Get(livestore.EncodeKey(baseModel, string(provider)))
+	if !ok {
 		return nil
 	}
-	preferredModes := []string{
-		normalizeRequestType(schemas.ChatCompletionRequest),
-		normalizeRequestType(schemas.ResponsesRequest),
-		normalizeRequestType(schemas.TextCompletionRequest),
+	return s.capabilityEntryForKeyUnsafe(key)
+}
+
+// capabilityEntryForKeyUnsafe returns the entry of the pricing row under key, nil when there is
+// none.
+func (s *Store) capabilityEntryForKeyUnsafe(key string) *Entry {
+	pricing, ok := s.pricingData.Get(key)
+	if !ok {
+		return nil
 	}
-	for _, mode := range preferredModes {
-		var modeMatches []string
-		for _, key := range matchingKeys {
-			parts := strings.SplitN(key, "|", 3)
-			if len(parts) != 3 || parts[2] != mode {
-				continue
-			}
-			modeMatches = append(modeMatches, key)
-		}
-		if len(modeMatches) == 0 {
-			continue
-		}
-		slices.Sort(modeMatches)
-		pricing := lookup(s.pricingData, modeMatches[0])
-		return convertTablePricingToEntry(&pricing)
-	}
-	slices.Sort(matchingKeys)
-	pricing := lookup(s.pricingData, matchingKeys[0])
 	return convertTablePricingToEntry(&pricing)
+}
+
+// capabilityKeyRank ranks a pricing key by its mode: the mode's index in capabilityModes, or
+// len(capabilityModes) for any other mode.
+func capabilityKeyRank(key string) int {
+	_, rest, _ := strings.Cut(key, "|")
+	_, mode, ok := strings.Cut(rest, "|")
+	if !ok {
+		return len(capabilityModes)
+	}
+	if i := slices.Index(capabilityModes[:], mode); i >= 0 {
+		return i
+	}
+	return len(capabilityModes)
+}
+
+// capabilityKeyBefore reports whether a capability lookup picks key over current: the key whose
+// mode ranks first, then the alphabetically first key.
+func capabilityKeyBefore(key, current string) bool {
+	rankKey, rankCurrent := capabilityKeyRank(key), capabilityKeyRank(current)
+	return rankKey < rankCurrent || (rankKey == rankCurrent && key < current)
+}
+
+// rebuildKeyIndexesUnsafe refills modelKeys and familyKeys from pricingData, so a lookup by model
+// and provider, or by base model and provider, reads one entry instead of walking every row.
+// modelKeys holds, for each model and provider, its pricing keys in sort order; familyKeys holds, for
+// each base model and provider, the key of the family's rows that capabilityKeyBefore puts first.
+// baseModelIndex must already hold this rebuild's base models. Caller MUST hold s.mu write-lock.
+func (s *Store) rebuildKeyIndexesUnsafe() {
+	byModel := make(map[string][]string)
+	byFamily := make(map[string]string)
+	for key, pricing := range tableEntries(s.pricingData) {
+		if i := strings.LastIndexByte(key, '|'); i >= 0 {
+			byModel[key[:i+1]] = append(byModel[key[:i+1]], key)
+		}
+		family := livestore.EncodeKey(s.baseModelNameUnsafe(pricing.Model), normalizeProvider(pricing.Provider))
+		if current, ok := byFamily[family]; !ok || capabilityKeyBefore(key, current) {
+			byFamily[family] = key
+		}
+	}
+	for _, keys := range byModel {
+		slices.Sort(keys)
+	}
+	fillTable(s.modelKeys, byModel)
+	fillTable(s.familyKeys, byFamily)
 }
 
 // NewTestStore constructs a minimal Store for unit tests without I/O, over a live store of its
@@ -548,7 +601,9 @@ func pricingRowBeats(row, current configstoreTables.TableModelPricing) bool {
 // --- Internal: rebuild the datasheet view from current pricingData ---
 
 // rebuildDatasheetViewUnsafe regenerates baseModelIndex, datasheetByProvider,
-// and deprecatedByProvider from rows. Caller MUST hold s.mu write-lock.
+// and deprecatedByProvider from rows, then the key indexes from pricingData.
+// Every write to pricingData ends here, so the indexes never lag it. Caller
+// MUST hold s.mu write-lock.
 func (s *Store) rebuildDatasheetViewUnsafe(rows []configstoreTables.TableModelPricing) {
 	s.baseModelIndex.Flush()
 	providerModels := make(map[schemas.ModelProvider]map[string]struct{})
@@ -595,6 +650,7 @@ func (s *Store) rebuildDatasheetViewUnsafe(rows []configstoreTables.TableModelPr
 		s.deprecatedByProvider.Put(provider, models)
 	}
 
+	s.rebuildKeyIndexesUnsafe()
 	s.writeGen.Add(1)
 }
 

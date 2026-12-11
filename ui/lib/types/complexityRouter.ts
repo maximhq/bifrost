@@ -395,6 +395,10 @@ export const GEMINI_DECISION_MODEL = "gemini-decision-1";
 // answers with its complexity classifier whatever the model is named, so there is nothing to pick.
 export const NADIR_DECISION_MODEL = "auto";
 
+// FIREWORKS_DECISION_MODEL is the model a newly selected Fireworks provider starts on.
+// The picker lists the Rune models Fireworks serves.
+export const FIREWORKS_DECISION_MODEL = "accounts/fireworks/models/rune";
+
 // CLOUDFLARE_DECISION_MODEL is the model a newly selected Cloudflare provider starts on.
 // The picker lists the Clef models Cloudflare Workers AI serves.
 export const CLOUDFLARE_DECISION_MODEL = "@cf/cloudflare/clef-flash";

@@ -85,6 +85,9 @@ RateLimit:
       nullable: true
     request_reset_duration:
       $ref: '#/RateLimitResetDuration'
+    exclude_cached_read_tokens:
+      type: boolean
+      description: 'Leave tokens the provider served from its prompt cache out of this limit''s token count. Cache writes always count. Omitted on an update keeps the stored value.'
     token_current_usage:
       type: number
       readOnly: true
@@ -196,9 +199,28 @@ MCPToolOverride:
         - include
         - exclude
 
+AccessProfileRelayConfig:
+  type: object
+  description: One relay the holder may call at /relay/{relay_name}/..., and which of its routes.
+  required:
+    - relay_name
+  properties:
+    relay_name:
+      type: string
+      description: Name of an existing relay.
+    routes:
+      type: array
+      uniqueItems: true
+      description: Routes of the relay allowed, as allowed_models works - `["*"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.
+      items:
+        type: string
+        pattern: '^(\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
+  additionalProperties: false
+
 AccessProfileRelayGrant:
   type: object
-  description: One relay the holder may call at /relay/{relay_name}/....
+  deprecated: true
+  description: 'Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.'
   required:
     - relay_name
   properties:
@@ -264,9 +286,15 @@ AccessProfile:
       type: array
       items:
         $ref: '#/AccessProfileVirtualMCPLink'
+    relay_configs:
+      type: array
+      description: Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.
+      items:
+        $ref: '#/AccessProfileRelayConfig'
     relay_grants:
       type: array
-      description: Relays that keys governed by this profile may call. With no grants, they may call no relay.
+      deprecated: true
+      description: 'Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.'
       items:
         $ref: '#/AccessProfileRelayGrant'
     mcp_configs:
@@ -362,9 +390,15 @@ CreateAccessProfileRequest:
       type: array
       items:
         $ref: '#/AccessProfileVirtualMCPLink'
+    relay_configs:
+      type: array
+      description: Relays that keys governed by this profile may call, and which of their routes. Each relay_name must name an existing relay and each route ID one of its routes.
+      items:
+        $ref: '#/AccessProfileRelayConfig'
     relay_grants:
       type: array
-      description: Relays that keys governed by this profile may call. Each relay_name must name an existing relay.
+      deprecated: true
+      description: 'Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.'
       items:
         $ref: '#/AccessProfileRelayGrant'
     mcp_configs:
@@ -446,9 +480,15 @@ UpdateAccessProfileRequest:
       type: array
       items:
         $ref: '#/AccessProfileVirtualMCPLink'
+    relay_configs:
+      type: array
+      description: Replaces the profile's relay access. Omit to leave it unchanged; [] clears it. Each relay_name must name an existing relay and each route ID one of its routes.
+      items:
+        $ref: '#/AccessProfileRelayConfig'
     relay_grants:
       type: array
-      description: Replaces the profile's relay grants. Omit to leave them unchanged; [] clears them. Each relay_name must name an existing relay.
+      deprecated: true
+      description: 'Deprecated: use relay_configs. Replaces the profile''s relay access with each named relay on every route; ignored when relay_configs is sent.'
       items:
         $ref: '#/AccessProfileRelayGrant'
     mcp_configs:
@@ -551,12 +591,14 @@ PropagateRequest:
           - virtual_mcps
           - mcp_configs
           - agent_grants
+          - relay_configs
           - relay_grants
           - mcp_servers
           - mcp_tool_overrides
         description: >-
           mcp_configs is the current MCP field; mcp_servers and mcp_tool_overrides are
-          retired aliases for it, accepted for back-compat. An unrecognized value, including
+          retired aliases for it, accepted for back-compat. relay_grants is the deprecated
+          name for relay_configs. An unrecognized value, including
           the removed mcp_tool_groups, is refused.
       minItems: 1
     user_ids:

@@ -1,19 +1,23 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +27,8 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/maximhq/bifrost/core/mcp/credstore"
+	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/network/proxytest"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -145,6 +151,26 @@ func TestAcquireClientConn_DropsTheDiscoveryOfACallerWhoMustSignInAgain(t *testi
 // caller to sign in again, a refreshed token is used at once, and anything
 // else surfaces the upstream's rejection. A credential with nothing to refresh
 // is not dialed again.
+// TestRefreshesOnConnectRejection: a per-call connection rejected with 401 is
+// refreshed and redialed only for auth types with a credential a refresh can
+// replace, client_credentials included (a new token is minted) and aws_sigv4
+// (the AWS credentials are fetched again).
+func TestRefreshesOnConnectRejection(t *testing.T) {
+	store := credstore.NewCredStore(nil, nil, nil)
+	for authType, want := range map[schemas.MCPAuthType]bool{
+		schemas.MCPAuthTypeOauth:             true,
+		schemas.MCPAuthTypePerUserOauth:      true,
+		schemas.MCPAuthTypeTokenExchange:     true,
+		schemas.MCPAuthTypeClientCredentials: true,
+		schemas.MCPAuthTypeAWSSigV4:          true,
+		schemas.MCPAuthTypeHeaders:           false,
+		schemas.MCPAuthTypePerUserHeaders:    false,
+	} {
+		config := &schemas.MCPClientConfig{AuthType: authType, ConnectionType: schemas.MCPConnectionTypeHTTP}
+		assert.Equal(t, want, refreshesOnConnectRejection(store, config), "auth type %s", authType)
+	}
+}
+
 func TestAcquireClientConn_ATokenTheUpstreamRejectsIsRefreshedOnce(t *testing.T) {
 	grantEnded := func(tokens map[string]string, identity string) error {
 		delete(tokens, identity)
@@ -463,6 +489,581 @@ func TestUpdateClientCredentials_PerCallShared_Healthy_RefreshesToolsSynchronous
 	assert.Contains(t, state.ToolMap, "shared-percall-client-refresh-echo", "tools must be refreshed synchronously, not deferred to the periodic checker")
 }
 
+// TestUpdateClientCredentials_PerCallClientCredentials_RediscoversTools checks that a
+// credential update on a healthy per-call client_credentials client runs discovery with
+// the admin credential and stores the tools, instead of answering that there is no
+// connection to update.
+func TestUpdateClientCredentials_PerCallClientCredentials_RediscoversTools(t *testing.T) {
+	ts, rec := buildAdminDiscoveryHTTPServer(t)
+	cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer minted-token"}}}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), cred, nil, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := &schemas.MCPClientConfig{
+		ID:               "client-cc-percall-refresh",
+		Name:             "cc-percall-client",
+		AuthType:         schemas.MCPAuthTypeClientCredentials,
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL),
+	}
+	putClient(m, &schemas.MCPClientState{
+		Name:            config.Name,
+		ExecutionConfig: config,
+		State:           schemas.MCPConnectionStateHealthy,
+	})
+
+	require.NoError(t, m.UpdateClientCredentials(config.ID))
+
+	state, _ := snapshotClientState(m, config.ID)
+	assert.Contains(t, state.ToolMap, "cc-percall-client-echo")
+	assert.Equal(t, 1, cred.callCount(), "discovery resolved the admin credential once")
+	auths := rec.headerValues("Authorization")
+	require.NotEmpty(t, auths)
+	for _, v := range auths {
+		assert.Equal(t, "Bearer minted-token", v)
+	}
+}
+
+// TestAcquireClientConn_AWSSigV4RejectionRefreshesOnce: a per-call aws_sigv4
+// connection the upstream refuses on connect has its cached credentials dropped
+// and is dialed once more, which succeeds here; a second refusal is reported.
+func TestAcquireClientConn_AWSSigV4RejectionRefreshesOnce(t *testing.T) {
+	inner, _ := buildAdminDiscoveryHTTPServer(t)
+	target, _ := url.Parse(inner.URL)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	// While refusals remain, the handshake (discovery probe and initialize) is
+	// refused as AWS refuses a bad signature; each refused initialize is one dial.
+	var refusals, refusalsLeft atomic.Int32
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		handshake := bytes.Contains(body, []byte(`"method":"initialize"`)) || bytes.Contains(body, []byte(`"method":"server/discover"`))
+		if handshake && refusalsLeft.Load() > 0 {
+			if bytes.Contains(body, []byte(`"method":"initialize"`)) {
+				refusalsLeft.Add(-1)
+				refusals.Add(1)
+			}
+			http.Error(w, "The security token included in the request is expired", http.StatusForbidden)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(front.Close)
+	dir := t.TempDir()
+	for k, v := range map[string]string{
+		"AWS_ACCESS_KEY_ID": "AKIATEST", "AWS_SECRET_ACCESS_KEY": "secret", "AWS_SESSION_TOKEN": "", "AWS_PROFILE": "",
+		"AWS_CONFIG_FILE": dir + "/config", "AWS_SHARED_CREDENTIALS_FILE": dir + "/credentials", "AWS_EC2_METADATA_DISABLED": "true",
+	} {
+		t.Setenv(k, v)
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil, nil)
+	state := &schemas.MCPClientState{Name: "gateway", State: schemas.MCPConnectionStateHealthy, ExecutionConfig: &schemas.MCPClientConfig{
+		ID: "client-sigv4-refresh", Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(front.URL), AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-7")},
+	}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	refusalsLeft.Store(1)
+	conn, release, err := m.AcquireClientConn(ctx, state)
+	require.NoError(t, err, "the redial after the refusal must succeed")
+	require.NotNil(t, conn)
+	release()
+	assert.Equal(t, int32(1), refusals.Load())
+
+	refusalsLeft.Store(2)
+	_, _, err = m.AcquireClientConn(ctx, state)
+	var rejected *utils.AWSSigV4RejectedError
+	require.ErrorAs(t, err, &rejected, "a second refusal is reported, not retried again")
+	assert.Equal(t, int32(3), refusals.Load(), "one refresh per connection, never a loop")
+}
+
+// TestUpdateClientCredentials_StickyAWSSigV4_ReconnectsWithNewBlock: on a
+// persistent aws_sigv4 connection, a credential update merges the new block and
+// redials with it, so the requests that follow are signed for the new region.
+func TestUpdateClientCredentials_StickyAWSSigV4_ReconnectsWithNewBlock(t *testing.T) {
+	ts, rec := buildAdminDiscoveryHTTPServer(t)
+	dir := t.TempDir()
+	for k, v := range map[string]string{
+		"AWS_ACCESS_KEY_ID": "AKIATEST", "AWS_SECRET_ACCESS_KEY": "secret", "AWS_SESSION_TOKEN": "", "AWS_PROFILE": "",
+		"AWS_CONFIG_FILE": dir + "/config", "AWS_SHARED_CREDENTIALS_FILE": dir + "/credentials", "AWS_EC2_METADATA_DISABLED": "true",
+	} {
+		t.Setenv(k, v)
+	}
+	config := &schemas.MCPClientConfig{
+		ID: "client-sticky-sigv4", Name: "sticky_sigv4", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: schemas.WhiteList{"*"},
+		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-8")},
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, &MockLogger{}, nil)
+	require.NoError(t, m.AddClient(context.Background(), config.ID))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+	// signedSince reports whether a request recorded after the first n was signed for region; the old
+	// connection may still send a request or two while the new one is dialed.
+	signedSince := func(n int, region string) bool {
+		auth := rec.headerValues("Authorization")
+		return slices.ContainsFunc(auth[min(n, len(auth)):], func(v string) bool { return strings.Contains(v, "/"+region+"/") })
+	}
+	require.True(t, signedSince(0, "us-mcp-test-8"), "the first connection is signed for the configured region")
+
+	before := len(rec.headerValues("Authorization"))
+	updated := *config
+	updated.AWSSigV4 = &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-9")}
+	accountOf(m).set(&updated)
+	require.NoError(t, m.UpdateClientCredentials(config.ID))
+	assert.True(t, signedSince(before, "us-mcp-test-9"), "the redial is signed for the new region")
+	m.mu.RLock()
+	assert.Equal(t, "us-mcp-test-9", m.clientMap[config.ID].dialed.AWSSigV4.Region.GetValue())
+	m.mu.RUnlock()
+}
+
+// TestUpdateClientCredentials_PerCallAWSSigV4_InstallsBlock: a credential update
+// on a per-call aws_sigv4 client installs the new signing block once discovery
+// with it succeeds, as the sticky branch does; a failed discovery keeps the old one.
+func TestUpdateClientCredentials_PerCallAWSSigV4_InstallsBlock(t *testing.T) {
+	ts, _ := buildAdminDiscoveryHTTPServer(t)
+	dir := t.TempDir()
+	for k, v := range map[string]string{
+		"AWS_ACCESS_KEY_ID": "AKIATEST", "AWS_SECRET_ACCESS_KEY": "secret", "AWS_SESSION_TOKEN": "", "AWS_PROFILE": "",
+		"AWS_CONFIG_FILE": dir + "/config", "AWS_SHARED_CREDENTIALS_FILE": dir + "/credentials", "AWS_EC2_METADATA_DISABLED": "true",
+	} {
+		t.Setenv(k, v)
+	}
+	block := func(region string) *schemas.MCPAWSSigV4Config {
+		return &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
+	config := &schemas.MCPClientConfig{
+		ID:               "client-percall-sigv4",
+		Name:             "percall-sigv4",
+		AuthType:         schemas.MCPAuthTypeAWSSigV4,
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL),
+		AWSSigV4:         block("us-mcp-test-4"),
+	}
+	putClient(m, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config, State: schemas.MCPConnectionStateHealthy})
+	region := func() string {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.clientMap[config.ID].dialed.AWSSigV4.Region.GetValue()
+	}
+
+	require.NoError(t, editClientCredentials(m, config.ID, func(c *schemas.MCPClientConfig) {
+		c.AWSSigV4 = block("us-mcp-test-5")
+	}))
+	assert.Equal(t, "us-mcp-test-5", region(), "the new block is installed once discovery with it succeeds")
+
+	require.Error(t, editClientCredentials(m, config.ID, func(c *schemas.MCPClientConfig) {
+		c.ConnectionString = schemas.NewSecretVar("http://127.0.0.1:1/mcp")
+		c.AWSSigV4 = block("us-mcp-test-6")
+	}))
+	assert.Equal(t, "us-mcp-test-5", region(), "a failed discovery keeps the installed block")
+}
+
+// recordingLogger is a schemas.Logger that keeps every formatted line, at every level.
+type recordingLogger struct {
+	MockLogger
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *recordingLogger) record(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(msg, args...))
+}
+
+// Debug records the line.
+func (l *recordingLogger) Debug(msg string, args ...any) { l.record(msg, args...) }
+
+// Info records the line.
+func (l *recordingLogger) Info(msg string, args ...any) { l.record(msg, args...) }
+
+// Warn records the line.
+func (l *recordingLogger) Warn(msg string, args ...any) { l.record(msg, args...) }
+
+// Error records the line.
+func (l *recordingLogger) Error(msg string, args ...any) { l.record(msg, args...) }
+
+// all returns every line recorded so far, joined.
+func (l *recordingLogger) all() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n")
+}
+
+// TestAWSSigV4Refusal_ServerBodyStaysOutOfErrorsLogsAndLastFailure: an upstream that
+// refuses signed requests and echoes request material in its body has the refusal
+// reported with its status and a fixed reason; the body reaches neither the error a
+// create returns, nor a log line, nor the client's last_failure.
+func TestAWSSigV4Refusal_ServerBodyStaysOutOfErrorsLogsAndLastFailure(t *testing.T) {
+	const secret = "FwoGZXIvYXdzSYNTHETICSESSIONTOKEN0123456789"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "credential scope is for us-west-2/bedrock-agentcore; X-Amz-Security-Token: "+secret+"; "+r.Header.Get("Authorization"), http.StatusForbidden)
+	}))
+	t.Cleanup(server.Close)
+	withStaticAWSEnv(t)
+	t.Setenv("AWS_SESSION_TOKEN", secret)
+
+	for _, sticky := range []bool{false, true} {
+		config := &schemas.MCPClientConfig{
+			ID: fmt.Sprintf("client-sigv4-refused-%t", sticky), Name: fmt.Sprintf("sigv4_refused_%t", sticky),
+			AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
+			ConnectionString: schemas.NewSecretVar(server.URL + "/mcp"), NeedsSessionStickiness: schemas.Ptr(sticky), ToolsToExecute: schemas.WhiteList{"*"},
+			AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-3")},
+		}
+		logger := &recordingLogger{}
+		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, logger, nil)
+		err := m.AddClient(context.Background(), config.ID)
+		t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+		if err != nil {
+			assert.NotContains(t, err.Error(), secret, "sticky=%t: the create error", sticky)
+			assert.NotContains(t, err.Error(), "us-west-2", "sticky=%t: the server's words are not repeated", sticky)
+		}
+		state, exists := snapshotClientState(m, config.ID)
+		if sticky && !exists {
+			require.Error(t, err, "a refused persistent create fails")
+			assert.Contains(t, err.Error(), "refused the signed request with HTTP 403: "+string(utils.AWSSigV4ReasonCredentialScope))
+		} else {
+			require.True(t, exists)
+			require.NotNil(t, state.LastFailure, "sticky=%t", sticky)
+			assert.Contains(t, state.LastFailure.Message, "refused the signed request with HTTP 403: "+string(utils.AWSSigV4ReasonCredentialScope), "sticky=%t", sticky)
+			assert.NotContains(t, state.LastFailure.Message, secret, "sticky=%t: last_failure", sticky)
+		}
+		assert.NotContains(t, logger.all(), secret, "sticky=%t: the logs", sticky)
+	}
+}
+
+// TestConnectGateFailure_KeepsOnlyTheSignerRefusal: a connect whose gate failed returns the
+// gate's text, and only an aws_sigv4 signer refusal's sentinel (another origin, a redirect)
+// stays behind it: the rest of the chain, such as an unrelated error joined to it or a
+// typed wrapper around it, is not reachable through errors.Is or errors.As, and a failure
+// of any other kind is the same flat text as before. A real SSE create whose server
+// advertises a message endpoint on another scheme is errors.Is the origin refusal.
+func TestConnectGateFailure_KeepsOnlyTheSignerRefusal(t *testing.T) {
+	gate := func(cause error) *schemas.BifrostError {
+		return &schemas.BifrostError{Error: &schemas.ErrorField{Message: "failed to initialize MCP client", Error: cause}}
+	}
+	unrelated := errors.New("unrelated failure")
+	for _, refusal := range []error{utils.ErrAWSSigV4OriginMismatch, utils.ErrAWSSigV4Redirect} {
+		for name, cause := range map[string]error{
+			"joined with an unrelated error": errors.Join(unrelated, fmt.Errorf("transport error: %w", refusal)),
+			"inside a typed wrapper":         fmt.Errorf("transport error: %w", &url.Error{Op: "Post", URL: "https://gw.example.com/sse/message?session=1", Err: refusal}),
+		} {
+			got := connectGateFailure(gate(cause))
+			assert.Equal(t, "failed to initialize MCP client", got.Error(), "%v %s: the text is unchanged", refusal, name)
+			assert.ErrorIs(t, got, refusal, name)
+			assert.NotErrorIs(t, got, unrelated, "%s: nothing else in the chain is kept", name)
+			_, wrapped := errors.AsType[*url.Error](got)
+			assert.False(t, wrapped, "%s: no wrapper type is kept", name)
+		}
+	}
+	for _, cause := range []error{
+		fmt.Errorf("refresh failed: %w", schemas.ErrOAuth2TokenExpired),
+		errors.New("connection refused"),
+		nil,
+	} {
+		got := connectGateFailure(gate(cause))
+		assert.Equal(t, "failed to initialize MCP client", got.Error())
+		assert.Nil(t, errors.Unwrap(got), "no other failure's chain is exposed: %v", cause)
+	}
+
+	var sse *httptest.Server
+	sse = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: endpoint\ndata: https://"+strings.TrimPrefix(sse.URL, "http://")+"/sse/message?session=1\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(sse.Close)
+	withStaticAWSEnv(t)
+	config := &schemas.MCPClientConfig{
+		ID: "client-sigv4-gate", Name: "sigv4_gate", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeSSE,
+		ConnectionString: schemas.NewSecretVar(sse.URL + "/sse"), ToolsToExecute: schemas.WhiteList{"*"},
+		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-9")},
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, &recordingLogger{}, nil)
+	err := m.AddClient(context.Background(), config.ID)
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+	require.Error(t, err)
+	assert.ErrorIs(t, err, utils.ErrAWSSigV4OriginMismatch, "the create's error carries the signer's refusal")
+}
+
+// TestAWSSigV4ListenStreamRedirect_LogsNoURL: when the standalone GET stream of a
+// 2025-era aws_sigv4 connection meets a redirect, mcp-go logs the failure from its
+// background listener, where Bifrost never sees the error; the line names the signer's
+// fixed refusal and never the configured URL, whose query carries a marker.
+func TestAWSSigV4ListenStreamRedirect_LogsNoURL(t *testing.T) {
+	const marker = "listen-stream-marker-0123456789"
+	var logs syncBuffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	s := server.NewMCPServer("sigv4-listen", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo", mcpgo.WithDescription("echo")), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	streamable := server.NewStreamableHTTPServer(s, server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20250618))
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.Redirect(w, r, "http://127.0.0.1:1/elsewhere", http.StatusTemporaryRedirect)
+			return
+		}
+		streamable.ServeHTTP(w, r)
+	}))
+	t.Cleanup(upstream.Close)
+
+	withStaticAWSEnv(t)
+	config := &schemas.MCPClientConfig{
+		ID: "client-sigv4-listen", Name: "sigv4_listen", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp?marker=" + marker), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: schemas.WhiteList{"*"},
+		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-31")},
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, &recordingLogger{}, nil)
+	require.NoError(t, m.AddClient(context.Background(), config.ID))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), utils.ErrAWSSigV4Redirect.Error()) }, 5*time.Second, 50*time.Millisecond, "the listener logged the refusal: %s", logs.String())
+	assert.NotContains(t, logs.String(), marker)
+	assert.NotContains(t, logs.String(), upstream.URL)
+}
+
+// TestSignerSafeLogHandler_StripsEveryForm: whatever form a signer refusal takes in a log
+// record (the message, a string attribute, an error formatted into another error, a typed
+// error, an attribute in a group or added with WithAttrs), the request URL net/http quoted
+// before it is removed and the signer's text is kept; other fields are left as they are.
+func TestSignerSafeLogHandler_StripsEveryForm(t *testing.T) {
+	const marker = "log-form-marker-0123456789"
+	typed := &url.Error{Op: "Get", URL: "http://127.0.0.1:9/mcp?marker=" + marker, Err: utils.ErrAWSSigV4Redirect}
+	text := typed.Error()
+	var out syncBuffer
+	logger := slog.New(signerSafeLogHandler{slog.NewTextHandler(&out, nil)})
+	logger.With("added", text).Error("failed to listen: "+text,
+		"err", typed,
+		"formatted", fmt.Errorf("failed to send request: %v", typed),
+		"error", text,
+		slog.Group("nested", "error", text),
+		"status", 307,
+	)
+	got := out.String()
+	assert.NotContains(t, got, marker)
+	assert.NotContains(t, got, "127.0.0.1:9")
+	assert.Equal(t, 6, strings.Count(got, utils.ErrAWSSigV4Redirect.Error()), "the signer's text stays in every field: %s", got)
+	assert.Contains(t, got, "status=307")
+}
+
+// TestAWSSigV4SSEStreamRedirect_LogsNoURL: an aws_sigv4 SSE client whose stream meets a
+// redirect logs nothing that names the configured URL, whose query carries a marker, and
+// neither does the create's error.
+func TestAWSSigV4SSEStreamRedirect_LogsNoURL(t *testing.T) {
+	const marker = "sse-stream-marker-0123456789"
+	var logs syncBuffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:1/elsewhere", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(upstream.Close)
+	withStaticAWSEnv(t)
+	config := &schemas.MCPClientConfig{
+		ID: "client-sigv4-sse-listen", Name: "sigv4_sse_listen", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeSSE,
+		ConnectionString: schemas.NewSecretVar(upstream.URL + "/sse?marker=" + marker), ToolsToExecute: schemas.WhiteList{"*"},
+		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-32")},
+	}
+	recorder := &recordingLogger{}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, recorder, nil)
+	err := m.AddClient(context.Background(), config.ID)
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), utils.ErrAWSSigV4Redirect.Error())
+	for _, text := range []string{err.Error(), logs.String(), recorder.all()} {
+		assert.NotContains(t, text, marker)
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe for concurrent writes and reads.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// Write appends p.
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// String returns what was written so far.
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestAWSSigV4SignerFailures_NameNoURLOrCredentialText: a redirect whose Location carries
+// a secret, an SSE stream advertising a message URL on another scheme that carries one,
+// and a credential endpoint that answers with one are each reported with the signer's
+// fixed text; the secret reaches neither the create error, nor a log line, nor
+// last_failure, on per-call and persistent clients.
+func TestAWSSigV4SignerFailures_NameNoURLOrCredentialText(t *testing.T) {
+	const secret = "signer-secret-0123456789"
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:1/callback?token="+secret, http.StatusFound)
+	}))
+	t.Cleanup(redirecting.Close)
+	var sse *httptest.Server
+	sse = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: endpoint\ndata: https://"+strings.TrimPrefix(sse.URL, "http://")+"/sse/message?sessionId="+secret+"\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(sse.Close)
+	container := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"code":"`+secret+`","message":"token `+secret+`"}`)
+	}))
+	t.Cleanup(container.Close)
+
+	cases := []struct {
+		name, url  string
+		connection schemas.MCPConnectionType
+		sticky     bool
+		noKeys     bool
+		want       string
+	}{
+		{"redirect per-call", redirecting.URL + "/mcp", schemas.MCPConnectionTypeHTTP, false, false, utils.ErrAWSSigV4Redirect.Error()},
+		{"redirect persistent", redirecting.URL + "/mcp", schemas.MCPConnectionTypeHTTP, true, false, utils.ErrAWSSigV4Redirect.Error()},
+		{"advertised endpoint on another scheme", sse.URL + "/sse", schemas.MCPConnectionTypeSSE, true, false, utils.ErrAWSSigV4OriginMismatch.Error()},
+		{"credential endpoint answer", redirecting.URL + "/mcp", schemas.MCPConnectionTypeHTTP, true, true, utils.ErrAWSSigV4Credentials.Error()},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withStaticAWSEnv(t)
+			if tc.noKeys {
+				t.Setenv("AWS_ACCESS_KEY_ID", "")
+				t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+				t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", container.URL)
+			}
+			config := &schemas.MCPClientConfig{
+				ID: fmt.Sprintf("client-sigv4-nourl-%d", i), Name: fmt.Sprintf("sigv4_nourl_%d", i),
+				AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: tc.connection, ConnectionString: schemas.NewSecretVar(tc.url),
+				NeedsSessionStickiness: schemas.Ptr(tc.sticky), ToolsToExecute: schemas.WhiteList{"*"},
+				AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(fmt.Sprintf("us-mcp-test-%d", 10+i))},
+			}
+			logger := &recordingLogger{}
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, logger, nil)
+			err := m.AddClient(context.Background(), config.ID)
+			t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+			var reported []string
+			if err != nil {
+				reported = append(reported, err.Error())
+			}
+			if state, ok := snapshotClientState(m, config.ID); ok && state.LastFailure != nil {
+				reported = append(reported, state.LastFailure.Message)
+			}
+			require.NotEmpty(t, reported, "the failure is reported")
+			assert.Contains(t, strings.Join(reported, "\n"), tc.want)
+			for _, text := range append(reported, logger.all()) {
+				assert.NotContains(t, text, secret)
+			}
+		})
+	}
+}
+
+// TestAWSSigV4CredentialFailure_RetriedOnlyWhenTransient: a persistent aws_sigv4 connect
+// retries a credential failure a later attempt can get past (the credential endpoint
+// answering 5xx) and then connects, and fails at once on one that repeats (the endpoint
+// answering 403), without retrying it. The endpoint's answer, which carries a secret,
+// reaches neither the error, nor a log line, nor last_failure.
+func TestAWSSigV4CredentialFailure_RetriedOnlyWhenTransient(t *testing.T) {
+	const secret = "credential-cause-secret-0123456789"
+	s := server.NewMCPServer("sigv4-upstream", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo", mcpgo.WithDescription("echo")), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	upstream := httptest.NewServer(server.NewStreamableHTTPServer(s))
+	t.Cleanup(upstream.Close)
+
+	// credentialEndpoint answers status, with a secret in its body, while failing reports
+	// true, and serves credentials after that; it returns the server and its request count.
+	credentialEndpoint := func(t *testing.T, status int, failing func() bool) (*httptest.Server, *atomic.Int64) {
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if failing() {
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `{"code":"`+secret+`","message":"token `+secret+`"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"AccessKeyId":"AKIDCONTAINER","SecretAccessKey":"container-secret","Token":"container-token","Expiration":"`+time.Now().Add(time.Hour).UTC().Format(time.RFC3339)+`"}`)
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &hits
+	}
+	add := func(t *testing.T, id, region, endpoint string, logger *recordingLogger) (*MCPManager, error) {
+		withStaticAWSEnv(t)
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", endpoint)
+		config := &schemas.MCPClientConfig{
+			ID: "client-" + id, Name: strings.ReplaceAll(id, "-", "_"),
+			AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp"),
+			NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: schemas.WhiteList{"*"},
+			AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)},
+		}
+		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, logger, nil)
+		err := m.AddClient(context.Background(), config.ID)
+		t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+		return m, err
+	}
+
+	// The signer caches credentials per region, so every run gets a region of its own.
+	run := time.Now().UnixNano() % 1_000_000
+	t.Run("transient failure is retried, then connects", func(t *testing.T) {
+		logger := &recordingLogger{}
+		// The endpoint recovers once the connect has scheduled a retry of the failed fetch.
+		endpoint, _ := credentialEndpoint(t, http.StatusInternalServerError, func() bool { return !strings.Contains(logger.all(), "retrying after") })
+		m, err := add(t, "cred-transient", fmt.Sprintf("us-mcp-test-%d1", run), endpoint.URL, logger)
+		require.NoError(t, err)
+		state, ok := snapshotClientState(m, "client-cred-transient")
+		require.True(t, ok)
+		assert.Equal(t, schemas.MCPConnectionStateHealthy, state.State)
+		assert.Contains(t, logger.all(), "retrying after")
+		assert.NotContains(t, logger.all(), secret)
+	})
+	t.Run("permanent failure is not retried", func(t *testing.T) {
+		logger := &recordingLogger{}
+		endpoint, _ := credentialEndpoint(t, http.StatusForbidden, func() bool { return true })
+		region := fmt.Sprintf("us-mcp-test-%d2", run)
+		m, err := add(t, "cred-permanent", region, endpoint.URL, logger)
+		reported := []string{logger.all()}
+		if err != nil {
+			reported = append(reported, err.Error())
+		}
+		if state, ok := snapshotClientState(m, "client-cred-permanent"); ok && state.LastFailure != nil {
+			reported = append(reported, state.LastFailure.Message)
+		}
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), utils.ErrAWSSigV4Credentials.Error()+" for region "+region)
+		assert.Contains(t, logger.all(), "permanent error (not retrying)")
+		assert.NotContains(t, logger.all(), "retrying after", "a 403 from the credential endpoint is not retried")
+		for _, text := range reported {
+			assert.NotContains(t, text, secret)
+		}
+	})
+}
+
 // TestSetClientDiscovery_ReplacesStaleTools pins SetClientDiscovery' replace
 // semantics: every caller passes a complete discovery result, so a tool the
 // upstream removed between discoveries must disappear from the in-memory
@@ -488,6 +1089,50 @@ func TestSetClientDiscovery_ReplacesStaleTools(t *testing.T) {
 	state, _ := snapshotClientState(m, config.ID)
 	assert.Contains(t, state.ToolMap, "replace-tools-client-kept")
 	assert.NotContains(t, state.ToolMap, "replace-tools-client-removed", "a tool absent from the fresh discovery result must not survive in memory")
+}
+
+// TestSetClientDiscovery_MovesTheGenerationOfAPerCallClientOnly: installing a
+// discovery moves the generation of a per-call client, which drops a check
+// still in flight, and leaves a sticky client's alone while it has no
+// connection, since only a dial or a teardown moves that one.
+func TestSetClientDiscovery_MovesTheGenerationOfAPerCallClientOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sticky bool
+		want   uint64
+	}{
+		{name: "per-call client", sticky: false, want: 8},
+		{name: "sticky client without a connection", sticky: true, want: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
+			config := &schemas.MCPClientConfig{
+				ID:               "client-generation",
+				Name:             "generation",
+				AuthType:         schemas.MCPAuthTypeHeaders,
+				ConnectionType:   schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1/mcp"),
+			}
+			if tc.sticky {
+				config.NeedsSessionStickiness = schemas.Ptr(true)
+			}
+			require.Equal(t, !tc.sticky, m.RequiresPerCallConnection(config))
+			putClient(m, &schemas.MCPClientState{
+				Name:            config.Name,
+				ExecutionConfig: config,
+				State:           schemas.MCPConnectionStateUnstable,
+				ConnGeneration:  7,
+			})
+
+			m.SetClientDiscovery(config.ID, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"generation-echo": {}}})
+
+			m.mu.RLock()
+			got := m.clientMap[config.ID].ConnGeneration
+			m.mu.RUnlock()
+			assert.Equal(t, tc.want, got)
+			assert.Contains(t, storedTools(m, config.ID), "generation-echo", "the discovery is installed either way")
+		})
+	}
 }
 
 // TestUpdateClientCredentials_PerCallSharedOAuth_DiscoveryFailureFailsUpdate
@@ -610,8 +1255,8 @@ func TestUpdateClientCredentials_PerCallSharedOAuth_PendingVerification_LeavesTh
 	assert.Equal(t, schemas.MCPConnectionFailureStageToolDiscovery, state.LastFailure.Stage)
 
 	// Without a connection checker, nothing would ever discover this
-	// client's tools afterward (no persistent Conn, no DiscoveredTools to
-	// restore for a client completing its first connection here) — see
+	// client's tools afterward (no persistent Conn, and no stored discovery
+	// for a client completing its first connection here); see
 	// TestAddClient_PerCallConnection_StartsConnectionChecker for the
 	// AddClient-side counterpart of this same fix.
 	m.checkerManager.mu.RLock()
@@ -773,6 +1418,133 @@ func TestBuildTLSHTTPClientNeverFallsBackToUnguardedDefault(t *testing.T) {
 	}
 }
 
+// withStaticAWSEnv points the default AWS credential chain at environment keys only.
+func withStaticAWSEnv(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	for k, v := range map[string]string{
+		"AWS_ACCESS_KEY_ID":                  "AKIDMCPTEST",
+		"AWS_SECRET_ACCESS_KEY":              "secret",
+		"AWS_SESSION_TOKEN":                  "",
+		"AWS_PROFILE":                        "",
+		"AWS_ROLE_ARN":                       "",
+		"AWS_WEB_IDENTITY_TOKEN_FILE":        "",
+		"AWS_CONFIG_FILE":                    dir + "/config",
+		"AWS_SHARED_CREDENTIALS_FILE":        dir + "/credentials",
+		"AWS_EC2_METADATA_DISABLED":          "true",
+		"AWS_CONTAINER_CREDENTIALS_FULL_URI": "",
+		// The SDK checks the relative URI before the full one; the rest are older names it still reads.
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "",
+		"AWS_CONTAINER_AUTHORIZATION_TOKEN":      "",
+		"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE": "",
+		"AWS_ACCESS_KEY":                         "",
+		"AWS_SECRET_KEY":                         "",
+		"AWS_DEFAULT_PROFILE":                    "",
+	} {
+		t.Setenv(k, v)
+	}
+}
+
+// authorizationSeenBy sends one request through httpClient and returns the
+// Authorization header the server received.
+func authorizationSeenBy(t *testing.T, httpClient *http.Client) string {
+	t.Helper()
+	serverURL, seen := authorizationRecorder(t)
+	return seen(httpClient, serverURL)
+}
+
+// authorizationRecorder starts a server and returns its /mcp URL and a function that
+// sends one request through a client to a URL and returns the Authorization header the
+// server received.
+func authorizationRecorder(t *testing.T) (string, func(*http.Client, string) string) {
+	t.Helper()
+	got := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Header.Get("Authorization")
+	}))
+	t.Cleanup(server.Close)
+	return server.URL + "/mcp", func(httpClient *http.Client, target string) string {
+		t.Helper()
+		resp, err := httpClient.Post(target, "application/json", strings.NewReader(`{}`))
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		return <-got
+	}
+}
+
+// TestBuildTLSHTTPClient_SignsOnlyAWSSigV4Clients: an aws_sigv4 client's requests
+// are SigV4-signed for its region and service; every other auth type's client is
+// unchanged, and an aws_sigv4 client with no block is refused rather than left
+// to send unsigned requests.
+func TestBuildTLSHTTPClient_SignsOnlyAWSSigV4Clients(t *testing.T) {
+	withStaticAWSEnv(t)
+	m := &MCPManager{logger: defaultLogger}
+
+	serverURL, seen := authorizationRecorder(t)
+	signed, err := m.buildTLSHTTPClient(&schemas.MCPClientConfig{
+		Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(serverURL),
+		AWSSigV4:         &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-1"), Service: "execute-api"},
+	})
+	require.NoError(t, err)
+	auth := seen(signed, serverURL)
+	assert.True(t, strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=AKIDMCPTEST/"), auth)
+	assert.Contains(t, auth, "/us-mcp-test-1/execute-api/aws4_request")
+
+	for _, authType := range []schemas.MCPAuthType{schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeClientCredentials} {
+		// A stray block on another auth type is ignored, never signed with.
+		plain, err := m.buildTLSHTTPClient(&schemas.MCPClientConfig{AuthType: authType, AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}})
+		require.NoError(t, err)
+		_, isPlain := plain.Transport.(*http.Transport)
+		assert.True(t, isPlain, "auth type %s must not sign", authType)
+		assert.Empty(t, authorizationSeenBy(t, plain))
+	}
+
+	_, err = m.buildTLSHTTPClient(&schemas.MCPClientConfig{Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4})
+	require.ErrorContains(t, err, "aws_sigv4 is required for aws_sigv4 auth type in client 'gateway'")
+
+	// An MCP connection's signer is pinned to its server's origin, so it needs one.
+	_, err = m.buildTLSHTTPClient(&schemas.MCPClientConfig{Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeSSE,
+		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-1")}})
+	require.ErrorContains(t, err, "the MCP server URL must be an absolute http or https URL in client 'gateway'")
+}
+
+// TestCreateOpenAPIConnection_AWSSigV4SpecFetchUnsigned: an openapi aws_sigv4
+// client signs its upstream API calls, but the spec URL gets the unsigned client,
+// so Bifrost's AWS identity never reaches a host that only serves the document.
+func TestCreateOpenAPIConnection_AWSSigV4SpecFetchUnsigned(t *testing.T) {
+	withStaticAWSEnv(t)
+	var deps atomic.Pointer[schemas.InProcessServerDeps]
+	factory := func(_ context.Context, _ *schemas.MCPClientConfig, d schemas.InProcessServerDeps) (*server.MCPServer, error) {
+		deps.Store(&d)
+		return server.NewMCPServer("stub-openapi", "1.0.0"), nil
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: factory}, nil, nil, &MockLogger{}, nil)
+
+	config := &schemas.MCPClientConfig{
+		ID: "api", Name: "api_gateway", ConnectionType: schemas.MCPConnectionTypeOpenAPI,
+		AuthType:      schemas.MCPAuthTypeAWSSigV4,
+		AWSSigV4:      &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-2"), Service: "execute-api"},
+		OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: "{}"},
+	}
+	conn, _, err := m.createOpenAPIConnection(context.Background(), config, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	got := deps.Load()
+	require.NotNil(t, got)
+	assert.Contains(t, authorizationSeenBy(t, got.HTTPClient), "/us-mcp-test-2/execute-api/aws4_request")
+	require.NotNil(t, got.SpecHTTPClient)
+	assert.Empty(t, authorizationSeenBy(t, got.SpecHTTPClient))
+
+	// Without signing, the spec and the API share one client.
+	config.AuthType, config.AWSSigV4 = schemas.MCPAuthTypeHeaders, nil
+	conn, _, err = m.createOpenAPIConnection(context.Background(), config, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	got = deps.Load()
+	assert.Same(t, got.HTTPClient, got.SpecHTTPClient)
+}
+
 // TestBuildTLSHTTPClientBlocksLinkLocal proves the dial-time guard refuses
 // link-local destinations (including the 169.254.169.254 cloud metadata
 // endpoint) - the one class of target with no legitimate MCP use case under
@@ -823,6 +1595,97 @@ func TestBuildTLSHTTPClientAllowsLoopback(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("listener never accepted the dialed connection")
 	}
+}
+
+// TestBuildTLSHTTPClientRedirectsStayOnRegisteredOrigin covers the client's
+// redirect policy. A redirect within the origin the client was registered for
+// is followed, and the configured headers travel with it. A redirect to any
+// other origin is not followed: the 3xx response is handed back to the caller,
+// so the headers configured for the registered server are never sent elsewhere.
+// A plain http to https upgrade on the same host is the one cross-origin hop
+// that is followed.
+func TestBuildTLSHTTPClientRedirectsStayOnRegisteredOrigin(t *testing.T) {
+	var otherHits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		otherHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+
+	var finalKey atomic.Value
+	registered := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same":
+			http.Redirect(w, r, "/final", http.StatusTemporaryRedirect)
+		case "/cross":
+			http.Redirect(w, r, other.URL+"/landing", http.StatusTemporaryRedirect)
+		case "/final":
+			finalKey.Store(r.Header.Get("X-Api-Key"))
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer registered.Close()
+
+	httpClient, err := (&MCPManager{logger: defaultLogger}).buildTLSHTTPClient(&schemas.MCPClientConfig{})
+	require.NoError(t, err)
+
+	do := func(path string) *http.Response {
+		req, err := http.NewRequest(http.MethodPost, registered.URL+path, strings.NewReader("{}"))
+		require.NoError(t, err)
+		req.Header.Set("X-Api-Key", "configured-value")
+		resp, err := httpClient.Do(req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+
+	t.Run("same origin is followed", func(t *testing.T) {
+		resp := do("/same")
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "configured-value", finalKey.Load())
+	})
+
+	t.Run("another origin is not followed", func(t *testing.T) {
+		resp := do("/cross")
+		assert.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode)
+		assert.Zero(t, otherHits.Load())
+	})
+
+	t.Run("policy", func(t *testing.T) {
+		mustReq := func(raw string) *http.Request {
+			u, err := url.Parse(raw)
+			require.NoError(t, err)
+			return &http.Request{URL: u}
+		}
+		first := mustReq("http://mcp.example.com/mcp")
+		assert.NoError(t, mcpCheckRedirect(mustReq("http://mcp.example.com/mcp/"), []*http.Request{first}))
+		assert.NoError(t, mcpCheckRedirect(mustReq("https://mcp.example.com/mcp"), []*http.Request{first}))
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("http://mcp.example.com:8080/mcp"), []*http.Request{first}), http.ErrUseLastResponse)
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("https://other.example.com/mcp"), []*http.Request{first}), http.ErrUseLastResponse)
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("http://mcp.example.com/mcp"), []*http.Request{mustReq("https://mcp.example.com/mcp")}), http.ErrUseLastResponse)
+		// An omitted port is the scheme's default, so naming it changes nothing.
+		explicit := mustReq("https://mcp.example.com:443/mcp")
+		assert.NoError(t, mcpCheckRedirect(mustReq("https://mcp.example.com/mcp/"), []*http.Request{explicit}))
+		assert.NoError(t, mcpCheckRedirect(mustReq("https://MCP.example.com:443/mcp/"), []*http.Request{mustReq("https://mcp.example.com/mcp")}))
+		assert.NoError(t, mcpCheckRedirect(mustReq("https://mcp.example.com:443/mcp"), []*http.Request{mustReq("http://mcp.example.com:80/mcp")}))
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("https://mcp.example.com:8443/mcp"), []*http.Request{first}), http.ErrUseLastResponse)
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("https://mcp.example.com/mcp"), []*http.Request{mustReq("http://mcp.example.com:8080/mcp")}), http.ErrUseLastResponse)
+		// Hostnames match by their ASCII form only: letters that merely fold together are different hosts.
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("https://σ.example.com/mcp"), []*http.Request{mustReq("https://ς.example.com/mcp")}), http.ErrUseLastResponse)
+
+		// via holds one entry per request already made, so the Nth redirect arrives with N entries.
+		hops := func(n int) []*http.Request {
+			via := make([]*http.Request, n)
+			for i := range via {
+				via[i] = first
+			}
+			return via
+		}
+		assert.NoError(t, mcpCheckRedirect(mustReq("http://mcp.example.com/again"), hops(mcpMaxRedirects)), "the fifth redirect is followed")
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("http://mcp.example.com/again"), hops(mcpMaxRedirects+1)), http.ErrUseLastResponse, "the sixth is not")
+	})
 }
 
 // TestBuildTLSHTTPClientRoutesThroughConfiguredProxy proves the client honors
@@ -1217,48 +2080,52 @@ func TestWriteBackDiscoveredToolsKeepsInstructionsWhenNotRediscovered(t *testing
 	assert.Contains(t, got.GetTools(), "a", "the rediscovered tools replace the old ones alongside the kept text")
 }
 
-// A per-call client restored from its persisted verification serves the instructions persisted
-// with its tools straight away, as it does the tools, instead of waiting for the checker's next
-// discovery to bring them back. Covers the disabled-at-boot restore that EnableClient resumes.
-func TestAddClient_DisabledPerCallRestore_ServesPersistedInstructionsOnEnable(t *testing.T) {
+// A per-call client added disabled, whose discovery the store already holds, serves the instructions
+// stored with its tools straight away once enabled, as it does the tools, instead of waiting for the
+// checker's next discovery to bring them back. Covers the disabled-at-boot client EnableClient resumes.
+func TestAddClient_DisabledPerCallClient_ServesStoredInstructionsOnEnable(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	defer m.checkerManager.StopAll()
 	lookup := schemas.ChatTool{Type: "function", Function: &schemas.ChatToolFunction{Name: "verifiedrestored-lookup"}}
-	config := newVerifiedClientConfig("restored", schemas.MCPAuthTypePerUserHeaders,
-		map[string]schemas.ChatTool{"verifiedrestored-lookup": lookup})
+	config := newVerifiedClientConfig("restored", schemas.MCPAuthTypePerUserHeaders)
 	config.PerUserHeaderKeys = []string{"x-api-key"}
 	config.ToolsToExecute = []string{"*"}
-	config.DiscoveredInstructions = "Restored rule."
 	config.Disabled = true
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{
+		Tools:        map[string]schemas.ChatTool{"verifiedrestored-lookup": lookup},
+		Instructions: "Restored rule.",
+	}))
 
 	require.NoError(t, addClient(context.Background(), m, config))
 	assert.Equal(t, "Restored rule.", m.discoveryStore.GetDiscovery(context.Background(), config).GetInstructions(),
-		"the restore must bring back the instructions persisted with the tools")
+		"adding the client disabled must keep the instructions stored with its tools")
 
 	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.Disabled = false }))
 	assert.Equal(t, []schemas.MCPServerInstructions{{ClientName: config.Name, Instructions: "Restored rule."}},
 		m.GetCallerDiscovery(context.Background(), true).Instructions)
 }
 
-// The pending_verification restore in UpdateClientCredentials installs the persisted
-// instructions alongside the persisted tools, mirroring AddClient's own restore.
-func TestUpdateClientCredentials_PendingVerificationRestore_InstallsPersistedInstructions(t *testing.T) {
+// A client completing its first connection in UpdateClientCredentials keeps serving the tools and
+// instructions the discovery store holds for it.
+func TestUpdateClientCredentials_PendingVerification_ServesStoredInstructions(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	defer m.checkerManager.StopAll()
 	config := &schemas.MCPClientConfig{
-		ID:                     "client-pending-restore",
-		Name:                   "pendingrestore",
-		AuthType:               schemas.MCPAuthTypeHeaders,
-		ConnectionType:         schemas.MCPConnectionTypeHTTP,
-		ConnectionString:       schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
-		DiscoveredTools:        map[string]schemas.ChatTool{"pendingrestore-echo": {Type: "function"}},
-		DiscoveredInstructions: "Pending rule.",
+		ID:               "client-pending-restore",
+		Name:             "pendingrestore",
+		AuthType:         schemas.MCPAuthTypeHeaders,
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
 	}
 	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStatePendingVerification,
 	})
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{
+		Tools:        map[string]schemas.ChatTool{"pendingrestore-echo": {Type: "function"}},
+		Instructions: "Pending rule.",
+	}))
 
 	require.NoError(t, m.UpdateClientCredentials(config.ID))
 
@@ -1746,7 +2613,7 @@ func TestUpdateClient_KeepsPerUserDiscovery(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	defer m.checkerManager.StopAll()
 
-	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders, map[string]schemas.ChatTool{})
+	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders)
 	config.PerUserHeaderKeys = []string{"x-api-key"}
 	config.PerUserDiscovery = schemas.Ptr(true)
 	putClient(m, &schemas.MCPClientState{
@@ -1776,7 +2643,7 @@ func TestUpdateClient_RefusesPerUserDiscoveryWhereItCannotApply(t *testing.T) {
 	t.Run("shared auth type", func(t *testing.T) {
 		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 		defer m.checkerManager.StopAll()
-		config := newVerifiedClientConfig("client", schemas.MCPAuthTypeHeaders, map[string]schemas.ChatTool{})
+		config := newVerifiedClientConfig("client", schemas.MCPAuthTypeHeaders)
 		putClient(m, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config, State: schemas.MCPConnectionStateHealthy})
 
 		err := editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.PerUserDiscovery = schemas.Ptr(true) })
@@ -1872,6 +2739,63 @@ func TestUpdateClient_OpenAPI_HeaderEditRebuildsServer(t *testing.T) {
 	// Same headers again: no rebuild.
 	require.NoError(t, m.UpdateClient(config.ID))
 	assert.Equal(t, int32(3), stub.calls.Load(), "an update with unchanged headers must not rebuild")
+}
+
+// TestUpdateClient_OpenAPI_AWSSigV4EditRebuildsServer: the guarded HTTP client
+// signs with the aws_sigv4 block it was built from, so changing only the block
+// through UpdateClient rebuilds the server; resending it unchanged does not.
+func TestUpdateClient_OpenAPI_AWSSigV4EditRebuildsServer(t *testing.T) {
+	stub := &stubOpenAPIFactory{}
+	signed := func(region string) *schemas.MCPClientConfig {
+		config := newOpenAPITestConfig("petstore", "listPets")
+		config.AuthType = schemas.MCPAuthTypeAWSSigV4
+		config.Headers = nil
+		config.AWSSigV4 = &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region), Service: "execute-api"}
+		return config
+	}
+	config := signed("us-east-1")
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(config), nil, &MockLogger{}, nil)
+	require.NoError(t, m.AddClient(context.Background(), config.ID))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+
+	accountOf(m).set(signed("us-west-2"))
+	require.NoError(t, m.UpdateClient(config.ID))
+	assert.Equal(t, int32(2), stub.calls.Load(), "a region change rebuilds the server")
+	require.NoError(t, m.UpdateClient(config.ID))
+	assert.Equal(t, int32(2), stub.calls.Load(), "an unchanged block must not rebuild")
+}
+
+// TestUpdateClient_AWSSigV4BlockValidated: an update must keep a valid signing
+// block on an aws_sigv4 client, so it cannot sign for a service outside the
+// allowlist, drop the block, or configure a header the signer sets.
+func TestUpdateClient_AWSSigV4BlockValidated(t *testing.T) {
+	stub := &stubOpenAPIFactory{}
+	signed := func(block *schemas.MCPAWSSigV4Config) *schemas.MCPClientConfig {
+		config := newOpenAPITestConfig("petstore", "listPets")
+		config.AuthType = schemas.MCPAuthTypeAWSSigV4
+		config.Headers = nil
+		config.AWSSigV4 = block
+		return config
+	}
+	config := signed(&schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), Service: "execute-api"})
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(config), nil, &MockLogger{}, nil)
+	require.NoError(t, m.AddClient(context.Background(), config.ID))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+
+	accountOf(m).set(signed(&schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), Service: "s3"}))
+	assert.ErrorContains(t, m.UpdateClient(config.ID), "aws_sigv4.service must be one of")
+	accountOf(m).set(signed(nil))
+	assert.ErrorContains(t, m.UpdateClient(config.ID), "aws_sigv4 is required")
+	withHeader := signed(&schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), Service: "execute-api"})
+	withHeader.Headers = map[string]schemas.SecretVar{"X-Amz-Date": *schemas.NewSecretVar("x")}
+	accountOf(m).set(withHeader)
+	assert.ErrorContains(t, m.UpdateClient(config.ID), "is set by the SigV4 signer")
+	accountOf(m).set(signed(&schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("nowhere"), Service: "execute-api"}))
+	assert.ErrorContains(t, m.UpdateClientCredentials(config.ID), "aws_sigv4.region must be an AWS region")
+
+	m.mu.RLock()
+	assert.Equal(t, "execute-api", m.clientMap[config.ID].dialed.AWSSigV4.Service, "a refused update leaves the stored block")
+	m.mu.RUnlock()
 }
 
 // TestUpdateClient_OpenAPI_DisabledClientDefersRebuild: connectToMCPClient
@@ -1998,7 +2922,6 @@ func TestRefreshClientTools_PerUserHeadersDiscoversWithTheAdminCredential(t *tes
 		ConnectionString:  schemas.NewSecretVar(ts.URL),
 		PerUserHeaderKeys: []string{"x-api-key"},
 		ToolsToExecute:    schemas.WhiteList{"*"},
-		DiscoveredTools:   map[string]schemas.ChatTool{}, // verified at create
 	}
 	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
@@ -2478,6 +3401,58 @@ func TestPerCallConnFor_Lifecycle(t *testing.T) {
 	assert.False(t, ok, "removing the client drops its per-call state")
 }
 
+// TestPerCallConnFor_AWSSigV4ChangeRebuilds: the signer lives in the per-call HTTP client, so an
+// edited aws_sigv4 block, or a switch to or from aws_sigv4, builds a new one; an equal block reuses it.
+func TestPerCallConnFor_AWSSigV4ChangeRebuilds(t *testing.T) {
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	sigv4 := func(region string) *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{ID: "percall-sigv4", Name: "gateway", ConnectionType: schemas.MCPConnectionTypeHTTP,
+			ConnectionString: schemas.NewSecretVar("https://gw.example.com/mcp"),
+			AuthType:         schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}}
+	}
+	putClient(m, &schemas.MCPClientState{Name: "gateway", ExecutionConfig: sigv4("us-east-1")})
+
+	first, err := m.perCallConnFor(sigv4("us-east-1"))
+	require.NoError(t, err)
+	again, err := m.perCallConnFor(sigv4("us-east-1"))
+	require.NoError(t, err)
+	assert.Same(t, first, again, "an equal aws_sigv4 block reuses the signing client")
+
+	moved, err := m.perCallConnFor(sigv4("us-west-2"))
+	require.NoError(t, err)
+	assert.NotSame(t, first, moved, "a new region builds a signer for it")
+
+	unsigned := sigv4("us-west-2")
+	unsigned.AuthType, unsigned.AWSSigV4 = schemas.MCPAuthTypeHeaders, nil
+	plain, err := m.perCallConnFor(unsigned)
+	require.NoError(t, err)
+	assert.NotSame(t, moved, plain, "leaving aws_sigv4 drops the signer")
+}
+
+// BenchmarkPerCallConnBuiltFrom measures the check every per-call connection runs to reuse its
+// client's HTTP client, for a client without signing and for an aws_sigv4 client: it reads the
+// record's settings and allocates nothing.
+func BenchmarkPerCallConnBuiltFrom(b *testing.B) {
+	for _, bc := range []struct {
+		name   string
+		config *schemas.MCPClientConfig
+	}{
+		{"headers", &schemas.MCPClientConfig{AuthType: schemas.MCPAuthTypeHeaders, ConnectionType: schemas.MCPConnectionTypeHTTP}},
+		{"aws_sigv4", &schemas.MCPClientConfig{AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
+			AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/gateway")}}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			conn := newPerCallConn(bc.config, &http.Client{})
+			b.ReportAllocs()
+			for b.Loop() {
+				if !conn.builtFrom(bc.config) {
+					b.Fatal("an unchanged config must reuse the HTTP client")
+				}
+			}
+		})
+	}
+}
+
 // A call that took its client discovery before RemoveClient and builds per-call state afterwards must
 // not cache it again: nothing would ever drop that entry. The call itself still gets its connection.
 func TestPerCallConnFor_RemovedClientIsNotRecached(t *testing.T) {
@@ -2557,6 +3532,100 @@ func BenchmarkExecuteChatTool_PerCallHTTPUpstream(b *testing.B) {
 	}
 }
 
+// TestPerCallConnection_SendsParamHeadersAtModernProtocol verifies that tools/call over an
+// ephemeral per-call HTTP connection mirrors x-mcp-header annotated parameters into Mcp-Param-*
+// headers at protocol version 2026-07-28, and omits them on legacy protocol revisions (#10557).
+func TestPerCallConnection_SendsParamHeadersAtModernProtocol(t *testing.T) {
+	newAnnotatedUpstream := func() *server.MCPServer {
+		upstream := server.NewMCPServer("annotated-upstream", "1.0.0", server.WithToolCapabilities(true))
+		tool := mcpgo.NewTool("execute_action")
+		tool.InputSchema = mcpgo.ToolInputSchema{
+			Type: "object",
+			Properties: map[string]any{
+				"action": map[string]any{
+					"type":         "string",
+					"x-mcp-header": "Action",
+				},
+				"params": map[string]any{
+					"type": "object",
+				},
+			},
+			Required: []string{"action"},
+		}
+		upstream.AddTool(tool, func(_ context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			action, _ := req.GetArguments()["action"].(string)
+			return mcpgo.NewToolResultText(action), nil
+		})
+		return upstream
+	}
+
+	cases := []struct {
+		name           string
+		serverOpts     []server.StreamableHTTPOption
+		wantHeader     string
+		wantHeaderSent bool
+	}{
+		{
+			name:           "modern 2026-07-28 sends Mcp-Param-Action",
+			wantHeader:     "project.list",
+			wantHeaderSent: true,
+		},
+		{
+			name:           "legacy 2025-11-25 omits Mcp-Param-Action",
+			serverOpts:     []server.StreamableHTTPOption{server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20251125)},
+			wantHeaderSent: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seenCallHeaders []http.Header
+			handler := server.NewStreamableHTTPServer(newAnnotatedUpstream(), tc.serverOpts...)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(strings.NewReader(string(body)))
+				if strings.Contains(string(body), `"tools/call"`) {
+					mu.Lock()
+					seenCallHeaders = append(seenCallHeaders, r.Header.Clone())
+					mu.Unlock()
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(ts.Close)
+
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+			cfg := &schemas.MCPClientConfig{
+				ID:               "percall-param-headers",
+				Name:             "gitlab",
+				AuthType:         schemas.MCPAuthTypeHeaders,
+				ConnectionType:   schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar(ts.URL),
+				ToolsToExecute:   []string{"*"},
+			}
+			require.NoError(t, addClient(context.Background(), m, cfg))
+			t.Cleanup(func() { _ = m.RemoveClient(cfg.ID) })
+
+			msg, bErr := m.ExecuteChatTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.ChatAssistantMessageToolCall{
+				ID:       schemas.Ptr("call-1"),
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("gitlab-execute_action"), Arguments: `{"action":"project.list","params":{}}`},
+			})
+			require.Nil(t, bErr)
+			require.NotNil(t, msg)
+			require.Equal(t, "project.list", *msg.Content.ContentStr)
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, seenCallHeaders, 1)
+			if tc.wantHeaderSent {
+				assert.Equal(t, tc.wantHeader, seenCallHeaders[0].Get("Mcp-Param-Action"))
+			} else {
+				assert.Empty(t, seenCallHeaders[0].Values("Mcp-Param-Action"))
+			}
+		})
+	}
+}
+
 // TestGetClients_ListsAClientTheAccountDroppedWithItsRecord: a caller may drop a client from its
 // Account before removing it from the manager. Until it does, the list still carries the client
 // with the record it was built from, never without a configuration, so the caller finds it by ID
@@ -2609,4 +3678,29 @@ func TestAddClientRefusesTheInternalClientName(t *testing.T) {
 	_, added := m.clientMap["user-client"]
 	m.mu.RUnlock()
 	assert.False(t, added, "the refused client is not added")
+}
+
+// BenchmarkMCPCheckRedirect measures the redirect policy. It runs once per redirect an
+// MCP server answers with, never on a request that is not redirected.
+func BenchmarkMCPCheckRedirect(b *testing.B) {
+	parse := func(raw string) *http.Request {
+		u, err := url.Parse(raw)
+		if err != nil {
+			b.Fatal(err)
+		}
+		return &http.Request{URL: u}
+	}
+	via := []*http.Request{parse("https://mcp.example.com/mcp")}
+	cases := map[string]*http.Request{
+		"same origin":    parse("https://mcp.example.com:443/mcp/"),
+		"another origin": parse("https://other.example.com/mcp"),
+	}
+	for name, next := range cases {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = mcpCheckRedirect(next, via)
+			}
+		})
+	}
 }
