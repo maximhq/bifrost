@@ -142859,7 +142859,7 @@
           }
         },
         {
-          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions bare base64 file_data with file_type becomes a data URL",
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions bare base64 file_data with file_type becomes a data URL (databricks native routing)",
           "event": [
             {
               "listen": "test",
@@ -142874,7 +142874,9 @@
                   "  var raw = (json.extra_fields || {}).raw_request;",
                   "  if (typeof raw === 'string') { raw = JSON.parse(raw); }",
                   "  pm.expect(raw, 'raw_request missing: ' + body.slice(0, 500)).to.be.an('object');",
-                  "  var fileData = String((((raw.messages || [])[0].content || []).filter(function (p) { return p.type === 'file'; }).map(function (p) { return p.file.file_data; })[0]) || '');",
+                  "  // The Gemini API carries the PDF as contents[].parts[].inlineData; the chat fallback carries messages[].file as a data URL.",
+                  "  var inline = ((((raw.contents || [])[0] || {}).parts || []).filter(function (p) { return p.inlineData; })[0] || {}).inlineData;",
+                  "  var fileData = inline ? 'data:' + inline.mimeType + ';base64,' + inline.data : String((((raw.messages || [])[0].content || []).filter(function (p) { return p.type === 'file'; }).map(function (p) { return p.file.file_data; })[0]) || '');",
                   "  pm.expect(fileData.indexOf('data:application/pdf;base64,'), 'outbound file_data was not a PDF data URL: ' + fileData.slice(0, 80)).to.equal(0);",
                   "  pm.expect(JSON.stringify(raw), 'file_type is a Bifrost extension and must not reach the wire').to.not.include('\"file_type\"');",
                   "  var reply = String(((((json.choices || [])[0] || {}).message || {}).content) || '');",
@@ -142914,7 +142916,7 @@
           }
         },
         {
-          "name": "databricks/databricks-gemini-3-8-flash /v1/responses bare base64 input_file with file_type becomes a data URL",
+          "name": "databricks/databricks-gemini-3-8-flash /v1/responses bare base64 input_file with file_type becomes a data URL (databricks native routing)",
           "event": [
             {
               "listen": "test",
@@ -142929,9 +142931,10 @@
                   "  var raw = (json.extra_fields || {}).raw_request;",
                   "  if (typeof raw === 'string') { raw = JSON.parse(raw); }",
                   "  pm.expect(raw, 'raw_request missing: ' + body.slice(0, 500)).to.be.an('object');",
-                  "  // Native /responses carries input[].input_file; when the endpoint declines it, the chat fallback carries messages[].file.",
+                  "  // The Gemini API carries the PDF as contents[].parts[].inlineData; native /responses carries input[].input_file, and the chat fallback messages[].file.",
+                  "  var inline = ((((raw.contents || [])[0] || {}).parts || []).filter(function (p) { return p.inlineData; })[0] || {}).inlineData;",
                   "  var parts = ((raw.input || raw.messages || [])[0] || {}).content || [];",
-                  "  var fileData = String((parts.map(function (p) { return p.type === 'input_file' ? p.file_data : (p.type === 'file' && p.file ? p.file.file_data : undefined); }).filter(Boolean)[0]) || '');",
+                  "  var fileData = inline ? 'data:' + inline.mimeType + ';base64,' + inline.data : String((parts.map(function (p) { return p.type === 'input_file' ? p.file_data : (p.type === 'file' && p.file ? p.file.file_data : undefined); }).filter(Boolean)[0]) || '');",
                   "  pm.expect(fileData.indexOf('data:application/pdf;base64,'), 'outbound file_data was not a PDF data URL: ' + fileData.slice(0, 80)).to.equal(0);",
                   "  pm.expect(JSON.stringify(raw), 'file_type is a Bifrost extension and must not reach the wire').to.not.include('\"file_type\"');",
                   "  var reply = String(((json.output || []).filter(function (o) { return o.type === 'message'; }).map(function (o) { return (o.content || []).map(function (c) { return c.text || ''; }).join(''); }).join('')) || '');",
@@ -379738,6 +379741,647 @@
                   "  pm.expect(pm.response.code, 'want 400: ' + pm.response.text().slice(0, 400)).to.eql(400);",
                   "  pm.expect(pm.response.text(), 'error should name the seed: ' + pm.response.text().slice(0, 400)).to.include('seed');",
                   "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "452. Databricks Claude on the Anthropic Messages API (databricks native routing)",
+      "description": "Claude on Databricks now goes to Databricks' Anthropic Messages API (/ai-gateway/anthropic/v1/messages and /serving-endpoints/anthropic/v1/messages) instead of chat completions, converted by the same Anthropic converter as the Claude API. The chat surface rejected file blocks, hid cache token usage, and could not carry Anthropic tools. A model whose service does not serve the Messages API (Databricks answers 'Anthropic API passthrough is not supported') falls back to chat; that path is covered by unit tests because no such model exists in the harness workspace. 452.1 and 452.2 pin PDFs on Model Serving and the AI Gateway, unary and streamed (red before: 400 on chat). 452.3 pins cache token usage (red before: zero cached tokens reported). 452.4 pins that tool search is stripped, since Databricks answers 502 once Claude runs a search.",
+      "item": [
+        {
+          "name": "452.1 databricks/databricks-claude-sonnet-4-6 /v1/chat/completions PDF reaches Claude as a document (databricks native routing)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"databricks/databricks-claude-sonnet-4-6\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"filename\": \"note.pdf\",\n            \"file_data\": \"data:application/pdf;base64,JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA2MTIgNzkyXSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA1OCA+PgpzdHJlYW0KQlQgL0YxIDE4IFRmIDcyIDcyMCBUZCAoVGhlIHNlY3JldCB3b3JkIGlzIFBFTElDQU4uKSBUaiBFVAplbmRzdHJlYW0KZW5kb2JqCjUgMCBvYmoKPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAvSGVsdmV0aWNhID4+CmVuZG9iagp4cmVmCjAgNgowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMDkgMDAwMDAgbiAKMDAwMDAwMDA1OCAwMDAwMCBuIAowMDAwMDAwMTE1IDAwMDAwIG4gCjAwMDAwMDAyNDEgMDAwMDAgbiAKMDAwMDAwMDM0OSAwMDAwMCBuIAp0cmFpbGVyCjw8IC9TaXplIDYgL1Jvb3QgMSAwIFIgPj4Kc3RhcnR4cmVmCjQxOQolJUVPRgo=\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"What is the secret word in the PDF? Answer with the word only.\"\n        }\n      ]\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('452.1 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "var rr = (j.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('452.1 sent to the Anthropic Messages API as a document block', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 400)).to.be.an('object');",
+                  "  var blocks = ((rr.messages || [])[0] || {}).content || [];",
+                  "  var types = (Array.isArray(blocks) ? blocks : []).map(function (b) { return b && b.type; });",
+                  "  pm.expect(types, 'first message blocks: ' + JSON.stringify(types)).to.include('document');",
+                  "});",
+                  "pm.test('452.1 Claude read the PDF', function () {",
+                  "  var m = ((j.choices || [])[0] || {}).message || {};",
+                  "  pm.expect(String(m.content || '').toUpperCase(), pm.response.text().slice(0, 400)).to.include('PELICAN');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "452.2 databricks/system.ai.claude-sonnet-4-6 /v1/chat/completions streaming PDF reaches Claude (databricks native routing)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"databricks/system.ai.claude-sonnet-4-6\",\n  \"max_tokens\": 64,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"filename\": \"note.pdf\",\n            \"file_data\": \"data:application/pdf;base64,JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA2MTIgNzkyXSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA1OCA+PgpzdHJlYW0KQlQgL0YxIDE4IFRmIDcyIDcyMCBUZCAoVGhlIHNlY3JldCB3b3JkIGlzIFBFTElDQU4uKSBUaiBFVAplbmRzdHJlYW0KZW5kb2JqCjUgMCBvYmoKPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAvSGVsdmV0aWNhID4+CmVuZG9iagp4cmVmCjAgNgowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMDkgMDAwMDAgbiAKMDAwMDAwMDA1OCAwMDAwMCBuIAowMDAwMDAwMTE1IDAwMDAwIG4gCjAwMDAwMDAyNDEgMDAwMDAgbiAKMDAwMDAwMDM0OSAwMDAwMCBuIAp0cmFpbGVyCjw8IC9TaXplIDYgL1Jvb3QgMSAwIFIgPj4Kc3RhcnR4cmVmCjQxOQolJUVPRgo=\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"What is the secret word in the PDF? Answer with the word only.\"\n        }\n      ]\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('452.2 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var body = pm.response.text() || '';",
+                  "pm.test('452.2 OpenAI-shaped stream with no error event', function () {",
+                  "  pm.expect(body, body.slice(0, 400)).to.include('chat.completion.chunk');",
+                  "  pm.expect(body, body.slice(0, 400)).to.not.include('\"error\"');",
+                  "});",
+                  "var text = '';",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data: ') !== 0 || line.indexOf('[DONE]') !== -1) { return; }",
+                  "  try { var d = JSON.parse(line.slice(6)); var c = ((d.choices || [])[0] || {}).delta || {}; if (typeof c.content === 'string') { text += c.content; } } catch (e) {}",
+                  "});",
+                  "pm.test('452.2 Claude read the PDF', function () { pm.expect(text.toUpperCase(), body.slice(0, 400)).to.include('PELICAN'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "452.3 databricks/system.ai.claude-sonnet-4-6 /v1/chat/completions cache_control reports cache tokens (databricks native routing)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"databricks/system.ai.claude-sonnet-4-6\",\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"Clause 0: the ledger records item 0 as reconciled on day 1. Clause 1: the ledger records item 1 as reconciled on day 2. Clause 2: the ledger records item 2 as reconciled on day 3. Clause 3: the ledger records item 3 as reconciled on day 4. Clause 4: the ledger records item 4 as reconciled on day 5. Clause 5: the ledger records item 5 as reconciled on day 6. Clause 6: the ledger records item 6 as reconciled on day 7. Clause 7: the ledger records item 7 as reconciled on day 8. Clause 8: the ledger records item 8 as reconciled on day 9. Clause 9: the ledger records item 9 as reconciled on day 10. Clause 10: the ledger records item 10 as reconciled on day 11. Clause 11: the ledger records item 11 as reconciled on day 12. Clause 12: the ledger records item 12 as reconciled on day 13. Clause 13: the ledger records item 13 as reconciled on day 14. Clause 14: the ledger records item 14 as reconciled on day 15. Clause 15: the ledger records item 15 as reconciled on day 16. Clause 16: the ledger records item 16 as reconciled on day 17. Clause 17: the ledger records item 17 as reconciled on day 18. Clause 18: the ledger records item 18 as reconciled on day 19. Clause 19: the ledger records item 19 as reconciled on day 20. Clause 20: the ledger records item 20 as reconciled on day 21. Clause 21: the ledger records item 21 as reconciled on day 22. Clause 22: the ledger records item 22 as reconciled on day 23. Clause 23: the ledger records item 23 as reconciled on day 24. Clause 24: the ledger records item 24 as reconciled on day 25. Clause 25: the ledger records item 25 as reconciled on day 26. Clause 26: the ledger records item 26 as reconciled on day 27. Clause 27: the ledger records item 27 as reconciled on day 28. Clause 28: the ledger records item 28 as reconciled on day 1. Clause 29: the ledger records item 29 as reconciled on day 2. Clause 30: the ledger records item 30 as reconciled on day 3. Clause 31: the ledger records item 31 as reconciled on day 4. Clause 32: the ledger records item 32 as reconciled on day 5. Clause 33: the ledger records item 33 as reconciled on day 6. Clause 34: the ledger records item 34 as reconciled on day 7. Clause 35: the ledger records item 35 as reconciled on day 8. Clause 36: the ledger records item 36 as reconciled on day 9. Clause 37: the ledger records item 37 as reconciled on day 10. Clause 38: the ledger records item 38 as reconciled on day 11. Clause 39: the ledger records item 39 as reconciled on day 12. Clause 40: the ledger records item 40 as reconciled on day 13. Clause 41: the ledger records item 41 as reconciled on day 14. Clause 42: the ledger records item 42 as reconciled on day 15. Clause 43: the ledger records item 43 as reconciled on day 16. Clause 44: the ledger records item 44 as reconciled on day 17. Clause 45: the ledger records item 45 as reconciled on day 18. Clause 46: the ledger records item 46 as reconciled on day 19. Clause 47: the ledger records item 47 as reconciled on day 20. Clause 48: the ledger records item 48 as reconciled on day 21. Clause 49: the ledger records item 49 as reconciled on day 22. Clause 50: the ledger records item 50 as reconciled on day 23. Clause 51: the ledger records item 51 as reconciled on day 24. Clause 52: the ledger records item 52 as reconciled on day 25. Clause 53: the ledger records item 53 as reconciled on day 26. Clause 54: the ledger records item 54 as reconciled on day 27. Clause 55: the ledger records item 55 as reconciled on day 28. Clause 56: the ledger records item 56 as reconciled on day 1. Clause 57: the ledger records item 57 as reconciled on day 2. Clause 58: the ledger records item 58 as reconciled on day 3. Clause 59: the ledger records item 59 as reconciled on day 4. Clause 60: the ledger records item 60 as reconciled on day 5. Clause 61: the ledger records item 61 as reconciled on day 6. Clause 62: the ledger records item 62 as reconciled on day 7. Clause 63: the ledger records item 63 as reconciled on day 8. Clause 64: the ledger records item 64 as reconciled on day 9. Clause 65: the ledger records item 65 as reconciled on day 10. Clause 66: the ledger records item 66 as reconciled on day 11. Clause 67: the ledger records item 67 as reconciled on day 12. Clause 68: the ledger records item 68 as reconciled on day 13. Clause 69: the ledger records item 69 as reconciled on day 14. Clause 70: the ledger records item 70 as reconciled on day 15. Clause 71: the ledger records item 71 as reconciled on day 16. Clause 72: the ledger records item 72 as reconciled on day 17. Clause 73: the ledger records item 73 as reconciled on day 18. Clause 74: the ledger records item 74 as reconciled on day 19. Clause 75: the ledger records item 75 as reconciled on day 20. Clause 76: the ledger records item 76 as reconciled on day 21. Clause 77: the ledger records item 77 as reconciled on day 22. Clause 78: the ledger records item 78 as reconciled on day 23. Clause 79: the ledger records item 79 as reconciled on day 24. Clause 80: the ledger records item 80 as reconciled on day 25. Clause 81: the ledger records item 81 as reconciled on day 26. Clause 82: the ledger records item 82 as reconciled on day 27. Clause 83: the ledger records item 83 as reconciled on day 28. Clause 84: the ledger records item 84 as reconciled on day 1. Clause 85: the ledger records item 85 as reconciled on day 2. Clause 86: the ledger records item 86 as reconciled on day 3. Clause 87: the ledger records item 87 as reconciled on day 4. Clause 88: the ledger records item 88 as reconciled on day 5. Clause 89: the ledger records item 89 as reconciled on day 6. Clause 90: the ledger records item 90 as reconciled on day 7. Clause 91: the ledger records item 91 as reconciled on day 8. Clause 92: the ledger records item 92 as reconciled on day 9. Clause 93: the ledger records item 93 as reconciled on day 10. Clause 94: the ledger records item 94 as reconciled on day 11. Clause 95: the ledger records item 95 as reconciled on day 12. Clause 96: the ledger records item 96 as reconciled on day 13. Clause 97: the ledger records item 97 as reconciled on day 14. Clause 98: the ledger records item 98 as reconciled on day 15. Clause 99: the ledger records item 99 as reconciled on day 16. Clause 100: the ledger records item 100 as reconciled on day 17. Clause 101: the ledger records item 101 as reconciled on day 18. Clause 102: the ledger records item 102 as reconciled on day 19. Clause 103: the ledger records item 103 as reconciled on day 20. Clause 104: the ledger records item 104 as reconciled on day 21. Clause 105: the ledger records item 105 as reconciled on day 22. Clause 106: the ledger records item 106 as reconciled on day 23. Clause 107: the ledger records item 107 as reconciled on day 24. Clause 108: the ledger records item 108 as reconciled on day 25. Clause 109: the ledger records item 109 as reconciled on day 26. Clause 110: the ledger records item 110 as reconciled on day 27. Clause 111: the ledger records item 111 as reconciled on day 28. Clause 112: the ledger records item 112 as reconciled on day 1. Clause 113: the ledger records item 113 as reconciled on day 2. Clause 114: the ledger records item 114 as reconciled on day 3. Clause 115: the ledger records item 115 as reconciled on day 4. Clause 116: the ledger records item 116 as reconciled on day 5. Clause 117: the ledger records item 117 as reconciled on day 6. Clause 118: the ledger records item 118 as reconciled on day 7. Clause 119: the ledger records item 119 as reconciled on day 8. Clause 120: the ledger records item 120 as reconciled on day 9. Clause 121: the ledger records item 121 as reconciled on day 10. Clause 122: the ledger records item 122 as reconciled on day 11. Clause 123: the ledger records item 123 as reconciled on day 12. Clause 124: the ledger records item 124 as reconciled on day 13. Clause 125: the ledger records item 125 as reconciled on day 14. Clause 126: the ledger records item 126 as reconciled on day 15. Clause 127: the ledger records item 127 as reconciled on day 16. Clause 128: the ledger records item 128 as reconciled on day 17. Clause 129: the ledger records item 129 as reconciled on day 18. Clause 130: the ledger records item 130 as reconciled on day 19. Clause 131: the ledger records item 131 as reconciled on day 20. Clause 132: the ledger records item 132 as reconciled on day 21. Clause 133: the ledger records item 133 as reconciled on day 22. Clause 134: the ledger records item 134 as reconciled on day 23. Clause 135: the ledger records item 135 as reconciled on day 24. Clause 136: the ledger records item 136 as reconciled on day 25. Clause 137: the ledger records item 137 as reconciled on day 26. Clause 138: the ledger records item 138 as reconciled on day 27. Clause 139: the ledger records item 139 as reconciled on day 28. Clause 140: the ledger records item 140 as reconciled on day 1. Clause 141: the ledger records item 141 as reconciled on day 2. Clause 142: the ledger records item 142 as reconciled on day 3. Clause 143: the ledger records item 143 as reconciled on day 4. Clause 144: the ledger records item 144 as reconciled on day 5. Clause 145: the ledger records item 145 as reconciled on day 6. Clause 146: the ledger records item 146 as reconciled on day 7. Clause 147: the ledger records item 147 as reconciled on day 8. Clause 148: the ledger records item 148 as reconciled on day 9. Clause 149: the ledger records item 149 as reconciled on day 10. Clause 150: the ledger records item 150 as reconciled on day 11. Clause 151: the ledger records item 151 as reconciled on day 12. Clause 152: the ledger records item 152 as reconciled on day 13. Clause 153: the ledger records item 153 as reconciled on day 14. Clause 154: the ledger records item 154 as reconciled on day 15. Clause 155: the ledger records item 155 as reconciled on day 16. Clause 156: the ledger records item 156 as reconciled on day 17. Clause 157: the ledger records item 157 as reconciled on day 18. Clause 158: the ledger records item 158 as reconciled on day 19. Clause 159: the ledger records item 159 as reconciled on day 20. Clause 160: the ledger records item 160 as reconciled on day 21. Clause 161: the ledger records item 161 as reconciled on day 22. Clause 162: the ledger records item 162 as reconciled on day 23. Clause 163: the ledger records item 163 as reconciled on day 24. Clause 164: the ledger records item 164 as reconciled on day 25. Clause 165: the ledger records item 165 as reconciled on day 26. Clause 166: the ledger records item 166 as reconciled on day 27. Clause 167: the ledger records item 167 as reconciled on day 28. Clause 168: the ledger records item 168 as reconciled on day 1. Clause 169: the ledger records item 169 as reconciled on day 2. Clause 170: the ledger records item 170 as reconciled on day 3. Clause 171: the ledger records item 171 as reconciled on day 4. Clause 172: the ledger records item 172 as reconciled on day 5. Clause 173: the ledger records item 173 as reconciled on day 6. Clause 174: the ledger records item 174 as reconciled on day 7. Clause 175: the ledger records item 175 as reconciled on day 8. Clause 176: the ledger records item 176 as reconciled on day 9. Clause 177: the ledger records item 177 as reconciled on day 10. Clause 178: the ledger records item 178 as reconciled on day 11. Clause 179: the ledger records item 179 as reconciled on day 12. Clause 180: the ledger records item 180 as reconciled on day 13. Clause 181: the ledger records item 181 as reconciled on day 14. Clause 182: the ledger records item 182 as reconciled on day 15. Clause 183: the ledger records item 183 as reconciled on day 16. Clause 184: the ledger records item 184 as reconciled on day 17. Clause 185: the ledger records item 185 as reconciled on day 18. Clause 186: the ledger records item 186 as reconciled on day 19. Clause 187: the ledger records item 187 as reconciled on day 20. Clause 188: the ledger records item 188 as reconciled on day 21. Clause 189: the ledger records item 189 as reconciled on day 22. Clause 190: the ledger records item 190 as reconciled on day 23. Clause 191: the ledger records item 191 as reconciled on day 24. Clause 192: the ledger records item 192 as reconciled on day 25. Clause 193: the ledger records item 193 as reconciled on day 26. Clause 194: the ledger records item 194 as reconciled on day 27. Clause 195: the ledger records item 195 as reconciled on day 28. Clause 196: the ledger records item 196 as reconciled on day 1. Clause 197: the ledger records item 197 as reconciled on day 2. Clause 198: the ledger records item 198 as reconciled on day 3. Clause 199: the ledger records item 199 as reconciled on day 4. Clause 200: the ledger records item 200 as reconciled on day 5. Clause 201: the ledger records item 201 as reconciled on day 6. Clause 202: the ledger records item 202 as reconciled on day 7. Clause 203: the ledger records item 203 as reconciled on day 8. Clause 204: the ledger records item 204 as reconciled on day 9. Clause 205: the ledger records item 205 as reconciled on day 10. Clause 206: the ledger records item 206 as reconciled on day 11. Clause 207: the ledger records item 207 as reconciled on day 12. Clause 208: the ledger records item 208 as reconciled on day 13. Clause 209: the ledger records item 209 as reconciled on day 14. Clause 210: the ledger records item 210 as reconciled on day 15. Clause 211: the ledger records item 211 as reconciled on day 16. Clause 212: the ledger records item 212 as reconciled on day 17. Clause 213: the ledger records item 213 as reconciled on day 18. Clause 214: the ledger records item 214 as reconciled on day 19. Clause 215: the ledger records item 215 as reconciled on day 20. Clause 216: the ledger records item 216 as reconciled on day 21. Clause 217: the ledger records item 217 as reconciled on day 22. Clause 218: the ledger records item 218 as reconciled on day 23. Clause 219: the ledger records item 219 as reconciled on day 24. Clause 220: the ledger records item 220 as reconciled on day 25. Clause 221: the ledger records item 221 as reconciled on day 26. Clause 222: the ledger records item 222 as reconciled on day 27. Clause 223: the ledger records item 223 as reconciled on day 28. Clause 224: the ledger records item 224 as reconciled on day 1. Clause 225: the ledger records item 225 as reconciled on day 2. Clause 226: the ledger records item 226 as reconciled on day 3. Clause 227: the ledger records item 227 as reconciled on day 4. Clause 228: the ledger records item 228 as reconciled on day 5. Clause 229: the ledger records item 229 as reconciled on day 6. Clause 230: the ledger records item 230 as reconciled on day 7. Clause 231: the ledger records item 231 as reconciled on day 8. Clause 232: the ledger records item 232 as reconciled on day 9. Clause 233: the ledger records item 233 as reconciled on day 10. Clause 234: the ledger records item 234 as reconciled on day 11. Clause 235: the ledger records item 235 as reconciled on day 12. Clause 236: the ledger records item 236 as reconciled on day 13. Clause 237: the ledger records item 237 as reconciled on day 14. Clause 238: the ledger records item 238 as reconciled on day 15. Clause 239: the ledger records item 239 as reconciled on day 16. Clause 240: the ledger records item 240 as reconciled on day 17. Clause 241: the ledger records item 241 as reconciled on day 18. Clause 242: the ledger records item 242 as reconciled on day 19. Clause 243: the ledger records item 243 as reconciled on day 20. Clause 244: the ledger records item 244 as reconciled on day 21. Clause 245: the ledger records item 245 as reconciled on day 22. Clause 246: the ledger records item 246 as reconciled on day 23. Clause 247: the ledger records item 247 as reconciled on day 24. Clause 248: the ledger records item 248 as reconciled on day 25. Clause 249: the ledger records item 249 as reconciled on day 26. Clause 250: the ledger records item 250 as reconciled on day 27. Clause 251: the ledger records item 251 as reconciled on day 28. Clause 252: the ledger records item 252 as reconciled on day 1. Clause 253: the ledger records item 253 as reconciled on day 2. Clause 254: the ledger records item 254 as reconciled on day 3. Clause 255: the ledger records item 255 as reconciled on day 4. Clause 256: the ledger records item 256 as reconciled on day 5. Clause 257: the ledger records item 257 as reconciled on day 6. Clause 258: the ledger records item 258 as reconciled on day 7. Clause 259: the ledger records item 259 as reconciled on day 8.\",\n          \"cache_control\": {\n            \"type\": \"ephemeral\"\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with OK.\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('452.3 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var u = (pm.response.json() || {}).usage || {};",
+                  "var d = u.prompt_tokens_details || {};",
+                  "pm.test('452.3 cache write or read is reported, not billed as plain input', function () {",
+                  "  var cached = (d.cached_read_tokens || 0) + (d.cached_write_tokens || 0) + (d.cached_tokens || 0);",
+                  "  pm.expect(cached, 'usage: ' + JSON.stringify(u)).to.be.above(1000);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "452.4 databricks/system.ai.claude-sonnet-4-6 /anthropic/v1/messages tool search is removed and deferred tools load (databricks native routing)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"databricks/system.ai.claude-sonnet-4-6\",\n  \"max_tokens\": 256,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris? Use a tool.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"tool_search_tool_regex_20251119\",\n      \"name\": \"tool_search_tool_regex\"\n    },\n    {\n      \"name\": \"get_weather\",\n      \"description\": \"Get the current weather for a city\",\n      \"defer_loading\": true,\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('452.4 status 200 (Databricks answers 502 once a tool search runs)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "var content = j.content || [];",
+                  "pm.test('452.4 no tool search ran', function () {",
+                  "  content.forEach(function (b) { pm.expect(b.type, JSON.stringify(b).slice(0, 200)).to.not.equal('server_tool_use'); });",
+                  "});",
+                  "pm.test('452.4 Claude called the deferred tool directly', function () {",
+                  "  var calls = content.filter(function (b) { return b.type === 'tool_use' && b.name === 'get_weather'; });",
+                  "  pm.expect(calls.length, pm.response.text().slice(0, 400)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "453. Databricks Gemini on the Gemini API (databricks native routing)",
+      "description": "Gemini on Databricks now goes to Databricks' Gemini API (/ai-gateway/gemini/v1beta/models/{model}:generateContent and /serving-endpoints/gemini/v1beta/models/{model}:generateContent, streamGenerateContent?alt=sse for streams) instead of chat completions, converted by the same Gemini converter as the Gemini and Vertex providers. The chat surface converted tool schemas to Google's OpenAPI subset and answered 400 on JSON Schema keywords such as exclusiveMinimum and propertyNames, which Claude Code sends on every request; Gemini 4 Neon with Claude Code failed on turn 1. A model whose service does not serve the Gemini API (Databricks answers 'Gemini API passthrough is not supported') falls back to chat; that path is covered by unit tests because no such model exists in the harness workspace. 453.1 and 453.2 pin Claude Code's tool schemas on chat completions and on the /anthropic route Claude Code uses (red before: 400). 453.3 pins Responses with a tool and service_tier priority, which is not sent because Vertex rejects Gemini's spelling of it. 453.4 pins thinking tokens inside completion_tokens (red before: the chat surface reported them outside, so they were not billed).",
+      "item": [
+        {
+          "name": "453.1 databricks/system.ai.gemini-3-8-flash /v1/chat/completions Claude Code tool schemas reach Gemini (databricks native routing)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"databricks/system.ai.gemini-3-8-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"You are a coding agent.\"\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"Always use tools.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Read the file /tmp/a.txt with the Read tool.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"Read\",\n        \"description\": \"Read a file\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"file_path\": {\n              \"type\": \"string\"\n            },\n            \"limit\": {\n              \"type\": \"integer\",\n              \"exclusiveMinimum\": 0\n            },\n            \"offset\": {\n              \"type\": \"integer\",\n              \"minimum\": 0\n            }\n          },\n          \"required\": [\n            \"file_path\"\n          ],\n          \"additionalProperties\": false,\n          \"$schema\": \"http://json-schema.org/draft-07/schema#\"\n        }\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"Edit\",\n        \"description\": \"Edit files\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"edits\": {\n              \"type\": \"object\",\n              \"propertyNames\": {\n                \"pattern\": \"^[a-z]+$\"\n              },\n              \"additionalProperties\": {\n                \"type\": \"string\"\n              }\n            }\n          },\n          \"required\": [\n            \"edits\"\n          ]\n        }\n      }\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('453.1 status 200 (the chat surface answers 400 on exclusiveMinimum)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "var rr = (j.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('453.1 sent to the Gemini API with the JSON Schema intact', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 400)).to.be.an('object');",
+                  "  var decl = ((rr.tools || [])[0] || {}).functionDeclarations || [];",
+                  "  var read = decl.filter(function (d) { return d.name === 'Read'; })[0] || {};",
+                  "  var schema = read.parametersJsonSchema || {};",
+                  "  pm.expect(((schema.properties || {}).limit || {}).exclusiveMinimum, 'tools: ' + JSON.stringify(rr.tools).slice(0, 400)).to.equal(0);",
+                  "});",
+                  "pm.test('453.1 Gemini called the Read tool', function () {",
+                  "  var calls = ((((j.choices || [])[0] || {}).message || {}).tool_calls) || [];",
+                  "  pm.expect(calls.map(function (c) { return c.function && c.function.name; }), pm.response.text().slice(0, 400)).to.include('Read');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "453.2 databricks/system.ai.gemini-3-8-flash /anthropic/v1/messages stream Claude Code tool schemas reach Gemini (databricks native routing)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"databricks/system.ai.gemini-3-8-flash\",\n  \"max_tokens\": 1024,\n  \"stream\": true,\n  \"system\": [\n    {\n      \"type\": \"text\",\n      \"text\": \"You are Claude Code.\"\n    },\n    {\n      \"type\": \"text\",\n      \"text\": \"Always use tools.\",\n      \"cache_control\": {\n        \"type\": \"ephemeral\"\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Read the file /tmp/a.txt with the Read tool.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"name\": \"Read\",\n      \"description\": \"Read a file\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"file_path\": {\n            \"type\": \"string\"\n          },\n          \"limit\": {\n            \"type\": \"integer\",\n            \"exclusiveMinimum\": 0\n          },\n          \"offset\": {\n            \"type\": \"integer\",\n            \"minimum\": 0\n          }\n        },\n        \"required\": [\n          \"file_path\"\n        ],\n        \"additionalProperties\": false,\n        \"$schema\": \"http://json-schema.org/draft-07/schema#\"\n      }\n    },\n    {\n      \"name\": \"Edit\",\n      \"description\": \"Edit files\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"edits\": {\n            \"type\": \"object\",\n            \"propertyNames\": {\n              \"pattern\": \"^[a-z]+$\"\n            },\n            \"additionalProperties\": {\n              \"type\": \"string\"\n            }\n          }\n        },\n        \"required\": [\n          \"edits\"\n        ]\n      }\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('453.2 status 200 (the chat surface answers 400 on exclusiveMinimum)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var body = pm.response.text() || '';",
+                  "pm.test('453.2 stream finished without an error event', function () {",
+                  "  pm.expect(body, body.slice(0, 400)).to.include('message_stop');",
+                  "  pm.expect(body, body.slice(0, 400)).to.not.include('event: error');",
+                  "});",
+                  "pm.test('453.2 Gemini called the Read tool', function () { pm.expect(body, body.slice(0, 600)).to.match(/\"type\":\\s*\"tool_use\"[^}]*\"name\":\\s*\"Read\"/); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "453.3 databricks/databricks-gemini-3-8-flash /v1/responses tool call with priority service tier (databricks native routing)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"databricks/databricks-gemini-3-8-flash\",\n  \"max_output_tokens\": 1024,\n  \"service_tier\": \"priority\",\n  \"input\": \"Read the file /tmp/a.txt with the Read tool.\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"Read\",\n      \"description\": \"Read a file\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"file_path\": {\n            \"type\": \"string\"\n          },\n          \"limit\": {\n            \"type\": \"integer\",\n            \"exclusiveMinimum\": 0\n          },\n          \"offset\": {\n            \"type\": \"integer\",\n            \"minimum\": 0\n          }\n        },\n        \"required\": [\n          \"file_path\"\n        ],\n        \"additionalProperties\": false,\n        \"$schema\": \"http://json-schema.org/draft-07/schema#\"\n      }\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('453.3 status 200 (Vertex rejects Gemini\\'s spelling of service_tier, so it is not sent)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('453.3 function_call for Read', function () {",
+                  "  var calls = (j.output || []).filter(function (o) { return o.type === 'function_call'; }).map(function (o) { return o.name; });",
+                  "  pm.expect(calls, pm.response.text().slice(0, 400)).to.include('Read');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "453.4 databricks/system.ai.gemini-3-8-flash /v1/chat/completions thinking tokens are part of output tokens (databricks native routing)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"databricks/system.ai.gemini-3-8-flash\",\n  \"max_tokens\": 2048,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"A train leaves at 9:40 and arrives at 13:05. How long is the trip? Answer briefly.\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('453.4 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var u = (pm.response.json() || {}).usage || {};",
+                  "var reasoning = ((u.completion_tokens_details || {}).reasoning_tokens) || 0;",
+                  "pm.test('453.4 thinking is reported and billed inside completion_tokens', function () {",
+                  "  pm.expect(reasoning, 'usage: ' + JSON.stringify(u)).to.be.above(0);",
+                  "  pm.expect(u.completion_tokens, 'usage: ' + JSON.stringify(u)).to.be.at.least(reasoning);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "454. Databricks GPT on the AI Gateway's OpenAI Responses route (databricks native routing)",
+      "description": "Responses requests for OpenAI models on the Unity AI Gateway now go to the gateway's OpenAI Responses route (/ai-gateway/openai/v1/responses) instead of being emulated through chat completions; Model Serving keeps /serving-endpoints/responses. Chat completions could not carry what these models need: GPT-6 and 6.1 answer 400 on function tools with reasoning_effort, and GPT-5.5 Pro only supports the Responses API. Databricks' OpenAI Responses passthrough answers 400 on store=true, background, previous_response_id and the code_interpreter tool on both surfaces, so those are dropped, as the chat emulation already dropped them. An OpenAI-named model the route does not serve (gpt-oss) answers 'Responses API passthrough is not supported' and falls back to chat; that path is covered by unit tests. 454.1 and 454.2 are red before (400 on chat). 454.3 pins the dropped fields and, through raw_request, that the body is a Responses body. 454.4 pins streaming on the OpenAI SDK route with priority.",
+      "item": [
+        {
+          "name": "454.1 databricks/system.ai.gpt-6-1-sol /v1/responses function tool with reasoning on the AI Gateway (databricks native routing)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"databricks/system.ai.gpt-6-1-sol\",\n  \"max_output_tokens\": 1024,\n  \"reasoning\": {\n    \"effort\": \"medium\"\n  },\n  \"input\": \"What is the weather in Paris? Use the tool.\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather for a city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"tool_choice\": \"required\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('454.1 status 200 (chat completions answers 400: function tools with reasoning_effort)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('454.1 function_call for get_weather', function () {",
+                  "  var calls = (j.output || []).filter(function (o) { return o.type === 'function_call'; }).map(function (o) { return o.name; });",
+                  "  pm.expect(calls, pm.response.text().slice(0, 400)).to.include('get_weather');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "454.2 databricks/system.ai.gpt-5-5-pro /v1/responses Responses-only model on the AI Gateway (databricks native routing)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"databricks/system.ai.gpt-5-5-pro\",\n  \"max_output_tokens\": 512,\n  \"input\": \"Reply with OK.\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('454.2 status 200 (chat completions answers 400: the model only supports the Responses API)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('454.2 response completed with a message', function () {",
+                  "  pm.expect(j.status, pm.response.text().slice(0, 400)).to.equal('completed');",
+                  "  pm.expect((j.output || []).map(function (o) { return o.type; }), pm.response.text().slice(0, 400)).to.include('message');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "454.3 databricks/system.ai.gpt-5-5 /v1/responses store, background, previous_response_id and code_interpreter are dropped (databricks native routing)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"databricks/system.ai.gpt-5-5\",\n  \"max_output_tokens\": 256,\n  \"input\": \"Reply with OK.\",\n  \"store\": true,\n  \"background\": true,\n  \"previous_response_id\": \"resp_abc123\",\n  \"tools\": [\n    {\n      \"type\": \"code_interpreter\",\n      \"container\": {\n        \"type\": \"auto\"\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather for a city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('454.3 status 200 (Databricks answers 400 on each of these fields)', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "var rr = (j.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('454.3 sent as a Responses body without the rejected fields', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(rr.input, 'not a Responses body (chat emulation?): ' + JSON.stringify(rr).slice(0, 300)).to.exist;",
+                  "  pm.expect(rr.store, 'store').to.be.undefined;",
+                  "  pm.expect(rr.background, 'background').to.be.undefined;",
+                  "  pm.expect(rr.previous_response_id, 'previous_response_id').to.be.undefined;",
+                  "  var types = (rr.tools || []).map(function (t) { return t.type; });",
+                  "  pm.expect(types, JSON.stringify(types)).to.not.include('code_interpreter');",
+                  "  pm.expect(types, JSON.stringify(types)).to.include('function');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "454.4 databricks/system.ai.gpt-5-5 /openai/v1/responses stream with priority service tier (databricks native routing)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"databricks/system.ai.gpt-5-5\",\n  \"max_output_tokens\": 256,\n  \"stream\": true,\n  \"service_tier\": \"priority\",\n  \"input\": \"Count to three.\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('454.4 status 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 500)).to.equal(200); });",
+                  "var body = pm.response.text() || '';",
+                  "pm.test('454.4 stream completed without an error event', function () {",
+                  "  pm.expect(body, body.slice(0, 400)).to.include('response.completed');",
+                  "  pm.expect(body, body.slice(0, 400)).to.not.include('\"type\":\"error\"');",
+                  "});",
+                  "pm.test('454.4 priority applied', function () { pm.expect(body, body.slice(-600)).to.match(/\"service_tier\":\\s*\"priority\"/); });"
                 ]
               }
             }

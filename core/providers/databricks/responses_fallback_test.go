@@ -2,12 +2,16 @@ package databricks_test
 
 import (
 	"context"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/providers/databricks"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 )
 
 const stubResponsesResponse = `{
@@ -29,26 +33,34 @@ const stubChatStream = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk
 	`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}` + "\n\n" +
 	"data: [DONE]\n\n"
 
-const passthroughUnsupportedBody = `{"error":{"message":"Responses API passthrough is not supported for model databricks-claude-sonnet-4-5.","type":"invalid_request_error"}}`
+const passthroughUnsupportedBody = `{"error":{"message":"Responses API passthrough is not supported for model databricks-meta-llama-3-3-70b-instruct.","type":"invalid_request_error"}}`
 
-// pathRecorder is a stub workspace that answers /responses according to responsesStatus and
-// serves chat completions normally, remembering every path it was asked for.
+// pathRecorder is a stub workspace that answers both native Responses routes
+// (/serving-endpoints/responses and the AI Gateway's /ai-gateway/openai/v1/responses) according
+// to responsesStatus and serves chat completions on both surfaces normally, remembering every
+// path and body it was asked for.
 type pathRecorder struct {
 	mu              sync.Mutex
 	paths           []string
+	bodies          [][]byte
 	responsesStatus int
 	responsesBody   string
 }
 
 func (p *pathRecorder) handler(t *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
 		p.mu.Lock()
 		p.paths = append(p.paths, r.URL.Path)
+		p.bodies = append(p.bodies, body)
 		p.mu.Unlock()
 
 		stream := r.URL.Query().Get("stream") == "true" || r.Header.Get("Accept") == "text/event-stream"
 		switch r.URL.Path {
-		case "/serving-endpoints/responses":
+		case "/serving-endpoints/responses", "/ai-gateway/openai/v1/responses":
 			if p.responsesStatus != http.StatusOK {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(p.responsesStatus)
@@ -62,7 +74,7 @@ func (p *pathRecorder) handler(t *testing.T) http.HandlerFunc {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(stubResponsesResponse))
-		case "/serving-endpoints/chat/completions":
+		case "/serving-endpoints/chat/completions", "/ai-gateway/mlflow/v1/chat/completions":
 			if stream {
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = w.Write([]byte(stubChatStream))
@@ -81,6 +93,15 @@ func (p *pathRecorder) seen() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]string(nil), p.paths...)
+}
+
+func (p *pathRecorder) lastBody() []byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.bodies) == 0 {
+		return nil
+	}
+	return p.bodies[len(p.bodies)-1]
 }
 
 func responsesRequest(model string) *schemas.BifrostResponsesRequest {
@@ -126,7 +147,7 @@ func TestDatabricksResponsesFallsBackWhenPassthroughUnsupported(t *testing.T) {
 	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	response, bErr := provider.Responses(ctx, key, responsesRequest("databricks-claude-sonnet-4-5"))
+	response, bErr := provider.Responses(ctx, key, responsesRequest("databricks-meta-llama-3-3-70b-instruct"))
 	if bErr != nil {
 		t.Fatalf("Responses returned an error: %v", bErr)
 	}
@@ -138,7 +159,7 @@ func TestDatabricksResponsesFallsBackWhenPassthroughUnsupported(t *testing.T) {
 		t.Fatalf("first request paths: got %v, want %v", got, want)
 	}
 
-	if _, bErr := provider.Responses(ctx, key, responsesRequest("databricks-claude-sonnet-4-5")); bErr != nil {
+	if _, bErr := provider.Responses(ctx, key, responsesRequest("databricks-meta-llama-3-3-70b-instruct")); bErr != nil {
 		t.Fatalf("second Responses returned an error: %v", bErr)
 	}
 	want = append(want, "/serving-endpoints/chat/completions")
@@ -174,7 +195,7 @@ func TestDatabricksResponsesStreamFallsBackWhenPassthroughUnsupported(t *testing
 	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	stream, bErr := provider.ResponsesStream(ctx, noopPostHook, nil, key, responsesRequest("databricks-claude-sonnet-4-5"))
+	stream, bErr := provider.ResponsesStream(ctx, noopPostHook, nil, key, responsesRequest("databricks-meta-llama-3-3-70b-instruct"))
 	if bErr != nil {
 		t.Fatalf("ResponsesStream returned an error: %v", bErr)
 	}
@@ -190,7 +211,7 @@ func TestDatabricksResponsesStreamFallsBackWhenPassthroughUnsupported(t *testing
 		t.Fatalf("paths: got %v, want %v", got, want)
 	}
 
-	stream, bErr = provider.ResponsesStream(ctx, noopPostHook, nil, key, responsesRequest("databricks-claude-sonnet-4-5"))
+	stream, bErr = provider.ResponsesStream(ctx, noopPostHook, nil, key, responsesRequest("databricks-meta-llama-3-3-70b-instruct"))
 	if bErr != nil {
 		t.Fatalf("second ResponsesStream returned an error: %v", bErr)
 	}
@@ -220,10 +241,10 @@ func TestDatabricksResponsesStaysNativeWhenSupported(t *testing.T) {
 	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if _, bErr := provider.Responses(ctx, key, responsesRequest("databricks-claude-sonnet-4-5")); bErr != nil {
+	if _, bErr := provider.Responses(ctx, key, responsesRequest("databricks-meta-llama-3-3-70b-instruct")); bErr != nil {
 		t.Fatalf("Responses returned an error: %v", bErr)
 	}
-	if _, bErr := provider.Responses(ctx, key, responsesRequest("databricks-claude-sonnet-4-5")); bErr != nil {
+	if _, bErr := provider.Responses(ctx, key, responsesRequest("databricks-meta-llama-3-3-70b-instruct")); bErr != nil {
 		t.Fatalf("second Responses returned an error: %v", bErr)
 	}
 	want := []string{"/serving-endpoints/responses", "/serving-endpoints/responses"}
@@ -254,7 +275,7 @@ func TestDatabricksResponsesOtherErrorsAreNotRetried(t *testing.T) {
 	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, bErr := provider.Responses(ctx, key, responsesRequest("databricks-claude-sonnet-4-5"))
+	_, bErr := provider.Responses(ctx, key, responsesRequest("databricks-meta-llama-3-3-70b-instruct"))
 	if bErr == nil {
 		t.Fatal("Responses succeeded, want the upstream 400 surfaced")
 	}
@@ -269,4 +290,166 @@ func TestDatabricksResponsesOtherErrorsAreNotRetried(t *testing.T) {
 
 func noopPostHook(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 	return result, err
+}
+
+// newRecorderWorkspace returns a provider and key pointed at recorder.
+func newRecorderWorkspace(t *testing.T, recorder *pathRecorder) (*databricks.DatabricksProvider, schemas.Key) {
+	t.Helper()
+	provider, server := newStubProvider(t, recorder.handler(t))
+	return provider, schemas.Key{
+		Models:              []string{"*"},
+		Value:               *schemas.NewSecretVar("dapi-test"),
+		DatabricksKeyConfig: &schemas.DatabricksKeyConfig{WorkspaceURL: *schemas.NewSecretVar(serverHost(t, server))},
+	}
+}
+
+// runResponses sends a Responses request, unary or streamed, and drains any stream.
+func runResponses(provider *databricks.DatabricksProvider, key schemas.Key, request *schemas.BifrostResponsesRequest, stream bool) *schemas.BifrostError {
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if !stream {
+		_, bErr := provider.Responses(ctx, key, request)
+		return bErr
+	}
+	ch, bErr := provider.ResponsesStream(ctx, noopPostHook, nil, key, request)
+	if bErr != nil {
+		return bErr
+	}
+	var first *schemas.BifrostError
+	for chunk := range ch {
+		if chunk != nil && chunk.BifrostError != nil && first == nil {
+			first = chunk.BifrostError
+		}
+	}
+	return first
+}
+
+// TestDatabricksGPTResponsesUseOpenAIRoute pins where a Responses request goes on the AI Gateway:
+// OpenAI models take the gateway's OpenAI Responses route natively, with the wire model name;
+// every other model is still emulated through chat completions, since the MLflow surface has no
+// Responses route; Model Serving keeps /serving-endpoints/responses.
+func TestDatabricksGPTResponsesUseOpenAIRoute(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, model, wantPath, wantModel string
+	}{
+		{"gpt short name on the ai gateway", "gpt-5-5", "/ai-gateway/openai/v1/responses", "system.ai.gpt-5-5"},
+		{"gpt catalog name on the ai gateway", "system.ai.gpt-6-2-sol", "/ai-gateway/openai/v1/responses", "system.ai.gpt-6-2-sol"},
+		{"gpt on model serving", "databricks-gpt-5-5", "/serving-endpoints/responses", "databricks-gpt-5-5"},
+		{"an open model on the ai gateway is emulated", "system.ai.llama-4-maverick", "/ai-gateway/mlflow/v1/chat/completions", "system.ai.llama-4-maverick"},
+	}
+	for _, tt := range tests {
+		for _, stream := range []bool{false, true} {
+			name := tt.name
+			if stream {
+				name += "/stream"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				recorder := &pathRecorder{responsesStatus: http.StatusOK}
+				provider, key := newRecorderWorkspace(t, recorder)
+				if bErr := runResponses(provider, key, responsesRequest(tt.model), stream); bErr != nil {
+					t.Fatalf("request failed: %v", bErr.Error)
+				}
+				if got := recorder.seen(); !equalPaths(got, []string{tt.wantPath}) {
+					t.Fatalf("paths: got %v, want [%s]", got, tt.wantPath)
+				}
+				if got := gjson.GetBytes(recorder.lastBody(), "model").String(); got != tt.wantModel {
+					t.Errorf("model on the wire: got %q, want %q", got, tt.wantModel)
+				}
+			})
+		}
+	}
+}
+
+// TestDatabricksResponsesDropsStatefulFields pins the fields Databricks' OpenAI Responses
+// passthrough rejects with a 400 on both surfaces (store=true, background, previous_response_id,
+// the code_interpreter tool). They are dropped rather than failing the request; store=false and
+// other tools go through.
+func TestDatabricksResponsesDropsStatefulFields(t *testing.T) {
+	t.Parallel()
+
+	for _, model := range []string{"system.ai.gpt-5-5", "databricks-gpt-5-5"} {
+		t.Run(model, func(t *testing.T) {
+			t.Parallel()
+			recorder := &pathRecorder{responsesStatus: http.StatusOK}
+			provider, key := newRecorderWorkspace(t, recorder)
+			request := responsesRequest(model)
+			request.Params = &schemas.ResponsesParameters{
+				Store:              new(true),
+				Background:         new(true),
+				PreviousResponseID: new("resp_abc123"),
+				Tools: []schemas.ResponsesTool{
+					{Type: schemas.ResponsesToolTypeCodeInterpreter},
+					{Type: schemas.ResponsesToolTypeWebSearch},
+				},
+			}
+			if bErr := runResponses(provider, key, request, false); bErr != nil {
+				t.Fatalf("request failed: %v", bErr.Error)
+			}
+			body := recorder.lastBody()
+			for _, field := range []string{"store", "background", "previous_response_id"} {
+				if gjson.GetBytes(body, field).Exists() {
+					t.Errorf("%s reached Databricks: %s", field, body)
+				}
+			}
+			if types := gjson.GetBytes(body, "tools.#.type").String(); strings.Contains(types, "code_interpreter") || !strings.Contains(types, "web_search") {
+				t.Errorf("tools on the wire: %s", types)
+			}
+			if request.Params.Store == nil || len(request.Params.Tools) != 2 || request.Params.PreviousResponseID == nil {
+				t.Error("sanitizing the wire request mutated the caller's request")
+			}
+
+			request.Params = &schemas.ResponsesParameters{Store: new(false)}
+			if bErr := runResponses(provider, key, request, false); bErr != nil {
+				t.Fatalf("request failed: %v", bErr.Error)
+			}
+			if got := gjson.GetBytes(recorder.lastBody(), "store"); !got.Exists() || got.Bool() {
+				t.Errorf("store=false must reach Databricks: %s", recorder.lastBody())
+			}
+		})
+	}
+}
+
+// TestDatabricksGPTResponsesFallBackOnTheAIGateway covers an OpenAI-named model the OpenAI route
+// does not serve (gpt-oss answers "Responses API passthrough is not supported"): the request is
+// emulated through chat and later requests for that model skip the OpenAI route.
+func TestDatabricksGPTResponsesFallBackOnTheAIGateway(t *testing.T) {
+	t.Parallel()
+
+	for _, stream := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unary", true: "stream"}[stream], func(t *testing.T) {
+			t.Parallel()
+			recorder := &pathRecorder{responsesStatus: http.StatusBadRequest, responsesBody: passthroughUnsupportedBody}
+			provider, key := newRecorderWorkspace(t, recorder)
+			const native, chat = "/ai-gateway/openai/v1/responses", "/ai-gateway/mlflow/v1/chat/completions"
+			if bErr := runResponses(provider, key, responsesRequest("system.ai.gpt-oss-120b"), stream); bErr != nil {
+				t.Fatalf("first request failed: %v", bErr.Error)
+			}
+			if bErr := runResponses(provider, key, responsesRequest("system.ai.gpt-oss-120b"), stream); bErr != nil {
+				t.Fatalf("second request failed: %v", bErr.Error)
+			}
+			if got, want := recorder.seen(), []string{native, chat, chat}; !equalPaths(got, want) {
+				t.Errorf("paths: got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestDatabricksGPTResponsesStayEmulatedWhenPinned covers a caller-supplied path override on the
+// AI Gateway, which keeps the request on chat completions as before.
+func TestDatabricksGPTResponsesStayEmulatedWhenPinned(t *testing.T) {
+	t.Parallel()
+	recorder := &pathRecorder{responsesStatus: http.StatusOK}
+	provider, key := newRecorderWorkspace(t, recorder)
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyURLPath, "/chat/completions")
+	if _, bErr := provider.Responses(ctx, key, responsesRequest("system.ai.gpt-5-5")); bErr != nil {
+		t.Fatalf("Responses failed: %v", bErr.Error)
+	}
+	if got := recorder.seen(); !equalPaths(got, []string{"/ai-gateway/mlflow/v1/chat/completions"}) {
+		t.Errorf("paths: got %v, want the chat surface only", got)
+	}
 }

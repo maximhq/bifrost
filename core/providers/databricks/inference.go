@@ -5,6 +5,7 @@ package databricks
 import (
 	"context"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/providers/anthropic"
@@ -301,9 +302,18 @@ func stripUnsupportedResponsesFields(ctx *schemas.BifrostContext, request *schem
 	dropToolChoice := !support.toolChoice && params.ToolChoice != nil
 	dropParallelToolCalls := !support.parallelToolCalls && params.ParallelToolCalls != nil
 	dropTextFormat := !support.responseSchema && params.Text != nil && params.Text.Format != nil
+	// Databricks' OpenAI Responses passthrough keeps no state and runs no containers: store=true,
+	// background, previous_response_id and the code_interpreter tool each answer 400 ("Databricks
+	// does not support ...") on both surfaces. They are dropped, as the AI Gateway's chat
+	// emulation already dropped them.
+	dropStateful := (params.Store != nil && *params.Store) || (params.Background != nil && *params.Background) ||
+		params.BackgroundOptions != nil || params.PreviousResponseID != nil
+	dropCodeInterpreter := slices.ContainsFunc(params.Tools, func(tool schemas.ResponsesTool) bool {
+		return tool.Type == schemas.ResponsesToolTypeCodeInterpreter
+	})
 
 	if !dropContextManagement && !dropSafeguards && !dropReasoningEffort && !dropSamplingParams && !dropToolChoice &&
-		!dropParallelToolCalls && !dropTextFormat {
+		!dropParallelToolCalls && !dropTextFormat && !dropStateful && !dropCodeInterpreter {
 		return request
 	}
 
@@ -331,6 +341,17 @@ func stripUnsupportedResponsesFields(ctx *schemas.BifrostContext, request *schem
 		textCopy := *paramsCopy.Text
 		textCopy.Format = nil
 		paramsCopy.Text = &textCopy
+	}
+	if dropStateful {
+		paramsCopy.Store = nil
+		paramsCopy.Background = nil
+		paramsCopy.BackgroundOptions = nil
+		paramsCopy.PreviousResponseID = nil
+	}
+	if dropCodeInterpreter {
+		paramsCopy.Tools = slices.DeleteFunc(slices.Clone(paramsCopy.Tools), func(tool schemas.ResponsesTool) bool {
+			return tool.Type == schemas.ResponsesToolTypeCodeInterpreter
+		})
 	}
 	if paramsCopy.ExtraParams != nil && (dropContextManagement || dropSafeguards || dropReasoningEffort) {
 		paramsCopy.ExtraParams = maps.Clone(paramsCopy.ExtraParams)
@@ -393,7 +414,21 @@ func withResponsesWireModel(ctx *schemas.BifrostContext, key schemas.Key, reques
 }
 
 // ChatCompletion performs a chat completion request against the resolved Databricks surface.
+// Claude goes through the Anthropic Messages API and Gemini through the Gemini API unless
+// Databricks declines them (see messages.go and generatecontent.go).
 func (provider *DatabricksProvider) ChatCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	if provider.useMessagesAPI(ctx, key, request.Model) {
+		response, bErr := provider.messagesChatCompletion(ctx, key, request)
+		if !provider.messagesDeclined(key, request.Model, bErr) {
+			return response, bErr
+		}
+	}
+	if provider.useGeminiAPI(ctx, key, request.Model) {
+		response, bErr := provider.geminiChatCompletion(ctx, key, request)
+		if !provider.geminiDeclined(key, request.Model, bErr) {
+			return response, bErr
+		}
+	}
 	request = stripUnsupportedChatFields(ctx, request)
 	request = mergeGeminiSystemPrompts(ctx, request)
 	request = withThoughtSignatures(ctx, request)
@@ -424,8 +459,22 @@ func (provider *DatabricksProvider) ChatCompletion(ctx *schemas.BifrostContext, 
 }
 
 // ChatCompletionStream performs a streaming chat completion request against the resolved
-// Databricks surface. Both surfaces emit OpenAI-shaped Server-Sent Events.
+// Databricks surface. Both surfaces emit OpenAI-shaped Server-Sent Events. Claude streams from
+// the Anthropic Messages API and Gemini from the Gemini API unless Databricks declines them (see
+// messages.go and generatecontent.go).
 func (provider *DatabricksProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if provider.useMessagesAPI(ctx, key, request.Model) {
+		stream, bErr := provider.messagesChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
+		if !provider.messagesDeclined(key, request.Model, bErr) {
+			return stream, bErr
+		}
+	}
+	if provider.useGeminiAPI(ctx, key, request.Model) {
+		stream, bErr := provider.geminiChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
+		if !provider.geminiDeclined(key, request.Model, bErr) {
+			return stream, bErr
+		}
+	}
 	request = stripUnsupportedChatFields(ctx, request)
 	request = mergeGeminiSystemPrompts(ctx, request)
 	request = withThoughtSignatures(ctx, request)
@@ -487,9 +536,24 @@ func (provider *DatabricksProvider) Embedding(ctx *schemas.BifrostContext, key s
 // Responses performs a responses request. Model Serving documents the OpenAI Responses API
 // at /serving-endpoints/responses, but pay-per-token foundation model endpoints answer it
 // with "Responses API passthrough is not supported" (HTTP 400). The Unity AI Gateway MLflow
-// surface has no Responses route at all. In both cases the request is emulated through chat
-// completions; see emulateResponses for the rule.
+// surface has no Responses route, so OpenAI models there go to the gateway's OpenAI Responses
+// route (/ai-gateway/openai/v1/responses), which answers the same error for a model it does not
+// serve. Every other case is emulated through chat completions; see emulateResponses. Claude
+// goes through the Anthropic Messages API and Gemini through the Gemini API ahead of both unless
+// Databricks declines them (see messages.go and generatecontent.go).
 func (provider *DatabricksProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	if provider.useMessagesAPI(ctx, key, request.Model) {
+		response, bErr := provider.messagesResponses(ctx, key, request)
+		if !provider.messagesDeclined(key, request.Model, bErr) {
+			return response, bErr
+		}
+	}
+	if provider.useGeminiAPI(ctx, key, request.Model) {
+		response, bErr := provider.geminiResponses(ctx, key, request)
+		if !provider.geminiDeclined(key, request.Model, bErr) {
+			return response, bErr
+		}
+	}
 	emulate := func() (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 		chatResponse, bErr := provider.ChatCompletion(ctx, key, request.ToChatRequest())
 		if bErr != nil {
@@ -507,7 +571,7 @@ func (provider *DatabricksProvider) Responses(ctx *schemas.BifrostContext, key s
 		return nil, bErr
 	}
 	wireRequest = withResponsesWireModel(ctx, key, wireRequest)
-	url, auth, bErr := provider.prepareRequest(ctx, key, wireRequest.Model, "/responses")
+	url, auth, bErr := provider.prepareResponsesRequest(ctx, key, wireRequest.Model)
 	if bErr != nil {
 		return nil, bErr
 	}
@@ -526,7 +590,7 @@ func (provider *DatabricksProvider) Responses(ctx *schemas.BifrostContext, key s
 		nil,
 		provider.logger,
 	)
-	if bErr != nil && isResponsesPassthroughUnsupported(bErr) {
+	if isPassthroughUnsupported(bErr, responsesPassthroughUnsupportedMarker) {
 		provider.markResponsesUnsupported(key, request.Model)
 		return emulate()
 	}
@@ -537,6 +601,18 @@ func (provider *DatabricksProvider) Responses(ctx *schemas.BifrostContext, key s
 // surfaces differ. The native call fails before any chunk is produced when the endpoint
 // rejects the surface, so retrying through chat is safe: nothing has reached the caller.
 func (provider *DatabricksProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if provider.useMessagesAPI(ctx, key, request.Model) {
+		stream, bErr := provider.messagesResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
+		if !provider.messagesDeclined(key, request.Model, bErr) {
+			return stream, bErr
+		}
+	}
+	if provider.useGeminiAPI(ctx, key, request.Model) {
+		stream, bErr := provider.geminiResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
+		if !provider.geminiDeclined(key, request.Model, bErr) {
+			return stream, bErr
+		}
+	}
 	emulate := func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
 		return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
@@ -551,7 +627,7 @@ func (provider *DatabricksProvider) ResponsesStream(ctx *schemas.BifrostContext,
 		return nil, bErr
 	}
 	wireRequest = withResponsesWireModel(ctx, key, wireRequest)
-	url, auth, bErr := provider.prepareRequest(ctx, key, wireRequest.Model, "/responses")
+	url, auth, bErr := provider.prepareResponsesRequest(ctx, key, wireRequest.Model)
 	if bErr != nil {
 		return nil, bErr
 	}
@@ -575,7 +651,7 @@ func (provider *DatabricksProvider) ResponsesStream(ctx *schemas.BifrostContext,
 		provider.logger,
 		postHookSpanFinalizer,
 	)
-	if bErr != nil && isResponsesPassthroughUnsupported(bErr) {
+	if isPassthroughUnsupported(bErr, responsesPassthroughUnsupportedMarker) {
 		provider.markResponsesUnsupported(key, request.Model)
 		return emulate()
 	}
@@ -586,40 +662,73 @@ func (provider *DatabricksProvider) ResponsesStream(ctx *schemas.BifrostContext,
 // endpoint returns when it does not expose the Responses surface for the model.
 const responsesPassthroughUnsupportedMarker = "responses api passthrough is not supported"
 
-// isResponsesPassthroughUnsupported reports whether an upstream error is the endpoint
-// declining the Responses surface, as opposed to rejecting this particular request.
-func isResponsesPassthroughUnsupported(bErr *schemas.BifrostError) bool {
+// isPassthroughUnsupported reports whether an upstream error is the endpoint declining a
+// native API surface (marker names which one), as opposed to rejecting this particular request.
+func isPassthroughUnsupported(bErr *schemas.BifrostError, marker string) bool {
 	if bErr == nil || bErr.Error == nil {
 		return false
 	}
 	if bErr.StatusCode != nil && *bErr.StatusCode != fasthttp.StatusBadRequest {
 		return false
 	}
-	return strings.Contains(strings.ToLower(bErr.Error.Message), responsesPassthroughUnsupportedMarker)
+	return strings.Contains(strings.ToLower(bErr.Error.Message), marker)
 }
 
 // emulateResponses decides whether a Responses request is served through chat completions
-// without trying the native route first: always on the AI Gateway, and on Model Serving once
-// the endpoint has declined the surface for this workspace and model.
+// without trying the native route first: on the AI Gateway for every model but OpenAI's, and on
+// either surface once the native route has declined this workspace and model.
 func (provider *DatabricksProvider) emulateResponses(ctx *schemas.BifrostContext, key schemas.Key, model string) bool {
-	if resolveAPIFormat(ctx, key, model) == schemas.DatabricksAPIFormatAIGateway {
+	if resolveAPIFormat(ctx, key, model) == schemas.DatabricksAPIFormatAIGateway && !useOpenAIResponses(ctx, model) {
 		return true
 	}
-	_, unsupported := provider.responsesUnsupported.Load(provider.responsesCacheKey(key, model))
+	_, unsupported := provider.responsesUnsupported.Load(provider.routeCacheKey(key, model))
 	return unsupported
+}
+
+// aiGatewayOpenAIResponsesPath is the AI Gateway's OpenAI Responses route, where OpenAI models
+// take the Responses API natively.
+const aiGatewayOpenAIResponsesPath = "/ai-gateway/openai/v1/responses"
+
+// useOpenAIResponses reports whether an AI Gateway Responses request goes to the OpenAI
+// Responses route: the model is OpenAI's and the caller has not pinned a path, which keeps the
+// request on chat completions as before.
+func useOpenAIResponses(ctx *schemas.BifrostContext, model string) bool {
+	if _, pinned := ctx.Value(schemas.BifrostContextKeyURLPath).(string); pinned {
+		return false
+	}
+	// Without an alias the family is the name check alone, which allocates nothing.
+	if schemas.GetResolvedAlias(ctx) == nil {
+		return schemas.IsOpenAIModel(model)
+	}
+	return schemas.IsOpenAIModelFamily(ctx, model)
+}
+
+// prepareResponsesRequest is prepareRequest for a native Responses call: /serving-endpoints/responses
+// on Model Serving, the OpenAI Responses route on the AI Gateway.
+func (provider *DatabricksProvider) prepareResponsesRequest(ctx *schemas.BifrostContext, key schemas.Key, model string) (string, map[string]string, *schemas.BifrostError) {
+	url, auth, bErr := provider.prepareRequest(ctx, key, model, "/responses")
+	if bErr != nil || resolveAPIFormat(ctx, key, model) != schemas.DatabricksAPIFormatAIGateway {
+		return url, auth, bErr
+	}
+	host, bErr := provider.resolveWorkspaceHost(key)
+	if bErr != nil {
+		return "", nil, bErr
+	}
+	return "https://" + host + aiGatewayOpenAIResponsesPath, auth, nil
 }
 
 // markResponsesUnsupported remembers that the native Responses route declined a model so
 // later requests skip the failing round trip. The decision is per workspace host and model
 // because the same endpoint name can be served differently on different workspaces.
 func (provider *DatabricksProvider) markResponsesUnsupported(key schemas.Key, model string) {
-	cacheKey := provider.responsesCacheKey(key, model)
+	cacheKey := provider.routeCacheKey(key, model)
 	if _, loaded := provider.responsesUnsupported.LoadOrStore(cacheKey, struct{}{}); !loaded {
 		provider.logger.Info("[databricks] native Responses API declined for %s; emulating through chat completions from now on", cacheKey)
 	}
 }
 
-func (provider *DatabricksProvider) responsesCacheKey(key schemas.Key, model string) string {
+// routeCacheKey keys the per-workspace, per-model route decisions.
+func (provider *DatabricksProvider) routeCacheKey(key schemas.Key, model string) string {
 	host, bErr := provider.resolveWorkspaceHost(key)
 	if bErr != nil {
 		host = ""

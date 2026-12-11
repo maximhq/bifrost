@@ -89,6 +89,9 @@ func TestDatabricksClaudeReasoningOverTheWire(t *testing.T) {
 	var mu sync.Mutex
 	var gotBody map[string]any
 	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if declineMessagesAPI(w, r) {
+			return
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode request body: %v", err)

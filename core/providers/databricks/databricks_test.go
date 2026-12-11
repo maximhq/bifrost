@@ -101,6 +101,39 @@ func newStubProvider(t *testing.T, handler http.HandlerFunc) (*databricks.Databr
 	return provider, server
 }
 
+// messagesDeclinedBody is Databricks' answer for a model it does not serve through the
+// Anthropic Messages API.
+const messagesDeclinedBody = `{"error_code":"BAD_REQUEST","message":"Anthropic API passthrough is not supported for model databricks-claude-sonnet-4-5."}`
+
+// declineMessagesAPI answers the Anthropic Messages path the way Databricks does for a model it
+// does not serve there, so a Claude request reaches the chat surface behind it. It reports
+// whether it answered.
+func declineMessagesAPI(w http.ResponseWriter, r *http.Request) bool {
+	if !strings.HasSuffix(r.URL.Path, "/anthropic/v1/messages") {
+		return false
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	_, _ = w.Write([]byte(messagesDeclinedBody))
+	return true
+}
+
+// geminiDeclinedBody is Databricks' answer for a model it does not serve through the Gemini API.
+const geminiDeclinedBody = `{"error_code":"BAD_REQUEST","message":"Gemini API passthrough is not supported for model databricks-gemini-3-8-flash."}`
+
+// declineGeminiAPI answers the Gemini API path the way Databricks does for a model it does not
+// serve there, so a Gemini request reaches the chat surface behind it. It reports whether it
+// answered.
+func declineGeminiAPI(w http.ResponseWriter, r *http.Request) bool {
+	if !strings.Contains(r.URL.Path, "/gemini/v1beta/models/") {
+		return false
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	_, _ = w.Write([]byte(geminiDeclinedBody))
+	return true
+}
+
 func serverHost(t *testing.T, server *httptest.Server) string {
 	t.Helper()
 	u, err := url.Parse(server.URL)
@@ -117,6 +150,17 @@ const stubChatResponse = `{
 	"model": "m",
 	"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
 	"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+}`
+
+// stubMessagesResponse is an Anthropic Messages API reply.
+const stubMessagesResponse = `{
+	"id": "msg_1",
+	"type": "message",
+	"role": "assistant",
+	"model": "m",
+	"content": [{"type": "text", "text": "ok"}],
+	"stop_reason": "end_turn",
+	"usage": {"input_tokens": 1, "output_tokens": 1}
 }`
 
 const stubEmbeddingResponse = `{
@@ -139,14 +183,19 @@ func TestDatabricksSurfaceRouting(t *testing.T) {
 		apiFormat schemas.DatabricksAPIFormat
 		wantPath  string
 	}{
-		{"auto routes a serving endpoint name to model serving", "databricks-claude-sonnet-4-5", "", "/serving-endpoints/chat/completions"},
-		{"auto routes a short model name to the ai gateway", "claude-opus-5", "", "/ai-gateway/mlflow/v1/chat/completions"},
+		{"auto routes a serving endpoint name to model serving", "databricks-gpt-oss-120b", "", "/serving-endpoints/chat/completions"},
+		{"auto routes a short model name to the ai gateway", "llama-4-maverick", "", "/ai-gateway/mlflow/v1/chat/completions"},
 		{"auto routes a versioned short name to the ai gateway", "gpt-5.5", "", "/ai-gateway/mlflow/v1/chat/completions"},
-		{"auto routes a system.ai name to the ai gateway", "system.ai.claude-sonnet-4-5", "", "/ai-gateway/mlflow/v1/chat/completions"},
+		{"auto routes a system.ai name to the ai gateway", "system.ai.gpt-5-5", "", "/ai-gateway/mlflow/v1/chat/completions"},
 		{"auto routes a unity catalog fqn to the ai gateway", "main.default.my-service", "", "/ai-gateway/mlflow/v1/chat/completions"},
-		{"explicit model_serving overrides a dotted name", "system.ai.claude-sonnet-4-5", schemas.DatabricksAPIFormatModelServing, "/serving-endpoints/chat/completions"},
-		{"explicit ai_gateway overrides a bare name", "databricks-claude-sonnet-4-5", schemas.DatabricksAPIFormatAIGateway, "/ai-gateway/mlflow/v1/chat/completions"},
+		{"explicit model_serving overrides a dotted name", "system.ai.gpt-5-5", schemas.DatabricksAPIFormatModelServing, "/serving-endpoints/chat/completions"},
+		{"explicit ai_gateway overrides a bare name", "databricks-gpt-oss-120b", schemas.DatabricksAPIFormatAIGateway, "/ai-gateway/mlflow/v1/chat/completions"},
 		{"explicit auto falls back to the name rule", "databricks-gpt-oss-120b", schemas.DatabricksAPIFormatAuto, "/serving-endpoints/chat/completions"},
+		{"claude on a serving endpoint uses its messages api", "databricks-claude-sonnet-4-5", "", "/serving-endpoints/anthropic/v1/messages"},
+		{"claude by short name uses the ai gateway messages api", "claude-opus-5", "", "/ai-gateway/anthropic/v1/messages"},
+		{"claude by system.ai name uses the ai gateway messages api", "system.ai.claude-sonnet-4-5", "", "/ai-gateway/anthropic/v1/messages"},
+		{"claude under explicit model_serving keeps that surface", "system.ai.claude-sonnet-4-5", schemas.DatabricksAPIFormatModelServing, "/serving-endpoints/anthropic/v1/messages"},
+		{"claude under explicit ai_gateway keeps that surface", "databricks-claude-sonnet-4-5", schemas.DatabricksAPIFormatAIGateway, "/ai-gateway/anthropic/v1/messages"},
 	}
 
 	for _, tt := range tests {
@@ -161,6 +210,10 @@ func TestDatabricksSurfaceRouting(t *testing.T) {
 				gotPath = r.URL.Path
 				mu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
+				if strings.HasSuffix(r.URL.Path, "/anthropic/v1/messages") {
+					_, _ = w.Write([]byte(stubMessagesResponse))
+					return
+				}
 				_, _ = w.Write([]byte(stubChatResponse))
 			})
 
@@ -418,6 +471,9 @@ func TestDatabricksChatStripsUnsupportedFields(t *testing.T) {
 	var gotBody map[string]any
 
 	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if declineMessagesAPI(w, r) {
+			return
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode request body: %v", err)
@@ -556,6 +612,9 @@ func TestDatabricksChatStreamStripsUnsupportedFields(t *testing.T) {
 
 	bodyCh := make(chan map[string]any, 1)
 	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if declineMessagesAPI(w, r) {
+			return
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode request body: %v", err)
@@ -903,6 +962,9 @@ func TestDatabricksChatStripsAnthropicOnlyFields(t *testing.T) {
 	var mu sync.Mutex
 	var gotBody map[string]any
 	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if declineMessagesAPI(w, r) {
+			return
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode request body: %v", err)
@@ -970,6 +1032,9 @@ func TestDatabricksChatStripsSafeguardsOnly(t *testing.T) {
 	var mu sync.Mutex
 	var gotBody map[string]any
 	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if declineMessagesAPI(w, r) {
+			return
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode request body: %v", err)
@@ -1026,6 +1091,9 @@ func TestDatabricksResponsesStripsAnthropicOnlyFields(t *testing.T) {
 	var mu sync.Mutex
 	var gotBody map[string]any
 	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if declineMessagesAPI(w, r) {
+			return
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode request body: %v", err)
@@ -1142,7 +1210,7 @@ func TestDatabricksGeminiSingleSystemPrompt(t *testing.T) {
 		},
 		{
 			name:  "non-Gemini models keep the parts",
-			model: "databricks-claude-sonnet-4-5",
+			model: "databricks-gpt-oss-120b",
 			input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleSystem, Content: parts("rules", "tools")}, user},
 			want:  `[{"role":"system","content":[{"type":"text","text":"rules"},{"type":"text","text":"tools"}]},{"role":"user","content":"hey"}]`,
 		},
@@ -1159,6 +1227,9 @@ func TestDatabricksGeminiSingleSystemPrompt(t *testing.T) {
 
 				bodyCh := make(chan map[string]json.RawMessage, 1)
 				provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+					if declineGeminiAPI(w, r) {
+						return
+					}
 					var body map[string]json.RawMessage
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 						t.Errorf("decode request body: %v", err)
@@ -2105,6 +2176,9 @@ type geminiWorkspace struct {
 
 func (w *geminiWorkspace) handler(t *testing.T) http.HandlerFunc {
 	return func(rw http.ResponseWriter, r *http.Request) {
+		if declineGeminiAPI(rw, r) {
+			return
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Errorf("read request body: %v", err)
@@ -2313,7 +2387,7 @@ func TestDatabricksGeminiThoughtSignatureChat(t *testing.T) {
 
 	t.Run("switching to another Databricks model sends neither the signature nor the signed id", func(t *testing.T) {
 		input := clientReplay(t, clientToolCall(geminiSignatureCallID), geminiSignatureCallID)
-		if _, bErr := provider.ChatCompletion(ctx, key, request("databricks-claude-sonnet-4-5", input...)); bErr != nil {
+		if _, bErr := provider.ChatCompletion(ctx, key, request("databricks-gpt-oss-120b", input...)); bErr != nil {
 			t.Fatalf("ChatCompletion returned an error: %v", bErr.Error)
 		}
 		body := workspace.lastBody()
@@ -2470,4 +2544,906 @@ func TestDatabricksGeminiThoughtSignatureGenAI(t *testing.T) {
 	functionResponse := `{"role":"user","parts":[{"functionResponse":{"id":` + strconv.Quote(callPart.FunctionCall.ID) + `,"name":"get_weather","response":{"temp_c":18}}}]}`
 	generate(t, `{"contents":[`+userTurn+`,`+string(modelTurnJSON)+`,`+functionResponse+`],`+tools+`}`)
 	assertThoughtSignatureOnWire(t, workspace.lastBody())
+}
+
+// stubMessagesStream is an Anthropic Messages API event stream.
+const stubMessagesStream = "event: message_start\n" +
+	`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":0}}}` + "\n\n" +
+	"event: content_block_start\n" +
+	`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+	"event: content_block_delta\n" +
+	`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}` + "\n\n" +
+	"event: content_block_stop\n" +
+	`data: {"type":"content_block_stop","index":0}` + "\n\n" +
+	"event: message_delta\n" +
+	`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}` + "\n\n" +
+	"event: message_stop\n" +
+	`data: {"type":"message_stop"}` + "\n\n"
+
+// messagesCall is one request a messagesWorkspace received.
+type messagesCall struct {
+	path   string
+	header http.Header
+	body   []byte
+}
+
+// messagesWorkspace is a stub workspace serving the Anthropic Messages API, chat completions,
+// and a /serving-endpoints/responses that declines like a pay-per-token endpoint. A non-zero
+// messagesStatus makes the Messages API answer with that status, content type and body.
+type messagesWorkspace struct {
+	mu                  sync.Mutex
+	calls               []messagesCall
+	messagesStatus      int
+	messagesContentType string
+	messagesBody        string
+	chunkedErrors       bool // stream error bodies (no Content-Length), so the client holds them as a body stream
+}
+
+func newMessagesWorkspace(t *testing.T) (*databricks.DatabricksProvider, *messagesWorkspace, schemas.Key) {
+	t.Helper()
+	ws := &messagesWorkspace{}
+	provider, server := newStubProvider(t, ws.handler(t))
+	key := schemas.Key{
+		Models: []string{"*"},
+		Value:  *schemas.NewSecretVar("dapi-test"),
+		DatabricksKeyConfig: &schemas.DatabricksKeyConfig{
+			WorkspaceURL: *schemas.NewSecretVar(serverHost(t, server)),
+		},
+	}
+	return provider, ws, key
+}
+
+func (ws *messagesWorkspace) handler(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+		ws.mu.Lock()
+		ws.calls = append(ws.calls, messagesCall{path: r.URL.Path, header: r.Header.Clone(), body: body})
+		status, contentType, errBody, chunked := ws.messagesStatus, ws.messagesContentType, ws.messagesBody, ws.chunkedErrors
+		ws.mu.Unlock()
+		writeError := func(status int, body string) {
+			w.WriteHeader(status)
+			if chunked {
+				w.(http.Flusher).Flush()
+			}
+			_, _ = w.Write([]byte(body))
+		}
+
+		stream := gjson.GetBytes(body, "stream").Bool()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/anthropic/v1/messages"):
+			if status != 0 {
+				if contentType == "" {
+					contentType = "application/json"
+				}
+				w.Header().Set("Content-Type", contentType)
+				writeError(status, errBody)
+				return
+			}
+			if stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(stubMessagesStream))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(stubMessagesResponse))
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			if stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(stubChatStream))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(stubChatResponse))
+		case r.URL.Path == "/serving-endpoints/responses":
+			w.Header().Set("Content-Type", "application/json")
+			writeError(http.StatusBadRequest, passthroughUnsupportedBody)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}
+}
+
+func (ws *messagesWorkspace) paths() []string {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	paths := make([]string, len(ws.calls))
+	for i, call := range ws.calls {
+		paths[i] = call.path
+	}
+	return paths
+}
+
+func (ws *messagesWorkspace) last() messagesCall {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	if len(ws.calls) == 0 {
+		return messagesCall{}
+	}
+	return ws.calls[len(ws.calls)-1]
+}
+
+// claudeOperation runs one request kind against a provider and drains any stream.
+type claudeOperation struct {
+	name   string
+	stream bool
+	run    func(ctx *schemas.BifrostContext, provider *databricks.DatabricksProvider, key schemas.Key, model string) *schemas.BifrostError
+}
+
+// claudeOperations covers every inference method that can carry a Claude request.
+var claudeOperations = []claudeOperation{
+	{name: "chat", run: func(ctx *schemas.BifrostContext, provider *databricks.DatabricksProvider, key schemas.Key, model string) *schemas.BifrostError {
+		_, bErr := provider.ChatCompletion(ctx, key, claudeChatRequest(model))
+		return bErr
+	}},
+	{name: "chat stream", stream: true, run: func(ctx *schemas.BifrostContext, provider *databricks.DatabricksProvider, key schemas.Key, model string) *schemas.BifrostError {
+		stream, bErr := provider.ChatCompletionStream(ctx, noopPostHook, nil, key, claudeChatRequest(model))
+		return drainStream(stream, bErr)
+	}},
+	{name: "responses", run: func(ctx *schemas.BifrostContext, provider *databricks.DatabricksProvider, key schemas.Key, model string) *schemas.BifrostError {
+		_, bErr := provider.Responses(ctx, key, claudeResponsesRequest(model))
+		return bErr
+	}},
+	{name: "responses stream", stream: true, run: func(ctx *schemas.BifrostContext, provider *databricks.DatabricksProvider, key schemas.Key, model string) *schemas.BifrostError {
+		stream, bErr := provider.ResponsesStream(ctx, noopPostHook, nil, key, claudeResponsesRequest(model))
+		return drainStream(stream, bErr)
+	}},
+}
+
+func claudeChatRequest(model string) *schemas.BifrostChatRequest {
+	return &schemas.BifrostChatRequest{
+		Provider: schemas.Databricks,
+		Model:    model,
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+		Params:   &schemas.ChatParameters{Temperature: new(0.5), MaxCompletionTokens: new(64)},
+	}
+}
+
+func claudeResponsesRequest(model string) *schemas.BifrostResponsesRequest {
+	request := responsesRequest(model)
+	request.Params = &schemas.ResponsesParameters{Temperature: new(0.5), MaxOutputTokens: new(64)}
+	return request
+}
+
+// drainStream reads a stream to the end and returns the first error it carried.
+func drainStream(stream chan *schemas.BifrostStreamChunk, bErr *schemas.BifrostError) *schemas.BifrostError {
+	if bErr != nil {
+		return bErr
+	}
+	var first *schemas.BifrostError
+	for chunk := range stream {
+		if chunk != nil && chunk.BifrostError != nil && first == nil {
+			first = chunk.BifrostError
+		}
+	}
+	return first
+}
+
+// TestDatabricksClaudeUsesMessagesAPI pins the wire for Claude: every inference method goes to
+// Databricks' Anthropic Messages API on the surface the model name selects, with the API version
+// header, the wire model name, and the caller's temperature unchanged.
+func TestDatabricksClaudeUsesMessagesAPI(t *testing.T) {
+	t.Parallel()
+
+	surfaces := []struct {
+		name, model, wantPath, wantModel string
+	}{
+		{"ai gateway short name", "claude-sonnet-4-6", "/ai-gateway/anthropic/v1/messages", "system.ai.claude-sonnet-4-6"},
+		{"ai gateway catalog name", "system.ai.claude-opus-4-6", "/ai-gateway/anthropic/v1/messages", "system.ai.claude-opus-4-6"},
+		{"model serving endpoint", "databricks-claude-sonnet-4-6", "/serving-endpoints/anthropic/v1/messages", "databricks-claude-sonnet-4-6"},
+	}
+	for _, surface := range surfaces {
+		for _, op := range claudeOperations {
+			t.Run(surface.name+"/"+op.name, func(t *testing.T) {
+				t.Parallel()
+				provider, ws, key := newMessagesWorkspace(t)
+				ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				if bErr := op.run(ctx, provider, key, surface.model); bErr != nil {
+					t.Fatalf("request failed: %v", bErr.Error)
+				}
+				if got := ws.paths(); !equalPaths(got, []string{surface.wantPath}) {
+					t.Fatalf("paths: got %v, want [%s]", got, surface.wantPath)
+				}
+				call := ws.last()
+				if got := call.header.Get("Authorization"); got != "Bearer dapi-test" {
+					t.Errorf("Authorization: got %q", got)
+				}
+				if got := call.header.Get("anthropic-version"); got != "2023-06-01" {
+					t.Errorf("anthropic-version: got %q, want 2023-06-01", got)
+				}
+				if got := gjson.GetBytes(call.body, "model").String(); got != surface.wantModel {
+					t.Errorf("model on the wire: got %q, want %q", got, surface.wantModel)
+				}
+				if got := gjson.GetBytes(call.body, "stream").Bool(); got != op.stream {
+					t.Errorf("stream on the wire: got %v, want %v", got, op.stream)
+				}
+				if got := gjson.GetBytes(call.body, "temperature").Float(); got != 0.5 {
+					t.Errorf("temperature on the wire: got %v, want 0.5", got)
+				}
+				if got := gjson.GetBytes(call.body, "messages.0.content").String(); !strings.Contains(got, "hi") {
+					t.Errorf("messages on the wire: %s", gjson.GetBytes(call.body, "messages").Raw)
+				}
+			})
+		}
+	}
+}
+
+// TestDatabricksClaudeMessagesAPIFeatures pins the Databricks feature row on the wire: fields the
+// chat surface had to strip now reach Claude, tool search is removed because Databricks answers
+// 502 once a search runs, and beta headers Databricks does not know are dropped (it answers 400).
+func TestDatabricksClaudeMessagesAPIFeatures(t *testing.T) {
+	t.Parallel()
+
+	t.Run("context_management reaches Claude", func(t *testing.T) {
+		t.Parallel()
+		provider, ws, key := newMessagesWorkspace(t)
+		ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		request := claudeChatRequest("databricks-claude-sonnet-4-6")
+		request.Params.ContextManagement = json.RawMessage(`{"edits":[{"type":"clear_tool_uses_20250919"}]}`)
+		if _, bErr := provider.ChatCompletion(ctx, key, request); bErr != nil {
+			t.Fatalf("ChatCompletion failed: %v", bErr.Error)
+		}
+		if got := gjson.GetBytes(ws.last().body, "context_management.edits.0.type").String(); got != "clear_tool_uses_20250919" {
+			t.Errorf("context_management on the wire: %s", gjson.GetBytes(ws.last().body, "context_management").Raw)
+		}
+	})
+
+	t.Run("tool search is removed and deferred tools are sent eagerly", func(t *testing.T) {
+		t.Parallel()
+		provider, ws, key := newMessagesWorkspace(t)
+		ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		params := &schemas.ToolFunctionParameters{Type: "object", Properties: schemas.NewOrderedMap()}
+		request := claudeResponsesRequest("databricks-claude-sonnet-4-6")
+		request.Params.Tools = []schemas.ResponsesTool{
+			{Type: schemas.ResponsesToolTypeToolSearch, ResponsesToolToolSearch: &schemas.ResponsesToolToolSearch{}},
+			{Type: schemas.ResponsesToolTypeFunction, Name: new("get_weather"), DeferLoading: new(true), ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: params}},
+			{Type: schemas.ResponsesToolTypeFunction, Name: new("get_time"), ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: params}},
+		}
+		if _, bErr := provider.Responses(ctx, key, request); bErr != nil {
+			t.Fatalf("Responses failed: %v", bErr.Error)
+		}
+		tools := gjson.GetBytes(ws.last().body, "tools").Array()
+		var names []string
+		for _, tool := range tools {
+			if strings.HasPrefix(tool.Get("type").String(), "tool_search") {
+				t.Errorf("tool search reached Databricks: %s", tool.Raw)
+			}
+			if tool.Get("defer_loading").Exists() {
+				t.Errorf("defer_loading reached Databricks: %s", tool.Raw)
+			}
+			names = append(names, tool.Get("name").String())
+		}
+		if !slices.Equal(names, []string{"get_weather", "get_time"}) {
+			t.Errorf("tools on the wire: got %v, want [get_weather get_time]", names)
+		}
+	})
+
+	t.Run("unknown beta headers are dropped and known ones forwarded", func(t *testing.T) {
+		t.Parallel()
+		provider, ws, key := newMessagesWorkspace(t)
+		ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{
+			"anthropic-beta": {"oauth-2025-04-20,interleaved-thinking-2025-05-14"},
+		})
+		if _, bErr := provider.ChatCompletion(ctx, key, claudeChatRequest("databricks-claude-sonnet-4-6")); bErr != nil {
+			t.Fatalf("ChatCompletion failed: %v", bErr.Error)
+		}
+		beta := ws.last().header.Get("anthropic-beta")
+		if strings.Contains(beta, "oauth-") {
+			t.Errorf("unknown beta reached Databricks: %q", beta)
+		}
+		if !strings.Contains(beta, "interleaved-thinking-2025-05-14") {
+			t.Errorf("interleaved-thinking beta dropped: %q", beta)
+		}
+	})
+}
+
+// TestDatabricksClaudeFallsBackWhenMessagesDeclined covers a Claude-named model whose service
+// does not serve the Messages API (a custom model service routed elsewhere). Databricks answers
+// "Anthropic API passthrough is not supported"; the request is served through chat completions
+// and later requests for that model skip the Messages API.
+func TestDatabricksClaudeFallsBackWhenMessagesDeclined(t *testing.T) {
+	t.Parallel()
+
+	const (
+		msMessages = "/serving-endpoints/anthropic/v1/messages"
+		msChat     = "/serving-endpoints/chat/completions"
+		msResp     = "/serving-endpoints/responses"
+		gwMessages = "/ai-gateway/anthropic/v1/messages"
+		gwChat     = "/ai-gateway/mlflow/v1/chat/completions"
+	)
+	tests := []struct {
+		op          claudeOperation
+		model       string
+		first, next []string
+	}{
+		{claudeOperations[0], "databricks-claude-sonnet-4-5", []string{msMessages, msChat}, []string{msChat}},
+		{claudeOperations[1], "databricks-claude-sonnet-4-5", []string{msMessages, msChat}, []string{msChat}},
+		{claudeOperations[2], "databricks-claude-sonnet-4-5", []string{msMessages, msResp, msChat}, []string{msChat}},
+		{claudeOperations[3], "databricks-claude-sonnet-4-5", []string{msMessages, msResp, msChat}, []string{msChat}},
+		{claudeOperations[0], "main.default.claude-router", []string{gwMessages, gwChat}, []string{gwChat}},
+		{claudeOperations[2], "main.default.claude-router", []string{gwMessages, gwChat}, []string{gwChat}},
+	}
+	for _, tt := range tests {
+		// A chunked refusal reaches the client as a body stream; the fallback must still read
+		// its own stream normally. Each request gets its own context, as in production.
+		for _, chunked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%s/chunked=%v", tt.op.name, tt.model, chunked), func(t *testing.T) {
+				t.Parallel()
+				provider, ws, key := newMessagesWorkspace(t)
+				ws.messagesStatus = http.StatusBadRequest
+				ws.messagesBody = messagesDeclinedBody
+				ws.chunkedErrors = chunked
+				run := func() *schemas.BifrostError {
+					ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					return tt.op.run(ctx, provider, key, tt.model)
+				}
+
+				if bErr := run(); bErr != nil {
+					t.Fatalf("first request failed: %v", bErr.Error)
+				}
+				if got := ws.paths(); !equalPaths(got, tt.first) {
+					t.Fatalf("first request paths: got %v, want %v", got, tt.first)
+				}
+				if bErr := run(); bErr != nil {
+					t.Fatalf("second request failed: %v", bErr.Error)
+				}
+				want := append(append([]string(nil), tt.first...), tt.next...)
+				if got := ws.paths(); !equalPaths(got, want) {
+					t.Errorf("second request must skip the Messages API: got %v, want %v", got, want)
+				}
+			})
+		}
+	}
+
+	t.Run("another model still tries the Messages API", func(t *testing.T) {
+		t.Parallel()
+		provider, ws, key := newMessagesWorkspace(t)
+		ws.messagesStatus = http.StatusBadRequest
+		ws.messagesBody = messagesDeclinedBody
+		ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for _, model := range []string{"databricks-claude-sonnet-4-5", "databricks-claude-opus-4-6"} {
+			if _, bErr := provider.ChatCompletion(ctx, key, claudeChatRequest(model)); bErr != nil {
+				t.Fatalf("ChatCompletion %s failed: %v", model, bErr.Error)
+			}
+		}
+		want := []string{msMessages, msChat, msMessages, msChat}
+		if got := ws.paths(); !equalPaths(got, want) {
+			t.Errorf("paths: got %v, want %v", got, want)
+		}
+	})
+}
+
+// TestDatabricksClaudeMessagesErrorsAreNotRetried pins that only the "passthrough is not
+// supported" answer moves a request to chat. Any other Messages API error is the caller's, with
+// Databricks' message intact, including the plain-text 403 a token without the path's scope gets.
+func TestDatabricksClaudeMessagesErrorsAreNotRetried(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, contentType, body, wantMessage string
+		status                               int
+	}{
+		{"a request error", "application/json", `{"error_code":"BAD_REQUEST","message":"{\"message\":\"output_config: Extra inputs are not permitted\"}"}`, `{"message":"output_config: Extra inputs are not permitted"}`, http.StatusBadRequest},
+		{"a missing scope", "text/html", "Invalid scope, required scopes: ai-gateway", "Invalid scope, required scopes: ai-gateway", http.StatusForbidden},
+	}
+	for _, tt := range tests {
+		for _, op := range claudeOperations {
+			t.Run(tt.name+"/"+op.name, func(t *testing.T) {
+				t.Parallel()
+				provider, ws, key := newMessagesWorkspace(t)
+				ws.messagesStatus = tt.status
+				ws.messagesContentType = tt.contentType
+				ws.messagesBody = tt.body
+				ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				bErr := op.run(ctx, provider, key, "system.ai.claude-sonnet-4-6")
+				if bErr == nil || bErr.Error == nil {
+					t.Fatal("request succeeded, want the upstream error")
+				}
+				if bErr.Error.Message != tt.wantMessage {
+					t.Errorf("error message: got %q, want %q", bErr.Error.Message, tt.wantMessage)
+				}
+				if got := ws.paths(); !equalPaths(got, []string{"/ai-gateway/anthropic/v1/messages"}) {
+					t.Errorf("paths: got %v, want only the Messages API", got)
+				}
+			})
+		}
+	}
+}
+
+// TestDatabricksClaudeStaysOnChatWhenPinned covers requests whose body or path the caller fixed
+// for the chat surface: a raw body in the caller's own format, and a path override.
+func TestDatabricksClaudeStaysOnChatWhenPinned(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		pin  func(ctx *schemas.BifrostContext, request *schemas.BifrostChatRequest)
+	}{
+		{"raw request body", func(ctx *schemas.BifrostContext, request *schemas.BifrostChatRequest) {
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			request.RawRequestBody = []byte(`{"model":"databricks-claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`)
+		}},
+		{"path override", func(ctx *schemas.BifrostContext, _ *schemas.BifrostChatRequest) {
+			ctx.SetValue(schemas.BifrostContextKeyURLPath, "/chat/completions")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			provider, ws, key := newMessagesWorkspace(t)
+			ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			request := claudeChatRequest("databricks-claude-sonnet-4-6")
+			tt.pin(ctx, request)
+			if _, bErr := provider.ChatCompletion(ctx, key, request); bErr != nil {
+				t.Fatalf("ChatCompletion failed: %v", bErr.Error)
+			}
+			if got := ws.paths(); !equalPaths(got, []string{"/serving-endpoints/chat/completions"}) {
+				t.Errorf("paths: got %v, want the chat surface only", got)
+			}
+		})
+	}
+}
+
+// stubGenerateContent is a Gemini generateContent reply.
+const stubGenerateContent = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP","index":0}],` +
+	`"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4},"modelVersion":"gemini-3.8-flash","responseId":"r1"}`
+
+// stubGenerateContentToolCall is a generateContent reply carrying a signed function call.
+const stubGenerateContentToolCall = `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","args":{"city":"Paris"}},"thoughtSignature":"c2lnbmF0dXJl"}]},"finishReason":"STOP","index":0}],` +
+	`"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4},"modelVersion":"gemini-3.8-flash","responseId":"r2"}`
+
+// stubStreamGenerateContent is a streamGenerateContent?alt=sse reply.
+const stubStreamGenerateContent = `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"o"}]},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"r1"}` + "\n\n" +
+	`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"k"}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4},"modelVersion":"gemini-3.8-flash","responseId":"r1"}` + "\n\n"
+
+// nativeGeminiCall is one request a nativeGeminiWorkspace received.
+type nativeGeminiCall struct {
+	path, query string
+	header      http.Header
+	body        []byte
+}
+
+// nativeGeminiWorkspace is a stub workspace serving the Gemini API, chat completions, and a
+// /serving-endpoints/responses that declines like a pay-per-token endpoint. A non-zero
+// geminiStatus makes the Gemini API answer with that status, content type and body; toolCall
+// makes generateContent answer with a signed function call.
+type nativeGeminiWorkspace struct {
+	mu                sync.Mutex
+	calls             []nativeGeminiCall
+	geminiStatus      int
+	geminiContentType string
+	geminiBody        string
+	toolCall          bool
+}
+
+func newNativeGeminiWorkspace(t *testing.T) (*databricks.DatabricksProvider, *nativeGeminiWorkspace, schemas.Key) {
+	t.Helper()
+	ws := &nativeGeminiWorkspace{}
+	provider, server := newStubProvider(t, ws.handler(t))
+	key := schemas.Key{
+		Models: []string{"*"},
+		Value:  *schemas.NewSecretVar("dapi-test"),
+		DatabricksKeyConfig: &schemas.DatabricksKeyConfig{
+			WorkspaceURL: *schemas.NewSecretVar(serverHost(t, server)),
+		},
+	}
+	return provider, ws, key
+}
+
+func (ws *nativeGeminiWorkspace) handler(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+		ws.mu.Lock()
+		ws.calls = append(ws.calls, nativeGeminiCall{path: r.URL.Path, query: r.URL.RawQuery, header: r.Header.Clone(), body: body})
+		status, contentType, errBody, toolCall := ws.geminiStatus, ws.geminiContentType, ws.geminiBody, ws.toolCall
+		ws.mu.Unlock()
+
+		switch {
+		case strings.Contains(r.URL.Path, "/gemini/v1beta/models/"):
+			if status != 0 {
+				if contentType == "" {
+					contentType = "application/json"
+				}
+				w.Header().Set("Content-Type", contentType)
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(errBody))
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(stubStreamGenerateContent))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if toolCall {
+				_, _ = w.Write([]byte(stubGenerateContentToolCall))
+				return
+			}
+			_, _ = w.Write([]byte(stubGenerateContent))
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			if gjson.GetBytes(body, "stream").Bool() {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(stubChatStream))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(stubChatResponse))
+		case r.URL.Path == "/serving-endpoints/responses":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(passthroughUnsupportedBody))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}
+}
+
+func (ws *nativeGeminiWorkspace) paths() []string {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	paths := make([]string, len(ws.calls))
+	for i, call := range ws.calls {
+		paths[i] = call.path
+	}
+	return paths
+}
+
+func (ws *nativeGeminiWorkspace) last() nativeGeminiCall {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	if len(ws.calls) == 0 {
+		return nativeGeminiCall{}
+	}
+	return ws.calls[len(ws.calls)-1]
+}
+
+// boundedIntSchema is a tool schema using JSON Schema keywords Google's OpenAPI subset rejects
+// (exclusiveMinimum), as Claude Code's tools do. The chat surface answers it with a 400.
+func boundedIntSchema() *schemas.ToolFunctionParameters {
+	props := schemas.NewOrderedMap()
+	props.Set("days", map[string]any{"type": "integer", "exclusiveMinimum": 0})
+	return &schemas.ToolFunctionParameters{Type: "object", Properties: props, Required: []string{"days"}}
+}
+
+// geminiOperation runs one request kind against a provider and drains any stream.
+type geminiOperation struct {
+	name   string
+	stream bool
+	run    func(ctx *schemas.BifrostContext, provider *databricks.DatabricksProvider, key schemas.Key, model string) *schemas.BifrostError
+}
+
+// geminiOperations covers every inference method that can carry a Gemini request. Each sends a
+// tool whose schema uses exclusiveMinimum and asks for priority service.
+var geminiOperations = []geminiOperation{
+	{name: "chat", run: func(ctx *schemas.BifrostContext, provider *databricks.DatabricksProvider, key schemas.Key, model string) *schemas.BifrostError {
+		_, bErr := provider.ChatCompletion(ctx, key, geminiChatRequest(model))
+		return bErr
+	}},
+	{name: "chat stream", stream: true, run: func(ctx *schemas.BifrostContext, provider *databricks.DatabricksProvider, key schemas.Key, model string) *schemas.BifrostError {
+		stream, bErr := provider.ChatCompletionStream(ctx, noopPostHook, nil, key, geminiChatRequest(model))
+		return drainGeminiStream(stream, bErr)
+	}},
+	{name: "responses", run: func(ctx *schemas.BifrostContext, provider *databricks.DatabricksProvider, key schemas.Key, model string) *schemas.BifrostError {
+		_, bErr := provider.Responses(ctx, key, geminiResponsesRequest(model))
+		return bErr
+	}},
+	{name: "responses stream", stream: true, run: func(ctx *schemas.BifrostContext, provider *databricks.DatabricksProvider, key schemas.Key, model string) *schemas.BifrostError {
+		stream, bErr := provider.ResponsesStream(ctx, noopPostHook, nil, key, geminiResponsesRequest(model))
+		return drainGeminiStream(stream, bErr)
+	}},
+}
+
+func geminiChatRequest(model string) *schemas.BifrostChatRequest {
+	return &schemas.BifrostChatRequest{
+		Provider: schemas.Databricks,
+		Model:    model,
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+		Params: &schemas.ChatParameters{
+			MaxCompletionTokens: new(64),
+			ServiceTier:         new(schemas.BifrostServiceTierPriority),
+			Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{
+				Name: "forecast", Description: new("Forecast"), Parameters: boundedIntSchema(),
+			}}},
+		},
+	}
+}
+
+func geminiResponsesRequest(model string) *schemas.BifrostResponsesRequest {
+	request := responsesRequest(model)
+	request.Params = &schemas.ResponsesParameters{
+		MaxOutputTokens: new(64),
+		ServiceTier:     new(schemas.BifrostServiceTierPriority),
+		Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction, Name: new("forecast"), Description: new("Forecast"),
+			ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: boundedIntSchema()}}},
+	}
+	return request
+}
+
+// drainGeminiStream reads a stream to the end and returns the first error it carried.
+func drainGeminiStream(stream chan *schemas.BifrostStreamChunk, bErr *schemas.BifrostError) *schemas.BifrostError {
+	if bErr != nil {
+		return bErr
+	}
+	var first *schemas.BifrostError
+	for chunk := range stream {
+		if chunk != nil && chunk.BifrostError != nil && first == nil {
+			first = chunk.BifrostError
+		}
+	}
+	return first
+}
+
+// TestDatabricksGeminiUsesGeminiAPI pins the wire for Gemini: every inference method goes to
+// Databricks' Gemini API on the surface the model name selects, with the wire model in the path.
+// Tool schemas travel as parametersJsonSchema, so JSON Schema keywords the chat surface rejects
+// (exclusiveMinimum, which Claude Code sends) reach Gemini intact, and service_tier is not sent,
+// since Vertex rejects Gemini's spelling of it.
+func TestDatabricksGeminiUsesGeminiAPI(t *testing.T) {
+	t.Parallel()
+
+	surfaces := []struct {
+		name, model, wantPathPrefix string
+	}{
+		{"ai gateway short name", "gemini-3-8-flash", "/ai-gateway/gemini/v1beta/models/system.ai.gemini-3-8-flash"},
+		{"ai gateway catalog name", "system.ai.gemini-4-neon", "/ai-gateway/gemini/v1beta/models/system.ai.gemini-4-neon"},
+		{"custom model service", "eng.default.databricks-gemini-3-8-flash", "/ai-gateway/gemini/v1beta/models/eng.default.databricks-gemini-3-8-flash"},
+		{"model serving endpoint", "databricks-gemini-3-8-flash", "/serving-endpoints/gemini/v1beta/models/databricks-gemini-3-8-flash"},
+	}
+	for _, surface := range surfaces {
+		for _, op := range geminiOperations {
+			t.Run(surface.name+"/"+op.name, func(t *testing.T) {
+				t.Parallel()
+				provider, ws, key := newNativeGeminiWorkspace(t)
+				ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				if bErr := op.run(ctx, provider, key, surface.model); bErr != nil {
+					t.Fatalf("request failed: %v", bErr.Error)
+				}
+				wantPath := surface.wantPathPrefix + ":generateContent"
+				if op.stream {
+					wantPath = surface.wantPathPrefix + ":streamGenerateContent"
+				}
+				if got := ws.paths(); !equalPaths(got, []string{wantPath}) {
+					t.Fatalf("paths: got %v, want [%s]", got, wantPath)
+				}
+				call := ws.last()
+				if op.stream && call.query != "alt=sse" {
+					t.Errorf("stream query: got %q, want alt=sse", call.query)
+				}
+				if got := call.header.Get("Authorization"); got != "Bearer dapi-test" {
+					t.Errorf("Authorization: got %q", got)
+				}
+				if got := gjson.GetBytes(call.body, "contents.0.parts.0.text").String(); got != "hi" {
+					t.Errorf("contents on the wire: %s", gjson.GetBytes(call.body, "contents").Raw)
+				}
+				schema := gjson.GetBytes(call.body, "tools.0.functionDeclarations.0.parametersJsonSchema")
+				if got := schema.Get("properties.days.exclusiveMinimum"); !got.Exists() || got.Int() != 0 {
+					t.Errorf("exclusiveMinimum did not reach Gemini: %s", gjson.GetBytes(call.body, "tools").Raw)
+				}
+				if gjson.GetBytes(call.body, "serviceTier").Exists() || gjson.GetBytes(call.body, "service_tier").Exists() {
+					t.Errorf("service tier reached Vertex: %s", call.body)
+				}
+			})
+		}
+	}
+}
+
+// TestDatabricksGeminiThoughtSignatureNative pins the signature round trip on the Gemini API: the
+// signature returned on a function call rides in the tool call id, as on the Gemini and Vertex
+// providers, and goes back as the part's thoughtSignature on the next turn. Vertex rejects ids on
+// function calls and responses, so none are sent.
+func TestDatabricksGeminiThoughtSignatureNative(t *testing.T) {
+	t.Parallel()
+	provider, ws, key := newNativeGeminiWorkspace(t)
+	ws.toolCall = true
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	user := schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("Weather in Paris?")}}
+	first, bErr := provider.ChatCompletion(ctx, key, &schemas.BifrostChatRequest{Provider: schemas.Databricks, Model: "databricks-gemini-3-8-flash", Input: []schemas.ChatMessage{user}})
+	if bErr != nil {
+		t.Fatalf("first turn failed: %v", bErr.Error)
+	}
+	calls := first.Choices[0].Message.ToolCalls
+	if len(calls) != 1 || calls[0].ID == nil || !strings.Contains(*calls[0].ID, "_ts_") {
+		t.Fatalf("tool call id does not carry the signature: %+v", calls)
+	}
+
+	assistant := *first.Choices[0].Message
+	toolResult := schemas.ChatMessage{
+		Role:            schemas.ChatMessageRoleTool,
+		ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: calls[0].ID},
+		Content:         &schemas.ChatMessageContent{ContentStr: new(`{"temp_c":18}`)},
+	}
+	ws.mu.Lock()
+	ws.toolCall = false
+	ws.mu.Unlock()
+	if _, bErr := provider.ChatCompletion(ctx, key, &schemas.BifrostChatRequest{Provider: schemas.Databricks, Model: "databricks-gemini-3-8-flash", Input: []schemas.ChatMessage{user, assistant, toolResult}}); bErr != nil {
+		t.Fatalf("second turn failed: %v", bErr.Error)
+	}
+	body := ws.last().body
+	part := gjson.GetBytes(body, `contents.#(role=="model").parts.#(functionCall.name=="get_weather")`)
+	if got := part.Get("thoughtSignature").String(); got != "c2lnbmF0dXJl" {
+		t.Errorf("thoughtSignature on the replayed call: got %q in %s", got, gjson.GetBytes(body, "contents").Raw)
+	}
+	if part.Get("functionCall.id").Exists() || strings.Contains(string(body), `"functionResponse":{"id"`) {
+		t.Errorf("function call or response ids reached Vertex: %s", gjson.GetBytes(body, "contents").Raw)
+	}
+}
+
+// TestDatabricksGeminiFallsBackWhenGeminiDeclined covers a Gemini-named model whose service does
+// not serve the Gemini API (a custom model service routed elsewhere). Databricks answers "Gemini
+// API passthrough is not supported"; the request is served through chat completions and later
+// requests for that model skip the Gemini API.
+func TestDatabricksGeminiFallsBackWhenGeminiDeclined(t *testing.T) {
+	t.Parallel()
+
+	const (
+		msGemini = "/serving-endpoints/gemini/v1beta/models/databricks-gemini-3-8-flash"
+		msChat   = "/serving-endpoints/chat/completions"
+		msResp   = "/serving-endpoints/responses"
+		gwGemini = "/ai-gateway/gemini/v1beta/models/main.default.gemini-router"
+		gwChat   = "/ai-gateway/mlflow/v1/chat/completions"
+	)
+	tests := []struct {
+		op          geminiOperation
+		model       string
+		first, next []string
+	}{
+		{geminiOperations[0], "databricks-gemini-3-8-flash", []string{msGemini + ":generateContent", msChat}, []string{msChat}},
+		{geminiOperations[1], "databricks-gemini-3-8-flash", []string{msGemini + ":streamGenerateContent", msChat}, []string{msChat}},
+		{geminiOperations[2], "databricks-gemini-3-8-flash", []string{msGemini + ":generateContent", msResp, msChat}, []string{msChat}},
+		{geminiOperations[3], "databricks-gemini-3-8-flash", []string{msGemini + ":streamGenerateContent", msResp, msChat}, []string{msChat}},
+		{geminiOperations[0], "main.default.gemini-router", []string{gwGemini + ":generateContent", gwChat}, []string{gwChat}},
+		{geminiOperations[2], "main.default.gemini-router", []string{gwGemini + ":generateContent", gwChat}, []string{gwChat}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.op.name+"/"+tt.model, func(t *testing.T) {
+			t.Parallel()
+			provider, ws, key := newNativeGeminiWorkspace(t)
+			ws.geminiStatus = http.StatusBadRequest
+			ws.geminiBody = geminiDeclinedBody
+			run := func() *schemas.BifrostError {
+				ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				return tt.op.run(ctx, provider, key, tt.model)
+			}
+			if bErr := run(); bErr != nil {
+				t.Fatalf("first request failed: %v", bErr.Error)
+			}
+			if got := ws.paths(); !equalPaths(got, tt.first) {
+				t.Fatalf("first request paths: got %v, want %v", got, tt.first)
+			}
+			if bErr := run(); bErr != nil {
+				t.Fatalf("second request failed: %v", bErr.Error)
+			}
+			want := append(append([]string(nil), tt.first...), tt.next...)
+			if got := ws.paths(); !equalPaths(got, want) {
+				t.Errorf("second request must skip the Gemini API: got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestDatabricksGeminiErrorsAreNotRetried pins that only the "passthrough is not supported"
+// answer moves a request to chat. Any other Gemini API error is the caller's, with Databricks'
+// message intact, including the plain-text 403 a token without the path's scope gets.
+func TestDatabricksGeminiErrorsAreNotRetried(t *testing.T) {
+	t.Parallel()
+
+	vertexError := `{"error_code":"BAD_REQUEST","message":"{\n \"error\": {\n \"code\": 400,\n \"message\": \"Invalid value at 'tools'\",\n \"status\": \"INVALID_ARGUMENT\"\n }\n}\n"}`
+	tests := []struct {
+		name, contentType, body, wantSubstring string
+		status                                 int
+	}{
+		{"a request error", "application/json", vertexError, "Invalid value at 'tools'", http.StatusBadRequest},
+		{"a missing scope", "text/html", "Invalid scope, required scopes: ai-gateway", "Invalid scope, required scopes: ai-gateway", http.StatusForbidden},
+	}
+	for _, tt := range tests {
+		for _, op := range geminiOperations {
+			t.Run(tt.name+"/"+op.name, func(t *testing.T) {
+				t.Parallel()
+				provider, ws, key := newNativeGeminiWorkspace(t)
+				ws.geminiStatus = tt.status
+				ws.geminiContentType = tt.contentType
+				ws.geminiBody = tt.body
+				ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				bErr := op.run(ctx, provider, key, "system.ai.gemini-3-8-flash")
+				if bErr == nil || bErr.Error == nil {
+					t.Fatal("request succeeded, want the upstream error")
+				}
+				if !strings.Contains(bErr.Error.Message, tt.wantSubstring) {
+					t.Errorf("error message: got %q, want it to contain %q", bErr.Error.Message, tt.wantSubstring)
+				}
+				if got := ws.paths(); len(got) != 1 || !strings.HasPrefix(got[0], "/ai-gateway/gemini/") {
+					t.Errorf("paths: got %v, want only the Gemini API", got)
+				}
+			})
+		}
+	}
+}
+
+// TestDatabricksGeminiStaysOnChatWhenPinned covers requests whose body or path the caller fixed
+// for the chat surface: a raw body in the caller's own format, and a path override.
+func TestDatabricksGeminiStaysOnChatWhenPinned(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		pin  func(ctx *schemas.BifrostContext, request *schemas.BifrostChatRequest)
+	}{
+		{"raw request body", func(ctx *schemas.BifrostContext, request *schemas.BifrostChatRequest) {
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+			request.RawRequestBody = []byte(`{"model":"databricks-gemini-3-8-flash","messages":[{"role":"user","content":"hi"}]}`)
+		}},
+		{"path override", func(ctx *schemas.BifrostContext, _ *schemas.BifrostChatRequest) {
+			ctx.SetValue(schemas.BifrostContextKeyURLPath, "/chat/completions")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			provider, ws, key := newNativeGeminiWorkspace(t)
+			ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			request := &schemas.BifrostChatRequest{Provider: schemas.Databricks, Model: "databricks-gemini-3-8-flash",
+				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}}
+			tt.pin(ctx, request)
+			if _, bErr := provider.ChatCompletion(ctx, key, request); bErr != nil {
+				t.Fatalf("ChatCompletion failed: %v", bErr.Error)
+			}
+			if got := ws.paths(); !equalPaths(got, []string{"/serving-endpoints/chat/completions"}) {
+				t.Errorf("paths: got %v, want the chat surface only", got)
+			}
+		})
+	}
+}
+
+// TestDatabricksGeminiWebSearch pins web search on the Gemini API: web_search_options becomes the
+// googleSearch tool, as on the Gemini and Vertex providers, while Databricks' chat-only top-level
+// google_search field is not forwarded, since the Gemini API rejects unknown fields.
+func TestDatabricksGeminiWebSearch(t *testing.T) {
+	t.Parallel()
+	provider, ws, key := newNativeGeminiWorkspace(t)
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	request := &schemas.BifrostChatRequest{
+		Provider: schemas.Databricks, Model: "system.ai.gemini-3-8-flash",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("news?")}}},
+		Params: &schemas.ChatParameters{
+			WebSearchOptions: &schemas.ChatWebSearchOptions{},
+			ExtraParams:      map[string]any{"google_search": map[string]any{}},
+		},
+	}
+	if _, bErr := provider.ChatCompletion(ctx, key, request); bErr != nil {
+		t.Fatalf("ChatCompletion failed: %v", bErr.Error)
+	}
+	body := ws.last().body
+	if !gjson.GetBytes(body, "tools.#(googleSearch)").Exists() {
+		t.Errorf("googleSearch tool missing: %s", gjson.GetBytes(body, "tools").Raw)
+	}
+	if gjson.GetBytes(body, "google_search").Exists() {
+		t.Errorf("the chat-only google_search field reached the Gemini API: %s", body)
+	}
 }

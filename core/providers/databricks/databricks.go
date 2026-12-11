@@ -79,6 +79,8 @@ type DatabricksProvider struct {
 	// endpoint has declined the native Responses API, so those requests go straight to
 	// chat-completion emulation. See inference.go.
 	responsesUnsupported sync.Map
+	messagesUnsupported  sync.Map // "<workspace host>|<model>" pairs that declined the Anthropic Messages API; see messages.go
+	geminiUnsupported    sync.Map // "<workspace host>|<model>" pairs that declined the Gemini API; see generatecontent.go
 }
 
 // NewDatabricksProvider creates a new Databricks provider instance.
