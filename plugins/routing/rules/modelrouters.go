@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/cel-go/cel"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -40,12 +41,14 @@ type ModelRouterMatcher struct {
 const modelRouterRoutesTable = "routing_model_router_routes"
 
 // modelRouterRoute is one enabled router's routing and its compiled
-// condition, nil when it has none.
+// condition, nil when it has none, and whether that condition reads
+// current_time, which decides whether matching it needs the request's clock.
 type modelRouterRoute struct {
-	routerID string
-	name     string
-	priority int
-	program  cel.Program
+	routerID              string
+	name                  string
+	priority              int
+	program               cel.Program
+	referencesCurrentTime bool
 }
 
 // NewModelRouterMatcher builds an empty matcher over a table in live; the plugin fills it as it
@@ -107,23 +110,24 @@ func ValidateModelRouterCEL(expr string) error {
 	return nil
 }
 
-// compile builds a condition program, or nil for no condition.
-func (m *ModelRouterMatcher) compile(expr string) (cel.Program, error) {
+// compile builds a condition program, or nil for no condition, and reports whether the condition
+// reads current_time.
+func (m *ModelRouterMatcher) compile(expr string) (cel.Program, bool, error) {
 	if strings.TrimSpace(expr) == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err := ValidateModelRouterCEL(expr); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	ast, issues := m.celEnv.Compile(routing.NormalizeMapKeysInCEL(expr))
 	if issues != nil && issues.Err() != nil {
-		return nil, fmt.Errorf("CEL compile error: %s", issues.Err().Error())
+		return nil, false, fmt.Errorf("CEL compile error: %s", issues.Err().Error())
 	}
 	program, err := m.celEnv.Program(ast)
 	if err != nil {
-		return nil, fmt.Errorf("CEL program creation error: %w", err)
+		return nil, false, fmt.Errorf("CEL program creation error: %w", err)
 	}
-	return program, nil
+	return program, celASTReferencesIdentifier(ast, currentTimeVar), nil
 }
 
 // Set records a router's routing, replacing what was recorded for it and
@@ -135,14 +139,14 @@ func (m *ModelRouterMatcher) Set(routerID, name string, routing configstore.Mode
 		m.Delete(routerID)
 		return nil
 	}
-	program, err := m.compile(routing.CelExpression)
+	program, referencesCurrentTime, err := m.compile(routing.CelExpression)
 	if err != nil {
 		return err
 	}
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
 	key := scopeKey(routing.Scope, valueOrEmpty(routing.ScopeID))
-	updated := append(m.groupWithout(key, routerID), modelRouterRoute{routerID: routerID, name: name, priority: routing.Priority, program: program})
+	updated := append(m.groupWithout(key, routerID), modelRouterRoute{routerID: routerID, name: name, priority: routing.Priority, program: program, referencesCurrentTime: referencesCurrentTime})
 	sort.SliceStable(updated, func(i, j int) bool { return updated[i].priority < updated[j].priority })
 	m.storeGroupLocked(key, updated)
 	m.removeFromScopes(routerID, key)
@@ -206,11 +210,24 @@ func (m *ModelRouterMatcher) Match(ctx *schemas.BifrostContext, evaluation *Eval
 	if err != nil {
 		return "", fmt.Errorf("failed to extract routing variables: %w", err)
 	}
+	// One UTC timestamp per call, read only when a condition reads current_time, as
+	// EvaluateRoutingRules does for routing rules.
+	var (
+		currentTime      time.Time
+		currentTimeReady bool
+	)
 	for _, level := range buildScopeChain(evaluation.Scope) {
 		group, _ := m.routes.Get(scopeKey(level.ScopeName, level.ScopeID))
 		for _, route := range group {
 			if route.program == nil {
 				return route.routerID, nil
+			}
+			if route.referencesCurrentTime {
+				if !currentTimeReady {
+					currentTime = nowFunc().UTC()
+					currentTimeReady = true
+				}
+				variables[currentTimeVar] = currentTime
 			}
 			matched, err := evaluateCELExpression(route.program, variables)
 			if err != nil {

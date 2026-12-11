@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -115,6 +116,7 @@ func TestValidateModelRouterCEL(t *testing.T) {
 	assert.NoError(t, ValidateModelRouterCEL(`model == "gpt-4o" && headers["x-app"] == "helpdesk"`))
 	assert.Error(t, ValidateModelRouterCEL(`model ==`))
 	assert.ErrorContains(t, ValidateModelRouterCEL(`complexity_tier == "COMPLEX"`), "complexity_tier")
+	assert.NoError(t, ValidateModelRouterCEL(`current_time.getHours('UTC') >= 4`), "a router's condition can read the request time")
 
 	matcher := newTestModelRouterMatcher(t)
 	require.Error(t, matcher.Set("tier", "Tier", routerRouting("global", "", 0, `complexity_tier == "SIMPLE"`)))
@@ -266,6 +268,40 @@ func TestModelRouterMatcherSkipsConditionsThatFail(t *testing.T) {
 	id, err = matcher.Match(nil, evaluation)
 	require.NoError(t, err)
 	assert.Equal(t, "catch-all", id)
+}
+
+// TestModelRouterMatcherCurrentTime pins that a condition reading current_time sees the request's
+// clock rather than the zero placeholder, that the clock is read once per match however many
+// conditions read it, and that a match no condition reads it for never touches it.
+func TestModelRouterMatcherCurrentTime(t *testing.T) {
+	at := time.Date(2026, 1, 7, 2, 15, 0, 0, time.UTC)
+	calls := 0
+	prev := nowFunc
+	t.Cleanup(func() { nowFunc = prev })
+	nowFunc = func() time.Time {
+		calls++
+		return at
+	}
+
+	matcher := newTestModelRouterMatcher(t)
+	require.NoError(t, matcher.Set("year-one", "Year one", routerRouting("global", "", 0, `current_time.getHours('UTC') == 0`)))
+	require.NoError(t, matcher.Set("off-peak", "Off peak", routerRouting("global", "", 1, `current_time.getHours('UTC') >= 1 && current_time.getHours('UTC') < 4`)))
+	require.NoError(t, matcher.Set("weekday", "Weekday", routerRouting("global", "", 2, `current_time.getDayOfWeek('UTC') == 3`)))
+	evaluation := &EvaluationContext{Model: "gpt-4o"}
+
+	assert.Equal(t, "off-peak", matchID(t, matcher, evaluation), "the router sees the request's time, not year one at midnight")
+	assert.Equal(t, 1, calls, "the clock is read once for the match")
+
+	calls = 0
+	at = time.Date(2026, 1, 7, 6, 0, 0, 0, time.UTC)
+	assert.Equal(t, "weekday", matchID(t, matcher, evaluation), "outside the window the next router's condition decides")
+	assert.Equal(t, 1, calls, "two conditions read the same instant")
+
+	calls = 0
+	only := newTestModelRouterMatcher(t)
+	require.NoError(t, only.Set("mini", "Mini", routerRouting("global", "", 0, `model == "gpt-4o"`)))
+	assert.Equal(t, "mini", matchID(t, only, evaluation))
+	assert.Equal(t, 0, calls, "a condition that does not read current_time does not read the clock")
 }
 
 // TestModelRouterMatcherReplacesARoutersRoute pins that a router only ever
