@@ -1405,7 +1405,7 @@ func applyMatViewFiltersOnly(q *gorm.DB, f SearchFilters) *gorm.DB {
 		q = q.Where("selected_key_id IN ?", f.SelectedKeyIDs)
 	}
 	if len(f.VirtualKeyIDs) > 0 {
-		q = q.Where("virtual_key_id IN ?", f.VirtualKeyIDs)
+		q = q.Where("virtual_key_id IN ?", matViewDimensionIDs(f.VirtualKeyIDs))
 	}
 	if len(f.RoutingRuleIDs) > 0 {
 		q = q.Where("routing_rule_id IN ?", f.RoutingRuleIDs)
@@ -1417,18 +1417,28 @@ func applyMatViewFiltersOnly(q *gorm.DB, f SearchFilters) *gorm.DB {
 		q = q.Where("customer_id IN ?", f.CustomerIDs)
 	}
 	if len(f.UserIDs) > 0 {
-		q = q.Where("user_id IN ?", f.UserIDs)
+		q = q.Where("user_id IN ?", matViewDimensionIDs(f.UserIDs))
 	}
 	if len(f.BusinessUnitIDs) > 0 {
 		q = q.Where("business_unit_id IN ?", f.BusinessUnitIDs)
 	}
 	if len(f.ProjectIDs) > 0 {
-		q = q.Where("project_id IN ?", f.ProjectIDs)
+		q = q.Where("project_id IN ?", matViewDimensionIDs(f.ProjectIDs))
 	}
 	if len(f.Apps) > 0 {
 		q = q.Where("app IN ?", f.Apps)
 	}
 	return q
+}
+
+// matViewDimensionIDs maps UnassignedDimensionID to the empty string, which is
+// how mv_logs_hourly stores a NULL user, virtual key or project id.
+func matViewDimensionIDs(ids []string) []string {
+	rest, unassigned := splitUnassignedID(ids)
+	if !unassigned {
+		return ids
+	}
+	return append(rest, "")
 }
 
 // ---------------------------------------------------------------------------

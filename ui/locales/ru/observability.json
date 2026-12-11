@@ -1310,6 +1310,7 @@
 		"filters": "Фильтры",
 		"hideFilters": "Скрыть фильтры",
 		"noResults": "Нет результатов",
+		"unassigned": "Не назначено",
 		"searchOrAddAStopReason": "Найти или добавить причину остановки",
 		"toolCalls": "Вызовы инструментов",
 		"searchOrAddAFunctionName": "Найти или добавить имя функции",
