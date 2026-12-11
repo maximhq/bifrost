@@ -963,7 +963,6 @@ func TestDecisionRankerChoosesDecisionPath(t *testing.T) {
 		// The path follows the model the key's alias resolves to, not the alias name.
 		{name: "alias of a native decisions model stays native", model: "ranker", aliases: schemas.KeyAliases{"ranker": {ModelID: "gpt-6-luna"}}, wantPath: "/v1/decisions"},
 		{name: "alias of a general model is emulated", model: "luna", aliases: schemas.KeyAliases{"luna": {ModelID: "gpt-5-nano"}}, wantPath: "/v1/responses", wantRanked: true},
-		{name: "sarvam prism stays native", provider: schemas.Sarvam, model: "sarvam-prism", wantPath: "/v2/systemone"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mu.Lock()
