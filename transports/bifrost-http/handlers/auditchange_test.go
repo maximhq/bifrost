@@ -3025,3 +3025,6 @@ func TestASettingsSaveWritesEverySectionAndNamesEachFailure(t *testing.T) {
 		})
 	}
 }
+
+// ReloadEntityLinks is a no-op: these tests write no entity links.
+func (m *commitPointTestManager) ReloadEntityLinks(context.Context) error { return nil }

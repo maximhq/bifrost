@@ -948,6 +948,16 @@ func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string) error {
 	return s.removeGoverned(ctx, livestore.KindTeam, id)
 }
 
+// ReloadEntityLinks re-reads every stored link between records into the live store, which rebuilds
+// the organization graph from them. A link write names no record the store holds yet, so the whole
+// kind is listed, with its removals standing.
+func (s *BifrostHTTPServer) ReloadEntityLinks(ctx context.Context) error {
+	if s.Config == nil || s.Config.LiveStore == nil {
+		return fmt.Errorf("live store not found")
+	}
+	return s.Config.LiveStore.RefreshKind(ctx, livestore.KindEntityLink)
+}
+
 // ReloadCustomer brings a written customer into memory and returns its row as the database holds
 // it, as ReloadVirtualKey returns a key's. The row is read first through lib.ReadDBRowWithRetries
 // with opts, as ReloadTeam reads its own. The customer is then refreshed in the live store, which
