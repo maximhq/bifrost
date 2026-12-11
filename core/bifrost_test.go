@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"runtime"
 	"slices"
@@ -29,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/valyala/fasthttp"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 )
@@ -12494,5 +12497,171 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 	one, many := allocs(build(1)), allocs(build(200))
 	if many > one {
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
+	}
+}
+
+func TestExecuteRequestWithRetries_EarlyDialTimeoutKeeps504(t *testing.T) {
+	config := createTestConfig(2, 0, 0)
+	config.NetworkConfig.DefaultRequestTimeoutInSeconds = 300
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+	logger := NewDefaultLogger(schemas.LogLevelError)
+
+	client := &fasthttp.Client{
+		ReadTimeout: time.Duration(config.NetworkConfig.DefaultRequestTimeoutInSeconds) * time.Second,
+		Dial: func(string) (net.Conn, error) {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+		},
+	}
+	attempts := 0
+	handler := func(_ schemas.Key) (string, *schemas.BifrostError) {
+		attempts++
+		req := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(req)
+		resp := fasthttp.AcquireResponse()
+		defer fasthttp.ReleaseResponse(resp)
+
+		req.SetRequestURI("https://provider.invalid/v1/chat/completions")
+		_, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, client, req, resp)
+		defer wait()
+		return "", bifrostErr
+	}
+
+	_, bifrostErr := executeRequestWithRetries(ctx, config, handler, nil,
+		schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o-mini", nil, logger)
+
+	assert.Equal(t, 1, attempts, "a dial timeout must stop provider retries")
+	require.NotNil(t, bifrostErr)
+	require.NotNil(t, bifrostErr.StatusCode)
+	assert.Equal(t, http.StatusGatewayTimeout, *bifrostErr.StatusCode)
+	assert.True(t, bifrostErr.IsBifrostError)
+	assert.Equal(t, schemas.TimeoutSourceUpstreamConnection, bifrostErr.ExtraFields.TimeoutSource)
+	require.NotNil(t, bifrostErr.Error)
+	assert.Equal(t, schemas.Ptr(schemas.RequestTimedOut), bifrostErr.Error.Type)
+}
+
+type timeoutLogCapture struct {
+	mu     sync.Mutex
+	fields map[string]any
+	sent   bool
+}
+
+type timeoutLogBuilder struct{ capture *timeoutLogCapture }
+
+func (b timeoutLogBuilder) Str(key, value string) schemas.LogEventBuilder {
+	b.capture.fields[key] = value
+	return b
+}
+func (b timeoutLogBuilder) Int(key string, value int) schemas.LogEventBuilder {
+	b.capture.fields[key] = value
+	return b
+}
+func (b timeoutLogBuilder) Int64(key string, value int64) schemas.LogEventBuilder {
+	b.capture.fields[key] = value
+	return b
+}
+func (b timeoutLogBuilder) Send() { b.capture.sent = true }
+
+type timeoutCaptureLogger struct{ capture *timeoutLogCapture }
+
+func (timeoutCaptureLogger) Debug(string, ...any)                   {}
+func (timeoutCaptureLogger) Info(string, ...any)                    {}
+func (timeoutCaptureLogger) Warn(string, ...any)                    {}
+func (timeoutCaptureLogger) Error(string, ...any)                   {}
+func (timeoutCaptureLogger) Fatal(string, ...any)                   {}
+func (timeoutCaptureLogger) SetLevel(schemas.LogLevel)              {}
+func (timeoutCaptureLogger) SetOutputType(schemas.LoggerOutputType) {}
+func (l timeoutCaptureLogger) LogHTTPRequest(_ schemas.LogLevel, _ string) schemas.LogEventBuilder {
+	l.capture.mu.Lock()
+	defer l.capture.mu.Unlock()
+	l.capture.fields = make(map[string]any)
+	return timeoutLogBuilder{capture: l.capture}
+}
+
+func TestExecuteRequestWithRetriesLogsTimeoutFromFirstStreamChunk(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+	capture := &timeoutLogCapture{}
+	logger := timeoutCaptureLogger{capture: capture}
+	config := createTestConfig(0, time.Millisecond, time.Millisecond)
+	config.NetworkConfig.DefaultRequestTimeoutInSeconds = 600
+
+	handler := func(_ schemas.Key) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+		stream := make(chan *schemas.BifrostStreamChunk, 1)
+		stream <- &schemas.BifrostStreamChunk{BifrostError: &schemas.BifrostError{
+			IsBifrostError: true,
+			Error:          &schemas.ErrorField{Message: schemas.TimeoutSourceUpstreamConnection.SafeMessage()},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				TimeoutSource:            schemas.TimeoutSourceUpstreamConnection,
+				ConfiguredTimeoutSeconds: 1,
+				ElapsedMS:                27_000,
+				UpstreamResponseReceived: schemas.Ptr(false),
+			},
+		}}
+		close(stream)
+		return stream, nil
+	}
+
+	_, bifrostErr := executeRequestWithRetries(
+		ctx, config, handler, nil, schemas.ChatCompletionStreamRequest,
+		schemas.OpenAI, "gpt-image-1", nil, logger,
+	)
+	if bifrostErr == nil {
+		t.Fatal("expected first stream chunk error")
+	}
+	if !capture.sent {
+		t.Fatal("expected structured timeout log for first stream chunk error")
+	}
+	if capture.fields["timeout_source"] != string(schemas.TimeoutSourceUpstreamConnection) {
+		t.Fatalf("timeout_source = %v", capture.fields["timeout_source"])
+	}
+	if capture.fields["configured_timeout_seconds"] != 600 {
+		t.Fatalf("configured_timeout_seconds = %v, want provider configuration 600", capture.fields["configured_timeout_seconds"])
+	}
+}
+
+func BenchmarkProviderAttemptTimeoutDiagnostics(b *testing.B) {
+	for _, timeoutSeconds := range []int{30, 300} {
+		b.Run(fmt.Sprintf("success-%ds", timeoutSeconds), func(b *testing.B) {
+			benchmarkProviderAttemptTimeoutDiagnostics(b, timeoutSeconds, false)
+		})
+	}
+	b.Run("early-dial-timeout", func(b *testing.B) {
+		benchmarkProviderAttemptTimeoutDiagnostics(b, 300, true)
+	})
+}
+
+func benchmarkProviderAttemptTimeoutDiagnostics(b *testing.B, timeoutSeconds int, dialTimeout bool) {
+	config := createTestConfig(0, 0, 0)
+	config.NetworkConfig.DefaultRequestTimeoutInSeconds = timeoutSeconds
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+	logger := &NoOpLogger{}
+	handle := func(schemas.Key) (string, *schemas.BifrostError) { return "ok", nil }
+	if dialTimeout {
+		dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+		client := &fasthttp.Client{
+			ReadTimeout: time.Duration(timeoutSeconds) * time.Second,
+			Dial:        func(string) (net.Conn, error) { return nil, dialErr },
+		}
+		req := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(req)
+		req.SetRequestURI("https://provider.invalid/v1/chat/completions")
+		resp := fasthttp.AcquireResponse()
+		defer fasthttp.ReleaseResponse(resp)
+		handle = func(schemas.Key) (string, *schemas.BifrostError) {
+			_, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, client, req, resp)
+			wait()
+			return "", bifrostErr
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_, bifrostErr := executeRequestWithRetries(ctx, config, handle, nil,
+			schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4o-mini", nil, logger)
+		if (bifrostErr != nil) != dialTimeout {
+			b.Fatalf("unexpected outcome: %v", bifrostErr)
+		}
 	}
 }

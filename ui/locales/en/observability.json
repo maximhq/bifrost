@@ -299,6 +299,12 @@
 			"loadMore": "Load More"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"source": "Timeout source",
+				"elapsed": "Elapsed",
+				"configured": "Configured timeout",
+				"responseReceived": "Upstream response received"
+			},
 			"timings": "Timings",
 			"startTimestamp": "Start Timestamp",
 			"endTimestamp": "End Timestamp",

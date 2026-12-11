@@ -297,6 +297,12 @@
 			"loadMore": "Carica altro"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"source": "Origine del timeout",
+				"elapsed": "Tempo trascorso",
+				"configured": "Timeout configurato",
+				"responseReceived": "Risposta dal provider ricevuta"
+			},
 			"timings": "Tempi",
 			"startTimestamp": "Timestamp di inizio",
 			"endTimestamp": "Timestamp di fine",

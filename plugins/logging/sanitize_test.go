@@ -71,7 +71,7 @@ func TestRawErrorDetailsPreservedWhenEnabled(t *testing.T) {
 	}
 }
 
-func TestTimeoutErrorDetailsNeverPersistRawCauseOrPayloads(t *testing.T) {
+func TestTimeoutErrorDetailsSuppressRawCauseOrPayloadsWithoutOptIn(t *testing.T) {
 	err := errorWithRawPayloads()
 	err.Error.Error = errors.New("dial tcp secret.internal: timeout")
 	err.ExtraFields.TimeoutSource = schemas.TimeoutSourceUpstreamConnection
@@ -79,7 +79,7 @@ func TestTimeoutErrorDetailsNeverPersistRawCauseOrPayloads(t *testing.T) {
 	err.ExtraFields.ElapsedMS = 27_000
 	err.ExtraFields.UpstreamResponseReceived = schemas.Ptr(false)
 
-	sanitized := sanitizeErrorForLogging(err, true, true)
+	sanitized := sanitizeErrorForLogging(err, false, false)
 	if sanitized.Error.Error != nil || sanitized.ExtraFields.RawRequest != nil || sanitized.ExtraFields.RawResponse != nil {
 		t.Fatal("timeout request records must not retain raw cause or payloads")
 	}
@@ -91,17 +91,26 @@ func TestTimeoutErrorDetailsNeverPersistRawCauseOrPayloads(t *testing.T) {
 	}
 }
 
-func TestTimeoutErrorDetailsNeverPersistUpstreamMessage(t *testing.T) {
+func TestTimeoutErrorDetailsSuppressUpstreamMessageWithoutOptIn(t *testing.T) {
 	err := errorWithRawPayloads()
 	err.Error.Message = "gateway timeout contacting https://user:secret@proxy.internal?X-Amz-Signature=top-secret"
 	err.ExtraFields.TimeoutSource = schemas.TimeoutSourceUpstreamHTTP504
 
-	sanitized := sanitizeErrorForLogging(err, true, true)
+	sanitized := sanitizeErrorForLogging(err, false, false)
 	if sanitized.Error.Message != "upstream returned HTTP 504 Gateway Timeout" {
 		t.Fatalf("expected canonical timeout message, got %q", sanitized.Error.Message)
 	}
 	if err.Error.Message == sanitized.Error.Message {
 		t.Fatal("sanitizer must not mutate the original error")
+	}
+}
+
+func TestTimeoutErrorDetailsHonorRawStorageOptIn(t *testing.T) {
+	err := errorWithRawPayloads()
+	err.Error.Error = errors.New("upstream timeout while generating model output")
+	err.ExtraFields.TimeoutSource = schemas.TimeoutSourceUpstreamHTTP504
+	if got := sanitizeErrorForLogging(err, true, true); got != err {
+		t.Fatalf("enabled content and raw logging should preserve the original error: %#v", got)
 	}
 }
 

@@ -330,7 +330,6 @@ func TestNewBifrostTimeoutError(t *testing.T) {
 
 func TestMakeRequestWithDoFunc_ClassifiesTimeoutSources(t *testing.T) {
 	configuredCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	configuredCtx.SetValue(schemas.BifrostContextKeyConfiguredRequestTimeoutSeconds, 600)
 
 	tests := []struct {
 		name             string
@@ -339,10 +338,10 @@ func TestMakeRequestWithDoFunc_ClassifiesTimeoutSources(t *testing.T) {
 		wantBifrostError bool
 		wantStatus       int
 	}{
-		{name: "early fasthttp timeout", err: fasthttp.ErrTimeout, wantSource: schemas.TimeoutSourceUnknown, wantBifrostError: false, wantStatus: 502},
-		{name: "upstream proxy timeout", err: upstreamTimeoutError{}, wantSource: schemas.TimeoutSourceUpstreamConnection, wantBifrostError: false, wantStatus: 502},
+		{name: "early fasthttp timeout", err: fasthttp.ErrTimeout, wantSource: schemas.TimeoutSourceUnknown, wantBifrostError: true, wantStatus: 504},
+		{name: "upstream proxy timeout", err: upstreamTimeoutError{}, wantSource: schemas.TimeoutSourceUpstreamConnection, wantBifrostError: true, wantStatus: 504},
 		{name: "upstream disconnect", err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, wantSource: schemas.TimeoutSourceUpstreamDisconnect, wantBifrostError: false, wantStatus: 502},
-		{name: "unattributed deadline", err: context.DeadlineExceeded, wantSource: schemas.TimeoutSourceUnknown, wantBifrostError: false, wantStatus: 502},
+		{name: "unattributed deadline", err: context.DeadlineExceeded, wantSource: schemas.TimeoutSourceUnknown, wantBifrostError: true, wantStatus: 504},
 	}
 
 	for _, tt := range tests {
@@ -388,26 +387,24 @@ func TestTimeoutReachedConfiguredLimit(t *testing.T) {
 
 func TestClassifyTransportErrorDoesNotTreatEarlyStreamTimeoutAsConfiguredTimeout(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyConfiguredRequestTimeoutSeconds, 600)
 
-	bifrostErr := ClassifyTransportError(ctx, 0, fasthttp.ErrTimeout, 27*time.Second)
+	bifrostErr := ClassifyTransportError(ctx, 600*time.Second, fasthttp.ErrTimeout, 27*time.Second)
 	if bifrostErr.ExtraFields.TimeoutSource != schemas.TimeoutSourceUnknown {
 		t.Fatalf("timeout source = %q, want %q", bifrostErr.ExtraFields.TimeoutSource, schemas.TimeoutSourceUnknown)
 	}
 	if bifrostErr.ExtraFields.ConfiguredTimeoutSeconds != 600 {
 		t.Fatalf("configured timeout = %d, want 600", bifrostErr.ExtraFields.ConfiguredTimeoutSeconds)
 	}
-	if bifrostErr.IsBifrostError {
-		t.Fatal("early transport timeout must remain eligible for retry and fallback")
+	if !bifrostErr.IsBifrostError {
+		t.Fatal("early transport timeout must retain its Bifrost timeout status")
 	}
-	if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != fasthttp.StatusBadGateway {
-		t.Fatalf("status = %v, want 502", bifrostErr.StatusCode)
+	if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != fasthttp.StatusGatewayTimeout {
+		t.Fatalf("status = %v, want 504", bifrostErr.StatusCode)
 	}
 }
 
 func TestClassifyTransportErrorRecognizesNetHTTPClientTimeoutAtConfiguredBoundary(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyConfiguredRequestTimeoutSeconds, 600)
 	err := &url.Error{Op: "Post", URL: "https://api.example.test", Err: context.DeadlineExceeded}
 
 	bifrostErr := ClassifyTransportError(ctx, 600*time.Second, err, 599*time.Second)
@@ -434,7 +431,6 @@ func TestClassifyTransportErrorPreservesGenericRequestFailure(t *testing.T) {
 
 func TestMakeRequestWithDoFunc_ClassifiesConfiguredHTTPClientTimeout(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyConfiguredRequestTimeoutSeconds, 1)
 
 	_, bifrostErr, wait := makeRequestWithDoFunc(ctx, time.Second, func() error {
 		time.Sleep(960 * time.Millisecond)

@@ -292,6 +292,12 @@
 			"loadMore": "加载更多"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"source": "超时来源",
+				"elapsed": "已耗时",
+				"configured": "配置的超时时间",
+				"responseReceived": "已收到上游响应"
+			},
 			"timings": "时间线",
 			"startTimestamp": "开始时间戳",
 			"endTimestamp": "结束时间戳",

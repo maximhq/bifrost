@@ -297,6 +297,12 @@
 			"loadMore": "Carregar mais"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"source": "Origem do tempo limite",
+				"elapsed": "Tempo decorrido",
+				"configured": "Tempo limite configurado",
+				"responseReceived": "Resposta do provedor recebida"
+			},
 			"timings": "Calendários",
 			"startTimestamp": "Iniciar a Hora",
 			"endTimestamp": "Fim da Hora",

@@ -297,6 +297,12 @@
 			"loadMore": "Cargar más"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"source": "Origen del tiempo de espera",
+				"elapsed": "Tiempo transcurrido",
+				"configured": "Tiempo de espera configurado",
+				"responseReceived": "Respuesta del proveedor recibida"
+			},
 			"timings": "Tiempos",
 			"startTimestamp": "Marca de tiempo de inicio",
 			"endTimestamp": "Marca de tiempo de fin",

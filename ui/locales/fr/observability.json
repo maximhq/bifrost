@@ -275,6 +275,12 @@
 			"loadMore": "Charger plus"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"source": "Origine du délai dépassé",
+				"elapsed": "Temps écoulé",
+				"configured": "Délai d’attente configuré",
+				"responseReceived": "Réponse du fournisseur reçue"
+			},
 			"timings": "Temps",
 			"startTimestamp": "Horodatage de début",
 			"endTimestamp": "Horodatage de fin",

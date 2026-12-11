@@ -292,6 +292,12 @@
 			"loadMore": "さらに読み込む"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"source": "タイムアウトの発生元",
+				"elapsed": "経過時間",
+				"configured": "設定されたタイムアウト",
+				"responseReceived": "上流からの応答を受信"
+			},
 			"timings": "タイミング",
 			"startTimestamp": "開始タイムスタンプ",
 			"endTimestamp": "終了タイムスタンプ",

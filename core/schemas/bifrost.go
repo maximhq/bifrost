@@ -243,10 +243,6 @@ const (
 	StructuredOutputForceTool       = "force-tool" // the retry must send the schema as the synthetic tool
 )
 
-// BifrostContextKeyConfiguredRequestTimeoutSeconds stores the provider HTTP
-// timeout for the current attempt. It is reserved for Bifrost internals.
-const BifrostContextKeyConfiguredRequestTimeoutSeconds BifrostContextKey = "bifrost-configured-request-timeout-seconds"
-
 // MCPAuthMode describes which identity dimension a per-user OAuth row is keyed by.
 // It is a derived view of context state at the point of token lookup, never
 // stored as a context key. Derived via BifrostContext.MCPAuthMode().
@@ -2604,8 +2600,7 @@ type BifrostErrorExtraFields struct {
 	ErrorType ErrorType `json:"error_type,omitempty"`
 }
 
-// TimeoutSource identifies which boundary reported a timeout without exposing
-// the underlying network error to API clients or persisted request records.
+// TimeoutSource identifies which boundary reported a timeout or connection failure.
 type TimeoutSource string
 
 const (
@@ -2617,9 +2612,7 @@ const (
 	TimeoutSourceUnknown                TimeoutSource = "unknown_timeout"
 )
 
-// SafeMessage returns the canonical client- and persistence-safe description
-// for a timeout source. Raw transport errors belong only in sanitized server
-// logs and must never be used as the public timeout message.
+// SafeMessage returns a description suitable for clients and redacted logs.
 func (source TimeoutSource) SafeMessage() string {
 	switch source {
 	case TimeoutSourceBifrostContextDeadline:
@@ -2629,7 +2622,7 @@ func (source TimeoutSource) SafeMessage() string {
 	case TimeoutSourceUpstreamConnection:
 		return "upstream connection or proxy timed out before a response was received"
 	case TimeoutSourceUpstreamDisconnect:
-		return "upstream connection or proxy disconnected before a response was received"
+		return "upstream connection or proxy failed before a response was received"
 	case TimeoutSourceUpstreamHTTP504:
 		return "upstream returned HTTP 504 Gateway Timeout"
 	default:

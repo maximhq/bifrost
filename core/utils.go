@@ -347,7 +347,7 @@ func newBifrostCtxDoneError(ctx *schemas.BifrostContext, stage string) *schemas.
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		statusCode = 504
 		errorType = schemas.RequestTimedOut
-		message = schemas.TimeoutSourceBifrostContextDeadline.SafeMessage()
+		message = fmt.Sprintf("request timed out %s: %v", stage, ctx.Err())
 	} else {
 		statusCode = 499
 		errorType = schemas.RequestCancelled
@@ -365,14 +365,13 @@ func newBifrostCtxDoneError(ctx *schemas.BifrostContext, stage string) *schemas.
 		},
 	}
 	if errorType == schemas.RequestTimedOut {
-		elapsedMS := ctx.Elapsed().Milliseconds()
 		bifrostErr.ExtraFields.TimeoutSource = schemas.TimeoutSourceBifrostContextDeadline
-		bifrostErr.ExtraFields.ElapsedMS = elapsedMS
-		bifrostErr.ExtraFields.Latency = elapsedMS
-		bifrostErr.ExtraFields.UpstreamResponseReceived = schemas.Ptr(false)
-		if seconds, ok := ctx.Value(schemas.BifrostContextKeyConfiguredRequestTimeoutSeconds).(int); ok {
-			bifrostErr.ExtraFields.ConfiguredTimeoutSeconds = seconds
+		if startedAt, ok := ctx.Value(schemas.BifrostContextKeyRequestStartTime).(time.Time); ok && !startedAt.IsZero() {
+			elapsedMS := time.Since(startedAt).Milliseconds()
+			bifrostErr.ExtraFields.ElapsedMS = elapsedMS
+			bifrostErr.ExtraFields.Latency = elapsedMS
 		}
+		bifrostErr.ExtraFields.UpstreamResponseReceived = schemas.Ptr(false)
 	}
 	return bifrostErr
 }

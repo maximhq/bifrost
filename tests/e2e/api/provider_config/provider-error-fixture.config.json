@@ -28,10 +28,11 @@
     "openai": {
       "keys": [
         {
-          "name": "local-error-fixture",
+          "name": "local-error-fixture-openai",
           "value": "test-key",
           "models": [
             "upstream-400-detail",
+            "upstream-504",
             "upstream-503",
             "upstream-429",
             "upstream-429-ms",

@@ -297,6 +297,12 @@
 			"loadMore": "Mehr laden"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"source": "Ursprung des Timeouts",
+				"elapsed": "Verstrichene Zeit",
+				"configured": "Konfiguriertes Timeout",
+				"responseReceived": "Antwort vom Upstream erhalten"
+			},
 			"timings": "Zeiten",
 			"startTimestamp": "Startzeitstempel",
 			"endTimestamp": "Endzeitstempel",

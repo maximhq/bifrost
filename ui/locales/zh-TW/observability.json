@@ -295,6 +295,12 @@
 			"loadMore": "載入更多"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"source": "逾時來源",
+				"elapsed": "經過時間",
+				"configured": "設定的逾時時間",
+				"responseReceived": "已收到上游回應"
+			},
 			"timings": "時間線",
 			"startTimestamp": "開始時間戳",
 			"endTimestamp": "結束時間戳",

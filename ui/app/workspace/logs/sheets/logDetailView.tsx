@@ -3302,17 +3302,7 @@ export function LogDetailView({
 							</CollapsibleBox>
 						)}
 
-						{timeoutDetails.length > 0 && (
-							<dl className="text-sm">
-								{timeoutDetails.map(({ label, value }) => (
-									<div key={label} className="flex gap-2">
-										<dt className="font-medium">{label}</dt>
-										<dd>{value}</dd>
-									</div>
-								))}
-							</dl>
-						)}
-						{(displayErrorMessage || log.error_details?.error.error != null || log.status === "error") && (
+						{(displayErrorMessage || log.error_details?.error.error != null || log.status === "error" || timeoutDetails.length > 0) && (
 							<LogErrorCard
 								message={
 									displayErrorMessage ??
@@ -3332,7 +3322,18 @@ export function LogDetailView({
 											: JSON.stringify(log.error_details.error.error, null, 2)
 										: null
 								}
-							/>
+							>
+								{timeoutDetails.length > 0 && (
+									<dl className="mt-3 space-y-1 text-sm" data-testid="logdetails-timeout-diagnostics">
+										{timeoutDetails.map(({ label, value }) => (
+											<div key={label} className="flex flex-wrap gap-x-2">
+												<dt className="font-medium">{t(label)}</dt>
+												<dd>{typeof value === "boolean" ? t(value ? "yes" : "no", { ns: "common" }) : value}</dd>
+											</div>
+										))}
+									</dl>
+								)}
+							</LogErrorCard>
 						)}
 					</TabsContent>
 

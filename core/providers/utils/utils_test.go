@@ -5107,7 +5107,7 @@ func TestHandleProviderAPIError_ClassifiesUpstreamHTTP504(t *testing.T) {
 	resp := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(resp)
 	resp.SetStatusCode(fasthttp.StatusGatewayTimeout)
-	resp.SetBodyString(`{"error":{"message":"gateway timeout"}}`)
+	resp.SetBodyString(`{"message":"upstream generation exceeded the limit; try again"}`)
 
 	var errorResp map[string]any
 	bifrostErr := HandleProviderAPIError(resp, &errorResp)
@@ -5120,7 +5120,7 @@ func TestHandleProviderAPIError_ClassifiesUpstreamHTTP504(t *testing.T) {
 	if bifrostErr.ExtraFields.UpstreamResponseReceived == nil || !*bifrostErr.ExtraFields.UpstreamResponseReceived {
 		t.Fatal("expected upstream_response_received=true")
 	}
-	if bifrostErr.Error == nil || bifrostErr.Error.Message != "upstream returned HTTP 504 Gateway Timeout" {
-		t.Fatalf("expected canonical safe message, got %#v", bifrostErr.Error)
+	if bifrostErr.Error == nil || bifrostErr.Error.Message != "upstream generation exceeded the limit; try again" {
+		t.Fatalf("expected provider message, got %#v", bifrostErr.Error)
 	}
 }

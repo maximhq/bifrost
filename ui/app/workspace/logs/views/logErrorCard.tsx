@@ -1,4 +1,5 @@
 import { AlertCircle, ChevronDown } from "lucide-react";
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { CopyInlineButton } from "./logHeroStat";
@@ -15,12 +16,13 @@ interface LogErrorCardProps {
 	/** Extra detail behind a collapsed Details toggle, shown only when it adds to the message. */
 	details?: string | null;
 	testId?: string;
+	children?: ReactNode;
 }
 
 const messageClass = "mt-2 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-red-700 dark:text-red-400";
 
 /** The red error card shared by the LLM and MCP log sheets. */
-export function LogErrorCard({ message, json, messageAfter, copyText, details, testId }: LogErrorCardProps) {
+export function LogErrorCard({ message, json, messageAfter, copyText, details, testId, children }: LogErrorCardProps) {
 	const { t } = useTranslation("observability");
 	return (
 		<div className="rounded-sm border border-red-200 bg-red-50/70 p-5 dark:border-red-900 dark:bg-red-950/30" data-testid={testId}>
@@ -39,6 +41,7 @@ export function LogErrorCard({ message, json, messageAfter, copyText, details, t
 				</pre>
 			) : null}
 			{messageAfter ? <div className={messageClass}>{messageAfter}</div> : null}
+			{children}
 			{details ? (
 				<details
 					className="group mt-3 rounded-sm border border-red-200/70 bg-white/40 dark:border-red-900/70 dark:bg-red-950/40"

@@ -292,6 +292,12 @@
 			"loadMore": "더 불러오기"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"source": "시간 초과 원인",
+				"elapsed": "경과 시간",
+				"configured": "설정된 시간 제한",
+				"responseReceived": "업스트림 응답 수신"
+			},
 			"timings": "타이밍",
 			"startTimestamp": "타임스탬프 시작",
 			"endTimestamp": "타임스탬프 종료",

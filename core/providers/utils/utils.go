@@ -390,18 +390,6 @@ func SetErrorLatency(bifrostErr *schemas.BifrostError, latency time.Duration) *s
 	return bifrostErr
 }
 
-func configuredTimeoutSeconds(ctx context.Context, fallback time.Duration) int {
-	if ctx != nil {
-		if seconds, ok := ctx.Value(schemas.BifrostContextKeyConfiguredRequestTimeoutSeconds).(int); ok && seconds > 0 {
-			return seconds
-		}
-	}
-	if fallback > 0 {
-		return int(fallback / time.Second)
-	}
-	return 0
-}
-
 func setTimeoutMetadata(bifrostErr *schemas.BifrostError, source schemas.TimeoutSource, configuredSeconds int, elapsed time.Duration, responseReceived bool) *schemas.BifrostError {
 	if bifrostErr == nil {
 		return nil
@@ -433,39 +421,39 @@ func timeoutReachedConfiguredLimit(elapsed time.Duration, configuredSeconds int)
 // structured timeout metadata. Providers use this for streaming setup errors so
 // they follow the same attribution and retry semantics as unary requests.
 func ClassifyTransportError(ctx context.Context, clientTimeout time.Duration, err error, elapsed time.Duration) *schemas.BifrostError {
-	configuredSeconds := configuredTimeoutSeconds(ctx, clientTimeout)
-	var netErr net.Error
-	isNetTimeout := errors.As(err, &netErr) && netErr.Timeout()
+	configuredSeconds := int(clientTimeout / time.Second)
 	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		bifrostErr := NewBifrostTimeoutError(schemas.TimeoutSourceBifrostContextDeadline.SafeMessage(), err)
-		return setTimeoutMetadata(bifrostErr, schemas.TimeoutSourceBifrostContextDeadline, configuredSeconds, elapsed, false)
-	}
-	if timeoutReachedConfiguredLimit(elapsed, configuredSeconds) && (errors.Is(err, fasthttp.ErrTimeout) || (isNetTimeout && err != context.DeadlineExceeded)) {
-		bifrostErr := NewBifrostTimeoutError(schemas.TimeoutSourceBifrostHTTPClient.SafeMessage(), err)
-		return setTimeoutMetadata(bifrostErr, schemas.TimeoutSourceBifrostHTTPClient, configuredSeconds, elapsed, false)
+		return classifiedTimeout(schemas.TimeoutSourceBifrostContextDeadline, err, configuredSeconds, elapsed)
 	}
 
-	var source schemas.TimeoutSource
-	if errors.Is(err, fasthttp.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
-		source = schemas.TimeoutSourceUnknown
-	} else {
-		if isNetTimeout {
-			source = schemas.TimeoutSourceUpstreamConnection
-		} else {
-			var opErr *net.OpError
-			var dnsErr *net.DNSError
-			if errors.As(err, &opErr) || errors.As(err, &dnsErr) {
-				source = schemas.TimeoutSourceUpstreamDisconnect
-			}
+	fastHTTPTimeout := errors.Is(err, fasthttp.ErrTimeout)
+	deadline := errors.Is(err, context.DeadlineExceeded)
+	if (fastHTTPTimeout || deadline) && timeoutReachedConfiguredLimit(elapsed, configuredSeconds) {
+		_, httpClientError := errors.AsType[*url.Error](err)
+		if fastHTTPTimeout || httpClientError {
+			return classifiedTimeout(schemas.TimeoutSourceBifrostHTTPClient, err, configuredSeconds, elapsed)
 		}
 	}
-	if source == "" {
-		return SetErrorLatency(NewBifrostUpstreamConnectionError(schemas.ErrProviderDoRequest, err), elapsed)
+	if fastHTTPTimeout || deadline || errors.Is(err, http.ErrHandlerTimeout) {
+		return classifiedTimeout(schemas.TimeoutSourceUnknown, err, configuredSeconds, elapsed)
 	}
-	bifrostErr := NewBifrostUpstreamConnectionError(source.SafeMessage(), err)
-	if source != schemas.TimeoutSourceUpstreamDisconnect {
-		bifrostErr.Error.Type = schemas.Ptr(schemas.RequestTimedOut)
+
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		return classifiedTimeout(schemas.TimeoutSourceUpstreamConnection, err, configuredSeconds, elapsed)
 	}
+
+	_, networkOperation := errors.AsType[*net.OpError](err)
+	_, dnsFailure := errors.AsType[*net.DNSError](err)
+	if networkOperation || dnsFailure {
+		bifrostErr := NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, err)
+		return setTimeoutMetadata(bifrostErr, schemas.TimeoutSourceUpstreamDisconnect, configuredSeconds, elapsed, false)
+	}
+	return SetErrorLatency(NewBifrostUpstreamConnectionError(schemas.ErrProviderDoRequest, err), elapsed)
+}
+
+// Keep the existing 504 and retry semantics while recording the cause separately.
+func classifiedTimeout(source schemas.TimeoutSource, err error, configuredSeconds int, elapsed time.Duration) *schemas.BifrostError {
+	bifrostErr := NewBifrostTimeoutError(source.SafeMessage(), err)
 	return setTimeoutMetadata(bifrostErr, source, configuredSeconds, elapsed, false)
 }
 
@@ -504,8 +492,7 @@ func makeRequestWithDoFunc(ctx context.Context, clientTimeout time.Duration, do 
 		// The caller MUST invoke this (via defer) before releasing req/resp to avoid
 		// a data race with the still-running goroutine.
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			bifrostErr := NewBifrostTimeoutError(schemas.TimeoutSourceBifrostContextDeadline.SafeMessage(), ctx.Err())
-			setTimeoutMetadata(bifrostErr, schemas.TimeoutSourceBifrostContextDeadline, configuredTimeoutSeconds(ctx, clientTimeout), latency, false)
+			bifrostErr := classifiedTimeout(schemas.TimeoutSourceBifrostContextDeadline, ctx.Err(), int(clientTimeout/time.Second), latency)
 			return latency, bifrostErr, func() { <-errChan }
 		}
 		statusCode := 499
@@ -3025,23 +3012,14 @@ func rootErrorMessage(raw interface{}) string {
 func HandleProviderAPIError(resp *fasthttp.Response, errorResp any) *schemas.BifrostError {
 	bifrostErr := handleProviderAPIError(resp, errorResp)
 	ApplyRetryAfter(bifrostErr, &resp.Header)
+	markUpstreamHTTP504(bifrostErr)
 	return bifrostErr
 }
 
 // handleProviderAPIError builds the error from the response, leaving the retry hint to its
 // caller so every branch below picks it up.
-func handleProviderAPIError(resp *fasthttp.Response, errorResp any) (bifrostErr *schemas.BifrostError) {
+func handleProviderAPIError(resp *fasthttp.Response, errorResp any) *schemas.BifrostError {
 	statusCode := resp.StatusCode()
-	defer func() {
-		if statusCode != fasthttp.StatusGatewayTimeout || bifrostErr == nil {
-			return
-		}
-		bifrostErr.ExtraFields.TimeoutSource = schemas.TimeoutSourceUpstreamHTTP504
-		bifrostErr.ExtraFields.UpstreamResponseReceived = schemas.Ptr(true)
-		if bifrostErr.Error != nil {
-			bifrostErr.Error.Message = schemas.TimeoutSourceUpstreamHTTP504.SafeMessage()
-		}
-	}()
 
 	// Decode body
 	decodedBody, err := CheckAndDecodeBody(resp)
@@ -3155,6 +3133,16 @@ func handleProviderAPIError(resp *fasthttp.Response, errorResp any) (bifrostErr 
 	}
 }
 
+// markUpstreamHTTP504 keeps the provider's parsed error message and retry hint.
+func markUpstreamHTTP504(err *schemas.BifrostError) {
+	if err == nil || err.IsBifrostError || err.ExtraFields.TimeoutSource != "" ||
+		err.StatusCode == nil || *err.StatusCode != http.StatusGatewayTimeout {
+		return
+	}
+	err.ExtraFields.TimeoutSource = schemas.TimeoutSourceUpstreamHTTP504
+	err.ExtraFields.UpstreamResponseReceived = schemas.Ptr(true)
+}
+
 // EnrichError attaches the raw request and response to a BifrostError.
 // Returns the request and response from provider embedded in BifrostError.ExtraFields.
 func EnrichError(
@@ -3170,14 +3158,9 @@ func EnrichError(
 		return bifrostErr
 	}
 
-	if len(latency) > 0 && bifrostErr.ExtraFields.TimeoutSource == schemas.TimeoutSourceUnknown && bifrostErr.Error != nil && bifrostErr.Error.Error != nil {
-		bifrostErr = ClassifyTransportError(ctx, 0, bifrostErr.Error.Error, latency[0])
-	}
+	markUpstreamHTTP504(bifrostErr)
 	if len(latency) > 0 {
 		SetErrorLatency(bifrostErr, latency[0])
-	}
-	if bifrostErr.ExtraFields.TimeoutSource != "" {
-		bifrostErr.ExtraFields.ConfiguredTimeoutSeconds = configuredTimeoutSeconds(ctx, 0)
 	}
 
 	if ShouldCaptureRawRequestOnError(ctx, sendBackRawRequest) && len(requestBody) > 0 {
@@ -3636,7 +3619,6 @@ func NewBifrostOperationError(message string, err error) *schemas.BifrostError {
 func NewBifrostTimeoutError(message string, err error) *schemas.BifrostError {
 	statusCode := 504
 	errorType := schemas.RequestTimedOut
-	responseReceived := false
 	return &schemas.BifrostError{
 		IsBifrostError: true,
 		StatusCode:     &statusCode,
@@ -3644,10 +3626,6 @@ func NewBifrostTimeoutError(message string, err error) *schemas.BifrostError {
 			Message: message,
 			Type:    &errorType,
 			Error:   err,
-		},
-		ExtraFields: schemas.BifrostErrorExtraFields{
-			TimeoutSource:            schemas.TimeoutSourceUnknown,
-			UpstreamResponseReceived: &responseReceived,
 		},
 	}
 }
@@ -4938,11 +4916,6 @@ func SendStreamTruncatedError(
 	}
 
 	truncatedErr := NewBifrostUpstreamConnectionError(schemas.ErrProviderStreamTruncated, io.ErrUnexpectedEOF)
-	elapsed := time.Duration(0)
-	if startedAt, ok := ctx.Value(schemas.BifrostContextKeyStreamStartTime).(time.Time); ok {
-		elapsed = time.Since(startedAt)
-	}
-	setTimeoutMetadata(truncatedErr, schemas.TimeoutSourceUpstreamDisconnect, configuredTimeoutSeconds(ctx, 0), elapsed, true)
 
 	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		truncatedErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)

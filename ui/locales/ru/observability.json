@@ -309,6 +309,12 @@
 			"loadMore": "Загрузить ещё"
 		},
 		"detail": {
+			"timeoutDiagnostics": {
+				"source": "Источник тайм-аута",
+				"elapsed": "Прошло времени",
+				"configured": "Настроенный тайм-аут",
+				"responseReceived": "Ответ от поставщика получен"
+			},
 			"timings": "Тайминги",
 			"startTimestamp": "Время начала",
 			"endTimestamp": "Время окончания",

@@ -392358,6 +392358,131 @@
           ]
         }
       ]
+    },
+    {
+      "name": "451. Upstream timeout attribution (#6151)",
+      "description": "Local provider-error fixture only. Run provider-error-fixture.mjs and an isolated gateway on provider-error-fixture.config.json, then run the upstream timeout attribution feature with PROVIDER_ERROR_FIXTURE=1. Verifies provider HTTP 504 metadata and the existing error message and retry hint through native chat completions and Responses.",
+      "item": [
+        {
+          "name": "451.1 [EXPECT-504] openai upstream-504 timeout attribution on /v1/chat/completions",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-504\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('preserves the provider 504, retry hint and timeout attribution', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, text).to.equal(504);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.error.message, text).to.equal('Model generation exceeded the upstream deadline; try again');",
+                  "  var extra = body.extra_fields || {};",
+                  "  pm.expect(extra.timeout_source, text).to.equal('upstream_http_504');",
+                  "  pm.expect(extra.upstream_response_received, text).to.equal(true);",
+                  "  pm.expect(extra.configured_timeout_seconds, text).to.equal(10);",
+                  "  pm.expect(extra.retry_after_ms, text).to.equal(7000);",
+                  "  pm.expect(extra, text).not.to.have.property('raw_response');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "451.2 [EXPECT-504] openai upstream-504 timeout attribution on /v1/responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-504\",\n  \"input\": \"hi\",\n  \"max_output_tokens\": 16\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('preserves the provider 504, retry hint and timeout attribution', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, text).to.equal(504);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.error.message, text).to.equal('Model generation exceeded the upstream deadline; try again');",
+                  "  var extra = body.extra_fields || {};",
+                  "  pm.expect(extra.timeout_source, text).to.equal('upstream_http_504');",
+                  "  pm.expect(extra.upstream_response_received, text).to.equal(true);",
+                  "  pm.expect(extra.configured_timeout_seconds, text).to.equal(10);",
+                  "  pm.expect(extra.retry_after_ms, text).to.equal(7000);",
+                  "  pm.expect(extra, text).not.to.have.property('raw_response');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

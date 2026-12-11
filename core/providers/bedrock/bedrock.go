@@ -476,16 +476,7 @@ func newRequestError(ctx context.Context, timeout time.Duration, err error, late
 			},
 		}, latency)
 	}
-	var netErr net.Error
-	if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, http.ErrHandlerTimeout) || errors.Is(err, context.DeadlineExceeded) {
-		return providerUtils.ClassifyTransportError(ctx, timeout, err, latency)
-	}
-	var opErr *net.OpError
-	var dnsErr *net.DNSError
-	if errors.As(err, &opErr) || errors.As(err, &dnsErr) {
-		return providerUtils.SetErrorLatency(providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, err), latency)
-	}
-	return providerUtils.SetErrorLatency(providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderDoRequest, err), latency)
+	return providerUtils.ClassifyTransportError(ctx, timeout, err, latency)
 }
 
 // executeBedrockRequest sends an already-built (and authenticated) request via the

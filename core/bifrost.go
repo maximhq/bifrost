@@ -7370,7 +7370,6 @@ func executeRequestWithRetries[T any](
 ) (result T, bifrostError *schemas.BifrostError) {
 	var attempts int
 	isStreamRequest := IsStreamRequestType(requestType)
-	ctx.SetValue(schemas.BifrostContextKeyConfiguredRequestTimeoutSeconds, config.NetworkConfig.DefaultRequestTimeoutInSeconds)
 
 	// Emit the terminal routing-engine entry on every return path — including
 	// early returns from key-selection failures and tracer-missing — so the

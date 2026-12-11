@@ -2,7 +2,10 @@ package lib
 
 import (
 	"errors"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
@@ -144,24 +147,29 @@ func TestSanitizeBifrostTimeoutErrorKeepsMetadataAndHidesCause(t *testing.T) {
 	}
 }
 
-func TestSanitizeBifrostTimeoutErrorReplacesUpstreamMessage(t *testing.T) {
+func TestSanitizeUpstreamHTTP504KeepsProviderMessage(t *testing.T) {
+	const hint = "Model generation exceeded the limit; try again"
 	err := &schemas.BifrostError{
-		Error: &schemas.ErrorField{
-			Message: "gateway timeout contacting https://user:secret@proxy.internal?X-Amz-Signature=top-secret",
-		},
+		Error: &schemas.ErrorField{Message: hint, Error: errors.New("raw upstream detail")},
 		ExtraFields: schemas.BifrostErrorExtraFields{
-			TimeoutSource:            schemas.TimeoutSourceUpstreamHTTP504,
-			ConfiguredTimeoutSeconds: 600,
-			ElapsedMS:                27_000,
-			UpstreamResponseReceived: schemas.Ptr(true),
+			TimeoutSource: schemas.TimeoutSourceUpstreamHTTP504,
+			RawResponse:   "raw upstream payload",
 		},
 	}
 
 	sanitized := SanitizeBifrostErrorForClient(err)
-	if sanitized.Error.Message != "upstream returned HTTP 504 Gateway Timeout" {
-		t.Fatalf("expected canonical timeout message, got %q", sanitized.Error.Message)
+	if sanitized.Error.Message != hint || sanitized.Error.Error != nil || sanitized.ExtraFields.RawResponse != nil {
+		t.Fatalf("expected only the parsed provider message, got %#v", sanitized)
 	}
-	if err.Error.Message == sanitized.Error.Message {
+	if err.Error.Error == nil || err.ExtraFields.RawResponse == nil {
 		t.Fatal("sanitizer must not mutate the original error")
+	}
+}
+
+func TestSanitizeBifrostTimeoutErrorKeepsFirstTokenMessage(t *testing.T) {
+	err := providerUtils.NewFirstTokenTimeoutError(30 * time.Second)
+	sanitized := SanitizeBifrostErrorForClient(err)
+	if sanitized.Error.Message != err.Error.Message || !strings.Contains(sanitized.Error.Message, "30s") {
+		t.Fatalf("expected the first-token timeout message, got %q", sanitized.Error.Message)
 	}
 }

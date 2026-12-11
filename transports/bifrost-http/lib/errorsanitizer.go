@@ -62,9 +62,13 @@ func SanitizeBifrostErrorForClient(err *schemas.BifrostError) *schemas.BifrostEr
 	if err.Error != nil {
 		errorField := *err.Error
 		if err.ExtraFields.TimeoutSource != "" {
-			errorField.Message = err.ExtraFields.TimeoutSource.SafeMessage()
 			errorField.Error = nil
 			errorField.Param = nil
+			if err.ExtraFields.TimeoutSource == schemas.TimeoutSourceUpstreamHTTP504 &&
+				(errorField.Message == "" || strings.HasPrefix(errorField.Message, "provider API error: ") ||
+					shouldHideErrorDetails(err, &errorField)) {
+				errorField.Message = schemas.TimeoutSourceUpstreamHTTP504.SafeMessage()
+			}
 		} else if shouldHideErrorDetails(err, err.Error) {
 			errorField.Message = ClientSafeInternalErrorMessage
 			errorField.Error = nil
