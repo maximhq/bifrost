@@ -6746,7 +6746,7 @@ func testMark(kind uploadKind, id string) hasObjectMark {
 // TestHybridMarkWorkerDefaults pins the mark worker's limits.
 func TestHybridMarkWorkerDefaults(t *testing.T) {
 	opts := defaultMarkWorkerOptions()
-	assert.Equal(t, 15*time.Second, opts.interval, "at most one statement per table every 15s")
+	assert.Equal(t, 5*time.Second, opts.interval, "at most one statement per table every 5s")
 	assert.Equal(t, 50_000, opts.bufferCap, "pending plus in-flight marks")
 	assert.Equal(t, 256<<10, opts.maxBytes, "rendered SQL per statement")
 	assert.Equal(t, 10*time.Second, opts.backoffMin)
