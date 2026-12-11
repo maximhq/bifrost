@@ -170,6 +170,7 @@ func (provider *VoyageProvider) textEmbedding(ctx *schemas.BifrostContext, key s
 	if err != nil {
 		return nil, badRequest(err)
 	}
+	opts.followRawBody(ctx, jsonBody)
 	return doVoyage(provider, ctx, key, jsonBody, request.Model, embeddingsPath, schemas.EmbeddingRequest,
 		func(response *VoyageEmbeddingResponse) (*schemas.BifrostEmbeddingResponse, error) {
 			return response.ToBifrostEmbeddingResponse(request, opts)
@@ -191,6 +192,7 @@ func (provider *VoyageProvider) contextualizedEmbedding(ctx *schemas.BifrostCont
 	if err != nil {
 		return nil, badRequest(err)
 	}
+	opts.followRawBody(ctx, jsonBody)
 	inputType := inputTypeDocument
 	if opts.inputType != nil {
 		inputType = *opts.inputType
@@ -221,6 +223,7 @@ func (provider *VoyageProvider) multimodalEmbedding(ctx *schemas.BifrostContext,
 	if err != nil {
 		return nil, badRequest(err)
 	}
+	opts.followRawBody(ctx, jsonBody)
 	return doVoyage(provider, ctx, key, jsonBody, request.Model, multimodalEmbeddingsPath, schemas.EmbeddingRequest,
 		func(response *VoyageMultimodalResponse) (*schemas.BifrostEmbeddingResponse, error) {
 			return response.ToBifrostEmbeddingResponse(request, opts)
