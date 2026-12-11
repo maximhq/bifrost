@@ -1881,21 +1881,16 @@ export const networkOnlyFormSchema = z.object({
 
 // Performance form schema for the PerformanceFormFragment (concurrency/buffer only; raw request/response are in Debugging tab)
 export const performanceFormSchema = z.object({
-	concurrency_and_buffer_size: z
-		.object({
-			concurrency: z
-				.number({ error: () => i18n.t("validation.concurrencyMustBeANumber") })
-				.min(1, msg("validation.concurrencyMustBeGreaterThan0"))
-				.max(100000, msg("validation.concurrencyMustBeLessThan100000")),
-			buffer_size: z
-				.number({ error: () => i18n.t("validation.bufferSizeMustBeANumber") })
-				.min(1, msg("validation.bufferSizeMustBeGreaterThan0"))
-				.max(100000, msg("validation.bufferSizeMustBeLessThan100000")),
-		})
-		.refine((data) => data.concurrency <= data.buffer_size, {
-			error: () => i18n.t("validation.concurrencyMustBeLessThanOrEqualToBufferSize"),
-			path: ["concurrency"],
-		}),
+	concurrency_and_buffer_size: z.object({
+		concurrency: z
+			.number({ error: () => i18n.t("validation.concurrencyMustBeANumber") })
+			.min(1, msg("validation.concurrencyMustBeGreaterThan0"))
+			.max(100000, msg("validation.concurrencyMustBeLessThan100000")),
+		buffer_size: z
+			.number({ error: () => i18n.t("validation.bufferSizeMustBeANumber") })
+			.min(1, msg("validation.bufferSizeMustBeGreaterThan0"))
+			.max(100000, msg("validation.bufferSizeMustBeLessThan100000")),
+	}),
 });
 
 // Debugging tab (raw request/response toggles)
