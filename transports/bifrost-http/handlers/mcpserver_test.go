@@ -490,6 +490,14 @@ func TestMCPGateway_TransportRules(t *testing.T) {
 			wantInBody: "-32020",
 		},
 		{
+			name:       "modern request that names its version only in the body is served",
+			method:     http.MethodPost,
+			headers:    map[string]string{"Content-Type": "application/json", "Mcp-Method": "tools/list"},
+			body:       modernList,
+			wantStatus: http.StatusOK,
+			wantInBody: "gw-echo",
+		},
+		{
 			name:       "unsupported protocol version",
 			method:     http.MethodPost,
 			headers:    map[string]string{"Content-Type": "application/json", "MCP-Protocol-Version": "2099-01-01", "Mcp-Method": "tools/list"},
@@ -565,6 +573,10 @@ func TestMCPGateway_ServerMaxProtocolVersion(t *testing.T) {
 	assert.Equal(t, int64(-32022), gjson.Get(body, "error.code").Int(), body)
 	assert.Equal(t, int64(1), gjson.Get(body, "id").Int(), "the refusal answers the request's id: %s", body)
 	assert.Equal(t, `["2025-06-18","2025-03-26","2024-11-05"]`, gjson.Get(body, "error.data.supported").Raw, "the client falls back from this list: %s", body)
+	// The cap also holds when the version is named only in the body.
+	status, body = post(t, modernList, map[string]string{"Mcp-Method": "tools/list"})
+	assert.Equal(t, http.StatusBadRequest, status, body)
+	assert.Equal(t, int64(-32022), gjson.Get(body, "error.code").Int(), body)
 	assert.Equal(t, mcp.ProtocolVersion20250618, negotiated(t, mcp.ProtocolVersion20251125))
 	assert.Equal(t, mcp.ProtocolVersion20250326, negotiated(t, mcp.ProtocolVersion20250326))
 
@@ -1483,6 +1495,8 @@ func BenchmarkMCPGateway(b *testing.B) {
 		{"discover/2026-07-28", modern("server/discover", ""), `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{` + modernMeta + `}}`},
 		{"tools-list/2026-07-28", modern("tools/list", ""), `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{` + modernMeta + `}}`},
 		{"tools-call/2026-07-28", modern("tools/call", "gw-echo"), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gw-echo","arguments":{"text":"hi"},` + modernMeta + `}}`},
+		{"tools-list-no-version-header/2025-11-25", map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`},
+		{"tools-list-body-version/2026-07-28", map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Mcp-Method": "tools/list"}, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{` + modernMeta + `}}`},
 		{"prompts-get/2025-11-25", legacy, `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"gw-review","arguments":{"diff":"+1"}}}`},
 		{"resources-read/2025-11-25", legacy, `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"gw://notes/7"}}`},
 	}
@@ -1528,9 +1542,14 @@ func benchmarkGatewayRequest(b *testing.B, h *MCPServerHandler, name, slug strin
 			ctx.Request.Header.Set(k, v)
 		}
 		ctx.Request.SetBodyString(body)
+		// The handler fills a missing version header in; drop it so every iteration starts without one.
+		_, sendsVersion := headers["MCP-Protocol-Version"]
 		b.ReportAllocs()
 		for b.Loop() {
 			ctx.Response.Reset()
+			if !sendsVersion {
+				ctx.Request.Header.Del(mcp.HeaderProtocolVersion)
+			}
 			h.handleMCPServer(&ctx)
 			if ctx.Response.StatusCode() != fasthttp.StatusOK {
 				b.Fatalf("status %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
