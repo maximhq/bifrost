@@ -4052,6 +4052,153 @@ func TestToAnthropicResponsesRequest_EmptyTextMessagesDoNotShapeTurns(t *testing
 	})
 }
 
+// codexAgentMessage is a Codex multi-agent v2 agent_message: roleless, from author to recipient.
+func codexAgentMessage(author, recipient, text string) schemas.ResponsesMessage {
+	return schemas.ResponsesMessage{
+		Type:      new(schemas.ResponsesMessageTypeAgentMessage),
+		Author:    json.RawMessage(`"` + author + `"`),
+		Recipient: json.RawMessage(`"` + recipient + `"`),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: new(text)},
+		}},
+	}
+}
+
+// codexAgentMessageInputs are a subagent's first request, carrying its task, and the parent's
+// request after the subagent replied.
+func codexAgentMessageInputs() map[string][]schemas.ResponsesMessage {
+	task := "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nRead clue-a.txt"
+	reply := "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/worker\nPayload:\n17"
+	return map[string][]schemas.ResponsesMessage{
+		task: {
+			{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("<environment_context>cwd</environment_context>")}},
+			codexAgentMessage("/root", "/root/worker", task),
+		},
+		reply: {
+			{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("Spawn a worker")}},
+			{Type: new(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: new("call_1"), Name: new("wait_agent"), Arguments: new(`{}`),
+			}},
+			{Type: new(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: new("call_1"), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: new("done")},
+			}},
+			codexAgentMessage("/root/worker", "/root", reply),
+		},
+	}
+}
+
+// Claude has no agent_message item, so a subagent's task and its reply to the parent reach it
+// as user turns, as on Gemini (#10258), on every host of the Anthropic converter.
+func TestToAnthropicResponsesRequest_AgentMessageBecomesUserTurn(t *testing.T) {
+	for want, input := range codexAgentMessageInputs() {
+		for _, host := range []struct {
+			provider schemas.ModelProvider
+			model    string
+		}{
+			{schemas.Anthropic, "claude-haiku-4-5"},
+			{schemas.Vertex, "claude-sonnet-4-6"},
+			{schemas.Azure, "claude-sonnet-5-5"},
+			{schemas.BedrockMantle, "anthropic.claude-opus-5"},
+		} {
+			t.Run(string(host.provider)+"/"+strings.SplitN(want, "\n", 2)[0], func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				req, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: host.provider, Model: host.model, Input: input})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				last := req.Messages[len(req.Messages)-1]
+				wire, _ := sonic.Marshal(req.Messages)
+				if last.Role != AnthropicMessageRoleUser {
+					t.Fatalf("last turn role = %q, want user: %s", last.Role, wire)
+				}
+				texts := []string{}
+				if last.Content.ContentStr != nil {
+					texts = append(texts, *last.Content.ContentStr)
+				}
+				for _, block := range last.Content.ContentBlocks {
+					if block.Text != nil {
+						texts = append(texts, *block.Text)
+					}
+				}
+				if !slices.Contains(texts, want) {
+					t.Fatalf("the agent_message text never reached Claude: %s", wire)
+				}
+			})
+		}
+	}
+}
+
+// An agent_message between parallel tool outputs must not split them: Anthropic wants every
+// tool_result of a tool_use turn in the next user message, ahead of any text.
+func TestToAnthropicResponsesRequest_AgentMessageWaitsBehindParallelToolResults(t *testing.T) {
+	call := func(id string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID: new(id), Name: new("wait_agent"), Arguments: new(`{}`),
+		}}
+	}
+	output := func(id string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID: new(id), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: new("done")},
+		}}
+	}
+	reply := "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/worker\nPayload:\n7391"
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: "claude-haiku-4-5", Input: []schemas.ResponsesMessage{
+		{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("Wait for both workers")}},
+		call("call_a"), call("call_b"), output("call_a"),
+		codexAgentMessage("/root/worker", "/root", reply),
+		output("call_b"),
+	}})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	wire, _ := sonic.Marshal(req.Messages)
+	if len(req.Messages) != 4 {
+		t.Fatalf("want user, tool_use turn, both results, agent text; got %d messages: %s", len(req.Messages), wire)
+	}
+	var results []string
+	for _, block := range req.Messages[2].Content.ContentBlocks {
+		if block.Type == AnthropicContentBlockTypeToolResult && block.ToolUseID != nil {
+			results = append(results, *block.ToolUseID)
+		}
+	}
+	if !slices.Equal(results, []string{"call_a", "call_b"}) {
+		t.Fatalf("both results must follow the tool_use turn together, got %v: %s", results, wire)
+	}
+	last := req.Messages[3]
+	if last.Role != AnthropicMessageRoleUser || len(last.Content.ContentBlocks) != 1 || last.Content.ContentBlocks[0].Text == nil || *last.Content.ContentBlocks[0].Text != reply {
+		t.Fatalf("the agent text must come after the results: %s", wire)
+	}
+}
+
+// BenchmarkToAnthropicResponsesRequest_AgentMessage measures a Codex parent turn that ends in a
+// subagent's reply, against the same turn without it.
+func BenchmarkToAnthropicResponsesRequest_AgentMessage(b *testing.B) {
+	for want, input := range codexAgentMessageInputs() {
+		if !strings.HasPrefix(want, "Message Type: FINAL_ANSWER") {
+			continue
+		}
+		for _, c := range []struct {
+			name  string
+			input []schemas.ResponsesMessage
+		}{
+			{"without_agent_message", input[:len(input)-1]},
+			{"with_agent_message", input},
+		} {
+			b.Run(c.name, func(b *testing.B) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				req := &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: "claude-haiku-4-5", Input: c.input}
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := ToAnthropicResponsesRequest(ctx, req); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkToAnthropicResponsesRequest_TextMessages(b *testing.B) {
 	user := schemas.ResponsesInputMessageRoleUser
 	assistant := schemas.ResponsesInputMessageRoleAssistant
@@ -4722,6 +4869,77 @@ func TestToAnthropicResponsesRequest_ForceFixedBudgetThinkingOverride(t *testing
 	}
 }
 
+func TestAnthropicResponsesItemIDsFitOpenAIReplay(t *testing.T) {
+	messageID := "msg_" + strings.Repeat("a", 57)
+	seen := map[string]bool{}
+	for _, kind := range []string{"item", "reasoning"} {
+		for _, index := range []int{0, 1, 100} {
+			id := anthropicResponsesItemID(&messageID, kind, index)
+			if len(id) > 64 || seen[id] || id != anthropicResponsesItemID(&messageID, kind, index) {
+				t.Fatalf("expected a bounded, stable, distinct %s ID, got %q", kind, id)
+			}
+			seen[id] = true
+		}
+	}
+	short := "msg_01"
+	if got := anthropicResponsesItemID(&short, "item", 0); got != "msg_msg_01_item_0" {
+		t.Fatalf("short ID changed: %q", got)
+	}
+}
+
+func BenchmarkAnthropicResponsesItemID(b *testing.B) {
+	for _, id := range []string{"msg_01", "msg_" + strings.Repeat("a", 57)} {
+		b.Run(fmt.Sprintf("length_%d", len(id)), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				anthropicResponsesItemID(&id, "item", 0)
+			}
+		})
+	}
+}
+
+func TestAnthropicLongMessageIDStaysStableAcrossStreamEvents(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	state := AcquireAnthropicResponsesStreamState()
+	defer ReleaseAnthropicResponsesStreamState(state)
+	messageID := "msg_" + strings.Repeat("a", 57)
+	frames := []string{
+		`{"type":"message_start","message":{"id":"` + messageID + `","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":20,"output_tokens":1}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`,
+		`{"type":"message_stop"}`,
+	}
+	want := anthropicResponsesItemID(&messageID, "item", 0)
+	var added, delta, done bool
+	sequence := 0
+	for _, frame := range frames {
+		var chunk AnthropicStreamEvent
+		if err := sonic.Unmarshal([]byte(frame), &chunk); err != nil {
+			t.Fatal(err)
+		}
+		events, err, _ := chunk.ToBifrostResponsesStream(ctx, sequence, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sequence += len(events)
+		for _, event := range events {
+			switch event.Type {
+			case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+				added = event.Item != nil && event.Item.ID != nil && *event.Item.ID == want
+			case schemas.ResponsesStreamResponseTypeOutputTextDelta:
+				delta = event.ItemID != nil && *event.ItemID == want
+			case schemas.ResponsesStreamResponseTypeOutputItemDone:
+				done = event.Item != nil && event.Item.ID != nil && *event.Item.ID == want
+			}
+		}
+	}
+	if !added || !delta || !done {
+		t.Fatalf("expected the same bounded ID in added, delta, and done events, got %t, %t, %t", added, delta, done)
+	}
+}
+
 // TestUserMessageBetweenParallelToolResultsFollowsTheResults checks a Responses input where a user message
 // sits between the outputs of one assistant turn's parallel tool calls (a client that attaches a file read by
 // the first call). Anthropic requires every tool_use of a turn to be answered in the very next user message,
@@ -4912,5 +5130,46 @@ func BenchmarkToAnthropicResponsesRequest_ToolResultLookahead(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// TestToAnthropicResponsesRequest_PreservesExplicitEmptyRequired checks that an
+// explicit required: [] reaches Anthropic on the /v1/responses route.
+func TestToAnthropicResponsesRequest_PreservesExplicitEmptyRequired(t *testing.T) {
+	var params schemas.ToolFunctionParameters
+	if err := schemas.Unmarshal([]byte(`{"type":"object","properties":{},"required":[],"additionalProperties":false}`), &params); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	result, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Anthropic,
+		Model:    "claude-sonnet-4-20250514",
+		Input: []schemas.ResponsesMessage{{
+			Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Take a screenshot.")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{
+				Type:                  schemas.ResponsesToolTypeFunction,
+				Name:                  schemas.Ptr("take_screenshot"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &params, Strict: schemas.Ptr(true)},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Tools) != 1 {
+		t.Fatalf("tools = %d, want 1", len(result.Tools))
+	}
+	out, err := schemas.MarshalSorted(result.Tools[0].InputSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"required":[]`) {
+		t.Fatalf("input_schema lost required: []: %s", out)
 	}
 }

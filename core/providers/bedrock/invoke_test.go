@@ -4034,3 +4034,522 @@ func BenchmarkToBedrockInvokeAnthropicResponse_StopReason(b *testing.B) {
 		_ = toBedrockInvokeAnthropicResponse(resp, "claude-sonnet-4-6")
 	}
 }
+
+// invokeSafeguardsBody is the request shape Claude Code sends in Bedrock mode
+// (CLAUDE_CODE_USE_BEDROCK=1) to /bedrock/model/{id}/invoke[-with-response-stream].
+const invokeSafeguardsBody = `{"anthropic_version":"bedrock-2023-05-31","max_tokens":256,` +
+	`"anthropic_beta":["dangerous-tool-use-2026-09-03"],` +
+	`"safeguards":[{"type":"dangerous_tool_use","classifier_context":{}}],` +
+	`"messages":[{"role":"user","content":"Say hi."}]}`
+
+const invokeSafeguardResults = `[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"toolu_bdrk_01":{"type":"evaluated","outcome":"not_flagged"}}}}]`
+
+// A top-level safeguards array on the invoke body survives the ingress and reaches
+// the InvokeModel body for a model that supports it.
+func TestInvokeIngress_SafeguardsReachInvokeModelBody(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	var invokeReq BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(invokeSafeguardsBody), &invokeReq))
+	invokeReq.ModelID = "global.anthropic.claude-sonnet-5-5"
+
+	bifrostReq, err := invokeReq.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	bifrostReq.Provider = schemas.Bedrock
+
+	require.NotNil(t, bifrostReq.Params)
+	require.Contains(t, bifrostReq.Params.ExtraParams, "safeguards", "safeguards must survive the invoke ingress")
+	require.True(t, responsesUsesAnthropicInvokePath(ctx, bifrostReq), "a supported safeguards request must use InvokeModel")
+
+	provider := &BedrockProvider{}
+	body, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, bifrostReq, provider.invokeBuildConfig(bifrostReq.Model, false, true, nil))
+	require.Nil(t, bifrostErr)
+	assert.JSONEq(t, `[{"type":"dangerous_tool_use","classifier_context":{}}]`, gjson.GetBytes(body, "safeguards").Raw, "body=%s", body)
+}
+
+// Non-streaming /invoke: Bedrock reports top-level safeguard_results, which the
+// provider stores on BifrostResponsesResponse.SafeguardResults.
+func TestToBedrockInvokeAnthropicResponse_CarriesSafeguardResults(t *testing.T) {
+	model := "global.anthropic.claude-sonnet-5-5"
+	resp := &schemas.BifrostResponsesResponse{
+		Model:            model,
+		SafeguardResults: json.RawMessage(invokeSafeguardResults),
+	}
+
+	out, err := ToBedrockInvokeMessagesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), resp)
+	require.NoError(t, err)
+	body, err := sonic.Marshal(out)
+	require.NoError(t, err)
+	got := gjson.GetBytes(body, "safeguard_results")
+	require.True(t, got.Exists(), "safeguard_results missing from /invoke response: %s", body)
+	assert.JSONEq(t, invokeSafeguardResults, got.Raw)
+}
+
+// Streaming: verdicts nested in message_start.message must be re-emitted there.
+func TestToAnthropicInvokeStreamBytes_MessageStartCarriesSafeguardResults(t *testing.T) {
+	resp := &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeCreated,
+		Response: &schemas.BifrostResponsesResponse{
+			ID:               schemas.Ptr("msg_bdrk_sg_start"),
+			SafeguardResults: json.RawMessage(invokeSafeguardResults),
+		},
+	}
+
+	frames, err := toAnthropicInvokeStreamBytes(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), resp)
+	require.NoError(t, err)
+	require.Len(t, frames, 1)
+	got := gjson.GetBytes(frames[0], "message.safeguard_results")
+	require.True(t, got.Exists(), "message_start.message.safeguard_results missing: %s", frames[0])
+	assert.JSONEq(t, invokeSafeguardResults, got.Raw)
+}
+
+// Streaming: Bedrock puts the final verdicts on message_delta.delta, the same
+// slot the /anthropic egress restores them to.
+func TestToAnthropicInvokeStreamBytes_MessageDeltaCarriesSafeguardResults(t *testing.T) {
+	resp := &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeCompleted,
+		Response: &schemas.BifrostResponsesResponse{
+			SafeguardResults: json.RawMessage(invokeSafeguardResults),
+		},
+	}
+
+	frames, err := toAnthropicInvokeStreamBytes(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), resp)
+	require.NoError(t, err)
+	require.Len(t, frames, 2, "expected message_delta + message_stop")
+	got := gjson.GetBytes(frames[0], "delta.safeguard_results")
+	require.True(t, got.Exists(), "message_delta.delta.safeguard_results missing: %s", frames[0])
+	assert.JSONEq(t, invokeSafeguardResults, got.Raw)
+}
+
+// Streaming: an intermediate safeguards_update event is forwarded as itself
+// rather than swallowed by the default branch.
+func TestToAnthropicInvokeStreamBytes_SafeguardsUpdateForwarded(t *testing.T) {
+	resp := &schemas.BifrostResponsesStreamResponse{
+		Type:             schemas.ResponsesStreamResponseTypeSafeguardsUpdate,
+		SafeguardResults: json.RawMessage(invokeSafeguardResults),
+	}
+
+	frames, err := toAnthropicInvokeStreamBytes(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), resp)
+	require.NoError(t, err)
+	require.Len(t, frames, 1, "safeguards_update must be emitted, not dropped")
+	assert.Equal(t, "safeguards_update", gjson.GetBytes(frames[0], "type").String(), "frame=%s", frames[0])
+	assert.JSONEq(t, invokeSafeguardResults, gjson.GetBytes(frames[0], "safeguard_results").Raw)
+}
+
+// A model outside the auto-mode set stays on Converse, which has no safeguards
+// slot. The field must not reach the Converse body through passthrough extra
+// params (Bedrock would 400), and the caller's map must keep it so a fallback to
+// a supporting provider still sends it.
+func TestInvokeIngress_UnsupportedModelDropsSafeguardsOnConverse(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	var invokeReq BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(invokeSafeguardsBody), &invokeReq))
+	invokeReq.ModelID = "global.anthropic.claude-haiku-4-5-20251001-v1:0"
+
+	bifrostReq, err := invokeReq.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	bifrostReq.Provider = schemas.Bedrock
+	require.Contains(t, bifrostReq.Params.ExtraParams, "safeguards")
+	require.False(t, responsesUsesAnthropicInvokePath(ctx, bifrostReq), "haiku is outside the auto-mode set and stays on Converse")
+
+	converseReq, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+	require.NoError(t, err)
+	assert.NotContains(t, converseReq.ExtraParams, "safeguards", "safeguards must not leak into the Converse body")
+	assert.Contains(t, bifrostReq.Params.ExtraParams, "safeguards", "the caller's params must keep safeguards for fallbacks")
+}
+
+// The chat Converse builder drops safeguards the same way: a chat request for a model
+// gated off InvokeModel must not send the field to Converse through passthrough extra
+// params, and the caller's map keeps it for a fallback.
+func TestChatConverse_UnsupportedModelDropsSafeguards(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	text := "Say hi."
+	req := &schemas.BifrostChatRequest{
+		Provider: schemas.Bedrock,
+		Model:    "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: &text},
+		}},
+		Params: &schemas.ChatParameters{ExtraParams: map[string]interface{}{
+			"safeguards":    json.RawMessage(`[{"type":"dangerous_tool_use","classifier_context":{}}]`),
+			"cache_control": map[string]interface{}{"type": "ephemeral"},
+		}},
+	}
+	require.False(t, chatUsesAnthropicInvokePath(ctx, req), "haiku is outside the auto-mode set and stays on Converse")
+
+	converseReq, err := ToBedrockChatCompletionRequest(ctx, req)
+	require.NoError(t, err)
+	assert.NotContains(t, converseReq.ExtraParams, "safeguards", "safeguards must not leak into the chat Converse body")
+	assert.NotContains(t, converseReq.ExtraParams, "cache_control")
+	assert.Contains(t, req.Params.ExtraParams, "safeguards", "the caller's params must keep safeguards for fallbacks")
+	assert.Contains(t, req.Params.ExtraParams, "cache_control", "the caller's params must keep cache_control for fallbacks")
+}
+
+// A JSON null safeguards is absent: it neither rides the ingress nor moves a request
+// onto InvokeModel.
+func TestInvokeIngress_NullSafeguardsIsAbsent(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	var invokeReq BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(`{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"safeguards":null,"messages":[{"role":"user","content":"hi"}]}`), &invokeReq))
+	invokeReq.ModelID = "global.anthropic.claude-sonnet-5-5"
+
+	bifrostReq, err := invokeReq.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	bifrostReq.Provider = schemas.Bedrock
+	if bifrostReq.Params != nil {
+		assert.NotContains(t, bifrostReq.Params.ExtraParams, "safeguards")
+	}
+	assert.False(t, responsesUsesAnthropicInvokePath(ctx, bifrostReq), "a null safeguards must not route to InvokeModel")
+	assert.False(t, extraParamsHasSafeguards(map[string]interface{}{"safeguards": json.RawMessage("null")}))
+	assert.False(t, extraParamsHasSafeguards(map[string]interface{}{"safeguards": []byte(" null ")}))
+}
+
+func invokeDocumentConverseBody(t *testing.T, body string) []byte {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	var req BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+	req.ModelID = "us.anthropic.claude-sonnet-5-5"
+	bifrostReq, err := req.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	converseReq, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+	require.NoError(t, err)
+	out, err := sonic.Marshal(converseReq)
+	require.NoError(t, err)
+	return out
+}
+
+const (
+	invokeDocTextBlock   = `{"type":"document","title":"Notes","source":{"type":"text","media_type":"text/plain","data":"The secret word is PINEAPPLE."}}`
+	invokeDocPDFBlock    = `{"type":"document","title":"Report","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQK"}}`
+	invokeDocQuestionTxt = `{"type":"text","text":"What is the secret word?"}`
+)
+
+func TestInvokeRequest_DocumentBlockReachesConverse(t *testing.T) {
+	t.Run("text source is forwarded as txt bytes", func(t *testing.T) {
+		out := invokeDocumentConverseBody(t, `{"messages":[{"role":"user","content":[`+invokeDocQuestionTxt+`,`+invokeDocTextBlock+`]}]}`)
+		doc := gjson.GetBytes(out, "messages.0.content.1.document")
+		require.True(t, doc.Exists(), "document dropped on the invoke ingress: %s", out)
+		assert.Equal(t, "txt", doc.Get("format").String())
+		assert.Equal(t, "Notes", doc.Get("name").String())
+		decoded, err := base64.StdEncoding.DecodeString(doc.Get("source.bytes").String())
+		require.NoError(t, err)
+		assert.Equal(t, "The secret word is PINEAPPLE.", string(decoded))
+	})
+
+	t.Run("base64 pdf source is forwarded untouched", func(t *testing.T) {
+		out := invokeDocumentConverseBody(t, `{"messages":[{"role":"user","content":[`+invokeDocQuestionTxt+`,`+invokeDocPDFBlock+`]}]}`)
+		doc := gjson.GetBytes(out, "messages.0.content.1.document")
+		require.True(t, doc.Exists(), "document dropped on the invoke ingress: %s", out)
+		assert.Equal(t, "pdf", doc.Get("format").String())
+		assert.Equal(t, "Report", doc.Get("name").String())
+		assert.Equal(t, "JVBERi0xLjQK", doc.Get("source.bytes").String())
+	})
+
+	t.Run("untitled documents get distinct names", func(t *testing.T) {
+		untitled := `{"type":"document","source":{"type":"text","media_type":"text/plain","data":"a"}}`
+		out := invokeDocumentConverseBody(t, `{"messages":[{"role":"user","content":[`+untitled+`,`+untitled+`]}]}`)
+		names := gjson.GetBytes(out, "messages.0.content.#.document.name").Array()
+		require.Len(t, names, 2, "body=%s", out)
+		assert.NotEmpty(t, names[0].String())
+		assert.NotEqual(t, names[0].String(), names[1].String(), "Converse rejects duplicate document names: %s", out)
+	})
+
+	t.Run("cache_control becomes a cache point after the document", func(t *testing.T) {
+		cached := `{"type":"document","title":"Notes","cache_control":{"type":"ephemeral"},"source":{"type":"text","media_type":"text/plain","data":"x"}}`
+		out := invokeDocumentConverseBody(t, `{"messages":[{"role":"user","content":[`+cached+`]}]}`)
+		// Converse needs text beside a document, so a placeholder text block may precede it.
+		content := gjson.GetBytes(out, "messages.0.content").Array()
+		require.GreaterOrEqual(t, len(content), 2, "body=%s", out)
+		assert.True(t, content[len(content)-2].Get("document").Exists(), "body=%s", out)
+		assert.True(t, content[len(content)-1].Get("cachePoint").Exists(), "body=%s", out)
+	})
+
+	t.Run("document nested in tool_result survives", func(t *testing.T) {
+		out := invokeDocumentConverseBody(t, `{"messages":[`+
+			`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"read","input":{}}]},`+
+			`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":[{"type":"text","text":"ok"},`+invokeDocTextBlock+`]}]}]}`)
+		content := gjson.GetBytes(out, "messages.1.content.0.toolResult.content")
+		require.Len(t, content.Array(), 2, "tool result flattened to text: %s", out)
+		assert.Equal(t, "ok", content.Get("0.text").String())
+		assert.Equal(t, "txt", content.Get("1.document.format").String())
+		assert.Equal(t, "Notes", content.Get("1.document.name").String())
+	})
+}
+
+func TestInvokeRequest_UnsupportedOrMalformedDocumentIsRejected(t *testing.T) {
+	cases := map[string]struct {
+		block   string
+		message string
+	}{
+		"url without url":         {`{"type":"document","source":{"type":"url"}}`, "requires source.url"},
+		"url with ftp scheme":     {`{"type":"document","source":{"type":"url","url":"ftp://example.com/a.pdf"}}`, `unsupported document url scheme "ftp"`},
+		"url with file scheme":    {`{"type":"document","source":{"type":"url","url":"file:///etc/passwd"}}`, `unsupported document url scheme "file"`},
+		"url without host":        {`{"type":"document","source":{"type":"url","url":"https:///report.pdf"}}`, "document url has no host"},
+		"url with s3 scheme":      {`{"type":"document","source":{"type":"url","url":"s3://bucket/key.pdf"}}`, `unsupported document url scheme "s3"`},
+		"url without scheme":      {`{"type":"document","source":{"type":"url","url":"example.com/a.pdf"}}`, `unsupported document url scheme ""`},
+		"content source":          {`{"type":"document","source":{"type":"content","content":[{"type":"text","text":"x"}]}}`, `unsupported document source type "content"`},
+		"file source":             {`{"type":"document","source":{"type":"file","file_id":"file_1"}}`, `unsupported document source type "file"`},
+		"missing source":          {`{"type":"document"}`, `unsupported document source type ""`},
+		"base64 without data":     {`{"type":"document","source":{"type":"base64","media_type":"application/pdf"}}`, "requires source.data"},
+		"base64 unknown type":     {`{"type":"document","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}`, "unsupported document media_type"},
+		"base64 without type":     {`{"type":"document","source":{"type":"base64","data":"AAAA"}}`, "unsupported document media_type"},
+		"text without data":       {`{"type":"document","source":{"type":"text","media_type":"text/plain"}}`, "requires source.data"},
+		"nested in tool_result":   {`{"type":"tool_result","tool_use_id":"t1","content":[{"type":"document","source":{"type":"file","file_id":"file_1"}}]}`, `unsupported document source type "file"`},
+		"tool_result bad content": {`{"type":"tool_result","tool_use_id":"t1","content":123}`, "invalid message content"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var req BedrockInvokeRequest
+			err := sonic.Unmarshal([]byte(`{"messages":[{"role":"user","content":[`+invokeDocQuestionTxt+`,`+tc.block+`]}]}`), &req)
+			require.Error(t, err, "a block that cannot be forwarded must fail the request, not be dropped: %+v", req.Messages)
+			assert.Contains(t, err.Error(), tc.message)
+		})
+	}
+}
+
+func TestInvokeRequest_StringContentMessageStillDecodesBesideBlocks(t *testing.T) {
+	var req BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(`{"messages":[`+
+		`{"role":"user","content":"plain string"},`+
+		`{"role":"user","content":[`+invokeDocQuestionTxt+`,`+invokeDocTextBlock+`]}]}`), &req))
+	require.Len(t, req.Messages, 2)
+	require.Len(t, req.Messages[0].Content, 1)
+	assert.Equal(t, "plain string", *req.Messages[0].Content[0].Text)
+	require.Len(t, req.Messages[1].Content, 2)
+	assert.NotNil(t, req.Messages[1].Content[1].Document)
+}
+
+func TestToBifrostResponsesRequest_ToolResultKeepsDocumentAndJSON(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	var req BedrockConverseRequest
+	require.NoError(t, sonic.Unmarshal([]byte(`{"modelId":"us.anthropic.claude-sonnet-5-5","messages":[`+
+		`{"role":"assistant","content":[{"toolUse":{"toolUseId":"toolu_01","name":"read","input":{}}}]},`+
+		`{"role":"user","content":[{"toolResult":{"toolUseId":"toolu_01","content":[`+
+		`{"json":{"rows":2}},{"document":{"format":"txt","name":"Notes","source":{"bytes":"UElORUFQUExF"}}}]}}]}]}`), &req))
+	bifrostReq, err := req.ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	out := toolReferenceFunctionCallOutput(t, bifrostReq)
+	require.Len(t, out.ResponsesFunctionToolCallOutputBlocks, 2, "got %+v", out)
+	jsonBlock, fileBlock := out.ResponsesFunctionToolCallOutputBlocks[0], out.ResponsesFunctionToolCallOutputBlocks[1]
+	require.NotNil(t, jsonBlock.Text)
+	assert.JSONEq(t, `{"rows":2}`, *jsonBlock.Text)
+	assert.Equal(t, schemas.ResponsesInputMessageContentBlockTypeFile, fileBlock.Type)
+	require.NotNil(t, fileBlock.ResponsesInputMessageContentBlockFile)
+	assert.Equal(t, "Notes", *fileBlock.ResponsesInputMessageContentBlockFile.Filename)
+}
+
+// A Converse tool_result holding a document beside a searchResult must keep the envelope, the
+// only form that carries the searchResult; building output blocks for the document drops it.
+func TestToBifrostResponsesRequest_ToolResultKeepsDocumentAndSearchResult(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	var req BedrockConverseRequest
+	require.NoError(t, sonic.Unmarshal([]byte(`{"modelId":"us.anthropic.claude-sonnet-5-5","messages":[`+
+		`{"role":"user","content":[{"text":"Search."}]},`+
+		`{"role":"assistant","content":[{"toolUse":{"toolUseId":"toolu_01","name":"search","input":{}}}]},`+
+		`{"role":"user","content":[{"toolResult":{"toolUseId":"toolu_01","content":[`+
+		`{"document":{"format":"txt","name":"Notes","source":{"bytes":"UElORUFQUExF"}}},`+
+		`{"searchResult":{"source":"https://example.com/kb","title":"KB","content":[{"text":"ORCHID-7731"}]}}]}}]}]}`), &req))
+	bifrostReq, err := req.ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+
+	converseReq, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+	require.NoError(t, err)
+	raw, err := sonic.Marshal(converseReq)
+	require.NoError(t, err)
+	content := gjson.GetBytes(raw, `messages.#(content.0.toolResult).content.0.toolResult.content`)
+	require.True(t, content.Exists(), "tool_result missing from the Converse egress: %s", raw)
+	assert.Equal(t, "Notes", content.Get("0.document.name").String(), "document dropped: %s", content.Raw)
+	assert.Equal(t, "ORCHID-7731", content.Get("1.searchResult.content.0.text").String(), "searchResult dropped: %s", content.Raw)
+}
+
+const invokeDocPresignedURL = "https://bucket.example.com/reports/q3.docx?X-Amz-Signature=SUPERSECRET"
+
+func TestInvokeRequest_DocumentURLSourceIsCarriedForTheEgressFetch(t *testing.T) {
+	decode := func(t *testing.T, sourceURL string) *BedrockDocumentSource {
+		t.Helper()
+		var req BedrockInvokeRequest
+		require.NoError(t, sonic.Unmarshal([]byte(`{"messages":[{"role":"user","content":[{"type":"document","title":"Q3","source":{"type":"url","url":"`+sourceURL+`"}}]}]}`), &req))
+		require.Len(t, req.Messages, 1)
+		require.Len(t, req.Messages[0].Content, 1)
+		doc := req.Messages[0].Content[0].Document
+		require.NotNil(t, doc, "url document dropped on the invoke ingress")
+		require.NotNil(t, doc.Source)
+		return doc
+	}
+
+	t.Run("http url is kept unfetched with the extension as format hint", func(t *testing.T) {
+		doc := decode(t, "https://example.com/files/report.pdf")
+		require.NotNil(t, doc.Source.URL)
+		assert.Equal(t, "https://example.com/files/report.pdf", *doc.Source.URL)
+		assert.Nil(t, doc.Source.Bytes, "the decoder must not fetch")
+		assert.Equal(t, "pdf", doc.Format)
+		assert.Equal(t, "Q3", doc.Name)
+	})
+
+	t.Run("extension is read before the query string", func(t *testing.T) {
+		doc := decode(t, invokeDocPresignedURL)
+		assert.Equal(t, "docx", doc.Format)
+		assert.Equal(t, invokeDocPresignedURL, *doc.Source.URL)
+	})
+
+	t.Run("no extension leaves the format to the fetched content type", func(t *testing.T) {
+		assert.Empty(t, decode(t, "https://example.com/download?id=7").Format)
+	})
+
+	t.Run("the url is never serialized as a Converse field", func(t *testing.T) {
+		out, err := sonic.Marshal(decode(t, "https://example.com/files/report.pdf"))
+		require.NoError(t, err)
+		assert.NotContains(t, string(out), "example.com")
+	})
+
+	t.Run("rejection never echoes the url", func(t *testing.T) {
+		var req BedrockInvokeRequest
+		err := sonic.Unmarshal([]byte(`{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"ftp://host/a.pdf?X-Amz-Signature=SUPERSECRET"}}]}]}`), &req)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "SUPERSECRET")
+	})
+}
+
+func TestInvokeRequest_DocumentURLReachesTheNeutralRequest(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	convert := func(t *testing.T, body string) *schemas.BifrostResponsesRequest {
+		t.Helper()
+		var req BedrockInvokeRequest
+		require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+		req.ModelID = "us.anthropic.claude-sonnet-5-5"
+		bifrostReq, err := req.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+		return bifrostReq
+	}
+	urlBlock := `{"type":"document","title":"Q3","source":{"type":"url","url":"https://example.com/files/report.pdf"}}`
+
+	t.Run("top level", func(t *testing.T) {
+		bifrostReq := convert(t, `{"messages":[{"role":"user","content":[`+urlBlock+`]}]}`)
+		var found *schemas.ResponsesInputMessageContentBlockFile
+		for _, m := range bifrostReq.Input {
+			if m.Content == nil {
+				continue
+			}
+			for _, b := range m.Content.ContentBlocks {
+				if b.ResponsesInputMessageContentBlockFile != nil {
+					found = b.ResponsesInputMessageContentBlockFile
+				}
+			}
+		}
+		require.NotNil(t, found, "url document dropped before the Converse egress: %+v", bifrostReq.Input)
+		require.NotNil(t, found.FileURL)
+		assert.Equal(t, "https://example.com/files/report.pdf", *found.FileURL)
+		assert.Nil(t, found.FileData)
+	})
+
+	t.Run("nested in tool_result", func(t *testing.T) {
+		bifrostReq := convert(t, `{"messages":[`+
+			`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"read","input":{}}]},`+
+			`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":[`+urlBlock+`]}]}]}`)
+		out := toolReferenceFunctionCallOutput(t, bifrostReq)
+		require.Len(t, out.ResponsesFunctionToolCallOutputBlocks, 1, "got %+v", out)
+		file := out.ResponsesFunctionToolCallOutputBlocks[0].ResponsesInputMessageContentBlockFile
+		require.NotNil(t, file)
+		require.NotNil(t, file.FileURL)
+		assert.Equal(t, "https://example.com/files/report.pdf", *file.FileURL)
+	})
+}
+
+// A unit test cannot fetch a real URL: FetchAndEncodeURL dials through an SSRF-safe dialer
+// that rejects loopback unconditionally and has no test seam (the constraint documented in
+// openai/chatfileurl_test.go). That refusal is the deterministic, network-free proof that
+// the egress reaches the shared fetcher instead of dropping the document, and that the
+// fetcher's error redaction holds on this ingress.
+func TestInvokeRequest_DocumentURLIsFetchedByTheEgress(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	var req BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(`{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"http://127.0.0.1/report.pdf?X-Amz-Signature=SUPERSECRET"}}]}]}`), &req))
+	req.ModelID = "us.anthropic.claude-sonnet-5-5"
+	bifrostReq, err := req.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+
+	_, err = ToBedrockResponsesRequest(ctx, bifrostReq)
+	require.Error(t, err, "a url document that cannot be fetched must fail the request, not be dropped")
+	assert.Contains(t, err.Error(), "blocked connection to non-public address 127.0.0.1", "the request must fail at the fetcher, not elsewhere")
+	assert.NotContains(t, err.Error(), "SUPERSECRET", "the pre-signed query is a credential and must not reach the client")
+}
+
+// Thinking or a deferred tool on the InvokeModel ingress selects the native InvokeModel builder
+// instead of Converse. A url document nested in a tool_result must be fetched there as well,
+// because AWS-hosted Claude rejects a url source. The loopback refusal of the SSRF-safe fetcher
+// is the network-free proof that the fetch was attempted (see the test above). The deferred-tool
+// case is the request shape of the matching provider-harness case.
+func TestInvokeRequest_NestedDocumentURLIsFetchedByTheNativeInvokeBuilder(t *testing.T) {
+	const toolResult = `{"role":"user","content":"Read the report."},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"read_notes","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":[` +
+		`{"type":"document","source":{"type":"url","url":"http://127.0.0.1/report.pdf?X-Amz-Signature=SUPERSECRET"}}]}]}`
+	cases := map[string]string{
+		"thinking": `{"max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[` + toolResult + `]}`,
+		"deferred tool": `{"max_tokens":64,"anthropic_beta":["tool-search-tool-2025-10-19"],"tools":[` +
+			`{"name":"tool_search","description":"Load deferred tool definitions by name.","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},` +
+			`{"name":"read_notes","description":"Read the attached document.","input_schema":{"type":"object","properties":{}}},` +
+			`{"name":"fetch_weather_report","description":"Get weather.","defer_loading":true,"input_schema":{"type":"object","properties":{"zq_city_code_v7":{"type":"string"}},"required":["zq_city_code_v7"]}}` +
+			`],"messages":[` + toolResult + `]}`,
+	}
+	for name, invokeBody := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(BedrockContextKeyAnthropicInvokeIngress, true)
+			var req BedrockInvokeRequest
+			require.NoError(t, sonic.Unmarshal([]byte(invokeBody), &req))
+			req.ModelID = "us.anthropic.claude-sonnet-5-5"
+			bifrostReq, err := req.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+			require.NoError(t, err)
+			bifrostReq.Model = req.ModelID
+			require.True(t, responsesUsesAnthropicInvokePath(ctx, bifrostReq), "the request must select the native builder")
+
+			provider := &BedrockProvider{}
+			body, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, bifrostReq, provider.invokeBuildConfig(bifrostReq.Model, false, true, nil))
+			require.NotNil(t, bifrostErr, "the nested url document reached Bedrock unfetched: %s", body)
+			require.NotNil(t, bifrostErr.Error.Error, "the builder error carries no cause")
+			cause := bifrostErr.Error.Error.Error()
+			assert.Contains(t, cause, "failed to inline URL content source", "the request must fail at url inlining, not elsewhere")
+			assert.Contains(t, cause, "blocked connection to non-public address 127.0.0.1", "the request must fail at the fetcher, not elsewhere")
+			assert.NotContains(t, bifrostErr.Error.Message, "SUPERSECRET", "the pre-signed query is a credential and must not reach the client")
+			assert.NotContains(t, cause, "SUPERSECRET", "the pre-signed query is a credential and must not reach the client")
+		})
+	}
+}
+
+// BenchmarkInvokeIngressDocuments measures the InvokeModel ingress (decode, Converse
+// shape, neutral Responses request) for requests with and without document blocks.
+func BenchmarkInvokeIngressDocuments(b *testing.B) {
+	bodies := []struct{ name, body string }{
+		{"text only", `{"max_tokens":256,"messages":[{"role":"user","content":[{"type":"text","text":"What is the secret word?"}]}]}`},
+		{"tool_result text only", `{"max_tokens":256,"messages":[` +
+			`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"read","input":{}}]},` +
+			`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":[{"type":"text","text":"ok"}]}]}]}`},
+		{"document", `{"max_tokens":256,"messages":[{"role":"user","content":[{"type":"text","text":"What is the secret word?"},` +
+			`{"type":"document","title":"Notes","source":{"type":"text","media_type":"text/plain","data":"The secret word is PINEAPPLE."}}]}]}`},
+		{"tool_result with document", `{"max_tokens":256,"messages":[` +
+			`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"read","input":{}}]},` +
+			`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":[{"type":"text","text":"ok"},` +
+			`{"type":"document","title":"Notes","source":{"type":"text","media_type":"text/plain","data":"The secret word is PINEAPPLE."}}]}]}]}`},
+	}
+	for _, bc := range bodies {
+		body := []byte(bc.body)
+		b.Run(bc.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for b.Loop() {
+				var req BedrockInvokeRequest
+				if err := sonic.Unmarshal(body, &req); err != nil {
+					b.Fatal(err)
+				}
+				req.ModelID = "us.anthropic.claude-sonnet-5-5"
+				if _, err := req.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

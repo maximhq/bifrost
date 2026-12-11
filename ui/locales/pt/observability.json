@@ -143,6 +143,10 @@
 			"noData": "Sem dados de utilização de {{dimension}} disponíveis para este período.",
 			"attributedTooltipShort": "Atribuído — um pedido conta para cada {{dimension}} a que pertence, pelo que isto pode exceder a contagem real de pedidos.",
 			"attributedTooltipLong": "Um pedido conta para cada {{dimension}} a que pertence, pelo que isto pode exceder a contagem total de pedidos.",
+			"groupBy": "Agrupar por",
+			"groupByModel": "Modelo",
+			"groupByModelProvider": "Modelo + provedor",
+			"servedBy": "Servido por {{providers}}",
 			"newBadge": "novo",
 			"requestsCount_one": "{{formattedCount}} solicitação",
 			"requestsCount_other": "{{formattedCount}} solicitações"
@@ -343,6 +347,11 @@
 			"servedByFallback": "Servido por (regresso)",
 			"servedModel": "Modelo servido",
 			"stopReason": "Parar Razão",
+			"safeguards": "Salvaguardas",
+			"safeguardVerdict": "Veredito",
+			"safeguardStage": "Etapa",
+			"safeguardToolCalls": "Chamadas de ferramentas",
+			"safeguardsBadge": "Salvaguardas: {{verdict}}",
 			"parentRequestID": "ID do pedido principal",
 			"filterThisSession": "· Filtrar esta sessão",
 			"selectedKey": "Chave selecionada",
@@ -511,7 +520,8 @@
 				"perRequestFee": "Taxa por pedido",
 				"reasoning": "Raciocínio",
 				"citations": "Citações",
-				"webSearch": "Pesquisa na web"
+				"webSearch": "Pesquisa na web",
+				"avatar": "Avatar"
 			},
 			"costPerSecond": "≈ {{value}}＄ por segundo",
 			"costPer1k": "≈ {{value}}＄ por 1k",
@@ -700,6 +710,14 @@
 			"turnNumber": "turno {{turn}}",
 			"turn": "turno",
 			"settledCostRow": "custo liquidado",
+			"safeguardsClassifier": "Classificador do modo automático",
+			"flagged": "Sinalizado",
+			"approved": "Aprovado",
+			"verdictUnavailable": "Indisponível",
+			"classificationStage": "Classificação",
+			"classificationStageHelp": "Um modelo rápido pontua o dano potencial de cada chamada de ferramenta de 0 a 100. Chamadas com 50 ou mais vão para a revisão de ferramentas; as demais são aprovadas.",
+			"toolsReviewStage": "Revisão de ferramentas",
+			"toolsReviewStageHelp": "Um modelo mais robusto analisa cada chamada escalada pela classificação, compara-a com o pedido do usuário e a política e a sinaliza quando a pontuação final é 50 ou mais.",
 			"fallbackIndex": "fallback {{index}}",
 			"linked": "associado",
 			"expandTurnChain": "Expandir {{summary}} deste turno",
@@ -794,6 +812,7 @@
 			"toastExported_other": "{{count}} logs exportados",
 			"toastFailed": "Falha na exportação: {{error}}",
 			"summary": {
+				"jobId": "ID da tarefa: {{value}}",
 				"search": "pesquisa \"{{value}}\"",
 				"request": "solicitação \"{{value}}\"",
 				"providers": "provedores ({{total}})",
@@ -820,6 +839,21 @@
 		"batchMixedModel": "misto"
 	},
 	"relayLogs": {
+		"jobReasons": {
+			"relay_job_row_missing": "A linha de liquidação foi excluída antes da cobrança",
+			"relay_job_relay_deleted": "O relay foi excluído ou não pôde ser carregado antes de o job terminar",
+			"relay_job_no_usage": "A resposta final não tinha uso para cobrar",
+			"relay_job_rejected": "O upstream recusou o id da tarefa",
+			"relay_job_access_denied": "O upstream negou acesso à tarefa",
+			"relay_job_gone": "O upstream não reconhece mais a tarefa",
+			"relay_job_timeout": "Não terminou antes do tempo limite",
+			"relay_job_params": "Não foi possível ler as configurações da tarefa"
+		},
+		"jobOutcome": {
+			"unpriced": "Sem preço",
+			"failed": "Falhou",
+			"succeeded": "Concluído"
+		},
 		"fields": {
 			"relay": "Relay",
 			"kind": "Tipo",
@@ -838,7 +872,11 @@
 			"no": "Não"
 		},
 		"columns": {
-			"jobBadge": "TAREFA",
+			"startsJob": "Inicia a tarefa {{id}}",
+			"jobUntracked": "Job não rastreado",
+			"jobUnpriced": "Sem preço: {{reason}}",
+			"jobFailed": "Falhou: {{status}}",
+			"jobBadge": "Tarefa",
 			"noRoute": "Sem rota",
 			"route": "Rota {{route}}",
 			"settled": "Liquidada: {{status}}",
@@ -878,6 +916,14 @@
 			"perRequest": "{{value}}/pedido"
 		},
 		"detail": {
+			"jobStatusStat": "Status da tarefa",
+			"jobNotSettled": "Ainda não liquidado",
+			"jobSettlementFailed": "Não foi possível verificar a liquidação.",
+			"jobSettlement": "Liquidação da tarefa",
+			"jobUntracked": "Job não rastreado",
+			"costUnpriced": "sem preço",
+			"unpricedBody": "O Bifrost não conseguiu precificar esta tarefa, então o custo é desconhecido e a tarefa não foi cobrada. A chamada de início manteve sua própria cobrança.",
+			"unpricedTitle": "Tarefa sem preço",
 			"loadingDetails": "A carregar detalhes do registo de relay",
 			"notFound": "Registo de relay não encontrado",
 			"loadFailed": "Não foi possível carregar este registo de relay.",
@@ -908,6 +954,11 @@
 			"tokensNotPricedValue": "{{input}} entrada / {{output}} saída",
 			"matchedRoute": "Rota correspondida",
 			"parentLog": "Registo principal",
+			"jobLastStatus": "Último status da tarefa",
+			"jobLastHttpStatus": "Status HTTP da última consulta",
+			"jobSettledAt": "Liquidado em",
+			"jobSettledBy": "Liquidado pela verificação de status",
+			"jobLastError": "Por que terminou sem preço",
 			"responseBodyPreview": "Corpo da resposta (pré-visualização)",
 			"filterByValue": "Mostrar chamadas de relay com este valor",
 			"queryParameters": "Parâmetros de consulta",
@@ -917,6 +968,7 @@
 			"contentHidden": "O registo de conteúdo foi desativado para este pedido."
 		},
 		"filters": {
+			"unpriced": "Tarefas sem preço",
 			"reset": "Repor",
 			"searchRelays": "Pesquisar relays",
 			"searchMethods": "Pesquisar métodos",
@@ -938,7 +990,15 @@
 			"label": "Acesso a relays",
 			"tooltip": "Permite que esta chave chame relays em <strong>/relay/&lt;name&gt;/...</strong>. O custo de cada chamada é cobrado aos orçamentos da chave. Sem nenhum relay concedido, a chave não pode chamar nenhum.",
 			"selectRelay": "Selecione um relay para adicionar",
-			"remove": "Remover {{name}}"
+			"remove": "Remover {{name}}",
+			"allRoutes": "Todas as rotas",
+			"allRoutesDescription": "Todas as rotas deste relay, incluindo chamadas que não correspondem a nenhuma rota",
+			"selectRoutes": "Selecionar rotas",
+			"allRoutesAllowed": "Todas as rotas permitidas",
+			"noRoutesSelected": "Nenhuma rota selecionada",
+			"deletedRoute": "Rota excluída",
+			"routeCount_one": "{{count}} rota",
+			"routeCount_other": "{{count}} rotas"
 		}
 	},
 	"mcpLogs": {
@@ -1131,6 +1191,8 @@
 			"enableOverheadBreakdown": "Activar a desagregação das despesas gerais",
 			"metricsEndpoint": "Ponto Final Métrico",
 			"metricsHeadersHelp": "Enviado apenas para o endpoint das métricas, além dos cabeçalhos comuns (p. ex., um nome de tabela de .",
+			"customLabels": "Rótulos personalizados",
+			"customLabelsHelp": "Lista separada por vírgulas de nomes de rótulos a adicionar a cada métrica. Cada rótulo obtém seu valor do cabeçalho de requisição x-bf-dim-* correspondente ou de um valor que um plugin define na requisição.",
 			"pushInterval": "Intervalo de empurrar (segundos)",
 			"pushIntervalHelp": "Com que frequência empurrar métricas (1-300 segundos)",
 			"exportRawPayloads": "Exportar payloads em bruto",
@@ -1217,6 +1279,8 @@
 		"searchOrAddABusinessUnit": "Procurar ou adicionar uma unidade de negócio",
 		"searchOrAddAProject": "Procurar ou adicionar um projecto",
 		"showMissingCostOnly": "Mostrar apenas o custo em falta",
+		"safetyClassification": "Classificação de segurança",
+		"showSafetyClassificationOnly": "Mostrar apenas classificação de segurança",
 		"localCaching": "Cache local",
 		"noMetadataKeys": "Sem chaves de metadados",
 		"searchMetadata": "Procurar metadados...",

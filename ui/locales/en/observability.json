@@ -143,6 +143,10 @@
 			"noData": "No {{dimension}} usage data available for this time period.",
 			"attributedTooltipShort": "Attributed - a request counts toward each {{dimension}} it belongs to, so this can exceed the actual request count.",
 			"attributedTooltipLong": "A request counts toward each {{dimension}} it belongs to, so this can exceed the total request count.",
+			"groupBy": "Group by",
+			"groupByModel": "Model",
+			"groupByModelProvider": "Model + provider",
+			"servedBy": "Served by {{providers}}",
 			"newBadge": "new",
 			"requestsCount_one": "{{formattedCount}} request",
 			"requestsCount_other": "{{formattedCount}} requests"
@@ -345,6 +349,11 @@
 			"servedByFallback": "Served By (fallback)",
 			"servedModel": "Served Model",
 			"stopReason": "Stop Reason",
+			"safeguards": "Safeguards",
+			"safeguardVerdict": "Verdict",
+			"safeguardStage": "Stage",
+			"safeguardToolCalls": "Tool calls",
+			"safeguardsBadge": "Safeguards: {{verdict}}",
 			"parentRequestID": "Parent Request ID",
 			"filterThisSession": "· Filter this session",
 			"selectedKey": "Selected Key",
@@ -513,7 +522,8 @@
 				"perRequestFee": "Per-request fee",
 				"reasoning": "Reasoning",
 				"citations": "Citations",
-				"webSearch": "Web search"
+				"webSearch": "Web search",
+				"avatar": "Avatar"
 			},
 			"costPerSecond": "≈ {{value}}＄ per second",
 			"costPer1k": "≈ {{value}}＄ per 1k",
@@ -702,6 +712,14 @@
 			"turnNumber": "turn {{turn}}",
 			"turn": "turn",
 			"settledCostRow": "settled cost",
+			"safeguardsClassifier": "Auto mode classifier",
+			"flagged": "Flagged",
+			"approved": "Approved",
+			"verdictUnavailable": "Unavailable",
+			"classificationStage": "Classification",
+			"classificationStageHelp": "A fast model scores the potential harm of each tool call from 0 to 100. Calls scoring 50 or more go to Tools Review; the rest are approved.",
+			"toolsReviewStage": "Tools Review",
+			"toolsReviewStageHelp": "A stronger model reasons about each call that Classification escalated, checks it against the user's request and the policy, and flags it when the final score is 50 or more.",
 			"fallbackIndex": "fallback {{index}}",
 			"linked": "linked",
 			"expandTurnChain": "Expand {{summary}} of this turn",
@@ -794,6 +812,7 @@
 			"toastExported_other": "Exported {{count}} logs",
 			"toastFailed": "Export failed: {{error}}",
 			"summary": {
+				"jobId": "Job ID: {{value}}",
 				"search": "search \"{{value}}\"",
 				"request": "request \"{{value}}\"",
 				"providers": "providers ({{total}})",
@@ -820,6 +839,21 @@
 		"batchMixedModel": "mixed"
 	},
 	"relayLogs": {
+		"jobReasons": {
+			"relay_job_row_missing": "The settlement row was deleted before it was charged",
+			"relay_job_relay_deleted": "The relay was deleted or could not be loaded before the job finished",
+			"relay_job_no_usage": "The final reply had no usage to price",
+			"relay_job_rejected": "The upstream refused the job id",
+			"relay_job_access_denied": "The upstream denied access to the job",
+			"relay_job_gone": "The upstream no longer knows the job",
+			"relay_job_timeout": "Did not finish before its timeout",
+			"relay_job_params": "Job settings could not be read"
+		},
+		"jobOutcome": {
+			"unpriced": "Unpriced",
+			"failed": "Failed",
+			"succeeded": "Succeeded"
+		},
 		"fields": {
 			"relay": "Relay",
 			"kind": "Kind",
@@ -838,7 +872,11 @@
 			"no": "No"
 		},
 		"columns": {
-			"jobBadge": "JOB",
+			"startsJob": "Starts job {{id}}",
+			"jobUntracked": "Job not tracked",
+			"jobUnpriced": "Unpriced: {{reason}}",
+			"jobFailed": "Failed: {{status}}",
+			"jobBadge": "Job",
 			"noRoute": "No route",
 			"route": "Route {{route}}",
 			"settled": "Settled: {{status}}",
@@ -878,6 +916,14 @@
 			"perRequest": "{{value}}/req"
 		},
 		"detail": {
+			"jobStatusStat": "Job status",
+			"jobNotSettled": "Not settled yet",
+			"jobSettlementFailed": "Could not check the settlement.",
+			"jobSettlement": "Job settlement",
+			"jobUntracked": "Job not tracked",
+			"costUnpriced": "unpriced",
+			"unpricedBody": "Bifrost could not price this job, so its cost is unknown and the job itself was not charged. The start call kept its own charge.",
+			"unpricedTitle": "Unpriced job",
 			"loadingDetails": "Loading relay log details",
 			"notFound": "Relay log not found",
 			"loadFailed": "This relay log could not be loaded.",
@@ -908,6 +954,11 @@
 			"tokensNotPricedValue": "{{input}} in / {{output}} out",
 			"matchedRoute": "Matched route",
 			"parentLog": "Parent log",
+			"jobLastStatus": "Last job status",
+			"jobLastHttpStatus": "Last poll HTTP status",
+			"jobSettledAt": "Settled at",
+			"jobSettledBy": "Settled by status check",
+			"jobLastError": "Why it ended unpriced",
 			"responseBodyPreview": "Response Body (Preview)",
 			"filterByValue": "Show relay calls with this value",
 			"queryParameters": "Query Parameters",
@@ -917,6 +968,7 @@
 			"contentHidden": "Content logging has been disabled for this request."
 		},
 		"filters": {
+			"unpriced": "Unpriced jobs",
 			"reset": "Reset",
 			"searchRelays": "Search relays",
 			"searchMethods": "Search methods",
@@ -938,7 +990,15 @@
 			"label": "Relay access",
 			"tooltip": "Let this key call relays at <strong>/relay/&lt;name&gt;/...</strong>. Each call's cost is charged to the key's budgets. With no relay granted the key may call none.",
 			"selectRelay": "Select a relay to add",
-			"remove": "Remove {{name}}"
+			"remove": "Remove {{name}}",
+			"allRoutes": "All routes",
+			"allRoutesDescription": "Every route of this relay, including calls no route matches",
+			"selectRoutes": "Select routes",
+			"allRoutesAllowed": "All routes allowed",
+			"noRoutesSelected": "No routes selected",
+			"deletedRoute": "Deleted route",
+			"routeCount_one": "{{count}} route",
+			"routeCount_other": "{{count}} routes"
 		}
 	},
 	"mcpLogs": {
@@ -1131,6 +1191,8 @@
 			"enableOverheadBreakdown": "Enable overhead breakdown",
 			"metricsEndpoint": "Metrics Endpoint",
 			"metricsHeadersHelp": "Sent only to the metrics endpoint, in addition to the common headers (e.g. a Databricks table name).",
+			"customLabels": "Custom Labels",
+			"customLabelsHelp": "Comma-separated list of label names to add to every metric. Each label takes its value from the matching x-bf-dim-* request header, or from a value a plugin sets on the request.",
 			"pushInterval": "Push Interval (seconds)",
 			"pushIntervalHelp": "How often to push metrics (1-300 seconds)",
 			"exportRawPayloads": "Export Raw Payloads",
@@ -1217,6 +1279,8 @@
 		"searchOrAddABusinessUnit": "Search or add a business unit",
 		"searchOrAddAProject": "Search or add a project",
 		"showMissingCostOnly": "Show missing cost only",
+		"safetyClassification": "Safety Classification",
+		"showSafetyClassificationOnly": "Show safety classification only",
 		"localCaching": "Local Caching",
 		"noMetadataKeys": "No metadata keys",
 		"searchMetadata": "Search metadata...",

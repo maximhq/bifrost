@@ -86,7 +86,7 @@ func auditProviderConfig(cfg *configstore.ProviderConfig) json.RawMessage {
 // auditMCPClient snapshots a redacted copy of an MCP client config, also masking credentials embedded in its connection URL
 // and STDIO command line: every argument, and the value of each inline KEY=value env entry (the names stay).
 func auditMCPClient(store *lib.Config, cfg *schemas.MCPClientConfig) json.RawMessage {
-	if store == nil || cfg == nil {
+	if cfg == nil {
 		return nil
 	}
 	c := *cfg
@@ -157,9 +157,6 @@ func auditDeletedIDs(ids []string) map[string]any {
 // nil. The config is the store's record: read it, never change it. A refresh replaces the record
 // rather than changing it, so the config keeps the values it was read with.
 func findMCPClientConfig(store *lib.Config, id string) *schemas.MCPClientConfig {
-	if store == nil {
-		return nil
-	}
 	client, ok := store.LiveStore.Collections.MCPClients.Get(id)
 	if !ok {
 		return nil
@@ -191,8 +188,8 @@ func (h *PluginsHandler) auditPlugin(plugin *configstoreTables.TablePlugin) json
 		Placement: plugin.Placement,
 		Order:     plugin.Order,
 	}
-	if configMap, ok := plugin.Config.(map[string]any); ok && h.pluginsLoader != nil {
-		if redacted, err := h.pluginsLoader.ExpandPluginConfigForAPI(plugin.Name, configMap); err == nil && redacted != nil {
+	if configMap, ok := plugin.Config.(map[string]any); ok {
+		if redacted, err := h.manager.ExpandPluginConfigForAPI(plugin.Name, configMap); err == nil && redacted != nil {
 			snap.Config = redacted
 		}
 	}

@@ -7,13 +7,15 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/featureflags"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/stretchr/testify/require"
 )
 
 // configContentJSON declares one entry of each content kind config.json can hold that a boot test
 // can build without a running dependency: every list bootConfig keeps, governance's lists one by
-// one.
-const configContentJSON = `"providers": {"openai": {"keys": [
+// one, and the client settings.
+const configContentJSON = `"client": {"log_retention_days": 11},
+	"providers": {"openai": {"keys": [
 		{"id": "k1", "name": "first", "value": "sk-1", "models": ["*"], "weight": 1}
 	]}},
 	"governance": {
@@ -52,8 +54,9 @@ const configContentJSON = `"providers": {"openai": {"keys": [
 // always done. Relays have no collection, so they are read from the config store the relay
 // manager is built from. Datasheet overrides and feature flags are tables their owners fill in
 // both modes, read through the model catalog and the feature flag store. It also pins that the
-// boot struct is gone once LoadConfig returns and that the governance settings stay on Config
-// while its entity lists do not. A change to what a mode loads changes this table.
+// boot struct is gone once LoadConfig returns and that the settings load as live-store records in
+// both modes: the client settings config.json declares and the framework defaults. A change to
+// what a mode loads changes this table.
 func TestConfigJSONContentPerMode(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
@@ -99,25 +102,20 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 		}
 		require.Equal(t, want, relays, "%s: relays load only with a config store", tc.mode)
 
-		require.NotNil(t, tc.config.ModelCatalog.FindDatasheetOverride("openai", "gpt-4o", "chat"),
-			"%s: datasheet overrides load in both modes", tc.mode)
+		_, overridden := tc.config.ModelCatalog.ListDatasheetEntries(modelcatalog.DatasheetEntryQuery{Search: "gpt-4o", OverriddenOnly: true})
+		require.NotZero(t, overridden, "%s: datasheet overrides load in both modes", tc.mode)
 		flag, err := tc.config.FeatureFlags.Status("config-content-flag")
 		require.NoError(t, err, "%s: feature flags load in both modes", tc.mode)
 		require.True(t, flag.Enabled, tc.mode)
 		require.Equal(t, featureflags.SourceFile, flag.Source, tc.mode)
 
 		require.Nil(t, tc.config.boot, "%s: the boot struct is dropped once the live store is loaded", tc.mode)
-		g := tc.config.GovernanceConfig
-		require.NotNil(t, g, "%s: the governance settings stay on Config", tc.mode)
-		require.Empty(t, g.VirtualKeys, "%s: governance lists live only in the boot struct", tc.mode)
-		require.Empty(t, g.Teams, tc.mode)
-		require.Empty(t, g.Customers, tc.mode)
-		require.Empty(t, g.Budgets, tc.mode)
-		require.Empty(t, g.RateLimits, tc.mode)
-		require.Empty(t, g.ModelConfigs, tc.mode)
-		require.Empty(t, g.Providers, tc.mode)
-		require.Empty(t, g.RoutingRules, tc.mode)
-		require.Empty(t, g.PricingOverrides, tc.mode)
+		settings := tc.config.LiveStore.Singletons
+		client, loaded := settings.ClientSettings.Collection.Get(livestore.SettingsID)
+		require.True(t, loaded, "%s: the client settings load as a record", tc.mode)
+		require.Equal(t, 11, client.LogRetentionDays, "%s: the client settings record holds config.json's client section", tc.mode)
+		require.Same(t, client, tc.config.ClientSettings(), "%s: the accessor reads the record", tc.mode)
+		require.NotNil(t, settings.FrameworkSettings.Get(), "%s: the framework settings load as a record", tc.mode)
 	}
 }
 

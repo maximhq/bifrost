@@ -9,6 +9,8 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -202,7 +204,7 @@ func TestAccounting_FailedPrimaryThenSuccessfulFallbackBothBilled(t *testing.T) 
 		RateLimits:  []configstoreTables.TableRateLimit{*rl},
 	}, nil, nil)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -468,7 +470,7 @@ func TestAccounting_ChargesExactlyWhatWasChecked(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -541,7 +543,7 @@ func governedPassthroughFixture(t *testing.T) (*GovernancePlugin, GovernanceStor
 	}, nil, nil)
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
+	plugin, err := InitFromStore(context.Background(), &Config{},
 		logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
@@ -787,6 +789,101 @@ func TestAccounting_InteractionRunIsChargedOnce(t *testing.T) {
 	assert.Equal(t, int64(1), rateLimit.RequestCurrentUsage, "a run is one request: its create, not its polls or its settlement")
 }
 
+// A Responses request with background=true is charged once over its whole life. The create names
+// the model, so it is a request, but it answers queued with no usage and spends no tokens. A
+// retrieve names no model, so no poll is charged either, however often it repeats the final usage.
+// The tokens arrive once, from the settlement report the logging plugin sends against the limits
+// the create was admitted under.
+func TestAccounting_BackgroundResponseIsChargedOnce(t *testing.T) {
+	logger := NewMockLogger()
+	rl := buildRateLimit("rl-vk", 1_000_000, 1_000_000)
+	budget := buildBudgetWithUsage("budget-vk", 1_000.0, 0.0, "1d")
+	vk := buildVirtualKeyWithRateLimit("vk-bg", "sk-bf-bg", "Background VK", rl)
+	vk.Budgets = []configstoreTables.TableBudget{*budget}
+	vk.ProviderConfigs = append(vk.ProviderConfigs, buildProviderConfig("openai", []string{"*"}))
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		RateLimits:  []configstoreTables.TableRateLimit{*rl},
+		Budgets:     []configstoreTables.TableBudget{*budget},
+	}, nil, nil)
+	require.NoError(t, err)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+	// This fixture has no config store, so there is no record of who created the response to check
+	// a retrieve against. Who may read a response is covered in providerjobs_test.go.
+	saveClientSettings(t, plugin.live, configstore.ClientConfig{EnforceVKObjectOwnership: false})
+
+	const model = "gpt-4o"
+	response := func(status string, tokens int, requestType schemas.RequestType, requestedModel string) *schemas.BifrostResponse {
+		id := "resp_gov"
+		resp := &schemas.BifrostResponsesResponse{
+			ID: &id, Status: &status, Model: model, Background: new(true),
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType:            requestType,
+				Provider:               schemas.OpenAI,
+				OriginalModelRequested: requestedModel,
+				ResolvedModelUsed:      requestedModel,
+			},
+		}
+		if tokens > 0 {
+			resp.Usage = &schemas.ResponsesResponseUsage{InputTokens: tokens, TotalTokens: tokens}
+		}
+		return &schemas.BifrostResponse{ResponsesResponse: resp}
+	}
+	call := func(req *schemas.BifrostRequest, result *schemas.BifrostResponse) *schemas.BifrostContext {
+		ctx := presentCtx("sk-bf-bg")
+		_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+		require.NoError(t, err)
+		require.Nil(t, shortCircuit)
+		_, _, err = plugin.PostLLMHook(ctx, result, nil)
+		require.NoError(t, err)
+		return ctx
+	}
+	retrieve := &schemas.BifrostRequest{
+		RequestType:              schemas.ResponsesRetrieveRequest,
+		ResponsesRetrieveRequest: &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.OpenAI, ResponseID: "resp_gov"},
+	}
+
+	createCtx := call(&schemas.BifrostRequest{
+		RequestType: schemas.ResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI, Model: model,
+			Params: &schemas.ResponsesParameters{Background: new(true)},
+		},
+	}, response("queued", 0, schemas.ResponsesRequest, model))
+	// What the logging plugin copies onto the job row at the create.
+	budgetIDs, _ := createCtx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs).([]string)
+	rateLimitIDs, _ := createCtx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string)
+	require.Contains(t, budgetIDs, "budget-vk", "the create records the budgets the settlement charges")
+	require.Contains(t, rateLimitIDs, "rl-vk", "the create records the limits the settlement charges")
+
+	call(retrieve, response("in_progress", 0, schemas.ResponsesRetrieveRequest, ""))
+	call(retrieve, response("completed", 51000, schemas.ResponsesRetrieveRequest, ""))
+	call(retrieve, response("completed", 51000, schemas.ResponsesRetrieveRequest, ""))
+
+	report := jobaccounting.UsageReport{
+		RequestID:    "response-settlement-resp_gov",
+		Provider:     schemas.OpenAI,
+		Model:        model,
+		Cost:         0.195,
+		TokensUsed:   51000,
+		BudgetIDs:    budgetIDs,
+		RateLimitIDs: rateLimitIDs,
+		VirtualKeyID: "vk-bg",
+		// What the response settler sets: the create already counted as the request.
+		SkipRequestCount: true,
+	}
+	require.NoError(t, plugin.ReportUsage(context.Background(), report))
+	require.NoError(t, plugin.ReportUsage(context.Background(), report))
+	settleAccounting(t, plugin)
+
+	data := store.GetGovernanceData(context.Background())
+	assert.Equal(t, int64(51000), data.RateLimits["rl-vk"].TokenCurrentUsage, "the tokens are charged once, at settlement, not on the create or any poll")
+	assert.Equal(t, int64(1), data.RateLimits["rl-vk"].RequestCurrentUsage, "a background response is one request: its create")
+	assert.InDelta(t, 0.195, data.Budgets["budget-vk"].CurrentUsage, 1e-9, "the budget takes the response's cost once")
+}
+
 // A passthrough call relays the upstream's status as a response, not an error, so a call the
 // provider refused reached the post hook looking like a success and counted against the key's
 // request allowance. A refused inference request does not count, and neither may a refused
@@ -875,7 +972,7 @@ func TestAccounting_SessionContinuationSkipsRequestLimits(t *testing.T) {
 		RateLimits:  []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil, nil)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 
 	admission := resolverCtx(store, "sk-bf-live")
@@ -1036,6 +1133,17 @@ func TestInitFromStoreAppliesLogTimestampPrecision(t *testing.T) {
 	require.Equal(t, time.Millisecond, store.logTimestampPrecision)
 }
 
+// TestInitRefusesALiveStoreWithoutClientSettings checks that neither constructor builds the plugin, which
+// reads the client settings on every request, on a live store holding none or on no live store.
+func TestInitRefusesALiveStoreWithoutClientSettings(t *testing.T) {
+	for want, live := range map[error]*livestore.Store{livestore.ErrNoClientSettings: livestoretest.New(t), livestore.ErrNoLiveStore: nil} {
+		_, err := Init(t.Context(), nil, NewMockLogger(), nil, live, nil, nil)
+		require.ErrorIs(t, err, want)
+		_, err = InitFromStore(t.Context(), nil, NewMockLogger(), newStandaloneStore(t), nil, nil, nil, live)
+		require.ErrorIs(t, err, want)
+	}
+}
+
 // TestAccountingUsesRequestStartWhenChargeTriggersReset checks the lazy reset
 // path, where a response is the first operation to observe an expired window.
 func TestAccountingUsesRequestStartWhenChargeTriggersReset(t *testing.T) {
@@ -1052,11 +1160,624 @@ func TestAccountingUsesRequestStartWhenChargeTriggersReset(t *testing.T) {
 	rate.TokenCurrentUsage, rate.RequestCurrentUsage = 9, 8
 	putRateLimit(t, store, rate.ID, rate)
 
-	requestCtx := context.WithValue(ctx, usageRequestStartKey, anchor.Add(time.Minute))
+	requestCtx := withUsageSettlement(ctx, anchor.Add(time.Minute), 0)
 	require.NoError(t, store.BumpBudgetUsage(requestCtx, budget.ID, 2))
 	require.NoError(t, store.BumpRateLimitUsage(requestCtx, rate.ID, 3, true, true))
 	require.Zero(t, store.LoadBudget(ctx, budget.ID).CurrentUsage)
 	got := store.LoadRateLimit(ctx, rate.ID)
 	require.Zero(t, got.TokenCurrentUsage)
 	require.Zero(t, got.RequestCurrentUsage)
+}
+
+// TestPostHookWorkerReadOfStoredRunChargesNoTokens: every read and cancel of a stored run repeats
+// the run's full usage, and job accounting charges its tokens once, so a read that reports the run
+// charges none. A create, and a read of a run nothing settles, are charged as before.
+func TestPostHookWorkerReadOfStoredRunChargesNoTokens(t *testing.T) {
+	usage := &schemas.ResponsesResponseUsage{InputTokens: 1000, OutputTokens: 100, TotalTokens: 1100}
+	run := &schemas.BifrostPassthroughJob{ID: "v1_run", Status: "completed", Terminal: true}
+	resp := func(job *schemas.BifrostPassthroughJob) *schemas.BifrostResponsesResponse {
+		return &schemas.BifrostResponsesResponse{ID: schemas.Ptr("v1_run"), Usage: usage, ProviderJob: job}
+	}
+	stream := func(job *schemas.BifrostPassthroughJob) *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted, Response: resp(job)}}
+	}
+	for name, tc := range map[string]struct {
+		requestType schemas.RequestType
+		result      *schemas.BifrostResponse
+		want        int64
+	}{
+		"retrieve":         {schemas.ResponsesRetrieveRequest, &schemas.BifrostResponse{ResponsesResponse: resp(run)}, 0},
+		"cancel":           {schemas.ResponsesCancelRequest, &schemas.BifrostResponse{ResponsesResponse: resp(run)}, 0},
+		"replay":           {schemas.ResponsesRetrieveStreamRequest, stream(run), 0},
+		"retrieve, no run": {schemas.ResponsesRetrieveRequest, &schemas.BifrostResponse{ResponsesResponse: resp(nil)}, 1100},
+		"create":           {schemas.ResponsesRequest, &schemas.BifrostResponse{ResponsesResponse: resp(run)}, 1100},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newAccountingFixture(t)
+			plugin := &GovernancePlugin{ctx: context.Background(), tracker: fixture.tracker}
+			settled := settleLimits(fixture.store, "sk-bf-acct", schemas.Gemini, "gemini-3.8-flash", &UsageUpdate{})
+			plugin.postHookWorker(tc.result, nil, schemas.Gemini, "gemini-3.8-flash", tc.requestType, "read-"+name, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+			assert.EventuallyWithT(t, func(c *assert.CollectT) { assert.Equal(c, int64(1), fixture.requests()) }, time.Second, 10*time.Millisecond)
+			assert.Equal(t, tc.want, fixture.tokens())
+		})
+	}
+}
+
+// cachedReadFixture wires one virtual key whose request is charged to two rate limits at once: the
+// key's own limit (rl-net) and the limit on its openai provider config (rl-gross). A test opts either
+// one out of cached read tokens, so a single request shows both counting policies side by side.
+type cachedReadFixture struct {
+	store   GovernanceStore
+	tracker *UsageTracker
+	plugin  *GovernancePlugin
+}
+
+// newCachedReadFixture builds the two-limit key. optOut is applied to rl-net before the store loads,
+// so a test can mark it as leaving cached reads out; nil leaves both limits on today's default.
+func newCachedReadFixture(t *testing.T, optOut func(*configstoreTables.TableRateLimit)) *cachedReadFixture {
+	t.Helper()
+	logger := NewMockLogger()
+
+	net := buildRateLimit("rl-net", 1_000_000_000, 1_000_000)
+	gross := buildRateLimit("rl-gross", 1_000_000_000, 1_000_000)
+	if optOut != nil {
+		optOut(net)
+	}
+	vk := buildVirtualKeyWithRateLimit("vk-cache", "sk-bf-cache", "Cache VK", net)
+	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{
+		buildProviderConfigWithRateLimit("openai", []string{"*"}, gross),
+	}
+
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		RateLimits:  []configstoreTables.TableRateLimit{*net, *gross},
+	}, nil, nil)
+	require.NoError(t, err)
+
+	resolver := budgetResolverForTest(t, store, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	t.Cleanup(func() { _ = tracker.Cleanup() })
+	return &cachedReadFixture{
+		store:   store,
+		tracker: tracker,
+		plugin:  &GovernancePlugin{ctx: context.Background(), store: store, tracker: tracker},
+	}
+}
+
+// limit returns the live counters of one rate limit.
+func (f *cachedReadFixture) limit(id string) *configstoreTables.TableRateLimit {
+	return f.store.GetGovernanceData(context.Background()).RateLimits[id]
+}
+
+// settle runs the post hook's accounting for one terminal result (or a billed error) the way a request
+// on this key would, and waits until the default limit, which always charges the gross, has moved.
+func (f *cachedReadFixture) settle(t *testing.T, requestType schemas.RequestType, requestID string, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
+	t.Helper()
+	settled := settleLimits(f.store, "sk-bf-cache", schemas.OpenAI, "gpt-4o", &UsageUpdate{})
+	require.ElementsMatch(t, []string{"rl-net", "rl-gross"}, limitIDs(settled.RateLimits), "the request is charged to both limits")
+	before := f.limit("rl-gross").TokenCurrentUsage
+	f.plugin.postHookWorker(result, bifrostErr, schemas.OpenAI, "gpt-4o", requestType, requestID, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Greater(c, f.limit("rl-gross").TokenCurrentUsage, before)
+	}, time.Second, 10*time.Millisecond)
+}
+
+// limitIDs lists the IDs of the limits a request was settled against.
+func limitIDs(limits []schemas.Limit) []string {
+	ids := make([]string, 0, len(limits))
+	for _, l := range limits {
+		ids = append(ids, l.ID)
+	}
+	return ids
+}
+
+// excludeCachedReads marks a rate limit as leaving cached read tokens out of its token count.
+func excludeCachedReads(t *testing.T) func(*configstoreTables.TableRateLimit) {
+	t.Helper()
+	return func(rl *configstoreTables.TableRateLimit) {
+		rl.ExcludeCachedReadTokens = true
+	}
+}
+
+// chatUsageWithCache is a chat result of 10000 prompt tokens, `read` of them read from the cache and
+// `write` of them written to it, plus 200 completion tokens; TotalTokens is the gross 10200.
+func chatUsageWithCache(read, write int) *schemas.BifrostResponse {
+	usage := &schemas.BifrostLLMUsage{PromptTokens: 10000, CompletionTokens: 200, TotalTokens: 10200}
+	if read != 0 || write != 0 {
+		usage.PromptTokensDetails = &schemas.ChatPromptTokensDetails{CachedReadTokens: read, CachedWriteTokens: write}
+	}
+	return &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+		Model: "gpt-4o",
+		Usage: usage,
+		ExtraFields: schemas.BifrostResponseExtraFields{
+			RequestType: schemas.ChatCompletionRequest, Provider: schemas.OpenAI, OriginalModelRequested: "gpt-4o",
+		},
+	}}
+}
+
+// responsesUsageWithCache is the responses-shaped usage of the same request as chatUsageWithCache.
+func responsesUsageWithCache(read int) *schemas.ResponsesResponseUsage {
+	return &schemas.ResponsesResponseUsage{
+		InputTokens:        10000,
+		InputTokensDetails: &schemas.ResponsesResponseInputTokens{CachedReadTokens: read},
+		OutputTokens:       200,
+		TotalTokens:        10200,
+	}
+}
+
+// TestCachedReadTokensCountTowardRateLimitsByDefault pins the default: a rate limit that says nothing
+// about cached reads charges the response's total tokens, cached reads included, on every result shape
+// the post hook reads usage from.
+func TestCachedReadTokensCountTowardRateLimitsByDefault(t *testing.T) {
+	for name, tc := range cachedReadResultCases() {
+		t.Run(name, func(t *testing.T) {
+			f := newCachedReadFixture(t, nil)
+			f.settle(t, tc.requestType, "default-"+name, tc.result, tc.err)
+			assert.Equal(t, int64(10200), f.limit("rl-net").TokenCurrentUsage, "cached reads count by default")
+			assert.Equal(t, int64(10200), f.limit("rl-gross").TokenCurrentUsage)
+			assert.Equal(t, f.limit("rl-gross").RequestCurrentUsage, f.limit("rl-net").RequestCurrentUsage)
+		})
+	}
+}
+
+// cachedReadResultCase is one shape of terminal usage the post hook charges: 10200 gross tokens of
+// which 9000 were read from the cache.
+type cachedReadResultCase struct {
+	requestType schemas.RequestType
+	result      *schemas.BifrostResponse
+	err         *schemas.BifrostError
+}
+
+// cachedReadResultCases lists every result shape a cache-bearing usage reaches the post hook in: chat,
+// responses, the terminal responses stream chunk, passthrough usage and usage billed on an error.
+func cachedReadResultCases() map[string]cachedReadResultCase {
+	return map[string]cachedReadResultCase{
+		"chat": {requestType: schemas.ChatCompletionRequest, result: chatUsageWithCache(9000, 0)},
+		"responses": {requestType: schemas.ResponsesRequest, result: &schemas.BifrostResponse{
+			ResponsesResponse: &schemas.BifrostResponsesResponse{Usage: responsesUsageWithCache(9000)},
+		}},
+		"responses stream terminal chunk": {requestType: schemas.ResponsesStreamRequest, result: &schemas.BifrostResponse{
+			ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type:     schemas.ResponsesStreamResponseTypeCompleted,
+				Response: &schemas.BifrostResponsesResponse{Usage: responsesUsageWithCache(9000)},
+			},
+		}},
+		"passthrough": {requestType: schemas.PassthroughRequest, result: &schemas.BifrostResponse{
+			PassthroughResponse: &schemas.BifrostPassthroughResponse{
+				StatusCode: 200,
+				PassthroughUsage: &schemas.BifrostPassthroughUsage{
+					LLMUsage: chatUsageWithCache(9000, 0).ChatResponse.Usage,
+				},
+			},
+		}},
+		"billed usage on error": {requestType: schemas.ChatCompletionStreamRequest, err: &schemas.BifrostError{
+			Error:       &schemas.ErrorField{Type: new(schemas.RequestCancelled), Message: "request cancelled"},
+			ExtraFields: schemas.BifrostErrorExtraFields{BilledUsage: chatUsageWithCache(9000, 0).ChatResponse.Usage},
+		}},
+	}
+}
+
+// TestRateLimitThatExcludesCachedReadsChargesNetTokens: one request charged to a limit that leaves
+// cached reads out and to one that does not. The first takes gross minus reads, the second the gross,
+// and both count the request, on every result shape the post hook reads usage from.
+func TestRateLimitThatExcludesCachedReadsChargesNetTokens(t *testing.T) {
+	for name, tc := range cachedReadResultCases() {
+		t.Run(name, func(t *testing.T) {
+			f := newCachedReadFixture(t, excludeCachedReads(t))
+			f.settle(t, tc.requestType, "net-"+name, tc.result, tc.err)
+			assert.Equal(t, int64(1200), f.limit("rl-net").TokenCurrentUsage, "the opted-in limit charges gross minus cached reads")
+			assert.Equal(t, int64(10200), f.limit("rl-gross").TokenCurrentUsage, "the default limit still charges the gross")
+			assert.Equal(t, f.limit("rl-gross").RequestCurrentUsage, f.limit("rl-net").RequestCurrentUsage, "both limits count the request the same way")
+		})
+	}
+}
+
+// TestRateLimitThatExcludesCachedReadsBoundsTheReadCount: a missing read detail charges the gross,
+// reads above the gross charge nothing, negative reads charge the gross, and a fully cached call charges
+// no tokens but still counts as a request. The default limit charges the gross every time.
+func TestRateLimitThatExcludesCachedReadsBoundsTheReadCount(t *testing.T) {
+	for name, tc := range map[string]struct {
+		read    int
+		wantNet int64
+	}{
+		"no read detail":        {read: 0, wantNet: 10200},
+		"reads above gross":     {read: 20000, wantNet: 0},
+		"negative reads":        {read: -500, wantNet: 10200},
+		"every token is a read": {read: 10200, wantNet: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCachedReadFixture(t, excludeCachedReads(t))
+			f.settle(t, schemas.ChatCompletionRequest, "bounds-"+name, chatUsageWithCache(tc.read, 0), nil)
+			assert.Equal(t, tc.wantNet, f.limit("rl-net").TokenCurrentUsage)
+			assert.Equal(t, int64(10200), f.limit("rl-gross").TokenCurrentUsage)
+			assert.Equal(t, int64(1), f.limit("rl-net").RequestCurrentUsage, "the call still counts as a request")
+			assert.Equal(t, int64(1), f.limit("rl-gross").RequestCurrentUsage)
+		})
+	}
+}
+
+// TestRateLimitThatExcludesCachedReadsStillCountsCacheWrites: tokens written to the cache count toward
+// every limit; only the reads are left out.
+func TestRateLimitThatExcludesCachedReadsStillCountsCacheWrites(t *testing.T) {
+	f := newCachedReadFixture(t, excludeCachedReads(t))
+	result := chatUsageWithCache(6000, 3000)
+	result.ChatResponse.Usage.PromptTokensDetails.CachedWriteTokenDetails = &schemas.ChatCachedWriteTokenDetails{
+		CachedWriteTokens5m: 1000, CachedWriteTokens1h: 2000,
+	}
+	f.settle(t, schemas.ChatCompletionRequest, "writes", result, nil)
+	assert.Equal(t, int64(4200), f.limit("rl-net").TokenCurrentUsage, "gross minus the 6000 reads; the 3000 writes stay counted")
+	assert.Equal(t, int64(10200), f.limit("rl-gross").TokenCurrentUsage)
+}
+
+// TestReportUsageChargesModelScopedRateLimitsTheirModelsTokens pins how a settled job charges rate
+// limits today: the aggregate limits take the job's total, and each model-scoped limit takes its own
+// model's tokens, cached reads included.
+func TestReportUsageChargesModelScopedRateLimitsTheirModelsTokens(t *testing.T) {
+	f := newJobCachedReadFixture(t, nil)
+	require.NoError(t, f.plugin.ReportUsage(context.Background(), f.report(nil)))
+
+	assert.Equal(t, int64(1000), f.limit("agg-net").TokenCurrentUsage)
+	assert.Equal(t, int64(1000), f.limit("agg-gross").TokenCurrentUsage)
+	assert.Equal(t, int64(300), f.limit("m5-rl").TokenCurrentUsage, "gpt-5 takes its own share")
+	assert.Equal(t, int64(700), f.limit("m4o-rl").TokenCurrentUsage, "gpt-4o takes its own share")
+	for _, id := range []string{"agg-net", "agg-gross", "m5-rl", "m4o-rl"} {
+		assert.Equal(t, int64(1), f.limit(id).RequestCurrentUsage, id)
+	}
+}
+
+// TestReportUsageLeavesEachModelsOwnCachedReadsOut: a settled job whose aggregate carries cached
+// reads charges each opted-in limit its own net. A model with no reads keeps its whole share on its
+// model-scoped limit (the aggregate's reads never reach it), a model with reads is charged its own
+// net, and the aggregate limits take net and gross by their policy.
+func TestReportUsageLeavesEachModelsOwnCachedReadsOut(t *testing.T) {
+	f := newJobCachedReadFixture(t, excludeCachedReads(t))
+	require.NoError(t, f.plugin.ReportUsage(context.Background(), f.report(func(r *jobaccounting.UsageReport) {
+		r.CachedReadTokens = 600
+		r.ModelUsage[1].CachedReadTokens = 600
+	})))
+
+	assert.Equal(t, int64(400), f.limit("agg-net").TokenCurrentUsage, "aggregate net: 1000 minus 600 reads")
+	assert.Equal(t, int64(1000), f.limit("agg-gross").TokenCurrentUsage, "the default aggregate limit charges the gross")
+	assert.Equal(t, int64(300), f.limit("m5-rl").TokenCurrentUsage, "gpt-5 read nothing from the cache, so its limit takes its whole share")
+	assert.Equal(t, int64(100), f.limit("m4o-rl").TokenCurrentUsage, "gpt-4o's limit takes 700 minus its own 600 reads")
+	for _, id := range []string{"agg-net", "agg-gross", "m5-rl", "m4o-rl"} {
+		assert.Equal(t, int64(1), f.limit(id).RequestCurrentUsage, id)
+	}
+}
+
+// jobCachedReadFixture holds a key with model-scoped rate limits for gpt-5 (m5-rl) and gpt-4o (m4o-rl),
+// plus two aggregate limits a settled job names directly (agg-net and agg-gross).
+type jobCachedReadFixture struct {
+	store  GovernanceStore
+	plugin *GovernancePlugin
+}
+
+// newJobCachedReadFixture builds the job fixture; optOut is applied to agg-net, m5-rl and m4o-rl, and
+// agg-gross always keeps the default.
+func newJobCachedReadFixture(t *testing.T, optOut func(*configstoreTables.TableRateLimit)) *jobCachedReadFixture {
+	t.Helper()
+	logger := NewMockLogger()
+	providerName := "openai"
+	vkID := "vk-jobs"
+
+	aggNet := buildRateLimit("agg-net", 1_000_000_000, 1_000_000)
+	aggGross := buildRateLimit("agg-gross", 1_000_000_000, 1_000_000)
+	m5 := buildRateLimit("m5-rl", 1_000_000_000, 1_000_000)
+	m4o := buildRateLimit("m4o-rl", 1_000_000_000, 1_000_000)
+	if optOut != nil {
+		for _, rl := range []*configstoreTables.TableRateLimit{aggNet, m5, m4o} {
+			optOut(rl)
+		}
+	}
+	vk := buildVirtualKeyWithRateLimit(vkID, "sk-bf-jobs", "Jobs VK", aggNet)
+	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{
+		buildProviderConfigWithRateLimit("openai", []string{"*"}, aggGross),
+	}
+	mc5 := buildVKScopedModelConfig("mc-gpt5", "gpt-5", &providerName, vkID, nil, m5)
+	mc4o := buildVKScopedModelConfig("mc-gpt4o", "gpt-4o", &providerName, vkID, nil, m4o)
+
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
+		ModelConfigs: []configstoreTables.TableModelConfig{*mc5, *mc4o},
+		RateLimits:   []configstoreTables.TableRateLimit{*aggNet, *aggGross, *m5, *m4o},
+	}, nil, nil)
+	require.NoError(t, err)
+
+	resolver := budgetResolverForTest(t, store, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	t.Cleanup(func() { _ = tracker.Cleanup() })
+	return &jobCachedReadFixture{store: store, plugin: &GovernancePlugin{ctx: context.Background(), store: store, tracker: tracker}}
+}
+
+// limit returns the live counters of one rate limit.
+func (f *jobCachedReadFixture) limit(id string) *configstoreTables.TableRateLimit {
+	return f.store.GetGovernanceData(context.Background()).RateLimits[id]
+}
+
+// report is a settled job of 1000 tokens across gpt-5 (300) and gpt-4o (700), naming the aggregate
+// limits; edit adjusts it before it is returned.
+func (f *jobCachedReadFixture) report(edit func(*jobaccounting.UsageReport)) jobaccounting.UsageReport {
+	r := jobaccounting.UsageReport{
+		RequestID:    "batch-cost:openai:cached-reads",
+		Provider:     schemas.OpenAI,
+		Cost:         1,
+		TokensUsed:   1000,
+		RateLimitIDs: []string{"agg-net", "agg-gross"},
+		VirtualKeyID: "vk-jobs",
+		ModelUsage: []jobaccounting.ModelUsage{
+			{Model: "gpt-5", Cost: 0.3, TokensUsed: 300},
+			{Model: "gpt-4o", Cost: 0.7, TokensUsed: 700},
+		},
+	}
+	if edit != nil {
+		edit(&r)
+	}
+	return r
+}
+
+// cachedReadBudgetFixture is a virtual key with a budget, a token and request limit of its own
+// (rl-key) and a request-only limit on its openai provider config (rl-requests), both set to leave
+// cached reads out.
+type cachedReadBudgetFixture struct {
+	store   *LocalGovernanceStore
+	tracker *UsageTracker
+}
+
+// newCachedReadBudgetFixture builds the key and a tracker charging it.
+func newCachedReadBudgetFixture(t *testing.T) *cachedReadBudgetFixture {
+	t.Helper()
+	logger := NewMockLogger()
+	budget := buildBudget("budget-cache", 1_000_000, "1h")
+	keyLimit := buildRateLimit("rl-key", 1_000_000_000, 1_000_000)
+	hour := "1h"
+	requestsOnly := &configstoreTables.TableRateLimit{
+		ID: "rl-requests", RequestMaxLimit: ptrInt64(1_000_000), RequestResetDuration: &hour, RequestLastReset: time.Now(),
+	}
+	keyLimit.ExcludeCachedReadTokens = true
+	requestsOnly.ExcludeCachedReadTokens = true
+	vk := buildVirtualKeyWithBudget("vk-cache-budget", "sk-bf-cache-budget", "Cache budget VK", budget)
+	vk.RateLimit, vk.RateLimitID = keyLimit, &keyLimit.ID
+	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{
+		buildProviderConfigWithRateLimit("openai", []string{"*"}, requestsOnly),
+	}
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		Budgets:     []configstoreTables.TableBudget{*budget},
+		RateLimits:  []configstoreTables.TableRateLimit{*keyLimit, *requestsOnly},
+	}, nil, nil)
+	require.NoError(t, err)
+	tracker := NewUsageTracker(context.Background(), store, budgetResolverForTest(t, store, nil, logger), nil, logger)
+	t.Cleanup(func() { _ = tracker.Cleanup() })
+	return &cachedReadBudgetFixture{store: store, tracker: tracker}
+}
+
+// charge settles one successful request on the key: cost dollars and 10200 tokens, reads of them
+// served from the prompt cache, attributed to a request that started at startedAt.
+func (f *cachedReadBudgetFixture) charge(t *testing.T, id string, startedAt time.Time, cost float64, reads int64) {
+	t.Helper()
+	update := &UsageUpdate{
+		RequestID: id, RequestStartedAt: startedAt, Success: true, HasUsageData: true, Cost: cost, TokensUsed: 10200,
+		CachedReadTokens: reads,
+	}
+	f.tracker.UpdateUsage(context.Background(), settleLimits(f.store, "sk-bf-cache-budget", schemas.OpenAI, "gpt-4o", update))
+}
+
+// TestCachedReadOptOutLeavesBudgetsAndRequestCountsAsTheyWere pins what leaving cached reads out
+// of a rate limit must not change: the budget is charged the request's full cost, every limit counts
+// each request once, and a request-only limit stays without a token cap. The key's own limit is
+// charged net, which shows the setting is on while the budget and request counts stay whole.
+func TestCachedReadOptOutLeavesBudgetsAndRequestCountsAsTheyWere(t *testing.T) {
+	ctx := context.Background()
+	f := newCachedReadBudgetFixture(t)
+	f.charge(t, "first", time.Time{}, 1.5, 9000)
+	f.charge(t, "second", time.Time{}, 0.5, 9000)
+
+	assert.InDelta(t, 2.0, f.store.LoadBudget(ctx, "budget-cache").CurrentUsage, 1e-9, "the budget takes the full cost")
+	key := f.store.LoadRateLimit(ctx, "rl-key")
+	require.True(t, key.ExcludeCachedReadTokens, "the key's limit leaves cached reads out")
+	assert.Equal(t, int64(2400), key.TokenCurrentUsage, "the key's limit takes 10200 minus 9000 reads, twice")
+	assert.Equal(t, int64(2), key.RequestCurrentUsage)
+	requests := f.store.LoadRateLimit(ctx, "rl-requests")
+	assert.Equal(t, int64(2), requests.RequestCurrentUsage, "a request-only limit counts each request")
+	assert.Nil(t, requests.TokenMaxLimit, "a request-only limit gains no token cap")
+}
+
+// TestUsageResetBeforeAChargeKeepsTheChargeOutOfALimitThatLeavesCachedReadsOut pins how a reset that
+// lands while a request is in flight works on such a limit: a request that started before the reset
+// adds neither tokens nor a request, one that starts at the reset is counted, and reads stay out of
+// what the limit takes after the reset.
+func TestUsageResetBeforeAChargeKeepsTheChargeOutOfALimitThatLeavesCachedReadsOut(t *testing.T) {
+	ctx := context.Background()
+	f := newCachedReadBudgetFixture(t)
+	cutoff := time.Now().UTC()
+	_, ok := f.store.ResetRateLimitAt(ctx, "rl-key", &cutoff, &cutoff)
+	require.True(t, ok)
+
+	f.charge(t, "started-before", cutoff.Add(-time.Second), 0, 9000)
+	key := f.store.LoadRateLimit(ctx, "rl-key")
+	assert.Zero(t, key.TokenCurrentUsage, "a request from before the reset adds no tokens")
+	assert.Zero(t, key.RequestCurrentUsage, "and no request")
+
+	f.charge(t, "started-at", cutoff, 0, 0)
+	key = f.store.LoadRateLimit(ctx, "rl-key")
+	assert.Equal(t, int64(10200), key.TokenCurrentUsage, "a request with no reads is charged its total")
+	assert.Equal(t, int64(1), key.RequestCurrentUsage)
+
+	f.charge(t, "started-after", cutoff.Add(time.Second), 0, 9000)
+	key = f.store.LoadRateLimit(ctx, "rl-key")
+	assert.Equal(t, int64(11400), key.TokenCurrentUsage, "a request after the reset adds its total minus its reads")
+	assert.Equal(t, int64(2), key.RequestCurrentUsage)
+}
+
+// TestBumpRateLimitUsageByTakesCarriedDeltasAsGiven pins how usage carried from elsewhere is folded
+// into a limit that leaves cached reads out: the token and request deltas, negative ones included, are
+// added exactly as given.
+func TestBumpRateLimitUsageByTakesCarriedDeltasAsGiven(t *testing.T) {
+	ctx := context.Background()
+	store := newStandaloneStore(t)
+	rl := buildRateLimit("rl-carried", 1_000_000_000, 1_000_000)
+	rl.ExcludeCachedReadTokens = true
+	putRateLimit(t, store, rl.ID, rl)
+
+	require.NoError(t, store.BumpRateLimitUsageBy(ctx, rl.ID, 9420, 1))
+	got := store.LoadRateLimit(ctx, rl.ID)
+	require.True(t, got.ExcludeCachedReadTokens, "the limit leaves cached reads out")
+	assert.Equal(t, int64(9420), got.TokenCurrentUsage, "carried tokens are not reduced by any cached read count")
+	assert.Equal(t, int64(1), got.RequestCurrentUsage)
+
+	require.NoError(t, store.BumpRateLimitUsageBy(ctx, rl.ID, -420, 0))
+	assert.Equal(t, int64(9000), store.LoadRateLimit(ctx, rl.ID).TokenCurrentUsage, "a negative delta is taken as given too")
+}
+
+// TestUsageSettlementKeepsTheRequestStartForResetChecks pins what the settlement value hands the
+// reset check: the start instant to the nanosecond whatever its location, the zero time as no start,
+// the same instant after truncation to the log timestamp precision, and the same answer from
+// countsAfterUsageReset for a start before, at and after the reset.
+func TestUsageSettlementKeepsTheRequestStartForResetChecks(t *testing.T) {
+	zone := time.FixedZone("UTC+5:30", 5*3600+1800)
+	started := time.Date(2026, 3, 1, 10, 0, 0, 123456789, zone)
+	got := usageSettlementOf(withUsageSettlement(context.Background(), started, 0)).startedAt()
+	assert.True(t, got.Equal(started), "the start instant survives: got %v want %v", got, started)
+	assert.Equal(t, started.UnixNano(), got.UnixNano())
+
+	assert.True(t, usageSettlementOf(withUsageSettlement(context.Background(), time.Time{}, 0)).startedAt().IsZero(), "no start time stays none")
+	assert.True(t, usageSettlementOf(withUsageSettlement(context.Background(), time.Time{}, 9000)).startedAt().IsZero(), "a read count alone carries no start time")
+	assert.True(t, usageSettlementOf(context.Background()).startedAt().IsZero(), "a context without a settlement has no start time")
+
+	for _, precision := range []time.Duration{0, time.Microsecond, time.Millisecond, time.Second} {
+		assert.Equal(t, started.Truncate(precision).UnixNano(), got.Truncate(precision).UnixNano(), "truncated to %v", precision)
+	}
+
+	reset := started.Truncate(time.Millisecond).UnixNano()
+	for name, tc := range map[string]struct {
+		start time.Time
+		want  bool
+	}{
+		"before the reset": {started.Add(-time.Millisecond), false},
+		"at the reset":     {started.Truncate(time.Millisecond), true},
+		"after the reset":  {started.Add(time.Millisecond), true},
+		"no start time":    {time.Time{}, true},
+	} {
+		carried := usageSettlementOf(withUsageSettlement(context.Background(), tc.start, 0)).startedAt().Truncate(time.Millisecond)
+		assert.Equal(t, tc.want, countsAfterUsageReset(carried, reset), name)
+		assert.Equal(t, countsAfterUsageReset(tc.start.Truncate(time.Millisecond), reset), countsAfterUsageReset(carried, reset), "%s: same answer as the start itself", name)
+	}
+}
+
+// benchRateLimit is a rate limit with caps and windows no benchmark run reaches, so every charge is
+// a plain add with no reset; exclude sets whether it leaves cached reads out.
+func benchRateLimit(id string, exclude bool) *configstoreTables.TableRateLimit {
+	rl := buildRateLimit(id, 1<<60, 1<<60)
+	window := "1h"
+	rl.TokenResetDuration, rl.RequestResetDuration = &window, &window
+	rl.ExcludeCachedReadTokens = exclude
+	return rl
+}
+
+// newBenchChargeStore loads a store holding the given rate limits behind one virtual key.
+func newBenchChargeStore(b *testing.B, limits ...*configstoreTables.TableRateLimit) *LocalGovernanceStore {
+	b.Helper()
+	rows := make([]configstoreTables.TableRateLimit, 0, len(limits))
+	for _, rl := range limits {
+		rows = append(rows, *rl)
+	}
+	store, err := newTestGovernanceStore(b, NewMockLogger(), &configstore.GovernanceConfig{RateLimits: rows}, nil, nil)
+	require.NoError(b, err)
+	return store
+}
+
+// benchLimits names rate limits as the list a request is charged to.
+func benchLimits(ids ...string) []schemas.Limit {
+	limits := make([]schemas.Limit, 0, len(ids))
+	for _, id := range ids {
+		limits = append(limits, schemas.Limit{ID: id})
+	}
+	return limits
+}
+
+// BenchmarkChargeRateLimits measures one request's rate limit charge: no limits, one limit that
+// counts cached reads, one that leaves them out, one that leaves them out of a usage with no read
+// detail, four limits of mixed policy, and parallel charges to one hot limit.
+func BenchmarkChargeRateLimits(b *testing.B) {
+	started := time.Now()
+	withReads := withUsageSettlement(context.Background(), started, 9000)
+	noReads := withUsageSettlement(context.Background(), started, 0)
+	for _, bc := range []struct {
+		name   string
+		ctx    context.Context
+		limits []*configstoreTables.TableRateLimit
+	}{
+		{name: "no limits", ctx: withReads},
+		{name: "flag off", ctx: withReads, limits: []*configstoreTables.TableRateLimit{benchRateLimit("rl", false)}},
+		{name: "flag on", ctx: withReads, limits: []*configstoreTables.TableRateLimit{benchRateLimit("rl", true)}},
+		{name: "flag on without read detail", ctx: noReads, limits: []*configstoreTables.TableRateLimit{benchRateLimit("rl", true)}},
+		{name: "mixed policies", ctx: withReads, limits: []*configstoreTables.TableRateLimit{
+			benchRateLimit("rl-a", true), benchRateLimit("rl-b", false), benchRateLimit("rl-c", true), benchRateLimit("rl-d", false),
+		}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			store := newBenchChargeStore(b, bc.limits...)
+			ids := make([]string, 0, len(bc.limits))
+			for _, rl := range bc.limits {
+				ids = append(ids, rl.ID)
+			}
+			limits := benchLimits(ids...)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := store.ChargeRateLimits(bc.ctx, limits, 10200, true, true); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	b.Run("parallel hot limit", func(b *testing.B) {
+		store := newBenchChargeStore(b, benchRateLimit("rl", true))
+		limits := benchLimits("rl")
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if err := store.ChargeRateLimits(withReads, limits, 10200, true, true); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+	})
+}
+
+// BenchmarkPostHookWorkerCachedReads measures the post hook's accounting of one chat result whose
+// usage is mostly cached reads, charged to a key's limit that counts them and to one that does not.
+func BenchmarkPostHookWorkerCachedReads(b *testing.B) {
+	for _, exclude := range []bool{false, true} {
+		name := "flag off"
+		if exclude {
+			name = "flag on"
+		}
+		b.Run(name, func(b *testing.B) {
+			logger := NewMockLogger()
+			net := benchRateLimit("rl-net", exclude)
+			gross := benchRateLimit("rl-gross", false)
+			vk := buildVirtualKeyWithRateLimit("vk-bench", "sk-bf-bench", "Bench VK", net)
+			vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{
+				buildProviderConfigWithRateLimit("openai", []string{"*"}, gross),
+			}
+			store, err := newTestGovernanceStore(b, logger, &configstore.GovernanceConfig{
+				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+				RateLimits:  []configstoreTables.TableRateLimit{*net, *gross},
+			}, nil, nil)
+			require.NoError(b, err)
+			resolver := budgetResolverForTest(b, store, nil, logger)
+			tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+			b.Cleanup(func() { _ = tracker.Cleanup() })
+			plugin := &GovernancePlugin{ctx: context.Background(), store: store, tracker: tracker}
+			settled := settleLimits(store, "sk-bf-bench", schemas.OpenAI, "gpt-4o", &UsageUpdate{})
+			result := chatUsageWithCache(9000, 0)
+			started := time.Now()
+			b.ReportAllocs()
+			for b.Loop() {
+				// An empty request ID is never deduplicated, so every iteration charges.
+				plugin.postHookWorker(result, nil, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, "", "", started, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+			}
+		})
+	}
 }

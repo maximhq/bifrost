@@ -2,9 +2,11 @@ package lib
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -28,6 +30,12 @@ func SetLiveStore(store *livestore.Store) {
 	presetStoreMu.Lock()
 	presetStore = store
 	presetStoreMu.Unlock()
+}
+
+// RoleLabel is the live-store label of what a table holds for the callers of one role, so a change to
+// the role's permissions clears it with one Store.DeleteByLabel.
+func RoleLabel(roleID uint) string {
+	return livestore.EncodeKey("role", strconv.FormatUint(uint64(roleID), 10))
 }
 
 // LiveStoreLoadHook runs once LoadConfig has written everything it writes to the config store,
@@ -104,26 +112,6 @@ func loadLiveStore(ctx context.Context, config *Config) error {
 	return nil
 }
 
-// moveGovernanceContentToBoot moves the governance entity lists loadGovernanceConfig assembled
-// into the boot struct, where every config.json content kind waits for the live store, leaving
-// Config.GovernanceConfig its settings (auth, the complexity analyzer). From here on governance
-// and the admin API read the live store and the database, never these lists, and loadLiveStore
-// drops them with the boot struct.
-func (c *Config) moveGovernanceContentToBoot() {
-	g := c.GovernanceConfig
-	if g == nil || c.boot == nil {
-		return
-	}
-	c.boot.governance = &configstore.GovernanceConfig{
-		VirtualKeys: g.VirtualKeys, Teams: g.Teams, Customers: g.Customers,
-		Budgets: g.Budgets, RateLimits: g.RateLimits, ModelConfigs: g.ModelConfigs, Providers: g.Providers,
-		RoutingRules: g.RoutingRules, PricingOverrides: g.PricingOverrides,
-	}
-	g.VirtualKeys, g.Teams, g.Customers = nil, nil, nil
-	g.Budgets, g.RateLimits, g.ModelConfigs, g.Providers = nil, nil, nil, nil
-	g.RoutingRules, g.PricingOverrides = nil, nil
-}
-
 // oauth2SigningKeyCache names the cache holding the OAuth2 signing key, and
 // oauth2SigningKeyCacheKey is its one entry's key. The key is one config-store row, which by the
 // live store's rule would be a collection; it is a cache only because the gateway has always read
@@ -141,7 +129,8 @@ const (
 // or model discovery, and a provider written elsewhere routes once its refresh returns. Provider
 // keys are served from live.Views.ProviderKeyLists, which the store itself keeps current. Call it
 // once per live store, before live loads, so the configured providers are registered at boot too; a
-// test that builds its own live store calls it the same way. It fails when live is nil or already
+// test that builds its own live store calls it the same way. The compiled header matcher follows
+// the client settings record (see followClientSettings). It fails when live is nil or already
 // holds these tables.
 func (c *Config) AttachLiveStore(live *livestore.Store) error {
 	if live == nil {
@@ -173,23 +162,29 @@ func (c *Config) AttachLiveStore(live *livestore.Store) error {
 	live.Collections.MCPClients.Subscribe(func(context.Context, []livestore.Change[registry.MCPClient]) {
 		c.rebuildMCPHeaderAllowlist()
 	})
+	c.followClientSettings(live)
 	c.rebuildMCPHeaderAllowlist()
 	return nil
 }
 
-// bootConfig is the one place config.json content waits between the section loaders and the live
-// store. Settings (client, server, websocket, framework, auth, proxy and the rest) stay on Config;
-// everything config.json declares that becomes live-store data has a field here, and only here.
+// bootConfig is the one place config.json content and settings wait between the section loaders
+// and the live store. Everything config.json declares that becomes live-store data has a field
+// here, and only here: content kinds, and the settings kinds (client, framework, proxy, auth and
+// the complexity analyzer), which become one live-store record each. Settings read only at boot
+// and never written by the API (server, websocket) stay on Config.
 //
 // The rule every section loader follows:
 //  1. Parse and validate its section into its field below (merged with the config store's rows,
 //     where the loader merges).
-//  2. With a config store, sync that content into the database.
+//  2. With a config store, sync that content into the database, so the row a settings kind's
+//     loader reads holds what boot settled on.
 //  3. Never write a live-store collection: loadLiveStore is the one place collections are filled,
 //     with LoadAll from the database when there is a config store, and otherwise with LoadRecords
 //     from the records this struct builds (records). It then drops the struct, so nothing reads it
-//     after boot. Boot steps that run before the load read their content here. Live-store tables
-//     are filled by their owners instead (initFeatureFlags, loadDatasheetOverridesFromFile).
+//     after boot. Boot steps that run before the load read their content here, and the settings
+//     accessors (ClientSettings and the rest) return these fields until the records are loaded.
+//     Live-store tables are filled by their owners instead (initFeatureFlags,
+//     loadDatasheetOverridesFromFile).
 //
 // It exists only while LoadConfig runs: a loader called outside it (a test, or a later reload)
 // leaves it alone. Each field says what fills it and whether a gateway without a config store
@@ -206,10 +201,20 @@ type bootConfig struct {
 	mcpClients []*schemas.MCPClientConfig
 	// virtualMCPs is config.json's virtual MCPs, set by loadMCPConfig. Skipped without a config store.
 	virtualMCPs []schemas.VirtualMCPConfig
+	// client is loadClientConfig's client settings, the MCP settings among them, as written to the
+	// client config row. The client settings record without a config store.
+	client *configstore.ClientConfig
+	// framework is initFrameworkConfig's framework settings, as written to the framework config
+	// row. The framework settings record without a config store.
+	framework *configstoreTables.TableFrameworkConfig
+	// proxy is the global proxy in effect after loadGlobalProxyConfig and loadProxyConfig: the
+	// stored one, or config.json's once applied. The proxy settings record without a config store.
+	proxy *configstoreTables.GlobalProxyConfig
 	// governance is loadGovernanceConfig's entity lists (keys, teams, customers, budgets, rate
-	// limits, model configs, provider governance, routing rules and pricing overrides); its
-	// settings stay on Config.GovernanceConfig. Loaded without a config store, routing rules
-	// excepted: those need one.
+	// limits, model configs, provider governance, routing rules and pricing overrides) and its
+	// settings: the auth settings loadAuthConfig settles on and the complexity analyzer settings.
+	// The lists are loaded without a config store, routing rules excepted: those need one; the
+	// two settings become the auth and complexity settings records without a config store.
 	governance *configstore.GovernanceConfig
 	// webhooks is config.json's webhook endpoints, set by loadWebhooksConfig. Skipped without a
 	// config store.
@@ -231,13 +236,14 @@ type bootConfig struct {
 }
 
 // records builds the live store records a gateway without a config store loads, from b: the
-// providers with their keys and the governance lists. Every other content kind is skipped in that
-// mode, as its loader has always skipped it: MCP clients and virtual MCPs (loadMCPConfig warns that
-// the MCP manager will not be initialized), webhooks, agents, relays, model routers and routing
-// rules. Datasheet overrides and feature flags are tables their owners fill in both modes. Loading
-// a skipped kind in this mode means adding its records here and dropping its loader's early return.
+// providers with their keys, the governance lists and the settings records. Every other content
+// kind is skipped in that mode, as its loader has always skipped it: MCP clients and virtual MCPs
+// (loadMCPConfig warns that the MCP manager will not be initialized), webhooks, agents, relays,
+// model routers and routing rules. Datasheet overrides and feature flags are tables their owners
+// fill in both modes. Loading a skipped kind in this mode means adding its records here and
+// dropping its loader's early return.
 func (b *bootConfig) records(live *livestore.Store) []livestore.Record {
-	return FileOnlyRecords(live, b.providers, b.providerKeys, b.governance)
+	return append(FileOnlyRecords(live, b.providers, b.providerKeys, b.governance), b.settingsRecords(live)...)
 }
 
 // FileOnlyRecords wraps the records a gateway without a config store loads into live, as
@@ -270,33 +276,45 @@ func (b *bootConfig) uniqueKeyIDs() error {
 	return nil
 }
 
-// adminRetryBudget is how long an admin write keeps retrying the re-read of the rows it wrote when
-// its context has no deadline, as a *fasthttp.RequestCtx does not. With AdminRetry's wait of
-// 2*DBLookupDelay it allows the first read and up to two retries: enough to ride out a dropped
-// connection, a failover or a lock timeout, while the operator still gets an answer within seconds.
-// A peer applying a change made elsewhere has no one waiting and uses DBLookupRetry's longer run.
-const adminRetryBudget = DBLookupMaxRetries * DBLookupDelay
-
-// AdminRetry is the refresh options for an admin write re-reading the rows it just wrote: a read
-// that fails with an error is retried 2*DBLookupDelay apart, DBLookupRetry's wait, until the
-// context's deadline or, when it has none, for adminRetryBudget. A missing row is not retried:
-// this node just wrote it, so a row it cannot find was deleted since, and its record is removed as
-// on any refresh. When the retries run out the refresh returns the read's error, the previous
-// record stays, and the write answers 500. Callers spread it: Refresh(ctx, refs, AdminRetry()...).
-func AdminRetry() []livestore.RefreshOption {
-	return []livestore.RefreshOption{livestore.RetryErrorsWithin(adminRetryBudget, 2*DBLookupDelay)}
+// RefreshRetry is the one set of refresh options every write's re-read uses, on the node that took
+// the write and on a peer applying its message, and that a read of a row before a reload or of a
+// whole table uses too: a read that fails with an error is retried
+// livestore.DefaultWriteRetryWait apart until the context's deadline or, when it has none, as a
+// *fasthttp.RequestCtx does not, for livestore.DefaultWriteRetryBudget; and a row the read does
+// not find is read again DBLookupMaxRetries times, DBLookupDelay apart, when memory holds no record
+// for it (a row written elsewhere may not be readable here yet), then its record is removed. A row
+// whose record memory holds and that the read does not find was deleted, and its record is removed
+// at once (livestore.RetryMissing). When the retries run out the refresh returns the read's error,
+// the previous record stays, and the write answers 500. Callers spread it:
+// Refresh(ctx, refs, RefreshRetry()...).
+func RefreshRetry() []livestore.RefreshOption {
+	return []livestore.RefreshOption{
+		livestore.RetryMissing(DBLookupMaxRetries, DBLookupDelay),
+		livestore.RetryErrorsWithin(livestore.DefaultWriteRetryBudget, livestore.DefaultWriteRetryWait),
+	}
 }
 
-// DBLookupRetry is the refresh options for applying a change made elsewhere, whose row may not be
-// readable yet and whose failed read has no caller to report to: a row not found, or a read that
-// fails with an error, is retried DBLookupMaxRetries times, 2*DBLookupDelay apart, the same wait
-// the reload wrappers give their own row reads, and a missing row is never removed. Callers spread
-// it: Refresh(ctx, refs, DBLookupRetry()...).
-func DBLookupRetry() []livestore.RefreshOption {
-	return []livestore.RefreshOption{
-		livestore.RetryMissing(DBLookupMaxRetries, 2*DBLookupDelay),
-		livestore.RetryErrors(DBLookupMaxRetries, 2*DBLookupDelay),
+// RefreshLiveStore brings the rows a write just committed into the live store, with what refreshes
+// with them: one Refresh of refs, retried with RefreshRetry unless opts are given, which then apply
+// instead. When the read still fails, memory keeps the previous records and the error says the
+// write was saved but not loaded: it is a *SavedNotAppliedError, and for a row a livestore.KeepMissing
+// refresh did not find it also matches configstore.ErrNotFound. A nil live store is that error too: the write stands either
+// way.
+func RefreshLiveStore(ctx context.Context, live *livestore.Store, refs []livestore.Ref, opts ...livestore.RefreshOption) error {
+	if live == nil {
+		return &SavedNotAppliedError{Err: livestore.ErrNoLiveStore}
 	}
+	if len(opts) == 0 {
+		opts = RefreshRetry()
+	}
+	err := live.Refresh(ctx, refs, opts...)
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*livestore.MissingError](err); ok {
+		err = fmt.Errorf("%w: %w", configstore.ErrNotFound, err)
+	}
+	return &SavedNotAppliedError{Err: err}
 }
 
 // mcpClientExists reports whether b holds an MCP client with this name.
