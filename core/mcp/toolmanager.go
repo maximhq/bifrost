@@ -266,6 +266,7 @@ func (m *ToolsManager) GetCodeModeDependencies() *CodeModeDependencies {
 		ClientManager:         m.clientManager,
 		FetchNewRequestIDFunc: m.fetchNewRequestIDFunc,
 		CredentialStore:       m.credStore,
+		RecoverToolCall:       m.RecoverCodeModeToolCall,
 	}
 }
 
@@ -1182,21 +1183,7 @@ func (m *ToolsManager) attemptCallFailureRecovery(
 	if state != nil {
 		if tool, ok := stateDiscovery.GetTools()[toolName]; ok {
 			retryTool = &tool
-			readOnly := false
-			destructive := true
-			idempotent := false
-			if tool.Annotations != nil {
-				if tool.Annotations.ReadOnlyHint != nil {
-					readOnly = *tool.Annotations.ReadOnlyHint
-				}
-				if tool.Annotations.DestructiveHint != nil {
-					destructive = *tool.Annotations.DestructiveHint
-				}
-				if tool.Annotations.IdempotentHint != nil {
-					idempotent = *tool.Annotations.IdempotentHint
-				}
-			}
-			if !readOnly && destructive && !idempotent {
+			if !isRetrySafe(tool) {
 				m.logger.Debug("%s Skipping auth-failure auto-retry for destructive, non-idempotent tool %s", MCPLogPrefix, toolName)
 				retryOptedOut = true
 			}
@@ -1223,6 +1210,85 @@ func (m *ToolsManager) attemptCallFailureRecovery(
 		return nil, false, budgetExhausted
 	}
 	return retryResponse, true, false
+}
+
+// isRetrySafe reports whether a failed call to tool may be replayed automatically: a read-only,
+// non-destructive or idempotent tool. Missing hints take the MCP spec's own defaults
+// (destructiveHint true, idempotentHint false), so an unannotated tool is not retried.
+func isRetrySafe(tool schemas.ChatTool) bool {
+	readOnly := false
+	destructive := true
+	idempotent := false
+	if tool.Annotations != nil {
+		if tool.Annotations.ReadOnlyHint != nil {
+			readOnly = *tool.Annotations.ReadOnlyHint
+		}
+		if tool.Annotations.DestructiveHint != nil {
+			destructive = *tool.Annotations.DestructiveHint
+		}
+		if tool.Annotations.IdempotentHint != nil {
+			idempotent = *tool.Annotations.IdempotentHint
+		}
+	}
+	return readOnly || !destructive || idempotent
+}
+
+// RecoverCodeModeToolCall is attemptCallFailureRecovery for a tool call made from code mode,
+// which already holds the client it called (state) and the connection the call failed on
+// (conn). When callErr is a clean upstream auth rejection, or a dead session on a revision
+// with sessions, it heals the client's connection and, when the tool is safe to retry, runs
+// retry once on the fresh connection, handing it the tool as discovery now describes it. ctx
+// bounds the wait and the retry. It returns (recovered, budgetExhausted): whether the retry ran
+// and succeeded, and whether ctx's deadline ran out during recovery. When not recovered the
+// caller surfaces callErr, or a timeout when the budget ran out.
+func (m *ToolsManager) RecoverCodeModeToolCall(
+	ctx *schemas.BifrostContext,
+	state *schemas.MCPClientState,
+	conn *client.Client,
+	toolName string,
+	callErr error,
+	retry func(context.Context, *client.Client, *schemas.ChatTool) error,
+) (bool, bool) {
+	if state == nil || state.ExecutionConfig == nil {
+		return false, false
+	}
+	if !isAuthFailure(callErr) && !(isDeadSessionError(callErr) && hasProtocolSession(conn)) {
+		return false, false
+	}
+	executionConfig := state.ExecutionConfig
+	// A tool discovery does not list (a pre-hook may rename the call) has no
+	// annotations to vouch for a replay, so it is not retried.
+	tool, found := m.clientManager.GetToolsForClient(ctx, executionConfig.ID)[toolName]
+	retryOptedOut := !found
+	if found && !isRetrySafe(tool) {
+		m.logger.Debug("%s Skipping auto-retry for destructive, non-idempotent tool %s", MCPLogPrefix, toolName)
+		retryOptedOut = true
+	}
+	// A tool discovery does not list is never replayed (retryOptedOut); when a replay
+	// runs, serves below has already set this to the rediscovered tool.
+	var retryTool *schemas.ChatTool
+	if found {
+		retryTool = &tool
+	}
+	return m.recoverCall(ctx, toolName, state, executionConfig, m.executionTimeout(executionConfig), retryOptedOut,
+		func(state *schemas.MCPClientState) bool {
+			// The reconnect replaced discovery: the replay is judged and bound by the
+			// tool as the reconnected client now describes it. The connection is healed
+			// by the time this runs, so refusing the replay here leaves it healed.
+			updated, ok := m.clientManager.GetToolsForClient(ctx, state.ExecutionConfig.ID)[toolName]
+			if !ok {
+				return false
+			}
+			if !isRetrySafe(updated) {
+				m.logger.Debug("%s Skipping auto-retry for %s: rediscovered as destructive, non-idempotent", MCPLogPrefix, toolName)
+				return false
+			}
+			retryTool = &updated
+			return true
+		},
+		func(ctx context.Context, conn *client.Client) error {
+			return retry(ctx, conn, retryTool)
+		})
 }
 
 // recoverCall heals the connection a call failed on and, unless retryOptedOut, runs retry once on a
@@ -1279,6 +1345,14 @@ func (m *ToolsManager) recoverCall(
 	}
 	defer release()
 
+	// Discovery may have changed while the connection was acquired: as on the
+	// shared branch, serves judges the replay by the tool as discovery
+	// describes it now, and binds the retry to it.
+	if serves != nil && !serves(state) {
+		m.logger.Debug("%s Skipping retry for %s: the client no longer offers it as it did", MCPLogPrefix, label)
+		return false, false
+	}
+
 	retryCtx, cancel := context.WithTimeout(ctx, toolExecutionTimeout)
 	defer cancel()
 
@@ -1287,11 +1361,18 @@ func (m *ToolsManager) recoverCall(
 	retryWait.End()
 	if retryErr != nil {
 		m.logger.Debug("%s Auth-failure retry also failed for %s: %v", MCPLogPrefix, label, retryErr)
-		return false, false
+		return false, deadlinePassed(ctx)
 	}
 
 	m.logger.Debug("%s Auth-failure retry succeeded for %s", MCPLogPrefix, label)
 	return true, false
+}
+
+// deadlinePassed reports whether ctx's deadline has passed: a replay that failed by then ran
+// out of the call's remaining time rather than failing on its own.
+func deadlinePassed(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 // executionTimeout is config's own tool execution timeout, else the global one.
@@ -1370,9 +1451,20 @@ func (m *ToolsManager) recoverSharedConnection(
 			// that in-flight attempt for the remaining budget instead of
 			// giving up. When the error was a real reconnect failure there is
 			// no in-flight operation left and this returns immediately.
-			joined, joinErr := m.clientManager.AwaitReconnect(executionConfig.ID, time.Until(waitDeadline))
-			if !joined || joinErr != nil {
-				return false, false
+			// The join runs aside so that a canceled caller is not held for
+			// the rest of the budget; it ends on its own when the budget does.
+			joinResult := make(chan bool, 1)
+			go func() {
+				joined, joinErr := m.clientManager.AwaitReconnect(executionConfig.ID, time.Until(waitDeadline))
+				joinResult <- joined && joinErr == nil
+			}()
+			select {
+			case ok := <-joinResult:
+				if !ok {
+					return false, false
+				}
+			case <-ctx.Done():
+				return false, errors.Is(ctx.Err(), context.DeadlineExceeded)
 			}
 		}
 	case <-ctx.Done():
@@ -1424,7 +1516,7 @@ func (m *ToolsManager) recoverSharedConnection(
 	retryWait.End()
 	if retryErr != nil {
 		m.logger.Debug("%s Auth-failure retry after reconnect also failed for %s: %v", MCPLogPrefix, label, retryErr)
-		return false, false
+		return false, deadlinePassed(ctx)
 	}
 
 	m.logger.Debug("%s Auth-failure retry after reconnect succeeded for %s", MCPLogPrefix, label)
