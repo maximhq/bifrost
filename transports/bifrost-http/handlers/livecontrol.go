@@ -17,9 +17,16 @@ type LiveControlHandler struct {
 	gateway *liveGateway
 }
 
-// NewLiveControlHandler creates a new GPT Live session control handler.
-func NewLiveControlHandler(client *bifrost.Bifrost, config *lib.Config) *LiveControlHandler {
-	return &LiveControlHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}}
+// NewLiveControlHandler creates a new GPT Live session control handler. client and config are
+// required.
+func NewLiveControlHandler(client *bifrost.Bifrost, config *lib.Config) (*LiveControlHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("live control", "client")
+	}
+	if config == nil {
+		return nil, MissingDependency("live control", "config")
+	}
+	return &LiveControlHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}}, nil
 }
 
 // RegisterRoutes registers the session routes at the base path and the OpenAI integration paths.

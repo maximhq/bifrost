@@ -29,7 +29,7 @@ import { getErrorMessage, useCreateCustomerMutation, useUpdateCustomerMutation }
 import { CreateBudgetRequest, CreateCustomerRequest, Customer, UpdateCustomerRequest } from "@/lib/types/governance";
 import { Validator } from "@/lib/utils/validation";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import isEqual from "lodash.isequal";
+import { deepEqual } from "@/lib/utils/deepEqual";
 import { useEffect, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -135,7 +135,7 @@ export default function CustomerSheet({ open, onOpenChange, customer, onSuccess 
 		};
 		setFormData((prev) => ({
 			...prev,
-			isDirty: !isEqual(initialState, currentData),
+			isDirty: !deepEqual(initialState, currentData),
 		}));
 	}, [
 		formData.name,
@@ -342,7 +342,7 @@ export default function CustomerSheet({ open, onOpenChange, customer, onSuccess 
 
 	return (
 		<Sheet open={open} onOpenChange={onOpenChange}>
-			<SheetContent className="max-w-[900px] p-0 pt-4 sm:max-w-2xl" data-testid="customer-dialog-content">
+			<SheetContent resizeKey="customer" className="max-w-[900px] p-0 pt-4 sm:max-w-2xl" data-testid="customer-dialog-content">
 				<SheetHeader className="flex flex-col items-start px-0 py-4" headerClassName="mb-0 sticky -top-4 bg-card z-10 px-4 md:px-8">
 					<SheetTitle className="flex items-center gap-2">
 						{isEditing ? t("customers.sheet.editTitle") : t("customers.sheet.createTitle")}

@@ -42,6 +42,47 @@ users:
         description: Search by name or email
         schema:
           type: string
+      - name: user_type
+        in: query
+        description: Filter by kind of user. `human` returns people only and `service_account` returns service accounts only.
+        schema:
+          type: string
+          enum: [all, human, service_account]
+          default: all
+      - name: role_id
+        in: query
+        description: Filter by RBAC role. A role ID returns the users holding that role, `none` the users with no role, and `all` applies no filter.
+        schema:
+          type: string
+          default: all
+      - name: team_id
+        in: query
+        description: Return only the members of this team
+        schema:
+          type: string
+      - name: business_unit_id
+        in: query
+        description: Return only the users in this business unit
+        schema:
+          type: string
+      - name: sort_by
+        in: query
+        description: >-
+          Field to sort by. `name`, `email` and `role` sort A to Z by default and `created_at` newest first. `budget_used` is the fullest budget's share of its limit plus any active override,
+          `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request
+          windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and
+          `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts
+          read the limits the row shows (an access profile's when one governs it), and rows with nothing to
+          compare come last in either order.
+        schema:
+          type: string
+          enum: [name, email, role, created_at, budget_used, budget_spent, budget_limit, rate_limit_used, rate_limit_tokens, rate_limit_requests, rate_limit_token_limit, rate_limit_request_limit]
+      - name: sort_order
+        in: query
+        description: Sort direction
+        schema:
+          type: string
+          enum: [asc, desc]
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -74,7 +115,8 @@ users:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Create user
     description: |
-      Manually creates a new user in the organization.
+      Manually creates a new user in the organization. Set `is_service_account` to true and omit
+      `email` to create a service account instead of a human user.
     tags:
       - Users
     requestBody:
@@ -362,6 +404,57 @@ users-me-permissions:
           application/json:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
+      '404':
+        description: User not found
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+users-content-logging:
+  put:
+    operationId: setUserContentLogging
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+    summary: Set a user's content-logging decision
+    description: >
+      Available in Bifrost Enterprise only. Sets, flips or clears the user's own content-logging
+      decision and reloads the user on every node. The user sits below their business units and teams and above their virtual keys,
+      provider keys and access profiles. Requires Users (Update).
+    tags:
+      - Users
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        description: User ID
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/users.yaml#/SetUserContentLoggingRequest'
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Decision stored
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/users.yaml#/SetUserContentLoggingResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '404':
         description: User not found
         content:

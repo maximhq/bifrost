@@ -107,7 +107,7 @@ func (m *MCPManager) executeToolWithHooks(
 		}
 		// Resolve and acquire after PreMCPHook so policy plugins can reject denied
 		// MCP clients before any auth or transport work.
-		state, conn, release, prepErr := m.prepareToolExecution(ctx, preReq)
+		state, conn, resolvedTool, release, prepErr := m.prepareToolExecution(ctx, preReq)
 		if prepErr != nil {
 			return nil, prepErr
 		}
@@ -116,11 +116,13 @@ func (m *MCPManager) executeToolWithHooks(
 		// state == nil signals a code-mode tool: pass nil conn/config and
 		// ToolsManager.ExecuteTool routes directly to CodeMode.
 		var executionConfig *schemas.MCPClientConfig
+		var resolvedToolPtr *schemas.ChatTool
 		if state != nil {
 			executionConfig = state.ExecutionConfig
+			resolvedToolPtr = &resolvedTool
 		}
 
-		result, opErr := m.toolsManager.ExecuteTool(ctx, preReq, conn, executionConfig)
+		result, opErr := m.toolsManager.executeToolWithResolved(ctx, preReq, conn, executionConfig, resolvedToolPtr)
 		if opErr != nil {
 			return nil, opErr
 		}
@@ -138,20 +140,21 @@ func (m *MCPManager) executeToolWithHooks(
 }
 
 // prepareToolExecution resolves the tool to its owning MCP client and
-// acquires a connection. Returns (state, conn, release, err):
-//   - For regular MCP tools: state non-nil, conn is the live transport, release
-//     must be called by the caller (defer).
-//   - For code-mode tools: state nil, conn nil, release is a no-op. The caller
-//     forwards nil conn/config to ToolsManager.ExecuteTool which
+// acquires a connection. Returns (state, conn, resolvedTool, release, err):
+//   - For regular MCP tools: state non-nil, conn is the live transport, resolvedTool
+//     is the resolved schema/metadata copy from discovery, release must be called by
+//     the caller (defer).
+//   - For code-mode tools: state nil, conn nil, zero ChatTool value, release is a no-op.
+//     The caller forwards nil conn/config to ToolsManager.ExecuteTool which
 //     dispatches via the CodeMode implementation.
 //
 // Errors here mean the call should NOT run — neither the envelope plugin
 // gate nor the wire op. Typed errors (e.g. *MCPUserOAuthRequiredError)
 // propagate so the caller can stamp BifrostError.ExtraFields.
-func (m *MCPManager) prepareToolExecution(ctx *schemas.BifrostContext, request *schemas.BifrostMCPRequest) (*schemas.MCPClientState, *client.Client, func(), error) {
+func (m *MCPManager) prepareToolExecution(ctx *schemas.BifrostContext, request *schemas.BifrostMCPRequest) (*schemas.MCPClientState, *client.Client, schemas.ChatTool, func(), error) {
 	toolName := request.GetToolName()
 	if toolName == "" {
-		return nil, nil, nil, fmt.Errorf("tool call missing function name")
+		return nil, nil, schemas.ChatTool{}, nil, fmt.Errorf("tool call missing function name")
 	}
 
 	// Code-mode tools have no upstream client — skip client lookup. A narrowed request is refused
@@ -159,20 +162,21 @@ func (m *MCPManager) prepareToolExecution(ctx *schemas.BifrostContext, request *
 	codeMode := m.toolsManager.GetCodeMode()
 	if codeMode != nil && codeMode.IsCodeModeTool(toolName) {
 		if requestNarrowed(ctx) && !m.codeModeClientReachable(ctx) {
-			return nil, nil, nil, fmt.Errorf("tool '%s' is not permitted (no code mode client available to this request)", toolName)
+			return nil, nil, schemas.ChatTool{}, nil, fmt.Errorf("tool '%s' is not permitted (no code mode client available to this request)", toolName)
 		}
-		return nil, nil, func() {}, nil
+		return nil, nil, schemas.ChatTool{}, func() {}, nil
 	}
 
 	state, discovery := m.GetClientForTool(ctx, toolName)
 	if state == nil {
-		return nil, nil, nil, fmt.Errorf("tool '%s' is not available or not permitted", toolName)
+		return nil, nil, schemas.ChatTool{}, nil, fmt.Errorf("tool '%s' is not available or not permitted", toolName)
 	}
 	clientName := state.ExecutionConfig.Name
-	if err := checkToolExecutionPermitted(ctx, state, toolName, m.logger); err != nil {
-		return nil, nil, nil, err
+	if err := checkToolExecutionPermitted(ctx, state, m.withheld(state.ExecutionConfig.ID), toolName, m.logger); err != nil {
+		return nil, nil, schemas.ChatTool{}, nil, err
 	}
-	toolMeta := discovery.GetTools()[toolName].MCP
+	resolvedTool := discovery.GetTools()[toolName]
+	toolMeta := resolvedTool.MCP
 	// Marked before the app-only refusal, so a refused call's log says why.
 	if toolMeta != nil {
 		if toolMeta.UIResourceURI != "" {
@@ -183,7 +187,7 @@ func (m *MCPManager) prepareToolExecution(ctx *schemas.BifrostContext, request *
 		}
 	}
 	if !AppToolsAllowed(ctx) && !toolMeta.ModelVisible() {
-		return nil, nil, nil, fmt.Errorf("tool '%s' is not permitted (it is only callable from an MCP App)", toolName)
+		return nil, nil, schemas.ChatTool{}, nil, fmt.Errorf("tool '%s' is not permitted (it is only callable from an MCP App)", toolName)
 	}
 	// NeedsReauth is the one hard gate left besides Disabled: the credential
 	// is confirmed permanently dead (see connectToMCPClient's typed
@@ -206,13 +210,13 @@ func (m *MCPManager) prepareToolExecution(ctx *schemas.BifrostContext, request *
 	// (see failConnectAttempt) and still gets tool calls attempted normally;
 	// it self-heals to Healthy on the checker's next successful pass.
 	if state.State == schemas.MCPConnectionStateNeedsReauth {
-		return nil, nil, nil, fmt.Errorf("tool '%s' is unavailable: client %s needs re-authorization (its admin credential expired or was revoked)", toolName, clientName)
+		return nil, nil, schemas.ChatTool{}, nil, fmt.Errorf("tool '%s' is unavailable: client %s needs re-authorization (its admin credential expired or was revoked)", toolName, clientName)
 	}
 	conn, release, err := m.AcquireClientConn(ctx, state)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, schemas.ChatTool{}, nil, err
 	}
-	return state, conn, release, nil
+	return state, conn, resolvedTool, release, nil
 }
 
 // requestNarrowed reports whether the request carries an include list (virtual key, slug or
@@ -236,7 +240,9 @@ func (m *MCPManager) codeModeClientReachable(ctx *schemas.BifrostContext) bool {
 // for tool discovery, in the same order. Without these a caller could invoke a tool by
 // name that was deliberately hidden from the tool list.
 //
-//  1. Client lifecycle — a disabled client is not usable.
+//  1. Client lifecycle: a disabled client is not usable, and neither is one
+//     withheld from callers while it awaits its admin verification (withheld,
+//     see withheldFromCallers).
 //  2. Client allow-list — request-context MCPContextKeyIncludeClients.
 //  3. Tool allow-list   — client-level ToolsToExecute (most restrictive).
 //  4. Tool narrowing    — request-context MCPContextKeyIncludeTools.
@@ -248,12 +254,12 @@ func (m *MCPManager) codeModeClientReachable(ctx *schemas.BifrostContext) bool {
 // request, so neither the client's allow-list nor the caller's include lists apply.
 // The marker names one client and one exact prefixed tool, and both must match, so it
 // never authorizes a sibling or another client's tool.
-func checkToolExecutionPermitted(ctx *schemas.BifrostContext, state *schemas.MCPClientState, toolName string, logger schemas.Logger) error {
+func checkToolExecutionPermitted(ctx *schemas.BifrostContext, state *schemas.MCPClientState, withheld bool, toolName string, logger schemas.Logger) error {
 	clientName := state.ExecutionConfig.Name
 	if state.State == schemas.MCPConnectionStateDisabled {
 		return fmt.Errorf("tool '%s' is not permitted (client %s is disabled)", toolName, clientName)
 	}
-	if withheldFromCallers(state.State, state.ExecutionConfig) {
+	if withheld {
 		return fmt.Errorf("tool '%s' is not permitted (client %s awaits admin verification)", toolName, clientName)
 	}
 	if mcpvouch.Kind(ctx, clientName, toolName) == schemas.MCPToolCallKindInjected {

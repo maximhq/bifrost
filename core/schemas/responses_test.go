@@ -954,6 +954,40 @@ func TestResponsesMessageSurfacesToolSearchIdentity(t *testing.T) {
 	assert.False(t, hosted.IsClientToolSearchItem())
 }
 
+// A Gemini tool search item carries the signature Google issued as encrypted_content. A client
+// replaying it sends the item back verbatim, so the verbatim decode must surface the signature
+// for the Gemini converter to send back, and the bytes must still round-trip unchanged. An item
+// Bifrost builds with only a signature must not gain a null reasoning summary.
+func TestResponsesMessageSurfacesToolSearchSignature(t *testing.T) {
+	for _, raw := range []string{
+		`{"type":"tool_search_call","id":"ts_1","call_id":"ts_1","execution":"server","status":"completed","arguments":{"function_names":["f"]},"encrypted_content":"sig_call"}`,
+		`{"type":"tool_search_output","call_id":"ts_1","execution":"server","status":"completed","tools":[{"type":"function","name":"f"}],"encrypted_content":"sig_result"}`,
+	} {
+		var msg ResponsesMessage
+		require.NoError(t, Unmarshal([]byte(raw), &msg))
+		require.NotNil(t, msg.ResponsesReasoning, raw)
+		assert.Equal(t, gjson.Get(raw, "encrypted_content").String(), *msg.ResponsesReasoning.EncryptedContent)
+		encoded, err := MarshalSorted(msg)
+		require.NoError(t, err)
+		assert.Equal(t, raw, string(encoded))
+	}
+
+	var plain ResponsesMessage
+	require.NoError(t, Unmarshal([]byte(`{"type":"tool_search_call","id":"tsc_1","execution":"server","arguments":{}}`), &plain))
+	assert.Nil(t, plain.ResponsesReasoning, "an item without a signature gains no reasoning")
+
+	built := ResponsesMessage{
+		Type:                  Ptr(ResponsesMessageTypeToolSearchOutput),
+		ToolSearchOutputTools: json.RawMessage(`[{"type":"function","name":"f"}]`),
+		ResponsesToolMessage:  &ResponsesToolMessage{CallID: Ptr("ts_1"), Execution: Ptr("server")},
+		ResponsesReasoning:    &ResponsesReasoning{EncryptedContent: Ptr("sig")},
+	}
+	encoded, err := MarshalSorted(built)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(encoded, "summary").Exists(), string(encoded))
+	assert.Equal(t, "sig", gjson.GetBytes(encoded, "encrypted_content").String())
+}
+
 // An Anthropic tool_search_call replayed through /v1/responses (Bifrost's own output
 // echoed back) surfaces its name and tool_references, so the Anthropic rebuild keeps
 // the search variant and the discovered tools; the bytes still round-trip unchanged.
@@ -997,6 +1031,17 @@ func TestClientToolSearchFunctionName(t *testing.T) {
 		}
 		return tool
 	}
+	withDeferLoading := func(tool ResponsesTool, deferred bool) ResponsesTool {
+		tool.DeferLoading = Ptr(deferred)
+		return tool
+	}
+	namespace := func(deferLoading *bool, members ...ResponsesTool) ResponsesTool {
+		return ResponsesTool{Type: ResponsesToolTypeNamespace, Name: Ptr("mcp__demo"), DeferLoading: deferLoading,
+			ResponsesToolNamespace: &ResponsesToolNamespace{Tools: members}}
+	}
+	defaultNamespace := func(deferLoading *bool, members ...ResponsesTool) ResponsesTool {
+		return ResponsesTool{Type: ResponsesToolTypeNamespace, Name: Ptr("functions"), DeferLoading: deferLoading, ResponsesToolNamespace: &ResponsesToolNamespace{Tools: members}}
+	}
 	referenceHistory := []ResponsesMessage{
 		{Type: Ptr(ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &ResponsesToolMessage{CallID: Ptr("c1"), Name: Ptr("find_tools")}},
 		{Type: Ptr(ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &ResponsesToolMessage{CallID: Ptr("c1"), Output: &ResponsesToolMessageOutputStruct{
@@ -1015,6 +1060,18 @@ func TestClientToolSearchFunctionName(t *testing.T) {
 		{"nothing deferred", []ResponsesTool{function("tool_search", false), function("get_weather", false)}, nil, ""},
 		{"deferred search name is not the search", []ResponsesTool{function("tool_search", true)}, nil, ""},
 		{"no search function", []ResponsesTool{function("lookup", false), function("get_weather", true)}, nil, ""},
+		// Deferral inside a namespace counts the same way: the member's own defer_loading
+		// when set, otherwise the namespace's.
+		{"deferred namespace", []ResponsesTool{function("ToolSearch", false), namespace(Ptr(true), function("get_weather", false))}, nil, "ToolSearch"},
+		{"deferred member of an eager namespace", []ResponsesTool{function("ToolSearch", false), namespace(nil, function("get_weather", true))}, nil, "ToolSearch"},
+		// The default namespace is the top level under another spelling (Codex and
+		// UnwrapDefaultNamespaceTools treat functions.ToolSearch and ToolSearch alike).
+		{"search in the default namespace", []ResponsesTool{defaultNamespace(nil, function("ToolSearch", false)), namespace(Ptr(true), function("get_weather", false))}, nil, "ToolSearch"},
+		{"deferred search in the default namespace is not the search", []ResponsesTool{defaultNamespace(nil, function("ToolSearch", true)), namespace(Ptr(true), function("get_weather", false))}, nil, ""},
+		{"eager member of a deferred namespace", []ResponsesTool{function("ToolSearch", false), namespace(Ptr(true), withDeferLoading(function("get_weather", false), false))}, nil, ""},
+		// A default-namespace member inherits the namespace's defer_loading like any other.
+		{"search inheriting deferral from the default namespace is not the search", []ResponsesTool{defaultNamespace(Ptr(true), function("ToolSearch", false)), namespace(Ptr(true), function("get_weather", false))}, nil, ""},
+		{"eager search in a deferred default namespace", []ResponsesTool{defaultNamespace(Ptr(true), withDeferLoading(function("ToolSearch", false), false)), namespace(Ptr(true), function("get_weather", false))}, nil, "ToolSearch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, ClientToolSearchFunctionName(tc.tools, tc.input))
@@ -1667,6 +1724,37 @@ func TestDeepCopyResponsesMessagePreservesMediaResolution(t *testing.T) {
 	}
 }
 
+func TestDeepCopyResponsesMessagePreservesVideoMetadata(t *testing.T) {
+	messageType := ResponsesMessageTypeMessage
+	role := ResponsesInputMessageRoleUser
+	fileURL := "https://www.youtube.com/watch?v=abc123"
+
+	original := ResponsesMessage{
+		Type: &messageType,
+		Role: &role,
+		Content: &ResponsesMessageContent{
+			ContentBlocks: []ResponsesMessageContentBlock{{
+				Type:                                  ResponsesInputMessageContentBlockTypeFile,
+				ResponsesInputMessageContentBlockFile: &ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+				VideoMetadata:                         &VideoMetadata{FPS: new(2.0), StartOffset: new("2s"), EndOffset: new("12s")},
+			}},
+		},
+	}
+
+	copied := DeepCopyResponsesMessage(original)
+	got := copied.Content.ContentBlocks[0].VideoMetadata
+	want := original.Content.ContentBlocks[0].VideoMetadata
+	if got == nil {
+		t.Fatal("deep copy dropped the video metadata")
+	}
+	if got == want || got.FPS == want.FPS || got.StartOffset == want.StartOffset || got.EndOffset == want.EndOffset {
+		t.Error("copy aliases the original video metadata")
+	}
+	if got.FPS == nil || *got.FPS != 2 || got.StartOffset == nil || *got.StartOffset != "2s" || got.EndOffset == nil || *got.EndOffset != "12s" {
+		t.Fatalf("video metadata = %+v, want fps 2, 2s..12s", got)
+	}
+}
+
 // TestResponsesWebSearchSourceRoundTrip pins web_search_call action sources
 // through a decode -> re-encode cycle. OpenAI's hosted web search can return
 // specialized API sources ({"type":"api","name":"oai-weather"}) that carry a
@@ -1964,6 +2052,38 @@ func TestResponsesToolCallAsyncSurvives(t *testing.T) {
 		}
 		if copied.ResponsesToolMessage.Async == msg.ResponsesToolMessage.Async {
 			t.Fatalf("deep copy aliases the async pointer: %s", in)
+		}
+	}
+}
+
+// TestResponsesFunctionCallEncryptedArgsSurvive pins encrypted_function_args on
+// function_call items, including the empty list: Codex reads [] as "no argument is
+// encrypted", and an absent or null field as encrypted.
+func TestResponsesFunctionCallEncryptedArgsSurvive(t *testing.T) {
+	for _, in := range []string{
+		`{"type":"function_call","call_id":"call_1","name":"spawn_agent","namespace":"collaboration","arguments":"{\"message\":\"hi\"}","encrypted_function_args":[]}`,
+		`{"type":"function_call","call_id":"call_2","name":"spawn_agent","namespace":"collaboration","arguments":"{}","encrypted_function_args":["gAAAAB"]}`,
+		`{"type":"function_call","call_id":"call_3","name":"get_weather","arguments":"{}"}`,
+	} {
+		var msg ResponsesMessage
+		if err := Unmarshal([]byte(in), &msg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		for name, item := range map[string]ResponsesMessage{"original": msg, "deep copy": DeepCopyResponsesMessage(msg)} {
+			out, err := MarshalSorted(item)
+			if err != nil {
+				t.Fatalf("%s: marshal: %v", name, err)
+			}
+			var got, want any
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("%s: decode output: %v", name, err)
+			}
+			if err := json.Unmarshal([]byte(in), &want); err != nil {
+				t.Fatalf("%s: decode input: %v", name, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s: round trip mismatch\n got: %s\nwant: %s", name, out, in)
+			}
 		}
 	}
 }
@@ -2793,5 +2913,145 @@ func BenchmarkToolUsageUnmarshal(b *testing.B) {
 		if err := Unmarshal(body, &usage); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestResponsesMessageMarshalSummaryOnlyOnReasoningItems(t *testing.T) {
+	tests := []struct {
+		name        string
+		item        string
+		wantSummary string
+	}{
+		{name: "function_call with encrypted_content omits summary", item: `{"type":"function_call","id":"fc_1","call_id":"call_1","name":"spawn_agent","namespace":"collaboration","arguments":"{}","summary":null,"encrypted_content":"gAAAA"}`},
+		{name: "message with encrypted_content omits summary", item: `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}],"summary":null,"encrypted_content":"gAAAA"}`},
+		{name: "reasoning item keeps an empty summary", item: `{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"gAAAA"}`, wantSummary: `[]`},
+		{name: "reasoning item keeps summary text", item: `{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"t"}]}`, wantSummary: `[{"type":"summary_text","text":"t"}]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var msg ResponsesMessage
+			require.NoError(t, Unmarshal([]byte(tt.item), &msg))
+			out, err := Marshal(msg)
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, Unmarshal(out, &fields))
+			if strings.Contains(tt.item, "encrypted_content") {
+				require.JSONEq(t, `"gAAAA"`, string(fields["encrypted_content"]), "encrypted_content must survive: %s", out)
+			}
+			if tt.wantSummary == "" {
+				require.NotContains(t, fields, "summary", "OpenAI rejects summary on a non-reasoning item: %s", out)
+				return
+			}
+			require.JSONEq(t, tt.wantSummary, string(fields["summary"]), "%s", out)
+		})
+	}
+}
+
+// TestBifrostResponsesResponse_AccessProgramsRoundTrip pins OpenAI's
+// access_programs echo (Daybreak): it must survive decode, WithDefaults (the
+// /openai integration's shaping) and encode, so a client can see which cyber
+// program served the request. A response without it must not grow the key.
+func TestBifrostResponsesResponse_AccessProgramsRoundTrip(t *testing.T) {
+	raw := []byte(`{"id":"resp_1","object":"response","created_at":1,"model":"gpt-6.1-sol","status":"completed","output":[],"access_programs":{"cyber":"daybreak_blue"}}`)
+
+	var resp BifrostResponsesResponse
+	if err := Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	for name, r := range map[string]*BifrostResponsesResponse{"decoded": &resp, "WithDefaults": resp.WithDefaults()} {
+		encoded, err := MarshalSorted(r)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", name, err)
+		}
+		if !strings.Contains(string(encoded), `"access_programs":{"cyber":"daybreak_blue"}`) {
+			t.Errorf("%s: access_programs lost: %s", name, encoded)
+		}
+	}
+
+	var plain BifrostResponsesResponse
+	if err := Unmarshal([]byte(`{"id":"resp_2","object":"response","created_at":1,"model":"gpt-6.1-sol","output":[],"access_programs":null}`), &plain); err != nil {
+		t.Fatalf("unmarshal plain: %v", err)
+	}
+	encoded, err := MarshalSorted(plain.WithDefaults())
+	if err != nil {
+		t.Fatalf("marshal plain: %v", err)
+	}
+	if strings.Contains(string(encoded), `access_programs`) {
+		t.Errorf("implicit standard (null) must not emit access_programs: %s", encoded)
+	}
+}
+
+// TestAccessPrograms_PreservesUnknownMembers pins that access_programs members
+// Bifrost does not model reach OpenAI as sent. Dropping them turned a typo such
+// as {"cyebr":"daybreak_red"} into {}, which OpenAI serves under the model's
+// default program with no error; forwarded, OpenAI rejects it with a 400. A
+// non-string cyber (null) is forwarded verbatim for the same reason.
+func TestAccessPrograms_PreservesUnknownMembers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"typo member", `{"access_programs":{"cyebr":"daybreak_red"}}`, `{"access_programs":{"cyebr":"daybreak_red"}}`},
+		{"known plus future member", `{"access_programs":{"cyber":"daybreak_blue","bio":"standard"}}`, `{"access_programs":{"bio":"standard","cyber":"daybreak_blue"}}`},
+		{"null cyber", `{"access_programs":{"cyber":null}}`, `{"access_programs":{"cyber":null}}`},
+		{"known only", `{"access_programs":{"cyber":"standard"}}`, `{"access_programs":{"cyber":"standard"}}`},
+		{"empty object", `{"access_programs":{}}`, `{"access_programs":{}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var params ResponsesParameters
+			if err := Unmarshal([]byte(tc.in), &params); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			out, err := MarshalSorted(params)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if string(out) != tc.want {
+				t.Errorf("access_programs = %s, want %s", out, tc.want)
+			}
+		})
+	}
+}
+
+// BenchmarkDeepCopyResponsesMessage measures copying a message with a file block, without and with
+// video_metadata, and a function call, without and with encrypted_function_args, as retries and fallbacks do.
+func BenchmarkDeepCopyResponsesMessage(b *testing.B) {
+	build := func(vm *VideoMetadata) ResponsesMessage {
+		fileURL := "https://example.com/clip.mp4"
+		return ResponsesMessage{
+			Type: new(ResponsesMessageTypeMessage),
+			Role: new(ResponsesInputMessageRoleUser),
+			Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{
+				Type:                                  ResponsesInputMessageContentBlockTypeFile,
+				ResponsesInputMessageContentBlockFile: &ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+				VideoMetadata:                         vm,
+			}}},
+		}
+	}
+	call := func(encryptedArgs *[]string) ResponsesMessage {
+		return ResponsesMessage{
+			Type: new(ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &ResponsesToolMessage{
+				CallID: new("call_1"), Name: new("spawn_agent"), Namespace: new("collaboration"),
+				Arguments: new(`{"message":"Fix the login test"}`), EncryptedFunctionArgs: encryptedArgs,
+			},
+		}
+	}
+	for _, c := range []struct {
+		name string
+		msg  ResponsesMessage
+	}{
+		{"file_block", build(nil)},
+		{"video_metadata", build(&VideoMetadata{FPS: new(2.0), StartOffset: new("2s"), EndOffset: new("12s")})},
+		{"function_call", call(nil)},
+		{"function_call_plaintext_args", call(new([]string{}))},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = DeepCopyResponsesMessage(c.msg)
+			}
+		})
 	}
 }
