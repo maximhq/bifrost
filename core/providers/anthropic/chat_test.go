@@ -3,11 +3,13 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/providers/openai"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1552,9 +1554,29 @@ func makeSOResponseFormat(schemaName string) interface{} {
 
 // toolConversionProviders are the providers whose Anthropic-Messages-compatible
 // endpoints reject native `output_config.format` and must instead receive
-// structured output as a synthetic bf_so_* tool call. Any provider added here
-// in the future must also be added to the branch under test in chat.go/responses.go.
-var toolConversionProviders = []schemas.ModelProvider{schemas.Vertex, schemas.BedrockMantle, schemas.Azure}
+// structured output as a synthetic bf_so_* tool call. Keep this in sync with
+// ProviderRequiresSyntheticStructuredOutput (see TestProviderRequiresSyntheticStructuredOutput).
+var toolConversionProviders = []schemas.ModelProvider{schemas.Vertex, schemas.BedrockMantle}
+
+// nativeOutputConfigProviders are the Anthropic-Messages providers that accept
+// `output_config.format` and must receive it intact, with no synthetic tool.
+// Azure (Claude in Microsoft Foundry) belongs here: the synthetic tool cannot be
+// forced with thinking on or on models that reject forced tool_choice, so routing
+// Azure through it left the schema unenforced.
+var nativeOutputConfigProviders = []schemas.ModelProvider{schemas.Anthropic, schemas.Azure}
+
+func TestProviderRequiresSyntheticStructuredOutput(t *testing.T) {
+	for _, provider := range toolConversionProviders {
+		if !ProviderRequiresSyntheticStructuredOutput(provider) {
+			t.Errorf("expected %s to require the synthetic structured-output tool", provider)
+		}
+	}
+	for _, provider := range nativeOutputConfigProviders {
+		if ProviderRequiresSyntheticStructuredOutput(provider) {
+			t.Errorf("expected %s to use native output_config.format", provider)
+		}
+	}
+}
 
 // TestToAnthropicChatRequest_StructuredOutput_ToolConversion_NoThinking verifies that when
 // response_format=json_schema is sent to a provider whose native Anthropic endpoint rejects
@@ -1738,22 +1760,67 @@ func TestToAnthropicChatRequest_StructuredOutput_ToolConversion_ThinkingMaxToken
 	}
 }
 
-// TestToAnthropicChatRequest_StructuredOutput_NativeOutputConfig_Anthropic verifies the
-// negative case: a provider whose native Anthropic endpoint DOES support output_config.format
-// (i.e. Anthropic itself) gets the native field set and no synthetic tool is added. This is
-// the control that the regression (Azure missing from toolConversionProviders) would have
-// broken in reverse — Azure incorrectly took this branch instead of the tool-conversion one.
-func TestToAnthropicChatRequest_StructuredOutput_NativeOutputConfig_Anthropic(t *testing.T) {
-	rf := makeSOResponseFormat("my_schema")
+// TestToAnthropicChatRequest_StructuredOutput_KeepsTaskBudget checks that attaching the native
+// output_config.format keeps a task budget already placed on output_config, for a model whose
+// datasheet allows task budgets on that provider.
+func TestToAnthropicChatRequest_StructuredOutput_KeepsTaskBudget(t *testing.T) {
+	yes := true
+	providerUtils.SetCapabilityResolver(func(_ schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if model == "claude-opus-4-8" {
+			return &schemas.ModelCapabilities{SupportsTaskBudgets: &yes}
+		}
+		return nil
+	})
+	t.Cleanup(func() { providerUtils.SetCapabilityResolver(nil) })
+
+	for _, provider := range nativeOutputConfigProviders {
+		t.Run(string(provider), func(t *testing.T) {
+			rf := makeSOResponseFormat("my_schema")
+			bifrostReq := &schemas.BifrostChatRequest{
+				Provider: provider,
+				Model:    "claude-opus-4-8",
+				Input: []schemas.ChatMessage{
+					{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hello")}},
+				},
+				Params: &schemas.ChatParameters{
+					ResponseFormat: &rf,
+					TaskBudget:     &schemas.ChatTaskBudget{Type: "tokens", Total: 50000},
+				},
+			}
+
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			result, err := ToAnthropicChatRequest(ctx, bifrostReq)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.OutputConfig == nil || result.OutputConfig.Format == nil {
+				t.Fatalf("expected OutputConfig.Format to be set natively for %s", provider)
+			}
+			if result.OutputConfig.TaskBudget == nil || result.OutputConfig.TaskBudget.Total != 50000 {
+				t.Errorf("expected the task budget to be kept next to the format, got %+v", result.OutputConfig.TaskBudget)
+			}
+		})
+	}
+}
+
+// TestToAnthropicChatRequest_StructuredOutput_NullableTypeKeepsClientAnyOf checks that a property
+// combining a nullable type array with its own anyOf keeps the client's anyOf, so its enum still
+// constrains the output.
+func TestToAnthropicChatRequest_StructuredOutput_NullableTypeKeepsClientAnyOf(t *testing.T) {
+	var rf interface{}
+	if err := json.Unmarshal([]byte(`{"type":"json_schema","json_schema":{"name":"result","schema":{
+		"type":"object","properties":{"status":{"type":["string","null"],"anyOf":[{"type":"string","enum":["ok"]},{"type":"null"}]}},
+		"required":["status"],"additionalProperties":false}}}`), &rf); err != nil {
+		t.Fatal(err)
+	}
 	bifrostReq := &schemas.BifrostChatRequest{
-		Provider: schemas.Anthropic,
-		Model:    "claude-opus-4-6",
+		Provider: schemas.Azure,
+		Model:    "claude-opus-4-8",
 		Input: []schemas.ChatMessage{
 			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hello")}},
 		},
-		Params: &schemas.ChatParameters{
-			ResponseFormat: &rf,
-		},
+		Params: &schemas.ChatParameters{ResponseFormat: &rf},
 	}
 
 	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
@@ -1762,14 +1829,77 @@ func TestToAnthropicChatRequest_StructuredOutput_NativeOutputConfig_Anthropic(t 
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-
 	if result.OutputConfig == nil || result.OutputConfig.Format == nil {
-		t.Fatal("expected OutputConfig.Format to be set natively for Anthropic")
+		t.Fatal("expected OutputConfig.Format to be set natively")
 	}
+	var format struct {
+		Schema struct {
+			Properties map[string]map[string]interface{} `json:"properties"`
+		} `json:"schema"`
+	}
+	if err := json.Unmarshal(result.OutputConfig.Format, &format); err != nil {
+		t.Fatal(err)
+	}
+	status := format.Schema.Properties["status"]
+	branches, _ := status["anyOf"].([]interface{})
+	kept := false
+	for _, branch := range branches {
+		b, _ := branch.(map[string]interface{})
+		if enum, _ := b["enum"].([]interface{}); len(enum) == 1 && enum[0] == "ok" {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Errorf("expected the client's anyOf with enum [ok] to be kept, got %v", status)
+	}
+}
 
-	for _, tool := range result.Tools {
-		if len(tool.Name) > 6 && tool.Name[:6] == "bf_so_" {
-			t.Errorf("did not expect a synthetic bf_so_* tool for Anthropic, got %q", tool.Name)
+// TestToAnthropicChatRequest_StructuredOutput_NativeOutputConfig verifies the negative case:
+// providers whose Anthropic endpoint supports output_config.format (Anthropic, Azure) get the
+// native field and no synthetic tool or forced tool_choice, with thinking on or off and on
+// models that reject forced tool_choice (Opus 5.5).
+func TestToAnthropicChatRequest_StructuredOutput_NativeOutputConfig(t *testing.T) {
+	for _, provider := range nativeOutputConfigProviders {
+		for _, model := range []string{"claude-opus-4-6", "claude-opus-5-5"} {
+			for _, effort := range []string{"", "medium"} {
+				t.Run(fmt.Sprintf("%s/%s/effort=%q", provider, model, effort), func(t *testing.T) {
+					rf := makeSOResponseFormat("my_schema")
+					params := &schemas.ChatParameters{
+						MaxCompletionTokens: new(16000),
+						ResponseFormat:      &rf,
+					}
+					if effort != "" {
+						params.Reasoning = &schemas.ChatReasoning{Effort: &effort}
+					}
+					bifrostReq := &schemas.BifrostChatRequest{
+						Provider: provider,
+						Model:    model,
+						Input: []schemas.ChatMessage{
+							{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hello")}},
+						},
+						Params: params,
+					}
+
+					ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+					defer cancel()
+					result, err := ToAnthropicChatRequest(ctx, bifrostReq)
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+
+					if result.OutputConfig == nil || result.OutputConfig.Format == nil {
+						t.Fatalf("expected OutputConfig.Format to be set natively for %s", provider)
+					}
+					for _, tool := range result.Tools {
+						if strings.HasPrefix(tool.Name, "bf_so_") {
+							t.Errorf("did not expect a synthetic bf_so_* tool for %s, got %q", provider, tool.Name)
+						}
+					}
+					if result.ToolChoice != nil {
+						t.Errorf("did not expect a tool_choice for %s, got %+v", provider, result.ToolChoice)
+					}
+				})
+			}
 		}
 	}
 }

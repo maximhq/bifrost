@@ -5084,9 +5084,10 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 			}
 		}
 		if bifrostReq.Params.Text != nil {
-			// Vertex, Bedrock Mantle, and Azure don't accept native structured outputs
-			// (output_config.format), so convert to a tool instead.
-			if ProviderRequiresSyntheticStructuredOutput(bifrostReq.Provider) {
+			// Vertex and Bedrock Mantle don't accept native structured outputs
+			// (output_config.format), and no provider accepts them alongside citations,
+			// so both cases convert the schema to a tool instead.
+			if ProviderRequiresSyntheticStructuredOutput(bifrostReq.Provider) || responsesInputHasCitationsEnabled(bifrostReq.Input) {
 				if bifrostReq.Params.Text.Format != nil {
 					responseFormatTool, err := convertResponsesTextFormatToTool(ctx, bifrostReq.Params.Text)
 					if err != nil {
@@ -5109,36 +5110,21 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 					}
 				}
 			} else {
-				// Citations cannot be used together with Structured Outputs in anthropic.
-				hasCitationsEnabled := false
-				// loop over input messages and check if any message has citations enabled
-				for _, message := range bifrostReq.Input {
-					if message.Content == nil || message.Content.ContentBlocks == nil {
-						continue
-					}
-					if message.Content.ContentBlocks != nil {
-						for _, block := range message.Content.ContentBlocks {
-							if block.Type == schemas.ResponsesInputMessageContentBlockTypeFile &&
-								block.Citations != nil &&
-								block.Citations.Enabled != nil &&
-								*block.Citations.Enabled {
-								hasCitationsEnabled = true
-								break
-							}
-						}
-					}
-					if hasCitationsEnabled {
-						break
+				// The boolean schema false accepts nothing: refuse it, as the tool path
+				// does, rather than send an unconstrained schema.
+				if format := bifrostReq.Params.Text.Format; format != nil {
+					if _, _, err := format.JSONSchema.CompositeSchema(); err != nil {
+						return nil, err
 					}
 				}
-				if !hasCitationsEnabled {
-					// Use GA structured outputs (output_config.format) instead of beta (output_format)
-					outputFormat := convertResponsesTextConfigToAnthropicOutputFormat(bifrostReq.Params.Text)
-					if outputFormat != nil {
-						anthropicReq.OutputConfig = &AnthropicOutputConfig{
-							Format: outputFormat,
-						}
+				// Use GA structured outputs (output_config.format) instead of beta (output_format)
+				outputFormat := convertResponsesTextConfigToAnthropicOutputFormat(bifrostReq.Params.Text)
+				if outputFormat != nil {
+					// Keep what is already on output_config, such as the task budget.
+					if anthropicReq.OutputConfig == nil {
+						anthropicReq.OutputConfig = &AnthropicOutputConfig{}
 					}
+					anthropicReq.OutputConfig.Format = outputFormat
 				}
 			}
 		}

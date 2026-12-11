@@ -388,9 +388,9 @@ func TestAnthropicContainerUploadSurvivesNormalization(t *testing.T) {
 // TestCheckAnthropicPassthrough_OutputConfigEscapeHatch verifies that a Claude Code
 // request carrying a raw output_config.format is forced off the raw-passthrough path
 // (UseRawRequestBody=false) for every provider whose native Anthropic endpoint rejects
-// that field (Vertex, Bedrock Mantle, Azure), so the field gets converted/stripped
-// downstream instead of being forwarded verbatim. Anthropic itself supports the field
-// natively and must stay on the raw path.
+// that field (Vertex, Bedrock Mantle), so the field gets converted/stripped
+// downstream instead of being forwarded verbatim. Anthropic and Azure (Microsoft Foundry)
+// support the field natively and must stay on the raw path.
 func TestCheckAnthropicPassthrough_OutputConfigEscapeHatch(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -399,7 +399,7 @@ func TestCheckAnthropicPassthrough_OutputConfigEscapeHatch(t *testing.T) {
 	}{
 		{"vertex", "vertex/claude-haiku-4-5", true},
 		{"bedrock_mantle", "bedrock_mantle/claude-haiku-4-5", true},
-		{"azure", "azure/claude-haiku-4-5", true},
+		{"azure", "azure/claude-haiku-4-5", false},
 		{"anthropic", "anthropic/claude-haiku-4-5", false},
 	}
 

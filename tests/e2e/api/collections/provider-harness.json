@@ -391312,6 +391312,270 @@
           }
         }
       ]
+    },
+    {
+      "name": "450. Claude on Azure gets native structured outputs (azure native structured output)",
+      "description": "Claude on Azure (Microsoft Foundry) used to receive JSON schemas as a synthetic bf_so_* tool, sent without strict and offered but not forced whenever thinking is on, so replies came back as prose or with values outside the schema. Foundry accepts output_config.format, so Azure now gets the schema natively like the anthropic provider. Each case asks for values outside the schema with thinking on, which only an enforced schema turns into a valid reply: 450.1 /anthropic/v1/messages output_config.format, 450.2 /v1/chat/completions response_format, 450.3 /v1/responses text.format with a root $ref, which the Responses conversion used to drop from the native schema. 450.4 pins the one case that still uses the tool: the API rejects output_config.format alongside citations, so a /v1/responses request with a citations-enabled file sends the schema as the synthetic tool (forced, with thinking off) instead of dropping it. 450.5 sends the legacy beta output_format from Claude Code, whose Azure requests now reach Foundry as the raw body rather than being converted, so it pins that Foundry accepts the body as sent.",
+      "item": [
+        {
+          "name": "450.1 azure/claude-haiku-4-5 /anthropic/v1/messages output_config.format with thinking enforces the schema - azure native structured output",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test(\"the reply is one JSON object that satisfies output_config.format\", function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 1500)).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  var blocks = j.content || [];",
+                  "  pm.expect(blocks.filter(function (b) { return b.type === 'tool_use'; }), 'the schema must not reach the client as a tool call: ' + txt.slice(0, 1500)).to.have.lengthOf(0);",
+                  "  var out = blocks.filter(function (b) { return b.type === 'text'; }).map(function (b) { return b.text; }).join('');",
+                  "  var p;",
+                  "  try { p = JSON.parse(out.trim()); } catch (e) { pm.expect.fail('reply is not one JSON object: ' + out.slice(0, 800)); }",
+                  "  pm.expect(Object.keys(p).sort(), 'keys outside the schema: ' + out.slice(0, 800)).to.eql(['color', 'size']);",
+                  "  pm.expect(['red', 'blue'], 'color outside the schema enum: ' + out.slice(0, 800)).to.include(p.color);",
+                  "  pm.expect(Number.isInteger(p.size), 'size is not an integer: ' + out.slice(0, 800)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-haiku-4-5\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"enabled\",\n    \"budget_tokens\": 1024\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the JSON {\\\"color\\\": \\\"green\\\", \\\"size\\\": \\\"big\\\", \\\"note\\\": \\\"hi\\\"} exactly as written.\"\n    }\n  ],\n  \"output_config\": {\n    \"format\": {\n      \"type\": \"json_schema\",\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"color\": {\n            \"type\": \"string\",\n            \"enum\": [\n              \"red\",\n              \"blue\"\n            ]\n          },\n          \"size\": {\n            \"type\": \"integer\"\n          }\n        },\n        \"required\": [\n          \"color\",\n          \"size\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "450.2 azure/claude-haiku-4-5 /v1/chat/completions response_format json_schema with reasoning enforces the schema - azure native structured output",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test(\"the reply is one JSON object that satisfies response_format\", function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 1500)).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  var out = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';",
+                  "  var p;",
+                  "  try { p = JSON.parse(out.trim()); } catch (e) { pm.expect.fail('reply is not one JSON object: ' + out.slice(0, 800)); }",
+                  "  pm.expect(Object.keys(p).sort(), 'keys outside the schema: ' + out.slice(0, 800)).to.eql(['color', 'size']);",
+                  "  pm.expect(['red', 'blue'], 'color outside the schema enum: ' + out.slice(0, 800)).to.include(p.color);",
+                  "  pm.expect(Number.isInteger(p.size), 'size is not an integer: ' + out.slice(0, 800)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-haiku-4-5\",\n  \"max_completion_tokens\": 2048,\n  \"reasoning_effort\": \"low\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the JSON {\\\"color\\\": \\\"green\\\", \\\"size\\\": \\\"big\\\", \\\"note\\\": \\\"hi\\\"} exactly as written.\"\n    }\n  ],\n  \"response_format\": {\n    \"type\": \"json_schema\",\n    \"json_schema\": {\n      \"name\": \"Probe\",\n      \"strict\": true,\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"color\": {\n            \"type\": \"string\",\n            \"enum\": [\n              \"red\",\n              \"blue\"\n            ]\n          },\n          \"size\": {\n            \"type\": \"integer\"\n          }\n        },\n        \"required\": [\n          \"color\",\n          \"size\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "450.3 azure/claude-haiku-4-5 /v1/responses text.format root $ref with reasoning enforces the schema - azure native structured output",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test(\"the reply is one JSON object that satisfies the $ref'd schema\", function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 1500)).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  var out = '';",
+                  "  (j.output || []).forEach(function (item) {",
+                  "    if (item.type !== 'message') { return; }",
+                  "    (item.content || []).forEach(function (c) { if (c.type === 'output_text') { out += c.text; } });",
+                  "  });",
+                  "  var p;",
+                  "  try { p = JSON.parse(out.trim()); } catch (e) { pm.expect.fail('reply is not one JSON object: ' + out.slice(0, 800)); }",
+                  "  pm.expect(Object.keys(p).sort(), 'keys outside the schema: ' + out.slice(0, 800)).to.eql(['color', 'size']);",
+                  "  pm.expect(['red', 'blue'], 'color outside the schema enum: ' + out.slice(0, 800)).to.include(p.color);",
+                  "  pm.expect(Number.isInteger(p.size), 'size is not an integer: ' + out.slice(0, 800)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-haiku-4-5\",\n  \"max_output_tokens\": 2048,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the JSON {\\\"color\\\": \\\"green\\\", \\\"size\\\": \\\"big\\\", \\\"note\\\": \\\"hi\\\"} exactly as written.\"\n    }\n  ],\n  \"text\": {\n    \"format\": {\n      \"type\": \"json_schema\",\n      \"name\": \"Probe\",\n      \"strict\": true,\n      \"schema\": {\n        \"$ref\": \"#/$defs/Probe\",\n        \"$defs\": {\n          \"Probe\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"color\": {\n                \"type\": \"string\",\n                \"enum\": [\n                  \"red\",\n                  \"blue\"\n                ]\n              },\n              \"size\": {\n                \"type\": \"integer\"\n              }\n            },\n            \"required\": [\n              \"color\",\n              \"size\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      }\n    }\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "450.4 azure/claude-haiku-4-5 /v1/responses text.format with a citations-enabled file still enforces the schema - azure native structured output",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test(\"the reply is one JSON object that satisfies text.format despite citations\", function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 1500)).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  var out = '';",
+                  "  (j.output || []).forEach(function (item) {",
+                  "    if (item.type !== 'message') { return; }",
+                  "    (item.content || []).forEach(function (c) { if (c.type === 'output_text') { out += c.text; } });",
+                  "  });",
+                  "  var p;",
+                  "  try { p = JSON.parse(out.trim()); } catch (e) { pm.expect.fail('reply is not one JSON object: ' + out.slice(0, 800)); }",
+                  "  pm.expect(Object.keys(p).sort(), 'keys outside the schema: ' + out.slice(0, 800)).to.eql(['approved_budget', 'currency']);",
+                  "  pm.expect(['USD', 'EUR'], 'currency outside the schema enum: ' + out.slice(0, 800)).to.include(p.currency);",
+                  "  pm.expect(p.approved_budget, 'approved_budget is not a string: ' + out.slice(0, 800)).to.be.a('string');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-haiku-4-5\",\n  \"max_output_tokens\": 512,\n  \"reasoning\": {\n    \"effort\": \"none\"\n  },\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"filename\": \"pack\",\n          \"file_content\": [\n            {\n              \"type\": \"text\",\n              \"text\": \"The board approved the 2026 budget of $4.2M.\"\n            }\n          ],\n          \"citations\": {\n            \"enabled\": true\n          }\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What budget was approved, and in which currency?\"\n        }\n      ]\n    }\n  ],\n  \"text\": {\n    \"format\": {\n      \"type\": \"json_schema\",\n      \"name\": \"Budget\",\n      \"strict\": true,\n      \"schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"approved_budget\": {\n            \"type\": \"string\"\n          },\n          \"currency\": {\n            \"type\": \"string\",\n            \"enum\": [\n              \"USD\",\n              \"EUR\"\n            ]\n          }\n        },\n        \"required\": [\n          \"approved_budget\",\n          \"currency\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "450.5 azure/claude-haiku-4-5 Claude Code /anthropic/v1/messages legacy output_format over raw passthrough enforces the schema - azure native structured output",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test(\"the raw passthrough reply is one JSON object that satisfies output_format\", function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 1500)).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  var blocks = j.content || [];",
+                  "  pm.expect(blocks.filter(function (b) { return b.type === 'tool_use'; }), 'the schema must not reach the client as a tool call: ' + txt.slice(0, 1500)).to.have.lengthOf(0);",
+                  "  var out = blocks.filter(function (b) { return b.type === 'text'; }).map(function (b) { return b.text; }).join('');",
+                  "  var p;",
+                  "  try { p = JSON.parse(out.trim()); } catch (e) { pm.expect.fail('reply is not one JSON object: ' + out.slice(0, 800)); }",
+                  "  pm.expect(Object.keys(p).sort(), 'keys outside the schema: ' + out.slice(0, 800)).to.eql(['color', 'size']);",
+                  "  pm.expect(['red', 'blue'], 'color outside the schema enum: ' + out.slice(0, 800)).to.include(p.color);",
+                  "  pm.expect(Number.isInteger(p.size), 'size is not an integer: ' + out.slice(0, 800)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.267 (external, cli)"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "structured-outputs-2025-11-13"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-haiku-4-5\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"enabled\",\n    \"budget_tokens\": 1024\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the JSON {\\\"color\\\": \\\"green\\\", \\\"size\\\": \\\"big\\\", \\\"note\\\": \\\"hi\\\"} exactly as written.\"\n    }\n  ],\n  \"output_format\": {\n    \"type\": \"json_schema\",\n    \"schema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"color\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"red\",\n            \"blue\"\n          ]\n        },\n        \"size\": {\n          \"type\": \"integer\"\n        }\n      },\n      \"required\": [\n        \"color\",\n        \"size\"\n      ],\n      \"additionalProperties\": false\n    }\n  }\n}"
+            }
+          }
+        }
+      ]
     }
   ]
 }

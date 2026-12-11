@@ -3,6 +3,7 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -317,8 +318,8 @@ func TestAnthropicContainerRoundTrip(t *testing.T) {
 // TestToAnthropicResponsesRequest_StructuredOutput_ToolConversion verifies that,
 // mirroring the Chat Completions path, providers whose native Anthropic endpoint
 // rejects output_config.format get structured output converted into a synthetic
-// bf_so_*/json_response tool instead. Any provider added to toolConversionProviders
-// in the future must also be added to the branch under test in responses.go.
+// bf_so_*/json_response tool instead. toolConversionProviders mirrors
+// ProviderRequiresSyntheticStructuredOutput, which gates the branch under test in responses.go.
 func TestToAnthropicResponsesRequest_StructuredOutput_ToolConversion(t *testing.T) {
 	for _, provider := range toolConversionProviders {
 		t.Run(string(provider), func(t *testing.T) {
@@ -411,41 +412,304 @@ func TestToAnthropicResponsesRequest_StructuredOutput_Fable51_NoForcedToolChoice
 	}
 }
 
-// TestToAnthropicResponsesRequest_StructuredOutput_NativeOutputConfig_Anthropic is the
-// negative-case control: Anthropic itself supports output_config.format natively, so no
-// synthetic tool should be added. This is the branch that Azure incorrectly took before
-// being added to toolConversionProviders.
-func TestToAnthropicResponsesRequest_StructuredOutput_NativeOutputConfig_Anthropic(t *testing.T) {
-	req := &schemas.BifrostResponsesRequest{
-		Provider: schemas.Anthropic,
-		Model:    "claude-opus-4-6",
-		Input: []schemas.ResponsesMessage{
-			{
-				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
-				Content: &schemas.ResponsesMessageContent{
-					ContentStr: schemas.Ptr("Hello"),
-				},
-			},
-		},
-		Params: &schemas.ResponsesParameters{
-			Text: makeResponsesTextFormat("my_schema"),
-		},
-	}
+// TestToAnthropicResponsesRequest_StructuredOutput_NativeOutputConfig is the negative-case
+// control: Anthropic and Azure (Microsoft Foundry) support output_config.format natively, so
+// no synthetic tool or forced tool_choice should be added, with thinking on or off and on
+// models that reject forced tool_choice (Opus 5.5).
+func TestToAnthropicResponsesRequest_StructuredOutput_NativeOutputConfig(t *testing.T) {
+	for _, provider := range nativeOutputConfigProviders {
+		for _, model := range []string{"claude-opus-4-6", "claude-opus-5-5"} {
+			for _, effort := range []string{"", "medium"} {
+				t.Run(fmt.Sprintf("%s/%s/effort=%q", provider, model, effort), func(t *testing.T) {
+					params := &schemas.ResponsesParameters{
+						Text: makeResponsesTextFormat("my_schema"),
+					}
+					if effort != "" {
+						params.Reasoning = &schemas.ResponsesParametersReasoning{Effort: &effort}
+					}
+					req := &schemas.BifrostResponsesRequest{
+						Provider: provider,
+						Model:    model,
+						Input: []schemas.ResponsesMessage{
+							{
+								Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+								Content: &schemas.ResponsesMessageContent{
+									ContentStr: schemas.Ptr("Hello"),
+								},
+							},
+						},
+						Params: params,
+					}
 
-	ctx := schemas.NewBifrostContext(nil, time.Time{})
-	result, err := ToAnthropicResponsesRequest(ctx, req)
+					ctx := schemas.NewBifrostContext(nil, time.Time{})
+					result, err := ToAnthropicResponsesRequest(ctx, req)
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+
+					if result.OutputConfig == nil || result.OutputConfig.Format == nil {
+						t.Fatalf("expected OutputConfig.Format to be set natively for %s", provider)
+					}
+					for _, tool := range result.Tools {
+						if strings.HasPrefix(tool.Name, "bf_so_") {
+							t.Errorf("did not expect a synthetic tool for %s, got %q", provider, tool.Name)
+						}
+					}
+					if result.ToolChoice != nil {
+						t.Errorf("did not expect a tool_choice for %s, got %+v", provider, result.ToolChoice)
+					}
+				})
+			}
+		}
+	}
+}
+
+// responsesTextConfigFromJSON parses a Responses API `text` object the way a
+// client sends it on /v1/responses.
+func responsesTextConfigFromJSON(t *testing.T, raw string) *schemas.ResponsesTextConfig {
+	t.Helper()
+	var text schemas.ResponsesTextConfig
+	if err := json.Unmarshal([]byte(raw), &text); err != nil {
+		t.Fatalf("invalid text config: %v", err)
+	}
+	return &text
+}
+
+// nativeOutputFormatSchema converts a Responses request for the provider and
+// returns the decoded `output_config.format.schema` it would send.
+func nativeOutputFormatSchema(t *testing.T, provider schemas.ModelProvider, text *schemas.ResponsesTextConfig) map[string]interface{} {
+	t.Helper()
+	req := &schemas.BifrostResponsesRequest{
+		Provider: provider,
+		Model:    "claude-opus-4-6",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+		}},
+		Params: &schemas.ResponsesParameters{Text: text},
+	}
+	result, err := ToAnthropicResponsesRequest(schemas.NewBifrostContext(nil, time.Time{}), req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-
 	if result.OutputConfig == nil || result.OutputConfig.Format == nil {
-		t.Fatal("expected OutputConfig.Format to be set natively for Anthropic")
+		t.Fatalf("expected OutputConfig.Format to be set natively for %s", provider)
+	}
+	var format struct {
+		Schema map[string]interface{} `json:"schema"`
+	}
+	if err := json.Unmarshal(result.OutputConfig.Format, &format); err != nil {
+		t.Fatalf("invalid output_config.format %s: %v", result.OutputConfig.Format, err)
+	}
+	if format.Schema == nil {
+		t.Fatalf("output_config.format has no schema: %s", result.OutputConfig.Format)
+	}
+	return format.Schema
+}
+
+// TestToAnthropicResponsesRequest_StructuredOutput_NativeKeepsRootKeywords checks that the
+// native output_config.format carries the whole client schema, not only type, properties,
+// required and definitions: a root $ref, a root anyOf and root annotations must reach the
+// provider, or the model is constrained to a different shape than the one requested.
+func TestToAnthropicResponsesRequest_StructuredOutput_NativeKeepsRootKeywords(t *testing.T) {
+	for _, provider := range nativeOutputConfigProviders {
+		t.Run(string(provider)+"/root_ref", func(t *testing.T) {
+			schema := nativeOutputFormatSchema(t, provider, responsesTextConfigFromJSON(t, `{"format":{"type":"json_schema","name":"result","schema":{
+				"$ref":"#/$defs/Result",
+				"$defs":{"Result":{"type":"object","properties":{"color":{"type":"string","enum":["red","blue"]}},"required":["color"],"additionalProperties":false}}}}}`))
+			if schema["$ref"] != "#/$defs/Result" {
+				t.Errorf("expected root $ref to be kept, got schema %v", schema)
+			}
+			if _, ok := schema["$defs"].(map[string]interface{})["Result"]; !ok {
+				t.Errorf("expected $defs.Result to be kept, got schema %v", schema)
+			}
+		})
+
+		t.Run(string(provider)+"/root_anyOf", func(t *testing.T) {
+			schema := nativeOutputFormatSchema(t, provider, responsesTextConfigFromJSON(t, `{"format":{"type":"json_schema","name":"result","schema":{"anyOf":[
+				{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false},
+				{"type":"object","properties":{"error":{"type":"string"}},"required":["error"],"additionalProperties":false}]}}}`))
+			anyOf, _ := schema["anyOf"].([]interface{})
+			if len(anyOf) != 2 {
+				t.Errorf("expected root anyOf with 2 branches to be kept, got schema %v", schema)
+			}
+		})
+
+		t.Run(string(provider)+"/root_object", func(t *testing.T) {
+			schema := nativeOutputFormatSchema(t, provider, responsesTextConfigFromJSON(t, `{"format":{"type":"json_schema","name":"result","schema":{
+				"type":"object","description":"A colour pick","properties":{"color":{"type":["string","null"]}},"required":["color"]}}}`))
+			if schema["description"] != "A colour pick" {
+				t.Errorf("expected root description to be kept, got schema %v", schema)
+			}
+			if schema["additionalProperties"] != false {
+				t.Errorf("expected additionalProperties false on the root object, got schema %v", schema)
+			}
+			color, _ := schema["properties"].(map[string]interface{})["color"].(map[string]interface{})
+			if _, hasType := color["type"]; hasType || color["anyOf"] == nil {
+				t.Errorf("expected the nullable type array to be normalized to anyOf, got %v", color)
+			}
+		})
+
+		t.Run(string(provider)+"/nullable_type_with_anyOf", func(t *testing.T) {
+			schema := nativeOutputFormatSchema(t, provider, responsesTextConfigFromJSON(t, `{"format":{"type":"json_schema","name":"result","schema":{
+				"type":"object","properties":{"status":{"type":["string","null"],"anyOf":[{"type":"string","enum":["ok"]},{"type":"null"}]}},"required":["status"]}}}`))
+			status, _ := schema["properties"].(map[string]interface{})["status"].(map[string]interface{})
+			if !nullableAnyOfKeepsEnum(status) {
+				t.Errorf("expected the client's anyOf with enum [ok] to be kept, got %v", status)
+			}
+		})
+	}
+}
+
+// TestToAnthropicResponsesRequest_StructuredOutput_CitationsFallBackToTool checks that a JSON
+// schema is still enforced when an input file has citations enabled. The API rejects
+// output_config.format alongside citations, so the schema goes out as the synthetic bf_so_*
+// tool instead of being dropped, forced where the model allows a forced tool_choice.
+func TestToAnthropicResponsesRequest_StructuredOutput_CitationsFallBackToTool(t *testing.T) {
+	for _, provider := range nativeOutputConfigProviders {
+		for _, tc := range []struct {
+			model        string
+			expectForced bool
+		}{
+			{"claude-opus-4-6", true},
+			{"claude-opus-5-5", false},
+			{"claude-sonnet-5-5", false},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", provider, tc.model), func(t *testing.T) {
+				req := &schemas.BifrostResponsesRequest{
+					Provider: provider,
+					Model:    tc.model,
+					Input: []schemas.ResponsesMessage{{
+						Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+						Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+							{
+								Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+								ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileData: schemas.Ptr("The sky is blue."), FileType: schemas.Ptr("text/plain")},
+								Citations:                             &schemas.Citations{Enabled: schemas.Ptr(true)},
+							},
+							{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("What colour is the sky?")},
+						}},
+					}},
+					Params: &schemas.ResponsesParameters{Text: makeResponsesTextFormat("my_schema")},
+				}
+
+				result, err := ToAnthropicResponsesRequest(schemas.NewBifrostContext(nil, time.Time{}), req)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+
+				if result.OutputConfig != nil && result.OutputConfig.Format != nil {
+					t.Errorf("did not expect output_config.format alongside citations, got %s", result.OutputConfig.Format)
+				}
+				hasTool := slices.ContainsFunc(result.Tools, func(tool AnthropicTool) bool { return tool.Name == "bf_so_my_schema" })
+				if !hasTool {
+					t.Fatalf("expected the schema as a synthetic bf_so_my_schema tool, got tools %+v", result.Tools)
+				}
+				forced := result.ToolChoice != nil && result.ToolChoice.Type == "tool" && result.ToolChoice.Name == "bf_so_my_schema"
+				if forced != tc.expectForced {
+					t.Errorf("expected forced tool_choice=%v, got %+v", tc.expectForced, result.ToolChoice)
+				}
+			})
+		}
+	}
+}
+
+// nullableAnyOfKeepsEnum reports whether a normalized property still carries the
+// client's anyOf branch {"type":"string","enum":["ok"]}.
+func nullableAnyOfKeepsEnum(property map[string]interface{}) bool {
+	branches, _ := property["anyOf"].([]interface{})
+	for _, branch := range branches {
+		b, _ := branch.(map[string]interface{})
+		if enum, _ := b["enum"].([]interface{}); len(enum) == 1 && enum[0] == "ok" {
+			return true
+		}
+	}
+	return false
+}
+
+// citationsRequest builds a Responses request whose input file has citations
+// enabled, with the given structured-output text config.
+func citationsRequest(provider schemas.ModelProvider, model string, text *schemas.ResponsesTextConfig) *schemas.BifrostResponsesRequest {
+	return &schemas.BifrostResponsesRequest{
+		Provider: provider,
+		Model:    model,
+		Input: []schemas.ResponsesMessage{{
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{
+					Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+					ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileData: schemas.Ptr("The sky is blue."), FileType: schemas.Ptr("text/plain")},
+					Citations:                             &schemas.Citations{Enabled: schemas.Ptr(true)},
+				},
+				{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("What colour is the sky?")},
+			}},
+		}},
+		Params: &schemas.ResponsesParameters{Text: text},
+	}
+}
+
+// TestToAnthropicResponsesRequest_StructuredOutput_ToolFlattensRootComposition checks that the
+// synthetic tool built from a Responses schema has an object root. Anthropic rejects a root
+// anyOf in a custom tool's input_schema, so a root composition is flattened as on the chat path.
+func TestToAnthropicResponsesRequest_StructuredOutput_ToolFlattensRootComposition(t *testing.T) {
+	rootAnyOf := `{"format":{"type":"json_schema","name":"result","schema":{"anyOf":[
+		{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false},
+		{"type":"object","properties":{"error":{"type":"string"}},"required":["error"],"additionalProperties":false}]}}}`
+	cases := map[string]*schemas.BifrostResponsesRequest{}
+	for _, provider := range nativeOutputConfigProviders {
+		cases[string(provider)+"/citations"] = citationsRequest(provider, "claude-opus-4-6", responsesTextConfigFromJSON(t, rootAnyOf))
+	}
+	for _, provider := range toolConversionProviders {
+		req := citationsRequest(provider, "claude-opus-4-6", responsesTextConfigFromJSON(t, rootAnyOf))
+		req.Input = []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+		}}
+		cases[string(provider)] = req
 	}
 
-	for _, tool := range result.Tools {
-		if tool.Name == "bf_so_my_schema" {
-			t.Errorf("did not expect a synthetic tool for Anthropic, got %q", tool.Name)
-		}
+	for name, req := range cases {
+		t.Run(name, func(t *testing.T) {
+			result, err := ToAnthropicResponsesRequest(schemas.NewBifrostContext(nil, time.Time{}), req)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			idx := slices.IndexFunc(result.Tools, func(tool AnthropicTool) bool { return tool.Name == "bf_so_result" })
+			if idx < 0 {
+				t.Fatalf("expected a synthetic bf_so_result tool, got tools %+v", result.Tools)
+			}
+			schema := result.Tools[idx].InputSchema
+			if schema == nil || schema.Type != "object" || len(schema.AnyOf) != 0 || len(schema.OneOf) != 0 || len(schema.AllOf) != 0 {
+				t.Errorf("expected an object root with no root composition, got %+v", schema)
+			}
+		})
+	}
+}
+
+// TestToAnthropicResponsesRequest_StructuredOutput_NativeRejectsFalseSchema checks that the
+// boolean schema false, which no output satisfies, is refused before the native conversion,
+// as the synthetic-tool path refuses it, instead of being sent as an unconstrained schema.
+func TestToAnthropicResponsesRequest_StructuredOutput_NativeRejectsFalseSchema(t *testing.T) {
+	for _, provider := range nativeOutputConfigProviders {
+		t.Run(string(provider), func(t *testing.T) {
+			req := &schemas.BifrostResponsesRequest{
+				Provider: provider,
+				Model:    "claude-opus-4-6",
+				Input: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+				}},
+				Params: &schemas.ResponsesParameters{Text: &schemas.ResponsesTextConfig{Format: &schemas.ResponsesTextConfigFormat{
+					Type:       "json_schema",
+					Name:       schemas.Ptr("never"),
+					JSONSchema: &schemas.ResponsesTextConfigFormatJSONSchema{Schema: &schemas.JSONSchemaOrBool{SchemaBool: schemas.Ptr(false)}},
+				}}},
+			}
+			_, err := ToAnthropicResponsesRequest(schemas.NewBifrostContext(nil, time.Time{}), req)
+			if !errors.Is(err, schemas.ErrUnsatisfiableSchema) {
+				t.Fatalf("expected ErrUnsatisfiableSchema for the boolean schema false, got %v", err)
+			}
+		})
 	}
 }
 
