@@ -12,17 +12,17 @@ import (
 // maxRerankDocuments is Voyage's per-request cap on documents.
 const maxRerankDocuments = 1000
 
-// resolveRerankModel checks that the request names a Voyage rerank model. Rerank runs it before
-// the body is built so it also holds when a raw or streamed body skips the converter.
+// resolveRerankModel checks that the request names a model that is not known to belong to another
+// endpoint. Rerank runs it before the body is built so it also holds when a raw or streamed body
+// skips the converter.
 func resolveRerankModel(request *schemas.BifrostRerankRequest) (string, error) {
 	if request == nil || strings.TrimSpace(request.Model) == "" {
 		return "", providerUtils.InvalidRequestErrorf("voyage rerank needs a model: there is no default model")
 	}
-	name, model, ok := lookupModel(request.Model)
-	if !ok {
-		return "", providerUtils.InvalidRequestErrorf("%q is not a Voyage model this provider serves", request.Model)
-	}
-	if model.endpoint != endpointRerank {
+	name, model := lookupModel(request.Model)
+	// A listed model, or a name in a context or multimodal family, is known not to rerank; any other
+	// name is sent as given.
+	if model.endpoint != endpointRerank && (model.known || model.endpoint != endpointEmbeddings) {
 		return "", providerUtils.InvalidRequestErrorf("%q is a %s model, not a rerank model", name, model.endpoint)
 	}
 	return name, nil
