@@ -498,3 +498,63 @@ func TestTableBudgetBeforeSaveCountsTheBusinessUnitOwner(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "more than one owner")
 }
+
+// TestNeverResetDurationHelpers pins how "never" passes validation, ranks after
+// every finite window, and stays rejected by the strict ParseDuration.
+func TestNeverResetDurationHelpers(t *testing.T) {
+	assert.True(t, IsNeverResetDuration(ResetDurationNever))
+	assert.False(t, IsNeverResetDuration("Never"), "the value is case-sensitive like every other duration")
+
+	require.NoError(t, ValidateResetDuration(ResetDurationNever))
+	require.NoError(t, ValidateResetDuration("1M"))
+	assert.Error(t, ValidateResetDuration("0d"))
+	assert.Error(t, ValidateResetDuration("forever"))
+
+	_, err := ParseDuration(ResetDurationNever)
+	assert.Error(t, err, "callers that need a window length must handle never explicitly")
+
+	never, err := ResetDurationRank(ResetDurationNever)
+	require.NoError(t, err)
+	year, err := ResetDurationRank("1Y")
+	require.NoError(t, err)
+	assert.Greater(t, never, year)
+}
+
+// TestNeverBudgetKeepsCyclesOverridesUntilRemoved verifies a never budget persists
+// with either override mode, and that a stored cycles override never runs out
+// because no window ever closes, even across a manual usage reset.
+func TestNeverBudgetKeepsCyclesOverridesUntilRemoved(t *testing.T) {
+	db := setupBudgetTestDB(t)
+
+	granted := time.Now().UTC().Add(-90 * 24 * time.Hour)
+	budget := &TableBudget{
+		ID:            "budget-never",
+		MaxLimit:      100,
+		ResetDuration: ResetDurationNever,
+		LastReset:     granted,
+	}
+	require.NoError(t, db.Create(budget).Error)
+
+	require.NoError(t, budget.SetOverride(25, BudgetOverrideModeCycles, 2))
+	require.NoError(t, db.Save(budget).Error)
+
+	var cycles TableBudget
+	require.NoError(t, db.First(&cycles, "id = ?", budget.ID).Error)
+	assert.Equal(t, BudgetOverrideModeCycles, cycles.OverrideMode)
+	assert.Equal(t, 2, cycles.OverrideCyclesRemaining)
+	require.NotNil(t, cycles.OverrideAnchorReset)
+
+	cycles.LastReset = time.Now().UTC()
+	cycles.RefreshOverrideCyclesRemaining()
+	assert.Equal(t, 0, cycles.WindowsSinceAnchor())
+	assert.Equal(t, 2, cycles.OverrideCyclesRemaining)
+	assert.Equal(t, 125.0, cycles.EffectiveMaxLimit())
+
+	require.NoError(t, budget.SetOverride(25, BudgetOverrideModeForever, 0))
+	require.NoError(t, db.Save(budget).Error)
+
+	var forever TableBudget
+	require.NoError(t, db.First(&forever, "id = ?", budget.ID).Error)
+	assert.Equal(t, BudgetOverrideModeForever, forever.OverrideMode)
+	assert.Equal(t, 125.0, forever.EffectiveMaxLimit())
+}

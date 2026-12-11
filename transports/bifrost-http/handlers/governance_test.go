@@ -1598,6 +1598,49 @@ func TestNewBudgetInheritsClosestShorterUsage(t *testing.T) {
 	}
 }
 
+// TestNeverBudgetRanksAfterEveryFiniteWindow verifies a new never budget inherits
+// from the longest finite budget, and a finite budget never inherits from a never one.
+func TestNeverBudgetRanksAfterEveryFiniteWindow(t *testing.T) {
+	existing := []configstoreTables.TableBudget{
+		{ID: "weekly-budget", MaxLimit: 100, ResetDuration: "1w", CurrentUsage: 40},
+		{ID: "monthly-budget", MaxLimit: 300, ResetDuration: "1M", CurrentUsage: 75},
+	}
+	reconciled, err := reconcileBudgetRequestsForTest(existing, []CreateBudgetRequest{
+		{MaxLimit: 1000, ResetDuration: configstoreTables.ResetDurationNever},
+		{ID: "weekly-budget", MaxLimit: 100, ResetDuration: "1w"},
+		{ID: "monthly-budget", MaxLimit: 300, ResetDuration: "1M"},
+	}, false)
+	require.NoError(t, err)
+	require.Len(t, reconciled, 3)
+	never := reconciled[2]
+	assert.Equal(t, configstoreTables.ResetDurationNever, never.ResetDuration, "never sorts after every finite window")
+	assert.Equal(t, 75.0, never.CurrentUsage, "never inherits from the longest finite budget")
+
+	reconciled, err = reconcileBudgetRequestsForTest([]configstoreTables.TableBudget{
+		{ID: "never-budget", MaxLimit: 1000, ResetDuration: configstoreTables.ResetDurationNever, CurrentUsage: 900},
+	}, []CreateBudgetRequest{
+		{ID: "never-budget", MaxLimit: 1000, ResetDuration: configstoreTables.ResetDurationNever},
+		{MaxLimit: 300, ResetDuration: "1M"},
+	}, false)
+	require.NoError(t, err)
+	require.Len(t, reconciled, 2)
+	assert.Equal(t, "1M", reconciled[0].ResetDuration)
+	assert.Zero(t, reconciled[0].CurrentUsage, "a finite budget must not inherit lifetime usage")
+}
+
+// TestValidateRateLimitAcceptsNever verifies token and request counters can each be "never".
+func TestValidateRateLimitAcceptsNever(t *testing.T) {
+	never, zero := configstoreTables.ResetDurationNever, "0s"
+	limit := int64(10)
+	require.NoError(t, validateRateLimit(&configstoreTables.TableRateLimit{
+		TokenMaxLimit: &limit, TokenResetDuration: &never,
+		RequestMaxLimit: &limit, RequestResetDuration: &never,
+	}))
+	err := validateRateLimit(&configstoreTables.TableRateLimit{RequestMaxLimit: &limit, RequestResetDuration: &zero})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "positive duration or 'never'")
+}
+
 func TestNewLongerBudgetDoesNotInheritUsageWhenResetRequested(t *testing.T) {
 	reconciled, err := reconcileBudgetRequestsForTest(
 		[]configstoreTables.TableBudget{
@@ -4812,6 +4855,16 @@ func TestValidateBudgetResetConfig(t *testing.T) {
 			name:        "zero month means unset and is accepted",
 			duration:    "1Q",
 			resetConfig: &configstoreTables.BudgetResetConfig{},
+		},
+		{
+			name:     "never with no config is valid",
+			duration: configstoreTables.ResetDurationNever,
+		},
+		{
+			name:        "never with a quarter config is rejected",
+			duration:    configstoreTables.ResetDurationNever,
+			resetConfig: &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(time.April)},
+			wantErr:     "reset_config is only valid on a quarterly reset duration",
 		},
 	}
 
