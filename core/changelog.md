@@ -7,3 +7,4 @@
 - fix: the Bedrock Converse stream metadata event now includes metrics.latencyMs
 - fix: bedrock - Invoke responses keep the cache-write TTL usage breakdown (5m / 1h) (thanks [@gauravch-code](https://github.com/gauravch-code)!)
 - fix: a zero provider usage.cost returns as total_cost 0 instead of an empty cost object (thanks [@kunalgoesbyken](https://github.com/kunalgoesbyken)!)
+- fix: anthropic - every custom tool `input_schema` is sent with a `"type":"object"` root; a typeless root (`{}`, a bare `properties`, `description` or `$ref` object) gets `"type":"object"` with its other keys kept instead of a 400 (thanks [@KamilDziemba](https://github.com/KamilDziemba)!)
