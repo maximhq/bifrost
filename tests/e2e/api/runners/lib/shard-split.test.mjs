@@ -842,9 +842,12 @@ test("Gnani folder and model take precedence over provider names in prompts", ()
   const disabledQuery = { name: "Inactive query", request: { method: "GET", url: {
     raw: "http://localhost/v1/models?provider=gnani", query: [{ key: "provider", value: "gnani", disabled: true }],
   } } };
-  const collection = { info: { name: "providers" }, item: [item, upload, openai, models, disabledQuery, { name: "451. Gnani AI", item: [list] }] };
+  const templated = { name: "Templated Evon", request: { ...item.request, body: {
+    mode: "raw", raw: '{"model":"\\u0067nani/evon-v3.5","max_tokens":{{budget}}}',
+  } } };
+  const collection = { info: { name: "providers" }, item: [item, upload, openai, models, disabledQuery, templated, { name: "451. Gnani AI", item: [list] }] };
   writeFileSync(source, JSON.stringify(collection));
-  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "List Evon", "Model list", "Prisma"]);
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "List Evon", "Model list", "Prisma", "Templated Evon"]);
   assert.deepEqual(runFilter(["--provider", "openai"], { source }), [openai.name]);
   assert.deepEqual(runFilter(["--provider", "openrouter"], { source }), []);
 });

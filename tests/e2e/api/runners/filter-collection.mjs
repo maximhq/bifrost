@@ -328,9 +328,13 @@ function hasGnaniModel(body) {
     return body.formdata?.some((field) => !field.disabled && field.key === "model" &&
       typeof field.value === "string" && field.value.startsWith("gnani/"));
   }
-  if ((body?.mode && body.mode !== "raw") || typeof body?.raw !== "string" || !body.raw.includes("gnani")) return false;
+  const raw = body?.raw;
+  if ((body?.mode && body.mode !== "raw") || typeof raw !== "string") return false;
+  if (!raw.includes("gnani") && !raw.includes("\\u")) return false;
   try {
-    const model = JSON.parse(body.raw)?.model;
+    // Newman can fill unquoted numeric or boolean variables after the collection has been filtered.
+    const json = raw.includes("{{") ? raw.replace(/\{\{[^{}]+\}\}/g, "null") : raw;
+    const model = JSON.parse(json)?.model;
     return typeof model === "string" && model.startsWith("gnani/");
   } catch {
     return false;
