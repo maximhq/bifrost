@@ -59,7 +59,8 @@ func newTestHybrid(t *testing.T) (*HybridLogStore, LogStore, *objectstore.InMemo
 
 func waitForUploads(t *testing.T, done func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	// Long enough for a batched has_object flip, sent once per markMutationInterval.
+	deadline := time.Now().Add(3 * markMutationInterval)
 	for time.Now().Before(deadline) {
 		if done() {
 			return
@@ -3547,7 +3548,7 @@ func TestHybridMultiStore_MoveFlipsDirectlyWhenInnerBatches(t *testing.T) {
 	marker := &recordingMarker{LogStore: sharedInner{r.inner}}
 	us := newTestRegion(marker, "us", usBucket)
 	defer us.Close(ctx) // before any assertion, so a failure never leaves the upload workers running
-	require.NotNil(t, us.markQueue, "the inner store takes the batched flip path")
+	require.NotNil(t, us.marker, "the inner store takes the batched flip path")
 	us.peers = r.us.peers
 
 	entry := newChatLog("eu-log", "")
@@ -4692,7 +4693,7 @@ func TestHybridRoutes_DiscardedUploadCountsRouteDrop(t *testing.T) {
 		ctx := context.Background()
 		at := time.Now().UTC()
 		hybrid.inner = flipFailingInner{hybrid.inner}
-		hybrid.marker, hybrid.markQueue = nil, nil
+		hybrid.marker = nil
 		require.NoError(t, hybrid.Create(ctx, inputBlock(chatEntry("flag-lost", at, "error", "q"))))
 		routeCopy(t, stores["chat"], "chat", at, "flag-lost", func(map[string]string) bool { return true })
 		require.Eventually(t, func() bool { return hybrid.DroppedUploads() == 1 }, 10*time.Second, 20*time.Millisecond, "the lost flag is counted as a dropped upload")
@@ -4706,7 +4707,7 @@ func TestHybridRoutes_DiscardedUploadCountsRouteDrop(t *testing.T) {
 func TestEveryUploadDropGoesThroughTheRouteCount(t *testing.T) {
 	allowed := map[string]string{
 		"dropLogUpload":  "the helper: it counts the routes",
-		"flushMarks":     "the object and its copy are written; only the row's has_object flag is lost",
+		"dropMarks":      "the object and its copy are written; only the row's has_object flag is lost",
 		"UpdateRelayLog": "relay logs have no routes",
 	}
 	file, err := parser.ParseFile(token.NewFileSet(), "hybrid.go", nil, 0)
@@ -6332,4 +6333,838 @@ func TestHybridRoutes_ExcludedSerializedUpdateIsMirrored(t *testing.T) {
 	assert.Contains(t, copied["output_message"], "new answer", "the copy holds the saved answer")
 	assert.Contains(t, copied["guardrail_debug"], "new-rule")
 	assert.Equal(t, 1, stores["new-rule"].Len(), "routes match the saved guardrail entry")
+}
+
+// --- has_object mark worker: single attempt, no deletes ---
+
+// scriptedMarker is a batching inner store whose MarkHasObject records every
+// call and answers from a script: an error for the whole statement, or every
+// id reported as having no row. It never writes the flag.
+type scriptedMarker struct {
+	LogStore
+	err     error // returned for every call when set
+	missing bool  // report every id as Missing
+
+	mu       sync.Mutex
+	calls    []string       // table of each call, in order
+	attempts map[string]int // id -> number of calls that carried it
+}
+
+// MarkHasObject records the call and returns the scripted answer.
+func (m *scriptedMarker) MarkHasObject(_ context.Context, table string, marks []HasObjectMark) (HasObjectMarkResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.attempts == nil {
+		m.attempts = map[string]int{}
+	}
+	m.calls = append(m.calls, table)
+	for _, mk := range marks {
+		m.attempts[mk.ID]++
+	}
+	if m.err != nil {
+		return HasObjectMarkResult{}, m.err
+	}
+	var result HasObjectMarkResult
+	if m.missing {
+		for _, mk := range marks {
+			result.Missing = append(result.Missing, mk.ID)
+		}
+	}
+	return result, nil
+}
+
+// callCount returns how many MarkHasObject calls were made.
+func (m *scriptedMarker) callCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.calls)
+}
+
+// attemptsOf returns how many calls carried id.
+func (m *scriptedMarker) attemptsOf(id string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.attempts[id]
+}
+
+// countingLogger counts warnings and errors whose message mentions has_object,
+// so a test can tell one log line per failed statement from one per mark.
+type countingLogger struct {
+	hybridTestLogger
+	hasObjectLines atomic.Int32
+}
+
+// Warn counts has_object warnings.
+func (l *countingLogger) Warn(msg string, _ ...any) {
+	if strings.Contains(msg, "has_object") {
+		l.hasObjectLines.Add(1)
+	}
+}
+
+// Error counts has_object errors.
+func (l *countingLogger) Error(msg string, _ ...any) {
+	if strings.Contains(msg, "has_object") {
+		l.hasObjectLines.Add(1)
+	}
+}
+
+// deleteCountingObjectStore is an in-memory object store that counts deletes.
+type deleteCountingObjectStore struct {
+	*objectstore.InMemoryObjectStore
+	deletes atomic.Int32
+}
+
+// Delete counts the call and deletes the object.
+func (s *deleteCountingObjectStore) Delete(ctx context.Context, key string) error {
+	s.deletes.Add(1)
+	return s.InMemoryObjectStore.Delete(ctx, key)
+}
+
+// DeleteBatch counts the call and deletes the objects.
+func (s *deleteCountingObjectStore) DeleteBatch(ctx context.Context, keys []string) error {
+	s.deletes.Add(1)
+	return s.InMemoryObjectStore.DeleteBatch(ctx, keys)
+}
+
+// closeHybridOnCleanup stops hybrid's upload and mark workers when the test
+// ends, even when an assertion fails before the test's own Close; a hybrid the
+// test already closed is left alone.
+func closeHybridOnCleanup(t *testing.T, hybrid *HybridLogStore) {
+	t.Helper()
+	t.Cleanup(func() {
+		if !hybrid.closed.Load() {
+			_ = hybrid.Close(context.Background())
+		}
+	})
+}
+
+// newScriptedMarkHybrid returns a hybrid store over a SQLite store wrapped by
+// marker, writing objects to a delete-counting in-memory store and logging to
+// a counting logger.
+func newScriptedMarkHybrid(t *testing.T, marker *scriptedMarker) (*HybridLogStore, *deleteCountingObjectStore, *countingLogger) {
+	t.Helper()
+	inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	marker.LogStore = inner
+	objects := &deleteCountingObjectStore{InMemoryObjectStore: objectstore.NewInMemoryObjectStore()}
+	logger := &countingLogger{}
+	hybrid := newHybridLogStore(marker, objects, "test", logger, nil, nil)
+	closeHybridOnCleanup(t, hybrid)
+	require.NotNil(t, hybrid.marker, "the scripted marker takes the batched has_object path")
+	return hybrid, objects, logger
+}
+
+// waitForMarkCalls waits until marker has seen at least n calls.
+func waitForMarkCalls(t *testing.T, marker *scriptedMarker, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return marker.callCount() >= n }, 20*time.Second, 10*time.Millisecond, "expected %d MarkHasObject call(s)", n)
+}
+
+// TestHybridFailedMarkIsAttemptedOnce pins the mark worker's handling of a
+// failed has_object statement: the marks it carried are attempted once, never
+// retried (a retry against a slow or lagging server only adds load), logged
+// once per failed statement rather than once per mark, and counted as dropped
+// uploads, one per mark.
+func TestHybridFailedMarkIsAttemptedOnce(t *testing.T) {
+	marker := &scriptedMarker{err: errors.New("mark statement timed out")}
+	hybrid, _, logger := newScriptedMarkHybrid(t, marker)
+	ctx := context.Background()
+
+	const n = 5
+	entries := make([]*Log, 0, n)
+	for i := range n {
+		entries = append(entries, newChatLog(fmt.Sprintf("mark-fail-%d", i), "answer"))
+	}
+	require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, entries))
+	require.Eventually(t, func() bool {
+		for _, e := range entries {
+			if marker.attemptsOf(e.ID) == 0 {
+				return false
+			}
+		}
+		return true
+	}, 20*time.Second, 10*time.Millisecond, "every mark reaches the marker")
+	require.NoError(t, hybrid.Close(ctx))
+
+	for _, e := range entries {
+		assert.Equal(t, 1, marker.attemptsOf(e.ID), "mark %s must be attempted exactly once", e.ID)
+	}
+	assert.Equal(t, int32(marker.callCount()), logger.hasObjectLines.Load(), "one has_object log line per failed statement (%d statements)", marker.callCount())
+	assert.Equal(t, int64(n), hybrid.DroppedUploads(), "each failed mark counts as one dropped upload")
+}
+
+// warnRecordingLogger records every warning, formatted.
+type warnRecordingLogger struct {
+	hybridTestLogger
+	mu    sync.Mutex
+	warns []string
+}
+
+// Warn records the formatted line.
+func (l *warnRecordingLogger) Warn(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warns = append(l.warns, fmt.Sprintf(msg, args...))
+}
+
+// lines returns the recorded warnings.
+func (l *warnRecordingLogger) lines() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.warns...)
+}
+
+// timeoutMarker is a batching inner store whose MarkHasObject times out.
+type timeoutMarker struct {
+	LogStore
+}
+
+// MarkHasObject returns context.DeadlineExceeded.
+func (m *timeoutMarker) MarkHasObject(context.Context, string, []HasObjectMark) (HasObjectMarkResult, error) {
+	return HasObjectMarkResult{}, context.DeadlineExceeded
+}
+
+// TestHybridTimedOutMarkMayHaveBeenSubmitted pins the warning for a statement
+// that timed out: the deadline can end it before anything is sent (waiting for
+// a pooled connection) or after the server accepted it, so the line says it may
+// have been submitted, and its marks are counted as dropped.
+func TestHybridTimedOutMarkMayHaveBeenSubmitted(t *testing.T) {
+	inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	logger := &warnRecordingLogger{}
+	opts := defaultMarkWorkerOptions()
+	opts.tick = make(chan time.Time)
+	hybrid := newHybridLogStoreWithMarkOptions(&timeoutMarker{LogStore: inner}, objectstore.NewInMemoryObjectStore(), "test", logger, opts)
+	closeHybridOnCleanup(t, hybrid)
+	ts := time.Now().UTC()
+	require.True(t, hybrid.enqueueMark(hasObjectMark{kind: uploadKindLog, logID: "timeout-1", timestamp: ts, key: "k"}))
+	hybrid.markPass(context.Background())
+	lines := logger.lines()
+	require.Len(t, lines, 1, "one warning for the statement: %v", lines)
+	assert.Contains(t, lines[0], "timed out; it may have been submitted and its outcome is unknown")
+	assert.Equal(t, int64(1), hybrid.DroppedUploads())
+}
+
+// TestHybridMissingRowMarkNeverDeletesObject pins that the mark path never
+// deletes an uploaded object when the marker reports a row as missing: not for
+// an ordinary log after any number of attempts, not for a relay log, and not
+// at shutdown. A missing answer can come from a lagging replica, so deleting
+// would destroy the content of a row that exists; an orphaned object is left
+// to the bucket's lifecycle rule.
+func TestHybridMissingRowMarkNeverDeletesObject(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("OrdinaryLogAtShutdown", func(t *testing.T) {
+		marker := &scriptedMarker{missing: true}
+		inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+		require.NoError(t, err)
+		marker.LogStore = inner
+		objects := &deleteCountingObjectStore{InMemoryObjectStore: objectstore.NewInMemoryObjectStore()}
+		opts := defaultMarkWorkerOptions()
+		opts.tick = make(chan time.Time) // no automatic pass: the mark is still pending when Close runs
+		hybrid := newHybridLogStoreWithMarkOptions(marker, objects, "test", hybridTestLogger{}, opts)
+		closeHybridOnCleanup(t, hybrid)
+		entry := newChatLog("missing-at-close", "answer")
+		require.NoError(t, hybrid.Create(ctx, entry))
+		require.Eventually(t, func() bool { return hybrid.pendingMarks() == 1 }, 10*time.Second, 5*time.Millisecond, "the upload hands its mark to the worker")
+		require.Zero(t, marker.callCount(), "no pass has taken the mark yet")
+		require.NoError(t, hybrid.Close(ctx))
+		assert.Equal(t, 1, marker.attemptsOf(entry.ID), "the final pass at Close sends the pending mark")
+		assert.Zero(t, objects.deletes.Load(), "the mark path must not delete objects")
+		_, err = objects.Get(ctx, hybrid.logKey(entry.Timestamp, entry.ID))
+		assert.NoError(t, err, "the uploaded object must stay")
+	})
+
+	t.Run("OrdinaryLogAfterRetries", func(t *testing.T) {
+		marker := &scriptedMarker{missing: true}
+		hybrid, objects, _ := newScriptedMarkHybrid(t, marker)
+		entry := newChatLog("missing-after-retries", "answer")
+		require.NoError(t, hybrid.Create(ctx, entry))
+		waitForMarkCalls(t, marker, 1)
+		key := hybrid.logKey(entry.Timestamp, entry.ID)
+		assert.Never(t, func() bool {
+			_, err := objects.Get(ctx, key)
+			return err != nil
+		}, time.Second, 10*time.Millisecond, "the uploaded object must stay (mark calls: %d)", marker.callCount())
+		assert.Zero(t, objects.deletes.Load(), "the mark path must not delete objects (mark calls: %d)", marker.callCount())
+	})
+
+	t.Run("RelayLog", func(t *testing.T) {
+		marker := &scriptedMarker{missing: true}
+		hybrid, objects, _ := newScriptedMarkHybrid(t, marker)
+		ts := time.Now().UTC().Truncate(time.Millisecond)
+		entry := relayLogWithBodies("missing-relay", ts, `{"query":"`+strings.Repeat("q", 2000)+`"}`, `{"results":"ok"}`)
+		_, err := hybrid.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{entry})
+		require.NoError(t, err)
+		waitForMarkCalls(t, marker, 1)
+		require.NoError(t, hybrid.Close(ctx))
+		assert.Zero(t, objects.deletes.Load(), "the mark path must not delete a relay log's object")
+		_, err = objects.Get(ctx, hybrid.relayLogKey(ts, entry.ID))
+		assert.NoError(t, err, "the uploaded relay object must stay")
+	})
+}
+
+// TestHybridRowStoresKeepPerRowMarkPath guards that the SQL row stores
+// (SQLite and Postgres share RDBLogStore) do not take the batched has_object
+// path: each upload worker still flips its own row after the Put, and the row
+// ends flagged and hydrates.
+func TestHybridRowStoresKeepPerRowMarkPath(t *testing.T) {
+	_, batches := any(&RDBLogStore{}).(hasObjectMarker)
+	require.False(t, batches, "RDBLogStore must not implement the batched marker")
+
+	hybrid, inner, _ := newTestHybrid(t)
+	defer hybrid.Close(context.Background())
+	require.Nil(t, hybrid.marker, "a SQLite inner store keeps the per-row flip")
+	ctx := context.Background()
+	entry := newChatLog("per-row-flip", "answer")
+	require.NoError(t, hybrid.Create(ctx, entry))
+	waitForOffload(t, inner, entry.ID)
+	found, err := hybrid.FindByID(ctx, entry.ID)
+	require.NoError(t, err)
+	assert.NotEmpty(t, found.InputHistory, "the row hydrates from its object")
+	assert.Zero(t, hybrid.DroppedUploads())
+}
+
+// --- has_object mark worker cadence, backoff, buffer and Close ---
+
+// fakeMarkClock is a settable clock for the mark worker.
+type fakeMarkClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+// now returns the clock's time.
+func (c *fakeMarkClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+// advance moves the clock forward by d.
+func (c *fakeMarkClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+// cadenceMarker is a batching inner store that records each MarkHasObject
+// call's table and size, fails the tables listed in failing, and, when block
+// is set, waits on it or on ctx before answering.
+type cadenceMarker struct {
+	LogStore
+	mu      sync.Mutex
+	calls   []cadenceCall
+	failing map[string]bool
+	block   chan struct{}
+}
+
+// cadenceCall is one recorded MarkHasObject call.
+type cadenceCall struct {
+	table string
+	size  int
+	keys  []string
+}
+
+// MarkHasObject records the call, waits when blocked, and fails listed tables.
+func (m *cadenceMarker) MarkHasObject(ctx context.Context, table string, marks []HasObjectMark) (HasObjectMarkResult, error) {
+	keys := make([]string, 0, len(marks))
+	for _, mk := range marks {
+		keys = append(keys, mk.Key)
+	}
+	m.mu.Lock()
+	m.calls = append(m.calls, cadenceCall{table: table, size: len(marks), keys: keys})
+	block := m.block
+	fail := m.failing[table]
+	m.mu.Unlock()
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return HasObjectMarkResult{}, ctx.Err()
+		}
+	}
+	if fail {
+		return HasObjectMarkResult{}, errors.New("mark statement failed")
+	}
+	return HasObjectMarkResult{}, nil
+}
+
+// setFailing makes calls for table fail or succeed.
+func (m *cadenceMarker) setFailing(table string, fail bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failing == nil {
+		m.failing = map[string]bool{}
+	}
+	m.failing[table] = fail
+}
+
+// snapshot returns the calls recorded so far.
+func (m *cadenceMarker) snapshot() []cadenceCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]cadenceCall(nil), m.calls...)
+}
+
+// callsFor counts the recorded calls for table.
+func (m *cadenceMarker) callsFor(table string) int {
+	n := 0
+	for _, c := range m.snapshot() {
+		if c.table == table {
+			n++
+		}
+	}
+	return n
+}
+
+// newCadenceHybrid builds a hybrid store over a SQLite store wrapped by
+// marker, with the mark worker's options adjusted by tune. The worker's tick
+// channel never fires unless tune sets one, so a test drives passes itself.
+func newCadenceHybrid(t *testing.T, marker *cadenceMarker, clock *fakeMarkClock, tune func(*markWorkerOptions)) *HybridLogStore {
+	t.Helper()
+	inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	marker.LogStore = inner
+	opts := defaultMarkWorkerOptions()
+	opts.now = clock.now
+	opts.tick = make(chan time.Time)
+	if tune != nil {
+		tune(&opts)
+	}
+	hybrid := newHybridLogStoreWithMarkOptions(marker, objectstore.NewInMemoryObjectStore(), "test", hybridTestLogger{}, opts)
+	closeHybridOnCleanup(t, hybrid)
+	return hybrid
+}
+
+// testMark returns a mark of kind for id with a fixed timestamp and a key.
+func testMark(kind uploadKind, id string) hasObjectMark {
+	ts := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	return hasObjectMark{kind: kind, logID: id, timestamp: ts, key: "test/" + markTable(kind) + "/" + id + ".json.gz"}
+}
+
+// TestHybridMarkWorkerDefaults pins the mark worker's limits.
+func TestHybridMarkWorkerDefaults(t *testing.T) {
+	opts := defaultMarkWorkerOptions()
+	assert.Equal(t, 5*time.Second, opts.interval, "at most one statement per table every 5s")
+	assert.Equal(t, 50_000, opts.bufferCap, "pending plus in-flight marks")
+	assert.Equal(t, 256<<10, opts.maxBytes, "rendered SQL per statement")
+	assert.Equal(t, 10*time.Second, opts.backoffMin)
+	assert.Equal(t, 5*time.Minute, opts.backoffMax)
+	assert.Equal(t, 30*time.Second, opts.closeBudget)
+	assert.Positive(t, opts.statementCap)
+}
+
+// TestHybridMarkPassSendsOneStatementPerTable pins that one pass sends at most
+// one statement per nonempty table, each of at most statementCap marks, and
+// that marks beyond one statement wait for later passes without a catch-up
+// send.
+func TestHybridMarkPassSendsOneStatementPerTable(t *testing.T) {
+	marker := &cadenceMarker{}
+	clock := &fakeMarkClock{t: time.Now()}
+	hybrid := newCadenceHybrid(t, marker, clock, func(o *markWorkerOptions) { o.statementCap = 10 })
+
+	for i := range 25 {
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, fmt.Sprintf("cad-log-%d", i))))
+	}
+	for i := range 3 {
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindAgent, fmt.Sprintf("cad-agent-%d", i))))
+	}
+	assert.Empty(t, marker.snapshot(), "nothing is sent before a pass: no size-triggered flush")
+	assert.Equal(t, 28, hybrid.pendingMarks())
+
+	ctx := context.Background()
+	hybrid.markPass(ctx)
+	calls := marker.snapshot()
+	require.Len(t, calls, 2, "one statement per nonempty table")
+	sizes := map[string]int{calls[0].table: calls[0].size, calls[1].table: calls[1].size}
+	assert.Equal(t, map[string]int{"logs": 10, "agent_logs": 3}, sizes)
+	assert.Equal(t, 15, hybrid.pendingMarks())
+	// expectedKeys returns the keys of marks first..last-1 of kind, in enqueue order.
+	expectedKeys := func(kind uploadKind, prefix string, first, last int) []string {
+		keys := make([]string, 0, last-first)
+		for i := first; i < last; i++ {
+			keys = append(keys, testMark(kind, fmt.Sprintf("%s-%d", prefix, i)).key)
+		}
+		return keys
+	}
+	assert.Equal(t, cadenceCall{table: "logs", size: 10, keys: expectedKeys(uploadKindLog, "cad-log", 0, 10)}, calls[0], "the oldest marks go first")
+	assert.Equal(t, cadenceCall{table: "agent_logs", size: 3, keys: expectedKeys(uploadKindAgent, "cad-agent", 0, 3)}, calls[1])
+
+	clock.advance(5 * time.Second)
+	hybrid.markPass(ctx)
+	clock.advance(5 * time.Second)
+	hybrid.markPass(ctx)
+	clock.advance(5 * time.Second)
+	hybrid.markPass(ctx)
+	calls = marker.snapshot()
+	require.Len(t, calls, 4, "two more logs statements, then nothing is pending")
+	assert.Equal(t, cadenceCall{table: "logs", size: 10, keys: expectedKeys(uploadKindLog, "cad-log", 10, 20)}, calls[2], "each mark is sent once, in order")
+	assert.Equal(t, cadenceCall{table: "logs", size: 5, keys: expectedKeys(uploadKindLog, "cad-log", 20, 25)}, calls[3])
+	assert.Zero(t, hybrid.pendingMarks())
+	assert.Zero(t, hybrid.DroppedUploads())
+}
+
+// TestHybridMarkWorkerSkipsTicksMissedDuringAPass pins that a tick which
+// arrived while a slow statement ran is not answered with a catch-up pass:
+// the next statement waits for the next tick.
+func TestHybridMarkWorkerSkipsTicksMissedDuringAPass(t *testing.T) {
+	marker := &cadenceMarker{block: make(chan struct{})}
+	clock := &fakeMarkClock{t: time.Now()}
+	tick := make(chan time.Time, 1) // what time.Ticker gives: one buffered tick, the rest dropped
+	passes := make(chan int, 4)     // the ticks still buffered when each pass ended
+	hybrid := newCadenceHybrid(t, marker, clock, func(o *markWorkerOptions) {
+		o.statementCap, o.tick = 1, tick
+		o.afterPass = func() { passes <- len(tick) }
+	})
+
+	for i := range 3 {
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, fmt.Sprintf("tick-%d", i))))
+	}
+	tick <- clock.now()
+	require.Eventually(t, func() bool { return len(marker.snapshot()) == 1 }, 5*time.Second, time.Millisecond, "the first tick sends one statement")
+	select { // a tick arrives while the statement is still running
+	case tick <- clock.now():
+	default:
+	}
+	close(marker.block)
+	select {
+	case buffered := <-passes:
+		assert.Zero(t, buffered, "the tick missed during the pass was discarded before the worker could select again")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first pass did not complete")
+	}
+	assert.Len(t, marker.snapshot(), 1, "a tick missed during a slow statement starts no catch-up pass")
+	tick <- clock.now()
+	require.Eventually(t, func() bool { return len(marker.snapshot()) == 2 }, 5*time.Second, time.Millisecond,
+		"the next fresh tick sends the next statement")
+}
+
+// TestHybridMarkBackoffPerTable pins the per-table backoff after a failed
+// statement: the table is skipped for 10s, then 20s, 40s and so on up to
+// 5 minutes, reset by the first success, while other tables keep their normal
+// cadence. Each failed statement's marks are dropped and counted, not retried.
+func TestHybridMarkBackoffPerTable(t *testing.T) {
+	marker := &cadenceMarker{}
+	marker.setFailing("logs", true)
+	clock := &fakeMarkClock{t: time.Now()}
+	hybrid := newCadenceHybrid(t, marker, clock, nil)
+	ctx := context.Background()
+	seq := 0
+	enqueueBoth := func() {
+		seq++
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, fmt.Sprintf("bo-log-%d", seq))))
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindAgent, fmt.Sprintf("bo-agent-%d", seq))))
+	}
+
+	enqueueBoth()
+	hybrid.markPass(ctx)
+	require.Equal(t, 1, marker.callsFor("logs"))
+	require.Equal(t, 1, marker.callsFor("agent_logs"))
+	dropped := int64(1)
+	require.Equal(t, dropped, hybrid.DroppedUploads(), "the failed statement's mark is dropped and counted")
+
+	for _, wait := range []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second, 160 * time.Second, 5 * time.Minute, 5 * time.Minute} {
+		logsBefore, agentBefore := marker.callsFor("logs"), marker.callsFor("agent_logs")
+		clock.advance(wait - time.Millisecond)
+		enqueueBoth()
+		hybrid.markPass(ctx)
+		assert.Equal(t, logsBefore, marker.callsFor("logs"), "logs is still backing off %s after its failure", wait-time.Millisecond)
+		assert.Equal(t, agentBefore+1, marker.callsFor("agent_logs"), "another table is not delayed by the backoff")
+		clock.advance(time.Millisecond)
+		hybrid.markPass(ctx)
+		assert.Equal(t, logsBefore+1, marker.callsFor("logs"), "logs is tried again once %s has passed", wait)
+		dropped++
+		assert.Equal(t, dropped, hybrid.DroppedUploads())
+	}
+
+	// A success resets the backoff: the next failure backs off 10s again.
+	marker.setFailing("logs", false)
+	clock.advance(5 * time.Minute)
+	enqueueBoth()
+	hybrid.markPass(ctx)
+	marker.setFailing("logs", true)
+	clock.advance(5 * time.Second)
+	enqueueBoth()
+	before := marker.callsFor("logs")
+	hybrid.markPass(ctx)
+	require.Equal(t, before+1, marker.callsFor("logs"), "no backoff after a success")
+	clock.advance(10*time.Second - time.Millisecond)
+	enqueueBoth()
+	hybrid.markPass(ctx)
+	assert.Equal(t, before+1, marker.callsFor("logs"), "the backoff starts again at 10s")
+	clock.advance(time.Millisecond)
+	hybrid.markPass(ctx)
+	assert.Equal(t, before+2, marker.callsFor("logs"))
+}
+
+// TestHybridMarkBufferCapDropsWithoutBlockingUploads pins admission: a mark
+// arriving when the buffer (pending plus in-flight marks) is full is dropped
+// and counted at once, so an upload worker never waits on the mark worker
+// while it holds its payload.
+func TestHybridMarkBufferCapDropsWithoutBlockingUploads(t *testing.T) {
+	t.Run("AdmissionCountsPendingAndInFlight", func(t *testing.T) {
+		marker := &cadenceMarker{block: make(chan struct{})}
+		clock := &fakeMarkClock{t: time.Now()}
+		// A cap of 6 lets one table hold 3.
+		hybrid := newCadenceHybrid(t, marker, clock, func(o *markWorkerOptions) { o.bufferCap = 6; o.statementCap = 2 })
+		admitted := 0
+		for i := range 5 {
+			if hybrid.enqueueMark(testMark(uploadKindLog, fmt.Sprintf("cap-%d", i))) {
+				admitted++
+			}
+		}
+		assert.Equal(t, 3, admitted, "a table holds at most half of the buffer")
+		assert.Equal(t, int64(2), hybrid.DroppedUploads(), "each refused mark is counted")
+
+		done := make(chan struct{})
+		var release sync.Once
+		go func() { defer close(done); hybrid.markPass(context.Background()) }()
+		// Registered after the hybrid's cleanup, so it runs first: the manual
+		// pass is released and joined even when an assertion below fails.
+		t.Cleanup(func() { release.Do(func() { close(marker.block) }); <-done })
+		require.Eventually(t, func() bool { return len(marker.snapshot()) == 1 }, 5*time.Second, time.Millisecond)
+		assert.Equal(t, 3, hybrid.pendingMarks(), "marks in flight still count against the cap")
+		assert.False(t, hybrid.enqueueMark(testMark(uploadKindLog, "cap-in-flight")), "the cap includes the statement in flight")
+		release.Do(func() { close(marker.block) })
+		<-done
+		assert.Equal(t, 1, hybrid.pendingMarks())
+		assert.True(t, hybrid.enqueueMark(testMark(uploadKindLog, "cap-after")))
+		for i := range 3 {
+			require.True(t, hybrid.enqueueMark(testMark(uploadKindAgent, fmt.Sprintf("cap-agent-%d", i))))
+		}
+		assert.Equal(t, 5, hybrid.pendingMarks())
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, "cap-log-last")))
+		assert.False(t, hybrid.enqueueMark(testMark(uploadKindMCP, "cap-global")), "the global cap still holds")
+	})
+
+	t.Run("UploadWorkersFinishWhileMarksAreRefused", func(t *testing.T) {
+		marker := &cadenceMarker{}
+		clock := &fakeMarkClock{t: time.Now()}
+		hybrid := newCadenceHybrid(t, marker, clock, func(o *markWorkerOptions) { o.bufferCap = 1 })
+		entries := []*Log{newChatLog("cap-up-1", "a"), newChatLog("cap-up-2", "b"), newChatLog("cap-up-3", "c")}
+		require.NoError(t, hybrid.BatchCreateIfNotExists(context.Background(), entries))
+		require.Eventually(t, func() bool {
+			return hybrid.queuedUploads() == 0 && hybrid.pendingBytes.Load() == 0
+		}, 10*time.Second, 5*time.Millisecond, "every upload finishes and releases its payload while the mark buffer is full")
+		assert.Equal(t, int64(2), hybrid.DroppedUploads(), "the two marks that did not fit are counted")
+		assert.Equal(t, 1, hybrid.pendingMarks())
+	})
+}
+
+// TestHybridMarkHealthyTableAdmittedWhileAnotherBacksOff pins the per-table
+// share of the mark buffer: a table in backoff fills at most half of it, so a
+// fresh mark of another table is still admitted and sent on the next pass.
+func TestHybridMarkHealthyTableAdmittedWhileAnotherBacksOff(t *testing.T) {
+	marker := &cadenceMarker{}
+	marker.setFailing("logs", true)
+	clock := &fakeMarkClock{t: time.Now()}
+	hybrid := newCadenceHybrid(t, marker, clock, func(o *markWorkerOptions) { o.bufferCap = 4 })
+	ctx := context.Background()
+	require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, "share-log-0")))
+	hybrid.markPass(ctx) // logs fails and backs off
+	require.Equal(t, 1, marker.callsFor("logs"))
+	for i := 1; i <= 4; i++ {
+		hybrid.enqueueMark(testMark(uploadKindLog, fmt.Sprintf("share-log-%d", i)))
+	}
+	assert.Equal(t, 2, hybrid.pendingMarks(), "logs holds at most half of the buffer while it backs off")
+	require.True(t, hybrid.enqueueMark(testMark(uploadKindAgent, "share-agent")), "a healthy table is still admitted")
+	clock.advance(5 * time.Second)
+	hybrid.markPass(ctx)
+	assert.Equal(t, 1, marker.callsFor("agent_logs"), "and its mark is sent on the next pass")
+	assert.Equal(t, 1, marker.callsFor("logs"), "logs is still backing off")
+}
+
+// TestHybridMarkStatementByteBound pins the rendered-size bound: a statement
+// closes once the next mark would take its estimated SQL past maxBytes, and
+// the remaining marks wait for the next pass.
+func TestHybridMarkStatementByteBound(t *testing.T) {
+	marker := &cadenceMarker{}
+	clock := &fakeMarkClock{t: time.Now()}
+	long := func(i int) hasObjectMark {
+		m := testMark(uploadKindAgent, fmt.Sprintf("bytes-%d", i))
+		m.key = "test/agent_logs/" + strings.Repeat("k", 200) + fmt.Sprintf("-%d.json.gz", i)
+		return m
+	}
+	per := markSQLBytes(long(0))
+	require.Positive(t, per)
+	hybrid := newCadenceHybrid(t, marker, clock, func(o *markWorkerOptions) {
+		o.statementCap = 1000
+		o.maxBytes = 3*per + per/2
+	})
+	for i := range 10 {
+		require.True(t, hybrid.enqueueMark(long(i)))
+	}
+	ctx := context.Background()
+	total := 0
+	for pass := 0; pass < 10 && hybrid.pendingMarks() > 0; pass++ {
+		hybrid.markPass(ctx)
+		clock.advance(5 * time.Second)
+	}
+	for _, c := range marker.snapshot() {
+		assert.LessOrEqual(t, c.size, 3, "a statement stops before it outgrows maxBytes")
+		bytes := 0
+		for range c.keys {
+			bytes += per
+		}
+		assert.LessOrEqual(t, bytes, 3*per+per/2)
+		total += c.size
+	}
+	assert.Equal(t, 10, total, "every mark is sent across the passes")
+}
+
+// TestHybridMarkCloseIsBounded pins shutdown: after the uploads finish, Close
+// stops admission and makes one final pass of at most one statement per table
+// under one budget (the earlier of the caller's deadline and closeBudget),
+// skips a table in backoff, and counts and releases whatever is left.
+func TestHybridMarkCloseIsBounded(t *testing.T) {
+	t.Run("SlowStoreBoundedByBudget", func(t *testing.T) {
+		marker := &cadenceMarker{block: make(chan struct{})} // never released: only the budget ends it
+		clock := &fakeMarkClock{t: time.Now()}
+		hybrid := newCadenceHybrid(t, marker, clock, func(o *markWorkerOptions) { o.closeBudget = 200 * time.Millisecond; o.statementCap = 1 })
+		for i := range 2 {
+			require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, fmt.Sprintf("close-log-%d", i))))
+			require.True(t, hybrid.enqueueMark(testMark(uploadKindAgent, fmt.Sprintf("close-agent-%d", i))))
+		}
+		start := time.Now()
+		require.NoError(t, hybrid.Close(context.Background()))
+		assert.Less(t, time.Since(start), 3*time.Second, "Close is bounded by the final-pass budget")
+		assert.Equal(t, 1, marker.callsFor("logs"), "the final pass started the blocked logs statement, and only one")
+		assert.LessOrEqual(t, marker.callsFor("agent_logs"), 1)
+		assert.Equal(t, int64(4), hybrid.DroppedUploads(), "everything not applied is counted")
+		assert.Zero(t, hybrid.pendingMarks(), "everything left is released")
+		assert.False(t, hybrid.enqueueMark(testMark(uploadKindLog, "after-close")), "admission stops at Close")
+	})
+
+	t.Run("CallerDeadlineEarlierThanBudget", func(t *testing.T) {
+		marker := &cadenceMarker{block: make(chan struct{})}
+		clock := &fakeMarkClock{t: time.Now()}
+		hybrid := newCadenceHybrid(t, marker, clock, nil) // 30s budget
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, "close-deadline")))
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_ = hybrid.Close(ctx)
+		assert.Less(t, time.Since(start), 3*time.Second, "the caller's deadline bounds the final pass")
+		assert.Equal(t, 1, marker.callsFor("logs"), "the final pass started the blocked statement before the deadline ended it")
+		assert.Equal(t, int64(1), hybrid.DroppedUploads())
+	})
+
+	t.Run("CloseDuringARunningPass", func(t *testing.T) {
+		marker := &cadenceMarker{block: make(chan struct{})} // never released: only cancellation ends it
+		clock := &fakeMarkClock{t: time.Now()}
+		tick := make(chan time.Time, 1)
+		hybrid := newCadenceHybrid(t, marker, clock, func(o *markWorkerOptions) { o.closeBudget = 200 * time.Millisecond; o.tick = tick })
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, "close-running-log")))
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindAgent, "close-running-agent")))
+		tick <- clock.now()
+		require.Eventually(t, func() bool { return marker.callsFor("logs") == 1 }, 5*time.Second, time.Millisecond, "a regular pass is running a statement")
+		start := time.Now()
+		require.NoError(t, hybrid.Close(context.Background()))
+		assert.Less(t, time.Since(start), 3*time.Second, "Close cancels the running statement once its budget ends")
+		assert.Equal(t, 1, marker.callsFor("logs"), "the cancelled logs statement is not sent again")
+		assert.Equal(t, int64(2), hybrid.DroppedUploads(), "the cancelled statement's mark and the one left behind are counted")
+		assert.Zero(t, hybrid.pendingMarks())
+	})
+
+	t.Run("TableInBackoffIsSkipped", func(t *testing.T) {
+		marker := &cadenceMarker{}
+		marker.setFailing("logs", true)
+		clock := &fakeMarkClock{t: time.Now()}
+		hybrid := newCadenceHybrid(t, marker, clock, nil)
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, "bo-close-1")))
+		hybrid.markPass(context.Background())
+		require.Equal(t, 1, marker.callsFor("logs"))
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, "bo-close-2")))
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindAgent, "bo-close-agent")))
+		require.NoError(t, hybrid.Close(context.Background()))
+		assert.Equal(t, 1, marker.callsFor("logs"), "a table in backoff gets no statement in the final pass")
+		assert.Equal(t, 1, marker.callsFor("agent_logs"))
+		assert.Equal(t, int64(2), hybrid.DroppedUploads(), "the failed mark and the one left behind are counted")
+	})
+}
+
+// --- Close with nothing pending, and a Postgres inner store ---
+
+// closeProbeMarker is an inner store that also batches has_object flips,
+// counting the batches it is asked to apply and applying none.
+type closeProbeMarker struct {
+	LogStore
+	calls atomic.Int32
+}
+
+// MarkHasObject counts the call and applies nothing.
+func (m *closeProbeMarker) MarkHasObject(context.Context, string, []HasObjectMark) (HasObjectMarkResult, error) {
+	m.calls.Add(1)
+	return HasObjectMarkResult{}, nil
+}
+
+// errorCountingLogger is hybridTestLogger counting its Error lines.
+type errorCountingLogger struct {
+	hybridTestLogger
+	errors atomic.Int32
+}
+
+// Error counts the line.
+func (l *errorCountingLogger) Error(string, ...any) { l.errors.Add(1) }
+
+// TestHybridCloseWithNothingPendingReturnsAtOnce: closing a hybrid store that
+// has no upload or flip pending returns nil at once, sends no has_object
+// batch and logs no error, both with a batching inner store and with the
+// per-row flip.
+func TestHybridCloseWithNothingPendingReturnsAtOnce(t *testing.T) {
+	newInner := func(t *testing.T) LogStore {
+		inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "close.db")}, hybridTestLogger{})
+		require.NoError(t, err)
+		return inner
+	}
+
+	t.Run("BatchingInnerStore", func(t *testing.T) {
+		marker := &closeProbeMarker{LogStore: newInner(t)}
+		logger := &errorCountingLogger{}
+		hybrid := newHybridLogStore(marker, objectstore.NewInMemoryObjectStore(), "test", logger, nil, nil)
+		closeHybridOnCleanup(t, hybrid)
+		require.NotNil(t, hybrid.marker, "the inner store batches flips")
+		start := time.Now()
+		require.NoError(t, hybrid.Close(context.Background()))
+		assert.Less(t, time.Since(start), time.Second, "nothing pending, so Close does not wait")
+		assert.Zero(t, marker.calls.Load(), "no has_object batch is sent")
+		assert.Zero(t, logger.errors.Load(), "no error is logged")
+	})
+
+	t.Run("PerRowFlip", func(t *testing.T) {
+		logger := &errorCountingLogger{}
+		hybrid := newHybridLogStore(newInner(t), objectstore.NewInMemoryObjectStore(), "test", logger, nil, nil)
+		closeHybridOnCleanup(t, hybrid)
+		require.Nil(t, hybrid.marker)
+		start := time.Now()
+		require.NoError(t, hybrid.Close(context.Background()))
+		assert.Less(t, time.Since(start), time.Second, "nothing pending, so Close does not wait")
+		assert.Zero(t, logger.errors.Load(), "no error is logged")
+	})
+}
+
+// TestHybridOverPostgresOffloadsAndFlagsRows: over a Postgres inner store, the
+// hybrid store keeps the per-row flip, offloads a log's payload, sets
+// has_object on its row, reads the payload back, and closes cleanly.
+func TestHybridOverPostgresOffloadsAndFlagsRows(t *testing.T) {
+	inner, _ := setupRetentionPostgres(t, 0, 0)
+	objects := objectstore.NewInMemoryObjectStore()
+	// The fixture owns the pool and truncates logs through it at cleanup, so
+	// the hybrid gets a wrapper whose Close leaves the pool open.
+	hybrid := newHybridLogStore(sharedInner{inner}, objects, "test", hybridTestLogger{}, nil, nil)
+	closeHybridOnCleanup(t, hybrid)
+	require.Nil(t, hybrid.marker, "a Postgres inner store keeps the per-row flip")
+	ctx := context.Background()
+
+	entry := newChatLog("postgres-hybrid-flip", "answer from postgres")
+	require.NoError(t, hybrid.Create(ctx, entry))
+	waitForOffload(t, inner, entry.ID)
+	row, err := inner.FindByID(ctx, entry.ID)
+	require.NoError(t, err)
+	assert.True(t, row.HasObject)
+	found, err := hybrid.FindByID(ctx, entry.ID)
+	require.NoError(t, err)
+	assert.NotEmpty(t, found.InputHistory, "the row hydrates from its object")
+	assert.Zero(t, hybrid.DroppedUploads())
+	require.NoError(t, hybrid.Close(ctx))
 }

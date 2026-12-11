@@ -2327,7 +2327,7 @@ func TestClickHouseMarkHasObject(t *testing.T) {
 func TestClickHouseHybridBatchesHasObjectFlips(t *testing.T) {
 	ch := trySetupClickHouseStore(t)
 	hybrid := newHybridLogStore(ch, objectstore.NewInMemoryObjectStore(), "test", hybridTestLogger{}, nil, nil)
-	require.NotNil(t, hybrid.markQueue, "ClickHouse must take the batched has_object path")
+	require.NotNil(t, hybrid.marker, "ClickHouse must take the batched has_object path")
 	ctx := context.Background()
 	ts := time.Now().UTC().Truncate(time.Millisecond)
 	input := "batched flip"
@@ -2350,140 +2350,6 @@ func TestClickHouseHybridBatchesHasObjectFlips(t *testing.T) {
 	assert.NotEmpty(t, found.InputHistory, "payload should hydrate from the object store")
 	assert.Zero(t, hybrid.DroppedUploads())
 	require.NoError(t, hybrid.Close(ctx))
-}
-
-// TestClickHouseHybridFlushMarksMissingRows: a relay flip whose row is gone
-// deletes the uploaded object at once; any other flip whose row is missing is
-// retried, and when the retries run out its object is deleted too, since the
-// row was inserted before the upload was queued.
-func TestClickHouseHybridFlushMarksMissingRows(t *testing.T) {
-	ch := trySetupClickHouseStore(t)
-	objects := objectstore.NewInMemoryObjectStore()
-	hybrid := newHybridLogStore(ch, objects, "test", hybridTestLogger{}, nil, nil)
-	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
-	ctx := context.Background()
-	ts := time.Now().UTC().Truncate(time.Millisecond)
-	relayKey := hybrid.relayLogKey(ts, "gone-relay")
-	logKey := hybrid.logKey(ts, "gone-log")
-	require.NoError(t, objects.Put(ctx, relayKey, []byte("{}"), nil))
-	require.NoError(t, objects.Put(ctx, logKey, []byte("{}"), nil))
-
-	retry := hybrid.flushMarks([]hasObjectMark{
-		{kind: uploadKindRelay, logID: "gone-relay", timestamp: ts, key: relayKey},
-		{kind: uploadKindLog, logID: "gone-log", timestamp: ts, key: logKey},
-	}, false)
-	_, err := objects.Get(ctx, relayKey)
-	assert.ErrorIs(t, err, objectstore.ErrNotFound, "the deleted relay row's object must be removed")
-	require.Len(t, retry, 1)
-	assert.Equal(t, "gone-log", retry[0].logID)
-	assert.Equal(t, 1, retry[0].attempts)
-	assert.True(t, retry[0].retryAt.After(time.Now()))
-	_, err = objects.Get(ctx, logKey)
-	require.NoError(t, err, "the object stays while the row may still appear")
-
-	assert.Empty(t, hybrid.flushMarks(retry, true))
-	_, err = objects.Get(ctx, logKey)
-	assert.ErrorIs(t, err, objectstore.ErrNotFound, "a row still missing after the retries was deleted, so its object goes too")
-	assert.Zero(t, hybrid.DroppedUploads(), "removing a deleted row's object is not a dropped upload")
-}
-
-// TestClickHouseHybridAgentDeletedBeforeFlagRemovesObject: an A2A row deleted
-// after its object was written but before the batched has_object flip ran is
-// deleted with has_object=false, so DeleteAgentLogs leaves the object. The
-// flip that finds the row gone must remove it.
-func TestClickHouseHybridAgentDeletedBeforeFlagRemovesObject(t *testing.T) {
-	ch := trySetupClickHouseStore(t)
-	objects := objectstore.NewInMemoryObjectStore()
-	hybrid := newHybridLogStore(ch, objects, "test", hybridTestLogger{}, nil, nil)
-	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
-	ctx := context.Background()
-	ts := time.Now().UTC().Truncate(time.Millisecond)
-	body := `{"message":"to be deleted"}`
-	entry := &AgentLog{
-		ID: "agent-deleted-early", Timestamp: ts, RecordKind: "request",
-		Operation: "SendMessage", Status: "success", AgentName: "fixture", RequestID: "req-agent-deleted-early",
-		RequestBody: &body,
-	}
-	key := hybrid.agentLogKey(ts, entry.ID)
-	dbEntry := *entry
-	PrepareAgentLogDBEntry(&dbEntry, key)
-	_, err := ch.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{&dbEntry})
-	require.NoError(t, err)
-	// The upload worker's Put has run; its flip is still queued.
-	require.NoError(t, objects.Put(ctx, key, []byte(`{"request_body":"to be deleted"}`), nil))
-
-	require.NoError(t, hybrid.DeleteAgentLogs(ctx, []string{entry.ID}))
-	_, err = objects.Get(ctx, key)
-	require.NoError(t, err, "DeleteAgentLogs skips the object while has_object is false")
-
-	mark := hasObjectMark{kind: uploadKindAgent, logID: entry.ID, timestamp: ts, key: key}
-	for attempt := 1; attempt <= markMaxAttempts; attempt++ {
-		retry := hybrid.flushMarks([]hasObjectMark{mark}, false)
-		if attempt < markMaxAttempts {
-			require.Len(t, retry, 1)
-			mark = retry[0]
-		} else {
-			assert.Empty(t, retry)
-		}
-	}
-	_, err = objects.Get(ctx, key)
-	assert.ErrorIs(t, err, objectstore.ErrNotFound, "the deleted row's object must not outlive it")
-	assert.Zero(t, hybrid.DroppedUploads())
-}
-
-// TestClickHouseHybridSupersededAgentMarkLeavesFlag: payload A is written and
-// its flip is still queued when an update moves the row to payload B, whose
-// upload then fails. A's delayed flip must not set has_object, since the row's
-// object (B) does not exist; reads must show B's bodies, and A's object, which
-// no row references, must be gone.
-func TestClickHouseHybridSupersededAgentMarkLeavesFlag(t *testing.T) {
-	ch := trySetupClickHouseStore(t)
-	objects := objectstore.NewInMemoryObjectStore()
-	hybrid := newHybridLogStore(ch, objects, "test", hybridTestLogger{}, nil, nil)
-	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
-	ctx := context.Background()
-	ts := time.Now().UTC().Truncate(time.Millisecond)
-	bodyA := `{"message":"payload A"}`
-	bodyB := `{"message":"payload B"}`
-	entry := &AgentLog{
-		ID: "agent-superseded-mark", Timestamp: ts, RecordKind: "request",
-		Operation: "SendMessage", Status: "success", AgentName: "fixture", RequestID: "req-agent-superseded-mark",
-		RequestBody: &bodyA,
-	}
-	keyA := hybrid.agentLogKey(ts, entry.ID)
-	dbEntry := *entry
-	PrepareAgentLogDBEntry(&dbEntry, keyA)
-	_, err := ch.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{&dbEntry})
-	require.NoError(t, err)
-	payloadA, err := MarshalAgentLogPayload(entry)
-	require.NoError(t, err)
-	require.NoError(t, objects.Put(ctx, keyA, payloadA, nil)) // A's Put ran; its flip is queued
-
-	objects.PutErr = assert.AnError
-	require.NoError(t, hybrid.UpdateAgentLog(ctx, entry.ID, map[string]interface{}{"request_body": bodyB}))
-	waitForUploads(t, func() bool { return hybrid.DroppedUploads() == 1 })
-	objects.PutErr = nil
-
-	assert.Empty(t, hybrid.flushMarks([]hasObjectMark{{kind: uploadKindAgent, logID: entry.ID, timestamp: ts, key: keyA}}, false))
-	row, err := ch.FindAgentLog(ctx, entry.ID)
-	require.NoError(t, err)
-	assert.False(t, row.HasObject, "a mark for a superseded object must not flag the row")
-	require.NotNil(t, row.PayloadReference)
-	assert.NotEqual(t, keyA, *row.PayloadReference)
-	found, err := hybrid.FindAgentLog(ctx, entry.ID)
-	require.NoError(t, err)
-	require.NotNil(t, found.RequestBody)
-	assert.Equal(t, bodyB, *found.RequestBody)
-	_, err = objects.Get(ctx, keyA)
-	assert.ErrorIs(t, err, objectstore.ErrNotFound, "the superseded object must be deleted")
-
-	// A mark for the object the row does reference still applies.
-	result, err := ch.MarkHasObject(ctx, "agent_logs", []HasObjectMark{{ID: entry.ID, Timestamp: ts, Key: *row.PayloadReference}})
-	require.NoError(t, err)
-	assert.Empty(t, result.Superseded)
-	row, err = ch.FindAgentLog(ctx, entry.ID)
-	require.NoError(t, err)
-	assert.True(t, row.HasObject)
 }
 
 // BenchmarkClickHouseUpdateHasObject measures the hybrid store's has_object
@@ -2666,7 +2532,7 @@ func TestClickHouseHybridReadsPeerStore(t *testing.T) {
 	us.peers = map[string]*objectTarget{"eu": {id: "eu", objects: euBucket, prefix: "eu-logs", objectExt: jsonObjectExt}}
 	defer eu.Close(ctx)
 	defer us.Close(ctx)
-	require.NotNil(t, eu.markQueue, "ClickHouse must take the batched has_object path")
+	require.NotNil(t, eu.marker, "ClickHouse must take the batched has_object path")
 
 	entry := newChatLog("ch-eu", "bonjour")
 	entry.Timestamp = entry.Timestamp.Truncate(time.Millisecond)
@@ -3605,4 +3471,168 @@ func openSecondClickHouseStore(t *testing.T, direct *ClickHouseLogStore, user, p
 		idLookupIgnoredIndexes: direct.idLookupIgnoredIndexes,
 		idLookupSkipIndexes:    direct.idLookupSkipIndexes,
 	}
+}
+
+// --- has_object mark worker over ClickHouse ---
+
+// newPassDrivenHybrid returns a hybrid store over ch whose mark worker never
+// ticks on its own, so the test runs each pass with markPass.
+func newPassDrivenHybrid(t *testing.T, ch *ClickHouseLogStore, objects objectstore.ObjectStore) *HybridLogStore {
+	t.Helper()
+	opts := defaultMarkWorkerOptions()
+	opts.tick = make(chan time.Time)
+	hybrid := newHybridLogStoreWithMarkOptions(ch, objects, "test", hybridTestLogger{}, opts)
+	// Stops the upload and mark workers even when an assertion fails first; a
+	// test that closed the hybrid itself is left alone.
+	t.Cleanup(func() {
+		if !hybrid.closed.Load() {
+			_ = hybrid.Close(context.Background())
+		}
+	})
+	return hybrid
+}
+
+// TestClickHouseHybridFlushMarksMissingRows pins that a mark whose row is not
+// there, relay or not, never deletes the uploaded object, during a pass or at
+// shutdown. A missing row can be a lagging replica's answer, and an orphaned
+// object is left to the bucket's lifecycle rule.
+func TestClickHouseHybridFlushMarksMissingRows(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	objects := objectstore.NewInMemoryObjectStore()
+	hybrid := newPassDrivenHybrid(t, ch, objects)
+	ctx := context.Background()
+	ts := time.Now().UTC().Truncate(time.Millisecond)
+	relayKey := hybrid.relayLogKey(ts, "gone-relay")
+	logKey := hybrid.logKey(ts, "gone-log")
+	require.NoError(t, objects.Put(ctx, relayKey, []byte("{}"), nil))
+	require.NoError(t, objects.Put(ctx, logKey, []byte("{}"), nil))
+
+	require.True(t, hybrid.enqueueMark(hasObjectMark{kind: uploadKindRelay, logID: "gone-relay", timestamp: ts, key: relayKey}))
+	require.True(t, hybrid.enqueueMark(hasObjectMark{kind: uploadKindLog, logID: "gone-log", timestamp: ts, key: logKey}))
+	hybrid.markPass(ctx)
+	for _, key := range []string{relayKey, logKey} {
+		_, err := objects.Get(ctx, key)
+		require.NoError(t, err, "the mark path must not delete %s", key)
+	}
+
+	require.True(t, hybrid.enqueueMark(hasObjectMark{kind: uploadKindLog, logID: "gone-log", timestamp: ts, key: logKey}))
+	require.NoError(t, hybrid.Close(ctx))
+	_, err := objects.Get(ctx, logKey)
+	assert.NoError(t, err, "shutdown must not delete it either")
+	assert.Zero(t, hybrid.DroppedUploads(), "a mark that matched no row is not a dropped upload")
+}
+
+// TestClickHouseHybridAgentDeletedBeforeFlagKeepsObject pins that an A2A row
+// deleted after its object was written but before its mark ran is deleted with
+// has_object=false, so DeleteAgentLogs leaves the object; the mark that then
+// matches no row leaves it too, for the bucket's lifecycle rule.
+func TestClickHouseHybridAgentDeletedBeforeFlagKeepsObject(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	objects := objectstore.NewInMemoryObjectStore()
+	hybrid := newPassDrivenHybrid(t, ch, objects)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	ctx := context.Background()
+	ts := time.Now().UTC().Truncate(time.Millisecond)
+	body := `{"message":"to be deleted"}`
+	entry := &AgentLog{
+		ID: "agent-deleted-early", Timestamp: ts, RecordKind: "request",
+		Operation: "SendMessage", Status: "success", AgentName: "fixture", RequestID: "req-agent-deleted-early",
+		RequestBody: &body,
+	}
+	key := hybrid.agentLogKey(ts, entry.ID)
+	dbEntry := *entry
+	PrepareAgentLogDBEntry(&dbEntry, key)
+	_, err := ch.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{&dbEntry})
+	require.NoError(t, err)
+	require.NoError(t, objects.Put(ctx, key, []byte(`{"request_body":"to be deleted"}`), nil))
+	require.NoError(t, hybrid.DeleteAgentLogs(ctx, []string{entry.ID}))
+
+	require.True(t, hybrid.enqueueMark(hasObjectMark{kind: uploadKindAgent, logID: entry.ID, timestamp: ts, key: key}))
+	hybrid.markPass(ctx)
+	_, err = objects.Get(ctx, key)
+	assert.NoError(t, err, "the mark path does not delete objects")
+	assert.Zero(t, hybrid.DroppedUploads())
+}
+
+// TestClickHouseHybridSupersededAgentMarkLeavesFlag: payload A is written and
+// its mark is pending when an update moves the row to payload B, whose upload
+// then fails. A's mark must not set has_object, since the row's object (B) does not exist; reads show B's
+// bodies. The update itself removes A's object; one written again later is
+// left for the bucket's lifecycle rule, since the mark path deletes nothing.
+func TestClickHouseHybridSupersededAgentMarkLeavesFlag(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	objects := objectstore.NewInMemoryObjectStore()
+	hybrid := newPassDrivenHybrid(t, ch, objects)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	ctx := context.Background()
+	ts := time.Now().UTC().Truncate(time.Millisecond)
+	bodyA := `{"message":"payload A"}`
+	bodyB := `{"message":"payload B"}`
+	entry := &AgentLog{
+		ID: "agent-superseded-mark", Timestamp: ts, RecordKind: "request",
+		Operation: "SendMessage", Status: "success", AgentName: "fixture", RequestID: "req-agent-superseded-mark",
+		RequestBody: &bodyA,
+	}
+	keyA := hybrid.agentLogKey(ts, entry.ID)
+	dbEntry := *entry
+	PrepareAgentLogDBEntry(&dbEntry, keyA)
+	_, err := ch.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{&dbEntry})
+	require.NoError(t, err)
+	payloadA, err := MarshalAgentLogPayload(entry)
+	require.NoError(t, err)
+	require.NoError(t, objects.Put(ctx, keyA, payloadA, nil))
+
+	objects.PutErr = assert.AnError
+	require.NoError(t, hybrid.UpdateAgentLog(ctx, entry.ID, map[string]interface{}{"request_body": bodyB}))
+	waitForUploads(t, func() bool { return hybrid.DroppedUploads() == 1 })
+	objects.PutErr = nil
+	_, err = objects.Get(ctx, keyA)
+	require.ErrorIs(t, err, objectstore.ErrNotFound, "the update removes the object the row no longer references")
+	// Put A back, as an upload that finished after the update would, so the
+	// pass below shows whether the mark path deletes it.
+	require.NoError(t, objects.Put(ctx, keyA, payloadA, nil))
+
+	require.True(t, hybrid.enqueueMark(hasObjectMark{kind: uploadKindAgent, logID: entry.ID, timestamp: ts, key: keyA}))
+	hybrid.markPass(ctx)
+	row, err := ch.FindAgentLog(ctx, entry.ID)
+	require.NoError(t, err)
+	assert.False(t, row.HasObject, "a mark for a superseded object must not flag the row")
+	require.NotNil(t, row.PayloadReference)
+	assert.NotEqual(t, keyA, *row.PayloadReference)
+	found, err := hybrid.FindAgentLog(ctx, entry.ID)
+	require.NoError(t, err)
+	require.NotNil(t, found.RequestBody)
+	assert.Equal(t, bodyB, *found.RequestBody)
+	_, err = objects.Get(ctx, keyA)
+	assert.NoError(t, err, "the mark path leaves a superseded object to the bucket's lifecycle rule")
+
+	_, err = ch.MarkHasObject(ctx, "agent_logs", []HasObjectMark{{ID: entry.ID, Timestamp: ts, Key: *row.PayloadReference}})
+	require.NoError(t, err)
+	row, err = ch.FindAgentLog(ctx, entry.ID)
+	require.NoError(t, err)
+	assert.True(t, row.HasObject, "a mark for the object the row references still applies")
+}
+
+// TestClickHouseWithoutObjectStorageHasNoMarkPath: a ClickHouse log store
+// configured without object storage is the plain store, so no mark worker runs
+// and a log written and updated through it keeps has_object false and no store id.
+func TestClickHouseWithoutObjectStorageHasNoMarkPath(t *testing.T) {
+	trySetupClickHouseStore(t) // skips, or fails in CI, when ClickHouse is not running
+	ctx := context.Background()
+	opened, err := NewLogStore(ctx, &Config{Enabled: true, Type: LogStoreTypeClickHouse, Config: clickhouseTestConfig()}, testLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = opened.Close(context.Background()) })
+	_, hybrid := opened.(*HybridLogStore)
+	require.False(t, hybrid, "without object storage the store is not wrapped")
+	store, ok := opened.(*ClickHouseLogStore)
+	require.True(t, ok, "got %T", opened)
+
+	ts := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+	entry := chTestLog("no-object-storage", ts)
+	require.NoError(t, store.CreateIfNotExists(ctx, entry))
+	require.NoError(t, store.Update(ctx, entry.ID, map[string]any{"status": "success"}))
+	row, err := store.FindByID(ctx, entry.ID)
+	require.NoError(t, err)
+	assert.False(t, row.HasObject)
+	assert.Nil(t, row.ObjectStoreID)
 }
