@@ -144092,7 +144092,7 @@
           "images": {
             "type": "array",
             "description": "Images read before the text, as base64 data URLs or base64 objects",
-            "maxItems": 4,
+            "maxItems": 32,
             "items": {
               "oneOf": [
                 {

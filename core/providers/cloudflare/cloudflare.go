@@ -426,10 +426,14 @@ func (provider *CloudflareProvider) Extraction(ctx *schemas.BifrostContext, key 
 	var extractionResp CloudflareExtractionResponse
 	rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, respBody, &extractionResp, jsonData, sendBackRawRequest, sendBackRawResponse)
 	if bifrostErr != nil {
-		return nil, bifrostErr
+		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonData, respBody, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 	if !extractionResp.Success || extractionResp.Result == nil {
-		return nil, providerUtils.EnrichError(ctx, parseCloudflareError(resp), jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
+		// Cloudflare answered 200 but rejected the request or sent no result. That is
+		// an upstream failure, so it must not reach the client with a success status.
+		bifrostErr = parseCloudflareError(resp)
+		bifrostErr.StatusCode = schemas.Ptr(http.StatusBadGateway)
+		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 
 	bifrostResp := extractionResp.Result.ToBifrostExtractionResponse()

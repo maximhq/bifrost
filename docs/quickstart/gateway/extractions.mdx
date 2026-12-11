@@ -34,7 +34,7 @@ The body is Clairic's own request with a provider-prefixed model, so a request w
 - `model` (required): model in `provider/model` format
 - `fields` (required): fields to extract, keyed by name. Each has a `type` (`text`, `number`, `date`, `time`, `datetime`, `duration`, `list`, `estimate`, or `forecast`) and optional settings such as `instructions`, `unit`, `decimals`, `items` (for lists), and `min`, `max` and `step` (for estimates)
 - `input` (optional): the text to read. It may be empty when `images` are sent. `state` is accepted in its place
-- `images` (optional): up to 4 images read before the text, as base64 data URLs or `{"content_type", "base64"}` objects. Remote URLs are not accepted
+- `images` (optional): up to 32 images read before the text, as base64 data URLs or `{"content_type", "base64"}` objects. Remote URLs are not accepted
 - `reference_date` (optional): ISO date that anchors dates written without a year
 - `options` (optional): `include_quantiles` adds 99 percentiles to estimates; `return_state_text` returns the text that spans index into
 - `fallbacks` (optional): fallback models in `provider/model` format

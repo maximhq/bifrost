@@ -780,10 +780,45 @@ func TestExtraction_EnvelopeWithoutResultIsError(t *testing.T) {
 
 			provider := newTestProvider(t, server.URL)
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-			if _, bifrostErr := provider.Extraction(ctx, newTestKey("acct-1"), newExtractionRequest("clairic")); bifrostErr == nil {
+			_, bifrostErr := provider.Extraction(ctx, newTestKey("acct-1"), newExtractionRequest("clairic"))
+			if bifrostErr == nil {
 				t.Fatal("expected an error for an envelope without a result")
 			}
+			// The upstream answered 200, but the client must not get a success status for an error.
+			if got := bifrostErr.EffectiveHTTPStatus(); got != http.StatusBadGateway {
+				t.Errorf("status = %d, want %d", got, http.StatusBadGateway)
+			}
 		})
+	}
+}
+
+// A 200 whose body is not JSON keeps the raw request and response on the error when the
+// provider sends them back, as every other error branch does.
+func TestExtraction_UnparsableBodyKeepsRawRequestAndResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `<html>gateway hiccup</html>`)
+	}))
+	defer server.Close()
+
+	provider, err := cloudflare.NewCloudflareProvider(&schemas.ProviderConfig{
+		NetworkConfig:       schemas.NetworkConfig{BaseURL: server.URL},
+		SendBackRawRequest:  true,
+		SendBackRawResponse: true,
+	}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatalf("NewCloudflareProvider: %v", err)
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, bifrostErr := provider.Extraction(ctx, newTestKey("acct-1"), newExtractionRequest("clairic"))
+	if bifrostErr == nil {
+		t.Fatal("expected an error for a body that is not JSON")
+	}
+	if bifrostErr.ExtraFields.RawRequest == nil {
+		t.Error("raw request missing from the error")
+	}
+	if bifrostErr.ExtraFields.RawResponse == nil {
+		t.Error("raw response missing from the error")
 	}
 }
 
