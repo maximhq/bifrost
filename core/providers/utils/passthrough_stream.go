@@ -47,6 +47,12 @@ type PassthroughStreamParams struct {
 	// Finalize, when set, completes the final response of a successful stream once it ends: it may
 	// name the model the stream reported running, or move the observed usage onto a provider job.
 	Finalize func(resp *schemas.BifrostPassthroughResponse)
+	// ResponseID, when set, returns the response ID the stream has named so far, or "" before it
+	// has. Each forwarded chunk carries it, so plugins that follow the stream still hold the ID
+	// when the stream is cancelled, times out or fails mid-read and no final response is built.
+	// A chunk's complete events are observed before it is forwarded, so a chunk carries the ID
+	// it named itself.
+	ResponseID func() string
 }
 
 // StreamPassthrough runs the shared passthrough streaming loop. It forwards each raw upstream
@@ -236,22 +242,29 @@ func streamPassthrough(
 				extraFields.Latency = time.Since(lastChunkTime).Milliseconds()
 				lastChunkTime = time.Now()
 				chunkIndex++
-				// Forward the raw chunk to the client unchanged.
-				ProcessAndSendResponse(ctx, postHookRunner, &schemas.BifrostResponse{
-					PassthroughResponse: &schemas.BifrostPassthroughResponse{
-						StatusCode:  params.StatusCode,
-						Headers:     params.Headers,
-						Body:        chunk,
-						ExtraFields: extraFields,
-					},
-				}, ch, postHookSpanFinalizer)
-
+				// Observe the chunk's complete events before forwarding it, so the forwarded chunk
+				// can carry a response ID this very chunk named: a stream that fails or is cancelled
+				// right after its first chunk has no later chunk to put it on. Observing reads the
+				// bytes and never changes them.
+				terminal := false
 				if !params.SkipFraming {
 					pending.Write(chunk)
-					if drainFrames() {
-						finalize()
-						return
-					}
+					terminal = drainFrames()
+				}
+				// Forward the raw chunk to the client unchanged.
+				forwarded := &schemas.BifrostPassthroughResponse{
+					StatusCode:  params.StatusCode,
+					Headers:     params.Headers,
+					Body:        chunk,
+					ExtraFields: extraFields,
+				}
+				if params.ResponseID != nil {
+					forwarded.ResponseID = params.ResponseID()
+				}
+				ProcessAndSendResponse(ctx, postHookRunner, &schemas.BifrostResponse{PassthroughResponse: forwarded}, ch, postHookSpanFinalizer)
+				if terminal {
+					finalize()
+					return
 				}
 			}
 			if readErr == io.EOF {

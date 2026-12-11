@@ -2593,6 +2593,128 @@ func TestVertexPublisherResponsesPassthroughUsage(t *testing.T) {
 	}
 }
 
+// A publisher Responses passthrough reports the response ID the upstream named: on the unary
+// response, on the final stream chunk, and on a forwarded chunk of a stream that is cut off after
+// the chunk that named it. A wire format the ID is not read from reports none.
+func TestVertexPassthroughResponseID(t *testing.T) {
+	const completed = `{"id":"resp_1","object":"response","model":"gpt-6.2-sol","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+	const created = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n"
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.Contains(r.URL.Path, "/publishers/anthropic/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":1,"output_tokens":1}}`))
+		case strings.Contains(string(body), `"cut-off"`):
+			// Name the response, then drop the connection before the stream completes.
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(created))
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		case strings.Contains(string(body), `"stream":true`):
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(created + "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + completed + "}\n\n"))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(completed))
+		}
+	}))
+	defer upstream.Close()
+
+	config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 10}}
+	config.CheckAndSetDefaults()
+	provider, err := NewVertexProvider(config, nil)
+	if err != nil {
+		t.Fatalf("NewVertexProvider: %v", err)
+	}
+	for _, client := range []*fasthttp.Client{provider.client, provider.streamingClient} {
+		client.Dial = func(string) (net.Conn, error) { return net.Dial("tcp", upstream.Listener.Addr().String()) }
+		client.TLSConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	key := schemas.Key{VertexKeyConfig: &schemas.VertexKeyConfig{
+		ProjectID:       *schemas.NewSecretVar("proj"),
+		Region:          *schemas.NewSecretVar("global"),
+		AuthCredentials: *schemas.NewSecretVar("test-credentials"),
+	}}
+	provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(key)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}))
+	noHooks := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	responsesRequest := func(body string) *schemas.BifrostPassthroughRequest {
+		return &schemas.BifrostPassthroughRequest{
+			Method:      http.MethodPost,
+			Path:        "/projects/client-proj/locations/global/publishers/openai/v1/responses",
+			Body:        []byte(body),
+			SafeHeaders: map[string]string{"content-type": "application/json"},
+		}
+	}
+	// streamIDs drains a passthrough stream and returns the response ID of every chunk that
+	// carried a passthrough response: forwarded chunks first, then the final one when there is one.
+	streamIDs := func(t *testing.T, req *schemas.BifrostPassthroughRequest) (forwarded []string, final *schemas.BifrostPassthroughResponse) {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		stream, bifrostErr := provider.PassthroughStream(ctx, noHooks, nil, key, req)
+		if bifrostErr != nil {
+			t.Fatalf("PassthroughStream: %s", bifrostErr.GetErrorString())
+		}
+		for {
+			select {
+			case chunk, ok := <-stream:
+				if !ok {
+					return forwarded, final
+				}
+				if resp := chunk.BifrostPassthroughResponse; resp != nil {
+					if len(resp.Body) == 0 {
+						final = resp
+					} else {
+						forwarded = append(forwarded, resp.ResponseID)
+					}
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("PassthroughStream did not finish")
+			}
+		}
+	}
+
+	t.Run("unary", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		resp, bifrostErr := provider.Passthrough(ctx, key, responsesRequest(`{"model":"gpt-6.2-sol","input":"ping"}`))
+		if bifrostErr != nil {
+			t.Fatalf("Passthrough: %s", bifrostErr.GetErrorString())
+		}
+		if resp.ResponseID != "resp_1" {
+			t.Fatalf("ResponseID = %q, want resp_1", resp.ResponseID)
+		}
+	})
+	t.Run("stream", func(t *testing.T) {
+		_, final := streamIDs(t, responsesRequest(`{"model":"gpt-6.2-sol","input":"ping","stream":true}`))
+		if final == nil || final.ResponseID != "resp_1" {
+			t.Fatalf("final chunk = %+v, want ResponseID resp_1", final)
+		}
+	})
+	t.Run("stream cut off after the ID", func(t *testing.T) {
+		forwarded, _ := streamIDs(t, responsesRequest(`{"model":"gpt-6.2-sol","input":"cut-off","stream":true}`))
+		if len(forwarded) == 0 || forwarded[0] != "resp_1" {
+			t.Fatalf("forwarded chunk IDs = %q, want the first to carry resp_1", forwarded)
+		}
+	})
+	t.Run("anthropic wire format reports none", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		resp, bifrostErr := provider.Passthrough(ctx, key, &schemas.BifrostPassthroughRequest{
+			Method:      http.MethodPost,
+			Path:        "/projects/client-proj/locations/global/publishers/anthropic/models/claude-sonnet-4-5:rawPredict",
+			Body:        []byte(`{"anthropic_version":"vertex-2023-10-16","max_tokens":8,"messages":[{"role":"user","content":"ping"}]}`),
+			SafeHeaders: map[string]string{"content-type": "application/json"},
+		})
+		if bifrostErr != nil {
+			t.Fatalf("Passthrough: %s", bifrostErr.GetErrorString())
+		}
+		if resp.ResponseID != "" {
+			t.Fatalf("ResponseID = %q, want none", resp.ResponseID)
+		}
+	})
+}
+
 func TestPassthroughWireFormat(t *testing.T) {
 	tests := []struct {
 		path string

@@ -1575,6 +1575,54 @@ func TestCallerCorrelationIDColumnMigration(t *testing.T) {
 	assert.False(t, db.Migrator().HasColumn(&AgentLog{}, "caller_correlation_id"))
 }
 
+// The provider response ID cannot be recaptured once dropped, so the migration's rollback refuses
+// while any row holds one and proceeds once the column is empty.
+func TestProviderResponseIDColumnMigration_NonRollbackable(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "provider-response-id.db")}, testLogger{})
+	require.NoError(t, err)
+	db := store.db
+	require.True(t, db.Migrator().HasColumn(&Log{}, "provider_response_id"), "the migration adds the column")
+	require.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_provider_response_id"), "the migration adds the index")
+	require.NoError(t, providerResponseIDColumnMigration(ctx, testLogger{}).Migrate(db), "the migration is idempotent")
+
+	now := time.Now().UTC()
+	responseID := "msg_011ChQDewfwJ3BMDLzXNoVjS"
+	require.NoError(t, db.Create(&Log{ID: "log-1", Timestamp: now, CreatedAt: now, Object: "chat.completion", Provider: "anthropic", Model: "claude-haiku-4-5", Status: "success", ProviderResponseID: &responseID}).Error)
+
+	err = providerResponseIDColumnMigration(ctx, testLogger{}).Rollback(db)
+	require.Error(t, err, "rollback must refuse while provider_response_id holds a value")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	assert.True(t, db.Migrator().HasColumn(&Log{}, "provider_response_id"), "provider_response_id survives a refused rollback")
+	var stored string
+	require.NoError(t, db.Model(&Log{}).Where("id = ?", "log-1").Pluck("provider_response_id", &stored).Error)
+	assert.Equal(t, responseID, stored)
+
+	// The rollback takes the column and its own index, and leaves every other index on logs.
+	logsIndexes := func() []string {
+		var names []string
+		require.NoError(t, db.Raw("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'logs' ORDER BY name").Scan(&names).Error)
+		return names
+	}
+	before := logsIndexes()
+	require.Contains(t, before, "idx_logs_provider_response_id")
+	require.Greater(t, len(before), 1, "logs carries other indexes")
+
+	require.NoError(t, db.Model(&Log{}).Where("id = ?", "log-1").Update("provider_response_id", nil).Error)
+	require.NoError(t, providerResponseIDColumnMigration(ctx, testLogger{}).Rollback(db), "an empty column rolls back")
+	assert.False(t, db.Migrator().HasColumn(&Log{}, "provider_response_id"))
+	want := make([]string, 0, len(before))
+	for _, name := range before {
+		if name != "idx_logs_provider_response_id" {
+			want = append(want, name)
+		}
+	}
+	assert.Equal(t, want, logsIndexes(), "the rollback keeps the other indexes on logs")
+	var kept int64
+	require.NoError(t, db.Model(&Log{}).Where("id = ?", "log-1").Count(&kept).Error)
+	assert.EqualValues(t, 1, kept, "the rollback keeps the rows")
+}
+
 func TestRoundTripIDColumnMigration_NonRollbackable(t *testing.T) {
 	ctx := context.Background()
 	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "round-trip-id.db")}, testLogger{})

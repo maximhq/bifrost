@@ -79,6 +79,11 @@ type PendingLogData struct {
 	ContentPolicy    *contentPolicy // Content policy resolved in PreLLMHook; nil means the global policy
 	EvictionAttempts int            // Sweeps that could not queue this entry's partial row
 	EvictedPartial   bool           // PostLLMHook stub for an already-evicted request; reconciles by UPDATE
+	// ProviderResponseID is the first response ID a stream's chunks carried, kept so a stream
+	// that fails or is cancelled after the provider named its response still records it.
+	// Atomic because the stream goroutine sets it per chunk while the cleanup goroutine may be
+	// building this entry's evicted partial row. Set once; the string it points to never changes.
+	ProviderResponseID atomic.Pointer[string]
 }
 
 // pendingInjectEntries wraps a slice of log entries so it can be used with sync.Map.
@@ -1446,6 +1451,10 @@ func buildCompleteLogEntryFromPending(pending *PendingLogData) *logstore.Log {
 		VideoEditInputParsed:        pending.InitialData.VideoEditInput,
 		PassthroughRequestBody:      pending.InitialData.PassthroughRequestBody,
 	}
+	// A stream's early chunks may already have named the response. Carrying the ID on every
+	// row built from the pending entry covers the terminal row and the partial row written
+	// when an idle entry is evicted, so a later cancellation still finds it on the row.
+	applyPendingProviderResponseID(entry, pending)
 	if pending.ParentRequestID != "" {
 		entry.ParentRequestID = &pending.ParentRequestID
 	}
@@ -1474,6 +1483,7 @@ const (
 	maxPersistedUserAgentLen          = 512
 	maxPersistedAppLen                = 128
 	maxPersistedAgentCorrelationIDLen = 255
+	maxPersistedProviderResponseIDLen = 255 // provider_response_id; longer values are not recorded
 	maxPersistedMCPToolNameLen        = 255 // mcp_tool_logs.tool_name; a resource read's URI is unbounded
 	maxPersistedClientIPLen           = 45  // client_ip; longest IPv6 text form
 	maxPersistedUserEmailLen          = 255 // user_email
@@ -1561,6 +1571,53 @@ func applyServedModel(entry *logstore.Log, result *schemas.BifrostResponse) {
 		return
 	}
 	entry.ServedModel = &served
+}
+
+// applyProviderResponseID records the response identifier the provider put on the response
+// body. On a stream it is read from the final chunk, which carries the completed response.
+func applyProviderResponseID(entry *logstore.Log, result *schemas.BifrostResponse) {
+	if entry == nil {
+		return
+	}
+	id := result.ProviderResponseID()
+	if id == "" || len(id) > maxPersistedProviderResponseIDLen {
+		return
+	}
+	// Copy into a variable declared here so only a recorded ID reaches the heap; taking
+	// the address of id would allocate on every call, including the ones that record nothing.
+	recorded := id
+	entry.ProviderResponseID = &recorded
+}
+
+// rememberStreamProviderResponseID keeps the first response ID seen on a stream's non-final
+// chunks. Providers name the response on an early chunk, so the ID outlives a stream that later
+// fails or is cancelled and ends in a hook call with no response. One atomic load per chunk once
+// an ID is held; the single allocation is the stored ID, once per stream.
+func rememberStreamProviderResponseID(pending *PendingLogData, result *schemas.BifrostResponse) {
+	if pending == nil || pending.ProviderResponseID.Load() != nil {
+		return
+	}
+	id := result.ProviderResponseID()
+	if id == "" || len(id) > maxPersistedProviderResponseIDLen {
+		return
+	}
+	// Declared here so only an ID that is stored reaches the heap; taking the address of id
+	// would allocate on every chunk that arrives before the provider names the response.
+	recorded := id
+	pending.ProviderResponseID.CompareAndSwap(nil, &recorded)
+}
+
+// applyPendingProviderResponseID copies the ID kept from a stream's earlier chunks onto a row
+// built from the pending entry. A final chunk that names an ID overwrites it afterwards. Safe
+// to call from the cleanup goroutine while the stream is still producing chunks.
+func applyPendingProviderResponseID(entry *logstore.Log, pending *PendingLogData) {
+	if entry == nil || pending == nil || entry.ProviderResponseID != nil {
+		return
+	}
+	if kept := pending.ProviderResponseID.Load(); kept != nil {
+		recorded := *kept
+		entry.ProviderResponseID = &recorded
+	}
 }
 
 // applyUserEmail records the governance-stamped user email on an LLM row when the context carries one.

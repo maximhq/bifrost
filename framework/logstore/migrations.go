@@ -362,6 +362,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_add_object_store_id_column"}, run: migrationAddObjectStoreIDColumn},
 	{IDs: []string{"relay_logs_widen_job_id"}, run: migrationRelayLogWidenJobID},
 	{IDs: []string{"logs_add_safeguards_column"}, run: migrationAddSafeguardsColumn},
+	{IDs: []string{"logs_add_provider_response_id_column"}, run: migrationAddProviderResponseIDColumn},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -3037,6 +3038,13 @@ var performanceIndexes = []performanceIndexDef{
 		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_agent_correlation_id ON logs(agent_correlation_id) WHERE agent_correlation_id IS NOT NULL",
 	},
 	{
+		table: "logs",
+		// Looks up the one row a provider response belongs to, by the identifier a
+		// harness transcript also records.
+		name: "idx_logs_provider_response_id",
+		sql:  "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_provider_response_id ON logs(provider_response_id) WHERE provider_response_id IS NOT NULL",
+	},
+	{
 		table: "mcp_tool_logs",
 		name:  "idx_mcp_logs_session_id",
 		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mcp_logs_session_id ON mcp_tool_logs(session_id) WHERE session_id IS NOT NULL",
@@ -5318,6 +5326,78 @@ func migrationAddBillingFidelityColumns(ctx context.Context, db *gorm.DB, logger
 		return fmt.Errorf("error while adding billing fidelity columns: %s", err.Error())
 	}
 	return nil
+}
+
+// migrationAddProviderResponseIDColumn adds provider_response_id to the logs table: the
+// response identifier the provider put on the response body. A coding harness records the
+// same identifier in its own transcript, so it joins one log row to one response.
+//
+// It needs a real column because the identifier otherwise survives only inside logged
+// response content, which is blank whenever content logging is off. There is no backfill:
+// earlier rows never captured it outside that content. As logs_add_session_id does, Postgres
+// takes its index from performanceIndexes and other dialects create it here.
+func migrationAddProviderResponseIDColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "logs_add_provider_response_id_column"
+	logger.Info("[logstore] starting migration %s", migrationName)
+	defer logger.Info("[logstore] finished migration %s", migrationName)
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{providerResponseIDColumnMigration(ctx, logger)})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while adding provider_response_id column: %s", err.Error())
+	}
+	return nil
+}
+
+// providerResponseIDColumnMigration refuses its rollback while provider_response_id holds a value:
+// with content logging off the column is the only place the identifier was recorded, and a
+// re-run of the migration cannot restore it.
+func providerResponseIDColumnMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	const migrationName = "logs_add_provider_response_id_column"
+	const indexName = "idx_logs_provider_response_id"
+	return &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			// logs is the hottest table: bound the wait so the ALTER cannot queue
+			// behind a long read and hold up every statement that follows it.
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &Log{}, "provider_response_id"); err != nil {
+				return fmt.Errorf("failed to add provider_response_id column: %w", err)
+			}
+			if tx.Dialector.Name() != "postgres" && !tx.Migrator().HasIndex(&Log{}, indexName) {
+				if err := tx.Migrator().CreateIndex(&Log{}, indexName); err != nil {
+					return fmt.Errorf("create %s index: %w", indexName, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := refuseRollbackWhileRecorded(tx, migrationName, []any{&Log{}}, "provider_response_id"); err != nil {
+				return err
+			}
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			// The SQLite driver drops a column by rebuilding the table, which loses every other
+			// index on logs. Drop this column's index, then the column itself, in place.
+			if tx.Dialector.Name() == "sqlite" {
+				if !tx.Migrator().HasColumn(&Log{}, "provider_response_id") {
+					return nil
+				}
+				if tx.Migrator().HasIndex(&Log{}, indexName) {
+					if err := tx.Migrator().DropIndex(&Log{}, indexName); err != nil {
+						return fmt.Errorf("drop %s index: %w", indexName, err)
+					}
+				}
+				return tx.Exec("ALTER TABLE logs DROP COLUMN provider_response_id").Error
+			}
+			return dropColumnIfExists(tx, logger, &Log{}, "provider_response_id")
+		},
+	}
 }
 
 // migrationAddVideoEditInputColumn adds the video_edit_input column to the logs table.

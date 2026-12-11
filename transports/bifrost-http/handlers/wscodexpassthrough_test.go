@@ -110,7 +110,8 @@ type codexPipelineRecorder struct {
 	preSkip   []bool
 	finals    []codexTurnRecord
 	chunks    int
-	chunksBy  map[string]int // chunks seen per turn request id
+	chunksBy  map[string]int      // chunks seen per turn request id
+	chunkIDs  map[string][]string // response ID carried by each chunk, per turn request id
 }
 
 func (*codexPipelineRecorder) GetName() string { return "codex-recorder" }
@@ -153,6 +154,12 @@ func (r *codexPipelineRecorder) PostLLMHook(ctx *schemas.BifrostContext, resp *s
 			r.chunksBy = map[string]int{}
 		}
 		r.chunksBy[requestID]++
+		if resp != nil && resp.PassthroughResponse != nil {
+			if r.chunkIDs == nil {
+				r.chunkIDs = map[string][]string{}
+			}
+			r.chunkIDs[requestID] = append(r.chunkIDs[requestID], resp.PassthroughResponse.ResponseID)
+		}
 		return resp, bifrostErr, nil
 	}
 	_, _, model, _ := bifrost.GetResponseFields(resp, bifrostErr) // originalModel is the third field
@@ -166,6 +173,12 @@ func (r *codexPipelineRecorder) PostLLMHook(ctx *schemas.BifrostContext, resp *s
 	}
 	r.finals = append(r.finals, record)
 	return resp, bifrostErr, nil
+}
+
+func (r *codexPipelineRecorder) chunkResponseIDs(requestID string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.chunkIDs[requestID]...)
 }
 
 func (r *codexPipelineRecorder) setRefuse(err *schemas.BifrostError) {
@@ -555,6 +568,35 @@ func TestCodexWebSocketBillsAnInterruptedTurn(t *testing.T) {
 	readCodexFrame(t, app)
 	finals = f.recorder.awaitFinals(t, 2)
 	assert.Equal(t, 499, finals[1].errStatus, "the abandoned interrupted turn is closed as cancelled")
+}
+
+// TestCodexWebSocketChunksCarryResponseIDOfAnAbandonedTurn: a turn that is interrupted and never
+// gets a terminal event ends as an error with no final chunk. Its chunks carry the response ID from
+// the event that named it, so the pipeline can still record which response the turn was.
+func TestCodexWebSocketChunksCarryResponseIDOfAnAbandonedTurn(t *testing.T) {
+	f := newCodexRelayFixture(t, nil)
+	app, _ := f.dial(t, codexHeaders())
+	chatgpt := f.upstream.accept(t)
+
+	sendCodexFrame(t, app, codexCreateFrame)
+	readCodexFrame(t, chatgpt)
+	sendCodexFrame(t, chatgpt, `{"type":"response.created","response":{"id":"resp_2","status":"in_progress","output":[]}}`)
+	readCodexFrame(t, app)
+	sendCodexFrame(t, chatgpt, `{"type":"response.interrupt.accepted","response_id":"resp_2"}`)
+	readCodexFrame(t, app)
+	// The lane starting its next response is what ends the abandoned turn.
+	sendCodexFrame(t, app, codexCreateFrame)
+	readCodexFrame(t, chatgpt)
+	sendCodexFrame(t, chatgpt, `{"type":"response.created","response":{"id":"resp_3","status":"in_progress","output":[]}}`)
+	readCodexFrame(t, app)
+
+	finals := f.recorder.awaitFinals(t, 1)
+	require.Equal(t, 499, finals[0].errStatus, "the abandoned interrupted turn is closed as cancelled")
+	ids := f.recorder.chunkResponseIDs(finals[0].requestID)
+	require.NotEmpty(t, ids, "the abandoned turn fed its events through the pipeline")
+	for _, id := range ids {
+		assert.Equal(t, "resp_2", id, "every chunk of the turn names its response, from the first")
+	}
 }
 
 // TestCodexWebSocketIgnoresLateEventsOfAFinishedResponse: an event for a response that already

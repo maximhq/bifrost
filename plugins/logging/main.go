@@ -2522,6 +2522,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		if tracer != nil && traceID != "" {
 			tracer.ProcessStreamingChunk(ctx, traceID, false, result, bifrostErr)
 		}
+		rememberStreamProviderResponseID(pending, result)
 		return result, bifrostErr, nil
 	}
 
@@ -2697,6 +2698,8 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			}
 			tracer.CleanupStreamAccumulator(traceID)
 		}
+		// A stream that failed or was cancelled ends here with no response. The entry already
+		// carries the ID its earlier chunks named: buildCompleteLogEntryFromPending copied it.
 
 		entry.ErrorDetailsParsed = sanitizeErrorForLogging(bifrostErr, contentLoggingEnabled, shouldStoreRaw)
 		if shouldStoreRaw && contentLoggingEnabled {
@@ -2801,6 +2804,14 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		if entry.ErrorDetailsParsed != nil {
 			entry.Status = logStatusForError(entry.ErrorDetailsParsed)
 		}
+		// The final chunk carries the completed response whether or not the accumulator ran,
+		// so its ID is read here once for every branch above. An error ends the row too, and the
+		// chunk it arrives with can be the first to name the response. A terminal call whose
+		// response names no ID keeps the one buildCompleteLogEntryFromPending copied from its
+		// earlier chunks.
+		if isFinalChunk || bifrostErr != nil {
+			applyProviderResponseID(entry, result)
+		}
 		applySpeechSessionInput(entry, result, contentLoggingEnabled)
 		// Backfill passthrough status_code from response (streaming path)
 		if result != nil && result.PassthroughResponse != nil {
@@ -2853,6 +2864,11 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		entry.Status = logStatusForError(bifrostErr)
 		applyModelAlias(entry, originalModelRequested, resolvedModelUsed)
 		entry.ErrorDetailsParsed = sanitizeErrorForLogging(bifrostErr, contentLoggingEnabled, shouldStoreRaw)
+		// A plugin that runs after the provider answered (a guardrail) can block the response.
+		// The hook then gets the response alongside the error, and the row keeps its ID.
+		if result != nil {
+			applyProviderResponseID(entry, result)
+		}
 		// Realtime turns that fail mid-stream still need their input transcript
 		// surfaced — backfill from bifrostErr.ExtraFields.RawRequest if present.
 		if requestType == schemas.RealtimeRequest {
@@ -2875,6 +2891,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			p.applyNonStreamingOutputToEntry(entry, result, shouldStoreRaw, contentLoggingEnabled)
 		}
 		applyServedModel(entry, result)
+		applyProviderResponseID(entry, result)
 		// Flip status for passthrough error responses (4xx/5xx from provider)
 		if isPassthroughErrorResponse(result) {
 			entry.Status = logStatusError
