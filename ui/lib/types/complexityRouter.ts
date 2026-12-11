@@ -357,7 +357,7 @@ export const DEFAULT_DECISION_PROVIDER = "typesafe";
 export const DEFAULT_DECISION_MODEL = "jev-latest";
 
 // NACE_DECISION_MODEL is the initial model when an operator selects Nace.
-export const NACE_DECISION_MODEL = "drex-v2.0";
+export const NACE_DECISION_MODEL = "drex-max-v2";
 
 // The checkpoints self-hosted decision models serve, grouped by model. Offered
 // when a custom provider cannot list its own models (Laya has no model listing,

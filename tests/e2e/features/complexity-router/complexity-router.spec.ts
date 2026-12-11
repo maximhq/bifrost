@@ -118,8 +118,8 @@ test.describe('Complexity Router', () => {
       },
       {
         provider: 'nace',
-        saved: 'drex-v2.0',
-        decisions: ['drex-v2.0', 'drex-max'],
+        saved: 'drex-max-v2',
+        decisions: ['drex-max-v2', 'drex-latest'],
         chat: [],
       },
       // Cloudflare's catalog is mostly chat and embedding models; only Clef is offered.

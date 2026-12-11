@@ -127,6 +127,9 @@ const server = http.createServer((req, res) => {
 	// A fresh gateway downloads a pricing datasheet and a model-parameters datasheet on first start, and the model
 	// catalog decides which request types a model supports (gpt-5-pro is Responses-only, so a chat request to it is
 	// converted). Serving both from here keeps the run offline and the result independent of a remote file.
+	if (req.method === "GET" && path === "/v1/models" && req.headers.authorization === "Bearer nace-fixture") {
+		return send(200, {}, JSON.stringify({ models: [{ name: "drex-max-v2" }, { name: "drex-latest", alias_for: "drex-max-v2" }] }));
+	}
 	if (req.method === "GET" && path === "/pricing.json") {
 		return send(200, {}, JSON.stringify({
 			"upstream-usage-truncated": { provider: "openai", mode: "chat", input_cost_per_token: 0.001, output_cost_per_token: 0.002 },
@@ -170,7 +173,7 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
-	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages")) {
+	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1/systemone")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
 	const chunks = [];
@@ -217,6 +220,15 @@ const server = http.createServer((req, res) => {
 		// than reaching the string handling below, which would throw and stop the fixture.
 		const model = typeof parsed.model === "string" ? parsed.model : "";
 		hits[model] = (hits[model] || 0) + 1;
+		if (path === "/v1/systemone") {
+			if (req.headers.authorization !== "Bearer nace-fixture" || model !== "drex-max-v2" || parsed.questions?.complexity_tier?.type !== "choice") {
+				return send(400, {}, errorBody("unexpected Nace classification request", "invalid_request_error", "bad_request"));
+			}
+			if (JSON.stringify(parsed.state).includes("fixture refusal")) {
+				return send(422, {}, errorBody("fixture refusal", "invalid_request_error", "invalid_state"));
+			}
+			return send(200, {}, JSON.stringify({ model, answers: { complexity_tier: { type: "choice", choice: "SIMPLE" } }, usage: { input_tokens: 3 } }));
+		}
 		if (path === "/v1/messages") {
 			if (req.headers["x-api-key"] !== "test-key") {
 				return send(401, {}, errorBody("Incorrect API key provided", "authentication_error", "invalid_api_key"));
@@ -321,5 +333,5 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(port, "127.0.0.1", () => {
-	console.log(`provider-error-fixture listening on http://127.0.0.1:${port}`);
+	console.log(`provider-error-fixture listening on http://127.0.0.1:${server.address().port}`);
 });

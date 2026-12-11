@@ -27,7 +27,7 @@ func TestNace(t *testing.T) {
 
 	testConfig := llmtests.ComprehensiveTestConfig{
 		Provider:      schemas.Nace,
-		DecisionModel: "drex-v2.0",
+		DecisionModel: "drex-max-v2",
 		Scenarios: llmtests.TestScenarios{
 			Decision:   true,
 			ListModels: true,
@@ -61,7 +61,7 @@ func routerShapedDecisionRequest() *schemas.BifrostDecisionRequest {
 		})
 	}
 	return &schemas.BifrostDecisionRequest{
-		Provider: schemas.Nace, Model: "drex-v2.0", Input: schemas.DecisionInput{Text: schemas.Ptr("What is 2 + 2?")},
+		Provider: schemas.Nace, Model: "drex-max-v2", Input: schemas.DecisionInput{Text: schemas.Ptr("What is 2 + 2?")},
 		Questions: []schemas.DecisionQuestion{{Type: schemas.DecisionTypeChoice, Name: schemas.Ptr("complexity_tier"),
 			Instructions: &schemas.DecisionText{Structured: map[string]any{
 				"question":      "What is the task complexity of the latest human request? Choose the tier whose definition, signals, and examples best describe it.",

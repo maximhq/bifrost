@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/providers/nace"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
+	"github.com/stretchr/testify/require"
 )
 
 func modelInfoCatalog(t testing.TB) *ModelCatalog {
@@ -26,6 +28,13 @@ func modelInfoCatalog(t testing.TB) *ModelCatalog {
 			"output_cost_per_token": 0.000025,
 			"cache_read_input_token_cost": 0.0000005,
 			"cache_creation_input_token_cost": 0.00000625
+		},
+		"drex-max-v2": {
+			"provider": "nace",
+			"mode": "decisions",
+			"max_input_tokens": 262144,
+			"input_cost_per_token": 0.00000004,
+			"architecture": {"input_modalities": ["text", "image"]}
 		},
 		"retired-model": {
 			"provider": "anthropic",
@@ -494,4 +503,17 @@ func BenchmarkEnrichListModelsResponse(b *testing.B) {
 			mc.EnrichListModelsResponse(resp)
 		}
 	})
+}
+
+func TestNaceNativeAliasEnrichedFromCanonicalRow(t *testing.T) {
+	model := nace.ToBifrostModel(nace.NaceModel{Name: "drex-latest", AliasFor: schemas.Ptr("drex-max-v2")}, schemas.Nace)
+	resp := &schemas.BifrostListModelsResponse{Data: []schemas.Model{model}}
+	modelInfoCatalog(t).EnrichListModelsResponse(resp)
+	got := resp.Data[0]
+	require.Equal(t, "nace/drex-latest", got.ID)
+	require.Equal(t, schemas.Ptr(262144), got.MaxInputTokens)
+	require.NotNil(t, got.Pricing)
+	require.Equal(t, schemas.Ptr("0.0000000400"), got.Pricing.Prompt)
+	require.NotNil(t, got.Architecture)
+	require.Equal(t, []string{"text", "image"}, got.Architecture.InputModalities)
 }

@@ -11171,9 +11171,9 @@ func TestNaceUsesBootstrapRuntimeVersion(t *testing.T) {
 					t.Errorf("User-Agent=%q, want %q", r.UserAgent(), expected)
 				}
 				if r.URL.Path == "/v1/models" {
-					_, _ = fmt.Fprint(w, `{"models":[{"name":"drex-v2.0"}]}`)
+					_, _ = fmt.Fprint(w, `{"models":[{"name":"drex-max-v2"}]}`)
 				} else {
-					_, _ = fmt.Fprint(w, `{"model":"drex-v2.0","answers":{"q":{"type":"noul","noul":0.9}}}`)
+					_, _ = fmt.Fprint(w, `{"model":"drex-max-v2","answers":{"q":{"type":"noul","noul":0.9}}}`)
 				}
 			}))
 			defer server.Close()
@@ -11185,7 +11185,7 @@ func TestNaceUsesBootstrapRuntimeVersion(t *testing.T) {
 			}
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			key := schemas.Key{Value: *schemas.NewSecretVar("test-key"), Models: []string{"*"}}
-			_, bErr := provider.Decision(ctx, key, &schemas.BifrostDecisionRequest{Provider: schemas.Nace, Model: "drex-v2.0", Input: schemas.DecisionInput{Text: schemas.Ptr("hello")}, Questions: []schemas.DecisionQuestion{{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("q"), Instructions: schemas.NewDecisionText("Greeting?")}}})
+			_, bErr := provider.Decision(ctx, key, &schemas.BifrostDecisionRequest{Provider: schemas.Nace, Model: "drex-max-v2", Input: schemas.DecisionInput{Text: schemas.Ptr("hello")}, Questions: []schemas.DecisionQuestion{{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("q"), Instructions: schemas.NewDecisionText("Greeting?")}}})
 			if bErr != nil {
 				t.Fatal(bErr)
 			}

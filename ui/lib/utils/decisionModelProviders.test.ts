@@ -1,3 +1,4 @@
+import { ChatUnsupportedProviders } from "@/lib/constants/logs";
 import type { ModelProvider } from "@/lib/types/config";
 import { describe, expect, test } from "vitest";
 import {
@@ -205,7 +206,8 @@ describe("Nace decision provider", () => {
 		const provider = { name: "nace", provider_status: "active" } as ModelProvider;
 		expect(isDecisionProvider(provider)).toBe(true);
 		expect(isDecisionProvider(custom("my-nace", "nace"))).toBe(false);
-		expect(defaultDecisionModel(provider)).toBe("drex-v2.0");
+		expect(defaultDecisionModel(provider)).toBe("drex-max-v2");
+		expect(ChatUnsupportedProviders).toContain("nace");
 		expect(listsDecisionModels(provider, "nace")).toBe(true);
 		expect(defaultDecisionModel({ name: "typesafe" } as ModelProvider)).toBe("jev-latest");
 	});

@@ -122,7 +122,7 @@ test("Nace is matched as a whole word, not inside prompt words", () => {
   const match = makeMatchProvider((p) => ["nace", "openai"].includes(p));
   assert.strictEqual(match("explain how a furnace works gpt-4o"), "openai");
   assert.strictEqual(match("a menace on /openai/v1/chat/completions"), "openai");
-  assert.strictEqual(match("model nace/drex-v2.0"), "nace");
+  assert.strictEqual(match("model nace/drex-max-v2"), "nace");
   assert.strictEqual(match("https://console.nace.ai/v1/systemone"), "nace");
   assert.strictEqual(match("drex-max-v1.1"), "nace");
 });
@@ -133,7 +133,7 @@ test("prompt prose and test scripts do not claim Nace attribution", () => {
     name: "decision through the unified endpoint",
     request: {
       url: "{{baseUrl}}/v1/decisions",
-      body: { mode: "raw", raw: JSON.stringify({ model, input: "Compare Nace and OpenAI, including drex-v2.0." }) },
+      body: { mode: "raw", raw: JSON.stringify({ model, input: "Compare Nace and OpenAI, including drex-max-v2." }) },
     },
     event: [{ listen: "test", script: { exec: ["// Assert the Nace-shaped fields."] } }],
   });

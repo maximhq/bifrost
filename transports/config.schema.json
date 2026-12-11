@@ -17524,7 +17524,7 @@
         },
         "model": {
           "type": "string",
-          "description": "Decision model to call on the provider, e.g. jev-latest, drex-v2.0, nimble-latest, english, clef. Set together with provider; leave both empty for typesafe/jev-latest."
+          "description": "Decision model to call on the provider, e.g. jev-latest, drex-max-v2, nimble-latest, english, clef. Set together with provider; leave both empty for typesafe/jev-latest."
         },
         "previous_message_count": {
           "type": "integer",

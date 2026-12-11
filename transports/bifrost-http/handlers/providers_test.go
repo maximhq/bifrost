@@ -1715,7 +1715,7 @@ func TestListModels_DecisionsKeepsTypesafeBasedModels(t *testing.T) {
 func TestListModels_DecisionsNaceListsDrex(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	models := []string{"drex-v2.0", "drex-max"}
+	models := []string{"drex-max-v2", "drex-latest"}
 	h := providerHandlerForTest(t, schemas.Nace, []schemas.Key{{ID: "key-a"}}, models, models)
 
 	ctx := newBareRequestCtx()
@@ -1735,7 +1735,7 @@ func TestListModels_DecisionsNaceListsDrex(t *testing.T) {
 		names = append(names, model.Name)
 	}
 	slices.Sort(names)
-	if want := []string{"drex-max", "drex-v2.0"}; !slices.Equal(names, want) {
+	if want := []string{"drex-latest", "drex-max-v2"}; !slices.Equal(names, want) {
 		t.Fatalf("expected %v, got %v", want, names)
 	}
 }
