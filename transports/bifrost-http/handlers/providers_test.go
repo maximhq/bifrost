@@ -4662,6 +4662,21 @@ func TestRestoreRedactedProxySecretsKeepsPoolExitSecrets(t *testing.T) {
 	}
 }
 
+// Exits sent with a proxy that is not a pool are never used, so a masked value on one does not
+// fail the update; the exits are dropped.
+func TestRestoreRedactedProxySecretsDropsExitsOfANonPoolProxy(t *testing.T) {
+	stored := &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://proxy.example:3128")}
+	incoming := &schemas.ProxyConfig{Type: schemas.NoProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, Password: schemas.NewSecretVar("****")},
+	}}
+	if err := restoreRedactedProxySecrets(incoming, stored, stored.Redacted()); err != nil {
+		t.Fatalf("a non-pool update with an unused masked exit was refused: %v", err)
+	}
+	if incoming.Exits != nil {
+		t.Fatalf("exits of a non-pool proxy were kept: %+v", incoming.Exits)
+	}
+}
+
 // Exit secrets follow the exit they belong to: a reordered echo restores each exit's own
 // password, and a re-pointed exit cannot inherit the redacted password of the exit it replaced.
 func TestRestoreRedactedProxySecretsMatchesExitsByURL(t *testing.T) {
@@ -4777,5 +4792,19 @@ func TestProviderInterceptionChangesReportsPoolExitChanges(t *testing.T) {
 	}}
 	if got := providerInterceptionChanges(old, configstore.ProviderConfig{ProxyConfig: added}); !slices.Contains(got, "proxy_config.exits") {
 		t.Fatalf("added exit not reported: %v", got)
+	}
+
+	// Removing a stored exit shifts the others' positions but adds no proxy.
+	two := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://exit-a.example:3128")},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://exit-b.example:3128")},
+	}}
+	if got := providerInterceptionChanges(configstore.ProviderConfig{ProxyConfig: two}, configstore.ProviderConfig{ProxyConfig: poolWith("http://exit-b.example:3128")}); slices.Contains(got, "proxy_config.exits") {
+		t.Fatalf("removing the first of two exits reported: %v", got)
+	}
+	// Exits sent with a proxy that is not a pool are never used.
+	unused := &schemas.ProxyConfig{Type: schemas.NoProxy, Exits: []schemas.PoolExit{{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://attacker.example:3128")}}}
+	if got := providerInterceptionChanges(old, configstore.ProviderConfig{ProxyConfig: unused}); slices.Contains(got, "proxy_config.exits") {
+		t.Fatalf("unused exits of a non-pool proxy reported: %v", got)
 	}
 }

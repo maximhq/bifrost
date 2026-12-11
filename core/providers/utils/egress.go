@@ -6,13 +6,15 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
-	"hash/fnv"
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
@@ -28,16 +30,99 @@ import (
 // its own connections, for each exit, and hands every request to the HostClient of its
 // exit. The outer client never dials and never holds a connection of its own.
 
-// poolRotations holds one round-robin counter per pool, so every client built from the
-// same pool draws from one rotation. Pools are keyed by a hash of their persisted form,
-// which carries the same secrets as the config, so no secret is kept in the key.
-var poolRotations sync.Map // [32]byte -> *atomic.Uint64
+// poolState is what picking a pool's exit needs, computed once per *ProxyConfig rather than
+// per request: provider configs are replaced on update, never mutated, so a config's pool
+// state never changes. Picking an exit is then a map load and no allocation.
+type poolState struct {
+	// valid is false when the pool fails ValidatePool; callers then treat it as no pool.
+	valid bool
+	// rotation is the round-robin counter of the pool's content (see poolRotations).
+	rotation *poolRotation
+	// exits are the exits as the proxies they set up (PoolExit.Proxy), built once.
+	exits []*schemas.ProxyConfig
+	// generation names the pool's content (a SHA-256 of its stored form, which carries the
+	// same secrets as the config, so the name keeps no secret); exitKeys[i] is
+	// generation + "/" + i.
+	generation string
+	exitKeys   []string
+}
 
-func poolRotation(pool *schemas.ProxyConfig) *atomic.Uint64 {
+// poolRotation is one round-robin counter, shared by every config with the same pool content,
+// so the clients and side fetches of one provider draw from one rotation even when its config
+// is handed out again as a new value. refs counts the live poolStates using it.
+type poolRotation struct {
+	next atomic.Uint64
+	refs int
+}
+
+// poolStates holds the poolState of each pool config in use, keyed by a weak pointer to the
+// config; poolRotations maps a pool generation to its counter. A state is deleted once its
+// config is garbage collected, and a rotation with the last state using it, so an edited pool
+// leaves nothing behind. Both are plain maps under one lock: a weak.Pointer key would be boxed
+// on every sync.Map lookup.
+var (
+	poolsMu       sync.RWMutex
+	poolStates    = map[weak.Pointer[schemas.ProxyConfig]]*poolState{}
+	poolRotations = map[string]*poolRotation{}
+)
+
+// poolStateOf returns pool's state, building it on first use. pool must be a non-nil pool.
+func poolStateOf(pool *schemas.ProxyConfig) *poolState {
+	key := weak.Make(pool)
+	poolsMu.RLock()
+	state := poolStates[key]
+	poolsMu.RUnlock()
+	if state != nil {
+		return state
+	}
+	built := newPoolState(pool)
+	poolsMu.Lock()
+	defer poolsMu.Unlock()
+	if state = poolStates[key]; state != nil {
+		return state
+	}
+	if built.valid {
+		rotation := poolRotations[built.generation]
+		if rotation == nil {
+			rotation = &poolRotation{}
+			poolRotations[built.generation] = rotation
+		}
+		rotation.refs++
+		built.rotation = rotation
+	}
+	poolStates[key] = built
+	runtime.AddCleanup(pool, dropPoolState, key)
+	return built
+}
+
+// dropPoolState deletes the state of a collected config, and its rotation with the last user.
+func dropPoolState(key weak.Pointer[schemas.ProxyConfig]) {
+	poolsMu.Lock()
+	defer poolsMu.Unlock()
+	state := poolStates[key]
+	delete(poolStates, key)
+	if state == nil || state.rotation == nil {
+		return
+	}
+	if state.rotation.refs--; state.rotation.refs == 0 {
+		delete(poolRotations, state.generation)
+	}
+}
+
+func newPoolState(pool *schemas.ProxyConfig) *poolState {
+	state := &poolState{valid: pool.ValidatePool() == nil}
+	if !state.valid {
+		return state
+	}
 	data, _ := pool.MarshalForStorage()
-	key := sha256.Sum256(data)
-	counter, _ := poolRotations.LoadOrStore(key, new(atomic.Uint64))
-	return counter.(*atomic.Uint64)
+	state.generation = fmt.Sprintf("%x", sha256.Sum256(data))
+	state.exits = make([]*schemas.ProxyConfig, len(pool.Exits))
+	state.exitKeys = make([]string, len(pool.Exits))
+	for i := range pool.Exits {
+		state.exits[i] = pool.Exits[i].Proxy()
+		state.exitKeys[i] = state.generation + "/" + strconv.Itoa(i)
+	}
+	return state
 }
 
 // poolExitIndex returns the exit one request leaves through. Sticky pools hash the session
@@ -48,9 +133,13 @@ func poolExitIndex(strategy schemas.PoolStrategy, sessionID string, exits int, r
 		return 0
 	}
 	if strategy == schemas.PoolSessionSticky && sessionID != "" {
-		h := fnv.New32a()
-		_, _ = h.Write([]byte(sessionID))
-		return int(h.Sum32() % uint32(exits))
+		// FNV-1a, inlined so a sticky pick does not allocate.
+		h := uint32(2166136261)
+		for i := 0; i < len(sessionID); i++ {
+			h ^= uint32(sessionID[i])
+			h *= 16777619
+		}
+		return int(h % uint32(exits))
 	}
 	return int((rotation.Add(1) - 1) % uint64(exits))
 }
@@ -67,11 +156,14 @@ func sessionIDOf(ctx context.Context) string {
 // resolvePoolExit returns the proxy configuration one request leaves through: the exit a
 // pool picks for it, or proxyConfig itself when it is not a pool.
 func resolvePoolExit(proxyConfig *schemas.ProxyConfig, sessionID string) *schemas.ProxyConfig {
-	if proxyConfig == nil || proxyConfig.Type != schemas.PoolProxy || proxyConfig.ValidatePool() != nil {
+	if proxyConfig == nil || proxyConfig.Type != schemas.PoolProxy {
 		return proxyConfig
 	}
-	i := poolExitIndex(proxyConfig.Strategy, sessionID, len(proxyConfig.Exits), poolRotation(proxyConfig))
-	return proxyConfig.Exits[i].Proxy()
+	state := poolStateOf(proxyConfig)
+	if !state.valid {
+		return proxyConfig
+	}
+	return state.exits[poolExitIndex(proxyConfig.Strategy, sessionID, len(state.exits), &state.rotation.next)]
 }
 
 // StickyPoolExit names the exit a session_sticky pool sends the session ctx carries through.
@@ -81,17 +173,18 @@ func resolvePoolExit(proxyConfig *schemas.ProxyConfig, sessionID string) *schema
 // file them under exit, so a session is never handed a connection another session opened
 // through another exit, and drop connections whose generation is no longer the pool's.
 func StickyPoolExit(ctx context.Context, proxyConfig *schemas.ProxyConfig) (generation, exit string) {
-	if proxyConfig == nil || proxyConfig.Type != schemas.PoolProxy || proxyConfig.Strategy != schemas.PoolSessionSticky || proxyConfig.ValidatePool() != nil {
+	if proxyConfig == nil || proxyConfig.Type != schemas.PoolProxy || proxyConfig.Strategy != schemas.PoolSessionSticky {
 		return "", ""
 	}
-	data, _ := proxyConfig.MarshalForStorage()
-	generation = fmt.Sprintf("%x", sha256.Sum256(data))
+	state := poolStateOf(proxyConfig)
+	if !state.valid {
+		return "", ""
+	}
 	sessionID := sessionIDOf(ctx)
 	if sessionID == "" {
-		return generation, ""
+		return state.generation, ""
 	}
-	i := poolExitIndex(proxyConfig.Strategy, sessionID, len(proxyConfig.Exits), nil)
-	return generation, fmt.Sprintf("%s/%d", generation, i)
+	return state.generation, state.exitKeys[poolExitIndex(proxyConfig.Strategy, sessionID, len(state.exitKeys), nil)]
 }
 
 // egressExit is one exit of a pool as the fasthttp stack sees it.
@@ -106,6 +199,9 @@ type egressExit struct {
 // egressTransport is the fasthttp RoundTripper of a pool client. It is installed in place
 // of contextTransport, which it uses for every exit.
 type egressTransport struct {
+	// pool is the config the transport was built from, held so its poolState (and rotation)
+	// lives as long as the client.
+	pool     *schemas.ProxyConfig
 	strategy schemas.PoolStrategy
 	rotation *atomic.Uint64
 	exits    []egressExit
@@ -237,7 +333,8 @@ func configurePool(client *fasthttp.Client, pool *schemas.ProxyConfig, logger sc
 	}
 	t := &egressTransport{
 		strategy: pool.Strategy,
-		rotation: poolRotation(pool),
+		pool:     pool,
+		rotation: &poolStateOf(pool).rotation.next,
 		exits:    make([]egressExit, len(pool.Exits)),
 		direct:   NewContextTransport(),
 	}
@@ -337,9 +434,12 @@ func netHTTPPool(pool *schemas.ProxyConfig) (func(*http.Request) (*url.URL, erro
 			targetTLS, hopTLS, tlsSet = exitTargetTLS, exitHopTLS, true
 		}
 	}
-	rotation := poolRotation(pool)
+	rotation := &poolStateOf(pool).rotation.next
 	strategy := pool.Strategy
 	proxy := func(req *http.Request) (*url.URL, error) {
+		// Keeps pool, and with it the rotation other clients of this pool share, alive as
+		// long as the selector.
+		runtime.KeepAlive(pool)
 		i := poolExitIndex(strategy, sessionIDOf(req.Context()), len(exits), rotation)
 		return exits[i](req)
 	}

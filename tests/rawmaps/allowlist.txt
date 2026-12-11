@@ -49,7 +49,8 @@ lockedmap	core/providers/utils	customToolStreamRestorer.names	core: OSS core can
 syncmap	core/providers/utils	egressTransport.clients	core: OSS core cannot import livestore; a proxy pool client's per-exit HostClients, one entry per HostClient settings set (the pooled client and its streaming clones), freed with the provider's client
 syncmap	core/providers/utils	fasthttpRoundTripper.schemes	core: OSS core cannot import livestore
 pkgsyncmap	core/providers/utils	fetchClients	core: OSS core cannot import livestore
-pkgsyncmap	core/providers/utils	poolRotations	core: OSS core cannot import livestore; one round-robin counter (8 bytes) per distinct proxy pool configuration, so every client built for a provider shares one rotation
+pkgmap	core/providers/utils	poolRotations	core: OSS core cannot import livestore; one round-robin counter per proxy pool content in use, shared by every config of that content, deleted with the last one
+pkgmap	core/providers/utils	poolStates	core: OSS core cannot import livestore; one entry per proxy pool config in use (its exits, generation and rotation, computed once), deleted when the config is garbage collected
 pkgsyncmap	core/providers/utils	requestContexts	core: OSS core cannot import livestore
 pkgsyncmap	core/providers/utils	streamPreambles	core: OSS core cannot import livestore
 pkgsyncmap	core/providers/utils/awsauth	assumeRoleProviders	core: OSS core cannot import livestore; AWS AssumeRole credential provider per role and source credential, built on first use

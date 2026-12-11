@@ -441,6 +441,13 @@ func newFetchClient(proxyConfig *schemas.ProxyConfig, failClosed bool) *http.Cli
 			client.Dial = dialErrorFunc(fmt.Sprintf("invalid proxy configuration: pool exit (%s) did not set up its proxy", proxyConfig.Type))
 		}
 	}
+	// ConfigureProxy only logs a CA it cannot parse and keeps the proxy, but a pool exit with
+	// one fails its inference requests (configurePool), so it fails its fetches too.
+	if failClosed && proxyConfig.CACertPEM.IsSet() {
+		if _, err := createTLSConfigWithCA(proxyConfig.CACertPEM.GetValue()); err != nil {
+			client.Dial = dialErrorFunc(fmt.Sprintf("invalid proxy configuration: pool exit has an invalid CA certificate: %v", err))
+		}
+	}
 	client.Transport = NewContextTransport()
 
 	return &http.Client{

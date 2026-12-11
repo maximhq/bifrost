@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -228,6 +230,56 @@ func TestResolvePoolExitRotatesAndPassesNonPoolsThrough(t *testing.T) {
 	}
 }
 
+// Picking a pool's exit on a side fetch or a WebSocket get reads state computed once per
+// config, so it allocates nothing per call, however many exits the pool has.
+func TestPoolExitPickDoesNotAllocate(t *testing.T) {
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Strategy: schemas.PoolSessionSticky}
+	for i := range 32 {
+		pool.Exits = append(pool.Exits, schemas.PoolExit{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(fmt.Sprintf("http://exit-%d.example:3128", i))})
+	}
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeySessionID, "session-under-test")
+	if allocs := testing.AllocsPerRun(100, func() { _ = resolvePoolExit(pool, "") }); allocs != 0 {
+		t.Errorf("resolvePoolExit allocates %v times per call, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _, _ = StickyPoolExit(ctx, pool) }); allocs != 0 {
+		t.Errorf("StickyPoolExit allocates %v times per call, want 0", allocs)
+	}
+}
+
+// A pool's cached state and its round-robin counter go away with the last config of that
+// content, so editing a pool leaves nothing behind; configs with the same content share one
+// rotation while both are alive.
+func TestPoolStateIsFreedWithItsConfig(t *testing.T) {
+	newPool := func() *schemas.ProxyConfig {
+		return &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+			{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://freed-a.example:3128")},
+			{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://freed-b.example:3128")},
+		}}
+	}
+	generation := func() string {
+		a, b := newPool(), newPool()
+		if poolStateOf(a).rotation != poolStateOf(b).rotation {
+			t.Fatal("two configs with the same pool content do not share one rotation")
+		}
+		return poolStateOf(a).generation
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		runtime.GC()
+		poolsMu.RLock()
+		_, kept := poolRotations[generation]
+		poolsMu.RUnlock()
+		if !kept {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the rotation of a pool no config uses any more was never freed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // The net/http selector sends each request through the proxy of the exit it picks; a
 // direct exit yields no proxy, so net/http connects itself.
 func TestNetHTTPPoolProxyRotatesOverExits(t *testing.T) {
@@ -402,6 +454,36 @@ func TestPoolExitWithoutURLFailsClosed(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "did not set up its proxy") {
 		t.Fatalf("fetch: err = %v, want a set-up failure", err)
+	}
+}
+
+// A pool exit whose CA does not parse fails its side fetches, as it fails its inference
+// requests, instead of fetching through the exit's proxy without that CA.
+func TestPoolExitWithInvalidCAFailsFetches(t *testing.T) {
+	prev := fetchResolveTarget
+	fetchResolveTarget = func(context.Context, string) ([]net.IP, error) { return []net.IP{net.IPv4(127, 0, 0, 1)}, nil }
+	t.Cleanup(func() { fetchResolveTarget = prev })
+	exit := proxytest.NewHTTPRecorder(t, "bad-ca", "tcp4")
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{{
+		Type:      schemas.HTTPProxy,
+		URL:       schemas.NewSecretVar("http://127.0.0.1:" + exit.Port()),
+		CACertPEM: schemas.NewSecretVar("not a PEM"),
+	}}}
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyProviderProxyConfig, pool)
+	client, err := fetchClientFor(ctx)
+	if err != nil {
+		t.Fatalf("fetchClientFor: %v", err)
+	}
+	resp, err := client.Get("http://fetch-target.example/img.png")
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("a fetch through a pool exit with an invalid CA succeeded")
+	}
+	if !strings.Contains(err.Error(), "invalid CA certificate") {
+		t.Fatalf("fetch: err = %v, want an invalid CA failure", err)
+	}
+	if hits := len(exit.Seen()); hits != 0 {
+		t.Fatalf("the exit's proxy was reached %d times", hits)
 	}
 }
 

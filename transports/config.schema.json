@@ -12714,7 +12714,10 @@
             },
             {
               "type": "string",
-              "format": "uri"
+              "format": "uri",
+              "not": {
+                "pattern": "^env\\.[A-Za-z_][A-Za-z0-9_]*$"
+              }
             }
           ],
           "description": "URL of the proxy server (supports env.VAR_NAME or a literal URI)"
@@ -12775,7 +12778,10 @@
             },
             {
               "type": "string",
-              "format": "uri"
+              "format": "uri",
+              "not": {
+                "pattern": "^env\\.[A-Za-z_][A-Za-z0-9_]*$"
+              }
             }
           ],
           "description": "URL of the proxy server (supports env.VAR_NAME or a literal URI)"

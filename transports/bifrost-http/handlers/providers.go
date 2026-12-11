@@ -2216,6 +2216,12 @@ func restoreRedactedProxySecrets(incoming, stored, storedRedacted *schemas.Proxy
 	incoming.Username = restoreRedactedSecret(incoming.Username, stored.Username, storedRedacted.Username)
 	incoming.Password = restoreRedactedSecret(incoming.Password, stored.Password, storedRedacted.Password)
 	incoming.CACertPEM = restoreRedactedSecret(incoming.CACertPEM, stored.CACertPEM, storedRedacted.CACertPEM)
+	// Exits are only used on a pool. Any sent with another type are dropped, not restored, so
+	// a stale exit list cannot fail the update or be stored with masked values.
+	if incoming.Type != schemas.PoolProxy {
+		incoming.Strategy, incoming.Exits = "", nil
+		return nil
+	}
 	echoOf := storedExitsFor(incoming.Exits, stored, storedRedacted)
 	for i := range incoming.Exits {
 		exit := &incoming.Exits[i]
@@ -2343,15 +2349,22 @@ func providerInterceptionChanges(old, next configstore.ProviderConfig) []string 
 	if widened(oldProxy.CACertPEM, nextProxy.CACertPEM) {
 		changed = append(changed, "proxy_config.ca_cert_pem")
 	}
-	// A pool exit is a proxy of its own: a new or changed exit URL or CA is a caller-chosen proxy too.
-	for i := range nextProxy.Exits {
-		var oldExit schemas.PoolExit
-		if i < len(oldProxy.Exits) {
-			oldExit = oldProxy.Exits[i]
-		}
-		if widened(oldExit.URL, nextProxy.Exits[i].URL) || widened(oldExit.CACertPEM, nextProxy.Exits[i].CACertPEM) {
-			changed = append(changed, "proxy_config.exits")
-			break
+	// A pool exit is a proxy of its own: an exit URL or CA no stored exit has is a caller-chosen
+	// proxy too. Exits are matched by content, not position, so removing or reordering stored
+	// exits is not reported. Exits of a proxy that is not a pool are never used.
+	if nextProxy.Type == schemas.PoolProxy {
+		for i := range nextProxy.Exits {
+			next := &nextProxy.Exits[i]
+			if !next.URL.IsSet() && !next.CACertPEM.IsSet() {
+				continue
+			}
+			stored := slices.ContainsFunc(oldProxy.Exits, func(old schemas.PoolExit) bool {
+				return !widened(old.URL, next.URL) && !widened(old.CACertPEM, next.CACertPEM)
+			})
+			if !stored {
+				changed = append(changed, "proxy_config.exits")
+				break
+			}
 		}
 	}
 	var oldOverrides, nextOverrides map[schemas.RequestType]string
