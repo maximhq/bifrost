@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/mattn/go-sqlite3"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -220,6 +221,116 @@ func TestProcessBatchUnknownErrorStillFallsBackPerRow(t *testing.T) {
 	}
 	if dropped := plugin.droppedRequests.Load(); dropped != 0 {
 		t.Fatalf("expected 0 dropped requests, got %d", dropped)
+	}
+}
+
+// clickHouseCodeErr returns the typed server exception the ClickHouse driver
+// produces for code, wrapped the way the store wraps a failed batch insert.
+func clickHouseCodeErr(code int32, name string) error {
+	return fmt.Errorf("write logs: %w", &clickhouse.Exception{Code: code, Name: name, Message: name + " from server"})
+}
+
+// TestProcessBatchClickHouseTimeoutRetriesWholeBatch pins the writer's handling
+// of a ClickHouse query timeout (code 159). The timeout describes the server,
+// not any row, so the batch is retried whole exactly batchWriteAttempts times,
+// never split into single-row writes (each of which would wait on the same slow
+// server), and then dropped and counted as one drop per row.
+func TestProcessBatchClickHouseTimeoutRetriesWholeBatch(t *testing.T) {
+	store := &failingBatchStore{
+		LogStore: newTestStore(t),
+		fail:     func(int) error { return clickHouseCodeErr(159, "TIMEOUT_EXCEEDED") },
+	}
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	const N = 40
+	batch := make([]*writeQueueEntry, 0, N)
+	for i := 0; i < N; i++ {
+		batch = append(batch, &writeQueueEntry{log: makeTestLog(fmt.Sprintf("ch-timeout-%d", i))})
+	}
+	if unwritten := plugin.processBatch(context.Background(), batch); len(unwritten) != 0 {
+		t.Fatalf("a dropped batch must not be handed back, got %d entries", len(unwritten))
+	}
+
+	sizes := store.sizes()
+	single := 0
+	for _, size := range sizes {
+		if size == 1 {
+			single++
+		}
+	}
+	if single != 0 {
+		t.Fatalf("a ClickHouse timeout must not fall back to single-row writes; got %d single-row writes (attempts %v)", single, sizes)
+	}
+	if len(sizes) != batchWriteAttempts {
+		t.Fatalf("expected exactly %d whole-batch attempts, got %d (attempts %v)", batchWriteAttempts, len(sizes), sizes)
+	}
+	for _, size := range sizes {
+		if size != N {
+			t.Fatalf("every attempt must carry the whole batch of %d, got attempts %v", N, sizes)
+		}
+	}
+	if dropped := plugin.droppedRequests.Load(); dropped != N {
+		t.Fatalf("expected %d dropped requests, got %d", N, dropped)
+	}
+}
+
+// TestProcessBatchClickHouseRowLevelCodesStillIsolateRows guards the ClickHouse
+// codes that stay row-level: a data error (6, 27, 53) or an insert of unknown
+// status (319) still takes the per-row fallback, so a bad row is isolated and
+// the good rows land.
+func TestProcessBatchClickHouseRowLevelCodesStillIsolateRows(t *testing.T) {
+	for _, c := range []struct {
+		code int32
+		name string
+	}{
+		{6, "CANNOT_PARSE_TEXT"},
+		{27, "CANNOT_PARSE_INPUT_ASSERTION_FAILED"},
+		{53, "TYPE_MISMATCH"},
+		{319, "UNKNOWN_STATUS_OF_INSERT"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store := &failingBatchStore{
+				LogStore: newTestStore(t),
+				fail: func(size int) error {
+					if size > 1 {
+						return clickHouseCodeErr(c.code, c.name)
+					}
+					return nil
+				},
+			}
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+			if err != nil {
+				t.Fatalf("Init() error = %v", err)
+			}
+			t.Cleanup(func() { _ = plugin.Cleanup() })
+
+			const N = 10
+			batch := make([]*writeQueueEntry, 0, N)
+			for i := 0; i < N; i++ {
+				batch = append(batch, &writeQueueEntry{log: makeTestLog(fmt.Sprintf("ch-row-%d-%d", c.code, i))})
+			}
+			plugin.processBatch(context.Background(), batch)
+
+			sizes := store.sizes()
+			if len(sizes) == 0 || sizes[0] != N {
+				t.Fatalf("expected the first attempt to carry the whole batch, got attempts %v", sizes)
+			}
+			if len(sizes) != N+1 {
+				t.Fatalf("expected one batch attempt and %d single-row writes, got attempts %v", N, sizes)
+			}
+			for _, size := range sizes[1:] {
+				if size != 1 {
+					t.Fatalf("expected single-row writes after the batch failed, got attempts %v", sizes)
+				}
+			}
+			if dropped := plugin.droppedRequests.Load(); dropped != 0 {
+				t.Fatalf("expected 0 dropped requests, got %d", dropped)
+			}
+		})
 	}
 }
 
