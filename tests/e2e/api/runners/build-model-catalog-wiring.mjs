@@ -551,7 +551,7 @@ const GLOBAL_SCENARIOS = [
   // supports_decisions in either direction (the rule its Decision call gates on), not by the
   // gemini-decision- name alone.
   {
-    id: "decisions-custom-gemini-datasheet",
+    id: "dec-gemini-sheet",
     title: "decisions=true follows a saved supports_decisions on a custom Gemini provider",
     description:
       "A custom Gemini provider whose key allows gemini-2.5-flash does not list it with decisions=true. " +
@@ -575,7 +575,7 @@ const GLOBAL_SCENARIOS = [
   // per alias (the last enabled key, here the decision key), so a marker read from it alone would
   // mark judge although a request for it can go through the chat key.
   {
-    id: "decisions-alias-every-key",
+    id: "dec-alias-keys",
     title: "Decision marker on a key alias follows every serving key",
     description:
       "A custom Gemini provider allowing decisions has a chat key mapping judge to gemini-3-flash and, added " +
