@@ -90,6 +90,82 @@ func TestMigrationAddSessionIDColumn(t *testing.T) {
 	assert.Equal(t, int64(1), count)
 }
 
+const parentRequestIDIndexPredicate = "WHERE parent_request_id IS NOT NULL"
+
+func requireParentRequestIDIndexPredicate(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	var ddl string
+	require.NoError(t, db.Raw("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", "idx_logs_parent_request_id").Scan(&ddl).Error)
+	require.Contains(t, ddl, parentRequestIDIndexPredicate, "HasIndex checks only the name, so the partial predicate is read from sqlite_master")
+}
+
+func TestMigrationAddParentRequestIDColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "migrations.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE logs (id TEXT PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("INSERT INTO logs (id) VALUES (?)", "existing-log").Error)
+
+	ctx := context.Background()
+	require.NoError(t, migrationAddParentRequestIDColumn(ctx, db, testLogger{}))
+	require.True(t, db.Migrator().HasColumn(&Log{}, "ParentRequestID"))
+	require.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_parent_request_id"))
+	requireParentRequestIDIndexPredicate(t, db)
+	require.NoError(t, migrationAddParentRequestIDColumn(ctx, db, testLogger{}))
+
+	var count int64
+	require.NoError(t, db.Table("logs").Where("id = ?", "existing-log").Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+}
+
+func TestMigrationEnsureDeclaredIndexesBackfillsExistingDatabase(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "migrations.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	require.NoError(t, db.Exec("CREATE TABLE logs (id TEXT PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("INSERT INTO logs (id) VALUES (?)", "existing-log").Error)
+	require.NoError(t, migrationAddParentRequestIDColumn(ctx, db, testLogger{}))
+	require.NoError(t, db.Migrator().DropIndex(&Log{}, "idx_logs_parent_request_id"))
+	require.False(t, db.Migrator().HasIndex(&Log{}, "idx_logs_parent_request_id"))
+
+	require.NoError(t, migrationAddParentRequestIDColumn(ctx, db, testLogger{}))
+	require.False(t, db.Migrator().HasIndex(&Log{}, "idx_logs_parent_request_id"))
+
+	require.NoError(t, migrationEnsureDeclaredIndexes(ctx, db, testLogger{}))
+	require.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_parent_request_id"))
+	requireParentRequestIDIndexPredicate(t, db)
+	require.NoError(t, migrationEnsureDeclaredIndexes(ctx, db, testLogger{}))
+
+	var count int64
+	require.NoError(t, db.Table("logs").Where("id = ?", "existing-log").Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+}
+
+func TestMigrationEnsureDeclaredIndexes_NonRollbackable(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "migrations.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE logs (id TEXT PRIMARY KEY)").Error)
+
+	err = ensureDeclaredIndexesRollback(db)
+	require.Error(t, err, "rollback must refuse on a dialect the backfill acts on")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+}
+
+func TestMigrationEnsureDeclaredIndexes_PostgresLeavesIndexesToPerformanceBuilder(t *testing.T) {
+	_, db := setupPerfTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.Exec("DROP INDEX IF EXISTS idx_logs_parent_request_id").Error)
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = 'logs_ensure_declared_indexes'").Error)
+	require.False(t, hfPGIndexExists(t, db, "idx_logs_parent_request_id"))
+
+	require.NoError(t, migrationEnsureDeclaredIndexes(ctx, db, testLogger{}))
+
+	var recorded int64
+	require.NoError(t, db.Table("migrations").Where("id = ?", "logs_ensure_declared_indexes").Count(&recorded).Error)
+	assert.Equal(t, int64(1), recorded, "the migration is recorded")
+	assert.False(t, hfPGIndexExists(t, db, "idx_logs_parent_request_id"), "Postgres leaves the index to ensurePerformanceIndexes")
+}
+
 // pgTestSchema is this package's dedicated Postgres schema. Test packages
 // (configstore, configstore/tables, logstore) run in parallel against the same
 // database, so each one works in its own schema to avoid clobbering the
