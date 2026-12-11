@@ -3287,3 +3287,65 @@ func TestToAnthropicChatRequest_PreservesExplicitEmptyRequired(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(out), `"required":[]`)
 }
+
+// TestBuildAnthropicChatRequestBody_ForceFixedBudgetThinkingOverride_VertexAzure
+// covers the Vertex and Azure paths for the per-alias ForceFixedBudgetThinking
+// override. Both build their Anthropic body through BuildAnthropicChatRequestBody,
+// so the override must survive that builder for each provider.
+func TestBuildAnthropicChatRequestBody_ForceFixedBudgetThinkingOverride_VertexAzure(t *testing.T) {
+	const wireModelID = "a1b2c3d4e5f6"
+
+	for _, provider := range []schemas.ModelProvider{schemas.Vertex, schemas.Azure} {
+		for _, force := range []*bool{nil, schemas.Ptr(true)} {
+			name := string(provider) + "_NoOverride"
+			if force != nil {
+				name = string(provider) + "_OverrideTrue"
+			}
+			t.Run(name, func(t *testing.T) {
+				bifrostReq := &schemas.BifrostChatRequest{
+					Provider: provider,
+					Model:    wireModelID,
+					Input: []schemas.ChatMessage{
+						{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("think")}},
+					},
+					Params: &schemas.ChatParameters{
+						MaxCompletionTokens: schemas.Ptr(8192),
+						Reasoning:           &schemas.ChatReasoning{Effort: schemas.Ptr("high")},
+					},
+				}
+
+				ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+				defer cancel()
+				ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+					Key: "best-claude",
+					Config: &schemas.AliasConfig{
+						ModelID:                  wireModelID,
+						ModelName:                schemas.Ptr("claude-sonnet-4-6"),
+						ForceFixedBudgetThinking: force,
+					},
+				})
+
+				body, bifrostErr := BuildAnthropicChatRequestBody(ctx, bifrostReq, AnthropicRequestBuildConfig{
+					Provider: provider,
+					Model:    wireModelID,
+				})
+				require.Nil(t, bifrostErr)
+
+				var parsed struct {
+					Thinking struct {
+						Type         string `json:"type"`
+						BudgetTokens *int   `json:"budget_tokens"`
+					} `json:"thinking"`
+				}
+				require.NoError(t, json.Unmarshal(body, &parsed))
+				if force != nil && *force {
+					assert.Equal(t, "enabled", parsed.Thinking.Type)
+					assert.NotNil(t, parsed.Thinking.BudgetTokens, "expected budget_tokens with the override on")
+				} else {
+					assert.Equal(t, "adaptive", parsed.Thinking.Type)
+					assert.Nil(t, parsed.Thinking.BudgetTokens)
+				}
+			})
+		}
+	}
+}
