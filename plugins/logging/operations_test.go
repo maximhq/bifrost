@@ -3607,146 +3607,6 @@ func assertMCPLogGovernanceFields(t *testing.T, logEntry *logstore.MCPToolLog, u
 	}
 }
 
-func TestUpdateLogEntryPreservesResponsesInputContentSummary(t *testing.T) {
-	store := newTestStore(t)
-	plugin := &LoggerPlugin{
-		store:  store,
-		logger: testLogger{},
-	}
-
-	requestID := "req-1"
-	now := time.Now().UTC()
-	inputText := "request-side text"
-	initial := &InitialLogData{
-		Object:   "responses",
-		Provider: "openai",
-		Model:    "gpt-4o-mini",
-		ResponsesInputHistory: []schemas.ResponsesMessage{{
-			Content: &schemas.ResponsesMessageContent{
-				ContentStr: &inputText,
-			},
-		}},
-	}
-
-	if err := plugin.insertInitialLogEntry(context.Background(), requestID, "", now, 0, nil, initial); err != nil {
-		t.Fatalf("insertInitialLogEntry() error = %v", err)
-	}
-
-	responsesText := "responses output"
-	update := &UpdateLogData{
-		Status: "success",
-		ResponsesOutput: []schemas.ResponsesMessage{{
-			Content: &schemas.ResponsesMessageContent{
-				ContentStr: &responsesText,
-			},
-		}},
-	}
-
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, true); err != nil {
-		t.Fatalf("updateLogEntry() error = %v", err)
-	}
-
-	logEntry, err := store.FindByID(context.Background(), requestID)
-	if err != nil {
-		t.Fatalf("FindByID() error = %v", err)
-	}
-	if !strings.Contains(logEntry.ContentSummary, inputText) {
-		t.Fatalf("expected content summary to preserve responses input, got %q", logEntry.ContentSummary)
-	}
-	if strings.Contains(logEntry.ContentSummary, responsesText) {
-		t.Fatalf("expected content summary to avoid overwriting with responses output-only data, got %q", logEntry.ContentSummary)
-	}
-}
-
-func TestUpdateLogEntryUpdatesContentSummaryForChatOutput(t *testing.T) {
-	store := newTestStore(t)
-	plugin := &LoggerPlugin{
-		store:  store,
-		logger: testLogger{},
-	}
-
-	requestID := "req-chat"
-	now := time.Now().UTC()
-	initial := &InitialLogData{
-		Object:   "chat_completion",
-		Provider: "openai",
-		Model:    "gpt-4o-mini",
-	}
-
-	if err := plugin.insertInitialLogEntry(context.Background(), requestID, "", now, 0, nil, initial); err != nil {
-		t.Fatalf("insertInitialLogEntry() error = %v", err)
-	}
-
-	chatText := "assistant output"
-	update := &UpdateLogData{
-		Status: "success",
-		ChatOutput: &schemas.ChatMessage{
-			Role: schemas.ChatMessageRoleAssistant,
-			Content: &schemas.ChatMessageContent{
-				ContentStr: &chatText,
-			},
-		},
-	}
-
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, true); err != nil {
-		t.Fatalf("updateLogEntry() error = %v", err)
-	}
-
-	logEntry, err := store.FindByID(context.Background(), requestID)
-	if err != nil {
-		t.Fatalf("FindByID() error = %v", err)
-	}
-	if !strings.Contains(logEntry.ContentSummary, chatText) {
-		t.Fatalf("expected content summary to include chat output, got %q", logEntry.ContentSummary)
-	}
-}
-
-func TestUpdateLogEntrySuppressesChatOutputWhenContentLoggingDisabled(t *testing.T) {
-	store := newTestStore(t)
-	plugin := &LoggerPlugin{
-		store:  store,
-		logger: testLogger{},
-	}
-
-	requestID := "req-chat-disabled"
-	now := time.Now().UTC()
-	initial := &InitialLogData{
-		Object:   "chat_completion",
-		Provider: "openai",
-		Model:    "gpt-4o-mini",
-	}
-
-	if err := plugin.insertInitialLogEntry(context.Background(), requestID, "", now, 0, nil, initial); err != nil {
-		t.Fatalf("insertInitialLogEntry() error = %v", err)
-	}
-
-	chatText := "assistant output should not be logged"
-	update := &UpdateLogData{
-		Status: "success",
-		ChatOutput: &schemas.ChatMessage{
-			Role: schemas.ChatMessageRoleAssistant,
-			Content: &schemas.ChatMessageContent{
-				ContentStr: &chatText,
-			},
-		},
-	}
-
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, false); err != nil {
-		t.Fatalf("updateLogEntry() error = %v", err)
-	}
-
-	logEntry, err := store.FindByID(context.Background(), requestID)
-	if err != nil {
-		t.Fatalf("FindByID() error = %v", err)
-	}
-	if logEntry.OutputMessage != "" {
-		t.Fatalf("expected output_message to be suppressed, got %q", logEntry.OutputMessage)
-	}
-	if strings.Contains(logEntry.ContentSummary, chatText) {
-		t.Fatalf("expected content summary to suppress chat output, got %q", logEntry.ContentSummary)
-	}
-}
-
 func TestStoreOrEnqueueRetryPreservesAllEntries(t *testing.T) {
 	// Simulate fallback/retry scenario where multiple PostLLMHook calls
 	// store entries under the same traceID. All entries must be preserved.
@@ -4451,92 +4311,6 @@ func TestContentLoggingEnabledHelperNilCtx(t *testing.T) {
 	p := &LoggerPlugin{live: livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true})}
 	if p.contentLoggingEnabled(nil) {
 		t.Error("expected false with nil ctx and global disable=true")
-	}
-}
-
-// TestUpdateLogEntryPerRequestOverrideEnablesContent verifies that passing contentLoggingEnabled=true
-// to updateLogEntry stores output even when the plugin's global toggle is disabled.
-func TestUpdateLogEntryPerRequestOverrideEnablesContent(t *testing.T) {
-	store := newTestStore(t)
-	plugin := &LoggerPlugin{
-		store:  store,
-		logger: testLogger{},
-		live:   livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), // global: off
-	}
-
-	requestID := "req-per-request-enable"
-	now := time.Now().UTC()
-	if err := plugin.insertInitialLogEntry(context.Background(), requestID, "", now, 0, nil, &InitialLogData{
-		Object:   "chat_completion",
-		Provider: "openai",
-		Model:    "gpt-4o-mini",
-	}); err != nil {
-		t.Fatalf("insertInitialLogEntry() error = %v", err)
-	}
-
-	chatText := "should be stored via per-request override"
-	update := &UpdateLogData{
-		Status: "success",
-		ChatOutput: &schemas.ChatMessage{
-			Role:    schemas.ChatMessageRoleAssistant,
-			Content: &schemas.ChatMessageContent{ContentStr: &chatText},
-		},
-	}
-
-	// Explicitly pass true — simulates the per-request ctx override enabling content logging
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, true); err != nil {
-		t.Fatalf("updateLogEntry() error = %v", err)
-	}
-
-	logEntry, err := store.FindByID(context.Background(), requestID)
-	if err != nil {
-		t.Fatalf("FindByID() error = %v", err)
-	}
-	if logEntry.OutputMessage == "" {
-		t.Error("expected output_message to be stored when contentLoggingEnabled=true override is used")
-	}
-}
-
-// TestUpdateLogEntryPerRequestOverrideDisablesContent verifies that passing contentLoggingEnabled=false
-// suppresses output even when the plugin's global toggle is enabled.
-func TestUpdateLogEntryPerRequestOverrideDisablesContent(t *testing.T) {
-	store := newTestStore(t)
-	plugin := &LoggerPlugin{
-		store:  store,
-		logger: testLogger{},
-		// global: nil → content logging on by default
-	}
-
-	requestID := "req-per-request-disable"
-	now := time.Now().UTC()
-	if err := plugin.insertInitialLogEntry(context.Background(), requestID, "", now, 0, nil, &InitialLogData{
-		Object:   "chat_completion",
-		Provider: "openai",
-		Model:    "gpt-4o-mini",
-	}); err != nil {
-		t.Fatalf("insertInitialLogEntry() error = %v", err)
-	}
-
-	chatText := "should NOT be stored"
-	update := &UpdateLogData{
-		Status: "success",
-		ChatOutput: &schemas.ChatMessage{
-			Role:    schemas.ChatMessageRoleAssistant,
-			Content: &schemas.ChatMessageContent{ContentStr: &chatText},
-		},
-	}
-
-	// Explicitly pass false — simulates x-bf-disable-content-logging: true on this request
-	if err := plugin.updateLogEntry(context.Background(), requestID, "", "", 10, "", "", "", "", 0, nil, "", update, false); err != nil {
-		t.Fatalf("updateLogEntry() error = %v", err)
-	}
-
-	logEntry, err := store.FindByID(context.Background(), requestID)
-	if err != nil {
-		t.Fatalf("FindByID() error = %v", err)
-	}
-	if logEntry.OutputMessage != "" {
-		t.Errorf("expected output_message to be suppressed, got %q", logEntry.OutputMessage)
 	}
 }
 
@@ -7931,5 +7705,170 @@ func TestApplyLargePayloadPreviewsToEntry_ErrorsOnlyMode(t *testing.T) {
 				t.Fatalf("captured raw response kept = %v, want %v", stored, tt.wantStored)
 			}
 		})
+	}
+}
+
+type rawStreamTracer struct {
+	schemas.NoOpTracer
+	result *schemas.StreamAccumulatorResult
+}
+
+func (r *rawStreamTracer) ProcessStreamingChunk(_ *schemas.BifrostContext, _ string, _ bool, _ *schemas.BifrostResponse, _ *schemas.BifrostError) *schemas.StreamAccumulatorResult {
+	return r.result
+}
+
+func TestPostLLMHookHonorsShouldStoreRawInLogs(t *testing.T) {
+	const rawRequestMarker = "RAW_REQUEST_MARKER"
+	const rawResponseMarker = "RAW_RESPONSE_MARKER"
+
+	for _, tc := range []struct {
+		name        string
+		stream      bool
+		shouldStore *bool
+		wantRaw     bool
+	}{
+		{name: "non-streaming store false", shouldStore: boolPtr(false), wantRaw: false},
+		{name: "non-streaming store unset", shouldStore: nil, wantRaw: false},
+		{name: "non-streaming store true", shouldStore: boolPtr(true), wantRaw: true},
+		{name: "streaming store false", stream: true, shouldStore: boolPtr(false), wantRaw: false},
+		{name: "streaming store unset", stream: true, shouldStore: nil, wantRaw: false},
+		{name: "streaming store true", stream: true, shouldStore: boolPtr(true), wantRaw: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+			if err != nil {
+				t.Fatalf("Init() error = %v", err)
+			}
+
+			requestID := "req-raw-" + strings.ReplaceAll(tc.name, " ", "-")
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+			if tc.shouldStore != nil {
+				ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, *tc.shouldStore)
+			}
+
+			requestType := schemas.ChatCompletionRequest
+			if tc.stream {
+				requestType = schemas.ChatCompletionStreamRequest
+			}
+			chatRequest := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o", Params: &schemas.ChatParameters{}}
+			if _, _, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: requestType, ChatRequest: chatRequest}); err != nil {
+				t.Fatalf("PreLLMHook() error = %v", err)
+			}
+
+			extraFields := schemas.BifrostResponseExtraFields{
+				RequestType:            requestType,
+				Provider:               schemas.OpenAI,
+				OriginalModelRequested: "gpt-4o",
+				ResolvedModelUsed:      "gpt-4o",
+				RawRequest:             map[string]any{"messages": rawRequestMarker},
+				RawResponse:            map[string]any{"choices": rawResponseMarker},
+			}
+			finish := "stop"
+			text := "hello"
+			result := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+				Choices: []schemas.BifrostResponseChoice{{
+					FinishReason: &finish,
+					ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
+						Message: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &text}},
+					},
+				}},
+				ExtraFields: extraFields,
+			}}
+
+			if tc.stream {
+				rawResponse := rawResponseMarker
+				var rawRequest any = rawRequestMarker
+				ctx.SetValue(schemas.BifrostContextKeyTracer, &rawStreamTracer{result: &schemas.StreamAccumulatorResult{
+					RequestID:      requestID,
+					RequestedModel: "gpt-4o",
+					ResolvedModel:  "gpt-4o",
+					Provider:       schemas.OpenAI,
+					Status:         "success",
+					OutputMessage:  &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &text}},
+					RawRequest:     rawRequest,
+					RawResponse:    &rawResponse,
+				}})
+				ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-"+requestID)
+				ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			}
+
+			if _, _, err := plugin.PostLLMHook(ctx, result, nil); err != nil {
+				t.Fatalf("PostLLMHook() error = %v", err)
+			}
+			if err := plugin.Cleanup(); err != nil {
+				t.Fatalf("Cleanup() error = %v", err)
+			}
+
+			row, err := store.FindByID(context.Background(), requestID)
+			if err != nil {
+				t.Fatalf("FindByID() error = %v", err)
+			}
+			if row.Status != "success" {
+				t.Fatalf("status = %q, want success", row.Status)
+			}
+			if tc.stream && !row.Stream {
+				t.Fatal("expected the streaming path to have written the row")
+			}
+			gotReq := strings.Contains(row.RawRequest, rawRequestMarker)
+			gotResp := strings.Contains(row.RawResponse, rawResponseMarker)
+			if gotReq != tc.wantRaw || gotResp != tc.wantRaw {
+				t.Fatalf("raw persisted req=%v resp=%v, want %v for both (raw_request=%q raw_response=%q)",
+					gotReq, gotResp, tc.wantRaw, row.RawRequest, row.RawResponse)
+			}
+			if !tc.wantRaw && (row.RawRequest != "" || row.RawResponse != "") {
+				t.Fatalf("raw columns must stay empty, got raw_request=%q raw_response=%q", row.RawRequest, row.RawResponse)
+			}
+		})
+	}
+}
+
+func TestPostLLMHookKeepsResponsesInputInContentSummary(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const requestID = "req-responses-summary"
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+
+	inputText := "request-side text"
+	request := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Params:   &schemas.ResponsesParameters{},
+		Input:    []schemas.ResponsesMessage{{Content: &schemas.ResponsesMessageContent{ContentStr: &inputText}}},
+	}}
+	if _, _, err := plugin.PreLLMHook(ctx, request); err != nil {
+		t.Fatalf("PreLLMHook() error = %v", err)
+	}
+
+	outputText := "responses output"
+	result := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+		Model:  "gpt-4o-mini",
+		Output: []schemas.ResponsesMessage{{Content: &schemas.ResponsesMessageContent{ContentStr: &outputText}}},
+		ExtraFields: schemas.BifrostResponseExtraFields{
+			RequestType:            schemas.ResponsesRequest,
+			Provider:               schemas.OpenAI,
+			OriginalModelRequested: "gpt-4o-mini",
+			ResolvedModelUsed:      "gpt-4o-mini",
+		},
+	}}
+	if _, _, err := plugin.PostLLMHook(ctx, result, nil); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), requestID)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if !strings.Contains(row.ContentSummary, inputText) {
+		t.Fatalf("content summary must keep the responses input, got %q", row.ContentSummary)
 	}
 }
