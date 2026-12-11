@@ -3108,16 +3108,16 @@ func EnrichError(
 	}
 
 	if ShouldCaptureRawRequestOnError(ctx, sendBackRawRequest) && len(requestBody) > 0 {
-		// Store as json.RawMessage to preserve exact JSON bytes (including key ordering).
-		// Compact to remove insignificant whitespace that would break SSE framing.
-		bifrostErr.ExtraFields.RawRequest = compactRawJSON(requestBody)
+		// Valid JSON stays json.RawMessage (exact bytes, compacted for SSE framing);
+		// anything else becomes a string so the error can still be encoded.
+		bifrostErr.ExtraFields.RawRequest = rawBodyForError(requestBody)
 	} else {
 		bifrostErr.ExtraFields.RawRequest = nil
 	}
 
 	if ShouldCaptureRawResponseOnError(ctx, sendBackRawResponse) {
 		if len(responseBody) > 0 {
-			bifrostErr.ExtraFields.RawResponse = compactRawJSON(responseBody)
+			bifrostErr.ExtraFields.RawResponse = rawBodyForError(responseBody)
 		}
 	} else {
 		bifrostErr.ExtraFields.RawResponse = nil
@@ -3222,6 +3222,19 @@ func compactRawJSON(data []byte) json.RawMessage {
 		return json.RawMessage(buf.Bytes())
 	}
 	return json.RawMessage(data)
+}
+
+// rawBodyForError returns a raw body for a BifrostError's extra fields: compacted
+// json.RawMessage when the body is valid JSON, otherwise the body as a string.
+// An invalid json.RawMessage would make encoding the whole error fail (e.g. an
+// HTML page returned with status 200), so non-JSON bodies are kept as text, as
+// HandleProviderAPIError already does.
+func rawBodyForError(data []byte) interface{} {
+	var buf bytes.Buffer
+	if err := schemas.Compact(&buf, data); err == nil {
+		return json.RawMessage(buf.Bytes())
+	}
+	return string(data)
 }
 
 // ParseAndSetRawRequest stores the raw request body in the extra fields.

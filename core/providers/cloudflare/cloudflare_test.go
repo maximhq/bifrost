@@ -820,6 +820,14 @@ func TestExtraction_UnparsableBodyKeepsRawRequestAndResponse(t *testing.T) {
 	if bifrostErr.ExtraFields.RawResponse == nil {
 		t.Error("raw response missing from the error")
 	}
+	// The HTTP handler encodes the whole error, so the raw HTML must not break it.
+	encoded, err := json.Marshal(bifrostErr)
+	if err != nil {
+		t.Fatalf("encode error: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"raw_response":"\u003chtml\u003egateway hiccup\u003c/html\u003e"`) {
+		t.Errorf("raw_response not kept as text: %s", encoded)
+	}
 }
 
 func TestExtraction_PassesClairicValidationErrorsThrough(t *testing.T) {
