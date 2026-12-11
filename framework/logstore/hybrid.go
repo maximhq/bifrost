@@ -1436,10 +1436,17 @@ func prepareDBEntry(dbEntry *Log, excluded map[string]struct{}) {
 
 	// Hidden entries keep no request/response content in the DB row: no summary,
 	// last-user-message preview, or exclusion-list carve-outs. Pricing metadata is
-	// not content and remains in the log store.
+	// not content and remains in the log store. The error stays too, cut down
+	// to its message, type, code, status and provider/model (see
+	// sanitizeHiddenErrorDetails), so a failed request still says why it
+	// failed; reads never hydrate hidden rows, so this copy is the only one the
+	// UI sees. Guardrail debug, plugin logs and routing logs stay cleared: they
+	// can carry matched prompt text.
 	if dbEntry.ContentHidden {
+		errorDetails := sanitizeHiddenErrorDetails(dbEntry.ErrorDetails)
 		ClearPayload(dbEntry)
 		restorePricingMetadata()
+		dbEntry.ErrorDetails = errorDetails
 		dbEntry.ContentSummary = ""
 		return
 	}
@@ -4221,6 +4228,11 @@ func (h *HybridLogStore) UpdateRelayLog(ctx context.Context, id string, updates 
 	hiddenError, _ := updates["error_details"].(string)
 	if hiddenUpdate, _ := updates["content_hidden"].(bool); hiddenUpdate && hiddenError != "" {
 		retained = true
+		// The database row keeps the error cut down, as on insert (PrepareRelayLogDBEntry).
+		sanitized := make(map[string]any, len(updates))
+		maps.Copy(sanitized, updates)
+		sanitized["error_details"] = sanitizeHiddenErrorDetails(hiddenError)
+		updates = sanitized
 	}
 	requestBody, hasRequest := relayBodyUpdate(updates, "request_body")
 	responseBody, hasResponse := relayBodyUpdate(updates, "response_body")
@@ -4240,9 +4252,9 @@ func (h *HybridLogStore) UpdateRelayLog(ctx context.Context, id string, updates 
 	}
 	merge := relayMergePayloadV1{SchemaVersion: relayObjectSchemaVersion, RequestBody: requestBody, SetRequestBody: hasRequest, ResponseBody: responseBody, SetResponseBody: hasResponse}
 	if hidden {
-		// Hidden content is kept in the object alone, as an insert keeps it (MarshalRelayLogPayload):
-		// the full error retained with its raw payloads, else the sanitized one, and the database
-		// row keeps no error.
+		// Hidden content is kept in the object, as an insert keeps it (MarshalRelayLogPayload): the
+		// full error retained with its raw payloads, else the sanitized one. The database row keeps
+		// the cut-down error.
 		if retainedErr == nil && hiddenError != "" {
 			var sanitized schemas.BifrostError
 			if err := sonic.UnmarshalString(hiddenError, &sanitized); err == nil {
@@ -4251,12 +4263,6 @@ func (h *HybridLogStore) UpdateRelayLog(ctx context.Context, id string, updates 
 		}
 		merge.Path, merge.ErrorDetails = retainedPath, retainedErr
 		retained = retainedPath != nil || retainedErr != nil
-		if _, has := updates["error_details"]; has {
-			cleared := make(map[string]any, len(updates))
-			maps.Copy(cleared, updates)
-			cleared["error_details"] = ""
-			updates = cleared
-		}
 	} else {
 		retained = false
 	}

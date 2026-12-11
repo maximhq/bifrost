@@ -164,11 +164,20 @@ func attachMCPLogRedactionData(ctx *schemas.BifrostContext, entry *logstore.MCPT
 // hybrid store, rdb batch writes), serializes ErrorDetailsParsed into the error_details
 // column and overwrites anything a caller put in ErrorDetails. Callers set only the
 // sanitized ErrorDetailsParsed and leave the string serialization to SerializeFields.
+//
+// With content logging off the error is cut down to its message, type, code, status
+// and provider/model (logstore.SanitizeHiddenError), so the log still shows why the
+// request failed in every log store without keeping content. Callers that retain
+// content in object storage pass contentLoggingEnabled=true and get the full error;
+// the hybrid store then keeps the cut-down copy in the database row itself.
 func sanitizeErrorForLogging(err *schemas.BifrostError, contentLoggingEnabled, shouldStoreRaw bool) *schemas.BifrostError {
 	if err == nil {
 		return nil
 	}
-	if contentLoggingEnabled && shouldStoreRaw {
+	if !contentLoggingEnabled {
+		return logstore.SanitizeHiddenError(err)
+	}
+	if shouldStoreRaw {
 		return err
 	}
 	cloned := *err
