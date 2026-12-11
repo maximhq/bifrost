@@ -4728,7 +4728,6 @@ func newGovernanceTeamIDCtx(encodedTeamID, body string) *fasthttp.RequestCtx {
 	return ctx
 }
 
-
 // TestTeam_DecodesEncodedTeamID is a regression test for #3106: SCIM/IdP-synced
 // team IDs containing spaces or other URL-sensitive characters are listable but
 // individual GET/DELETE returned "404 Team not found". The router delivers the
@@ -7182,6 +7181,68 @@ func TestRequestOnlyRateLimitRoundTripsWithoutTheCachedReadFlag(t *testing.T) {
 			require.NotNil(t, rl.RequestMaxLimit)
 			assert.Equal(t, int64(20), *rl.RequestMaxLimit)
 			assert.False(t, storedExcludeCachedReads(t, rl))
+		})
+	}
+}
+
+// Null owner leaves a user assignment alone: users are assigned through their own route.
+func TestApplyVirtualKeyOwnershipUpdateNullKeepsUserOwner(t *testing.T) {
+	vk := &configstoreTables.TableVirtualKey{ID: "vk-1", OwnerType: new("user"), OwnerID: new("user-1")}
+	var req UpdateVirtualKeyRequest
+	if err := json.Unmarshal([]byte(`{"owner":null}`), &req); err != nil {
+		t.Fatalf("unmarshal request: %v", err)
+	}
+	if err := applyVirtualKeyOwnershipUpdate(vk, &req); err != nil {
+		t.Fatalf("apply ownership update: %v", err)
+	}
+	if !vk.OwnerIs("user", "user-1") {
+		t.Fatalf("null owner removed a user assignment: %#v", vk)
+	}
+}
+
+// An update that omits owner keeps the key's owner.
+func TestApplyVirtualKeyOwnershipUpdatePreservesOmittedOwner(t *testing.T) {
+	vk := &configstoreTables.TableVirtualKey{ID: "vk-1", OwnerType: new("team"), OwnerID: new("team-1")}
+	var req UpdateVirtualKeyRequest
+	if err := json.Unmarshal([]byte(`{"name":"renamed"}`), &req); err != nil {
+		t.Fatalf("unmarshal request: %v", err)
+	}
+	if err := applyVirtualKeyOwnershipUpdate(vk, &req); err != nil {
+		t.Fatalf("apply ownership update: %v", err)
+	}
+	if !vk.OwnerIs("team", "team-1") {
+		t.Fatalf("omitted owner changed the key's owner: %#v", vk)
+	}
+}
+
+// A key has one owner, so naming a new one replaces it and null removes it.
+func TestApplyVirtualKeyOwnershipUpdateSwitchesAndClearsOwner(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		initType  *string
+		initID    *string
+		wantType  *string
+		wantOwner *string
+	}{
+		{name: "team replaces customer", body: `{"owner":{"type":"team","id":"team-2"}}`, initType: new("customer"), initID: new("customer-1"), wantType: new("team"), wantOwner: new("team-2")},
+		{name: "customer replaces team", body: `{"owner":{"type":"customer","id":"customer-2"}}`, initType: new("team"), initID: new("team-1"), wantType: new("customer"), wantOwner: new("customer-2")},
+		{name: "business unit replaces team", body: `{"owner":{"type":"business_unit","id":"bu-1"}}`, initType: new("team"), initID: new("team-1"), wantType: new("business_unit"), wantOwner: new("bu-1")},
+		{name: "null clears", body: `{"owner":null}`, initType: new("team"), initID: new("team-1")},
+		{name: "owner is trimmed", body: `{"owner":{"type":" team ","id":" team-3 "}}`, wantType: new("team"), wantOwner: new("team-3")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vk := &configstoreTables.TableVirtualKey{ID: "vk-1", OwnerType: tt.initType, OwnerID: tt.initID}
+			var req UpdateVirtualKeyRequest
+			if err := json.Unmarshal([]byte(tt.body), &req); err != nil {
+				t.Fatalf("unmarshal request: %v", err)
+			}
+			if err := applyVirtualKeyOwnershipUpdate(vk, &req); err != nil {
+				t.Fatalf("apply ownership update: %v", err)
+			}
+			assertStringPtrEqual(t, "owner type", vk.OwnerType, tt.wantType)
+			assertStringPtrEqual(t, "owner id", vk.OwnerID, tt.wantOwner)
 		})
 	}
 }

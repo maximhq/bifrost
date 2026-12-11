@@ -3794,10 +3794,14 @@ func modelConfigScopeFor(permitType string) string {
 	case grant.PermitAccessProfile:
 		return configstoreTables.ModelConfigScopeAccessProfile
 	case grant.PermitTeamAccessProfile, grant.PermitBusinessUnitAccessProfile, grant.PermitCustomerAccessProfile:
-		// One scope for all three: an attachment's rows are keyed by the attachment's own id, and the
-		// kind below is what tells a refusal whose profile it was.
+		// One scope for every entity's profile: an attachment's rows are keyed by the attachment's own
+		// id, and the kind below is what tells a refusal whose profile it was.
 		return configstoreTables.ModelConfigScopeEntityAccessProfile
 	default:
+		// A profile held by a record of any other entity type lives in the same scope.
+		if _, ok := grant.EntityOfAccessProfilePermit(grant.PermitType(permitType)); ok {
+			return configstoreTables.ModelConfigScopeEntityAccessProfile
+		}
 		return permitType
 	}
 }
@@ -3821,6 +3825,10 @@ func scopedModelConfigKind(permitType string) grant.LimitHolderKind {
 	case grant.PermitCustomerAccessProfile:
 		return grant.LimitHolderCustomerAccessProfileModelConfig
 	default:
+		if entityType, ok := grant.EntityOfAccessProfilePermit(grant.PermitType(permitType)); ok {
+			_, _, modelHolder := grant.EntityAccessProfileHolders(entityType)
+			return modelHolder
+		}
 		return grant.LimitHolderModelConfig
 	}
 }

@@ -25,13 +25,10 @@ export enum RbacResource {
 	MCPLogs = "MCPLogs",
 	AdaptiveRouter = "AdaptiveRouter",
 	AuditLogs = "AuditLogs",
-	Customers = "Customers",
-	BusinessUnits = "BusinessUnits",
-	Teams = "Teams",
-	// Records of custom entity types; built-in types keep their own resources.
-	Entities = "Entities",
 	// Defining entity types and the relations between them.
 	EntityTypes = "EntityTypes",
+	// Viewing the org chart and the structure of entity types.
+	OrgUnits = "OrgUnits",
 	RBAC = "RBAC",
 	Governance = "Governance",
 	RoutingRules = "RoutingRules",
@@ -58,6 +55,12 @@ export enum RbacResource {
 	FinOps = "FinOps",
 }
 
+// Records of one entity type are gated by a per-type resource, e.g. "Entities:team".
+export type EntityRbacResource = `Entities:${string}`;
+
+// Any resource name the backend checks: a fixed resource or a per-type entity resource.
+export type RbacResourceName = RbacResource | EntityRbacResource;
+
 // RBAC Operation Names (must match backend definitions)
 export enum RbacOperation {
 	Read = "Read",
@@ -72,7 +75,7 @@ export enum RbacOperation {
 }
 
 interface RbacContextType {
-	isAllowed: (resource: RbacResource, operation: RbacOperation) => boolean;
+	isAllowed: (resource: RbacResourceName, operation: RbacOperation) => boolean;
 	permissions: Record<string, Record<string, boolean>>;
 	isLoading: boolean;
 	refetch: () => void;
@@ -97,7 +100,7 @@ export function RbacProvider({ children }: { children: React.ReactNode }) {
 }
 
 // Hook that always returns true (no restrictions in OSS)
-export function useRbac(_resource: RbacResource, _operation: RbacOperation): boolean {
+export function useRbac(_resource: RbacResourceName, _operation: RbacOperation): boolean {
 	return true;
 }
 

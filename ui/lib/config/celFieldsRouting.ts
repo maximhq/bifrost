@@ -20,6 +20,7 @@ export interface CELFieldDefinition {
 		| "number"
 		| "textarea"
 		| "budgetNumber"
+		| "entityRef"
 		| ((operator: string) => "text" | "select" | "keyValue" | "number" | "textarea" | "budgetNumber");
 	operators?: string[];
 	defaultOperator?: string;
@@ -70,6 +71,9 @@ function field(definition: Omit<CELFieldDefinition, "label" | "placeholder" | "d
 		},
 	};
 }
+
+/** The CEL list of every record a request belongs to; rules test membership in it. */
+export const ENTITY_RECORDS_FIELD = "entities";
 
 export const baseRoutingFields: CELFieldDefinition[] = [
 	field(
@@ -193,6 +197,17 @@ export const baseRoutingFields: CELFieldDefinition[] = [
 			values: COMPLEXITY_TIER_VALUES.map((tier) => opt(tier, COMPLEXITY_TIER_LABEL_KEYS[tier])),
 		},
 		{ label: "routing.cel.fields.complexityTier", placeholder: "routing.cel.placeholders.complexityTier" },
+	),
+	field(
+		{
+			// The request's records of every entity type, as "<entity_type>:<id>"; see ENTITY_RECORDS_FIELD.
+			name: ENTITY_RECORDS_FIELD,
+			inputType: "select",
+			valueEditorType: "entityRef",
+			operators: ["=", "!=", "in", "notIn", "null", "notNull"],
+			defaultOperator: "=",
+		},
+		{ label: "routing.cel.fields.entity", description: "routing.cel.descriptions.entity" },
 	),
 	field(
 		{

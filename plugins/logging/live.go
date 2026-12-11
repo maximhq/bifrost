@@ -320,6 +320,8 @@ func (p *LoggerPlugin) applyLiveContextFields(ctx *schemas.BifrostContext, entry
 		get(schemas.BifrostContextKeyGovernanceProjectID), get(schemas.BifrostContextKeyGovernanceProjectName),
 		0, latency, nil, nil, nil)
 	applyUserEmail(ctx, entry)
+	// After the team, customer and business unit fields, so entity_ids covers them and every custom record.
+	entry.ApplyEntityContext(ctx)
 	if sessionID := get(schemas.BifrostContextKeySessionID); sessionID != "" {
 		entry.SessionID = &sessionID
 	}

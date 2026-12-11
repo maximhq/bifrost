@@ -2473,6 +2473,7 @@
 				"request": "Request (%)",
 				"budgetUsed": "Budget Used (%)",
 				"complexityTier": "Complexity Tier",
+				"entity": "Organization Record",
 				"queryParameter": "Query Parameter"
 			},
 			"placeholders": {
@@ -2488,7 +2489,8 @@
 				"requestType": "Filter rules by the type of API request (chat, text, embeddings, images, audio, etc.). Streaming and non-streaming requests are distinct types: select both to cover all requests of a kind.",
 				"tokensUsed": "Check token usage as percentage. Checked against max of model and provider configs.",
 				"request": "Check request usage as percentage. Checked against max of model and provider configs.",
-				"budgetUsed": "Check budget usage as percentage. Checked against max of model and provider configs."
+				"budgetUsed": "Check budget usage as percentage. Checked against max of model and provider configs.",
+				"entity": "Matches requests that belong to the chosen record, of any entity type (team, customer or a custom type)."
 			},
 			"noProvidersConfigured": "No providers configured",
 			"providerLevel": "(provider-level)",

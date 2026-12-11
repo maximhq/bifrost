@@ -2495,6 +2495,7 @@
 				"request": "Solicitudes (%)",
 				"budgetUsed": "Presupuesto usado (%)",
 				"complexityTier": "Nivel de complejidad",
+				"entity": "Registro de organización",
 				"queryParameter": "Parámetro de consulta"
 			},
 			"placeholders": {
@@ -2510,7 +2511,8 @@
 				"requestType": "Filtra las reglas por el tipo de solicitud de API (chat, texto, embeddings, imágenes, audio, etc.). Las solicitudes con streaming y sin streaming son tipos distintos: selecciona ambos para cubrir todas las solicitudes de un mismo tipo.",
 				"tokensUsed": "Comprueba el uso de tokens como porcentaje. Se compara con el máximo de las configuraciones del modelo y del proveedor.",
 				"request": "Comprueba el uso de solicitudes como porcentaje. Se compara con el máximo de las configuraciones del modelo y del proveedor.",
-				"budgetUsed": "Comprueba el uso del presupuesto como porcentaje. Se compara con el máximo de las configuraciones del modelo y del proveedor."
+				"budgetUsed": "Comprueba el uso del presupuesto como porcentaje. Se compara con el máximo de las configuraciones del modelo y del proveedor.",
+				"entity": "Coincide con las solicitudes que pertenecen al registro elegido, de cualquier tipo de entidad (equipo, cliente o un tipo personalizado)."
 			},
 			"noProvidersConfigured": "No hay proveedores configurados",
 			"providerLevel": "(nivel de proveedor)",

@@ -1,0 +1,875 @@
+# Organization record schemas: entity types, records, links, members, org chart and attribute mapping
+# rules. Handlers: transports/bifrost-http/handlers/entities.go and the enterprise entity handlers.
+
+EntityRef:
+  type: object
+  description: A record (or, on the org chart, a user) named by type and id.
+  required:
+    - type
+    - id
+  properties:
+    type:
+      type: string
+      description: Entity type slug
+    id:
+      type: string
+
+EntityType:
+  type: object
+  description: >-
+    A kind of organization record. A type either takes users (`attachment: users`, like `team`) or
+    contains records of other types (`attachment: entities`, like `customer`, listed in
+    `member_types`).
+  required:
+    - slug
+    - name
+    - attachment
+    - member_types
+    - built_in
+    - display_order
+  properties:
+    slug:
+      type: string
+      description: Lowercase identifier used in paths, owner pairs and log attribution
+      example: team
+    name:
+      type: string
+      description: Display name
+      example: Team
+    icon:
+      type: string
+      description: Icon name shown in the dashboard
+    attachment:
+      type: string
+      enum: [users, entities]
+      description: "`users` when records of the type take users as members, `entities` when they contain other records"
+    member_types:
+      type: [array, 'null']
+      items:
+        type: string
+      description: The types a record of this type can contain. Empty for a type that takes users.
+    built_in:
+      type: boolean
+      description: True for the types Bifrost ships with (team, customer, business_unit)
+    display_order:
+      type: integer
+      description: Position in navigation and lists, lowest first
+    config_hash:
+      type: string
+      description: Set when the type was declared in config.json
+    record_count:
+      type: integer
+      description: Number of records of the type. Present on the list response.
+    created_at:
+      type: string
+      format: date-time
+    updated_at:
+      type: string
+      format: date-time
+
+ListEntityTypesResponse:
+  type: object
+  required:
+    - entity_types
+  properties:
+    entity_types:
+      type: array
+      items:
+        $ref: '#/EntityType'
+
+CreateEntityTypeRequest:
+  type: object
+  required:
+    - slug
+    - name
+    - attachment
+  properties:
+    slug:
+      type: string
+      pattern: '^[a-z][a-z0-9_]{0,31}$'
+      description: >-
+        Lowercase letters, digits and underscores, starting with a letter, up to 32 characters.
+        Reserved: user, users, virtual_key, vk, project, access_profile, provider, provider_config,
+        model, model_config, global, entity, none, and slugs ending in _access_profile,
+        _provider_config or _model_config. `business_unit` registers the built-in business unit type.
+      example: region
+    name:
+      type: string
+      example: Region
+    icon:
+      type: string
+    attachment:
+      type: string
+      enum: [users, entities]
+    member_types:
+      type: array
+      items:
+        type: string
+      description: "Types a record of this type contains. Only with `attachment: entities`."
+    parent_types:
+      type: array
+      items:
+        type: string
+      description: "Existing types that should contain the new type. Each must have `attachment: entities`."
+    display_order:
+      type: integer
+      description: Defaults to after every existing type
+
+UpdateEntityTypeRequest:
+  type: object
+  description: Fields left out are unchanged.
+  properties:
+    name:
+      type: string
+    icon:
+      type: string
+    display_order:
+      type: integer
+
+EntityTypeMutationResponse:
+  type: object
+  properties:
+    message:
+      type: string
+    entity_type:
+      $ref: '#/EntityType'
+
+EntityTypeLinkInput:
+  type: object
+  description: >-
+    Places an existing record under a record of the type being changed. parent_type defaults to the
+    changed type, and child_type to its only member type.
+  required:
+    - child_id
+    - parent_id
+  properties:
+    child_type:
+      type: string
+    child_id:
+      type: string
+    parent_type:
+      type: string
+    parent_id:
+      type: string
+
+EntityTypeAttachmentRequest:
+  type: object
+  required:
+    - attachment
+  properties:
+    attachment:
+      type: string
+      enum: [users, entities]
+    member_types:
+      type: array
+      items:
+        type: string
+      description: "Required with `attachment: entities`"
+    links:
+      type: array
+      items:
+        $ref: '#/EntityTypeLinkInput'
+
+AddEntityTypeRelationRequest:
+  type: object
+  required:
+    - member_type
+  properties:
+    member_type:
+      type: string
+      description: Slug of the type the changed type should contain
+    links:
+      type: array
+      items:
+        $ref: '#/EntityTypeLinkInput'
+
+EntityTypeUserImpact:
+  type: object
+  properties:
+    user_id:
+      type: string
+    records:
+      type: array
+      items:
+        $ref: '#/EntityRef'
+
+EntityTypeChangeImpact:
+  type: object
+  description: What a change to a type's attachment or member types does to existing data.
+  properties:
+    loop_path:
+      type: array
+      items:
+        type: string
+      description: On 409, the types that would form a loop
+    suggested_links:
+      type: array
+      items:
+        $ref: '#/EntityTypeLinkInput'
+    users_keeping:
+      type: array
+      items:
+        $ref: '#/EntityTypeUserImpact'
+    users_losing:
+      type: array
+      items:
+        $ref: '#/EntityTypeUserImpact'
+    users_gaining:
+      type: array
+      items:
+        $ref: '#/EntityTypeUserImpact'
+    budget_changes:
+      type: array
+      items:
+        $ref: '#/EntityRef'
+    links_removed:
+      type: array
+      items:
+        $ref: '#/EntityLinkRef'
+    direct_members_removed:
+      type: integer
+    mapping_rules_removed:
+      type: integer
+    scim_groups_affected:
+      type: integer
+    intersect_level_change:
+      type: object
+      description: Per type, the nesting level before and after the change
+      additionalProperties:
+        type: array
+        items:
+          type: integer
+        minItems: 2
+        maxItems: 2
+
+EntityTypeChangeResponse:
+  type: object
+  properties:
+    message:
+      type: string
+    impact:
+      $ref: '#/EntityTypeChangeImpact'
+
+EntityParent:
+  type: object
+  description: A record this record is linked into.
+  properties:
+    entity_type:
+      type: string
+    id:
+      type: string
+    name:
+      type: string
+    is_primary:
+      type: boolean
+
+Entity:
+  type: object
+  description: An organization record of any entity type.
+  required:
+    - entity_type
+    - id
+    - name
+  properties:
+    entity_type:
+      type: string
+      example: team
+    id:
+      type: string
+    name:
+      type: string
+      description: Unique within the type
+    source_id:
+      type: string
+      description: External identifier, for example the identity provider group that created the record. Unique within the type.
+    calendar_aligned:
+      type: boolean
+      description: Snap the record's budget and rate-limit resets to calendar boundaries
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: >-
+        The record's own content-logging decision. Absent or null inherits, true forces content off for
+        the record's traffic, false forces it on. Teams take part in content logging in every build;
+        enterprise builds also apply business units.
+    profile:
+      type: object
+      additionalProperties: true
+      description: Free-form descriptive data
+    config:
+      type: object
+      additionalProperties: true
+    claims:
+      type: object
+      additionalProperties: true
+    created_by_user_id:
+      type: string
+    config_hash:
+      type: string
+      description: Set when the record was declared in config.json
+    budgets:
+      type: array
+      items:
+        $ref: './governance.yaml#/Budget'
+    rate_limit:
+      $ref: './governance.yaml#/RateLimit'
+    virtual_key_count:
+      type: integer
+      description: Number of virtual keys the record owns
+    member_count:
+      type: integer
+    parents:
+      type: array
+      description: Records this record is linked into. Present on list and get.
+      items:
+        $ref: '#/EntityParent'
+    created_at:
+      type: string
+      format: date-time
+    updated_at:
+      type: string
+      format: date-time
+
+ListEntitiesResponse:
+  type: object
+  properties:
+    entities:
+      type: array
+      items:
+        $ref: '#/Entity'
+    total_count:
+      type: integer
+    limit:
+      type: integer
+    offset:
+      type: integer
+
+EntityResponse:
+  type: object
+  properties:
+    entity:
+      $ref: '#/Entity'
+
+EntityMutationResponse:
+  type: object
+  properties:
+    message:
+      type: string
+    entity:
+      $ref: '#/Entity'
+
+EntityRequest:
+  type: object
+  description: >-
+    Creates or updates a record. On create, name is required. On update, fields left out are
+    unchanged.
+  properties:
+    id:
+      type: string
+      description: Record ID on create; generated when omitted. Ignored on update.
+    name:
+      type: string
+    source_id:
+      type: string
+    calendar_aligned:
+      type: boolean
+    budgets:
+      type: array
+      description: The record's budgets; reset durations must be unique. Send [] to remove them. Cannot be combined with `budget`.
+      items:
+        $ref: './governance.yaml#/CreateBudgetRequest'
+    budget:
+      $ref: './governance.yaml#/UpdateBudgetRequest'
+      deprecated: true
+      description: Deprecated single-budget form; use `budgets`.
+    rate_limit:
+      $ref: './governance.yaml#/UpdateRateLimitRequest'
+      description: A rate limit with neither token_max_limit nor request_max_limit removes it.
+    reset_budget_usage:
+      type: boolean
+      description: Zero the current usage of the budgets this request sets
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: The record's content-logging decision. Omit to leave it, null to inherit, true or false to set it.
+  example:
+    name: Platform
+    budgets:
+      - max_limit: 500
+        reset_duration: 1M
+    rate_limit:
+      request_max_limit: 1000
+      request_reset_duration: 1m
+
+EntityLink:
+  type: object
+  description: A link from a child record into a parent record.
+  properties:
+    id:
+      type: integer
+    child_type:
+      type: string
+    child_id:
+      type: string
+    parent_type:
+      type: string
+    parent_id:
+      type: string
+    is_primary:
+      type: boolean
+    source:
+      type: string
+      description: How the link was made, for example `manual`
+    created_by_user_id:
+      type: string
+    created_at:
+      type: string
+      format: date-time
+
+EntityLinkRef:
+  type: object
+  properties:
+    child_type:
+      type: string
+    child_id:
+      type: string
+    parent_type:
+      type: string
+    parent_id:
+      type: string
+    is_primary:
+      type: boolean
+
+EntityLinksResponse:
+  type: object
+  properties:
+    parents:
+      type: array
+      description: Links from this record into its parents
+      items:
+        $ref: '#/EntityLink'
+    children:
+      type: array
+      description: Links from other records into this one
+      items:
+        $ref: '#/EntityLink'
+
+PutEntityLinkRequest:
+  type: object
+  required:
+    - parent_type
+    - parent_id
+  properties:
+    parent_type:
+      type: string
+    parent_id:
+      type: string
+    is_primary:
+      type: boolean
+      description: Mark this parent as the record's primary parent
+  example:
+    parent_type: customer
+    parent_id: acme
+    is_primary: true
+
+EntityMember:
+  type: object
+  properties:
+    user_id:
+      type: string
+    name:
+      type: string
+    email:
+      type: string
+    source:
+      type: string
+      description: >-
+        How the user was added: `manual`, `attribute_mapping` (OIDC claims), `scim_group_attribute`
+        (SCIM group push) or `scim_user_attribute` (SCIM user attributes). Empty for memberships that
+        predate sources, and for members reached through a contained record.
+    provider_group_name:
+      type: string
+      description: The identity provider group that added the user, when one did
+    created_at:
+      type: string
+      format: date-time
+    through:
+      type: array
+      description: For a type that contains records, the records under it the user belongs to
+      items:
+        type: object
+        properties:
+          entity_type:
+            type: string
+          id:
+            type: string
+          name:
+            type: string
+
+ListEntityMembersResponse:
+  type: object
+  properties:
+    members:
+      type: array
+      items:
+        $ref: '#/EntityMember'
+    total_count:
+      type: integer
+
+AddEntityMemberRequest:
+  type: object
+  required:
+    - user_id
+  properties:
+    user_id:
+      type: string
+
+EntityMembershipExplanation:
+  type: object
+  properties:
+    member:
+      type: boolean
+    paths:
+      type: array
+      description: Each path starts at a record the user belongs to directly and ends at the asked record
+      items:
+        type: array
+        items:
+          $ref: '#/EntityRef'
+
+UserEntityMembership:
+  type: object
+  properties:
+    entity_type:
+      type: string
+    id:
+      type: string
+    name:
+      type: string
+    direct:
+      type: boolean
+      description: True when the user belongs to the record itself rather than only through a record under it
+    source:
+      type: string
+      description: Membership source of a direct membership (see EntityMember.source)
+    paths:
+      type: array
+      items:
+        type: array
+        items:
+          $ref: '#/EntityRef'
+
+UserEntitiesResponse:
+  type: object
+  properties:
+    entities:
+      type: array
+      items:
+        $ref: '#/UserEntityMembership'
+
+ReplaceUserEntitiesRequest:
+  type: object
+  required:
+    - entities
+  properties:
+    entities:
+      type: array
+      description: The records the user should belong to manually, of types that take users
+      items:
+        type: object
+        required:
+          - entity_type
+          - id
+        properties:
+          entity_type:
+            type: string
+          id:
+            type: string
+  example:
+    entities:
+      - entity_type: team
+        id: platform
+
+OrgChartUsage:
+  type: object
+  properties:
+    cost:
+      type: number
+    tokens:
+      type: integer
+    requests:
+      type: integer
+    cost_trend:
+      type: number
+      description: Change in cost against the previous range of the same length
+
+OrgChartBudget:
+  type: object
+  description: The budget closest to its limit among those the node holds.
+  properties:
+    id:
+      type: string
+    profile_name:
+      type: string
+      description: The access profile the budget comes from, when one does
+    limit:
+      type: number
+    used:
+      type: number
+    used_percent:
+      type: number
+    state:
+      type: string
+    reset_duration:
+      type: string
+    cycle_start:
+      type: string
+      format: date-time
+    cycle_end:
+      type: string
+      format: date-time
+    budget_count:
+      type: integer
+
+OrgChartCycle:
+  type: object
+  properties:
+    start:
+      type: string
+      format: date-time
+    end:
+      type: string
+      format: date-time
+    used:
+      type: number
+    limit:
+      type: number
+    used_percent:
+      type: number
+    state:
+      type: string
+    in_progress:
+      type: boolean
+
+OrgChartNode:
+  type: object
+  properties:
+    kind:
+      type: string
+      description: Entity type slug of the record, or `user`
+    id:
+      type: string
+    name:
+      type: string
+    email:
+      type: string
+    child_count:
+      type: integer
+    usage:
+      $ref: '#/OrgChartUsage'
+    budget:
+      $ref: '#/OrgChartBudget'
+    top_model:
+      type: string
+    model_count:
+      type: integer
+    providers:
+      type: array
+      items:
+        type: string
+    tool_count:
+      type: integer
+    cycles:
+      type: array
+      items:
+        $ref: '#/OrgChartCycle'
+    pinned:
+      type: boolean
+
+OrgChartChildrenResponse:
+  type: object
+  properties:
+    children:
+      type: array
+      items:
+        $ref: '#/OrgChartNode'
+    total:
+      type: integer
+    offset:
+      type: integer
+    limit:
+      type: integer
+    rest:
+      type: object
+      description: The children not on this page
+      properties:
+        count:
+          type: integer
+        cost:
+          type: number
+    truncated:
+      type: boolean
+      description: The parent has more children than one query ranks; reach the rest through search
+
+OrgChartPathEntry:
+  type: object
+  properties:
+    kind:
+      type: string
+    id:
+      type: string
+    name:
+      type: string
+    email:
+      type: string
+
+OrgChartSearchResponse:
+  type: object
+  properties:
+    results:
+      type: array
+      items:
+        allOf:
+          - $ref: '#/OrgChartPathEntry'
+          - type: object
+            properties:
+              path:
+                type: array
+                description: Ancestors from the root, leaving out kinds the caller may not view
+                items:
+                  $ref: '#/OrgChartPathEntry'
+
+OrgChartSummary:
+  type: object
+  properties:
+    roots:
+      type: integer
+    counts:
+      type: object
+      description: Records of each entity type the caller may view
+      additionalProperties:
+        type: integer
+    users:
+      type: integer
+    usage:
+      $ref: '#/OrgChartUsage'
+    allocated:
+      type: number
+    used:
+      type: number
+    near_limit:
+      type: integer
+    exhausted:
+      type: integer
+    no_budget:
+      type: integer
+
+OrgChartCyclesResponse:
+  type: object
+  properties:
+    budget:
+      $ref: '#/OrgChartBudget'
+    cycles:
+      type: array
+      description: Previous cycles, oldest first, then the cycle in progress
+      items:
+        $ref: '#/OrgChartCycle'
+
+EntityMappingRule:
+  type: object
+  description: >-
+    Puts users whose attribute or group matches into a record of an entity type. Other fields a
+    rule carries are kept.
+  required:
+    - entity_type
+    - attribute
+  properties:
+    entity_type:
+      type: string
+      description: A type that takes users, for example `team`, `business_unit` or a custom type
+    attribute:
+      type: string
+      description: Claim or SCIM attribute to read, for example `groups` or `department`
+    value:
+      type: string
+      description: >-
+        Value to match. A value with `${*}` captures text, and the captured text names the record.
+    target:
+      type: string
+      description: Name of the record to add the user to, for an exact value
+  additionalProperties: true
+
+AttributeMappingsDocument:
+  type: object
+  description: >-
+    A provider's mapping rules. In the provider's config.json entry the entity rules live under
+    `attributeEntityMappings` with camel-case `entityType`; the older `attributeTeamMappings` and
+    `attributeBusinessUnitMappings` keys are still read and converted.
+  properties:
+    role:
+      type: array
+      items:
+        type: object
+        additionalProperties: true
+    access_profile:
+      type: array
+      items:
+        type: object
+        additionalProperties: true
+    project:
+      type: array
+      items:
+        type: object
+        additionalProperties: true
+    entity:
+      type: array
+      items:
+        $ref: '#/EntityMappingRule'
+    claims:
+      type: object
+      additionalProperties: true
+    role_resolution_strategy:
+      type: string
+    access_profile_resolution_strategy:
+      type: string
+
+AttributeMappingsResponse:
+  type: object
+  properties:
+    attribute_mappings:
+      $ref: '#/AttributeMappingsDocument'
+    revision:
+      type: integer
+
+AttributeMappingsRequest:
+  type: object
+  required:
+    - attribute_mappings
+  properties:
+    attribute_mappings:
+      $ref: '#/AttributeMappingsDocument'
+  example:
+    attribute_mappings:
+      entity:
+        - entity_type: team
+          attribute: groups
+          value: eng-platform
+          target: Platform
+        - entity_type: region
+          attribute: office
+          value: ${*}
+
+AttributeMappingsSaveResponse:
+  type: object
+  properties:
+    message:
+      type: string
+    revision:
+      type: integer
+
+AttributeMappingsValidation:
+  type: object
+  properties:
+    valid:
+      type: boolean
+    error:
+      type: string
+      description: The first problem found, when invalid

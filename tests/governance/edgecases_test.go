@@ -18,7 +18,7 @@ func TestCrissCrossComplexBudgetHierarchy(t *testing.T) {
 	customerName := "test-customer-criss-cross-" + generateRandomID()
 	createCustomerResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customerName,
 			Budgets: []BudgetRequest{{
@@ -28,7 +28,7 @@ func TestCrissCrossComplexBudgetHierarchy(t *testing.T) {
 		},
 	})
 
-	if createCustomerResp.StatusCode != 200 {
+	if createCustomerResp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer: status %d", createCustomerResp.StatusCode)
 	}
 
@@ -39,10 +39,9 @@ func TestCrissCrossComplexBudgetHierarchy(t *testing.T) {
 	teamBudget := 0.12
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
-			Name:       "test-team-criss-cross-" + generateRandomID(),
-			CustomerID: &customerID,
+			Name: "test-team-criss-cross-" + generateRandomID(),
 			Budgets: []BudgetRequest{{
 				MaxLimit:      teamBudget,
 				ResetDuration: "1h",
@@ -50,12 +49,13 @@ func TestCrissCrossComplexBudgetHierarchy(t *testing.T) {
 		},
 	})
 
-	if createTeamResp.StatusCode != 200 {
+	if createTeamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d", createTeamResp.StatusCode)
 	}
 
 	teamID := ExtractIDFromResponse(t, createTeamResp)
 	testData.AddTeam(teamID)
+	LinkTeamToCustomer(t, teamID, customerID)
 
 	// Create a VK with even tighter budget and provider-specific budgets
 	vkBudget := 0.01
@@ -63,8 +63,8 @@ func TestCrissCrossComplexBudgetHierarchy(t *testing.T) {
 		Method: "POST",
 		Path:   "/api/governance/virtual-keys",
 		Body: CreateVirtualKeyRequest{
-			Name:   "test-vk-criss-cross-" + generateRandomID(),
-			TeamID: &teamID,
+			Name:  "test-vk-criss-cross-" + generateRandomID(),
+			Owner: TeamOwner(teamID),
 			Budgets: []BudgetRequest{{
 				MaxLimit:      vkBudget,
 				ResetDuration: "1h",

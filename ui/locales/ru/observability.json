@@ -85,7 +85,8 @@
 			"customerRankings": "Рейтинг клиентов",
 			"buRankings": "Рейтинг БЕ",
 			"projectRankings": "Рейтинг проектов",
-			"appRankings": "Рейтинг приложений"
+			"appRankings": "Рейтинг приложений",
+			"entityRankings": "Рейтинг по типу"
 		},
 		"export": {
 			"export": "Экспорт",
@@ -150,6 +151,7 @@
 			"groupByModelProvider": "Модель + провайдер",
 			"servedBy": "Обслуживается: {{providers}}",
 			"newBadge": "новое",
+			"entityType": "Тип сущности",
 			"requestsCount_one": "{{formattedCount}} запрос",
 			"requestsCount_other": "{{formattedCount}} запроса",
 			"requestsCount_few": "{{formattedCount}} запроса",

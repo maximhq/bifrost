@@ -2495,6 +2495,7 @@
 				"request": "Richieste (%)",
 				"budgetUsed": "Budget utilizzato (%)",
 				"complexityTier": "Livello di complessità",
+				"entity": "Record dell'organizzazione",
 				"queryParameter": "Parametro di query"
 			},
 			"placeholders": {
@@ -2510,7 +2511,8 @@
 				"requestType": "Filtra le regole in base al tipo di richiesta API (chat, testo, embedding, immagini, audio, ecc.). Le richieste in streaming e non in streaming sono tipi distinti: selezionali entrambi per coprire tutte le richieste di un tipo.",
 				"tokensUsed": "Controlla l'utilizzo dei token in percentuale. Il controllo avviene rispetto al massimo tra le configurazioni del modello e del provider.",
 				"request": "Controlla l'utilizzo delle richieste in percentuale. Il controllo avviene rispetto al massimo tra le configurazioni del modello e del provider.",
-				"budgetUsed": "Controlla l'utilizzo del budget in percentuale. Il controllo avviene rispetto al massimo tra le configurazioni del modello e del provider."
+				"budgetUsed": "Controlla l'utilizzo del budget in percentuale. Il controllo avviene rispetto al massimo tra le configurazioni del modello e del provider.",
+				"entity": "Corrisponde alle richieste che appartengono al record scelto, di qualsiasi tipo di entità (team, cliente o un tipo personalizzato)."
 			},
 			"noProvidersConfigured": "Nessun provider configurato",
 			"providerLevel": "(a livello di provider)",

@@ -41,19 +41,14 @@ UserObject:
     updated_at:
       type: string
       format: date-time
-    teams:
-      type: array
-      description: Teams the user belongs to.
-      items:
-        $ref: '#/UserTeamSummaryEntry'
-    business_units:
+    entities:
       type: array
       description: >
-        Business units the user belongs to. Membership is many-to-many and belongs to the user, so
-        this is the authoritative list; manage it under
-        `/api/governance/business-units/{business_unit_id}/users`.
+        Records the user belongs to directly, of every type that takes users (teams, business units
+        and custom types). Records reached only through a containing record are not listed; read
+        `/api/governance/users/{user_id}/entities` for the full set with membership paths.
       items:
-        $ref: '#/UserBusinessUnitSummaryEntry'
+        $ref: '#/UserEntitySummaryEntry'
     access_profiles:
       type: array
       description: >
@@ -204,41 +199,21 @@ SetUserContentLoggingResponse:
     disable_content_logging:
       type: [boolean, 'null']
 
-# ---- User Teams ----
+# ---- User Entities ----
 
-UserTeamSummaryEntry:
+UserEntitySummaryEntry:
   type: object
+  description: A record the user belongs to directly.
   properties:
+    entity_type:
+      type: string
+      description: Entity type slug, for example `team` or `business_unit`
     id:
       type: string
-      description: Team ID
+      description: Record ID
     name:
       type: string
-      description: Team name
-
-UserBusinessUnitSummaryEntry:
-  type: object
-  description: A business unit the user belongs to.
-  properties:
-    id:
-      type: string
-      description: Business unit ID
-    name:
-      type: string
-      description: Business unit name
-
-UserTeamEntry:
-  type: object
-  properties:
-    id:
-      type: string
-      description: Team ID
-    name:
-      type: string
-      description: Team name
-    source:
-      type: string
-      description: How the user was added to this team (e.g. "manual", "scim_sync")
+      description: Record name
 
 AccessProfile:
   type: object
@@ -266,59 +241,6 @@ AccessProfile:
     updated_at:
       type: string
       format: date-time
-
-UserTeamsResponse:
-  type: object
-  properties:
-    teams:
-      type: array
-      items:
-        $ref: '#/UserTeamEntry'
-
-UpdateUserTeamsRequest:
-  type: object
-  required:
-    - team_ids
-  properties:
-    team_ids:
-      type: array
-      items:
-        type: string
-      description: List of team IDs to assign (replaces existing manual assignments; synced memberships are preserved)
-
-# ---- Teams ----
-
-TeamMemberObject:
-  type: object
-  properties:
-    user_id:
-      type: string
-    user_name:
-      type: string
-    user_email:
-      type: string
-    source:
-      type: string
-      description: How the member was added (e.g. "manual", "scim_sync")
-
-TeamMembersResponse:
-  type: object
-  properties:
-    members:
-      type: array
-      items:
-        $ref: '#/TeamMemberObject'
-
-AddTeamMemberRequest:
-  type: object
-  required:
-    - user_id
-  properties:
-    user_id:
-      type: string
-      description: ID of the user to add to the team
-
-# ---- User Virtual Key Lookup ----
 
 UserVirtualKeySummary:
   type: object

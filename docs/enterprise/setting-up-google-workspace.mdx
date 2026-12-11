@@ -191,8 +191,8 @@ You can also map any custom attributes to any entity (role, team or business uni
 | `serviceAccountEnvVar` | One of 3 | Name of the environment variable containing the JSON. |
 | `serviceAccountFile` | One of 3 | Absolute path to the JSON key file on the Bifrost host. |
 | `attributeRoleMappings` | Yes | Ordered list of attribute→role mappings. |
-| `attributeTeamMappings` | No | Attribute→team mappings (all matches apply). |
-| `attributeBusinessUnitMappings` | No | Attribute→business-unit mappings (all matches apply). |
+| `attributeEntityMappings` | No | Attribute→record mappings for teams, business units and custom types (`{ entityType, attribute, value, target }`, all matches apply). |
+| `attributeTeamMappings` / `attributeBusinessUnitMappings` | No | Deprecated per-type mappings; still read and converted to `attributeEntityMappings`. |
 
 <Warning>
   Bifrost rejects configs that set a service-account credential source without `adminEmail` - domain-wide delegation cannot work without an impersonation subject.

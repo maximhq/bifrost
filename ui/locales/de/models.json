@@ -2495,6 +2495,7 @@
 				"request": "Anfrage (%)",
 				"budgetUsed": "Verbrauchtes Budget (%)",
 				"complexityTier": "Komplexitätsstufe",
+				"entity": "Organisationseintrag",
 				"queryParameter": "Query-Parameter"
 			},
 			"placeholders": {
@@ -2510,7 +2511,8 @@
 				"requestType": "Regeln nach Art der API-Anfrage filtern (Chat, Text, Embeddings, Bilder, Audio usw.). Streaming- und Nicht-Streaming-Anfragen sind unterschiedliche Typen. Wähle beide aus, um alle Anfragen einer Art abzudecken.",
 				"tokensUsed": "Token-Nutzung als Prozentsatz prüfen. Verglichen mit dem höheren Wert aus Modell- und Anbieterkonfiguration.",
 				"request": "Anfragenutzung als Prozentsatz prüfen. Verglichen mit dem höheren Wert aus Modell- und Anbieterkonfiguration.",
-				"budgetUsed": "Budgetnutzung als Prozentsatz prüfen. Verglichen mit dem höheren Wert aus Modell- und Anbieterkonfiguration."
+				"budgetUsed": "Budgetnutzung als Prozentsatz prüfen. Verglichen mit dem höheren Wert aus Modell- und Anbieterkonfiguration.",
+				"entity": "Trifft auf Anfragen zu, die zum gewählten Eintrag gehören, egal welcher Entitätstyp (Team, Kunde oder ein eigener Typ)."
 			},
 			"noProvidersConfigured": "Keine Anbieter konfiguriert",
 			"providerLevel": "(Anbieterebene)",

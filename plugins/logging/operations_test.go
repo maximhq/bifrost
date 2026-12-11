@@ -774,6 +774,7 @@ func TestEmitAggregateLogEmitsSettlementSpan(t *testing.T) {
 		TeamID:           &teamID,
 		VirtualKeyID:     &vkID,
 		BatchDebugParsed: &schemas.BifrostBatchDebug{BatchID: "batch_abc123"},
+		EntityIDsParsed:  []string{"team:team-42", "region:emea"},
 	}
 	plugin.EmitAggregateLog(context.Background(), entry)
 
@@ -802,6 +803,9 @@ func TestEmitAggregateLogEmitsSettlementSpan(t *testing.T) {
 		}
 		if got, _ := attrs[schemas.AttrBifrostVirtualKeyID].(string); got != vkID {
 			t.Fatalf("span virtual_key_id = %q, want %q", got, vkID)
+		}
+		if got, _ := attrs[schemas.AttrBifrostEntityIDs].([]string); len(got) != 2 || got[1] != "region:emea" {
+			t.Fatalf("span entity ids = %v, want the row's records", attrs[schemas.AttrBifrostEntityIDs])
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no settlement span injected to the observability connector")

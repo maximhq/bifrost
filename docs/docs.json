@@ -119,6 +119,7 @@
             "group": "Migration Guides",
             "icon": "arrow-up-right-dots",
             "pages": [
+              "migration-guides/entity-types",
               "migration-guides/v2.0.0",
               "migration-guides/v1.5.0"
             ]
@@ -310,6 +311,7 @@
                 "icon": "user-lock",
                 "pages": [
                   "features/governance/virtual-keys",
+                  "features/governance/entity-types",
                   "features/governance/routing",
                   "features/governance/budget-and-limits",
                   "features/governance/model-limits",
@@ -1675,23 +1677,28 @@
             "group": "Governance",
             "pages": [
               {
-                "group": "Teams",
+                "group": "Entities",
                 "expanded": false,
                 "pages": [
-                  "GET /api/governance/teams",
-                  "POST /api/governance/teams",
-                  "GET /api/governance/teams/{team_id}",
-                  "PUT /api/governance/teams/{team_id}",
-                  "DELETE /api/governance/teams/{team_id}",
-                  "GET /api/governance/teams/{team_id}/members",
-                  "POST /api/governance/teams/{team_id}/members",
-                  "DELETE /api/governance/teams/{team_id}/members/{user_id}",
-                  "GET /api/governance/users/{user_id}/teams",
-                  "PUT /api/governance/users/{user_id}/teams",
-                  "GET /api/governance/teams/{team_id}/customers",
-                  "POST /api/governance/teams/{team_id}/customers",
-                  "DELETE /api/governance/teams/{team_id}/customers/{customer_id}",
-                  "GET /api/governance/customers/{customer_id}/teams"
+                  "GET /api/governance/entity-types",
+                  "POST /api/governance/entity-types",
+                  "PUT /api/governance/entity-types/{entity_type}",
+                  "DELETE /api/governance/entity-types/{entity_type}",
+                  "PUT /api/governance/entity-types/{entity_type}/attachment",
+                  "POST /api/governance/entity-types/{entity_type}/relations",
+                  "DELETE /api/governance/entity-types/{entity_type}/relations/{member_type}",
+                  "GET /api/governance/entities/{entity_type}",
+                  "POST /api/governance/entities/{entity_type}",
+                  "GET /api/governance/entities/{entity_type}/{entity_id}",
+                  "PUT /api/governance/entities/{entity_type}/{entity_id}",
+                  "DELETE /api/governance/entities/{entity_type}/{entity_id}",
+                  "GET /api/governance/entities/{entity_type}/{entity_id}/links",
+                  "PUT /api/governance/entities/{entity_type}/{entity_id}/links",
+                  "DELETE /api/governance/entities/{entity_type}/{entity_id}/links/{parent_type}/{parent_id}",
+                  "GET /api/governance/entities/{entity_type}/{entity_id}/members",
+                  "POST /api/governance/entities/{entity_type}/{entity_id}/members",
+                  "DELETE /api/governance/entities/{entity_type}/{entity_id}/members/{user_id}",
+                  "GET /api/governance/entities/{entity_type}/{entity_id}/why/{user_id}"
                 ]
               },
               {
@@ -1717,17 +1724,6 @@
                 ]
               },
               {
-                "group": "Customers",
-                "expanded": false,
-                "pages": [
-                  "GET /api/governance/customers",
-                  "POST /api/governance/customers",
-                  "GET /api/governance/customers/{customer_id}",
-                  "PUT /api/governance/customers/{customer_id}",
-                  "DELETE /api/governance/customers/{customer_id}"
-                ]
-              },
-              {
                 "group": "Users",
                 "expanded": false,
                 "pages": [
@@ -1738,28 +1734,19 @@
                   "GET /api/governance/users/email/{email}",
                   "GET /api/governance/users/me/permissions",
                   "GET /api/governance/users/me/vk-creation-policy",
-                  "PUT /api/governance/users/{user_id}/role"
+                  "PUT /api/governance/users/{user_id}/role",
+                  "GET /api/governance/users/{user_id}/entities",
+                  "PUT /api/governance/users/{user_id}/entities"
                 ]
               },
               {
-                "group": "Business Units",
+                "group": "Org Chart",
                 "expanded": false,
                 "pages": [
-                  "GET /api/governance/business-units",
-                  "POST /api/governance/business-units",
-                  "GET /api/governance/business-units/{business_unit_id}",
-                  "PUT /api/governance/business-units/{business_unit_id}",
-                  "DELETE /api/governance/business-units/{business_unit_id}",
-                  "GET /api/governance/business-units/{business_unit_id}/users",
-                  "POST /api/governance/business-units/{business_unit_id}/users",
-                  "DELETE /api/governance/business-units/{business_unit_id}/users/{user_id}",
-                  "POST /api/governance/business-units/{business_unit_id}/governance",
-                  "PUT /api/governance/business-units/{business_unit_id}/governance",
-                  "DELETE /api/governance/business-units/{business_unit_id}/governance",
-                  "GET /api/governance/business-units/{business_unit_id}/customers",
-                  "POST /api/governance/business-units/{business_unit_id}/customers",
-                  "DELETE /api/governance/business-units/{business_unit_id}/customers/{customer_id}",
-                  "GET /api/governance/customers/{customer_id}/business-units"
+                  "GET /api/governance/org-chart/summary",
+                  "GET /api/governance/org-chart/children",
+                  "GET /api/governance/org-chart/search",
+                  "GET /api/governance/org-chart/cycles"
                 ]
               },
               {

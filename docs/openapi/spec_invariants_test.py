@@ -1217,8 +1217,6 @@ HANDLERS_DIR = REPO_ROOT / "transports" / "bifrost-http" / "handlers"
 # so a spec that leaves out the bound reads like `?limit=1000` returns 1000 rows.
 CLAMPED_LIST_HANDLERS = {
     "getVirtualKeys": ("governance.yaml", "virtual-keys"),
-    "getTeams": ("governance.yaml", "teams"),
-    "getCustomers": ("governance.yaml", "customers"),
     "getModelConfigs": ("governance.yaml", "model-configs"),
     "getPricingOverrides": ("governance.yaml", "pricing-overrides"),
     "getRoutingRules": ("routing.yaml", "rules"),

@@ -571,3 +571,31 @@ func TestLiveSessionRowKeepsVirtualKeyMetadata(t *testing.T) {
 	assert.Equal(t, "cc-live", row.MetadataParsed["cost_center"], "the key's metadata lands on the session row")
 	assert.Equal(t, "vk-wins", row.MetadataParsed["realtime_transport"], "the key's value beats the realtime merge")
 }
+
+// TestLiveSessionRowRecordsEntityIDs: the session row is written before the PostLLMHook tail, so it
+// must stamp entity_ids itself, or custom-type usage and entity filters miss Live sessions.
+func TestLiveSessionRowRecordsEntityIDs(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	require.NoError(t, err)
+
+	withEntities := func(ctx *schemas.BifrostContext) *schemas.BifrostContext {
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, "team-1")
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceEntities, []schemas.EntityRef{
+			{Type: schemas.EntityTypeTeam, ID: "team-1"},
+			{Type: "region", ID: "emea", Name: "EMEA"},
+		})
+		return ctx
+	}
+
+	_, _, err = plugin.PreLLMHook(withEntities(liveUnitCtx("bfsess-ent", "unit-1", "voice", true, false)), liveStartRequest("gpt-live-1"))
+	require.NoError(t, err)
+	session := &schemas.LiveSessionLog{Transport: "websocket", ProviderSessionID: "live_ent"}
+	_, _, err = plugin.PostLLMHook(withEntities(liveUnitCtx("bfsess-ent", "unit-1", "voice", false, true)), liveVoiceResponse(5, session), nil)
+	require.NoError(t, err)
+	require.NoError(t, plugin.Cleanup())
+
+	row, err := store.FindByID(context.Background(), "bfsess-ent")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"team:team-1", "region:emea"}, row.EntityIDsParsed)
+}

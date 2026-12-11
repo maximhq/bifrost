@@ -66,6 +66,10 @@ type GovernanceScope struct {
 	CustomerID     string
 	CustomerName   string
 	CustomerIDs    []string // every customer the request is attributed to; CustomerID is the primary one
+	// Entities is every organization record the request belongs to, of any type, as
+	// "<entity_type>:<id>"; EntityNames is the same records as "<entity_type>:<name>".
+	Entities    []string
+	EntityNames []string
 }
 
 // EvaluationContext holds all data needed for routing rule evaluation
@@ -544,6 +548,9 @@ func extractRoutingVariables(ctx *EvaluationContext) (map[string]interface{}, er
 	variables["team_name"] = ctx.Scope.TeamName
 	variables["customer_id"] = ctx.Scope.CustomerID
 	variables["customer_name"] = ctx.Scope.CustomerName
+	// Never nil: a rule testing membership on a request with no records must see an empty list.
+	variables["entities"] = nonNilStrings(ctx.Scope.Entities)
+	variables["entity_names"] = nonNilStrings(ctx.Scope.EntityNames)
 
 	// Populate budget and rate limit variables for current provider/model combination
 	if ctx.BudgetAndRateLimitStatus != nil {
@@ -563,6 +570,14 @@ func extractRoutingVariables(ctx *EvaluationContext) (map[string]interface{}, er
 	variables["complexity_tier"] = ""
 
 	return variables, nil
+}
+
+// nonNilStrings returns values, or an empty list when it is nil.
+func nonNilStrings(values []string) []string {
+	if values == nil {
+		return []string{}
+	}
+	return values
 }
 
 // scopeChainToStrings converts a scope chain to a string representation for logging
@@ -697,6 +712,9 @@ func createCELEnvironment() (*cel.Env, error) {
 		cel.Variable("team_name", cel.StringType),
 		cel.Variable("customer_id", cel.StringType),
 		cel.Variable("customer_name", cel.StringType),
+		// Every record the request belongs to, of any type: "region:emea" in entities.
+		cel.Variable("entities", cel.ListType(cel.StringType)),
+		cel.Variable("entity_names", cel.ListType(cel.StringType)),
 
 		// Rate limit & budget status (real-time capacity metrics as percentages)
 		cel.Variable("tokens_used", cel.DoubleType),

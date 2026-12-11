@@ -1,5 +1,5 @@
 import type shellEn from "@/locales/en/shell.json";
-import { RbacResource } from "@enterprise/lib";
+import { RbacResource, type RbacResourceName } from "@enterprise/lib";
 
 /**
  * Create flows the palette offers. Each page opens its flow from ?action=<action> (useActionParam),
@@ -10,7 +10,7 @@ export const CREATE_COMMANDS: readonly {
 	href: string;
 	action?: string;
 	title: keyof typeof shellEn.commandPalette.create; // key under commandPalette.create
-	resource: RbacResource;
+	resource: RbacResourceName;
 }[] = [
 	{ id: "create:routing-rule", href: "/workspace/routing-rules", title: "routingRule", resource: RbacResource.RoutingRules },
 	{ id: "create:model-limit", href: "/workspace/model-limits", title: "modelLimit", resource: RbacResource.Governance },
@@ -29,14 +29,14 @@ export const CREATE_COMMANDS: readonly {
 	{ id: "create:alert-rule", href: "/workspace/alerting/rules", title: "alertRule", resource: RbacResource.Governance },
 	{ id: "create:virtual-key", href: "/workspace/governance/virtual-keys", title: "virtualKey", resource: RbacResource.VirtualKeys },
 	{ id: "create:user", href: "/workspace/governance/users", title: "user", resource: RbacResource.Users },
-	{ id: "create:team", href: "/workspace/governance/entities/team", title: "team", resource: RbacResource.Teams },
+	{ id: "create:team", href: "/workspace/governance/entities/team", title: "team", resource: "Entities:team" },
 	{
 		id: "create:business-unit",
 		href: "/workspace/governance/entities/business_unit",
 		title: "businessUnit",
-		resource: RbacResource.BusinessUnits,
+		resource: "Entities:business_unit",
 	},
-	{ id: "create:customer", href: "/workspace/governance/entities/customer", title: "customer", resource: RbacResource.Customers },
+	{ id: "create:customer", href: "/workspace/governance/entities/customer", title: "customer", resource: "Entities:customer" },
 	{ id: "create:role", href: "/workspace/governance/rbac", title: "role", resource: RbacResource.RBAC },
 	{
 		id: "create:access-profile",

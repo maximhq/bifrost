@@ -1145,13 +1145,25 @@
                 "type": "string",
                 "description": "ID of the model config this budget belongs to (mutually exclusive with the other owner IDs)"
               },
+              "owner_type": {
+                "type": "string",
+                "description": "Entity type slug of the organization record that owns this budget (e.g. 'team', 'customer', 'business_unit' or a custom type). Set together with owner_id; mutually exclusive with the other owner IDs."
+              },
+              "owner_id": {
+                "type": "string",
+                "description": "ID of the organization record that owns this budget, set together with owner_type."
+              },
               "customer_id": {
                 "type": "string",
-                "description": "ID of the customer this budget belongs to (mutually exclusive with the other owner IDs)"
+                "description": "Deprecated: use owner_type 'customer' and owner_id. Still read: names the customer that owns this budget when owner_type is not set."
               },
               "team_id": {
                 "type": "string",
-                "description": "ID of the team this budget belongs to (mutually exclusive with virtual_key_id and provider_config_id)"
+                "description": "Deprecated: use owner_type 'team' and owner_id. Still read: names the team that owns this budget when owner_type is not set."
+              },
+              "business_unit_id": {
+                "type": "string",
+                "description": "Deprecated and ignored on budgets: use owner_type 'business_unit' and owner_id."
               },
               "calendar_aligned": {
                 "type": "boolean",
@@ -1370,6 +1382,14 @@
                 "type": "boolean",
                 "description": "Deprecated: set calendar_aligned on the owner (team / virtual key / access profile) instead. Kept for backward compatibility with older config.json files; ignored unless a reconciler promotes it to its owner.",
                 "default": false
+              },
+              "owner_type": {
+                "type": "string",
+                "description": "Entity type slug of the organization record that holds this rate limit, set together with owner_id. Usually left out: a team or customer that names this rate limit through rate_limit_id becomes its owner."
+              },
+              "owner_id": {
+                "type": "string",
+                "description": "ID of the organization record that holds this rate limit, set together with owner_type."
               }
             },
             "required": [
@@ -1380,7 +1400,7 @@
         },
         "customers": {
           "type": "array",
-          "description": "Customer configurations",
+          "description": "Customer records (entity type 'customer'). Each entry becomes a customer record; teams link into it through their customer_id.",
           "items": {
             "type": "object",
             "properties": {
@@ -1438,7 +1458,7 @@
         },
         "teams": {
           "type": "array",
-          "description": "Team configurations",
+          "description": "Team records (entity type 'team'). Each entry becomes a team record, linked into its customer as the team's primary parent.",
           "items": {
             "type": "object",
             "properties": {
@@ -1456,11 +1476,18 @@
               },
               "customer_id": {
                 "type": "string",
-                "description": "Associated customer ID"
+                "description": "ID of the customer this team belongs to; stored as the team's primary link into that customer record"
+              },
+              "budgets": {
+                "type": "array",
+                "description": "Inline budget configurations for this team, owned by the team record. Each entry must have a unique reset_duration.",
+                "items": {
+                  "$ref": "#/$defs/budget_line"
+                }
               },
               "budget_id": {
                 "type": "string",
-                "description": "Associated budget ID"
+                "description": "Deprecated and ignored: use budgets, or name the team as owner (owner_type 'team') on a governance.budgets entry."
               },
               "rate_limit_id": {
                 "type": "string",
@@ -1733,17 +1760,25 @@
                   "maxLength": 512
                 }
               },
+              "owner_type": {
+                "type": "string",
+                "description": "Entity type slug of the organization record that owns this key (e.g. 'team', 'customer', 'business_unit' or a custom type). Set together with owner_id. Takes precedence over team_id, customer_id and business_unit_id."
+              },
+              "owner_id": {
+                "type": "string",
+                "description": "ID of the organization record that owns this key, set together with owner_type."
+              },
               "team_id": {
                 "type": "string",
-                "description": "Associated team ID (mutually exclusive with customer_id and business_unit_id)"
+                "description": "Deprecated: use owner_type 'team' and owner_id. Still read when owner_type is not set (mutually exclusive with customer_id and business_unit_id)."
               },
               "customer_id": {
                 "type": "string",
-                "description": "Associated customer ID (mutually exclusive with team_id and business_unit_id)"
+                "description": "Deprecated: use owner_type 'customer' and owner_id. Still read when owner_type is not set (mutually exclusive with team_id and business_unit_id)."
               },
               "business_unit_id": {
                 "type": "string",
-                "description": "Associated business unit ID (mutually exclusive with team_id and customer_id)"
+                "description": "Deprecated: use owner_type 'business_unit' and owner_id. Still read when owner_type is not set (mutually exclusive with team_id and customer_id)."
               },
               "access_profile_id": {
                 "type": "integer",
@@ -13248,6 +13283,9 @@
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
         },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
+        },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
         },
@@ -13359,6 +13397,9 @@
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
         },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
+        },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
         },
@@ -13453,6 +13494,9 @@
         },
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
+        },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
         },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
@@ -13561,6 +13605,9 @@
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
         },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
+        },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
         },
@@ -13654,6 +13701,9 @@
         },
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
+        },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
         },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
@@ -13765,6 +13815,9 @@
         },
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
+        },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
         },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
@@ -13915,6 +13968,9 @@
         },
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
+        },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
         },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
@@ -17393,9 +17449,40 @@
       "default": "both",
       "description": "When SCIM is enabled, selects whether IdP login/refresh claims still drive role/team/business-unit/profile sync and JIT user creation: 'both' (default) keeps syncing from both claims and SCIM; 'scim' makes SCIM the sole source of truth \u2014 claims are ignored for provisioning and new users must be pushed by SCIM. Inert when SCIM is disabled (claims always sync then)."
     },
+    "scim_attribute_entity_mappings": {
+      "type": "array",
+      "description": "Attribute -> record mappings for any entity type that takes users (team, business_unit or a custom type). All matching rules apply. Supersedes attributeTeamMappings and attributeBusinessUnitMappings, which are still read and converted to entity rules.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "entityType": {
+            "type": "string",
+            "description": "Entity type slug of the record to assign, e.g. 'team', 'business_unit' or a custom type"
+          },
+          "attribute": {
+            "type": "string",
+            "description": "JWT claim or SCIM attribute name (e.g. 'groups', 'department')"
+          },
+          "value": {
+            "type": "string",
+            "description": "Value to match, or '*' for pass-through. A glob with ${*} captures text and the capture names the record."
+          },
+          "target": {
+            "type": "string",
+            "description": "Name of the record to assign on an exact match. Leave empty for '*' and glob values."
+          }
+        },
+        "required": [
+          "entityType",
+          "attribute",
+          "value"
+        ],
+        "additionalProperties": false
+      }
+    },
     "scim_attribute_team_mappings": {
       "type": "array",
-      "description": "Attribute -> team mappings (all matches apply). Use value '*' for pass-through.",
+      "description": "Deprecated: use attributeEntityMappings with entityType 'team'. Attribute -> team mappings (all matches apply). Use value '*' for pass-through. Still read and converted to entity rules.",
       "items": {
         "type": "object",
         "properties": {
@@ -17487,7 +17574,7 @@
     },
     "scim_attribute_business_unit_mappings": {
       "type": "array",
-      "description": "Attribute -> business-unit mappings (all matches apply).",
+      "description": "Deprecated: use attributeEntityMappings with entityType 'business_unit'. Attribute -> business-unit mappings (all matches apply). Still read and converted to entity rules.",
       "items": {
         "type": "object",
         "properties": {
