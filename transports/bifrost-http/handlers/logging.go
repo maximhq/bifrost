@@ -1236,7 +1236,7 @@ func parseLogSearchFilters(ctx *fasthttp.RequestCtx) (*logstore.SearchFilters, b
 			return nil, false
 		}
 	}
-	filters := parseHistogramFilters(ctx)
+	filters := parseFilterArgs(ctx)
 	if filters == nil {
 		return nil, false
 	}
@@ -1674,9 +1674,18 @@ func parseTopicIDsFilter(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilte
 	return true
 }
 
-// parseHistogramFilters extracts common filter parameters from query args. It
+// parseHistogramFilters extracts common filter parameters plus the bucket zone. It
 // returns nil after writing a 400 when a parameter is unusable.
 func parseHistogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
+	if err := setHistogramTimezone(ctx); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return nil
+	}
+	return parseFilterArgs(ctx)
+}
+
+// parseFilterArgs extracts common filter parameters for routes that do not bucket by time.
+func parseFilterArgs(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
 	filters := &logstore.SearchFilters{}
 
 	if providers := string(ctx.QueryArgs().Peek("providers")); providers != "" {
@@ -2138,7 +2147,7 @@ func ParseModelGroupBy(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters
 
 // getModelRankings handles GET /api/logs/rankings - Get models ranked by usage with trends
 func (h *LoggingHandler) getModelRankings(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := parseFilterArgs(ctx)
 	if filters == nil {
 		return
 	}
@@ -2168,7 +2177,7 @@ func (h *LoggingHandler) getDimensionRankings(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	filters := parseHistogramFilters(ctx)
+	filters := parseFilterArgs(ctx)
 	if filters == nil {
 		return
 	}
@@ -2411,6 +2420,7 @@ func (h *LoggingHandler) getDashboard(ctx *fasthttp.RequestCtx) {
 			BucketSizeSeconds: bucketSizeSeconds,
 			StartTime:         filters.StartTime,
 			EndTime:           filters.EndTime,
+			Timezone:          logstore.BucketLocation(ctx).String(),
 		},
 		DimensionRankings: make(map[string]*logstore.DimensionRankingResult, len(dashboardRankingDimensions)),
 	}
@@ -4101,6 +4111,9 @@ func (h *LoggingHandler) deleteMCPLogs(ctx *fasthttp.RequestCtx) {
 
 // parseMCPHistogramFilters extracts time range and MCP-specific filters for histogram queries.
 func parseMCPHistogramFilters(ctx *fasthttp.RequestCtx) (*logstore.MCPToolLogSearchFilters, error) {
+	if err := setHistogramTimezone(ctx); err != nil {
+		return nil, err
+	}
 	return parseMCPFilters(ctx)
 }
 
