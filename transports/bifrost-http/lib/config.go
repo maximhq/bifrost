@@ -11728,6 +11728,8 @@ func grantableAgentNames(ctx context.Context, store configstore.ConfigStore, gra
 // a Gemini Decision model on Gemini, Rune on Fireworks, a Microsoft decision model or the
 // gpt-6-luna family on Azure, which serves it on /openai/v1/decisions). vLLM
 // and SGLang serve decisions for every model they load, so every listed model qualifies.
+// Nadir's Decision does not gate on the model either (the compat plugin treats it as
+// native too), so every listed Nadir model qualifies.
 // Any other provider hosting gpt-6-luna serves it as a chat model (OpenRouter
 // serves its decisions under its own id, openai/gpt-6-luna-decisions, marked by
 // its datasheet row). A key alias is checked as the model it points at, as the
@@ -11740,7 +11742,7 @@ func (c *Config) SupportsDecisions(provider schemas.ModelProvider, model string)
 				custom.BaseProviderType == schemas.VLLM || custom.BaseProviderType == schemas.SGL ||
 				(custom.BaseProviderType == schemas.Gemini && schemas.IsGeminiDecisionModel(c.decisionAliasTarget(provider, model))))
 	}
-	if provider == schemas.Typesafe || provider == schemas.VLLM || provider == schemas.SGL {
+	if provider == schemas.Typesafe || provider == schemas.Nadir || provider == schemas.VLLM || provider == schemas.SGL {
 		return true
 	}
 	return nativeDecisionModel(provider, model, c.decisionAliasTarget(provider, model))

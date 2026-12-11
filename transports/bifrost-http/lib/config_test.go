@@ -29920,6 +29920,16 @@ func TestSafeguardCustomTypesafeScore(t *testing.T) {
 	require.True(t, cfg.SupportsClassifierScore(custom, "laya"), "ten severity levels fit every native Decisions route")
 }
 
+// Nadir's Decision serves every model, as the compat plugin assumes, so the decisions-only listing keeps
+// its models with no datasheet row. Its /v1/decisions answers only the complexity-tier question, so it is
+// still not a safeguards score classifier.
+func TestNadirSupportsDecisionsNatively(t *testing.T) {
+	cfg := safeguardLiveConfig(t, configstore.ClientConfig{}, nil)
+	require.True(t, cfg.SupportsDecisions(schemas.Nadir, "auto"))
+	require.True(t, cfg.SupportsDecisions(schemas.Nadir, "nadir-complexity"))
+	require.False(t, cfg.UsesDecisionClassifier(schemas.Nadir, "auto"))
+}
+
 func TestSafeguardReviewerNeedsChat(t *testing.T) {
 	const custom = "embeddings-only"
 	cfg := safeguardLiveConfig(t, configstore.ClientConfig{}, map[schemas.ModelProvider]configstore.ProviderConfig{
