@@ -98,6 +98,39 @@ test("IteraCompute rows stay out of other provider partitions", () => {
   }
 });
 
+test("OpenAI prompt prose mentioning iteracompute stays in the openai partition", () => {
+  const scratchProse = mkdtempSync(join(tmpdir(), "filter-collection-iteracompute-prose-"));
+  try {
+    const raw = JSON.parse(readFileSync(SOURCE, "utf8"));
+    raw.item = [
+      {
+        name: "openai chat with unrelated prompt prose",
+        request: {
+          method: "POST",
+          url: { raw: "{{base_url}}/v1/chat/completions" },
+          body: {
+            mode: "raw",
+            raw: JSON.stringify({
+              model: "openai/gpt-4o-mini",
+              messages: [{ role: "user", content: "Compare OpenAI with iteracompute routing." }],
+            }),
+          },
+        },
+      },
+    ];
+    const srcPath = join(scratchProse, "source.json");
+    const openaiOut = join(scratchProse, "openai.json");
+    const iteraOut = join(scratchProse, "iteracompute.json");
+    writeFileSync(srcPath, JSON.stringify(raw));
+    execFileSync("node", [FILTER, "--source", srcPath, "--out", openaiOut, "--provider", "openai"], { stdio: "pipe" });
+    execFileSync("node", [FILTER, "--source", srcPath, "--out", iteraOut, "--provider", "iteracompute"], { stdio: "pipe" });
+    assert.deepEqual(rowNames(JSON.parse(readFileSync(openaiOut, "utf8"))), [" / openai chat with unrelated prompt prose"]);
+    assert.deepEqual(rowNames(JSON.parse(readFileSync(iteraOut, "utf8"))), []);
+  } finally {
+    rmSync(scratchProse, { recursive: true, force: true });
+  }
+});
+
 // A Files API call on the OpenAI-compatible route names its real provider in a "provider" form
 // field (upload) or query parameter (delete). The URL still contains "/openai", so without reading
 // the declared provider an openai run would claim the Azure pair too: it runs twice, and the openai

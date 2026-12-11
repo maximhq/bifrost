@@ -392,7 +392,10 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (isMachGen) return false;
   // IteraCompute is a multi-vendor aggregator ("iteracompute/Auto", "iteracompute/openai/...",
   // "iteracompute/anthropic/..."), so route its rows exclusively to iteracompute.
-  const isIteraCompute = haystack.includes("iteracompute");
+  // An IteraCompute row is known by its model prefix, name, URL or folder; prose in a request body is not identity.
+  const isIteraCompute =
+    /"model"\s*:\s*"iteracompute\//.test(item.request?.body?.raw || "") ||
+    buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("iteracompute");
   if (provider === "iteracompute") return isIteraCompute;
   if (isIteraCompute) return false;
 
