@@ -89,6 +89,7 @@ var agentNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 var (
 	ErrNotFound            = errors.New("agent registration not found")
 	ErrInvalidRegistration = errors.New("invalid agent registration")
+	ErrRegistrationLookup  = errors.New("agent registration lookup failed")
 	errAgentCardTooLarge   = errors.New("upstream agent card exceeds 1 MiB size limit")
 )
 
@@ -734,6 +735,69 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (schemas.AgentR
 	return reg.Redacted(), nil
 }
 
+// preserveMaskedAuth replaces masked credential placeholders in submitted with
+// the stored values they stand for. The management API returns credentials
+// masked, so a form that echoes a saved agent back carries placeholders.
+func preserveMaskedAuth(submitted, stored *schemas.UpstreamAuth) (*schemas.UpstreamAuth, error) {
+	if submitted == nil {
+		return nil, nil
+	}
+	for name, value := range submitted.Headers {
+		if !value.IsMaskedPlaceholder() {
+			continue
+		}
+		if stored == nil {
+			return nil, fmt.Errorf("cannot preserve missing upstream auth header %q", name)
+		}
+		storedValue, ok := stored.Headers[name]
+		if !ok {
+			return nil, fmt.Errorf("cannot preserve missing upstream auth header %q", name)
+		}
+		submitted.Headers[name] = storedValue
+	}
+	// Only a masked placeholder means "keep the stored credential"; an
+	// env/vault reference is a new value and is written as submitted.
+	if submitted.OAuth != nil {
+		if stored == nil || stored.OAuth == nil {
+			if submitted.OAuth.ClientID.IsMaskedPlaceholder() || submitted.OAuth.ClientSecret.IsMaskedPlaceholder() {
+				return nil, errors.New("cannot preserve missing upstream OAuth credentials")
+			}
+		} else {
+			if submitted.OAuth.ClientID.IsMaskedPlaceholder() {
+				submitted.OAuth.ClientID = stored.OAuth.ClientID
+			}
+			if submitted.OAuth.ClientSecret.IsMaskedPlaceholder() {
+				submitted.OAuth.ClientSecret = stored.OAuth.ClientSecret
+			}
+		}
+	}
+	if submitted.TLS != nil {
+		var storedTLS schemas.UpstreamTLSConfig
+		if stored != nil && stored.TLS != nil {
+			storedTLS = *stored.TLS
+		}
+		if submitted.TLS.CACertPEM.IsMaskedPlaceholder() {
+			if storedTLS.CACertPEM == nil {
+				return nil, errors.New("cannot preserve missing upstream TLS CA certificate")
+			}
+			submitted.TLS.CACertPEM = storedTLS.CACertPEM
+		}
+		if submitted.TLS.ClientCertPEM.IsMaskedPlaceholder() {
+			if storedTLS.ClientCertPEM == nil {
+				return nil, errors.New("cannot preserve missing upstream TLS client certificate")
+			}
+			submitted.TLS.ClientCertPEM = storedTLS.ClientCertPEM
+		}
+		if submitted.TLS.ClientKeyPEM.IsMaskedPlaceholder() {
+			if storedTLS.ClientKeyPEM == nil {
+				return nil, errors.New("cannot preserve missing upstream TLS client key")
+			}
+			submitted.TLS.ClientKeyPEM = storedTLS.ClientKeyPEM
+		}
+	}
+	return submitted, nil
+}
+
 // Update replaces a registration under the mutation lock. It requires the full
 // body, carries forward stored secrets when the caller echoes back a masked
 // credential, preserves the original creation time, and, only when the new state
@@ -752,46 +816,11 @@ func (m *Manager) Update(ctx context.Context, name string, req UpdateRequest) (s
 	if req.AgentCardURL == nil || req.Enabled == nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(errors.New("agent_card_url and enabled are required"))
 	}
-	preserveAuth := func(submitted, stored *schemas.UpstreamAuth) (*schemas.UpstreamAuth, error) {
-		if submitted == nil {
-			return nil, nil
-		}
-		for name, value := range submitted.Headers {
-			if value.GetValue() != "<REDACTED>" {
-				continue
-			}
-			if stored == nil {
-				return nil, fmt.Errorf("cannot preserve missing upstream auth header %q", name)
-			}
-			storedValue, ok := stored.Headers[name]
-			if !ok {
-				return nil, fmt.Errorf("cannot preserve missing upstream auth header %q", name)
-			}
-			submitted.Headers[name] = storedValue
-		}
-		// Only a masked placeholder means "keep the stored credential"; an
-		// env/vault reference is a new value and is written as submitted.
-		if submitted.OAuth != nil {
-			if stored == nil || stored.OAuth == nil {
-				if submitted.OAuth.ClientID.IsMaskedPlaceholder() || submitted.OAuth.ClientSecret.IsMaskedPlaceholder() {
-					return nil, errors.New("cannot preserve missing upstream OAuth credentials")
-				}
-			} else {
-				if submitted.OAuth.ClientID.IsMaskedPlaceholder() {
-					submitted.OAuth.ClientID = stored.OAuth.ClientID
-				}
-				if submitted.OAuth.ClientSecret.IsMaskedPlaceholder() {
-					submitted.OAuth.ClientSecret = stored.OAuth.ClientSecret
-				}
-			}
-		}
-		return submitted, nil
-	}
-	discoveryAuth, err := preserveAuth(req.DiscoveryAuth, existing.DiscoveryAuth)
+	discoveryAuth, err := preserveMaskedAuth(req.DiscoveryAuth, existing.DiscoveryAuth)
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
-	runtimeAuth, err := preserveAuth(req.RuntimeAuth, existing.RuntimeAuth)
+	runtimeAuth, err := preserveMaskedAuth(req.RuntimeAuth, existing.RuntimeAuth)
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
@@ -831,14 +860,33 @@ func (m *Manager) Update(ctx context.Context, name string, req UpdateRequest) (s
 	return reg.Redacted(), nil
 }
 
-func (m *Manager) Inspect(ctx context.Context, req InspectRequest) (InspectResponse, error) {
+// Inspect fetches and validates an agent card without registering it. When name
+// is set the request refetches that saved agent's card, so masked credential
+// placeholders the management API returned are replaced with the stored values.
+// Restoring stored credentials is an edit of that agent, which is why the HTTP
+// route carrying the name requires update permission and the nameless route,
+// used before an agent exists, never restores anything.
+func (m *Manager) Inspect(ctx context.Context, name string, req InspectRequest) (InspectResponse, error) {
 	if err := validateAgentCardURL(req.AgentCardURL); err != nil {
 		return InspectResponse{}, invalidRegistrationError(err)
 	}
-	if err := validateUpstreamAuth(req.DiscoveryAuth); err != nil {
+	auth := req.DiscoveryAuth
+	if name != "" {
+		existing, err := m.store.GetAgentRegistration(ctx, name)
+		if err != nil {
+			// The store's own error stays in the chain, so a missing agent is
+			// still recognizable as not found.
+			return InspectResponse{}, fmt.Errorf("%w: %w", ErrRegistrationLookup, err)
+		}
+		if auth, err = preserveMaskedAuth(auth, existing.DiscoveryAuth); err != nil {
+			return InspectResponse{}, invalidRegistrationError(err)
+		}
+	}
+	// Validate after restoring, since a masked certificate is not valid PEM.
+	if err := validateUpstreamAuth(auth); err != nil {
 		return InspectResponse{}, invalidRegistrationError(err)
 	}
-	card, capabilities, err := m.resolveCardForInspection(ctx, req.AgentCardURL, req.DiscoveryAuth, upstreamCredentialID(req.AgentCardURL, "discovery"))
+	card, capabilities, err := m.resolveCardForInspection(ctx, req.AgentCardURL, auth, upstreamCredentialID(req.AgentCardURL, "discovery"))
 	if err != nil {
 		return InspectResponse{}, err
 	}
@@ -2058,6 +2106,9 @@ func (m *Manager) fetchOAuthAccessToken(ctx context.Context, auth *schemas.Upstr
 	if err != nil {
 		return "", time.Time{}, err
 	}
+	if transport, ok := tokenClient.Transport.(*credentialTransport); ok {
+		transport.acceptAny2xx = true
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("create OAuth token request: %w", err)
@@ -2069,7 +2120,7 @@ func (m *Manager) fetchOAuthAccessToken(ctx context.Context, auth *schemas.Upstr
 	}
 	defer resp.Body.Close()
 	defer tokenClient.CloseIdleConnections()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return "", time.Time{}, fmt.Errorf("acquire OAuth access token: unexpected HTTP status %s", resp.Status)
 	}
 	var tokenResponse struct {
@@ -2203,6 +2254,14 @@ type credentialTransport struct {
 	networkPolicy outboundPolicy
 	policyValid   func() bool
 	allowedOrigin func(*url.URL) bool
+	acceptAny2xx  bool // only set by fetchOAuthAccessToken; A2A clients keep 200-only
+}
+
+func (t *credentialTransport) acceptsStatus(code int) bool {
+	if t.acceptAny2xx {
+		return code >= http.StatusOK && code < http.StatusMultipleChoices
+	}
+	return code == http.StatusOK
 }
 
 // RoundTrip sanitizes and credentials the outbound request. For HTTP+JSON, a
@@ -2247,7 +2306,7 @@ func (t *credentialTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	if capture != nil && resp != nil && resp.Body != nil {
 		resp.Body = &captureReadCloser{ReadCloser: resp.Body, capture: capture, expected: resp.ContentLength}
 	}
-	if err == nil && resp != nil && resp.StatusCode != http.StatusOK && clone.Method == http.MethodPost && !isHTTPJSONErrorResponse(clone, resp) {
+	if err == nil && resp != nil && !t.acceptsStatus(resp.StatusCode) && clone.Method == http.MethodPost && !isHTTPJSONErrorResponse(clone, resp) {
 		if capture != nil {
 			// Closing the HTTP body interrupts a stalled read. Capture must not
 			// delay a status-only SDK error indefinitely just to record its body.

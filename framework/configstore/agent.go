@@ -174,10 +174,12 @@ func (s *RDBConfigStore) UpdateAgentRegistration(ctx context.Context, registrati
 
 // ListAgentRegistrations loads every registration plus all grants in two ordered
 // queries and joins them in memory, avoiding a per-agent grant query during startup
-// reload. Deterministic ordering keeps reload and API output stable.
+// reload. Deterministic ordering keeps reload and API output stable. Registration
+// rows are read on ScopedDB, so a request-driven read honors the caller's DAC scope;
+// startup and cluster reloads carry no scope and see every agent.
 func (s *RDBConfigStore) ListAgentRegistrations(ctx context.Context) ([]schemas.AgentRegistration, error) {
 	var rows []tables.TableAgentRegistration
-	if err := s.DB().WithContext(ctx).Order("created_at ASC").Find(&rows).Error; err != nil {
+	if err := s.ScopedDB(ctx).Order("created_at ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	var grants []tables.TableVirtualKeyAgentGrant
@@ -197,9 +199,11 @@ func (s *RDBConfigStore) ListAgentRegistrations(ctx context.Context) ([]schemas.
 
 // GetAgentRegistration loads one registration with its grants, translating a missing
 // row into ErrNotFound so handlers can map it to a 404 without inspecting GORM errors.
+// The row is read on ScopedDB, so an agent outside the caller's DAC scope is also
+// ErrNotFound, and the management routes that read it first answer 404 for it.
 func (s *RDBConfigStore) GetAgentRegistration(ctx context.Context, name string) (*schemas.AgentRegistration, error) {
 	var row tables.TableAgentRegistration
-	if err := s.DB().WithContext(ctx).First(&row, "name = ?", name).Error; err != nil {
+	if err := s.ScopedDB(ctx).First(&row, "config_agent_registrations.name = ?", name).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}

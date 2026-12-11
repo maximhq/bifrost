@@ -396,12 +396,24 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	// Create state up front so a reused/retried request ID never inherits stale fields.
 	state := plugin.createCacheState(requestID)
 
-	if plugin.isConversationHistoryThresholdExceeded(state, req) {
+	// A safeguard classifier verdict belongs to one tool call; a cached one would be replayed for another.
+	if plugin.isConversationHistoryThresholdExceeded(state, req) || isPrewarmRequest(req) || req.SafeguardStage() > 0 {
 		plugin.clearCacheState(requestID)
 		return req, nil, nil
 	}
 
 	performDirectSearch, performSemanticSearch := plugin.resolveCacheTypes(ctx)
+
+	// An agent turn's answer depends on the tools it may call and the results they returned, which an
+	// embedding of its text does not capture, so such a request is served only an exact repeat.
+	if performSemanticSearch && isAgentTurn(req) {
+		performSemanticSearch = false
+		if !performDirectSearch {
+			plugin.clearCacheState(requestID)
+			plugin.logger.Debug("skipping cache: semantic-only lookup requested for a request that uses tools")
+			return req, nil, nil
+		}
+	}
 
 	// If neither search path can produce a lookup in the current plugin
 	// configuration, skip caching entirely (no read, no write). Concretely:
@@ -471,8 +483,10 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 			if err != nil {
 				// Embedding failures (rate-limit, auth, timeout) are
 				// operationally important — surface at Warn and on the response.
+				// The embedding error is already bounded (category, status
+				// code, error type), so the same text goes to both logs.
 				msg := fmt.Sprintf("semantic search skipped: %v", err)
-				plugin.logger.Warn(msg)
+				plugin.logger.Warn("%s", msg)
 				ctx.Log(schemas.LogLevelWarn, msg)
 			} else if shortCircuit != nil {
 				return req, shortCircuit, nil

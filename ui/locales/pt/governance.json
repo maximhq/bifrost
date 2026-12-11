@@ -212,6 +212,7 @@
 		"rotateDescription": "O segredo atual de <b0>{{name}}</b0> deixa de funcionar de imediato e as entregas passam a ser assinadas com o novo a partir de agora. Atualize o seu recetor logo após a rotação.",
 		"deleted": "Endpoint de webhook eliminado com sucesso",
 		"rotated": "Segredo de assinatura rodado com sucesso",
+		"rotatedNotLoaded": "Segredo de assinatura rodado, mas ainda não foi aplicado, por isso as entregas podem continuar a ser assinadas com o segredo anterior. Entra em vigor da próxima vez que o endpoint for guardado com uma alteração, ou quando o servidor reiniciar.",
 		"enabledSuccess": "Endpoint ativado com sucesso",
 		"disabledSuccess": "Endpoint desativado com sucesso",
 		"testDelivered": "Teste entregue, o recetor respondeu {{code}}",
@@ -259,6 +260,7 @@
 			"createEndpoint": "Criar endpoint",
 			"updated": "Endpoint de webhook atualizado com sucesso",
 			"created": "Endpoint de webhook criado com sucesso",
+			"createdNotLoaded": "Endpoint de webhook criado, mas ainda não foi aplicado e não recebe eventos. Edite e guarde o endpoint para o aplicar.",
 			"nameRequired": "O nome é obrigatório",
 			"urlRequired": "O URL é obrigatório",
 			"urlInvalid": "Introduza um URL HTTP(S) válido",
@@ -410,6 +412,24 @@
 		"unlockTitle": "Desbloquear projetos para acesso e despesa com âmbito",
 		"unlockDescription": "Esta funcionalidade faz parte da licença Enterprise do Bifrost. Um projeto é algo a que um pedido adere: concede acesso em conjunto com o que o autor da chamada já detém, e decide em que livro contabilístico recai o consumo."
 	},
+	"finops": {
+		"overview": {
+			"unlockTitle": "Veja os gastos com IA de todos os fornecedores num só lugar",
+			"unlockDescription": "Esta funcionalidade faz parte da licença Enterprise do Bifrost. O FinOps lê os custos faturados das suas contas de fornecedor e mostra que parte desse gasto passou pelo Bifrost."
+		},
+		"connections": {
+			"unlockTitle": "Ligar contas de faturação dos fornecedores",
+			"unlockDescription": "Esta funcionalidade faz parte da licença Enterprise do Bifrost. Ligue a faturação da OpenAI, Anthropic, AWS Bedrock, Vertex AI e Azure OpenAI com acesso só de leitura."
+		},
+		"explorer": {
+			"unlockTitle": "Discriminar os gastos com IA por modelo e conta",
+			"unlockDescription": "Esta funcionalidade faz parte da licença Enterprise do Bifrost. Compare o gasto faturado com o que o Bifrost registou, modelo a modelo."
+		},
+		"forecast": {
+			"unlockTitle": "Prever os gastos com IA e detetar anomalias",
+			"unlockDescription": "Esta funcionalidade faz parte da licença Enterprise do Bifrost. Preveja o mês face aos seus orçamentos e receba alertas quando o gasto disparar."
+		}
+	},
 	"userRankings": {
 		"unlockTitle": "Desbloquear classificações de utilizadores para melhor visibilidade"
 	},
@@ -476,13 +496,19 @@
 		"maximumSpend": "Despesa máxima (USD)",
 		"noBudgetLimits": "Não há limites de orçamento configurados.",
 		"removeBudgetAria": "Remover orçamento {{number}}",
-		"duplicateResetPeriod": "Período de reposição duplicado; cada linha de orçamento tem de usar um intervalo diferente."
+		"duplicateResetPeriod": "Período de reposição duplicado; cada linha de orçamento tem de usar um intervalo diferente.",
+		"contentLogging": "Registo de conteúdo",
+		"contentLoggingInherit": "Herdar",
+		"contentLoggingOff": "Desligado para esta equipa",
+		"contentLoggingOn": "Ligado para esta equipa",
+		"contentLoggingHelp": "Se o conteúdo do pedido e da resposta é guardado nos registos do tráfego desta equipa. A equipa tem prioridade sobre as suas chaves virtuais e chaves de fornecedor, por isso uma chave não pode voltar a ligar o conteúdo que a equipa desligou. «Desligado» também retira o conteúdo das exportações dos conectores. O cabeçalho por pedido continua a aplicar-se quando as substituições por pedido são permitidas."
 	},
 	"filters": {
 		"filters": "Filtros",
 		"hideFilters": "Ocultar filtros",
 		"reset": "Repor",
 		"noResults": "Sem resultados",
+		"unassigned": "Não atribuído",
 		"search": "Pesquisar...",
 		"useValue": "Usar <medium0>\"{{value}}\"</medium0>",
 		"status": "Estado",

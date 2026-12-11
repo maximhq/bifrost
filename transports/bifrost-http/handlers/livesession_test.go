@@ -17,6 +17,7 @@ import (
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -131,18 +132,20 @@ func (r *capturingLiveIO) sent() (upstream, client []string) {
 // Each extra name is configured as a custom provider on OpenAI's API with its own key.
 func newLiveOwnerTestGateway(t testing.TB, store configstore.ConfigStore, extra ...schemas.ModelProvider) *liveGateway {
 	t.Helper()
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{EnforceVKObjectOwnership: true}, // the default; ClientConfig{} literals are off
-		Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
-			schemas.OpenAI: {Keys: []schemas.Key{{ID: "key-1", Name: "openai", Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"gpt-live-1"}}}},
-		},
+	providers := map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {},
+	}
+	keys := map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{ID: "key-1", Name: "openai", Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"gpt-live-1"}}},
 	}
 	for _, name := range extra {
-		config.Providers[name] = configstore.ProviderConfig{
-			Keys:                 []schemas.Key{{ID: "key-" + string(name), Name: string(name), Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"gpt-live-1"}}},
+		providers[name] = configstore.ProviderConfig{
 			CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI},
 		}
+		keys[name] = []schemas.Key{{ID: "key-" + string(name), Name: string(name), Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"gpt-live-1"}}}
 	}
+	// EnforceVKObjectOwnership is the default; a zero ClientConfig would turn it off.
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceVKObjectOwnership: true}}), providers, keys)
 	if store != nil {
 		config.ConfigStore = store
 	}
@@ -262,7 +265,7 @@ func TestLiveSessionOwnershipFollowsTheClientSetting(t *testing.T) {
 	offer := []byte(`{"session":{"model":"gpt-live-1"},"transport":{"type":"webrtc","sdp":"offer"}}`)
 	gatewayOff := func(t *testing.T, store configstore.ConfigStore) *liveGateway {
 		g := newLiveOwnerTestGateway(t, store)
-		g.config.ClientConfig.EnforceVKObjectOwnership = false
+		libtest.SaveClientSettings(t, g.config, func(s *configstore.ClientConfig) { s.EnforceVKObjectOwnership = false })
 		return g
 	}
 	resolve := func(t *testing.T, g *liveGateway, vkID, sessionID string) (*fasthttp.RequestCtx, bool) {
@@ -285,7 +288,7 @@ func TestLiveSessionOwnershipFollowsTheClientSetting(t *testing.T) {
 	ctx, ok := resolve(t, g, "vk-b", created.Session.ID)
 	assert.True(t, ok, "another key reaches the session while the setting is off; body=%s", ctx.Response.Body())
 
-	g.config.ClientConfig.EnforceVKObjectOwnership = true
+	libtest.SaveClientSettings(t, g.config, func(s *configstore.ClientConfig) { s.EnforceVKObjectOwnership = true })
 	ctx, ok = resolve(t, g, "vk-b", created.Session.ID)
 	assert.False(t, ok, "another key is refused once the setting is on")
 	assert.Equal(t, fasthttp.StatusNotFound, ctx.Response.StatusCode(), "body=%s", ctx.Response.Body())
@@ -308,26 +311,30 @@ func TestLiveSessionOwnershipFollowsTheClientSetting(t *testing.T) {
 	require.NotNil(t, bifrostErr, "a session whose owner cannot be recorded is refused while the setting is off")
 }
 
-// A config save copies the whole client config in under Config.Mu while live routes read the
-// ownership setting. The read must take the same lock, or the race detector reports the two.
-func TestLiveSessionOwnershipReadIsOrderedWithConfigSaves(t *testing.T) {
+// TestLiveSessionOwnershipFollowsClientSettingsSaves checks that live routes read the ownership
+// setting while client settings are being saved, and follow the last save.
+func TestLiveSessionOwnershipFollowsClientSettingsSaves(t *testing.T) {
 	t.Parallel()
 
-	g := newLiveOwnerTestGateway(t, &liveOwnerStore{})
-	done := make(chan struct{})
+	g := &liveGateway{config: libtest.Config(t, nil, nil)}
+	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := 0; i < 200; i++ {
-			updated := *g.config.ClientConfig
-			updated.EnforceVKObjectOwnership = i%2 == 0
-			g.config.Mu.Lock()
-			*g.config.ClientConfig = updated
-			g.config.Mu.Unlock()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = g.ownershipEnforced()
+			}
 		}
 	}()
-	for i := 0; i < 200; i++ {
-		_ = g.ownershipEnforced()
+	for i := range 6 {
+		on := i%2 == 0
+		libtest.SaveClientSettings(t, g.config, func(c *configstore.ClientConfig) { c.EnforceVKObjectOwnership = on })
+		assert.Equal(t, on, g.ownershipEnforced())
 	}
+	close(stop)
 	<-done
 }
 
@@ -539,6 +546,21 @@ func (splitKeysAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.
 		NetworkConfig:            schemas.DefaultNetworkConfig,
 		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
 	}, nil
+}
+
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (splitKeysAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (splitKeysAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (splitKeysAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
 }
 
 // allowedKeysPlugin narrows a request to the keys its virtual key may use, as governance does,
@@ -877,6 +899,21 @@ func (a twoLiveProvidersAccount) GetConfigForProvider(p schemas.ModelProvider) (
 	return a.splitKeysAccount.GetConfigForProvider(p)
 }
 
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (a twoLiveProvidersAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (a twoLiveProvidersAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (a twoLiveProvidersAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
 // TestLiveControlProviderHonoursTheNamedProvider: a route that only carries a session id cannot
 // tell which provider opened the session, so the caller may name it as on other id-only routes.
 func TestLiveControlProviderHonoursTheNamedProvider(t *testing.T) {
@@ -940,13 +977,12 @@ func BenchmarkLiveSessionControlRoute(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer store.Close(context.Background())
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{},
-		Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
-			schemas.OpenAI: {Keys: []schemas.Key{{ID: "key-1", Name: "openai", Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"gpt-live-1"}}}},
-		},
-		ConfigStore: store,
-	}
+	config := libtest.FileOnly(b, libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{ID: "key-1", Name: "openai", Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: []string{"gpt-live-1"}}},
+	})
+	config.ConfigStore = store
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: lib.NewBaseAccount(config), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
 	if err != nil {
 		b.Fatal(err)
@@ -958,7 +994,7 @@ func BenchmarkLiveSessionControlRoute(b *testing.B) {
 	// "on" is the default and runs the ownership lookup; "off" is client.enforce_vk_object_ownership: false.
 	for _, mode := range []string{"off", "on"} {
 		b.Run(mode, func(b *testing.B) {
-			config.ClientConfig.EnforceVKObjectOwnership = mode == "on"
+			libtest.SaveClientSettings(b, config, func(s *configstore.ClientConfig) { s.EnforceVKObjectOwnership = mode == "on" })
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {

@@ -327,6 +327,7 @@ func confirmationQuestion(tool ManagementTool, arguments string) (*Question, err
 			{Label: "Cancel", Hint: cancelHint},
 		},
 		Kind:    ConfirmQuestionKind,
+		Action:  &schemas.WarpConfirmAction{Tool: tool.Name, Arguments: shown, Destructive: tool.Destructive},
 		pending: &schemas.WarpPendingCall{Token: token, Tool: tool.Name, Arguments: arguments},
 	}, nil
 }
@@ -440,8 +441,7 @@ func boundManagementResult(result, inputSchema string) string {
 	if len(paging) > 0 {
 		advice = fmt.Sprintf("Ask for fewer rows with %s, then try again.", strings.Join(paging, " or "))
 	}
-	return fmt.Sprintf(`{"error":%q,"truncated":true}`,
-		fmt.Sprintf("result too large (%d bytes, more than the %d Warp accepts). %s", len(result), MaxToolResultBytes, advice))
+	return truncatedToolErrorResult(fmt.Sprintf("result too large (%d bytes, more than the %d Warp accepts). %s", len(result), MaxToolResultBytes, advice))
 }
 
 // managementPagingParams are the arguments that let a model ask for fewer rows.
@@ -603,14 +603,17 @@ func (s *Service) confirmTurn(ctx context.Context, turn *Turn, agent *Agent) []s
 // when the card has expired anyway, so the set holds at most the confirmations
 // of the last few minutes.
 func (s *Service) claimConfirmation(token string, now time.Time) bool {
-	s.usedConfirmations.Range(func(key, value any) bool {
-		if used, _ := value.(time.Time); now.Sub(used) > PendingCallTTL {
-			s.usedConfirmations.Delete(key)
+	var stale []string
+	s.usedConfirmations.Range(func(key string, used time.Time) bool {
+		if now.Sub(used) > PendingCallTTL {
+			stale = append(stale, key)
 		}
 		return true
 	})
-	_, used := s.usedConfirmations.LoadOrStore(token, now)
-	return !used
+	for _, key := range stale {
+		s.usedConfirmations.Delete(key)
+	}
+	return s.usedConfirmations.PutIfAbsent(token, now, 0)
 }
 
 // releaseConfirmation forgets a token whose durable claim failed, so the person

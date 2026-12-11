@@ -12,6 +12,7 @@ import (
 	"github.com/google/cel-go/common/types"
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/routing"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
@@ -61,8 +62,10 @@ type GovernanceScope struct {
 	UserID         string
 	TeamID         string
 	TeamName       string
+	TeamIDs        []string // every team the request is attributed to; TeamID is the primary one
 	CustomerID     string
 	CustomerName   string
+	CustomerIDs    []string // every customer the request is attributed to; CustomerID is the primary one
 }
 
 // EvaluationContext holds all data needed for routing rule evaluation
@@ -90,14 +93,13 @@ type GovernanceStore interface {
 }
 
 type Engine struct {
-	rules         Store
-	governance    GovernanceStore
-	logger        schemas.Logger
-	chainMaxDepth *int // pointer to live config value; changes are reflected immediately
+	rules      *Store
+	governance GovernanceStore
+	logger     schemas.Logger
 }
 
-// NewEngine creates a new Engine
-func NewEngine(rules Store, governanceStore GovernanceStore, logger schemas.Logger, chainMaxDepth *int) (*Engine, error) {
+// NewEngine creates a new Engine.
+func NewEngine(rules *Store, governanceStore GovernanceStore, logger schemas.Logger) (*Engine, error) {
 	if rules == nil {
 		return nil, fmt.Errorf("rule store cannot be nil")
 	}
@@ -107,18 +109,18 @@ func NewEngine(rules Store, governanceStore GovernanceStore, logger schemas.Logg
 	if logger == nil {
 		return nil, fmt.Errorf("logger cannot be nil")
 	}
-	if chainMaxDepth == nil {
-		return nil, fmt.Errorf("chainMaxDepth cannot be nil")
+	settings := rules.LiveStore().Singletons.ClientSettings.Get()
+	if settings == nil {
+		return nil, fmt.Errorf("routing engine: %w", livestore.ErrNoClientSettings)
 	}
-	if *chainMaxDepth <= 0 {
-		return nil, fmt.Errorf("chainMaxDepth must be greater than 0")
+	if settings.RoutingChainMaxDepth <= 0 {
+		return nil, fmt.Errorf("the routing chain max depth must be greater than 0")
 	}
 
 	return &Engine{
-		rules:         rules,
-		governance:    governanceStore,
-		logger:        logger,
-		chainMaxDepth: chainMaxDepth,
+		rules:      rules,
+		governance: governanceStore,
+		logger:     logger,
 	}, nil
 }
 
@@ -129,7 +131,7 @@ func NewEngine(rules Store, governanceStore GovernanceStore, logger schemas.Logg
 //  1. No rule matches the current context
 //  2. A terminal rule matches (chain_rule=false, the default)
 //  3. Every chain-rule that could match has already fired once (all candidates exhausted)
-//  4. The chain exceeds the configured max depth (chainMaxDepth, default 10)
+//  4. The chain exceeds the max depth in the client settings (RoutingChainMaxDepth)
 func (re *Engine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routingCtx *EvaluationContext) (*Decision, error) {
 	if routingCtx == nil {
 		return nil, fmt.Errorf("routing context cannot be nil")
@@ -177,7 +179,7 @@ func (re *Engine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routingCtx *
 
 	for chainStep := 0; ; chainStep++ {
 		// TERMINATION 4: Chain exceeded configured max depth.
-		maxDepth := *re.chainMaxDepth
+		maxDepth := re.rules.LiveStore().Singletons.ClientSettings.Get().RoutingChainMaxDepth
 		if chainStep >= maxDepth {
 			re.logger.Warn("[Engine] Routing rule chain exceeded max depth (%d), stopping", maxDepth)
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelWarn, fmt.Sprintf("Chain exceeded max depth (%d) at step %d, stopping. Final resolved: provider=%s, model=%s", maxDepth, chainStep, currentProvider, currentModel))
@@ -235,9 +237,7 @@ func (re *Engine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routingCtx *
 				}
 				re.logger.Debug("[Engine] Evaluating rule: name=%s, expression=%s", rule.Name, rule.CelExpression)
 
-				referencesComplexity := celExpressionReferencesIdentifier(rule.CelExpression, "complexity_tier")
-
-				program, err := re.rules.GetProgram(ctx, rule)
+				compiled, err := re.rules.compile(rule)
 				if err != nil {
 					re.logger.Warn("[Engine] Failed to compile rule %s: %v", rule.Name, err)
 					ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelError, fmt.Sprintf("Rule '%s' skipped: compile error: %v", rule.Name, err))
@@ -245,6 +245,7 @@ func (re *Engine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routingCtx *
 				}
 
 				// Lazy complexity: compute only when the rule's outcome depends on complexity and it hasn't been computed yet
+				program, referencesComplexity := compiled.program, compiled.referencesComplexity
 				if complexityResult == nil && ComputeComplexity != nil && referencesComplexity && celOutcomeDependsOn(program, variables, "complexity_tier") {
 					complexityResult = ComputeComplexity()
 					ComputeComplexity = nil // compute at most once
@@ -408,6 +409,10 @@ func pickWeighted[T any](targets []T, weight func(T) float64) (T, bool) {
 // buildScopeChain orders the scopes a request matches rules at, most specific first:
 // VirtualKey > User > Team > Customer > Global. First match within an iteration wins.
 //
+// A request attributed to several teams matches at each of them: the primary team (TeamID) first, then
+// the rest of TeamIDs in order, so a rule for any of the request's teams is eligible and the winner
+// is deterministic. Customers are walked the same way: CustomerID first, then the rest of CustomerIDs.
+//
 // A scope is present when the request has an identifier for it, and every identifier arrives the same
 // way: the user level is independent of the others, so a session-authenticated request carrying no
 // credential still matches user-scoped rules.
@@ -423,7 +428,19 @@ func buildScopeChain(scope GovernanceScope) []ScopeLevel {
 	appendScope("virtual_key", scope.VirtualKeyID)
 	appendScope("user", scope.UserID)
 	appendScope("team", scope.TeamID)
+	for _, id := range scope.TeamIDs {
+		if id == scope.TeamID {
+			continue
+		}
+		appendScope("team", id)
+	}
 	appendScope("customer", scope.CustomerID)
+	for _, id := range scope.CustomerIDs {
+		if id == scope.CustomerID {
+			continue
+		}
+		appendScope("customer", id)
+	}
 
 	// Global level (lowest precedence), and the only one every request matches at.
 	return append(chain, ScopeLevel{ScopeName: "global", ScopeID: ""})

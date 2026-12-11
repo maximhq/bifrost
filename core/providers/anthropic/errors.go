@@ -229,6 +229,22 @@ func ParseAnthropicError(resp *fasthttp.Response) *schemas.BifrostError {
 		}
 		bifrostErr.Error.Type = &errorResp.Error.Type
 		bifrostErr.Error.Message = errorResp.Error.Message
+		bifrostErr.Error.Code = upstreamErrorCode(bifrostErr.ExtraFields.RawResponse)
 	}
 	return bifrostErr
+}
+
+// upstreamErrorCode returns the optional error.code an Anthropic-compatible provider may add to
+// the envelope, read from the body HandleProviderAPIError has already decoded into RawResponse,
+// so the body is not decoded twice and the envelope struct has no field that a non-string code
+// could fail to decode into. Only a non-empty string is a code: absent, null, "", a number or an
+// object give nil, so clients never see "code":"".
+func upstreamErrorCode(rawResponse interface{}) *string {
+	body, _ := rawResponse.(map[string]interface{})
+	envelope, _ := body["error"].(map[string]interface{})
+	code, _ := envelope["code"].(string)
+	if code == "" {
+		return nil
+	}
+	return schemas.Ptr(code)
 }

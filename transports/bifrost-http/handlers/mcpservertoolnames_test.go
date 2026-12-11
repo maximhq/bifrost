@@ -16,6 +16,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -30,23 +31,26 @@ func TestMCPGateway_ServerToolNamesHeader(t *testing.T) {
 	// /mcp/other cannot list it as apps-view.
 	otherURL := startNamedUpstream(t, "other", mcp.NewTool("status"), mcp.NewTool("apps-view"))
 
-	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError), nil)
-	t.Cleanup(func() { _ = m.Cleanup() })
+	cfg := libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
+	var upstreams []*schemas.MCPClientConfig
 	for name, url := range map[string]string{"apps": appsURL, "other": otherURL} {
-		require.NoError(t, m.AddClient(ctx, &schemas.MCPClientConfig{
+		upstreams = append(upstreams, &schemas.MCPClientConfig{
 			ID: name, Name: name, EndpointSlug: name, ConnectionType: schemas.MCPConnectionTypeHTTP,
 			ConnectionString: schemas.NewSecretVar(url), ToolsToExecute: []string{"*"},
-		}))
+		})
 	}
-	cfg := &lib.Config{ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{
-		{ID: "apps", Name: "apps", EndpointSlug: "apps"}, {ID: "other", Name: "other", EndpointSlug: "other"},
-	}}}
+	libtest.MCPClients(t, cfg, upstreams...)
+	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{}, lib.NewBaseAccount(cfg), nil, bifrost.NewDefaultLogger(schemas.LogLevelError), nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	for _, upstream := range upstreams {
+		require.NoError(t, m.AddClient(ctx, upstream.ID))
+	}
 	admitter := slugAdmitter{
 		vmcps:   map[string][]string{"bundle": {"apps-status", "other-status"}},
 		clients: map[string][]string{"apps": {"apps-*"}, "other": {"other-*"}},
 	}
 	tm := &recordingGatewayManager{coreGatewayManager: coreGatewayManager{m}}
-	h, err := NewMCPServerHandler(ctx, cfg, tm, admitter, nil, nil)
+	h, err := NewMCPServerHandler(ctx, cfg, tm, admitter, nil)
 	require.NoError(t, err)
 	baseURL := startGateway(t, h)
 

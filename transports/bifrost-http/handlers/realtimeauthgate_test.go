@@ -2,12 +2,14 @@ package handlers
 
 import (
 	"context"
+	bifrost "github.com/maximhq/bifrost/core"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/valyala/fasthttp"
 )
 
@@ -124,8 +126,11 @@ func newRealtimeUpgradeRequest(path string) *fasthttp.RequestCtx {
 	return ctx
 }
 
-func newRealtimeUpgradeHandler(enforceAuthOnInference bool) *WSRealtimeHandler {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuthOnInference}}
+// newRealtimeUpgradeHandler returns a realtime handler over a config with a live store and its
+// shared tables, as LoadConfig builds one.
+func newRealtimeUpgradeHandler(t *testing.T, enforceAuthOnInference bool) *WSRealtimeHandler {
+	t.Helper()
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuthOnInference}}), nil, nil)
 	return &WSRealtimeHandler{config: config, handlerStore: config}
 }
 
@@ -139,7 +144,7 @@ func TestWSRealtimeHandleUpgrade_AnonymousRefusedBeforeTargetResolution(t *testi
 	SetLogger(&mockLogger{})
 	ctx := newRealtimeUpgradeRequest("/v1/realtime") // no model: target resolution fails
 
-	newRealtimeUpgradeHandler(true).handleUpgrade(ctx)
+	newRealtimeUpgradeHandler(t, true).handleUpgrade(ctx)
 
 	if got := ctx.Response.StatusCode(); got != fasthttp.StatusUnauthorized {
 		t.Fatalf("expected an anonymous upgrade with an unresolvable target to be refused with 401 before any upgrade, got %d", got)
@@ -154,7 +159,7 @@ func TestWSRealtimeHandleUpgrade_TargetErrorStaysInBandWhenNotEnforced(t *testin
 	SetLogger(&mockLogger{})
 	ctx := newRealtimeUpgradeRequest("/v1/realtime")
 
-	newRealtimeUpgradeHandler(false).handleUpgrade(ctx)
+	newRealtimeUpgradeHandler(t, false).handleUpgrade(ctx)
 
 	if got := ctx.Response.StatusCode(); got != fasthttp.StatusSwitchingProtocols {
 		t.Fatalf("expected an open deployment to upgrade and report the target error in-band (101), got %d", got)
@@ -174,7 +179,7 @@ func (usableTestPermit) ProviderPermits() []schemas.ProviderPermit { return nil 
 func (usableTestPermit) MCPPermits() []schemas.MCPPermit           { return nil }
 func (usableTestPermit) AgentPermits() []string                    { return nil }
 func (usableTestPermit) AllowsAllProviders() bool                  { return true }
-func (usableTestPermit) RelayPermits() []string                    { return nil }
+func (usableTestPermit) RelayPermits() []schemas.RelayPermit       { return nil }
 func (usableTestPermit) Level() int                                { return 0 }
 
 // newResolvedVirtualKeyContext is a context whose presented virtual key resolved to usable
@@ -293,5 +298,114 @@ func TestRefuseUnresolvedRealtimeCredential_NotEnforcedAllowsEverything(t *testi
 
 	if err := refuseUnresolvedRealtimeCredential(false, ctx, "sk-bf-forged", false); err != nil {
 		t.Fatalf("expected an open deployment to admit an unresolved credential, got %v", err)
+	}
+}
+
+// modelLimitedTestPermit is a usable permit that grants one model on one provider and nothing
+// else, openai/gpt-realtime unless set, so a test can ask for a model or a provider the key was not
+// given.
+type modelLimitedTestPermit struct {
+	usableTestPermit
+	provider schemas.ModelProvider
+	model    string
+}
+
+func (modelLimitedTestPermit) AllowsAllProviders() bool { return false }
+func (p modelLimitedTestPermit) ProviderPermits() []schemas.ProviderPermit {
+	provider, model := p.provider, p.model
+	if provider == "" {
+		provider, model = schemas.OpenAI, "gpt-realtime"
+	}
+	return []schemas.ProviderPermit{{
+		Provider:      string(provider),
+		AllowedModels: schemas.WhiteList{model},
+		KeyIDs:        schemas.WhiteList{"*"},
+	}}
+}
+
+// newModelLimitedVirtualKeyContext is a context whose virtual key resolved to access granting only
+// openai/gpt-realtime.
+func newModelLimitedVirtualKeyContext(t *testing.T) (*schemas.BifrostContext, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := newRealtimeGateContext(t)
+	ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-limited")
+	lib.RecordCredential(ctx, grant.NewCredential(grant.CredentialVirtualKey, "sk-bf-limited"))
+	ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{modelLimitedTestPermit{}}, "", nil, "", nil))
+	return ctx, cancel
+}
+
+// TestRefuseUngrantedRealtimeModel checks the third admission question: a key may open a realtime
+// session only on a provider and model its access grants, refused with governance's own 403 before
+// a provider key is selected or an upstream session opens. A caller with no recorded access (a
+// direct provider key, or an open deployment with no key) is not narrowed here, as governance
+// does not narrow it per turn either.
+func TestRefuseUngrantedRealtimeModel(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		provider  schemas.ModelProvider
+		model     string
+		wantType  schemas.ErrorType
+		wantAdmit bool
+	}{
+		{name: "granted model", provider: schemas.OpenAI, model: "gpt-realtime", wantAdmit: true},
+		{name: "model not granted", provider: schemas.OpenAI, model: "gpt-realtime-mini", wantType: schemas.ErrorTypePolicyModelBlocked},
+		{name: "provider not granted", provider: schemas.Azure, model: "gpt-realtime", wantType: schemas.ErrorTypePolicyProviderBlocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := newModelLimitedVirtualKeyContext(t)
+			defer cancel()
+
+			err := refuseUngrantedRealtimeModel(ctx, tc.provider, tc.model)
+
+			if tc.wantAdmit {
+				if err != nil {
+					t.Fatalf("expected %s/%s to be admitted, got %v", tc.provider, tc.model, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected %s/%s to be refused before the upstream session opens", tc.provider, tc.model)
+			}
+			if err.StatusCode == nil || *err.StatusCode != 403 {
+				t.Errorf("expected status 403, got %v", err.StatusCode)
+			}
+			if err.Error == nil || err.Error.Type == nil || *err.Error.Type != string(tc.wantType) {
+				t.Errorf("expected error type %q, got %+v", tc.wantType, err.Error)
+			}
+		})
+	}
+
+	t.Run("no recorded access", func(t *testing.T) {
+		ctx, cancel := newRealtimeGateContext(t)
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{Value: *schemas.NewSecretVar("sk-direct")})
+		if err := refuseUngrantedRealtimeModel(ctx, schemas.OpenAI, "gpt-realtime-mini"); err != nil {
+			t.Fatalf("expected a caller with no recorded access to be admitted, got %v", err)
+		}
+	})
+}
+
+// TestWSRealtimeHandleUpgrade_UngrantedModelRefusedBeforeUpgrade pins the model question's place in
+// the WebSocket handler: a key whose access does not grant the requested model is refused with
+// governance's 403 on the HTTP request, never upgraded, so no upstream session opens for it.
+func TestWSRealtimeHandleUpgrade_UngrantedModelRefusedBeforeUpgrade(t *testing.T) {
+	SetLogger(&mockLogger{})
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    geminiLiveAccount{baseURL: "http://127.0.0.1:1"},
+		LLMPlugins: []schemas.LLMPlugin{modelLimitingRecorder{liveTurnRecorder: &liveTurnRecorder{}, provider: schemas.OpenAI, model: "gpt-realtime"}},
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Shutdown)
+	handler := newRealtimeUpgradeHandler(t, false)
+	handler.client = client
+
+	ctx := newRealtimeUpgradeRequest("/v1/realtime?model=openai/gpt-realtime-mini")
+	handler.handleUpgrade(ctx)
+
+	if got := ctx.Response.StatusCode(); got != fasthttp.StatusForbidden {
+		t.Fatalf("expected a model the key was not granted to be refused with 403 before any upgrade, got %d", got)
 	}
 }
