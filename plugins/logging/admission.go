@@ -36,6 +36,7 @@ type admissionStats struct {
 	refusedUnsizable, refusedUnsizableBytes atomic.Int64
 	droppedByAge, shedCallbacks             atomic.Int64
 	chargedHighWater                        atomic.Int64
+	lastShedWarn                            atomic.Int64                     // unix nanos of the last shed-callback warning
 	lastWarn                                [admitUnsizable + 1]atomic.Int64 // unix nanos of the last warning per outcome
 	lastStripWarn                           atomic.Int64                     // unix nanos of the last stripped-row warning
 	strippedForCapacity                     atomic.Int64                     // parked rows stored without their content because their growth did not fit
