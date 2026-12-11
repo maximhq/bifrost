@@ -57,6 +57,21 @@ func wireCannotCarryNamespaceTools(ctx *schemas.BifrostContext, baseProvider sch
 	}
 }
 
+// toolArgsNeverEncrypted reports wires Bifrost translates from a format that cannot encrypt
+// tool arguments. OpenAI's own models are excluded, since Vertex and Bedrock host them too.
+func toolArgsNeverEncrypted(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, model string) bool {
+	switch baseProvider {
+	case schemas.Anthropic, schemas.Gemini:
+		return true
+	case schemas.Vertex, schemas.Bedrock:
+		return !schemas.IsOpenAIModelFamily(ctx, model)
+	case schemas.Azure, schemas.BedrockMantle:
+		return schemas.IsAnthropicModelFamily(ctx, model)
+	default:
+		return false
+	}
+}
+
 // DefaultNamespaceToolSupport is the per-provider answer used when the datasheet has
 // no row for the model. Only OpenAI's own wire accepts the type. Azure and Bedrock
 // Mantle expose that wire for OpenAI-family models, but route Claude to the Anthropic
@@ -167,7 +182,8 @@ func FlattenResponsesNamespaceTools(ctx *schemas.BifrostContext, req *schemas.Bi
 		return req, nil
 	}
 
-	limit := ResolveToolNameLimit(ctx, schemas.ResolveBaseProvider(ctx, req.Provider), req.Model)
+	baseProvider := schemas.ResolveBaseProvider(ctx, req.Provider)
+	limit := ResolveToolNameLimit(ctx, baseProvider, req.Model)
 	aliases := make(map[string]schemas.NamespaceToolAlias)
 	// byFunction resolves a bare nested name to every alias that carries it, for
 	// tool_choice and for history items that name a function without a namespace.
@@ -217,6 +233,7 @@ func FlattenResponsesNamespaceTools(ctx *schemas.BifrostContext, req *schemas.Bi
 		// The response-side map also carries bare-name fallbacks; request-side
 		// re-aliasing above keeps using the qualified aliases only.
 		cp.NamespaceToolAliases = withBareNameFallbacks(aliases, byFunction, flattened)
+		cp.PlaintextToolArgs = toolArgsNeverEncrypted(ctx, baseProvider, req.Model)
 	}
 	return &cp, nil
 }
@@ -284,19 +301,19 @@ func isTopLevelToolName(name string, tools []schemas.ResponsesTool, aliases map[
 // covers the unary response, the stream item events (output_item.added /
 // output_item.done) and the terminal stream events that carry the full response.
 // No-op when the map is empty, so plain function tools are never touched.
-func restoreResponsesNamespaceToolCalls(aliases map[string]schemas.NamespaceToolAlias, resp *schemas.BifrostResponse) {
+func restoreResponsesNamespaceToolCalls(aliases map[string]schemas.NamespaceToolAlias, plaintextArgs bool, resp *schemas.BifrostResponse) {
 	if resp == nil || len(aliases) == 0 {
 		return
 	}
 	if resp.ResponsesResponse != nil {
-		restoreNamespacedItems(resp.ResponsesResponse.Output, aliases)
+		restoreNamespacedItems(resp.ResponsesResponse.Output, aliases, plaintextArgs)
 	}
 	if stream := resp.ResponsesStreamResponse; stream != nil {
 		if stream.Item != nil {
-			restoreNamespacedItem(stream.Item, aliases)
+			restoreNamespacedItem(stream.Item, aliases, plaintextArgs)
 		}
 		if stream.Response != nil {
-			restoreNamespacedItems(stream.Response.Output, aliases)
+			restoreNamespacedItems(stream.Response.Output, aliases, plaintextArgs)
 		}
 	}
 }
@@ -305,12 +322,12 @@ func restoreResponsesNamespaceToolCalls(aliases map[string]schemas.NamespaceTool
 // caller's tool names on every streaming chunk before delegating, so the post hooks
 // and the client both see bare names plus namespaces. Returns the runner unchanged
 // when there is nothing to restore.
-func wrapNamespaceRestorePostHookRunner(runner schemas.PostHookRunner, aliases map[string]schemas.NamespaceToolAlias) schemas.PostHookRunner {
+func wrapNamespaceRestorePostHookRunner(runner schemas.PostHookRunner, aliases map[string]schemas.NamespaceToolAlias, plaintextArgs bool) schemas.PostHookRunner {
 	if len(aliases) == 0 || runner == nil {
 		return runner
 	}
 	return func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
-		restoreResponsesNamespaceToolCalls(aliases, result)
+		restoreResponsesNamespaceToolCalls(aliases, plaintextArgs, result)
 		return runner(ctx, result, bifrostErr)
 	}
 }
@@ -527,6 +544,7 @@ func FlattenLoadedNamespaceTools(ctx *schemas.BifrostContext, req *schemas.Bifro
 		}
 		maps.Copy(merged, aliases)
 		cp.NamespaceToolAliases = merged
+		cp.PlaintextToolArgs = toolArgsNeverEncrypted(ctx, schemas.ResolveBaseProvider(ctx, req.Provider), req.Model)
 		if req.Params != nil && req.Params.ToolChoice != nil {
 			choice, bifrostErr := realiasLoadedToolChoice(req.Params, cp.Input, aliases)
 			if bifrostErr != nil {
@@ -697,13 +715,13 @@ func realiasToolChoice(choice *schemas.ResponsesToolChoice, tools []schemas.Resp
 	}, nil
 }
 
-func restoreNamespacedItems(items []schemas.ResponsesMessage, aliases map[string]schemas.NamespaceToolAlias) {
+func restoreNamespacedItems(items []schemas.ResponsesMessage, aliases map[string]schemas.NamespaceToolAlias, plaintextArgs bool) {
 	for i := range items {
-		restoreNamespacedItem(&items[i], aliases)
+		restoreNamespacedItem(&items[i], aliases, plaintextArgs)
 	}
 }
 
-func restoreNamespacedItem(item *schemas.ResponsesMessage, aliases map[string]schemas.NamespaceToolAlias) {
+func restoreNamespacedItem(item *schemas.ResponsesMessage, aliases map[string]schemas.NamespaceToolAlias, plaintextArgs bool) {
 	if item == nil || item.Type == nil || *item.Type != schemas.ResponsesMessageTypeFunctionCall || item.ResponsesToolMessage == nil || item.ResponsesToolMessage.Name == nil {
 		return
 	}
@@ -713,4 +731,8 @@ func restoreNamespacedItem(item *schemas.ResponsesMessage, aliases map[string]sc
 	}
 	item.ResponsesToolMessage.Name = new(alias.Name)
 	item.ResponsesToolMessage.Namespace = new(alias.Namespace)
+	// Codex then hands collaboration messages to the subagent as text, not as an encrypted_content block.
+	if plaintextArgs {
+		item.ResponsesToolMessage.EncryptedFunctionArgs = new([]string{})
+	}
 }

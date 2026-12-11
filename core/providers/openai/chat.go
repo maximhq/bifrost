@@ -201,7 +201,7 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		openaiReq.stripReasoningDetailsExceptToolCalls()
 		openaiReq.downgradeJSONSchemaToJSONObject()
 		return openaiReq
-	case schemas.Groq, schemas.Cerebras:
+	case schemas.Groq, schemas.Cerebras, schemas.VLLM:
 		openaiReq.filterOpenAISpecificParameters(caps)
 		openaiReq.renameAssistantReasoningToAlias()
 		return openaiReq
@@ -295,8 +295,11 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		if isCustomProvider, ok := ctx.Value(schemas.BifrostContextKeyIsCustomProvider).(bool); ok && isCustomProvider {
 			// A custom provider reports its own name, so a DeepSeek-based one lands here
 			// and still needs the json_schema downgrade DeepSeek's endpoint requires.
-			if schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) == schemas.DeepSeek {
+			switch schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) {
+			case schemas.DeepSeek:
 				openaiReq.downgradeJSONSchemaToJSONObject()
+			case schemas.VLLM:
+				openaiReq.renameAssistantReasoningToAlias()
 			}
 			return openaiReq
 		}

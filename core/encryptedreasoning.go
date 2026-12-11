@@ -210,7 +210,8 @@ func shouldStripReasoningAfterClientError(err *schemas.BifrostError) bool {
 // Codex) would otherwise get the same 400 on every turn.
 //
 // It fires once per request, only on a host that takes the binding beta, and never for token
-// counting or a caller that set block_binding itself: that caller asked for the 400.
+// counting, a caller that set block_binding itself (that caller asked for the 400), or a
+// thinking.type that takes no binding (disabled, between_tools), which it would resend unchanged.
 // https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation
 func shouldRetryThinkingWithDropBlock(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, err *schemas.BifrostError, baseProvider schemas.ModelProvider) bool {
 	if err == nil || err.Error == nil || err.StatusCode == nil || *err.StatusCode != 400 || req == nil ||
@@ -219,22 +220,31 @@ func shouldRetryThinkingWithDropBlock(ctx *schemas.BifrostContext, req *schemas.
 		return false
 	}
 	var rawBody []byte
+	var binding *schemas.ReasoningBlockBinding
 	var extraParams map[string]interface{}
+	var model string
 	switch {
 	case req.ResponsesRequest != nil:
-		rawBody = req.ResponsesRequest.RawRequestBody
-		if req.ResponsesRequest.Params != nil {
-			extraParams = req.ResponsesRequest.Params.ExtraParams
+		rawBody, model = req.ResponsesRequest.RawRequestBody, req.ResponsesRequest.Model
+		if params := req.ResponsesRequest.Params; params != nil {
+			extraParams = params.ExtraParams
+			if params.Reasoning != nil {
+				binding = params.Reasoning.BlockBinding
+			}
 		}
 	case req.ChatRequest != nil:
-		rawBody = req.ChatRequest.RawRequestBody
-		if req.ChatRequest.Params != nil {
-			extraParams = req.ChatRequest.Params.ExtraParams
+		rawBody, model = req.ChatRequest.RawRequestBody, req.ChatRequest.Model
+		if params := req.ChatRequest.Params; params != nil {
+			extraParams = params.ExtraParams
+			if params.Reasoning != nil {
+				binding = params.Reasoning.BlockBinding
+			}
 		}
 	default:
 		return false
 	}
-	return !anthropic.CallerSetThinkingBlockBinding(ctx, rawBody, extraParams["thinking"])
+	return !anthropic.CallerSetThinkingBlockBinding(ctx, rawBody, binding, extraParams["thinking"]) &&
+		!anthropic.ThinkingDropBlockRetryNoop(ctx, rawBody, baseProvider, model)
 }
 
 // isEncryptedReasoningRejection reports whether err is an upstream refusal to accept

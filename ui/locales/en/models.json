@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "Auto mode classifier",
 		"title": "Providers",
 		"configuredProviders": "Configured Providers",
 		"selectProvider": "Select a provider",
@@ -143,7 +144,11 @@
 			"sendBackRawResponseHint": "Override per-request with header: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Store Raw Request/Response",
 			"storeRawHelp": "Persist raw request and response payloads in log records.",
-			"storeRawHint": "Override per-request with header: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Override per-request with header: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Apply To",
+			"rawModeHelp": "Choose whether the raw request/response settings above apply to every request or only to requests that reached the provider and failed.",
+			"rawModeAll": "All requests",
+			"rawModeErrorsOnly": "Failed requests only"
 		},
 		"openaiConfig": "OpenAI Config",
 		"network": {
@@ -1645,6 +1650,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "Output / standard speech audio token (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "Input / custom speech audio token (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "Output / custom speech audio token (Voice Live)",
+			"output_cost_per_avatar_second": "Output / avatar second",
+			"output_cost_per_custom_avatar_second": "Output / custom avatar second",
 			"output_cost_per_video_token": "Output / video token",
 			"input_cost_per_image_token": "Input / image token",
 			"input_cost_per_image": "Input / image",

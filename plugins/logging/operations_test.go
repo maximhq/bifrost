@@ -3615,8 +3615,9 @@ func TestStoreOrEnqueueRetryPreservesAllEntries(t *testing.T) {
 	// Simulate fallback/retry scenario where multiple PostLLMHook calls
 	// store entries under the same traceID. All entries must be preserved.
 	plugin := &LoggerPlugin{
-		logger:     testLogger{},
-		writeQueue: make(chan *writeQueueEntry, 10),
+		logger:       testLogger{},
+		writeQueue:   make(chan *writeQueueEntry, 10),
+		writerConfig: (&logstore.WriterConfig{}).WithDefaults(),
 	}
 
 	traceID := "trace-retry-test"
@@ -3683,8 +3684,9 @@ func TestStoreOrEnqueueRetryPreservesAllEntries(t *testing.T) {
 func injectAndCollect(t *testing.T, entries []*logstore.Log, upstreamMs, overheadMs float64) map[string]*logstore.Log {
 	t.Helper()
 	plugin := &LoggerPlugin{
-		logger:     testLogger{},
-		writeQueue: make(chan *writeQueueEntry, len(entries)),
+		logger:       testLogger{},
+		writeQueue:   make(chan *writeQueueEntry, len(entries)),
+		writerConfig: (&logstore.WriterConfig{}).WithDefaults(),
 	}
 	traceID := "trace-overhead-order"
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -3770,7 +3772,7 @@ func TestInject_OverheadTieBrokenByID(t *testing.T) {
 // upstream, the first row reaches back to the request start, the last row reaches the
 // request end, and upstream spent between the rows (a tool call) lands on neither.
 func TestInject_SequentialAttemptsEachCarryOwnLatency(t *testing.T) {
-	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2)}
+	plugin := &LoggerPlugin{logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2), writerConfig: (&logstore.WriterConfig{}).WithDefaults()}
 	traceID := "trace-agent-turns"
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
@@ -3861,6 +3863,34 @@ func TestConvertToProcessedStreamResponseUsesResponsesStreamTypeForWebSocketResp
 	}
 	if processed.StreamType != "responses" {
 		t.Fatalf("expected stream type responses, got %s", processed.StreamType)
+	}
+}
+
+func TestApplyRealtimeOutputToEntryKeepsAvatarUsage(t *testing.T) {
+	plugin := &LoggerPlugin{}
+	entry := &logstore.Log{}
+	result := &schemas.BifrostResponse{
+		ResponsesResponse: &schemas.BifrostResponsesResponse{
+			Output: []schemas.ResponsesMessage{},
+			Usage:  &schemas.ResponsesResponseUsage{Avatar: &schemas.AvatarUsage{Seconds: 308, Tier: schemas.AvatarTierStandard}},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.RealtimeRequest,
+			},
+		},
+	}
+
+	plugin.applyRealtimeOutputToEntry(entry, result, false, true)
+	if err := entry.SerializeFields(); err != nil {
+		t.Fatalf("SerializeFields() error = %v", err)
+	}
+	if entry.TokenUsageParsed == nil || entry.TokenUsageParsed.Avatar == nil {
+		t.Fatalf("TokenUsageParsed = %+v, want the avatar time kept", entry.TokenUsageParsed)
+	}
+	if got := *entry.TokenUsageParsed.Avatar; got != (schemas.AvatarUsage{Seconds: 308, Tier: schemas.AvatarTierStandard}) {
+		t.Fatalf("TokenUsageParsed.Avatar = %+v, want 308 s standard", got)
+	}
+	if !strings.Contains(entry.TokenUsage, `"avatar":{"seconds":308,"tier":"standard"}`) {
+		t.Fatalf("stored TokenUsage = %s, want the avatar time in it", entry.TokenUsage)
 	}
 }
 
@@ -6922,19 +6952,22 @@ func TestRelayJobRowFollowsTheStatusCheckAcrossStartRouteEdits(t *testing.T) {
 	require.Contains(t, store.jobs, gen2, "a reused id after settlement opens the next generation of the same job")
 }
 
-// Past the last generation slot each start gets its own row, even when callers share an x-request-id.
-func TestRelayJobRowPastTheLastGenerationIsKeyedByItsCall(t *testing.T) {
+// An id reused more than 64 times still takes the next generation slot, and a retried start of it
+// (here sharing the caller's x-request-id) dedupes against that slot.
+func TestRelayJobRowPastSixtyFourGenerationsTakesTheNextSlot(t *testing.T) {
 	store := &endpointJobStore{jobs: map[string]*cstables.TableProviderJob{}}
 	plugin := policyTestPlugin(nil, nil, true)
 	plugin.batchStore = store
-	for gen := 1; gen <= jobaccounting.MaxRelayJobGenerations; gen++ {
+	for gen := 1; gen <= 64; gen++ {
 		id, scoped := jobaccounting.RelayJobRowID("textract", "", "j-1", gen)
 		store.jobs[id] = &cstables.TableProviderJob{ID: id, JobID: scoped, AccountingStatus: cstables.ProviderJobAccountingStatusAccounted}
 	}
 	reusing := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{}}`, ReusedIDIsNewJob: true}
 	plugin.recordEndpointJob(&logstore.RelayLog{ID: "row-a", RequestID: "shared", RelayName: "textract"}, "", reusing, nil)
 	plugin.recordEndpointJob(&logstore.RelayLog{ID: "row-b", RequestID: "shared", RelayName: "textract"}, "", reusing, nil)
-	require.Len(t, store.jobs, jobaccounting.MaxRelayJobGenerations+2)
+	require.Len(t, store.jobs, 65)
+	gen65, _ := jobaccounting.RelayJobRowID("textract", "", "j-1", 65)
+	require.Contains(t, store.jobs, gen65)
 }
 
 func clientIPTestContext(requestID string) *schemas.BifrostContext {
@@ -7623,4 +7656,100 @@ func TestRelayUntrackedJobMarksTheStartRow(t *testing.T) {
 	applyEndpointUsage(tracked, &schemas.RelayUsage{Job: &schemas.RelayJobHandle{ID: "j-1"}})
 	require.Equal(t, "started", *tracked.JobStatus)
 	require.Nil(t, tracked.JobDebugParsed)
+}
+
+// TestRealtimeTurnErrorsOnlyKeepsRawOffSuccessfulRows pins that a successful realtime turn on an
+// errors_only provider stores no raw payload, while its transcript is still built from the raw request.
+func TestRealtimeTurnErrorsOnlyKeepsRawOffSuccessfulRows(t *testing.T) {
+	plugin := &LoggerPlugin{}
+	result := &schemas.BifrostResponse{
+		ResponsesResponse: &schemas.BifrostResponsesResponse{
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.RealtimeRequest,
+				RawRequest:  `{"type":"conversation.item.input_audio_transcription.completed","transcript":"Hello."}`,
+				RawResponse: `{"type":"response.done"}`,
+			},
+		},
+	}
+	for _, tt := range []struct {
+		name       string
+		errorsOnly bool
+		status     string
+		wantStored bool
+	}{
+		{"all mode stores the turn", false, logStatusSuccess, true},
+		{"errors_only clears a successful turn", true, logStatusSuccess, false},
+		{"errors_only keeps a failed turn", true, logStatusError, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, true)
+			ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, tt.errorsOnly)
+
+			entry := &logstore.Log{Status: tt.status}
+			plugin.applyRealtimeOutputToEntry(entry, result, true, true)
+			applyLargePayloadPreviewsToEntry(ctx, entry, true)
+
+			if stored := entry.RawRequest != ""; stored != tt.wantStored {
+				t.Fatalf("raw request stored = %v (%q), want %v", stored, entry.RawRequest, tt.wantStored)
+			}
+			if stored := entry.RawResponse != ""; stored != tt.wantStored {
+				t.Fatalf("raw response stored = %v (%q), want %v", stored, entry.RawResponse, tt.wantStored)
+			}
+			if len(entry.InputHistoryParsed) != 1 {
+				t.Fatalf("len(InputHistoryParsed) = %d, want the user transcript in every mode", len(entry.InputHistoryParsed))
+			}
+		})
+	}
+}
+
+// TestApplyLargePayloadPreviewsToEntry_ErrorsOnlyMode pins that a provider in
+// raw_request_response_mode errors_only keeps the raw preview off successful rows.
+func TestApplyLargePayloadPreviewsToEntry_ErrorsOnlyMode(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		errorsOnly bool
+		status     string
+		wantStored bool
+	}{
+		{"all mode stores on success", false, logStatusSuccess, true},
+		{"errors_only skips success", true, logStatusSuccess, false},
+		{"errors_only stores on error", true, logStatusError, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, true)
+			ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, tt.errorsOnly)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadRequestPreview, "request-preview")
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseMode, true)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadResponsePreview, "response-preview")
+
+			entry := &logstore.Log{Status: tt.status}
+			applyLargePayloadPreviewsToEntry(ctx, entry, true)
+
+			if !entry.IsLargePayloadRequest || !entry.IsLargePayloadResponse {
+				t.Fatal("large payload flags must be set in every mode")
+			}
+			if stored := entry.RawRequest != ""; stored != tt.wantStored {
+				t.Fatalf("raw request stored = %v (%q), want %v", stored, entry.RawRequest, tt.wantStored)
+			}
+			if stored := entry.RawResponse != ""; stored != tt.wantStored {
+				t.Fatalf("raw response stored = %v (%q), want %v", stored, entry.RawResponse, tt.wantStored)
+			}
+
+			// Raw payloads already on the row (captured for a request that asked for them back)
+			// follow the same rule.
+			captured := &logstore.Log{Status: tt.status, RawRequest: "captured-request", RawResponse: "captured-response"}
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, false)
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseMode, false)
+			applyLargePayloadPreviewsToEntry(ctx, captured, true)
+			if stored := captured.RawRequest != ""; stored != tt.wantStored {
+				t.Fatalf("captured raw request kept = %v, want %v", stored, tt.wantStored)
+			}
+			if stored := captured.RawResponse != ""; stored != tt.wantStored {
+				t.Fatalf("captured raw response kept = %v, want %v", stored, tt.wantStored)
+			}
+		})
+	}
 }

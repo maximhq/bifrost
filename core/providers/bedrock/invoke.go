@@ -1974,8 +1974,18 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 
 	// Stop reason
 	stopReason := "end_turn"
-	if resp.IncompleteDetails != nil {
-		stopReason = resp.IncompleteDetails.Reason
+	// A guardrail block stays end_turn, as InvokeModel reports it; GuardrailAction flags it.
+	guardrailBlocked := resp.StopReason != nil && *resp.StopReason == bedrockStopReasonGuardrailIntervened
+	if resp.IncompleteDetails != nil && !guardrailBlocked {
+		// Translate the Responses vocabulary into Anthropic stop reasons, as the stream does.
+		switch resp.IncompleteDetails.Reason {
+		case schemas.ResponsesResponseIncompleteReasonMaxOutputTokens:
+			stopReason = "max_tokens"
+		case schemas.ResponsesResponseIncompleteReasonContentFilter:
+			stopReason = "refusal"
+		default:
+			stopReason = resp.IncompleteDetails.Reason
+		}
 	} else {
 		// Check for tool_use
 		for _, block := range result.Content {
@@ -1986,6 +1996,8 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 		}
 	}
 	result.StopReason = stopReason
+	result.StopDetails = resp.StopDetails
+	result.SafeguardResults = resp.SafeguardResults
 
 	// Usage
 	if resp.Usage != nil {
@@ -2228,8 +2240,11 @@ func bedrockInvokeStreamItemKey(resp *schemas.BifrostResponsesStreamResponse) st
 // (e.g. a passed-through guardrail_intervened) must not reach message_delta as-is.
 func anthropicInvokeStopReason(reason string) string {
 	switch reason {
-	case "content_filter", "guardrail_intervened":
+	case "content_filter":
 		return string(anthropic.AnthropicStopReasonRefusal)
+	case bedrockStopReasonGuardrailIntervened:
+		// InvokeModel reports a guardrail block as end_turn; amazon-bedrock-guardrailAction flags it.
+		return string(anthropic.AnthropicStopReasonEndTurn)
 	}
 	switch mapped := anthropic.ConvertBifrostFinishReasonToAnthropic(reason); mapped {
 	case anthropic.AnthropicStopReasonEndTurn, anthropic.AnthropicStopReasonMaxTokens,
@@ -2298,8 +2313,14 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 				}
 				msgStart["message"].(map[string]interface{})["usage"] = usageMap
 			}
+			if len(resp.Response.SafeguardResults) > 0 {
+				msgStart["message"].(map[string]interface{})["safeguard_results"] = resp.Response.SafeguardResults
+			}
 		}
 		event = msgStart
+
+	case schemas.ResponsesStreamResponseTypeSafeguardsUpdate:
+		event = map[string]interface{}{"type": "safeguards_update", "safeguard_results": resp.SafeguardResults}
 
 	case schemas.ResponsesStreamResponseTypeInProgress:
 		// Skip — no Anthropic equivalent
@@ -2472,7 +2493,8 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete:
 		// Emit message_delta + message_stop as two separate events
 		stopReason := "end_turn"
-		if resp.Response != nil && resp.Response.IncompleteDetails != nil {
+		guardrailBlocked := resp.Response != nil && resp.Response.StopReason != nil && *resp.Response.StopReason == bedrockStopReasonGuardrailIntervened
+		if resp.Response != nil && resp.Response.IncompleteDetails != nil && !guardrailBlocked {
 			// Translate the Responses vocabulary into Anthropic stop reasons.
 			switch resp.Response.IncompleteDetails.Reason {
 			case schemas.ResponsesResponseIncompleteReasonMaxOutputTokens:
@@ -2489,12 +2511,21 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 		}
 
 		// Build message_delta event
+		delta := map[string]interface{}{
+			"stop_reason":   stopReason,
+			"stop_sequence": nil,
+		}
+		if resp.Response != nil {
+			if resp.Response.StopDetails != nil {
+				delta["stop_details"] = resp.Response.StopDetails
+			}
+			if len(resp.Response.SafeguardResults) > 0 {
+				delta["safeguard_results"] = resp.Response.SafeguardResults
+			}
+		}
 		messageDelta := map[string]interface{}{
-			"type": "message_delta",
-			"delta": map[string]interface{}{
-				"stop_reason":   stopReason,
-				"stop_sequence": nil,
-			},
+			"type":  "message_delta",
+			"delta": delta,
 		}
 		if resp.Response != nil && resp.Response.Usage != nil {
 			// Bedrock Converse only reports usage on the terminal event (unlike native

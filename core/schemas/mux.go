@@ -1262,6 +1262,7 @@ func (cu *BifrostLLMUsage) ToResponsesResponseUsage() *ResponsesResponseUsage {
 	}
 	usage.ToolUsage = cu.ToolUsage.DeepCopy()
 	usage.Iterations = slices.Clone(cu.Iterations)
+	usage.Avatar = cu.Avatar.DeepCopy()
 
 	return usage
 }
@@ -1313,6 +1314,7 @@ func (ru *ResponsesResponseUsage) ToBifrostLLMUsage() *BifrostLLMUsage {
 	}
 	usage.ToolUsage = ru.ToolUsage.DeepCopy()
 	usage.Iterations = slices.Clone(ru.Iterations) // advisor passes are priced from these, so they survive the round trip
+	usage.Avatar = ru.Avatar.DeepCopy()
 
 	return usage
 }
@@ -1495,13 +1497,14 @@ func (cr *BifrostChatRequest) ToResponsesRequest() *BifrostResponsesRequest {
 		}
 
 		// Handle Reasoning from reasoning_effort
-		if cr.Params.Reasoning != nil && (cr.Params.Reasoning.Enabled != nil || cr.Params.Reasoning.Effort != nil || cr.Params.Reasoning.MaxTokens != nil || cr.Params.Reasoning.Type != nil || cr.Params.Reasoning.Mode != nil || cr.Params.Reasoning.Summary != nil) {
+		if cr.Params.Reasoning != nil && (cr.Params.Reasoning.Enabled != nil || cr.Params.Reasoning.Effort != nil || cr.Params.Reasoning.MaxTokens != nil || cr.Params.Reasoning.Type != nil || cr.Params.Reasoning.Mode != nil || cr.Params.Reasoning.Summary != nil || cr.Params.Reasoning.BlockBinding != nil) {
 			brr.Params.Reasoning = &ResponsesParametersReasoning{
-				Effort:    cr.Params.Reasoning.Effort,
-				MaxTokens: cr.Params.Reasoning.MaxTokens,
-				Type:      cr.Params.Reasoning.Type,
-				Mode:      cr.Params.Reasoning.Mode,
-				Summary:   cr.Params.Reasoning.Summary,
+				Effort:       cr.Params.Reasoning.Effort,
+				MaxTokens:    cr.Params.Reasoning.MaxTokens,
+				Type:         cr.Params.Reasoning.Type,
+				Mode:         cr.Params.Reasoning.Mode,
+				Summary:      cr.Params.Reasoning.Summary,
+				BlockBinding: cr.Params.Reasoning.BlockBinding,
 			}
 		}
 
@@ -1595,11 +1598,12 @@ func (brr *BifrostResponsesRequest) ToChatRequest() *BifrostChatRequest {
 		// Handle Reasoning from Reasoning
 		if brr.Params.Reasoning != nil {
 			bcr.Params.Reasoning = &ChatReasoning{
-				Effort:    brr.Params.Reasoning.Effort,
-				MaxTokens: brr.Params.Reasoning.MaxTokens,
-				Type:      brr.Params.Reasoning.Type,
-				Mode:      brr.Params.Reasoning.Mode,
-				Summary:   brr.Params.Reasoning.Summary,
+				Effort:       brr.Params.Reasoning.Effort,
+				MaxTokens:    brr.Params.Reasoning.MaxTokens,
+				Type:         brr.Params.Reasoning.Type,
+				Mode:         brr.Params.Reasoning.Mode,
+				Summary:      brr.Params.Reasoning.Summary,
+				BlockBinding: brr.Params.Reasoning.BlockBinding,
 			}
 		}
 

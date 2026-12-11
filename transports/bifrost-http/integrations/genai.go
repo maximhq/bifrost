@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -35,6 +37,38 @@ const isGeminiBatchCreateRequestContextKey schemas.BifrostContextKey = "bifrost-
 const requestedGeminiModelMetadataContextKey schemas.BifrostContextKey = "bifrost-requested-gemini-model-metadata"
 
 const genAIRawRequestBodyContextKey schemas.BifrostContextKey = "bifrost-genai-raw-request-body"
+
+// genAIStreamStateKey holds the id of a generateContent stream's state in genAIStreams.
+const genAIStreamStateKey schemas.BifrostContextKey = "bifrost-genai-stream-state"
+
+// genAIStreams holds the state of each generateContent stream in progress, which grows with its
+// output, by an id of the stream's own: a request id is the caller's and can repeat. The router's
+// stream cleanup drops an entry when its stream ends, however it ends.
+var genAIStreams sync.Map // string -> *gemini.BifrostToGeminiStreamState
+
+// genAIStreamSeq names streams uniquely; the id is an opaque handle, so a counter is enough.
+var genAIStreamSeq atomic.Uint64
+
+// genAIStreamState returns the state of ctx's stream, opened on first use.
+func genAIStreamState(ctx *schemas.BifrostContext) *gemini.BifrostToGeminiStreamState {
+	if id, _ := ctx.Value(genAIStreamStateKey).(string); id != "" {
+		if state, ok := genAIStreams.Load(id); ok {
+			return state.(*gemini.BifrostToGeminiStreamState)
+		}
+	}
+	id, state := strconv.FormatUint(genAIStreamSeq.Add(1), 36), gemini.NewBifrostToGeminiStreamState()
+	state.StreamFunctionCallArguments = gemini.StreamFunctionCallArgumentsRequested(ctx)
+	genAIStreams.Store(id, state)
+	ctx.SetValue(genAIStreamStateKey, id)
+	return state
+}
+
+// releaseGenAIStreamState drops the state of ctx's stream, if it opened one.
+func releaseGenAIStreamState(ctx *schemas.BifrostContext) {
+	if id, _ := ctx.Value(genAIStreamStateKey).(string); id != "" {
+		genAIStreams.Delete(id)
+	}
+}
 
 // GenAIRouter holds route registrations for genai endpoints.
 type GenAIRouter struct {
@@ -149,6 +183,7 @@ func CreateGenAIRouteConfigs(pathPrefix string) []RouteConfig {
 						ImageEditRequest: geminiReq.ToBifrostImageEditRequest(ctx),
 					}, nil
 				} else {
+					gemini.RecordStreamFunctionCallArguments(ctx, geminiReq)
 					return &schemas.BifrostRequest{
 						ResponsesRequest: geminiReq.ToBifrostResponsesRequest(ctx),
 					}, nil
@@ -275,23 +310,13 @@ func CreateGenAIRouteConfigs(pathPrefix string) []RouteConfig {
 			// only, the same trade-off the Bedrock route makes.
 			HeartbeatFraming: lib.SSEHeartbeatNone,
 			ResponsesStreamResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesStreamResponse) (string, interface{}, error) {
-				// Store state in context so it persists across chunks of the same stream
-				const stateKey = "gemini_stream_state"
-				var state *gemini.BifrostToGeminiStreamState
-
-				if stateValue := ctx.Value(stateKey); stateValue != nil {
-					state = stateValue.(*gemini.BifrostToGeminiStreamState)
-				} else {
-					state = gemini.NewBifrostToGeminiStreamState()
-					ctx.SetValue(stateKey, state)
-				}
-
-				geminiResponse := gemini.ToGeminiResponsesStreamResponse(resp, state)
+				geminiResponse := gemini.ToGeminiResponsesStreamResponse(resp, genAIStreamState(ctx))
 				if geminiResponse == nil {
 					return "", nil, nil
 				}
 				return "", geminiResponse, nil
 			},
+			Cleanup: releaseGenAIStreamState,
 			SpeechStreamResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostSpeechStreamResponse) (string, interface{}, error) {
 				return "", gemini.ToGeminiSpeechStreamResponse(resp), nil
 			},
@@ -1660,6 +1685,7 @@ func collectGenAIGenerationTextPaths(paths *[]string, request gjson.Result, path
 		if collectErr != nil {
 			return collectErr
 		}
+		collectGenAIStreamedArgumentPaths(paths, contents, contentsPath, replacements)
 	}
 
 	instances := request.Get("instances")
@@ -1731,6 +1757,38 @@ func collectGenAIContentTextPaths(paths *[]string, content gjson.Result, path st
 		return collectErr == nil
 	})
 	return collectErr
+}
+
+// collectGenAIStreamedArgumentPaths selects the streamed-call argument pieces (functionCall.partialArgs[].stringValue)
+// that hold a literal. A long call replays as thousands of pieces and the rewrite looks each selected path up from the
+// top of the body, so a piece with nothing to rewrite is left out.
+func collectGenAIStreamedArgumentPaths(paths *[]string, contents gjson.Result, path string, replacements map[string]string) {
+	// The rewrite also matches a literal's decoded form, so the selection does too.
+	forms := make(map[string]string, len(replacements))
+	for literal, replacement := range replacements {
+		forms[literal] = replacement
+		if form, ok := schemas.DecodedJSONLiteral(literal); ok {
+			forms[form] = replacement
+		}
+	}
+	contents.ForEach(func(contentIndex, content gjson.Result) bool {
+		content.Get("parts").ForEach(func(partIndex, part gjson.Result) bool {
+			pieces := part.Get("functionCall.partialArgs")
+			if !pieces.IsArray() {
+				return true
+			}
+			pieces.ForEach(func(index, piece gjson.Result) bool {
+				if value := piece.Get("stringValue"); value.Type == gjson.String && containsRuntimeLiteral(value.Str, forms) {
+					partPath := rawRequestArrayPath(rawRequestObjectPath(rawRequestArrayPath(path, int(contentIndex.Int())), "parts"), int(partIndex.Int()))
+					piecesPath := rawRequestObjectPath(rawRequestObjectPath(partPath, "functionCall"), "partialArgs")
+					*paths = append(*paths, rawRequestObjectPath(rawRequestArrayPath(piecesPath, int(index.Int())), "stringValue"))
+				}
+				return true
+			})
+			return true
+		})
+		return true
+	})
 }
 
 func copyBytes(in []byte) []byte {

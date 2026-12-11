@@ -747,6 +747,11 @@ ProviderResponse:
       type: boolean
     ignore_provider_cost:
       type: boolean
+    raw_request_response_mode:
+      type: string
+      enum: [all, errors_only]
+      default: all
+      description: Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success
     custom_provider_config:
       $ref: '#/CustomProviderConfig'
     openai_config:
@@ -802,6 +807,11 @@ AddProviderRequest:
       type: boolean
       default: false
       description: Ignore the provider-reported usage cost and price requests from Bifrost's model catalog instead
+    raw_request_response_mode:
+      type: string
+      enum: [all, errors_only]
+      default: all
+      description: Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success
     custom_provider_config:
       $ref: '#/CustomProviderConfig'
     openai_config:
@@ -909,6 +919,10 @@ UpdateProviderRequest:
     ignore_provider_cost:
       type: boolean
       description: Ignore the provider-reported usage cost and price requests from Bifrost's model catalog instead
+    raw_request_response_mode:
+      type: string
+      enum: [all, errors_only]
+      description: Which requests the raw request/response toggles apply to. errors_only limits them to requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success. Omit to keep the provider's current mode
     custom_provider_config:
       description: Send null to remove the custom provider configuration.
       oneOf:

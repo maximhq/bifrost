@@ -127,11 +127,14 @@ test("raw log row: disabled content leaves the marker in no column", () => {
 	assert.strictEqual(logRowFailures({ content_hidden: 1, blob: Buffer.from(`x${m}x`) }, m, false).length, 1);
 });
 
-test("raw log row: stored content holds the marker in input_history and is not hidden", () => {
+test("raw log row: stored content holds the marker in input_history and content_summary and is not hidden", () => {
 	const m = "m0123456789abcdef";
-	assert.deepStrictEqual(logRowFailures({ content_hidden: false, input_history: `[{"role":"user","content":"prompt-${m}"}]` }, m, true), []);
-	assert.ok(logRowFailures({ content_hidden: false, input_history: "" }, m, true).some((f) => /input_history/.test(f)));
-	assert.ok(logRowFailures({ content_hidden: true, input_history: `prompt-${m}` }, m, true).some((f) => /content_hidden/.test(f)));
+	const stored = { content_hidden: false, input_history: `[{"role":"user","content":"prompt-${m}"}]`, content_summary: `prompt-${m}` };
+	assert.deepStrictEqual(logRowFailures(stored, m, true), []);
+	assert.ok(logRowFailures({ ...stored, input_history: "" }, m, true).some((f) => /input_history/.test(f)));
+	// An empty summary leaves the row unsearchable even though its preview is there.
+	assert.ok(logRowFailures({ ...stored, content_summary: "" }, m, true).some((f) => /content_summary/.test(f)));
+	assert.ok(logRowFailures({ ...stored, content_hidden: true }, m, true).some((f) => /content_hidden/.test(f)));
 });
 
 test("raw relay row: stored content holds the marker in both bodies and is not hidden", () => {

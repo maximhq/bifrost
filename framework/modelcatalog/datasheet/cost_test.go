@@ -3949,6 +3949,25 @@ func TestCalculateCost_InteractionsPollPricedAtServedAgent(t *testing.T) {
 	assert.Zero(t, store.CalculateCost(poll(""), nil), "with no model anywhere there is nothing to price")
 }
 
+// Muse on Vertex passthrough names the bare model in its body, and its datasheet row is filed under
+// responses mode; the publisher path has no :action, so the lookup reaches it through the chat fallback.
+func TestCalculateCost_VertexMetaPublisherPassthrough(t *testing.T) {
+	muse := chatPricing(0.00000007, 0.00000035)
+	muse.Provider, muse.Model, muse.Mode = "vertex", "muse-ember-1.1", "responses"
+	store := testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(muse.Model, muse.Provider, muse.Mode): muse,
+	})
+	resp := &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{
+		PassthroughUsage: &schemas.BifrostPassthroughUsage{LLMUsage: &schemas.BifrostLLMUsage{PromptTokens: 15, CompletionTokens: 46, TotalTokens: 61}},
+		ExtraFields: schemas.BifrostResponseExtraFields{
+			RequestType:     schemas.PassthroughRequest,
+			PassthroughPath: "/projects/p/locations/global/publishers/meta/v1/responses",
+			RoutingInfo:     routingInfoFor(schemas.Vertex, "muse-ember-1.1"),
+		},
+	}}
+	assert.InDelta(t, 15*0.00000007+46*0.00000035, store.CalculateCost(resp, nil), 1e-15)
+}
+
 // Passthrough responses can carry a provider-reported cost (e.g. Runware's per-task cost read from
 // the raw body). It must win verbatim, with no datasheet entry required.
 func TestCalculateCost_PassthroughProviderComputedCost(t *testing.T) {
@@ -7958,6 +7977,66 @@ func TestCalculateCost_VoiceLiveRates(t *testing.T) {
 			assert.InDelta(t, tt.wantInput, bd.InputCost, 1e-12)
 			assert.InDelta(t, tt.wantOutput, bd.OutputCost, 1e-12)
 			assert.InDelta(t, tt.wantInput+tt.wantOutput, s.CalculateCost(resp, nil), 1e-12)
+		})
+	}
+}
+
+func TestCalculateCost_Avatar(t *testing.T) {
+	const standardRate, customRate = 0.50 / 60, 0.60 / 60 // Azure's per-minute real-time avatar prices
+	tests := []struct {
+		name           string
+		standardRate   *float64
+		customRate     *float64
+		costPerRequest *float64
+		avatar         *schemas.AvatarUsage
+		want           float64 // avatar cost
+		wantFee        float64 // flat per-request fee on the input side
+	}{
+		{name: "standard avatar", standardRate: new(standardRate), customRate: new(customRate), avatar: &schemas.AvatarUsage{Seconds: 371, Tier: schemas.AvatarTierStandard}, want: 371 * standardRate},
+		{name: "an empty tier bills the standard rate", standardRate: new(standardRate), customRate: new(customRate), avatar: &schemas.AvatarUsage{Seconds: 60}, want: 60 * standardRate},
+		{name: "custom avatar at the custom rate", standardRate: new(standardRate), customRate: new(customRate), avatar: &schemas.AvatarUsage{Seconds: 100, Tier: schemas.AvatarTierCustom}, want: 100 * customRate},
+		{name: "custom avatar without a custom rate bills the standard rate", standardRate: new(standardRate), avatar: &schemas.AvatarUsage{Seconds: 100, Tier: schemas.AvatarTierCustom}, want: 100 * standardRate},
+		{name: "custom rate alone does not price a standard avatar", customRate: new(customRate), avatar: &schemas.AvatarUsage{Seconds: 100}},
+		{name: "no avatar rates bills nothing", avatar: &schemas.AvatarUsage{Seconds: 120}},
+		{name: "no avatar time bills nothing", standardRate: new(standardRate), avatar: &schemas.AvatarUsage{}},
+		{name: "an avatar row pays no per-request fee", standardRate: new(standardRate), costPerRequest: new(0.01), avatar: &schemas.AvatarUsage{Seconds: 371}, want: 371 * standardRate},
+		{name: "a row without avatar time still pays the per-request fee", standardRate: new(standardRate), costPerRequest: new(0.01), wantFee: 0.01},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pricing := configstoreTables.TableModelPricing{
+				Model:                           "gpt-realtime",
+				Provider:                        "azure",
+				Mode:                            "responses",
+				InputCostPerToken:               new(0.000002),
+				OutputCostPerToken:              new(0.000008),
+				OutputCostPerAvatarSecond:       tt.standardRate,
+				OutputCostPerCustomAvatarSecond: tt.customRate,
+				CostPerRequest:                  tt.costPerRequest,
+			}
+			s := testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+				makeKeyNormalized(pricing.Model, pricing.Provider, pricing.Mode): pricing,
+			})
+			resp := &schemas.BifrostResponse{
+				ResponsesResponse: &schemas.BifrostResponsesResponse{
+					Usage: &schemas.ResponsesResponseUsage{Avatar: tt.avatar},
+					ExtraFields: schemas.BifrostResponseExtraFields{
+						RequestType:    schemas.RealtimeRequest,
+						RoutingInfo:    routingInfoFor(schemas.Azure, "gpt-realtime"),
+						PricingSurface: schemas.PricingSurfaceVoiceLive,
+					},
+				},
+			}
+
+			assert.InDelta(t, tt.want+tt.wantFee, s.CalculateCost(resp, nil), 1e-12)
+			bd := s.CalculateCostBreakdown(resp, nil)
+			require.NotNil(t, bd)
+			assert.InDelta(t, tt.wantFee, bd.InputCost, 1e-12)
+			assert.InDelta(t, tt.want, bd.OutputCost, 1e-12)
+			if tt.want > 0 {
+				require.NotNil(t, bd.OutputCostDetails)
+				assert.InDelta(t, tt.want, bd.OutputCostDetails.AvatarCost, 1e-12)
+			}
 		})
 	}
 }

@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "自动模式分类器",
 		"title": "供应商",
 		"configuredProviders": "已配置的供应商",
 		"selectProvider": "选择供应商",
@@ -143,7 +144,11 @@
 			"sendBackRawResponseHint": "可用请求头按请求覆盖：<code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "存储原始请求/响应",
 			"storeRawHelp": "将原始请求和响应载荷持久化到日志记录中。",
-			"storeRawHint": "可用请求头按请求覆盖：<code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "可用请求头按请求覆盖：<code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "应用范围",
+			"rawModeHelp": "选择上述原始请求/响应设置是应用于所有请求，还是仅应用于已到达提供商并失败的请求。",
+			"rawModeAll": "所有请求",
+			"rawModeErrorsOnly": "仅失败的请求"
 		},
 		"openaiConfig": "OpenAI 配置",
 		"network": {
@@ -1645,6 +1650,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "输出 / 标准语音音频 token（Voice Live）",
 			"input_cost_per_custom_speech_audio_token_voice_live": "输入 / 自定义语音音频 token（Voice Live）",
 			"output_cost_per_custom_speech_audio_token_voice_live": "输出 / 自定义语音音频 token（Voice Live）",
+			"output_cost_per_avatar_second": "输出 / 虚拟形象秒",
+			"output_cost_per_custom_avatar_second": "输出 / 自定义虚拟形象秒",
 			"output_cost_per_video_token": "输出 / 视频 token",
 			"input_cost_per_image_token": "输入 / 图像 token",
 			"input_cost_per_image": "输入 / 图像",

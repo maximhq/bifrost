@@ -517,6 +517,15 @@ func claudePreLaunch(_, _, model string) ([]string, func(), error) {
 // (codex-rs/core/src/agents_md.rs returns early on 0). The file is larger than
 // codex's 32 KiB default budget, and codex 0.169+ reports the truncation as an
 // item.completed event of type "error", which detectError fails the cell on.
+//
+// approval_policy = "never" plus sandbox_mode = "danger-full-access" is codex's
+// own "Full Access" preset (codex-rs/utils/approval-presets/src/lib.rs), the
+// same access level the harness gives Claude with --dangerously-skip-permissions.
+// Without it, a sandboxed command that fails (the CI runner's sandbox cannot
+// read the fixtures) makes codex ask for approval to retry unsandboxed, and
+// codex exec / exec resume (0.174+) reject every approval request, so the tool
+// call fails. Both keys sit in config.toml so every turn, first or resumed,
+// reads them.
 func codexPreLaunch(baseURL, _, _ string) ([]string, func(), error) {
 	tempHome, err := os.MkdirTemp("", "bifrost-clis-codex-home-*")
 	if err != nil {
@@ -526,6 +535,8 @@ func codexPreLaunch(baseURL, _, _ string) ([]string, func(), error) {
 
 	cfg := fmt.Sprintf(`model_provider = "bifrost"
 project_doc_max_bytes = 0
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
 
 [model_providers.bifrost]
 name = "Bifrost"

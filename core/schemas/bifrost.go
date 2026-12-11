@@ -349,6 +349,7 @@ const (
 	BifrostContextKeyStructuredOutputToolName            BifrostContextKey = "bifrost-structured-output-tool-name"              // string (to store the name of the structured output tool (set by bifrost))
 	BifrostContextKeyStructuredOutputGrammarRetry        BifrostContextKey = "bifrost-structured-output-grammar-retry"          // string (StructuredOutputGrammarRejected set by a provider, StructuredOutputForceTool set by bifrost)
 	BifrostContextKeyThinkingDropBlockRetry              BifrostContextKey = "bifrost-thinking-drop-block-retry"                // bool (set by bifrost on the retry after a thinking prefix binding 400 - DO NOT SET THIS MANUALLY)
+	BifrostContextKeyThinkingDropBlockNoop               BifrostContextKey = "bifrost-thinking-drop-block-noop"                 // bool (set by provider request builders when the thinking config sent takes no block_binding, so a drop_block retry would resend it unchanged - DO NOT SET THIS MANUALLY)
 	BifrostContextKeyUserAgent                           BifrostContextKey = "bifrost-user-agent"                               // string (set by bifrost)
 	BifrostContextKeyClientIP                            BifrostContextKey = "bifrost-client-ip"                                // string (caller IP: leftmost X-Forwarded-For, else X-Real-IP, else the TCP peer; set by bifrost - DO NOT SET THIS MANUALLY)
 	BifrostContextKeyApp                                 BifrostContextKey = "app"                                              // string (canonical app key such as claude-code; set by plugins)
@@ -391,6 +392,7 @@ const (
 	BifrostContextKeyStoreRawRequestResponse             BifrostContextKey = "bifrost-store-raw-request-response"               // bool (per-request override — read by bifrost.go, never overwritten)
 	BifrostContextKeyCaptureRawRequest                   BifrostContextKey = "bifrost-capture-raw-request"                      // bool (set by bifrost - DO NOT SET THIS MANUALLY) — true when providers should capture raw request bytes
 	BifrostContextKeyCaptureRawResponse                  BifrostContextKey = "bifrost-capture-raw-response"                     // bool (set by bifrost - DO NOT SET THIS MANUALLY) — true when providers should capture raw response bytes
+	BifrostContextKeyCaptureRawErrorsOnly                BifrostContextKey = "bifrost-capture-raw-errors-only"                  // bool (set by bifrost - DO NOT SET THIS MANUALLY) — true when raw bytes are captured only on a failed provider attempt
 	BifrostContextKeyDropRawRequestFromClient            BifrostContextKey = "bifrost-drop-raw-request-from-client"             // bool (set by bifrost - DO NOT SET THIS MANUALLY) — true when raw request should be stripped from the client-facing response
 	BifrostContextKeyDropRawResponseFromClient           BifrostContextKey = "bifrost-drop-raw-response-from-client"            // bool (set by bifrost - DO NOT SET THIS MANUALLY) — true when raw response should be stripped from the client-facing response
 	BifrostContextKeyShouldStoreRawInLogs                BifrostContextKey = "bifrost-should-store-raw-in-logs"                 // bool (set by bifrost - DO NOT SET THIS MANUALLY) — true when raw request/response should be persisted in log records
@@ -922,6 +924,17 @@ type BifrostRequest struct {
 	ContainerFileContentRequest  *BifrostContainerFileContentRequest
 	ContainerFileDeleteRequest   *BifrostContainerFileDeleteRequest
 	PassthroughRequest           *BifrostPassthroughRequest
+}
+
+// SafeguardStage identifies a classifier child request regardless of its inference API.
+func (br *BifrostRequest) SafeguardStage() int {
+	if br.ChatRequest != nil {
+		return br.ChatRequest.SafeguardStage
+	}
+	if br.DecisionRequest != nil {
+		return br.DecisionRequest.SafeguardStage
+	}
+	return 0
 }
 
 // GetRequestFields returns the provider, model, and fallbacks from the request.

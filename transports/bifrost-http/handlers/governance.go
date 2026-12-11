@@ -431,11 +431,21 @@ type CreateVirtualKeyRequest struct {
 	AgentGrants []struct {
 		AgentName string `json:"agent_name" validate:"required"`
 	} `json:"agent_grants,omitempty"` // Empty means no agents allowed (deny-by-default)
-	// RelayGrants names the relays the key may call, one by one. Empty means no relay (deny-by-default).
+	// RelayConfigs names the relays the key may call. Empty means no relay (deny-by-default).
+	RelayConfigs []relayConfigBody `json:"relay_configs,omitempty"`
+	// Deprecated: use RelayConfigs. Each relay named is granted on every route; ignored when
+	// relay_configs is sent.
 	RelayGrants []relayGrantBody `json:"relay_grants,omitempty"`
 }
 
-// relayGrantBody is one relay a virtual key may call.
+// relayConfigBody is one relay a virtual key may call, and which of its routes, as allowed_models
+// names models: ["*"] for every route, route IDs for those routes, and none when omitted or empty.
+type relayConfigBody struct {
+	RelayName string            `json:"relay_name" validate:"required"`
+	Routes    schemas.WhiteList `json:"routes,omitempty"`
+}
+
+// relayGrantBody is one entry of the deprecated relay_grants: a relay granted on every route.
 type relayGrantBody struct {
 	RelayName string `json:"relay_name" validate:"required"`
 }
@@ -499,7 +509,10 @@ type UpdateVirtualKeyRequest struct {
 	AgentGrants []struct {
 		AgentName string `json:"agent_name" validate:"required"`
 	} `json:"agent_grants,omitempty"` // Omitted leaves grants unchanged; [] clears all grants
-	RelayGrants []relayGrantBody `json:"relay_grants,omitempty"` // Omitted leaves grants unchanged; [] clears them
+	RelayConfigs []relayConfigBody `json:"relay_configs,omitempty"` // Omitted leaves grants unchanged; [] clears them
+	// Deprecated: use RelayConfigs. Each relay named is granted on every route; ignored when
+	// relay_configs is sent.
+	RelayGrants []relayGrantBody `json:"relay_grants,omitempty"`
 }
 
 var errVirtualKeyDualAssociation = errors.New("VirtualKey cannot be attached to more than one of Team, Customer or Business Unit")
@@ -2238,18 +2251,26 @@ func virtualKeyMatchesMetadataFilters(vk *configstoreTables.TableVirtualKey, fil
 	return true
 }
 
-// relayGrantNames turns the request's grants into names, refusing a name given twice.
-func relayGrantNames(grants []relayGrantBody) ([]string, error) {
-	seen := make(map[string]bool, len(grants))
-	names := make([]string, 0, len(grants))
-	for _, g := range grants {
+// relayGrantRows turns the request's relay_configs into grant rows, or, when only the deprecated
+// relay_grants is sent, grants each relay it names on every route. It refuses a relay given twice;
+// the store checks the relays and routes exist.
+func relayGrantRows(configs []relayConfigBody, grants []relayGrantBody) ([]configstoreTables.TableVirtualKeyRelayGrant, error) {
+	if configs == nil {
+		configs = make([]relayConfigBody, 0, len(grants))
+		for _, g := range grants {
+			configs = append(configs, relayConfigBody{RelayName: g.RelayName, Routes: schemas.WhiteList{"*"}})
+		}
+	}
+	seen := make(map[string]bool, len(configs))
+	rows := make([]configstoreTables.TableVirtualKeyRelayGrant, 0, len(configs))
+	for _, g := range configs {
 		if seen[g.RelayName] {
 			return nil, &badRequestError{err: fmt.Errorf("duplicate relay_name: %s", g.RelayName)}
 		}
 		seen[g.RelayName] = true
-		names = append(names, g.RelayName)
+		rows = append(rows, configstoreTables.TableVirtualKeyRelayGrant{RelayName: g.RelayName, Routes: g.Routes})
 	}
-	return names, nil
+	return rows, nil
 }
 
 func classifyRelayGrantError(err error) error {
@@ -2530,12 +2551,12 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 				return classifyAgentGrantReplacementError(err)
 			}
 		}
-		if req.RelayGrants != nil {
-			names, err := relayGrantNames(req.RelayGrants)
+		if req.RelayConfigs != nil || req.RelayGrants != nil {
+			grants, err := relayGrantRows(req.RelayConfigs, req.RelayGrants)
 			if err != nil {
 				return err
 			}
-			if err := h.configStore.ReplaceVirtualKeyRelayGrants(ctx, vk.ID, names, tx); err != nil {
+			if err := h.configStore.ReplaceVirtualKeyRelayGrants(ctx, vk.ID, grants, tx); err != nil {
 				return classifyRelayGrantError(err)
 			}
 		}
@@ -3209,12 +3230,12 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 				return classifyAgentGrantReplacementError(err)
 			}
 		}
-		if req.RelayGrants != nil {
-			names, err := relayGrantNames(req.RelayGrants)
+		if req.RelayConfigs != nil || req.RelayGrants != nil {
+			grants, err := relayGrantRows(req.RelayConfigs, req.RelayGrants)
 			if err != nil {
 				return err
 			}
-			if err := h.configStore.ReplaceVirtualKeyRelayGrants(ctx, vk.ID, names, tx); err != nil {
+			if err := h.configStore.ReplaceVirtualKeyRelayGrants(ctx, vk.ID, grants, tx); err != nil {
 				return classifyRelayGrantError(err)
 			}
 		}
@@ -3259,6 +3280,8 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 	}
 	// Reverse-map governance from VK-scoped model configs for display.
 	h.hydrateVKGovernance(ctx, preloadedVk)
+	// Recorded once the update is committed, so a failed reload below still leaves its audit record.
+	lib.RecordAuditChange(ctx, "virtual_key.updated", "virtual_key", vk.ID, vk.Name, before, auditVirtualKey(preloadedVk))
 
 	if _, err := h.governanceManager.ReloadVirtualKey(ctx, vk.ID); err != nil {
 		// Should never happen but just in case
@@ -3334,7 +3357,6 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	lib.RecordAuditChange(ctx, "virtual_key.updated", "virtual_key", vk.ID, vk.Name, before, auditVirtualKey(preloadedVk))
 	SendJSON(ctx, map[string]interface{}{
 		"message":     "Virtual key updated successfully",
 		"virtual_key": preloadedVk,

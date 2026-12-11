@@ -2567,6 +2567,36 @@ func TestMigrationAddMCPClientServerTypeOnSlugColumn(t *testing.T) {
 	require.NoError(t, migrationAddMCPClientServerTypeOnSlugColumn(ctx, db, testMigrationLogger))
 }
 
+// TestMigrationAddMCPClientDescriptionColumn adds the column with the empty default, so every existing
+// client has no description, and re-runs cleanly.
+func TestMigrationAddMCPClientDescriptionColumn(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+	mg := db.Migrator()
+
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	require.NoError(t, db.AutoMigrate(&tables.TableMCPClient{}))
+	require.NoError(t, mg.DropColumn(&tables.TableMCPClient{}, "description"))
+	now := time.Now()
+	require.NoError(t, db.Exec(
+		`INSERT INTO config_mcp_clients (client_id, name, endpoint_slug, connection_type, auth_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		"existing", "existing", "existing", "http", "headers", now, now).Error)
+
+	require.NoError(t, migrationAddMCPClientDescriptionColumn(ctx, db, testMigrationLogger))
+
+	require.True(t, mg.HasColumn(&tables.TableMCPClient{}, "description"))
+	var row tables.TableMCPClient
+	require.NoError(t, db.Where("client_id = ?", "existing").First(&row).Error)
+	assert.Empty(t, row.Description, "existing rows must have no description")
+
+	// Idempotent: a re-run on an already-migrated schema is a no-op.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_mcp_client_description_column").Error)
+	require.NoError(t, migrationAddMCPClientDescriptionColumn(ctx, db, testMigrationLogger))
+}
+
 // TestMigrationAddMCPClientPendingVerificationColumnBoundsLockWait pins that on postgres the
 // pending_verification column's ALTER on config_mcp_clients gives up on a held lock instead of
 // queueing every later query on the table behind it.
@@ -5162,6 +5192,23 @@ func TestMigrationAddIgnoreProviderCostColumn_NonRollbackable(t *testing.T) {
 		"a refused rollback must leave the column in place")
 }
 
+// add_raw_request_response_mode_column adds the column and leaves existing rows on the default.
+func TestMigrationAddRawRequestResponseModeColumn(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, db.AutoMigrate(&tables.TableProvider{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableProvider{}, "raw_request_response_mode"))
+	require.NoError(t, db.Exec("INSERT INTO config_providers (name, created_at, updated_at) VALUES (?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)", "openai").Error)
+
+	require.NoError(t, migrationAddRawRequestResponseModeColumn(ctx, db, testMigrationLogger))
+	require.True(t, db.Migrator().HasColumn(&tables.TableProvider{}, "raw_request_response_mode"))
+
+	var provider tables.TableProvider
+	require.NoError(t, db.Where("name = ?", "openai").First(&provider).Error)
+	assert.Empty(t, provider.RawRequestResponseMode, "existing providers stay on the default (all)")
+}
+
 // Directly owned virtual key limits move onto the key's model config tiers.
 func TestMigrationMoveConfigJSONVKLimitsToModelConfigs(t *testing.T) {
 	db := setupTestDB(t)
@@ -6168,6 +6215,34 @@ func TestMigrationAddModelRoutersTable(t *testing.T) {
 	require.NoError(t, migrationAddModelRoutersTable(context.Background(), db, testMigrationLogger), "it runs once")
 	require.True(t, db.Migrator().HasTable(&tables.TableModelRouter{}))
 }
+
+// TestMigrationWidenProviderJobIDColumns pins that a job id of any length fits the row key and
+// batch_id once they are TEXT, on postgres, the only store that enforced varchar lengths.
+func TestMigrationWidenProviderJobIDColumns(t *testing.T) {
+	db, err := gorm.Open(postgres.Open(postgresDSN), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Skip("postgres not available")
+	}
+	if sqlDB, err := db.DB(); err != nil || sqlDB.Ping() != nil {
+		t.Skip("postgres not available")
+	}
+	require.NoError(t, db.Exec("CREATE SCHEMA IF NOT EXISTS "+pgTestSchema).Error)
+	db.Exec("DROP TABLE IF EXISTS batch_jobs CASCADE")
+	t.Cleanup(func() { db.Exec("DROP TABLE IF EXISTS batch_jobs CASCADE") })
+	require.NoError(t, db.Exec(`CREATE TABLE batch_jobs (id VARCHAR(512) PRIMARY KEY, provider VARCHAR(255) NOT NULL, kind VARCHAR(50) NOT NULL DEFAULT 'batch', batch_id VARCHAR(255) NOT NULL)`).Error)
+	require.NoError(t, db.Exec(`CREATE UNIQUE INDEX idx_batch_jobs_identity_v2 ON batch_jobs (provider, kind, batch_id)`).Error)
+	db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`)
+	db.Exec(`DELETE FROM migrations WHERE id = 'widen_batch_jobs_id_and_batch_id'`)
+
+	long := strings.Repeat("j", 1500)
+	insert := `INSERT INTO batch_jobs (id, provider, kind, batch_id) VALUES (?, 'r', 'relay', ?)`
+	require.Error(t, db.Exec(insert, "relay-job:r:"+long, long).Error, "the varchar columns refuse it before the migration")
+	require.NoError(t, migrationWidenProviderJobIDColumns(context.Background(), db, testMigrationLogger))
+	require.NoError(t, db.Exec(insert, "relay-job:r:"+long, long).Error)
+	require.Error(t, db.Exec(insert, "relay-job:r:other", long).Error, "batch_id stays unique per provider and kind")
+	require.NoError(t, migrationWidenProviderJobIDColumns(context.Background(), db, testMigrationLogger), "running it again is a no-op")
+}
+
 func TestMigrationWidenProviderJobColumns(t *testing.T) {
 	db, err := gorm.Open(postgres.Open(postgresDSN), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {

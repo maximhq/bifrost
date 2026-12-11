@@ -376,6 +376,9 @@ func (response *GenerateContentResponse) ToResponsesBifrostResponsesResponse() *
 		if len(outputMessages) > 0 {
 			bifrostResp.Output = outputMessages
 		}
+		if bifrostResp.StopReason != nil {
+			*bifrostResp.StopReason = geminiToolTurnStopReason(candidate.FinishReason, bifrostResp.Output)
+		}
 		if bifrostResp.Status != nil && *bifrostResp.Status == schemas.ResponsesResponseStatusIncomplete {
 			schemas.MarkTruncatedOutputItem(bifrostResp.Output)
 		}
@@ -633,7 +636,7 @@ func ToGeminiResponsesResponse(bifrostResp *schemas.BifrostResponsesResponse) *G
 							}
 						}
 					}
-					functionCall.ID = callID
+					functionCall.ID = providerUtils.StripThoughtSignature(callID)
 				}
 
 				part := &Part{
@@ -699,7 +702,7 @@ func ToGeminiResponsesResponse(bifrostResp *schemas.BifrostResponsesResponse) *G
 					Response: json.RawMessage(responseBytes),
 				}
 				if msg.ResponsesToolMessage.CallID != nil {
-					functionResponse.ID = *msg.ResponsesToolMessage.CallID
+					functionResponse.ID = providerUtils.StripThoughtSignature(*msg.ResponsesToolMessage.CallID) // pairs with the stripped call id
 				}
 
 				currentParts = append(currentParts, &Part{
@@ -1080,6 +1083,10 @@ type BifrostToGeminiStreamState struct {
 	// Tool call tracking (for FunctionCallArgumentsDone events that don't include Item)
 	ToolCallNames map[int]string // Maps output_index to tool name
 	ToolCallIDs   map[int]string // Maps output_index to tool call ID
+
+	StreamFunctionCallArguments bool                // the client asked for partialArgs (streamFunctionCallArguments)
+	streamedCalls               []*geminiEgressCall // calls not yet ended, in output order
+	heldParts                   []*Part             // other parts that arrived while a call was on the wire
 }
 
 // NewBifrostToGeminiStreamState creates a new state for Bifrost→Gemini streaming
@@ -1165,6 +1172,11 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 	}
 
 	candidate := streamResp.Candidates[0]
+	// A part of another item waits while a call is on the wire, so the call's parts stay together
+	// as Vertex sends them; it goes out after the call's end part, or when the stream ends.
+	terminal := bifrostResp.Type == schemas.ResponsesStreamResponseTypeCompleted ||
+		bifrostResp.Type == schemas.ResponsesStreamResponseTypeIncomplete || bifrostResp.Type == schemas.ResponsesStreamResponseTypeFailed
+	hold := len(state.streamedCalls) > 0 && !terminal && state.streamedCallAt(bifrostResp.OutputIndex) == nil
 
 	switch bifrostResp.Type {
 	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
@@ -1191,12 +1203,26 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		}
 
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
-		// For streaming, we'll accumulate these, but Gemini typically sends complete calls
-		// We'll return nil here and let the done event handle it
-		return nil
+		// A client that asked for partialArgs gets the arguments as they arrive. Otherwise
+		// Gemini sends complete calls, so the done event emits the whole call.
+		call := state.streamedCallAt(bifrostResp.OutputIndex)
+		if call == nil || bifrostResp.Delta == nil {
+			return nil
+		}
+		candidate.Content.Parts = append(candidate.Content.Parts, state.streamedArgsDelta(call, *bifrostResp.Delta)...)
 
 	// Function call completed
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone:
+		if call := state.streamedCallAt(bifrostResp.OutputIndex); call != nil {
+			args := ""
+			if bifrostResp.Arguments != nil {
+				args = *bifrostResp.Arguments
+			} else if bifrostResp.Item != nil && bifrostResp.Item.ResponsesToolMessage != nil && bifrostResp.Item.ResponsesToolMessage.Arguments != nil {
+				args = *bifrostResp.Item.ResponsesToolMessage.Arguments
+			}
+			candidate.Content.Parts = append(candidate.Content.Parts, state.streamedArgsEnd(call, args, true)...)
+			break
+		}
 		// Handle arguments from either Item.ResponsesToolMessage or directly from Arguments field
 		var argsStr *string
 		var name *string
@@ -1258,7 +1284,7 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 						thoughtSig = parts[1]
 					}
 				}
-				functionCall.ID = *callID
+				functionCall.ID = providerUtils.StripThoughtSignature(*callID) // signature goes out in thoughtSignature
 			}
 			functionCallPart := &Part{
 				FunctionCall: functionCall,
@@ -1304,12 +1330,32 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 			if bifrostResp.Item.ResponsesToolMessage.CallID != nil {
 				state.ToolCallIDs[outputIndex] = *bifrostResp.Item.ResponsesToolMessage.CallID
 			}
+			if state.StreamFunctionCallArguments {
+				var name, callID string
+				if bifrostResp.Item.ResponsesToolMessage.Name != nil {
+					name = *bifrostResp.Item.ResponsesToolMessage.Name
+				}
+				if bifrostResp.Item.ResponsesToolMessage.CallID != nil {
+					callID = *bifrostResp.Item.ResponsesToolMessage.CallID
+				}
+				candidate.Content.Parts = append(candidate.Content.Parts, state.streamedCallAdded(bifrostResp.OutputIndex, name, callID)...)
+			}
 		}
 		// Fall through to the emptiness check below rather than returning unconditionally:
 		// this case builds reasoning/native parts above, and returning nil here discarded
 		// them, so thoughtSignatures never reached a /genai SSE client at all.
 
 	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if call := state.streamedCallAt(bifrostResp.OutputIndex); call != nil && bifrostResp.Item != nil && bifrostResp.Item.ResponsesToolMessage != nil {
+			// A call that closes without arguments.done was cut off, unless the item says otherwise.
+			complete := bifrostResp.Item.Status == nil || *bifrostResp.Item.Status != "incomplete"
+			args := ""
+			if bifrostResp.Item.ResponsesToolMessage.Arguments != nil {
+				args = *bifrostResp.Item.ResponsesToolMessage.Arguments
+			}
+			candidate.Content.Parts = append(candidate.Content.Parts, state.streamedArgsEnd(call, args, complete)...)
+			break
+		}
 		if bifrostResp.Item == nil || bifrostResp.Item.Type == nil ||
 			*bifrostResp.Item.Type != schemas.ResponsesMessageTypeCodeInterpreterCall || bifrostResp.Item.ResponsesToolMessage == nil {
 			return nil
@@ -1407,6 +1453,20 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		return nil
 	}
 
+	if hold && len(candidate.Content.Parts) > 0 {
+		state.heldParts = append(state.heldParts, candidate.Content.Parts...)
+		candidate.Content.Parts = nil
+	} else if terminal && (len(state.streamedCalls) > 0 || len(state.heldParts) > 0) {
+		// A call still open when the stream ends was cut off: it goes out without an end part,
+		// and the calls and parts queued behind it follow.
+		for _, call := range state.streamedCalls {
+			call.finished = true
+		}
+		parts := append(state.drainStreamedCalls(), state.heldParts...)
+		candidate.Content.Parts = append(parts, candidate.Content.Parts...)
+		state.heldParts = nil
+	}
+
 	// If we didn't add any parts and there's no metadata, return nil
 	if len(candidate.Content.Parts) == 0 && streamResp.UsageMetadata == nil &&
 		streamResp.PromptFeedback == nil && candidate.FinishReason == "" {
@@ -1433,6 +1493,7 @@ type GeminiResponsesStreamState struct {
 	ToolCallIDs         map[int]string // Maps output_index to tool call ID
 	ToolCallNames       map[int]string // Maps output_index to tool name
 	ToolArgumentBuffers map[int]string // Accumulates tool arguments as JSON
+	streamedCall        geminiStreamedCall
 
 	// ClientToolSearchName is the function a client tool_search went upstream as; the model's
 	// call to it streams as a client tool_search_call.
@@ -1544,6 +1605,7 @@ func ReleaseGeminiResponsesStreamState(state *GeminiResponsesStreamState) {
 
 func (state *GeminiResponsesStreamState) flush() {
 	state.ClientToolSearchName = ""
+	state.streamedCall.reset()
 	// Clear maps
 	if state.ItemIDs == nil {
 		state.ItemIDs = make(map[int]string)
@@ -1611,6 +1673,91 @@ func (state *GeminiResponsesStreamState) nextOutputIndex() int {
 	index := state.CurrentOutputIndex
 	state.CurrentOutputIndex++
 	return index
+}
+
+// uniqueFallbackCallID names an ID-less call after its function, suffixed _2, _3, ... while taken
+// reports the id in use, so same-name calls stay distinct once /genai strips their signatures.
+func uniqueFallbackCallID(name string, taken func(string) bool) string {
+	id := noSignatureSeparator(name)
+	for n := 2; taken(id); n++ {
+		id = noSignatureSeparator(name + "_" + strconv.Itoa(n))
+	}
+	return id
+}
+
+// noSignatureSeparator rewrites "_ts_" in an id, and a trailing "_ts" that a joined signature would
+// complete, so egress cuts the id only at the real separator.
+func noSignatureSeparator(id string) string {
+	if !hasSignatureSeparator(id) {
+		return id
+	}
+	return strings.TrimSuffix(strings.ReplaceAll(id+"_", thoughtSignatureSeparator, "_ts-"), "_")
+}
+
+// hasSignatureSeparator reports whether id, alone or with a signature joined on, holds "_ts_" before the join.
+func hasSignatureSeparator(id string) bool {
+	return strings.Contains(id+"_", thoughtSignatureSeparator)
+}
+
+// upstreamCallID returns a Gemini call's base ID: its own ID when that cannot be mistaken for a joined
+// signature, else a rewritten one that taken does not report; an ID-less call is named after its function.
+func upstreamCallID(id, name string, taken func(string) bool) string {
+	if id == "" {
+		return uniqueFallbackCallID(name, taken)
+	}
+	if !hasSignatureSeparator(id) {
+		return id
+	}
+	return uniqueFallbackCallID(id, taken)
+}
+
+// candidateCallIDs returns the explicit call IDs in a candidate, which a rewritten or fallback ID must skip.
+func candidateCallIDs(candidate *Candidate) map[string]struct{} {
+	ids := make(map[string]struct{})
+	for _, p := range candidate.Content.Parts {
+		if p != nil && p.FunctionCall != nil && p.FunctionCall.ID != "" {
+			ids[p.FunctionCall.ID] = struct{}{}
+		}
+	}
+	return ids
+}
+
+// joinThoughtSignature appends signature to a base ID from upstreamCallID or the pairer.
+func joinThoughtSignature(base string, signature []byte) string {
+	if len(signature) == 0 {
+		return base
+	}
+	return base + thoughtSignatureSeparator + base64.RawURLEncoding.EncodeToString(signature)
+}
+
+// signatureFromJoinedID decodes the signature of a "<safe base>_ts_<signature>" ID, or returns nil.
+func signatureFromJoinedID(id string) []byte {
+	base, encoded, ok := strings.Cut(id, thoughtSignatureSeparator)
+	if !ok || encoded == "" || hasSignatureSeparator(base) {
+		return nil
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil
+	}
+	return signature
+}
+
+// isJoinedThoughtSignatureID reports whether id is "<safe base>_ts_<signature>" for this exact signature.
+func isJoinedThoughtSignatureID(id string, signature []byte) bool {
+	base, encoded, ok := strings.Cut(id, thoughtSignatureSeparator)
+	return ok && len(signature) > 0 && !hasSignatureSeparator(base) &&
+		encoded == base64.RawURLEncoding.EncodeToString(signature)
+}
+
+// callIDTaken reports whether a call earlier in this stream already uses base id id.
+func (state *GeminiResponsesStreamState) callIDTaken(id string) bool {
+	for _, used := range state.ToolCallIDs {
+		if used == id {
+			return true
+		}
+	}
+	return false
 }
 
 // generateItemID creates an output item id from the response's message id, the item kind and
@@ -1743,6 +1890,10 @@ func (response *GenerateContentResponse) toBifrostResponsesStream(sequenceNumber
 // processGeminiPart processes a single Gemini part and returns appropriate lifecycle events
 func processGeminiPart(part *Part, state *GeminiResponsesStreamState, sequenceNumber int) []*schemas.BifrostResponsesStreamResponse {
 	var responses []*schemas.BifrostResponsesStreamResponse
+	if state.streamedCall.open && geminiPartEndsStreamedCall(part) {
+		responses = closeGeminiStreamedCall(state, true, sequenceNumber)
+		sequenceNumber += len(responses)
+	}
 
 	switch {
 	case part.Thought && part.Text != "":
@@ -1751,6 +1902,10 @@ func processGeminiPart(part *Part, state *GeminiResponsesStreamState, sequenceNu
 	case part.Text != "" && !part.Thought:
 		// Regular text content
 		responses = append(responses, processGeminiTextPart(part, state, sequenceNumber)...)
+
+	case part.FunctionCall != nil && (state.streamedCall.open || isGeminiStreamedCallStart(part.FunctionCall)):
+		// Function call whose arguments Vertex streams
+		responses = append(responses, processGeminiStreamedFunctionCallPart(part, state, sequenceNumber)...)
 
 	case part.FunctionCall != nil:
 		// Function call
@@ -2113,10 +2268,7 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 	// Start new function call item
 	outputIndex := state.nextOutputIndex()
 
-	toolUseID := part.FunctionCall.ID
-	if toolUseID == "" {
-		toolUseID = part.FunctionCall.Name // Fallback to name as ID
-	}
+	toolUseID := upstreamCallID(part.FunctionCall.ID, part.FunctionCall.Name, state.callIDTaken)
 
 	// The item id stays short; the thought signature rides only on call_id.
 	itemID := "fc_" + schemas.GetRandomString(50)
@@ -2131,11 +2283,7 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 	}
 	state.ToolArgumentBuffers[outputIndex] = argsJSON
 
-	// Attach thought signature to ID if present
-	if len(part.ThoughtSignature) > 0 && !strings.Contains(toolUseID, thoughtSignatureSeparator) {
-		encoded := base64.RawURLEncoding.EncodeToString(part.ThoughtSignature)
-		toolUseID = fmt.Sprintf("%s%s%s", toolUseID, thoughtSignatureSeparator, encoded)
-	}
+	toolUseID = joinThoughtSignature(toolUseID, part.ThoughtSignature)
 
 	// Emit output_item.added for function call
 	status := "in_progress"
@@ -2679,6 +2827,10 @@ func closeGeminiOpenItems(state *GeminiResponsesStreamState, groundingMetadata *
 		responses = append(responses, closeResponses...)
 	}
 
+	// Close a call whose arguments were still streaming: complete on a clean finish,
+	// incomplete when the turn was cut off.
+	responses = append(responses, closeGeminiStreamedCall(state, finishReason == FinishReasonStop, sequenceNumber+len(responses))...)
+
 	// Close any open tool calls
 	for outputIndex := range state.ToolArgumentBuffers {
 		itemID := state.ItemIDs[outputIndex]
@@ -2850,7 +3002,7 @@ func closeGeminiOpenItems(state *GeminiResponsesStreamState, groundingMetadata *
 		completedResp.Status = new(schemas.ResponsesResponseStatusFailed)
 		completedResp.Error = state.PromptBlockError
 	} else if finishReason != "" {
-		stopReason := ConvertGeminiFinishReasonToBifrost(finishReason)
+		stopReason := geminiToolTurnStopReason(finishReason, completedResp.Output)
 		completedResp.StopReason = &stopReason
 
 		// For error finish reasons, set status to failed
@@ -3068,27 +3220,70 @@ func stripFunctionResponseMediaRefs(response json.RawMessage) string {
 // Gemini pairs by name and order; Claude and OpenAI pair only by ID.
 type geminiCallIDPairer struct {
 	contents []Content
-	track    bool                // some call or response omits its ID; otherwise nothing is queued
+	track    bool                // some call or response omits its ID: ID-less responses pair by name
+	remap    bool                // some call's internal ID may differ from its client ID: responses resolve through byID
+	rename   bool                // some client ID repeats or holds "_ts_": IDs given out are tracked to stay unique
 	minted   int                 // counter behind bf_call_N
-	reserved map[string]struct{} // client-supplied IDs a minted ID must skip; built on first mint
+	supplied map[string]struct{} // client call IDs and the bases of joined ones; built on first need
+	used     map[string]struct{} // IDs and bases already given to a call
 	answered map[string]struct{} // IDs some response names explicitly; those calls never join pending
 	pending  map[string][]string // unanswered call IDs per function name, oldest first
 	last     map[string]string   // most recent call ID per function name, fallback once pending is empty
+	calls    []geminiPairedCall  // remap only: every call in order
+	byID     map[string][]int    // remap only: client and internal ID -> calls, oldest first
+	byAlias  map[string][]int    // remap only: joined or bare form of another call's ID -> calls; byID wins
+}
+
+type geminiPairedCall struct {
+	id       string // internal ID
+	answered bool
 }
 
 func newGeminiCallIDPairer(contents []Content) geminiCallIDPairer {
-	p := geminiCallIDPairer{contents: contents, track: geminiContentsMissCallIDs(contents)}
-	if p.track {
+	p := geminiCallIDPairer{contents: contents}
+	var signed bool
+	p.track, signed, p.rename = scanGeminiCallIDs(contents)
+	p.remap = signed || p.rename
+	if p.track || p.rename {
 		p.answered = collectGeminiResponseIDs(contents)
 	}
 	return p
 }
 
-// callID returns the call's own ID, or mints bf_call_N (no tool name, so never a _ts_ separator).
-func (p *geminiCallIDPairer) callID(fc *FunctionCall) string {
+// callID returns the call's internal ID: its client ID, or a minted bf_call_N, made unique and safe to
+// split, with the part's signature joined on as "<id>_ts_<sig>" for non-Gemini egress.
+func (p *geminiCallIDPairer) callID(fc *FunctionCall, signature []byte) string {
+	if len(signature) == 0 {
+		signature = signatureFromJoinedID(fc.ID) // a pre-strip /genai ID replayed without thoughtSignature
+	}
 	id := fc.ID
-	if id == "" {
-		id = p.mint()
+	var aliases [2]string // other IDs a response may use for this call
+	if id == "" || p.remap {
+		base := id
+		if isJoinedThoughtSignatureID(id, signature) {
+			base = providerUtils.StripThoughtSignature(id)
+			aliases[0] = base // a client echoing a pre-strip /genai ID in its bare form
+		}
+		if _, reused := p.used[base]; base == "" {
+			base = p.mint()
+		} else if reused || hasSignatureSeparator(base) {
+			base = uniqueFallbackCallID(base, p.isTaken)
+		}
+		id = joinThoughtSignature(base, signature)
+		if p.rename && id != fc.ID && len(signature) > 0 && p.isCallID(id) {
+			base = p.mint() // another call supplied this exact joined ID
+			id = joinThoughtSignature(base, signature)
+		}
+		if fc.ID != "" && aliases[0] == "" && len(signature) > 0 && base != fc.ID {
+			aliases[1] = joinThoughtSignature(fc.ID, signature) // the client's own ID with the signature joined
+		}
+	}
+	if p.rename {
+		p.take(providerUtils.StripThoughtSignature(id))
+		p.take(id)
+	}
+	if p.remap {
+		p.index(id, fc.ID, aliases)
 	}
 	if !p.track {
 		return id
@@ -3097,7 +3292,7 @@ func (p *geminiCallIDPairer) callID(fc *FunctionCall) string {
 		p.last = make(map[string]string)
 	}
 	p.last[fc.Name] = id
-	if _, ok := p.answered[id]; !ok {
+	if !p.namedByResponse(id, fc.ID, aliases[0], aliases[1]) {
 		if p.pending == nil {
 			p.pending = make(map[string][]string)
 		}
@@ -3106,39 +3301,127 @@ func (p *geminiCallIDPairer) callID(fc *FunctionCall) string {
 	return id
 }
 
-// responseID returns the response's own ID, else the oldest unanswered call of the same name, else
-// that name's last call. A willContinue response leaves its call pending for the responses that follow.
+// responseID returns the call a response answers: by its ID through byID, else the response's own ID,
+// else the oldest unanswered call of the same name, else that name's last call. A willContinue
+// response leaves its call open for the responses that follow.
 func (p *geminiCallIDPairer) responseID(fr *FunctionResponse) string {
-	if !p.track || fr.ID != "" {
+	final := fr.WillContinue == nil || !*fr.WillContinue
+	if fr.ID != "" {
+		exact, alias := p.byID[fr.ID], p.byAlias[fr.ID]
+		for _, matches := range [2][]int{exact, alias} {
+			for _, i := range matches {
+				if !p.calls[i].answered {
+					p.calls[i].answered = final
+					return p.calls[i].id
+				}
+			}
+		}
+		for _, matches := range [2][]int{exact, alias} {
+			if len(matches) > 0 {
+				return p.calls[matches[len(matches)-1]].id // every call it names is answered: repeat the latest
+			}
+		}
+		return fr.ID
+	}
+	if !p.track {
 		return fr.ID
 	}
 	queue := p.pending[fr.Name]
 	if len(queue) == 0 {
 		if id, ok := p.last[fr.Name]; ok {
+			p.markAnswered(id, final)
 			return id
 		}
 		return fr.Name // no call of this name at all (malformed history)
 	}
-	if fr.WillContinue == nil || !*fr.WillContinue {
+	if final {
 		p.pending[fr.Name] = queue[1:]
 	}
+	p.markAnswered(queue[0], final)
 	return queue[0]
 }
 
-func (p *geminiCallIDPairer) mint() string {
-	if p.reserved == nil {
-		p.reserved = collectGeminiSuppliedCallIDs(p.contents)
+// markAnswered closes the call given id once its final response pairs by name, so a later response
+// naming the same client ID resolves to the next call.
+func (p *geminiCallIDPairer) markAnswered(id string, final bool) {
+	if !final {
+		return
 	}
+	for _, i := range p.byID[id] {
+		if p.calls[i].id == id && !p.calls[i].answered {
+			p.calls[i].answered = true
+			return
+		}
+	}
+}
+
+func (p *geminiCallIDPairer) index(id, clientID string, aliases [2]string) {
+	if p.byID == nil {
+		p.byID = make(map[string][]int)
+	}
+	n := len(p.calls)
+	p.calls = append(p.calls, geminiPairedCall{id: id})
+	p.byID[id] = append(p.byID[id], n)
+	if clientID != "" && clientID != id {
+		p.byID[clientID] = append(p.byID[clientID], n)
+	}
+	for _, alias := range aliases {
+		if alias != "" && alias != id && alias != clientID {
+			if p.byAlias == nil {
+				p.byAlias = make(map[string][]int)
+			}
+			p.byAlias[alias] = append(p.byAlias[alias], n)
+		}
+	}
+}
+
+func (p *geminiCallIDPairer) namedByResponse(ids ...string) bool {
+	for _, id := range ids {
+		if _, ok := p.answered[id]; ok && id != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// isCallID reports whether a client call supplied id (or its base), or an earlier call was given it.
+func (p *geminiCallIDPairer) isCallID(id string) bool {
+	if p.supplied == nil {
+		p.supplied = collectGeminiSuppliedCallIDs(p.contents)
+	}
+	_, supplied := p.supplied[id]
+	_, used := p.used[id]
+	return supplied || used
+}
+
+// isTaken reports whether a new ID would collide with any call ID or any response ID.
+func (p *geminiCallIDPairer) isTaken(id string) bool {
+	_, named := p.answered[id]
+	return named || p.isCallID(id)
+}
+
+func (p *geminiCallIDPairer) take(id string) {
+	if p.used == nil {
+		p.used = make(map[string]struct{})
+	}
+	p.used[id] = struct{}{}
+}
+
+func (p *geminiCallIDPairer) mint() string {
 	for {
 		p.minted++
 		id := "bf_call_" + strconv.Itoa(p.minted)
-		if _, taken := p.reserved[id]; !taken {
+		if !p.isTaken(id) {
+			if p.rename {
+				p.take(id) // only renamed IDs can reuse a minted one; the counter covers the rest
+			}
 			return id
 		}
 	}
 }
 
-// collectGeminiSuppliedCallIDs returns every non-empty functionCall/functionResponse ID in contents.
+// collectGeminiSuppliedCallIDs returns every non-empty functionCall ID in contents, and the base of
+// each joined one, since a minted base plus a signature could rebuild it.
 func collectGeminiSuppliedCallIDs(contents []Content) map[string]struct{} {
 	ids := make(map[string]struct{})
 	for _, content := range contents {
@@ -3148,9 +3431,9 @@ func collectGeminiSuppliedCallIDs(contents []Content) map[string]struct{} {
 			}
 			if part.FunctionCall != nil && part.FunctionCall.ID != "" {
 				ids[part.FunctionCall.ID] = struct{}{}
-			}
-			if part.FunctionResponse != nil && part.FunctionResponse.ID != "" {
-				ids[part.FunctionResponse.ID] = struct{}{}
+				if base, _, joined := strings.Cut(part.FunctionCall.ID, thoughtSignatureSeparator); joined {
+					ids[base] = struct{}{}
+				}
 			}
 		}
 	}
@@ -3173,25 +3456,62 @@ func collectGeminiResponseIDs(contents []Content) map[string]struct{} {
 	return ids
 }
 
-// geminiContentsMissCallIDs reports whether any functionCall or functionResponse omits its ID.
-func geminiContentsMissCallIDs(contents []Content) bool {
+// scanGeminiCallIDs reports whether any call or response omits its ID (missing), whether any call is
+// signed, and whether any call ID holds "_ts_" or repeats an earlier one, so IDs must be rewritten (rename).
+func scanGeminiCallIDs(contents []Content) (missing, signed, rename bool) {
+	var small [32]string
+	seen := small[:0]
+	var seenSet map[string]struct{}
 	for _, content := range contents {
 		for _, part := range content.Parts {
 			if part == nil {
 				continue
 			}
-			if (part.FunctionCall != nil && part.FunctionCall.ID == "") ||
-				(part.FunctionResponse != nil && part.FunctionResponse.ID == "") {
-				return true
+			if part.FunctionResponse != nil && part.FunctionResponse.ID == "" {
+				missing = true
+			}
+			if part.FunctionCall == nil {
+				continue
+			}
+			signed = signed || len(part.ThoughtSignature) > 0
+			id := part.FunctionCall.ID
+			if id == "" {
+				missing = true
+				continue
+			}
+			if rename {
+				continue
+			}
+			if hasSignatureSeparator(id) {
+				rename = true
+				continue
+			}
+			switch {
+			case seenSet != nil:
+				if _, dup := seenSet[id]; dup {
+					rename = true
+				}
+				seenSet[id] = struct{}{}
+			case slices.Contains(seen, id):
+				rename = true
+			case len(seen) == cap(seen):
+				seenSet = make(map[string]struct{}, 2*len(seen))
+				for _, s := range seen {
+					seenSet[s] = struct{}{}
+				}
+				seenSet[id] = struct{}{}
+			default:
+				seen = append(seen, id)
 			}
 		}
 	}
-	return false
+	return missing, signed, rename
 }
 
 func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.ResponsesMessage {
 	var messages []schemas.ResponsesMessage
 
+	contents = mergeGeminiStreamedCalls(contents)
 	pairer := newGeminiCallIDPairer(contents)
 
 	for _, content := range contents {
@@ -3220,7 +3540,7 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 					argsJSON = string(part.FunctionCall.Args)
 				}
 
-				callID := pairer.callID(part.FunctionCall)
+				callID := pairer.callID(part.FunctionCall, part.ThoughtSignature)
 
 				msg := schemas.ResponsesMessage{
 					Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
@@ -3281,6 +3601,7 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 							block = convertGeminiFileDataToContentBlock(p.FileData)
 						}
 						applyGeminiPartMediaResolution(block, p.MediaResolution)
+						applyGeminiPartVideoMetadata(block, p.VideoMetadata)
 						if block != nil {
 							blocks = append(blocks, *block)
 						}
@@ -3352,6 +3673,7 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 				// Handle inline data (images, audio, files)
 				block := convertGeminiInlineDataToContentBlock(part.InlineData)
 				applyGeminiPartMediaResolution(block, part.MediaResolution)
+				applyGeminiPartVideoMetadata(block, part.VideoMetadata)
 				if block != nil {
 					msg := schemas.ResponsesMessage{
 						Role: role,
@@ -3367,6 +3689,7 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 				// Handle file data (URI-based)
 				block := convertGeminiFileDataToContentBlock(part.FileData)
 				applyGeminiPartMediaResolution(block, part.MediaResolution)
+				applyGeminiPartVideoMetadata(block, part.VideoMetadata)
 				if block != nil {
 					msg := schemas.ResponsesMessage{
 						Role: role,
@@ -3404,6 +3727,17 @@ func applyGeminiPartMediaResolution(block *schemas.ResponsesMessageContentBlock,
 	block.MediaResolution = &schemas.MediaResolution{Level: mr.Level}
 	if mr.NumTokens != nil {
 		block.MediaResolution.NumTokens = new(*mr.NumTokens)
+	}
+}
+
+// applyGeminiPartVideoMetadata copies a media part's videoMetadata onto the content block it became.
+func applyGeminiPartVideoMetadata(block *schemas.ResponsesMessageContentBlock, vm *VideoMetadata) {
+	if block == nil || vm == nil {
+		return
+	}
+	block.VideoMetadata = &schemas.VideoMetadata{StartOffset: vm.StartOffset.stringForm(), EndOffset: vm.EndOffset.stringForm()}
+	if vm.FPS != nil {
+		block.VideoMetadata.FPS = new(*vm.FPS)
 	}
 }
 
@@ -4086,6 +4420,7 @@ func convertGeminiCandidatesToResponsesOutput(candidates []*Candidate, messageID
 		if candidate.Content == nil || len(candidate.Content.Parts) == 0 {
 			continue
 		}
+		var fallbackCallIDs map[string]struct{} // ids taken in this candidate, built at its first ID-less call
 
 		// Index into messages of this candidate's first text message; grounding
 		// annotations are attached to it once all parts have been converted.
@@ -4192,14 +4527,19 @@ func convertGeminiCandidatesToResponsesOutput(candidates []*Candidate, messageID
 
 				callID := part.FunctionCall.ID
 				if strings.TrimSpace(callID) == "" {
-					callID = part.FunctionCall.Name
+					callID = "" // blank counts as missing; any other ID stays verbatim
 				}
-
-				// Attach thought signature to callID (same as streaming path)
-				if len(part.ThoughtSignature) > 0 && !strings.Contains(callID, thoughtSignatureSeparator) {
-					thoughtSig := base64.RawURLEncoding.EncodeToString(part.ThoughtSignature)
-					callID = fmt.Sprintf("%s%s%s", callID, thoughtSignatureSeparator, thoughtSig)
+				callID = upstreamCallID(callID, part.FunctionCall.Name, func(id string) bool {
+					if fallbackCallIDs == nil {
+						fallbackCallIDs = candidateCallIDs(candidate)
+					}
+					_, ok := fallbackCallIDs[id]
+					return ok
+				})
+				if fallbackCallIDs != nil {
+					fallbackCallIDs[callID] = struct{}{}
 				}
+				callID = joinThoughtSignature(callID, part.ThoughtSignature)
 
 				name := part.FunctionCall.Name
 				toolMsg := &schemas.ResponsesToolMessage{
@@ -5696,6 +6036,18 @@ func convertContentBlockToGeminiPart(block schemas.ResponsesMessageContentBlock,
 		part.MediaResolution = &PartMediaResolution{Level: block.MediaResolution.Level}
 		if n := block.MediaResolution.NumTokens; n != nil {
 			part.MediaResolution.NumTokens = new(*n)
+		}
+	}
+	if vm := block.VideoMetadata; vm != nil && (part.InlineData != nil || part.FileData != nil) {
+		part.VideoMetadata = &VideoMetadata{}
+		if vm.FPS != nil {
+			part.VideoMetadata.FPS = new(*vm.FPS)
+		}
+		if vm.StartOffset != nil {
+			part.VideoMetadata.StartOffset = &GeminiDuration{Text: *vm.StartOffset}
+		}
+		if vm.EndOffset != nil {
+			part.VideoMetadata.EndOffset = &GeminiDuration{Text: *vm.EndOffset}
 		}
 	}
 

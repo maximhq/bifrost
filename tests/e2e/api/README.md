@@ -221,6 +221,29 @@ Start the fixture and the isolated gateway as in
 make run-provider-harness-test PROVIDER=openai FEATURE="extra content deltas" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
 ```
 
+## Streams the provider fails bill nothing
+
+Folder 430 pins that the turn a provider fails mid-stream is not billed for the usage it
+reported before failing. Three things on such an error are still accounted: the finished
+earlier turns of an injected-tool loop, usage the error itself already carries, and a stored
+run a background create started, which job accounting settles once. The fixture model
+`upstream-usage-truncated` is priced in the fixture's datasheet; streamed, it sends `hello` and a
+usage frame, then ends with no `finish_reason` and no `[DONE]`, which the gateway reports as a
+truncated upstream stream. On the native and OpenAI SDK chat routes the log row must be an error
+with no cost. The control case requests the same model without streaming and must be logged with
+cost 0.012, which proves the price loaded. Only a turn Bifrost ended (client cancellation, the
+request deadline, an idle timeout, a line over the reader's size limit) bills the usage reported so far; `run-stream-cancellation.mjs`
+covers cancellation. These cases make no live provider calls and are skipped unless `providerErrorFixture=1`.
+
+The cases read `/api/logs`, so the gateway needs the setup token the augmented collection sends.
+Start the fixture as in [Fixed-length response truncation](#fixed-length-response-truncation),
+start the gateway with `BIFROST_SETUP_TOKEN=bifrost-e2e-setup-token` in front of its `make dev`
+line, then run:
+
+```bash
+make run-provider-harness-test PROVIDER=openai FEATURE="stream failure billing" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
+```
+
 ## Provider 5xx failover and 429 retry-hint propagation
 
 These deterministic cases use a local HTTP fixture and an isolated gateway. They make no live
@@ -448,6 +471,28 @@ The cases are skipped unless `workloadIdentityFixture=1`.
 
 Stop the fixture and isolated gateway with Ctrl+C after testing.
 
+## Relay harness
+
+`collections/relay-harness.json` covers Relays (`/relay/{name}/{path}`) end to end: access grants,
+routes and header matchers, pricing and units, budgets and rate limits, body overrides, async jobs,
+upstream auth, streaming, timeouts, Relay Logs and the management API. **Generated, not committed:**
+`runners/build-relay-harness.mjs` builds it from the case modules in `runners/relay-harness/` (one
+per topic) and the shared builders and tables in `runners/lib/relay-harness.mjs`. Add or change a
+relay case there.
+
+`runners/individual/run-newman-relay-harness-tests.sh` generates the collection, starts the relay
+upstream fixture (`runners/relay-upstream-fixture.mjs`, port 8783) and boots its own Bifrost on the
+`harness-relay-*` relays of `tests/integrations/python/config.json`, so it calls nothing outside
+this machine. Folders run in order and share counters and logs.
+
+```bash
+make run-relay-harness-test                                   # builds tmp/bifrost-http first
+make run-relay-harness-test BINARY=tmp/bifrost-http FOLDER="Access: relay grants on virtual keys"
+make run-relay-harness-test HARNESS_PORT=8794 FIXTURE_PORT=8783
+node runners/build-relay-harness.mjs --out /tmp/relay-harness.json   # generate only
+node runners/lib/relay-harness.test.mjs
+```
+
 ## Relay and log-store matrix
 
 `runners/run-log-store-matrix.mjs` checks that relays behave as documented and that relay rows
@@ -469,9 +514,20 @@ It boots one gateway per log-store cell, because the store is read at boot only:
 | `sqlite+s3`, `postgres+s3` | Hybrid store over `lib/fake-s3.mjs` |
 | `sqlite+s3-exclude-types` | Hybrid, `relay` and `chat_completion` in `object_storage_exclude_request_types` |
 | `sqlite+s3-exclude-fields` | Hybrid, `request_body` in `object_storage_exclude_fields` |
+| `postgres+s3-multi-region` | Two gateways (`eu`, `us`) on one Postgres database, a fake S3 bucket each, listed as each other's `object_storage_peers` |
 
 Postgres cells need `POSTGRES_URL` (an admin connection; each cell gets a fresh database) and are
-skipped without it. Against each cell it runs:
+skipped without it.
+
+The `postgres+s3-multi-region` cell runs `run-multi-region-matrix.mjs` instead of the suites below. It
+is the cross-process twin of the `TestHybridMultiStore_*` tests in `framework/logstore`: a chat and a
+relay request are logged on one gateway, then read, listed and deleted through the other. The reads
+must return content only the origin object holds (an earlier chat turn, a relay body tail past the
+2 KiB database preview), the reader's bucket must stay empty, and the deletes must remove the objects
+from the origin bucket. Both directions run, and each gateway's startup log must not report its peer
+as unreachable. It needs `POSTGRES_URL` because the two processes share one logs database.
+
+Against every other cell it runs:
 
 - `run-content-logging-matrix.mjs`: every combination of client, virtual key, per-request
   header and OTel connector content settings. Each case sends an LLM request and a relay request
@@ -496,8 +552,8 @@ skipped without it. Against each cell it runs:
 
 A parity check that differs by design is listed in `KNOWN_GAPS` (`lib/relay-matrix.mjs`) and
 reports `GAP`; a listed gap that stops reproducing fails the run as `STALE`. The squid, stunnel
-and microsocks proxy matrix (`make run-e2e-api PROXY=1`) also sends the relays-e2e rows through
-every proxy cell, with the profile's relays given each cell's proxy.
+and microsocks proxy matrix (`make run-e2e-api PROXY=1`) also sends the relay harness's proxy
+pillar row through every proxy cell, with the profile's relays given each cell's proxy.
 
 ## Contents
 

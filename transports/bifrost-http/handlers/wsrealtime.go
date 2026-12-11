@@ -566,6 +566,7 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 	// for realtime WebSocket connections. Setting it on the session context ensures
 	// turn-level hooks can read it via shouldStoreRealtimeRawPayloads().
 	applyRealtimeRawStorageContext(bifrostCtx, h.client.ComputeRawStorageForProvider(bifrostCtx, providerKey))
+	applyRealtimeRawModeContext(bifrostCtx, h.client.RawErrorsOnlyForProvider(providerKey))
 
 	// Tag the session context with transport type for downstream logging/metadata.
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRealtimeTransport, "websocket")
@@ -611,6 +612,8 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 		}
 	}
 
+	relaysEnd := &realtimeRelaysEnd{now: time.Now}
+	defer endRealtimeAvatar(bifrostCtx, session, providerKey, model, &key, relaysEnd.time)
 	logErr := runRealtimeRelays(clientConn.conn,
 		func() error {
 			return h.relayClientToRealtimeProvider(clientConn, session, upstream, protocol, bifrostCtx, providerKey, model, key, intent == "transcription", buffered)
@@ -619,6 +622,7 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 			return h.relayRealtimeProviderToClient(clientConn, session, upstream, protocol, bifrostCtx, providerKey, model, key, intent == "transcription")
 		},
 		func() {
+			relaysEnd.mark()
 			// close client side first, it marks the teardown, so the upstream read this close ends is
 			// not reported to the client as a provider failure.
 			_ = clientConn.Close()
@@ -1122,6 +1126,12 @@ func (h *WSRealtimeHandler) forwardRealtimeProviderFrame(
 			}
 			// Track session tool definitions from session.created/session.updated.
 			updateRealtimeSessionFromEvent(session, event)
+			if h.client != nil {
+				if bifrostErr := observeRealtimeAvatar(h.client, bifrostCtx, session, providerKey, model, &key, event, time.Now); bifrostErr != nil {
+					clientConn.writeRealtimeError(bifrostErr)
+					return true, nil
+				}
+			}
 			if event.Delta != nil && provider.ShouldAccumulateRealtimeOutput(event.Type) {
 				session.AppendRealtimeOutputText(event.Delta.Text)
 				session.AppendRealtimeOutputText(event.Delta.Transcript)

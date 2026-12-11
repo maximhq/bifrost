@@ -1065,6 +1065,7 @@ const (
 	AttrBifrostCostOutputReasoning = "bifrost.cost.output.reasoning"
 	AttrBifrostCostOutputCitation  = "bifrost.cost.output.citation"
 	AttrBifrostCostOutputSearch    = "bifrost.cost.output.search_queries"
+	AttrBifrostCostOutputAvatar    = "bifrost.cost.output.avatar"
 
 	// Sidecar spend that maps to no token category, and is billed to the request
 	// without being produced by the model. Not reconcilable against a provider

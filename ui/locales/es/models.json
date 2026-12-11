@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "Clasificador del modo automático",
 		"title": "Proveedores",
 		"configuredProviders": "Proveedores configurados",
 		"selectProvider": "Selecciona un proveedor",
@@ -143,7 +144,11 @@
 			"sendBackRawResponseHint": "Sustituye en cada solicitud con el encabezado: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Tienda Raw Solicitud/Response",
 			"storeRawHelp": "Persiste las cargas de pago de la solicitud y respuesta en los registros de registro.",
-			"storeRawHint": "Sustituye en cada solicitud con el encabezado: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Sustituye en cada solicitud con el encabezado: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Aplicar a",
+			"rawModeHelp": "Elige si los ajustes de solicitud/respuesta sin procesar anteriores se aplican a todas las solicitudes o solo a las que llegaron al proveedor y fallaron.",
+			"rawModeAll": "Todas las solicitudes",
+			"rawModeErrorsOnly": "Solo solicitudes fallidas"
 		},
 		"openaiConfig": "Configuración OpenAI",
 		"network": {
@@ -1645,6 +1650,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "Salida / token de audio de voz estándar (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "Entrada / token de audio de voz personalizada (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "Salida / token de audio de voz personalizada (Voice Live)",
+			"output_cost_per_avatar_second": "Salida / segundo de avatar",
+			"output_cost_per_custom_avatar_second": "Salida / segundo de avatar personalizado",
 			"output_cost_per_video_token": "Salida / token de video",
 			"input_cost_per_image_token": "Entrada / token de imagen",
 			"input_cost_per_image": "Entrada / imagen",

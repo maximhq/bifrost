@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "Классификатор автоматического режима",
 		"title": "Провайдеры",
 		"configuredProviders": "Настроенные провайдеры",
 		"selectProvider": "Выберите провайдера",
@@ -143,7 +144,11 @@
 			"sendBackRawResponseHint": "Переопределение на запрос заголовком: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Сохранять сырой запрос/ответ",
 			"storeRawHelp": "Сохранять сырые полезные нагрузки запроса и ответа в записях журнала.",
-			"storeRawHint": "Переопределение на запрос заголовком: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Переопределение на запрос заголовком: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Применять к",
+			"rawModeHelp": "Выберите, применяются ли указанные выше настройки необработанных запросов и ответов ко всем запросам или только к тем, которые дошли до провайдера и завершились ошибкой.",
+			"rawModeAll": "Все запросы",
+			"rawModeErrorsOnly": "Только неудачные запросы"
 		},
 		"openaiConfig": "Конфигурация OpenAI",
 		"network": {
@@ -1675,6 +1680,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "Выход / аудиотокен стандартной речи (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "Вход / аудиотокен пользовательской речи (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "Выход / аудиотокен пользовательской речи (Voice Live)",
+			"output_cost_per_avatar_second": "Выход / секунда аватара",
+			"output_cost_per_custom_avatar_second": "Выход / секунда пользовательского аватара",
 			"output_cost_per_video_token": "Выход / видеотокен",
 			"input_cost_per_image_token": "Ввод / токен изображения",
 			"input_cost_per_image": "Ввод / изображение",

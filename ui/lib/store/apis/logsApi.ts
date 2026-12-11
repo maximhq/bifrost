@@ -73,8 +73,17 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	if (filters.tool_call_names && filters.tool_call_names.length > 0) {
 		params.tool_call_names = filters.tool_call_names.join(",");
 	}
-	if (filters.guardrail_outcomes && filters.guardrail_outcomes.length > 0) {
-		params.guardrail_outcomes = filters.guardrail_outcomes.join(",");
+	if (filters.guardrail_actions && filters.guardrail_actions.length > 0) {
+		params.guardrail_actions = filters.guardrail_actions.join(",");
+	}
+	if (filters.guardrail_rule_ids && filters.guardrail_rule_ids.length > 0) {
+		params.guardrail_rule_ids = filters.guardrail_rule_ids.join(",");
+	}
+	if (filters.guardrail_profile_ids && filters.guardrail_profile_ids.length > 0) {
+		params.guardrail_profile_ids = filters.guardrail_profile_ids.join(",");
+	}
+	if (filters.guardrail_phases && filters.guardrail_phases.length > 0) {
+		params.guardrail_phases = filters.guardrail_phases.join(",");
 	}
 	if (filters.complexity_tiers && filters.complexity_tiers.length > 0) {
 		params.complexity_tiers = filters.complexity_tiers.join(",");
@@ -106,6 +115,7 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	if (filters.min_tokens !== undefined) params.min_tokens = filters.min_tokens;
 	if (filters.max_tokens !== undefined) params.max_tokens = filters.max_tokens;
 	if (filters.missing_cost_only) params.missing_cost_only = "true";
+	if (filters.safeguard_classifier_only) params.safeguard_classifier_only = "true";
 	if (filters.cache_hit_types && filters.cache_hit_types.length > 0) {
 		params.cache_hit_types = filters.cache_hit_types.join(",");
 	}

@@ -1701,6 +1701,37 @@ func TestDeepCopyResponsesMessagePreservesMediaResolution(t *testing.T) {
 	}
 }
 
+func TestDeepCopyResponsesMessagePreservesVideoMetadata(t *testing.T) {
+	messageType := ResponsesMessageTypeMessage
+	role := ResponsesInputMessageRoleUser
+	fileURL := "https://www.youtube.com/watch?v=abc123"
+
+	original := ResponsesMessage{
+		Type: &messageType,
+		Role: &role,
+		Content: &ResponsesMessageContent{
+			ContentBlocks: []ResponsesMessageContentBlock{{
+				Type:                                  ResponsesInputMessageContentBlockTypeFile,
+				ResponsesInputMessageContentBlockFile: &ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+				VideoMetadata:                         &VideoMetadata{FPS: new(2.0), StartOffset: new("2s"), EndOffset: new("12s")},
+			}},
+		},
+	}
+
+	copied := DeepCopyResponsesMessage(original)
+	got := copied.Content.ContentBlocks[0].VideoMetadata
+	want := original.Content.ContentBlocks[0].VideoMetadata
+	if got == nil {
+		t.Fatal("deep copy dropped the video metadata")
+	}
+	if got == want || got.FPS == want.FPS || got.StartOffset == want.StartOffset || got.EndOffset == want.EndOffset {
+		t.Error("copy aliases the original video metadata")
+	}
+	if got.FPS == nil || *got.FPS != 2 || got.StartOffset == nil || *got.StartOffset != "2s" || got.EndOffset == nil || *got.EndOffset != "12s" {
+		t.Fatalf("video metadata = %+v, want fps 2, 2s..12s", got)
+	}
+}
+
 // TestResponsesWebSearchSourceRoundTrip pins web_search_call action sources
 // through a decode -> re-encode cycle. OpenAI's hosted web search can return
 // specialized API sources ({"type":"api","name":"oai-weather"}) that carry a
@@ -1998,6 +2029,38 @@ func TestResponsesToolCallAsyncSurvives(t *testing.T) {
 		}
 		if copied.ResponsesToolMessage.Async == msg.ResponsesToolMessage.Async {
 			t.Fatalf("deep copy aliases the async pointer: %s", in)
+		}
+	}
+}
+
+// TestResponsesFunctionCallEncryptedArgsSurvive pins encrypted_function_args on
+// function_call items, including the empty list: Codex reads [] as "no argument is
+// encrypted", and an absent or null field as encrypted.
+func TestResponsesFunctionCallEncryptedArgsSurvive(t *testing.T) {
+	for _, in := range []string{
+		`{"type":"function_call","call_id":"call_1","name":"spawn_agent","namespace":"collaboration","arguments":"{\"message\":\"hi\"}","encrypted_function_args":[]}`,
+		`{"type":"function_call","call_id":"call_2","name":"spawn_agent","namespace":"collaboration","arguments":"{}","encrypted_function_args":["gAAAAB"]}`,
+		`{"type":"function_call","call_id":"call_3","name":"get_weather","arguments":"{}"}`,
+	} {
+		var msg ResponsesMessage
+		if err := Unmarshal([]byte(in), &msg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		for name, item := range map[string]ResponsesMessage{"original": msg, "deep copy": DeepCopyResponsesMessage(msg)} {
+			out, err := MarshalSorted(item)
+			if err != nil {
+				t.Fatalf("%s: marshal: %v", name, err)
+			}
+			var got, want any
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("%s: decode output: %v", name, err)
+			}
+			if err := json.Unmarshal([]byte(in), &want); err != nil {
+				t.Fatalf("%s: decode input: %v", name, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s: round trip mismatch\n got: %s\nwant: %s", name, out, in)
+			}
 		}
 	}
 }
@@ -2923,6 +2986,48 @@ func TestAccessPrograms_PreservesUnknownMembers(t *testing.T) {
 			}
 			if string(out) != tc.want {
 				t.Errorf("access_programs = %s, want %s", out, tc.want)
+			}
+		})
+	}
+}
+
+// BenchmarkDeepCopyResponsesMessage measures copying a message with a file block, without and with
+// video_metadata, and a function call, without and with encrypted_function_args, as retries and fallbacks do.
+func BenchmarkDeepCopyResponsesMessage(b *testing.B) {
+	build := func(vm *VideoMetadata) ResponsesMessage {
+		fileURL := "https://example.com/clip.mp4"
+		return ResponsesMessage{
+			Type: new(ResponsesMessageTypeMessage),
+			Role: new(ResponsesInputMessageRoleUser),
+			Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{
+				Type:                                  ResponsesInputMessageContentBlockTypeFile,
+				ResponsesInputMessageContentBlockFile: &ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+				VideoMetadata:                         vm,
+			}}},
+		}
+	}
+	call := func(encryptedArgs *[]string) ResponsesMessage {
+		return ResponsesMessage{
+			Type: new(ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &ResponsesToolMessage{
+				CallID: new("call_1"), Name: new("spawn_agent"), Namespace: new("collaboration"),
+				Arguments: new(`{"message":"Fix the login test"}`), EncryptedFunctionArgs: encryptedArgs,
+			},
+		}
+	}
+	for _, c := range []struct {
+		name string
+		msg  ResponsesMessage
+	}{
+		{"file_block", build(nil)},
+		{"video_metadata", build(&VideoMetadata{FPS: new(2.0), StartOffset: new("2s"), EndOffset: new("12s")})},
+		{"function_call", call(nil)},
+		{"function_call_plaintext_args", call(new([]string{}))},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = DeepCopyResponsesMessage(c.msg)
 			}
 		})
 	}

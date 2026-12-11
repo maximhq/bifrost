@@ -2352,6 +2352,25 @@ func TestReasoningModeSurvivesChatResponsesConversion(t *testing.T) {
 	}
 }
 
+// reasoning.block_binding must survive the chat<->responses conversion, also when it is the
+// only reasoning field set.
+func TestReasoningBlockBindingSurvivesChatResponsesConversion(t *testing.T) {
+	chat := &BifrostChatRequest{
+		Model:  "claude-sonnet-5-5",
+		Params: &ChatParameters{Reasoning: &ChatReasoning{BlockBinding: &ReasoningBlockBinding{PrefixMismatchBehavior: Ptr("drop_block")}}},
+	}
+	responses := chat.ToResponsesRequest()
+	if responses.Params == nil || responses.Params.Reasoning == nil || responses.Params.Reasoning.BlockBinding == nil ||
+		responses.Params.Reasoning.BlockBinding.PrefixMismatchBehavior == nil || *responses.Params.Reasoning.BlockBinding.PrefixMismatchBehavior != "drop_block" {
+		t.Fatalf("chat->responses dropped reasoning.block_binding: %+v", responses.Params)
+	}
+	back := responses.ToChatRequest()
+	if back.Params == nil || back.Params.Reasoning == nil || back.Params.Reasoning.BlockBinding == nil ||
+		back.Params.Reasoning.BlockBinding.PrefixMismatchBehavior == nil || *back.Params.Reasoning.BlockBinding.PrefixMismatchBehavior != "drop_block" {
+		t.Fatalf("responses->chat dropped reasoning.block_binding: %+v", back.Params)
+	}
+}
+
 // TestGuardContentMarkerSurvivesChatResponsesMux: the Bedrock guard marker crosses the
 // chat <-> responses bridge in both directions, like cache_control does.
 func TestGuardContentMarkerSurvivesChatResponsesMux(t *testing.T) {

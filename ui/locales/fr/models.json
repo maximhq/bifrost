@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "Classificateur du mode automatique",
 		"title": "Fournisseurs",
 		"configuredProviders": "Fournisseurs configurés",
 		"selectProvider": "Sélectionner un fournisseur",
@@ -143,7 +144,11 @@
 			"sendBackRawResponseHint": "Surcharger par requête avec l’en-tête : <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Stocker la requête/réponse brute",
 			"storeRawHelp": "Persister les charges utiles brutes des requêtes et réponses dans les enregistrements de journaux.",
-			"storeRawHint": "Surcharger par requête avec l’en-tête : <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Surcharger par requête avec l’en-tête : <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Appliquer à",
+			"rawModeHelp": "Choisissez si les paramètres de requête/réponse brutes ci-dessus s'appliquent à toutes les requêtes ou uniquement à celles qui ont atteint le fournisseur et ont échoué.",
+			"rawModeAll": "Toutes les requêtes",
+			"rawModeErrorsOnly": "Requêtes en échec uniquement"
 		},
 		"openaiConfig": "Configuration OpenAI",
 		"network": {
@@ -1693,6 +1698,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "Sortie / jeton audio vocal standard (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "Entrée / jeton audio vocal personnalisé (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "Sortie / jeton audio vocal personnalisé (Voice Live)",
+			"output_cost_per_avatar_second": "Sortie / seconde d'avatar",
+			"output_cost_per_custom_avatar_second": "Sortie / seconde d'avatar personnalisé",
 			"output_cost_per_video_token": "Sortie / jeton vidéo"
 		},
 		"offPeakRange": "Doit être supérieur à 0 et au plus égal à 1",
