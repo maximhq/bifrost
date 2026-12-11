@@ -778,6 +778,9 @@ func (p *LoggerPlugin) extractInputHistory(request *schemas.BifrostRequest) ([]s
 	if request.DecisionRequest != nil {
 		return decisionInputLog(request.DecisionRequest.Input), []schemas.ResponsesMessage{}
 	}
+	if request.ExtractionRequest != nil {
+		return extractionInputLog(request.ExtractionRequest), []schemas.ResponsesMessage{}
+	}
 	if request.RerankRequest != nil {
 		query := request.RerankRequest.Query
 		return []schemas.ChatMessage{
@@ -828,6 +831,48 @@ func redactEmbeddingMediaData(items []schemas.EmbeddingInputItem) []schemas.Embe
 		stripped[i] = schemas.EmbeddingInputItem{Content: parts, Params: item.Params}
 	}
 	return stripped
+}
+
+// extractionLogParams is what an extraction row logs as its params: the field
+// specs and the request settings, such as the reference date that anchors
+// dates written without a year, so two rows with the same input can be told
+// apart.
+type extractionLogParams struct {
+	Fields map[string]schemas.ExtractionFieldSpec `json:"fields"`
+	Params *schemas.ExtractionParameters          `json:"params,omitempty"`
+}
+
+// extractionInputLog logs an extraction's input as one user message: the text
+// alone, or, when images were sent, a text block (if any text was sent) followed
+// by one image block per image, as a decision's image parts are logged.
+func extractionInputLog(request *schemas.BifrostExtractionRequest) []schemas.ChatMessage {
+	input := request.Input
+	if len(request.Images) == 0 {
+		return []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: &input},
+		}}
+	}
+	blocks := make([]schemas.ChatContentBlock, 0, len(request.Images)+1)
+	if input != "" {
+		blocks = append(blocks, schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeText, Text: &input})
+	}
+	for _, image := range request.Images {
+		var url string
+		if image.URL != nil {
+			url = *image.URL
+		} else {
+			url = "data:" + image.ContentType + ";base64," + image.Base64
+		}
+		blocks = append(blocks, schemas.ChatContentBlock{
+			Type:           schemas.ChatContentBlockTypeImage,
+			ImageURLStruct: &schemas.ChatInputImage{URL: url},
+		})
+	}
+	return []schemas.ChatMessage{{
+		Role:    schemas.ChatMessageRoleUser,
+		Content: &schemas.ChatMessageContent{ContentBlocks: blocks},
+	}}
 }
 
 // decisionInputLog renders a decision input as chat messages for the log.

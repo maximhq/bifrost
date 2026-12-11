@@ -475,6 +475,7 @@
 				"image_variation": "图像变体",
 				"count_tokens": "统计 token 数",
 				"decisions": "决策",
+				"extraction": "提取",
 				"live": "实时",
 				"passthrough": "透传",
 				"passthrough_stream": "流式透传"
@@ -2494,6 +2495,7 @@
 				"count_tokens": "统计 Token",
 				"rerank": "重排序",
 				"decisions": "决策",
+				"extraction": "提取",
 				"video_generation": "视频生成"
 			},
 			"fields": {

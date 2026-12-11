@@ -1332,6 +1332,7 @@
 		"embedding": "Incrustación",
 		"rerank": "Reordenación",
 		"decisions": "Decisiones",
+		"extraction": "Extracción",
 		"speech": "Discurso",
 		"speech_stream": "Voz en streaming",
 		"speech_session": "Sesión de voz",

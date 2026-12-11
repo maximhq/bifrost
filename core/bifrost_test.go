@@ -12496,3 +12496,21 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
 	}
 }
+
+// ExtractionRequest refuses a request with nothing to extract before it is queued, naming the
+// request type, provider and model so the error is attributed like a provider error would be.
+func TestExtractionRequestRejectsRequestsWithoutFields(t *testing.T) {
+	b := &Bifrost{}
+	_, bifrostErr := b.ExtractionRequest(nil, nil)
+	if bifrostErr == nil || bifrostErr.Error.Message != "extraction request is nil" {
+		t.Fatalf("nil request: error = %+v", bifrostErr)
+	}
+
+	_, bifrostErr = b.ExtractionRequest(nil, &schemas.BifrostExtractionRequest{Provider: schemas.Cloudflare, Model: "clairic", Input: "Invoice INV-2291."})
+	if bifrostErr == nil || bifrostErr.Error.Message != "fields not provided for extraction request" {
+		t.Fatalf("no fields: error = %+v", bifrostErr)
+	}
+	if extra := bifrostErr.ExtraFields; extra.RequestType != schemas.ExtractionRequest || extra.Provider != schemas.Cloudflare || extra.OriginalModelRequested != "clairic" {
+		t.Errorf("error extra fields = %+v", extra)
+	}
+}

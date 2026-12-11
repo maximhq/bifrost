@@ -1332,6 +1332,7 @@
 		"embedding": "Incorporar",
 		"rerank": "Repetir",
 		"decisions": "Decisões",
+		"extraction": "Extração",
 		"speech": "Discurso",
 		"speech_stream": "Fluxo de fala",
 		"speech_session": "Sessão de fala",

@@ -475,6 +475,7 @@
 				"image_variation": "이미지 변형",
 				"count_tokens": "토큰 계산",
 				"decisions": "의사결정",
+				"extraction": "추출",
 				"live": "라이브",
 				"passthrough": "패스스루",
 				"passthrough_stream": "패스스루 스트림"
@@ -2494,6 +2495,7 @@
 				"count_tokens": "토큰 수 계산",
 				"rerank": "리랭크",
 				"decisions": "결정",
+				"extraction": "추출",
 				"video_generation": "동영상 생성"
 			},
 			"fields": {

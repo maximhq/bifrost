@@ -1326,6 +1326,7 @@
 		"embedding": "임베딩",
 		"rerank": "순위 재지정",
 		"decisions": "결정",
+		"extraction": "추출",
 		"speech": "연설",
 		"speech_stream": "음성 스트림",
 		"speech_session": "음성 세션",

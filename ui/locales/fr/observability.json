@@ -1332,6 +1332,7 @@
 		"embedding": "Plongement",
 		"rerank": "Rerank",
 		"decisions": "Décisions",
+		"extraction": "Extraction",
 		"speech": "Synthèse vocale",
 		"speech_stream": "Flux de synthèse vocale",
 		"speech_session": "Session de synthèse vocale",

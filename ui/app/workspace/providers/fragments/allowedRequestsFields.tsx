@@ -94,6 +94,7 @@ const RequestTypes = [
 	{ key: "image_variation" },
 	{ key: "count_tokens" },
 	{ key: "decisions" },
+	{ key: "extraction" },
 	{ key: "live" },
 	{ key: "passthrough" },
 	{ key: "passthrough_stream" },
