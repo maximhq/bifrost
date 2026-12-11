@@ -150,6 +150,7 @@ The Responses API is OpenAI's structured output API.
 | `model` | string | ✅ | Model identifier |
 | `input` | string/[array](https://github.com/maximhq/bifrost/blob/main/core/schemas/responses.go#L40) | ✅ | Text or [`ContentBlock`](https://github.com/maximhq/bifrost/blob/main/core/schemas/responses.go#L500) array ([docs](https://platform.openai.com/docs/api-reference/responses/create#responses-create-input)) |
 | `max_output_tokens` | int | ✅ | Maximum output length |
+| `access_programs` | object | ❌ | Trusted-access program selection, `{"cyber": "standard" \| "daybreak_blue" \| "daybreak_red"}`. OpenAI only; see [Trusted access](#trusted-access-daybreak) |
 | `background` | bool | ❌ | Run request in background mode |
 | `conversation` | string | ❌ | Conversation ID for continuing a conversation |
 | `include` | array | ❌ | Array of fields to include in response (e.g., `"web_search_call.action.sources"`) |
@@ -194,6 +195,25 @@ This conversion ensures compatibility across different model architectures for t
 
 **Response:** Includes `id`, `status` (`completed`, `incomplete`, `pending`, `error`), `output` array with message content, and token `usage`.
 
+### Trusted access (Daybreak)
+
+OpenAI's [Daybreak](https://developers.openai.com/api/docs/guides/daybreak) programs give approved organizations reduced cyber refusals on selected models. Set `access_programs.cyber` on a Responses request to choose the program:
+
+```json
+{
+  "model": "openai/gpt-6-sol",
+  "input": "Triage this crash dump for exploitability.",
+  "access_programs": { "cyber": "daybreak_blue" }
+}
+```
+
+- Bifrost forwards `access_programs` as sent, with no header needed, on `/v1/responses`, `/openai/v1/responses`, the Responses WebSocket and the Go SDK. It does not check the value, and it forwards members it does not model as sent, so a misspelled key is rejected by OpenAI rather than dropped. OpenAI returns `400 invalid_access_program`, `400 unsupported_access_program` or `403 access_program_not_enabled`, and Bifrost passes those errors through unchanged.
+- The field goes to OpenAI only, including a custom provider whose base provider is OpenAI. Bifrost drops it for Azure OpenAI and every other OpenAI-compatible provider, since they don't define it.
+- The response carries `access_programs.cyber` with the program that served the request. It is absent when OpenAI applied standard safeguards implicitly.
+- Approval is set up on OpenAI's side, per organization and per non-default project. The API key Bifrost uses must belong to a project with the program enabled.
+- A fallback to a provider other than OpenAI runs without the program. If a workload requires Daybreak, don't configure non-OpenAI fallbacks for it.
+- Daybreak models such as `gpt-6-cyber` are priced as their own models; the program selection does not change token prices.
+
 **Streaming:** Server-Sent Events. `stream_options: { include_usage: true }` is set by default for all streaming calls. Each event carries a `type` field ([`ResponsesStreamResponseType`](https://github.com/maximhq/bifrost/blob/main/core/schemas/responses.go#L3039)) with one of the following values:
 
 | Category | Event Types |
@@ -218,6 +238,14 @@ Manage stored and background responses after creation (requests made with `store
 
 <Note>
 When multiple API keys are configured for the provider, pin key selection on lifecycle calls (for example, with the `x-bf-api-key-id` header, see [Request Options](/providers/request-options)) so they hit the same upstream account as the create call that produced the `response_id`.
+</Note>
+
+<Note>
+A stored response is bound to the virtual key that created it. With a virtual key, retrieve, delete, cancel, and `input_items` on a response created by another key return `404`, and so does a request whose `previous_response_id` names one. A response created with `store: false` is not stored, so there is nothing to bind; a `store: true` in `extra_params` counts as stored, even over a typed `store: false`. Stored responses created without a virtual key, outside the gateway, or before this binding existed are not bound, and neither is one whose creating key could not be written. These stay reachable to every key allowed on the provider. The binding follows `client.enforce_vk_object_ownership`; see [Files and Batch](/integrations/openai-sdk/files-and-batch#list-batches).
+</Note>
+
+<Note>
+A response created with `background: true` is charged once, when it finishes. A create that returns `queued` or `in_progress` carries no usage, so it counts as one request and charges no tokens or cost. A create that returns already finished is charged from its own response, like any other request. The first retrieve, streamed retrieve, or cancel that returns a finished response (`completed`, `failed`, `incomplete`, or `cancelled`) writes one cost row under the create's log entry and charges the budgets and token rate limits of the virtual key that created it, at the price of the model the create named. Later retrieves charge nothing. If no client polls the response to the end, Bifrost retrieves it with the key that created it and charges it when it finishes; it stops after about 13 hours. A response that fails or is cancelled is charged for the usage its final object reports, which can be zero. This needs a config store, the same as batch and video accounting. A response deleted before Bifrost charged it, or a streamed or WebSocket background create the client disconnected from, is not charged. Providers without a retrieve operation, such as Azure, are not charged for background responses, and neither is a response created through the passthrough route or one whose model has no price in the catalog. A response Bifrost stopped polling because the provider refused the retrieve stays uncharged, even if a later retrieve finds it finished; only one it stopped polling after about 13 hours is charged by a later read.
 </Note>
 
 ### Retrieve Response
@@ -676,7 +704,9 @@ OpenAI takes text where `/v1/decisions` also carries TypeSafe's structured value
 
 A request whose `input` is `null` is rejected with a `400` for the OpenAI attempt, since OpenAI requires one; a configured fallback can still serve it, and if every fallback fails too, the response carries the first attempt's error. A request with no `input` key at all is rejected before any provider is tried.
 
-Input messages are sent unchanged, including `input_image` parts with their `detail`: OpenAI's decision models read images, unlike TypeSafe-based models. A part of any other type is rejected with a `400`.
+Input items are sent unchanged: messages with their `input_text`, `input_image` (with its `detail`), `input_json`, `output_text`, and `refusal` parts, an assistant message's `phase`, and function calls, custom tool calls, and their outputs. OpenAI's decision models read images, unlike TypeSafe-based models. A part of any other type is rejected with a `400`, and a message's `id` and `status` are not sent.
+
+Instructions written as a list of `input_text`, `input_image`, and `input_json` parts are sent as parts; a predicate's `criteria` are added as a final text part. `prompt_cache_key`, `prompt_cache_options`, and `prompt_cache_breakpoint` on input parts are forwarded.
 
 OpenAI SDKs can call the same endpoint through Bifrost at `/openai/v1/decisions`, which takes OpenAI's request: a top-level `state`, and a field a question, choice, or level does not define (such as `criteria`), are rejected with a `400`, while other top-level fields a newer SDK sends are forwarded unchanged. See [OpenAI SDK](/integrations/openai-sdk/overview#decisions-api).
 

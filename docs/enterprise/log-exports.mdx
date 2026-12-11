@@ -1,10 +1,10 @@
 ---
 title: "Log Exports"
-description: "Offload Bifrost request and response payloads to S3 or GCS object storage while keeping searchable metadata in the logs database."
+description: "Offload Bifrost request and response payloads to S3, GCS, or Azure Blob Storage while keeping searchable metadata in the logs database."
 icon: "download"
 ---
 
-Bifrost's log store can be paired with an **object storage** backend (S3 or GCS) so that large request/response payloads are streamed to durable object storage while the logs database (SQLite, Postgres, or ClickHouse) keeps only searchable metadata, indexes, and pointers. This keeps the database small and fast, makes payloads cheap to retain for long periods, and lets you query archived traffic from your own data lake.
+Bifrost's log store can be paired with an **object storage** backend (S3, GCS, or Azure Blob Storage) so that large request/response payloads are streamed to durable object storage while the logs database (SQLite, Postgres, or ClickHouse) keeps only searchable metadata, indexes, and pointers. This keeps the database small and fast, makes payloads cheap to retain for long periods, and lets you query archived traffic from your own data lake.
 
 ## How it works
 
@@ -15,7 +15,8 @@ logs_store
 ├── enabled
 ├── type            (sqlite | postgres | clickhouse)
 ├── config          (SQLite path, or Postgres / ClickHouse connection)
-├── object_storage              ← S3 or GCS payload offload (optional)
+├── object_storage              ← S3, GCS, or Azure payload offload (optional)
+├── object_storage_peers        ← other regions' buckets this node reads from (optional)
 ├── object_storage_exclude_fields
 └── object_storage_exclude_request_types
 ```
@@ -25,7 +26,7 @@ Retention is configured separately, at `client_config.log_retention_days` - see 
 When `logs_store.object_storage` is set:
 
 1. Bifrost writes per-request metadata (timestamps, provider, model, latency, token counts, cost, status, IDs) to the logs database, along with each failed request's error details (except on content-hidden logs, see below), so error type, error code and status code breakdowns keep working.
-2. Large payload fields (request body, response body, streamed chunks, tool call arguments, etc.) are uploaded to the configured bucket under `prefix/`.
+2. Large payload fields (request body, response body, streamed chunks, tool call arguments, etc.) are uploaded to the configured bucket under `prefix/`. Each LLM log object also copies the caller's identity from the row: `user_id`, `user_name`, `user_email` and `client_ip` (the leftmost `X-Forwarded-For` entry, else `X-Real-IP`, else the TCP peer address; the headers are sent by the caller and not verified). `client_ip` is only recorded when `logs_store.capture_client_ip` is `true`. A key is left out when the row has no value. MCP tool log objects carry the whole row, these fields included. Relay log objects hold only the request and response bodies.
 3. The database row stores the object key, so the UI and API can fetch the payload on demand.
 4. `object_storage_exclude_fields` lets you skip specific fields from offload (for example, when you do not want to retain raw user prompts at all).
 5. `object_storage_exclude_request_types` lets you skip whole request types from offload (for example, `list_models`).
@@ -38,7 +39,7 @@ Error details stay in the database with three limits:
 - **Logs written by earlier versions** with object storage on hold their error details only in object storage. They are not backfilled, so they stay out of the error breakdowns. Opening one of those logs still shows its error details.
 </Note>
 
-Only **S3** and **GCS** are supported today. Azure Blob, local filesystem, and data warehouse destinations are not implemented.
+Logs support **S3**, **GCS**, and **Azure Blob Storage**. Azure also supports skills files. Azure audit-log archival has not been verified. Local filesystem and data warehouse destinations are not supported.
 
 ## Configuration via `config.json`
 
@@ -153,9 +154,45 @@ GCS fields:
 
 A live example is checked in at `examples/configs/withobjectstoragegcs/config.json`.
 
+### Azure Blob Storage
+
+```json
+{
+  "logs_store": {
+    "enabled": true,
+    "type": "sqlite",
+    "config": { "path": "/app/data/logs.db" },
+    "object_storage": {
+      "type": "azure",
+      "bucket": "bifrost-logs",
+      "endpoint": "https://myaccount.blob.core.windows.net",
+      "prefix": "bifrost",
+      "compress": true
+    }
+  }
+}
+```
+
+| Field | Required | Notes |
+|---|---|---|
+| `type` | yes | Must be `"azure"`. |
+| `bucket` | yes | Pre-existing container name, not the storage account name. |
+| `endpoint` | identity mode | Blob service URL for `DefaultAzureCredential`. |
+| `connection_string` | connection-string mode | Connection string or secret reference, such as `env.AZURE_STORAGE_CONNECTION_STRING`. Omit `endpoint`. |
+| `prefix` | optional | Object key prefix. Defaults to `bifrost`. |
+| `format`, `compression`, `compress` | optional | Same JSON/gzip and Parquet options as S3. |
+
+Set either `endpoint` or `connection_string`, not both. `bucket` and both authentication fields accept environment or vault references and must resolve to nonempty values.
+
+Identity mode supports managed identity, workload identity, or a service principal configured through `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`. Azure model-provider credentials are not reused.
+
+Grant **Storage Blob Data Contributor** on the container, or equivalent read/write/list/delete permissions. Attributes are stored as URL-encoded blob metadata, not index tags: no index-tag permissions are needed. URL-decode values when reading metadata outside Bifrost.
+
+See `examples/configs/withobjectstorageazure/config.json` for a connection-string example.
+
 ### Payload format: JSON or Parquet
 
-By default each offloaded payload is stored as a JSON object. Set `format` to `parquet` to store each payload as a single-row Parquet file instead, so the bucket can be queried directly with Athena, Spark, Trino or DuckDB. Parquet is supported on **S3** only for now.
+By default each offloaded payload is stored as a JSON object. Set `format` to `parquet` to store each payload as a single-row Parquet file instead, so the bucket can be queried directly with compatible data tools. Parquet is supported on **S3 and Azure**; GCS does not yet support it. The Athena examples below are S3-specific.
 
 ```json
 {
@@ -182,7 +219,7 @@ Format and compression are separate settings:
 
 For `json`, the legacy `compress: true` is the same as `compression: gzip`.
 
-MCP tool logs and A2A agent logs follow the same layout under `mcp-logs/` and `agent-logs/`.
+MCP tool logs, A2A agent logs and Relay Logs follow the same layout under `mcp-logs/`, `agent-logs/` and `relay-logs/`.
 
 Each Parquet file holds one row. Every payload field becomes a nullable UTF8 column named after its database column (`input_history`, `output_message`, `raw_request`, `token_usage`, ...). String values are stored as is; nested values (for example MCP tool arguments) are stored as JSON text, and their column names are listed in the file's `bifrost.json_columns` key-value metadata. Objects are uploaded with `Content-Type: application/vnd.apache.parquet`.
 
@@ -323,10 +360,10 @@ Retention is configured on the **client config**, not on `logs_store`. The activ
 | Default | `365` days |
 | Minimum | `1` day (enforced by validator) |
 | Disable | Set to `0` (cleanup is skipped entirely) |
-| Cleanup cadence | Every 24 hours, plus a random jitter of 15-30 minutes |
+| Cleanup cadence | 24 hours after each pass finishes, plus a random jitter of 15-30 minutes |
 | Startup behaviour | A cleanup pass runs immediately when Bifrost starts |
-| Delete batch size | 100 rows per query |
-| Per-pass timeout | 30 minutes |
+| Delete batch size | 5,000 rows per query |
+| Per-pass timeout | 6 hours |
 
 Source: `framework/logstore/cleaner.go` and `transports/bifrost-http/server/server.go`.
 
@@ -336,9 +373,7 @@ The cleaner deletes **database rows** older than `now - retention_days` (UTC). I
 
 ### What does NOT get deleted automatically
 
-> **Important**: the retention cleaner does **not** delete the corresponding payloads in S3 or GCS. The hybrid log store explicitly delegates object cleanup to the bucket's own lifecycle policy.
-
-If you have object storage enabled, configure a lifecycle / object-lifecycle-management rule on the bucket to expire objects under your `prefix/`. Pick a duration that matches (or exceeds) `log_retention_days`.
+The retention cleaner deletes database rows, **not stored payloads**. Configure lifecycle rules for `logs/`, `mcp-logs/`, `agent-logs/`, and `relay-logs/` under your configured `prefix`, with retention longer than `log_retention_days` to cover the cleaner's 24-hour interval, 15-30 minute jitter, and pass duration. For example, use 32 days for a 30-day `log_retention_days` setting. Allow more time for cleanup backlogs, failures, or downtime: missing payloads leave database rows readable without their offloaded content. Do not expire `skills/` or the whole container.
 
 **Amazon S3 lifecycle rule (example)**
 
@@ -346,10 +381,10 @@ If you have object storage enabled, configure a lifecycle / object-lifecycle-man
 {
   "Rules": [
     {
-      "ID": "bifrost-logs-expire-30d",
+      "ID": "bifrost-logs-expire-32d",
       "Status": "Enabled",
       "Filter": { "Prefix": "bifrost/logs/" },
-      "Expiration": { "Days": 30 }
+      "Expiration": { "Days": 32 }
     }
   ]
 }
@@ -366,7 +401,7 @@ Apply with `aws s3api put-bucket-lifecycle-configuration --bucket <bucket> --lif
       {
         "action": { "type": "Delete" },
         "condition": {
-          "age": 30,
+          "age": 32,
           "matchesPrefix": ["bifrost/logs/"]
         }
       }
@@ -377,52 +412,144 @@ Apply with `aws s3api put-bucket-lifecycle-configuration --bucket <bucket> --lif
 
 Apply with `gcloud storage buckets update gs://<bucket> --lifecycle-file=lifecycle.json`. See the GCS docs on [Object Lifecycle Management](https://cloud.google.com/storage/docs/lifecycle).
 
+### Azure operations
+
+Configure [Azure Blob lifecycle management](https://learn.microsoft.com/azure/storage/blobs/lifecycle-management-overview) for block blobs. Each `prefixMatch` includes the container name. For container `bifrost-logs` and `prefix: bifrost`, use:
+
+- `bifrost-logs/bifrost/logs/`
+- `bifrost-logs/bifrost/mcp-logs/`
+- `bifrost-logs/bifrost/agent-logs/`
+- `bifrost-logs/bifrost/relay-logs/`
+
+Do not expire `skills/` or the whole container. Early expiry makes historical payloads unreadable; soft delete and version retention can delay permanent removal.
+
+Restart Bifrost after changing storage configuration or credentials. The SDK refreshes identity tokens automatically, but does not reload configuration.
+
+Changing backends does not move existing data. Before switching:
+
+1. Keep the destination's `object_storage.prefix` identical to the source. Historical payload lookups use the currently configured prefix, so changing it makes objects copied with their original keys unreadable. For example, retain `bifrost/logs` when migrating from the S3/GCS examples above rather than adopting the Azure example's `bifrost`.
+2. Copy objects with their exact keys, `Content-Type`, `Content-Encoding`, and metadata.
+3. Pause writes or synchronize remaining changes before restarting against the destination.
+4. Check historical payload reads before removing the source.
+
 ### Manual deletes still cascade
 
-Single and batch deletes triggered explicitly (via the UI's **Delete log** action or the underlying `DeleteLog` / `DeleteLogs` APIs) **do** remove the associated objects from S3 or GCS at the same time. Only the time-based retention sweep is bucket-blind.
+Single and batch deletes triggered explicitly (via the UI's **Delete log** action or the underlying `DeleteLog` / `DeleteLogs` APIs) **do** remove the associated objects from S3, GCS, or Azure Blob Storage at the same time. Only the time-based retention sweep is bucket-blind.
+
+A delete removes the object from the store the row names. When a row has moved between regions, the copy its previous region kept is not deleted: another region can move the row back and rewrite that key at any time, and a delete cannot rule that out first. Lifecycle rules on every peer bucket expire those copies, which is one more reason to set them on each region's bucket and not only on the local one.
+
+## Multiple regions with one logs database
+
+Run one Bifrost deployment per region against a shared logs database, and each region can upload payloads to a bucket in its own region. Give every bucket an `id` and list the other regions' buckets under `object_storage_peers`. Any region can then open, reprice and delete any log, wherever its payload was written.
+
+### How it works
+
+- A node uploads only to its own `object_storage`. Once the upload lands, the node sets `has_object` on the log row together with `object_store_id`, the `id` of the bucket it wrote to.
+- To open a log, a node reads the bucket the row names: its own, or the peer with that `id`. It builds the object key with that bucket's own `prefix` and `format`, so regions can use different prefixes, and JSON in one region and Parquet in another.
+- Deletes from the UI or the API go to the bucket the row names.
+- Some updates land on a different region from the one that wrote the log: a streamed completion, an MCP tool result, a Relay reply. The node reads the stored object from the other region, writes the merged object to its own bucket, and moves the row to its own `id`. If that row update fails, the row keeps pointing at the other region's copy. The other region's copy is never deleted by the move, because that region can move the row back and rewrite the same key at any time. It expires under that bucket's lifecycle rule.
+- A2A log updates work differently, in every region and with or without peers: each update writes a new object revision. The node reads the stored object from the bucket the row names, updates the row to reference the new revision, deletes the previous object, and then uploads the new one. If that upload is dropped or fails, the row keeps only its database previews.
+- A node never writes to a peer bucket. The reachability check at startup reads one key under the peer's prefix and takes a not-found answer as proof the bucket is reachable.
+
+This applies to LLM, MCP tool, A2A and Relay logs.
+
+### Configuration
+
+Each region keeps its own bucket in `object_storage` and lists the others as peers. A peer entry takes the same fields as `object_storage`, plus a required `id`. The Mumbai deployment:
+
+```json
+{
+  "logs_store": {
+    "enabled": true,
+    "type": "postgres",
+    "config": { "...": "..." },
+    "object_storage": {
+      "id": "ap-south-1",
+      "type": "s3",
+      "bucket": "bifrost-logs-mumbai",
+      "region": "ap-south-1",
+      "prefix": "bifrost",
+      "compress": true
+    },
+    "object_storage_peers": [
+      {
+        "id": "ap-southeast-1",
+        "type": "s3",
+        "bucket": "bifrost-logs-singapore",
+        "region": "ap-southeast-1",
+        "prefix": "bifrost",
+        "compress": true,
+        "role_arn": "arn:aws:iam::123456789012:role/BifrostReadSingaporeLogs"
+      }
+    ]
+  }
+}
+```
+
+The Singapore deployment mirrors it: `ap-southeast-1` in `object_storage`, `ap-south-1` under `object_storage_peers`.
+
+Each region needs its own config, because its `id` and its peer list differ. `id`, `prefix`, `type`, `format` and `compression` are plain strings and do not resolve `env.` references: a peer whose `prefix` is `env.LOG_PREFIX` looks for objects under the literal `env.LOG_PREFIX/`. The bucket, endpoint, region and credential fields resolve them as usual.
+
+| Field | Description |
+|-------|-------------|
+| `object_storage.id` | Names this bucket on the log rows whose payloads it holds. Up to 64 characters. Required when `object_storage_peers` is set |
+| `object_storage_peers` | Other regions' buckets. Each entry takes the `object_storage` fields and a required `id` |
+
+Bifrost refuses to start if `object_storage_peers` is set and `object_storage.id` is missing, if a peer has no `id`, if two buckets share an `id`, or if an `id` is longer than 64 characters.
+
+### Permissions
+
+A node needs the usual permissions on its own bucket (see [Required IAM permissions](#required-iam-permissions)). On a peer S3 bucket it reads and deletes, and never writes:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PeerBucket",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": "arn:aws:s3:::bifrost-logs-singapore"
+    },
+    {
+      "Sid": "PeerObjects",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::bifrost-logs-singapore/*"
+    }
+  ]
+}
+```
+
+`s3:ListBucket` makes a read of a missing key answer not-found instead of access denied, which is what the startup check relies on. Add `kms:Decrypt` on the peer bucket's key if it uses KMS. Use `role_arn` on the peer entry to assume a role that the bucket owner grants, so no static keys move between regions. On GCS, grant `storage.objects.get` and `storage.objects.delete`, for example a custom role with those two permissions; `roles/storage.objectViewer` alone cannot delete. On Azure, `Storage Blob Data Reader` cannot delete either, so grant `Storage Blob Data Contributor` on the peer container, or a custom role with read and delete on blobs. The startup check only reads, so no create permission is needed anywhere.
+
+### Things to know
+
+- **Retention runs per bucket.** The retention cleaner deletes database rows only. Give every regional bucket its own lifecycle rule with the same retention, which also expires the copies that moves leave behind, as described in [What does NOT get deleted automatically](#what-does-not-get-deleted-automatically).
+- **Set `id` before regions share a database.** Rows written without an `id` have no `object_store_id`, and every node reads them from its own bucket. Logs another region wrote that way stay unreadable outside that region.
+- **Keep ids stable.** Rows keep the `id` they were written with, so do not rename an `id` once rows carry it.
+- **An unreachable peer does not stop startup.** Bifrost logs a warning and starts. That region's logs open without their payload until the peer answers.
+- **Unknown ids are skipped.** A row naming an `id` the node has no config for opens without its payload, and Bifrost logs a warning naming the missing `id`. Deleting the log leaves its object in place. A late update still writes the row's columns, but its payload is not uploaded. MCP tool log and A2A log updates that change a body return an error and change nothing.
+- **Opening another region's log is a cross-region read.** Expect that region's latency and your cloud's inter-region transfer cost per log opened. The list view reads only the database and is unaffected.
+- **Helm.** The chart has no values for `id` or `object_storage_peers` yet. Use [BYO config.json](#byo-config-json).
 
 ## Configuration via Helm
 
-The Bifrost Helm chart at `helm-charts/bifrost/` does not expose dedicated values for `logs_store.object_storage`. It renders the same `config.json` schema documented above, so you supply the block under the chart's `bifrost.*` configuration tree (or mount your own `config.json` via an existing ConfigMap/Secret).
-
-### Inline values
+Use the chart's `storage.logsStore.objectStorage` values. For Azure identity mode:
 
 ```yaml
-bifrost:
+storage:
   logsStore:
-    enabled: true
-    type: sqlite
-    config:
-      path: /app/data/logs.db
     objectStorage:
-      type: s3
-      bucket: env.AWS_S3_BUCKET
-      region: env.AWS_REGION
-      accessKeyId: env.AWS_ACCESS_KEY_ID
-      secretAccessKey: env.AWS_SECRET_ACCESS_KEY
-      prefix: bifrost/logs
+      enabled: true
+      type: azure
+      bucket: bifrost-logs
+      endpoint: https://myaccount.blob.core.windows.net
+      prefix: bifrost
       compress: true
 ```
 
-For GCS, substitute the `objectStorage` block:
-
-```yaml
-bifrost:
-  logsStore:
-    enabled: true
-    type: sqlite
-    config:
-      path: /app/data/logs.db
-    objectStorage:
-      type: gcs
-      bucket: env.GCS_BUCKET
-      credentialsJson: env.GCS_KEY
-      projectId: env.GCP_PROJECT_ID
-      prefix: bifrost/logs
-      compress: true
-```
-
-The chart converts camelCase keys to the `snake_case` form Bifrost expects when it writes the runtime `config.json`. Provide the referenced env vars (`AWS_*`, `GCS_*`) through `extraEnv`, `envFrom`, or an existing Kubernetes Secret.
+For connection-string authentication, replace `endpoint` with `existingSecret` naming a Kubernetes Secret. Its default key is `connection-string`; override it with `connectionStringKey`. See [Helm storage](/deployment-guides/helm/storage#azure-blob-storage) for an example.
 
 ### BYO config.json
 

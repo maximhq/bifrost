@@ -2,13 +2,15 @@ package schemas
 
 import (
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"path"
 	"strings"
 )
 
 // PassthroughPolicy limits the routes a provider's HTTP passthrough endpoints forward.
-// A nil policy forwards every route; an empty AllowedRoutes forwards none.
+// A nil policy forwards every route, except that a virtual-key caller on a built-in provider
+// reaches only the provider's inference routes; an empty AllowedRoutes forwards none.
 type PassthroughPolicy struct {
 	AllowedRoutes []PassthroughRouteRule `json:"allowed_routes"`
 }
@@ -135,15 +137,27 @@ func matchPassthroughSegment(pattern, segment string) bool {
 }
 
 type BifrostPassthroughRequest struct {
-	Provider    ModelProvider // provider extracted from path or body, used for key selection when non-empty
-	Model       string        // model extracted from path or body, used for key selection when non-empty
-	Method      string
-	Path        string // stripped path, e.g. "/v1/fine-tuning/jobs"
-	APIVersion  string // version segment stripped with the route prefix, e.g. "v1beta1"; empty when none
-	RawQuery    string // raw query string, no "?"
-	UpstreamURL string // optional base URL override for host-backed passthrough routes
-	Body        []byte
-	SafeHeaders map[string]string // client headers; auth stripped unless the caller's OAuth/JWT bearer is the upstream credential (Anthropic sk-ant-oat, OpenAI JWT)
+	Provider     ModelProvider // provider extracted from path or body, used for key selection when non-empty
+	BaseProvider ModelProvider // built-in provider whose API the route speaks, set before plugins run; differs from Provider for a custom provider, empty means Provider
+	Model        string        // model extracted from path or body, used for key selection when non-empty
+	Method       string
+	Path         string // stripped path, e.g. "/v1/fine-tuning/jobs"
+	APIVersion   string // version segment stripped with the route prefix, e.g. "v1beta1"; empty when none
+	RawQuery     string // raw query string, no "?"
+	UpstreamURL  string // optional base URL override for host-backed passthrough routes
+	Body         []byte
+	BodySource   BodySource          // multipart body as an exact-length stream, set instead of Body; see PassthroughBodySourceSender
+	Form         *multipart.Form     // parsed multipart form (fields, file headers) behind BodySource; valid during the request
+	FormTypes    map[string][]string // Content-Type of each Form.Value part, by name and index; nil when unknown
+	SafeHeaders  map[string]string   // client headers; auth stripped unless the caller's OAuth/JWT bearer is the upstream credential (Anthropic sk-ant-oat, OpenAI JWT)
+}
+
+// PassthroughBodySourceSender is implemented by providers whose Passthrough and
+// PassthroughStream send BifrostPassthroughRequest.BodySource as a stream. For any other provider
+// Bifrost reads BodySource into Body before the call, so providers that need the bytes keep
+// working unchanged.
+type PassthroughBodySourceSender interface {
+	SendsPassthroughBodySource()
 }
 
 // BifrostPassthroughUsage carries usage data extracted by the provider at stream
@@ -155,6 +169,8 @@ type BifrostPassthroughUsage struct {
 	ServiceTier  *BifrostServiceTier // Served tier, e.g. "priority", "fast", "flex", or "ultrafast".
 	Speed        *string             // "fast" | "standard" — speed actually served (Anthropic fast mode); drives fast-mode billing
 	InferenceGeo *string             // "us" | "global" — inference geography served (Anthropic data residency); drives the 1.1x US multiplier
+
+	Iterations []ResponsesResponseUsage // per-pass breakdown as sent (Anthropic usage.iterations[]); advisor passes are priced from it
 
 	// Image generation / edit / variation
 	ImageUsage   *ImageUsage
@@ -182,6 +198,9 @@ type BifrostPassthroughUsage struct {
 	Cost *BifrostCost
 }
 
+// PassthroughModelListFilter rewrites a provider's raw model-list body, keeping only the models keep accepts.
+type PassthroughModelListFilter func(body []byte, keep func(model string) bool) ([]byte, error)
+
 type BifrostPassthroughResponse struct {
 	StatusCode       int
 	Headers          map[string]string
@@ -189,6 +208,23 @@ type BifrostPassthroughResponse struct {
 	ExtraFields      BifrostResponseExtraFields
 	Path             string                   // stripped provider path, e.g. "/v1/chat/completions"
 	PassthroughUsage *BifrostPassthroughUsage // usage extracted by the provider for billing — set on the unary response (non-streaming) or the final streaming chunk; nil when no billable usage could be extracted
+	ServedModel      string                   // model or agent the upstream reports running, for requests that named none (an Interactions poll)
+	ProviderJob      *BifrostPassthroughJob   // provider-side run the response reports on; its usage is billed at settlement, not on this request
+}
+
+// BifrostPassthroughJob is a run the provider keeps and reports on every read, such as a Gemini
+// Interaction. Every read of a finished run repeats its full usage, so the usage rides here instead
+// of on PassthroughUsage: the request that read it is not charged, and the run is settled once.
+type BifrostPassthroughJob struct {
+	ID         string                   // provider-side run id
+	Status     string                   // provider status as reported
+	Terminal   bool                     // the provider will not advance the run further
+	Created    bool                     // this request started the run
+	PollPath   string                   // stripped provider path that reads the run by id
+	APIVersion string                   // version segment PollPath is served under
+	Usage      *BifrostPassthroughUsage // the run's usage as of this read
+	// SearchQueries is how many searches the run made, set when the read named no model to count them by.
+	SearchQueries int
 }
 
 type PassthroughLogParams struct {
@@ -204,3 +240,12 @@ type PassthroughLogParams struct {
 
 	MultipartSummary bool `json:"multipart_summary,omitempty"` // request body logged as its form fields and file sizes, not raw
 }
+
+// The ChatGPT Codex surface: the one OpenAI upstream that takes the caller's ChatGPT sign-in token,
+// and the two operations Codex calls through a gateway. The transport registers exactly these, and
+// core trusts a host-backed request only when it names this host and one of these operations.
+const (
+	ChatGPTUpstreamURL        = "https://chatgpt.com"
+	ChatGPTCodexModelsPath    = "/backend-api/codex/models"
+	ChatGPTCodexResponsesPath = "/backend-api/codex/responses"
+)

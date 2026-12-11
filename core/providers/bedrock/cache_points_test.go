@@ -2,6 +2,7 @@ package bedrock
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"strconv"
 	"testing"
@@ -398,6 +399,7 @@ func TestToBedrockChatCompletionRequest_ToolCallCacheControlBecomesCachePoint(t 
 		t.Fatalf("block 2 must be the unmarked berlin toolUse with no cachePoint after it, got %+v", blocks[2])
 	}
 }
+
 // TestToBedrockChatCompletionRequest_TopLevelCacheControlBecomesCachePoint is the Chat
 // Completions twin of the Anthropic-ingress test for issue #8541: a top-level cache_control
 // carried in ExtraParams becomes a cachePoint after the last cacheable block of the last message.
@@ -435,8 +437,8 @@ func TestToBedrockChatCompletionRequest_TopLevelCacheControlBecomesCachePoint(t 
 }
 
 // BenchmarkToBedrockResponsesRequestTopLevelCacheControl measures the automatic-caching
-// translation (issue #8541). "absent" is the common case and must not allocate more than before;
-// "present" pays one ExtraParams clone and one cachePoint insert.
+// translation (issue #8541) and the Converse-only key drop. "absent" is the common case and must
+// not allocate more than before; "present", "safeguards" and "both" each pay one ExtraParams clone.
 func BenchmarkToBedrockResponsesRequestTopLevelCacheControl(b *testing.B) {
 	build := func(extra map[string]interface{}) *schemas.BifrostResponsesRequest {
 		return &schemas.BifrostResponsesRequest{
@@ -453,9 +455,20 @@ func BenchmarkToBedrockResponsesRequestTopLevelCacheControl(b *testing.B) {
 		name  string
 		extra func() map[string]interface{}
 	}{
-		{"absent", func() map[string]interface{} { return map[string]interface{}{"requestMetadata": map[string]string{"k": "v"}} }},
+		{"absent", func() map[string]interface{} {
+			return map[string]interface{}{"requestMetadata": map[string]string{"k": "v"}}
+		}},
 		{"present", func() map[string]interface{} {
 			return map[string]interface{}{"cache_control": &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral}}
+		}},
+		{"safeguards", func() map[string]interface{} {
+			return map[string]interface{}{"safeguards": json.RawMessage(`[{"type":"dangerous_tool_use","classifier_context":{}}]`)}
+		}},
+		{"both", func() map[string]interface{} {
+			return map[string]interface{}{
+				"cache_control": &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral},
+				"safeguards":    json.RawMessage(`[{"type":"dangerous_tool_use","classifier_context":{}}]`),
+			}
 		}},
 	}
 	for _, c := range cases {
@@ -467,6 +480,53 @@ func BenchmarkToBedrockResponsesRequestTopLevelCacheControl(b *testing.B) {
 				req := build(c.extra())
 				b.StartTimer()
 				if _, err := ToBedrockResponsesRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkToBedrockChatCompletionRequestConverseOnlyParams measures the chat Converse builder's
+// extra-param copy. "absent" is the common case and must not allocate more than before; a request
+// carrying cache_control, safeguards or both pays one ExtraParams clone.
+func BenchmarkToBedrockChatCompletionRequestConverseOnlyParams(b *testing.B) {
+	safeguards := json.RawMessage(`[{"type":"dangerous_tool_use","classifier_context":{}}]`)
+	build := func(extra map[string]interface{}) *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{
+			Provider: schemas.Bedrock,
+			Model:    "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+			Input: []schemas.ChatMessage{
+				{Role: schemas.ChatMessageRoleSystem, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("You are terse.")}},
+				{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Say OK.")}},
+			},
+			Params: &schemas.ChatParameters{ExtraParams: extra},
+		}
+	}
+	cases := []struct {
+		name  string
+		extra func() map[string]interface{}
+	}{
+		{"absent", func() map[string]interface{} {
+			return map[string]interface{}{"requestMetadata": map[string]string{"k": "v"}}
+		}},
+		{"cache_control", func() map[string]interface{} {
+			return map[string]interface{}{"cache_control": &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral}}
+		}},
+		{"safeguards", func() map[string]interface{} { return map[string]interface{}{"safeguards": safeguards} }},
+		{"both", func() map[string]interface{} {
+			return map[string]interface{}{"cache_control": &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral}, "safeguards": safeguards}
+		}},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				req := build(c.extra())
+				b.StartTimer()
+				if _, err := ToBedrockChatCompletionRequest(ctx, req); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -774,5 +834,240 @@ func TestToBedrockChatCompletionRequest_ToolResultCacheControlBecomesSiblingCach
 	}
 	if blocks[2].ToolResult == nil || blocks[2].ToolResult.ToolUseID != "toolu_berlin" {
 		t.Fatalf("block 2 must be the unmarked berlin toolResult with no cachePoint after it, got %+v", blocks[2])
+	}
+}
+
+// TestBedrockPromptCacheBreakpointBecomesCachePoint pins that an OpenAI
+// prompt_cache_breakpoint reaches Converse as a cachePoint on both request shapes.
+func TestBedrockPromptCacheBreakpointBecomesCachePoint(t *testing.T) {
+	breakpoint := &schemas.PromptCacheBreakpoint{Mode: schemas.Ptr("explicit"), TTL: schemas.Ptr("12h")}
+	hasCachePoint := func(messages []BedrockMessage) bool {
+		for _, m := range messages {
+			for _, b := range m.Content {
+				if b.CachePoint != nil {
+					if b.CachePoint.TTL != nil {
+						t.Errorf("a 12h breakpoint must fall back to the default lifetime, got ttl %q", *b.CachePoint.TTL)
+					}
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	t.Run("responses", func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		result, err := ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    "anthropic.claude-sonnet-4-6",
+			Input: []schemas.ResponsesMessage{{
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("stable prefix"),
+					PromptCacheBreakpoint: breakpoint,
+				}}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !hasCachePoint(result.Messages) {
+			t.Fatalf("expected a cachePoint for the breakpoint, got %+v", result.Messages)
+		}
+	})
+
+	t.Run("chat", func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		result, err := ToBedrockChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+			Provider: schemas.Bedrock,
+			Model:    "anthropic.claude-sonnet-4-6",
+			Input: []schemas.ChatMessage{{
+				Role: schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
+					Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("stable prefix"),
+					PromptCacheBreakpoint: breakpoint,
+				}}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !hasCachePoint(result.Messages) {
+			t.Fatalf("expected a cachePoint for the breakpoint, got %+v", result.Messages)
+		}
+	})
+}
+
+// TestStripNonTextCachePoints pins the Nova rule: a message cachePoint survives only directly
+// after a text block. Nova 400s on one after a toolResult or an image with "extraneous key
+// [cachePoint] is not permitted".
+func TestStripNonTextCachePoints(t *testing.T) {
+	req := &BedrockConverseRequest{Messages: []BedrockMessage{{
+		Role: BedrockMessageRoleUser,
+		Content: []BedrockContentBlock{
+			{Text: new("prefix")},
+			{CachePoint: cachePoint()},
+			{CachePoint: cachePoint()},
+			{ToolResult: &BedrockToolResult{ToolUseID: "call_1", Content: []BedrockContentBlock{{Text: new("18C")}, {CachePoint: cachePoint()}}}},
+			{CachePoint: cachePoint()},
+			{Image: &BedrockImageSource{Format: "png"}},
+			{CachePoint: cachePoint()},
+		},
+	}}}
+	stripNonTextCachePoints(req)
+
+	content := req.Messages[0].Content
+	if len(content) != 4 || content[0].Text == nil || content[1].CachePoint == nil || content[2].ToolResult == nil || content[3].Image == nil {
+		t.Fatalf("want [text cachePoint toolResult image], got %+v", content)
+	}
+	if inner := content[2].ToolResult.Content; len(inner) != 1 || inner[0].Text == nil {
+		t.Errorf("a cachePoint nested in a toolResult must go too, got %+v", inner)
+	}
+}
+
+// TestBedrockNovaCachePointsOnlyAfterText drives the chat and responses converters for Nova and
+// Claude with breakpoints on text, an image and a tool result. Nova keeps only the text one;
+// Claude keeps all three.
+func TestBedrockNovaCachePointsOnlyAfterText(t *testing.T) {
+	breakpoint := &schemas.PromptCacheBreakpoint{Mode: schemas.Ptr("explicit")}
+	const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	countAfter := func(messages []BedrockMessage) (afterText, other int) {
+		for _, m := range messages {
+			for j, b := range m.Content {
+				if b.CachePoint == nil {
+					continue
+				}
+				if j > 0 && m.Content[j-1].Text != nil {
+					afterText++
+				} else {
+					other++
+				}
+			}
+		}
+		return afterText, other
+	}
+	chatInput := []schemas.ChatMessage{
+		{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeText, Text: new("stable prefix"), PromptCacheBreakpoint: breakpoint},
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: png}, PromptCacheBreakpoint: breakpoint},
+		}}},
+		{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+			ID: new("call_1"), Type: new("function"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: new("get_weather"), Arguments: "{}"},
+		}}}},
+		{Role: schemas.ChatMessageRoleTool, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new("call_1")},
+			Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeText, Text: new("18C"), PromptCacheBreakpoint: breakpoint}}}},
+	}
+	responsesInput := []schemas.ResponsesMessage{
+		{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: new("stable prefix"), PromptCacheBreakpoint: breakpoint},
+			{Type: schemas.ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: new(png)}, PromptCacheBreakpoint: breakpoint},
+		}}},
+		{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: new("call_1"), Name: new("get_weather"), Arguments: new("{}")}},
+		{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: new("call_1"),
+			Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: new("18C"), PromptCacheBreakpoint: breakpoint},
+			}}}},
+	}
+
+	for _, tc := range []struct {
+		model            string
+		afterText, other int
+	}{
+		{"amazon.nova-lite-v1:0", 1, 0},
+		{"anthropic.claude-sonnet-4-6", 1, 2},
+	} {
+		t.Run("chat/"+tc.model, func(t *testing.T) {
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			result, err := ToBedrockChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: tc.model, Input: chatInput})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if afterText, other := countAfter(result.Messages); afterText != tc.afterText || other != tc.other {
+				t.Errorf("cachePoints after text = %d, elsewhere = %d; want %d and %d", afterText, other, tc.afterText, tc.other)
+			}
+		})
+		t.Run("responses/"+tc.model, func(t *testing.T) {
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			result, err := ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: tc.model, Input: responsesInput})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if afterText, other := countAfter(result.Messages); afterText != tc.afterText || other != tc.other {
+				t.Errorf("cachePoints after text = %d, elsewhere = %d; want %d and %d", afterText, other, tc.afterText, tc.other)
+			}
+		})
+	}
+}
+
+// TestToBedrockChatCompletionRequest_MessageLevelCacheControlBecomesCachePoint — the
+// AI SDK openai-compatible provider sets cache_control on the message object. Each
+// one must still produce a cachePoint: after the system text and for the tool result.
+// Nova takes no cachePoint after a toolResult, so it keeps only the system one.
+func TestToBedrockChatCompletionRequest_MessageLevelCacheControlBecomesCachePoint(t *testing.T) {
+	var input []schemas.ChatMessage
+	if err := schemas.Unmarshal([]byte(`[
+	  {"role":"system","content":"You are a coding agent.","cache_control":{"type":"ephemeral"}},
+	  {"role":"user","content":"Create notes.txt"},
+	  {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"write","arguments":"{}"}}]},
+	  {"role":"tool","tool_call_id":"call_1","content":"Wrote notes.txt","cache_control":{"type":"ephemeral"}}
+	]`), &input); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	var count func(blocks []BedrockContentBlock) int
+	count = func(blocks []BedrockContentBlock) int {
+		n := 0
+		for _, b := range blocks {
+			if b.CachePoint != nil {
+				n++
+			}
+			if b.ToolResult != nil {
+				n += count(b.ToolResult.Content)
+			}
+		}
+		return n
+	}
+
+	for _, tc := range []struct {
+		model         string
+		messagePoints int
+	}{
+		{"anthropic.claude-sonnet-4-6", 1},
+		{"amazon.nova-pro-v1:0", 0},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			result, err := ToBedrockChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+				Provider: schemas.Bedrock,
+				Model:    tc.model,
+				Input:    input,
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			systemPoints := 0
+			for _, s := range result.System {
+				if s.CachePoint != nil {
+					systemPoints++
+				}
+			}
+			if systemPoints != 1 {
+				t.Fatalf("expected one cachePoint after the system text, got %d: %+v", systemPoints, result.System)
+			}
+
+			messagePoints := 0
+			for _, m := range result.Messages {
+				messagePoints += count(m.Content)
+			}
+			if messagePoints != tc.messagePoints {
+				t.Fatalf("expected %d cachePoint for the tool result, got %d: %+v", tc.messagePoints, messagePoints, result.Messages)
+			}
+		})
 	}
 }

@@ -2,6 +2,31 @@
 
 End-to-end API tests for the Bifrost API using Postman collections and [Newman](https://www.npmjs.com/package/newman) (CLI).
 
+## Immediate registration of management-created provider prefixes
+
+Folder 378 (`provider-prefix-registration`) creates fresh providers with discovery
+disabled and a virtual key weighted toward a competitor. The first native chat
+and streamed `/openai` Responses requests must retain the new provider prefix,
+even when the upstream returns `503`. A missing-key case must return `400` without
+rerouting. Each case removes its providers and virtual key.
+
+Start the local fixture and isolated gateway described in
+[Provider 5xx failover](#provider-5xx-failover-and-429-retry-hint-propagation), setting
+`BIFROST_SETUP_TOKEN=provider-registration-local-token` on that gateway. Then run:
+
+```bash
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "378. Management-created provider prefixes route immediately (provider-prefix-registration)" \
+  --env-var baseUrl=http://127.0.0.1:8790 \
+  --env-var providerErrorFixture=1 \
+  --env-var providerErrorFixtureUrl=http://127.0.0.1:8791 \
+  --env-var setupToken=provider-registration-local-token \
+  --timeout-request 15000 --timeout-script 15000
+```
+
+The folder is skipped unless `providerErrorFixture=1`. Inline-script regression
+checks are included in `node tests/e2e/api/collections/collection-scripts.test.mjs`.
+
 ## Provider secret redaction
 
 The API management collection's `Provider Secret Redaction` folder covers every
@@ -118,6 +143,170 @@ make run-provider-harness-test PROVIDER=openai FEATURE="content-length truncatio
 
 Stop the fixture and isolated gateway with Ctrl+C after testing.
 
+## Sonnet 5.5 caller request surface
+
+These fourteen deterministic cases use a local synthetic Anthropic endpoint and an
+isolated gateway. They make no live provider calls, need no key, no quota and no
+subscription entitlement, and they assert **what Bifrost forwards** — a passing
+case is not evidence that the live Claude API accepts any of these request shapes.
+Run the following commands from the repository root.
+
+Start the fixture in one terminal:
+
+```bash
+node tests/e2e/api/runners/anthropic-request-surface-fixture.mjs
+```
+
+Start a separate gateway in another terminal:
+
+```bash
+surface_fixture_dir=$(mktemp -d)
+cp tests/e2e/api/provider_config/anthropic-request-surface.config.json "$surface_fixture_dir/config.json"
+go run ./transports/bifrost-http -app-dir "$surface_fixture_dir" -host 127.0.0.1 -port 8792
+```
+
+Run the cases in a third terminal:
+
+```bash
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "288. Sonnet 5.5 caller request surface (sonnet-5-5-surface)" \
+  --env-var baseUrl=http://127.0.0.1:8792 \
+  --env-var anthropicRequestSurfaceFixture=1
+```
+
+Each request carries its case name in the user message. The fixture looks the case
+up in `runners/lib/anthropic-request-surface.mjs`, compares the reasoning and
+sampling surface it received — `thinking` and its `budget_tokens`,
+`output_config.effort`, `temperature`, `top_p`, `top_k`, and the
+`interleaved-thinking-2025-05-14` beta header — against the request the caller
+sent, and answers 200 only on an exact match. Otherwise it answers 400 naming
+every field that drifted, so a wrong forwarded request fails loudly instead of
+passing on an uninspected 200.
+
+Four cases are red before the caller-request-surface fix and green after:
+`between_tools` thinking carrying a sibling `thinking.display`; `enabled` +
+`budget_tokens` on both the typed path and the `claude-cli` raw path; and a
+caller-sent effort. Ten are invariance controls that must pass on both trees:
+bare `between_tools` on unary, streaming and `count_tokens`, the raw path's
+already-correct sampling tuple, the three typed sampling cases, and
+`claude-sonnet-5` keeping its adaptive rewrite, its raw-path asymmetry and its
+dropped count sampling. `count_tokens` still deletes `temperature` for every
+model on both paths; the count cases pin that deletion rather than change it.
+
+The three typed sampling cases are controls rather than fixes: this model family
+is adaptive-only, and the typed converter drops `temperature`/`top_p` and deletes
+`top_k` for it because the provider is recorded as rejecting the three. This
+change therefore leaves sampling stripped and expects the same wire stock
+produces. The `sampling-raw` control still forwards all three, so the typed/raw
+divergence stays visible in the table rather than being resolved in the direction
+that could only add provider rejections.
+
+The three bare `between_tools` cases are controls rather than fixes because
+upstream PR #7665 landed while this change was in review: it carries
+`thinking.type` through the neutral reasoning parameters, so that shape is
+already forwarded. What those parameters still cannot carry is a sibling
+`thinking.display`, which stock's typed path drops and its raw path forwards —
+that is the one `between_tools` case still counted as a fix above: red on the
+stock tree, green on this one. The `stock` column in
+`runners/lib/anthropic-request-surface.mjs` records both baselines so this
+distinction is checked rather than described.
+
+Folder `118. Claude Sonnet 5.5 between_tools thinking type (between-tools)`
+already covers bare `between_tools` against live providers through
+`x-bf-send-back-raw-request`, and this folder does not duplicate it: its three
+bare `between_tools` cases are the controls described above, and the eleven
+others pin shapes folder 118 does not send — a sibling `thinking.display`, the
+legacy `enabled` + `budget_tokens` form, a caller-sent effort beside a restored
+thinking, and the `temperature`/`top_p`/`top_k` tuple. The two folders also
+carry different feature keywords (`between-tools` and `sonnet-5-5-surface`), so
+a scoped run selects one or the other.
+
+The cases are skipped unless `anthropicRequestSurfaceFixture=1`.
+
+The fixture's verdict logic is pure and covered offline by
+`runners/lib/anthropic-request-surface.test.mjs` (`make test-harness-runner-lib`),
+which drives every case three ways: the request the caller sent is accepted, each
+single-field drift off it is rejected, and the body upstream forwards today is
+rejected for exactly the four cases above. The same file drives the fixture's
+HTTP handler directly, with no port bound, so an unknown or malformed request
+target is answered 404 rather than thrown on — a throw there rejects the async
+listener's promise, answers nothing, and takes the fixture down mid-folder.
+
+## Rate limits that leave cached read tokens out
+
+Folder `447. Rate limits that leave cached read tokens out (cached read rate limit) [SERIAL]` runs
+against local synthetic Anthropic and Bedrock endpoints and an isolated gateway. It makes
+no live provider calls and needs no key. The fixture answers every request with 100
+uncached input tokens, 9000 cache reads, 300 cache writes and 20 output tokens: Anthropic
+Messages unary or streamed on port 8801, and Bedrock Converse, ConverseStream (AWS event
+stream frames), InvokeModel and InvokeModelWithResponseStream (Anthropic events in base64
+`chunk` frames) over TLS on port 8804, with a plain-HTTP control port on
+8805 (`GET /__connects` lists the Bedrock requests it answered). The Bedrock provider takes
+endpoint overrides and a trusted CA but no plain-HTTP base URL, so the fixture mints a CA
+at start and writes the gateway config with it. The fixture also serves the empty pricing
+and model-parameters datasheets a fresh gateway downloads at boot (`GET /pricing.json` and
+`GET /model-parameters.json` on 8801), and the config points the gateway at them, so the
+run itself needs no outbound network.
+
+The gateway config is written by the fixture from
+`tests/e2e/api/provider_config/cached-read-rate-limit.config.json`, with its ports and CA filled
+in. It seeds the governance through startup config: keys whose request is charged to a limit that
+counts cached reads (by default, or with `exclude_cached_read_tokens: false`) and to a limit
+that leaves them out, a Bedrock key charged the same way, plus two keys with a 2000-token cap,
+one leaving reads out and one counting them.
+
+Run the folder with one command from the repository root:
+
+```bash
+make run-cached-read-rate-limit-harness [BINARY=path/to/bifrost-http] [FIXTURE_PORT=8801] [HARNESS_PORT=8802]
+```
+
+The fixture listens on `FIXTURE_PORT`, its Bedrock endpoint on `FIXTURE_PORT`+3 and its control
+port on `FIXTURE_PORT`+4; the gateway listens on `HARNESS_PORT`. Each run uses a fresh private
+app dir: the runner (`runners/run-cached-read-rate-limit-harness.sh`) starts the fixture and
+waits until it has written the gateway config, starts the gateway and waits for `/health`,
+checks that the gateway it started owns the listening port, runs the folder with Newman, and
+on every exit, an interrupt included, stops everything and removes the directory. It refuses
+to start when any of its ports is already in use. Read the script to run one step on its own.
+CI does not run the folder. The folder is tagged `[SERIAL]`: its cap cases depend on the
+requests before them, so a filtered run of the provider harness (`FEATURE=`, `RERUN_FAILED=1`)
+that selects any of its requests runs the whole folder.
+
+Prerequisites, set up once while online: Node.js at the version in the repository's `.nvmrc`
+(the fixture needs `crc32` from `node:zlib`, which older releases lack, and the runner refuses
+a Node without it), `newman` and `newman-reporter-htmlextra` installed globally (the target
+installs them with `npm install -g` when they are missing), and a gateway binary. Pass one
+with `BINARY=` to skip the build; without it the target runs `make build LOCAL=1`, which needs
+the Go workspace (`make setup-workspace`, once), and builds the UI with the Go module and npm
+caches. The runner also uses `openssl` (the fixture mints its TLS certificates with it),
+`curl`, `nc`, and `ss` or `lsof`: it checks for each before starting anything and fails by
+name when one is missing. With those in place the run needs no provider credentials and no
+outbound access.
+
+Each case reads a key's counters from memory (`?from_memory=true`), sends one request,
+polls until the request is counted, and asserts what each limit charged: the gross for a
+limit that counts cached reads, the gross minus the reads for one that leaves them out,
+and one request on both. The cap cases admit three requests under a cap that leaves
+reads out and refuse the second request under the same cap counting them. The Bedrock
+cases send native `/bedrock` Converse, ConverseStream, InvokeModel and
+InvokeModelWithResponseStream (thinking on for both Invoke cases, so the provider calls
+InvokeModel and InvokeModelWithResponseStream upstream), re-read each stream's counters
+two seconds after it was counted to show it was charged once, and read the fixture's control port to show each
+case reached its own runtime API. The set-through-the-API cases create a key through the
+governance API whose own limit leaves reads out and whose Anthropic provider limit names no
+flag, then update it twice: caps only on the key limit (the flag is kept) with the flag set on
+the provider limit, then an explicit `false` on the key limit with caps only on the provider
+limit. After each write they read each limit's flag from memory and check that one request is
+charged gross minus reads to each limit that leaves reads out and gross to the other; the key
+is deleted at the end. The new-provider-config cases, after the Bedrock call count, create a
+key with no provider configs and add a Bedrock provider config through an update whose rate
+limit names only `exclude_cached_read_tokens`: no limit is stored. A later update gives that
+config a cap without the flag, and one Converse request is charged the gross, cached reads
+included. The cap cases
+need unused caps, which each run of the target provides with its fresh gateway. The cases are skipped unless
+`cachedReadRateLimitFixture=1`. The fixture's handler is covered offline by
+`runners/lib/cached-read-rate-limit.test.mjs` (`make test-harness-runner-lib`).
+
 ## Extra-content-only stream deltas
 
 Folder 266 pins that OpenAI-compatible chat streams forward chunks whose delta carries only
@@ -132,6 +321,45 @@ Start the fixture and the isolated gateway as in
 
 ```bash
 make run-provider-harness-test PROVIDER=openai FEATURE="extra content deltas" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
+```
+
+## Provider-reported zero cost
+
+Folder 391 pins that a provider's zero `usage.cost` reaches the client as
+`"cost": {"total_cost": 0}` and not as `"cost": {}`. The fixture model `upstream-zero-cost`
+answers like `upstream-ok` and reports `usage.cost: 0`. The native `/v1/chat/completions` cases
+check the non-streaming response and the streamed usage chunk; the OpenAI SDK route case checks
+that the bare `cost: 0` is still there. These cases make no live provider calls and are skipped
+unless `providerErrorFixture=1`.
+
+Start the fixture and the isolated gateway as in
+[Fixed-length response truncation](#fixed-length-response-truncation), then run:
+
+```bash
+make run-provider-harness-test PROVIDER=openai FEATURE="zero provider cost" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
+```
+
+## Streams the provider fails bill nothing
+
+Folder 430 pins that the turn a provider fails mid-stream is not billed for the usage it
+reported before failing. Three things on such an error are still accounted: the finished
+earlier turns of an injected-tool loop, usage the error itself already carries, and a stored
+run a background create started, which job accounting settles once. The fixture model
+`upstream-usage-truncated` is priced in the fixture's datasheet; streamed, it sends `hello` and a
+usage frame, then ends with no `finish_reason` and no `[DONE]`, which the gateway reports as a
+truncated upstream stream. On the native and OpenAI SDK chat routes the log row must be an error
+with no cost. The control case requests the same model without streaming and must be logged with
+cost 0.012, which proves the price loaded. Only a turn Bifrost ended (client cancellation, the
+request deadline, an idle timeout, a line over the reader's size limit) bills the usage reported so far; `run-stream-cancellation.mjs`
+covers cancellation. These cases make no live provider calls and are skipped unless `providerErrorFixture=1`.
+
+The cases read `/api/logs`, so the gateway needs the setup token the augmented collection sends.
+Start the fixture as in [Fixed-length response truncation](#fixed-length-response-truncation),
+start the gateway with `BIFROST_SETUP_TOKEN=bifrost-e2e-setup-token` in front of its `make dev`
+line, then run:
+
+```bash
+make run-provider-harness-test PROVIDER=openai FEATURE="stream failure billing" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
 ```
 
 ## Provider 5xx failover and 429 retry-hint propagation
@@ -174,6 +402,11 @@ fallback once. A model may carry a `~tag` suffix (`upstream-500~run-1-a1`): the 
 picks the behaviour and the hit is counted under the full name, so a case counts its own attempts.
 `test-key` is the only credential it accepts: a request whose `Authorization` header carries any
 other bearer is refused with 401, as a provider refuses a caller's direct key.
+
+The fixture also answers `POST /v1/audio/transcriptions` the way OpenAI answers audio with no
+speech: `upstream-transcribe-empty` returns 200 with an empty body and `upstream-transcribe-newline`
+returns 200 with `"\n"`, whatever the `response_format`. Folder 341 runs on these, so swap its name
+into `--folder` above to run it.
 The same gateway config also registers an Azure key; the fixture answers model `azure-filtered` on
 `/openai/v1/chat/completions` with Azure `prompt_filter_results` and per-choice `content_filter_results`,
 which is how the dropped-annotation defect was measured. Model `azure-prompt-blocked` answers the way
@@ -182,6 +415,30 @@ classification under `innererror.content_filter_result` on `/openai/v1/chat/comp
 `/openai/v1/completions`, and under `content_filters` on `/openai/v1/responses`. Folder 270 runs against
 it (`FEATURE="azure content filter errors"`).
 The cases are skipped unless `providerErrorFixture=1`.
+
+Cases 154.9 and 154.10 (`anthropic error code`) use the same isolated profile's Anthropic key.
+The fixture answers `/v1/messages` for `upstream-anthropic-error-code` with an
+Anthropic-style HTTP 429 envelope containing `error.code: "quota_exceeded"`.
+Case 154.9 sends `POST /v1/chat/completions` and case 154.10 sends `POST /v1/responses`
+through Bifrost; both assert the outward 429, code, type and message. They require no
+live provider credentials. `/anthropic/v1/messages` has no case: Anthropic's own error
+envelope has no `code` field, so that route drops the code by design.
+
+Validate and select just these cases from the repository root:
+
+```bash
+mkdir -p tmp
+node tests/e2e/api/runners/augment-provider-harness.mjs --source tests/e2e/api/collections/provider-harness.json --out tmp/anthropic-error-code-augmented.json
+node tests/e2e/api/runners/filter-collection.mjs --source tmp/anthropic-error-code-augmented.json --out tmp/anthropic-error-code-filtered.json --provider anthropic --feature "anthropic error code"
+```
+
+With the fixture and isolated gateway started as above, run:
+
+```bash
+newman run tmp/anthropic-error-code-filtered.json \
+  --env-var baseUrl=http://127.0.0.1:8790 \
+  --env-var providerErrorFixture=1
+```
 
 The fixture also serves the two datasheets a fresh gateway downloads on first start (the config's `framework.pricing` URLs point at it), including the model-parameters row that makes `gpt-5-pro` Responses-only, which is what makes folder 160's chat request convert. The run therefore needs no network. Starting the gateway with `HTTPS_PROXY=http://127.0.0.1:9` is a cheap proof: loopback is exempt from proxying, so only an accidental external call would fail.
 
@@ -300,6 +557,150 @@ The cases are skipped unless `bedrockEndpointFixture=1`.
 
 Stop the fixture and isolated gateway with Ctrl+C after testing.
 
+## Workload identity federation
+
+These deterministic cases run Anthropic Workload Identity Federation end to end against a local
+stand-in for the token endpoint and the Messages API. They make no live call and need no key and no
+federation rule. Folder 297 pins what real Anthropic answers to an unregistered federation; this
+folder pins the success path, the token lifecycle and the failure modes. Run the following commands
+from the repository root.
+
+The gateway reads identity token files only from `BIFROST_OIDC_ALLOWED_CREDENTIAL_DIRS`, an
+environment variable on purpose, so the cases run on their own gateway rather than on `make dev`.
+
+Start the fixture in one terminal. It writes the identity token files the config names under
+`tmp/wif-fixture`, so start it before the gateway:
+
+```bash
+node tests/e2e/api/runners/wif-fixture.mjs
+```
+
+Start a separate gateway in another terminal:
+
+```bash
+wif_dir=$(pwd)/tmp/wif-fixture
+wif_app_dir=$(mktemp -d)
+sed "s#__WIF_FIXTURE_DIR__#$wif_dir#g" tests/e2e/api/provider_config/workload-identity.config.json > "$wif_app_dir/config.json"
+BIFROST_OIDC_ALLOWED_CREDENTIAL_DIRS="$wif_dir/tokens" WIF_FIXTURE_TOKEN_FILE="$wif_dir/tokens/config-file.jwt" \
+  go run ./transports/bifrost-http -app-dir "$wif_app_dir" -host 127.0.0.1 -port 8801
+```
+
+Run the cases in a third terminal:
+
+```bash
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "298. Workload identity federation against a local token endpoint (workload identity fixture)" \
+  --env-var baseUrl=http://127.0.0.1:8801 \
+  --env-var workloadIdentityFixture=1
+```
+
+Every provider in the config is an `anthropic`-based custom provider whose base URL is the fixture's
+`/anthropic` profile. The main key, `wif-config-file`, reads its token from a file named by an `env.`
+reference, the shape a Kubernetes deployment uses. The other keys each pin one behaviour, chosen by
+an `fx` claim inside their identity token: a denied or unavailable exchange, a 200 without a token,
+a redirect, a file outside the allowlist, a rotating file and a single-use (`jti`) file. Cases that
+need a cold credential add a run-scoped inline key and select it with `x-bf-api-key`.
+
+Assertions read what the fixture recorded for an identity (`GET /__wif/hits?sub=...`): exchanges,
+the assertion each one presented, the API routes it reached, and the credential and betas each call
+carried. Cases compare counts before and after, so they rerun against a warm gateway. Three cases
+wait for a short-lived token to reach its refresh window, so the folder takes about 30 seconds.
+
+The fixture's logic is in `runners/lib/wif-fixture.mjs` and is covered offline by
+`runners/lib/wif-fixture.test.mjs` (`make test-harness-runner-lib`): it refuses what Anthropic
+refuses (an exchange without both betas, a reused single-use token, a bearer without the OAuth beta
+or beside `x-api-key`), so a green case means the gateway sent what the real endpoint accepts.
+Another provider gaining workload identity adds a profile there, its providers to the config, and
+cases to the folder named after it.
+
+The cases are skipped unless `workloadIdentityFixture=1`.
+
+Stop the fixture and isolated gateway with Ctrl+C after testing.
+
+## Relay harness
+
+`collections/relay-harness.json` covers Relays (`/relay/{name}/{path}`) end to end: access grants,
+routes and header matchers, pricing and units, budgets and rate limits, body overrides, async jobs,
+upstream auth, streaming, timeouts, Relay Logs and the management API. **Generated, not committed:**
+`runners/build-relay-harness.mjs` builds it from the case modules in `runners/relay-harness/` (one
+per topic) and the shared builders and tables in `runners/lib/relay-harness.mjs`. Add or change a
+relay case there.
+
+`runners/individual/run-newman-relay-harness-tests.sh` generates the collection, starts the relay
+upstream fixture (`runners/relay-upstream-fixture.mjs`, port 8783) and boots its own Bifrost on the
+`harness-relay-*` relays of `tests/integrations/python/config.json`, so it calls nothing outside
+this machine. Folders run in order and share counters and logs.
+
+```bash
+make run-relay-harness-test                                   # builds tmp/bifrost-http first
+make run-relay-harness-test BINARY=tmp/bifrost-http FOLDER="Access: relay grants on virtual keys"
+make run-relay-harness-test HARNESS_PORT=8794 FIXTURE_PORT=8783
+node runners/build-relay-harness.mjs --out /tmp/relay-harness.json   # generate only
+node runners/lib/relay-harness.test.mjs
+```
+
+## Relay and log-store matrix
+
+`runners/run-log-store-matrix.mjs` checks that relays behave as documented and that relay rows
+follow every logging setting the way LLM rows do, on every log store. It is hermetic: every
+upstream is a local server (an echo LLM provider, a programmable relay upstream, an HTTPS twin,
+local HTTP and SOCKS5 proxies, and an S3-compatible bucket), so it needs no keys and makes no
+paid calls.
+
+```bash
+make run-log-store-matrix POSTGRES_URL=postgresql://bifrost:bifrost_password@localhost:5432/postgres PARALLEL=3
+make run-log-store-matrix BINARY=tmp/bifrost-http CELLS=sqlite SUITES=pricing,proxy SKIP_CONTENT_MATRIX=1
+```
+
+It boots one gateway per log-store cell, because the store is read at boot only:
+
+| Cell | Log store |
+|---|---|
+| `sqlite`, `postgres` | RDB store |
+| `sqlite+s3`, `postgres+s3` | Hybrid store over `lib/fake-s3.mjs` |
+| `sqlite+s3-exclude-types` | Hybrid, `relay` and `chat_completion` in `object_storage_exclude_request_types` |
+| `sqlite+s3-exclude-fields` | Hybrid, `request_body` in `object_storage_exclude_fields` |
+| `postgres+s3-multi-region` | Two gateways (`eu`, `us`) on one Postgres database, a fake S3 bucket each, listed as each other's `object_storage_peers` |
+
+Postgres cells need `POSTGRES_URL` (an admin connection; each cell gets a fresh database) and are
+skipped without it.
+
+The `postgres+s3-multi-region` cell runs `run-multi-region-matrix.mjs` instead of the suites below. It
+is the cross-process twin of the `TestHybridMultiStore_*` tests in `framework/logstore`: a chat and a
+relay request are logged on one gateway, then read, listed and deleted through the other. The reads
+must return content only the origin object holds (an earlier chat turn, a relay body tail past the
+2 KiB database preview), the reader's bucket must stay empty, and the deletes must remove the objects
+from the origin bucket. Both directions run, and each gateway's startup log must not report its peer
+as unreachable. It needs `POSTGRES_URL` because the two processes share one logs database.
+
+Against every other cell it runs:
+
+- `run-content-logging-matrix.mjs`: every combination of client, virtual key, per-request
+  header and OTel connector content settings. Each case sends an LLM request and a relay request
+  on the same key and header, and the relay row must keep or drop content exactly as its LLM twin,
+  checked through the API and in the raw `logs` and `relay_logs` rows.
+- `run-relay-matrix.mjs`: the relay suites below. Run it alone against any gateway with
+  `BIFROST_E2E_BASE_URL` (and `--suites`).
+
+| Suite | Covers |
+|---|---|
+| `pricing` | Every usage mapping (source, measure, rate, fee, block, minimum, reported cost, `ignore_upstream_cost`) through an inherit, an override and a waive route, checked against an independent reference of the pricing rules (`lib/relay-matrix.mjs`) |
+| `streaming` | Route `stream` flag, `streaming.paths` and upstream content type, with SSE last-value usage and byte-priced bodies |
+| `billing` | Method, `billable` flag and upstream status |
+| `routes` | Path globs, header matchers, operator headers, route order, disabled routes, `skip_route_check` |
+| `auth` | `bearer`, `header`, `query`, `basic`, `none`, `aws_sigv4`, extra headers, credential stripping |
+| `governance` | Grants, inactive and unknown keys, inference auth, attribution parity with LLM rows, budgets and request limits at key, team and customer level, the request counter LLM and relay traffic share |
+| `settings` | `logging_headers`, `x-bf-lh-*`, `x-bf-dim-*`, key metadata, session ids, user agent and app, `hide_deleted_virtual_keys_in_filters`, query-string redaction, each compared with an LLM row |
+| `logsapi` | Shared filters, stats, histogram bucket sizes, sort, paging and delete on `/api/logs` and `/api/relay-logs` |
+| `network` | Timeouts, stream idle timeout, redirects, TLS with a private CA, unreachable upstreams, a reply past the old 64 MiB cap, a caller that hangs up mid-stream |
+| `proxy` | A relay's `proxy_config` (`http`, `socks5`, `none`, credentials, an HTTPS upstream through CONNECT) and the inherited global proxy |
+| `hybrid` | Offload, previews, hydration, hidden retention, exclusions and deletes, each compared with an LLM row (hybrid cells only) |
+
+A parity check that differs by design is listed in `KNOWN_GAPS` (`lib/relay-matrix.mjs`) and
+reports `GAP`; a listed gap that stops reproducing fails the run as `STALE`. The squid, stunnel
+and microsocks proxy matrix (`make run-e2e-api PROXY=1`) also sends the relay harness's proxy
+pillar row through every proxy cell, with the profile's relays given each cell's proxy.
+
 ## Contents
 
 ### V1 Endpoint Tests
@@ -336,7 +737,7 @@ Stop the fixture and isolated gateway with Ctrl+C after testing.
 
 | Path | Description |
 |------|-------------|
-| `collections/bifrost-routing-wiring.postman_collection.json` | Generated collection asserting how virtual-key gates and per-key catalog gates compose on the routing path: the route each request takes, the error on a refusal, and the stored log. **Generated — do not hand-edit.** |
+| `collections/bifrost-routing-wiring.postman_collection.json` | Generated collection for the routing path: how virtual keys, key and catalog gates, aliases, routing rules, fallbacks and governance load balancing pick the provider, model and key a request takes, the error on a refusal, and the stored log and routing trail. **Generated: do not hand-edit.** |
 | `runners/build-routing-wiring.mjs` | Generator for the collection above; its scenario table is the source of truth. |
 | `runners/individual/run-newman-routing-wiring-tests.sh` | Script to run the routing wiring collection; `--binary` boots a clean server for the run. |
 | `runners/lib/clean-bifrost.sh` | Boots that clean server for both wiring runners: no providers, sqlite stores in a throwaway app dir. |
@@ -637,17 +1038,26 @@ These tests cover the path **HTTP mutation → config write → server-side cata
 hook → read endpoint**: the wiring that keeps the model catalog (`/api/models`,
 `/api/models/details`) in sync with provider and key changes made through the
 management API. Each scenario stands up an isolated custom provider backed by a
-real upstream (the per-provider scenarios run once each for OpenAI, Anthropic and
-Gemini), drives a sequence of mutations, and asserts the catalog reflects each one.
+real upstream, drives a sequence of mutations, and asserts the catalog reflects each one.
 
-What it covers (one scenario per contract):
+What it covers, one scenario per contract, each run once for OpenAI, Anthropic and Gemini:
 
-- **Add provider + key** — a gated key surfaces its allowed model.
-- **Update key model set** — changing a key's allow-list re-gates the catalog.
-- **Disable / re-enable key** — a disabled key drops its models; re-enabling restores them.
-- **Delete one of two keys** — only the deleted key's models drop; the sibling's survive.
-- **Delete provider** — the provider and its models disappear from the catalog.
-- **Alias resolution** — an inference call via a key alias routes to the underlying model.
+- **Add provider + key**: a gated key surfaces its allowed model.
+- **Update key model set**: changing a key's allow-list re-gates the catalog.
+- **Disable / re-enable key**: a disabled key drops its models; re-enabling restores them.
+- **Delete one of two keys**: only the deleted key's models drop; the sibling's survive.
+- **Delete provider**: the provider and its models disappear from the catalog.
+- **Alias resolution**: an inference call via a key alias routes to the underlying model.
+- **Blacklist re-gate**: blacklisting a model removes it from a wildcard key's catalog.
+- **Multi-key union**: two keys gating distinct models both contribute to the list.
+- **Model details gating**: `/api/models/details` lists only what the keys allow, like `/api/models`.
+- **Base models stable**: key changes leave the base model list unchanged.
+
+And once, on one base type:
+
+- **Keyless provider**: the provider is listed but contributes no catalog rows.
+- **Unreachable list-models upstream**: discovery failing keeps the keys' allow-listed models.
+- **Disallowed list-models**: with `list_models` not allowed, discovery never runs and only explicit allow-lists surface.
 
 Run locally (from this directory):
 
@@ -690,10 +1100,15 @@ The only seed-env var it reads is `e2e_seed_prefix`, for run-id namespacing.
 
 ### Routing Wiring Tests
 
-These tests cover how governance and the model catalog compose on the routing
-path. Each scenario creates providers and keys, gates them with a virtual key,
-sends inference, and asserts the route taken (`extra_fields.routing_info`), the
-error on a refusal, and the stored log. Before a scenario's first inference
+These tests cover the routing path: how virtual keys, key and catalog gates,
+aliases, routing rules, request-level and rule fallbacks, and governance load
+balancing decide where a request goes. Each scenario creates providers and keys,
+gates them with a virtual key or a routing rule, sends inference on `/v1`, the
+OpenAI drop-in route or the Anthropic route, and asserts the route taken
+(`extra_fields.routing_info` and the routing headers), the error on a refusal,
+the stored log and its fallback rows, and the routing trail. New routing cases go
+in this suite, or in the model catalog wiring suite when they read the catalog, following
+`.claude/skills/routing-harness/SKILL.md`, not in the provider harness. Before a scenario's first inference
 request, one step polls until the model catalog lists every provider's models and
 asserts nothing about routing; each routing request after it is sent once and
 judged once, so a route that only shows up on a retry fails.
@@ -711,7 +1126,7 @@ node runners/build-routing-wiring.mjs                                           
 It calls real providers through `env.<NAME>` keys, so the server's environment
 needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AZURE_API_KEY` and
 `AZURE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`,
-and `VERTEX_PROJECT_ID` and `VERTEX_CREDENTIALS`. Both wiring collections send the
+and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`. Both wiring collections send the
 setup token on `/api` calls (`BIFROST_SETUP_TOKEN`, default
 `bifrost-e2e-setup-token`), which a server with a setup token and no admin requires.
 
@@ -746,46 +1161,6 @@ Run locally (from this directory):
 ```bash
 ./runners/individual/run-newman-auth-matrix-tests.sh --binary /path/to/bifrost-http
 # options: --port <port> (default 8090), --html, --json, --verbose, --bail
-```
-
-### MCP Auth Tests
-
-| Path | Description |
-|------|-------------|
-| `collections/bifrost-v1-mcp-auth.postman_collection.json` | Asserts inbound `/mcp` authentication across the three server auth modes (`headers` / `both` / `oauth`): discovery gating, the credential connect matrix, the full issuance flow, refresh rotation + family revocation, the revocation window, and the runtime `headers`→`both` upgrade. |
-| `runners/individual/run-newman-mcp-auth-tests.sh` | Builds + starts the upstream MCP server, then boots a fresh server per `client.mcp_server_auth_mode` and runs the collection against each. |
-
-Like the auth-matrix runner, this one **boots its own servers** — each mode needs a
-different boot config. It also builds and starts the upstream MCP server
-(`examples/mcps/http-no-ping-server`) so `/mcp` exposes real tools, and pre-seeds it
-as an MCP client plus two virtual keys (one active, one inactive). It requires a
-built `bifrost-http` binary.
-
-The collection's test scripts branch on the `auth_mode` env-var, so a single
-collection encodes the full matrix. Per mode it asserts:
-
-- **`headers` (default):** discovery endpoints 404; every virtual-key credential
-  (`x-bf-vk`, `Authorization: Bearer <vk>`, `x-api-key`) connects exactly as before;
-  anonymous connects when auth is not enforced; an inactive key never connects. The
-  OAuth surface is invisible.
-- **`both`:** every header-credential outcome is identical to `headers`, and only
-  *adds* JWT acceptance + live discovery; an invalid JWT is rejected with
-  `WWW-Authenticate`.
-- **`oauth`:** header credentials and anonymous are rejected (401 +
-  `WWW-Authenticate`); only issued JWTs connect.
-
-In `both`/`oauth` it also runs the end-to-end issuance flow (dynamic client
-registration, PKCE-S256 authorize, consent bound to a virtual key or to a
-server-minted session, token exchange, JWT connect), then refresh rotation with
-stolen-token family revocation, the revocation window (a revoked grant stops refresh
-while its already-issued access token keeps working until expiry), and — from the
-`headers` boot — the runtime `headers`→`both` upgrade.
-
-Run locally (from this directory):
-
-```bash
-./runners/individual/run-newman-mcp-auth-tests.sh --binary /path/to/bifrost-http
-# options: --port <port> (default 8090), --mcp-port <port> (default 3001), --html, --json, --verbose, --bail
 ```
 
 ### Warp Tests

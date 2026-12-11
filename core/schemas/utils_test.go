@@ -1,11 +1,43 @@
 package schemas
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDocumentCitationsDeepCopyIsolation(t *testing.T) {
+	const content = `[{"type":"text","text":"Budget: $4.2M."}]`
+	chat := ChatMessage{Role: ChatMessageRoleUser, Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{{
+		Type: ChatContentBlockTypeFile, File: &ChatInputFile{FileContent: json.RawMessage(content)},
+		Citations: &Citations{Enabled: Ptr(true)},
+	}}}}
+	copiedChat := DeepCopyChatMessage(chat)
+	require.Equal(t, chat, copiedChat)
+	copiedChat.Content.ContentBlocks[0].File.FileContent[0] = ' '
+	require.Equal(t, content, string(chat.Content.ContentBlocks[0].File.FileContent))
+
+	responses := chat.ToResponsesMessages()[0]
+	copiedResponses := DeepCopyResponsesMessage(responses)
+	require.Equal(t, responses, copiedResponses)
+	copiedResponses.Content.ContentBlocks[0].FileContent[0] = ' '
+	require.Equal(t, content, string(responses.Content.ContentBlocks[0].FileContent))
+
+	output := ResponsesMessage{Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{
+		Type: ResponsesOutputMessageContentTypeText,
+		ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{Annotations: []ResponsesOutputMessageContentTextAnnotation{{
+			Type: "content_block_location", Index: Ptr(0), StartBlockIndex: Ptr(0), EndBlockIndex: Ptr(1),
+			SourceContent: []string{"Budget: ", "$4.2M."}, Source: Ptr("pack"),
+		}}},
+	}}}}
+	copiedOutput := DeepCopyResponsesMessage(output)
+	require.Equal(t, output, copiedOutput)
+	annotation := &copiedOutput.Content.ContentBlocks[0].Annotations[0]
+	annotation.SourceContent[0] = "changed"
+	require.Equal(t, []string{"Budget: ", "$4.2M."}, output.Content.ContentBlocks[0].Annotations[0].SourceContent)
+}
 
 func TestSanitizeImageURLDefaultRejectsNonHTTPSchemes(t *testing.T) {
 	// The no-args overload must keep the historical http/https-only policy. Providers
@@ -239,6 +271,33 @@ func TestIsClefModel(t *testing.T) {
 	}
 }
 
+func TestIsFireworksDecisionModel(t *testing.T) {
+	for _, model := range []string{"accounts/fireworks/models/rune", "fireworks/rune", "rune", "Accounts/Fireworks/Models/Rune", "accounts/fireworks/models/rune-flash"} {
+		assert.True(t, IsFireworksDecisionModel(model), model)
+	}
+	for _, model := range []string{"accounts/fireworks/models/glm-5p3-flash", "accounts/acme/models/rune", "accounts/fireworks/models/runebook", "fireworks/accounts/fireworks/models/rune", "run", ""} {
+		assert.False(t, IsFireworksDecisionModel(model), model)
+	}
+}
+
+func TestIsBasetenDecisionModel(t *testing.T) {
+	for _, model := range []string{"decision-models/baseten-joey-2b-latest", "decision-models/baseten-elephant-9b-latest", "Decision-Models/baseten-mammoth-27b-latest"} {
+		assert.True(t, IsBasetenDecisionModel(model), model)
+	}
+	for _, model := range []string{"zai-org/GLM-5.3", "baseten/decision-models/baseten-joey-2b-latest", "decision-models", ""} {
+		assert.False(t, IsBasetenDecisionModel(model), model)
+	}
+}
+
+func TestIsGeminiDecisionModel(t *testing.T) {
+	for _, model := range []string{"gemini-decision-1", "models/gemini-decision-1", "Gemini-Decision-2-preview"} {
+		assert.True(t, IsGeminiDecisionModel(model), model)
+	}
+	for _, model := range []string{"gemini-3-flash", "gemini-2.5-flash-lite", "gemini/gemini-decision-1", "gemini-decision", ""} {
+		assert.False(t, IsGeminiDecisionModel(model), model)
+	}
+}
+
 func TestIsPerplexityDeciderModel(t *testing.T) {
 	for _, model := range []string{"pplx-decider-v1-27b", "pplx-decider-v1.1-27b", "pplx-decider-v1.1-27b-20261006", "PPLX-Decider-v1.1-27b"} {
 		assert.True(t, IsPerplexityDeciderModel(model), model)
@@ -258,11 +317,29 @@ func TestIsMicrosoftDecisionModel(t *testing.T) {
 }
 
 func TestIsDatabricksDecisionModel(t *testing.T) {
-	for _, model := range []string{"ai_decide", "AI_DECIDE"} {
+	for _, model := range []string{"ai_decide", "AI_DECIDE", "system.ai.openjev-qwen35-4b", "system.ai.typesafeai-jev-1-14-0"} {
 		assert.True(t, IsDatabricksDecisionModel(model), model)
 	}
 	for _, model := range []string{"databricks/ai_decide", "ai-decide", "ai_decide_v2", "ai_classify", "databricks-claude-sonnet-4", ""} {
 		assert.False(t, IsDatabricksDecisionModel(model), model)
+	}
+}
+
+func TestIsDatabricksSystemOneModel(t *testing.T) {
+	for _, model := range []string{
+		"system.ai.openjev-qwen35-4b", "System.AI.OpenJev-Qwen35-4B",
+		"system.ai.typesafeai-jev-1-14-0", "system.ai.typesafeai-jev-1-15-0",
+	} {
+		assert.True(t, IsDatabricksSystemOneModel(model), model)
+	}
+	// Serving endpoint names and bare names are not Unity Catalog model services, the only
+	// names the systemone endpoint takes.
+	for _, model := range []string{
+		"databricks-openjev-qwen35-4b", "databricks-typesafeai-jev-1-14-0", "openjev-qwen35-4b",
+		"main.default.openjev-qwen35-4b", "system.ai.claude-sonnet-4-5",
+		"ai_decide", "databricks-claude-sonnet-4", "jev-1.13", "typesafe/jev-latest", "",
+	} {
+		assert.False(t, IsDatabricksSystemOneModel(model), model)
 	}
 }
 
@@ -273,4 +350,65 @@ func TestIsOllamaDecisionModel(t *testing.T) {
 	for _, model := range []string{"llama3.1:latest", "ollama/nimble", "", ":nimble", "tev2"} {
 		assert.False(t, IsOllamaDecisionModel(model), model)
 	}
+}
+
+// Deep copies feed prompt-cache injection and provider converters; a dropped ttl
+// silently turns a 12h breakpoint into 30m.
+func TestDeepCopy_PromptCacheBreakpointTTL(t *testing.T) {
+	bp := func() *PromptCacheBreakpoint { return &PromptCacheBreakpoint{Mode: Ptr("explicit"), TTL: Ptr("12h")} }
+
+	chat := ChatMessage{Role: ChatMessageRoleSystem, Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{
+		{Type: ChatContentBlockTypeText, Text: Ptr("p"), PromptCacheBreakpoint: bp()},
+	}}}
+	chatCopy := DeepCopyChatMessage(chat)
+	got := chatCopy.Content.ContentBlocks[0].PromptCacheBreakpoint
+	require.NotNil(t, got.TTL)
+	assert.Equal(t, "12h", *got.TTL)
+	assert.NotSame(t, chat.Content.ContentBlocks[0].PromptCacheBreakpoint.TTL, got.TTL)
+
+	resp := ResponsesMessage{Role: Ptr(ResponsesInputMessageRoleDeveloper), Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{
+		{Type: ResponsesInputMessageContentBlockTypeText, Text: Ptr("p"), PromptCacheBreakpoint: bp()},
+	}}}
+	respCopy := DeepCopyResponsesMessage(resp)
+	gotResp := respCopy.Content.ContentBlocks[0].PromptCacheBreakpoint
+	require.NotNil(t, gotResp.TTL)
+	assert.Equal(t, "12h", *gotResp.TTL)
+	assert.NotSame(t, resp.Content.ContentBlocks[0].PromptCacheBreakpoint.TTL, gotResp.TTL)
+}
+
+// TestModelSupportsRootSchemaComposition pins the name-based cutoff probed on OpenAI,
+// Azure and OpenRouter 2026-11-27: gpt-5 and later take a root oneOf in function
+// parameters, gpt-4.x, gpt-4o and o3 answer 400, and every other model falls back to
+// flattening.
+func TestModelSupportsRootSchemaComposition(t *testing.T) {
+	for _, model := range []string{"gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5.1", "gpt-5.2", "gpt-5.3-codex", "gpt-5.4-mini",
+		"gpt-5.6-luna", "openai.gpt-5.6-luna", "us.openai.gpt-5.6-luna", "azure/gpt-5.4", "openai/gpt-5", "databricks-gpt-5", "gpt-6-luna"} {
+		assert.True(t, ModelSupportsRootSchemaComposition(model), model)
+	}
+	for _, model := range []string{"gpt-4o-mini", "gpt-4o", "gpt-4.1", "gpt-4.1-mini", "gpt-35-turbo", "chatgpt-4o-latest", "o3", "o4-mini",
+		"gpt-oss-20b", "openai/gpt-oss-120b", "claude-sonnet-4-6", "gemini-2.5-flash", ""} {
+		assert.False(t, ModelSupportsRootSchemaComposition(model), model)
+	}
+}
+
+func TestSafeguardModelNames(t *testing.T) {
+	const canonical = `{"classifier":{"provider":"openai","model":"quick"},"reviewer":{"provider":"openrouter","model":"anthropic/deep"}}`
+	const qualified = `{"classifier_model":"openai/quick","reviewer_model":"openrouter/anthropic/deep"}`
+	const legacy = `{"stage1_model":"openai/quick","stage2_model":"openrouter/anthropic/deep"}`
+	var models SafeguardsClassifier
+	require.NoError(t, json.Unmarshal([]byte(canonical), &models))
+	output, err := json.Marshal(models)
+	require.NoError(t, err)
+	require.JSONEq(t, canonical, string(output))
+	for _, input := range []string{qualified, legacy} {
+		assert.Error(t, json.Unmarshal([]byte(input), &models))
+	}
+}
+
+func TestSafeguardModelWhitespace(t *testing.T) {
+	for _, model := range []string{"qu\vick", "qu\fick", "qu\u00a0ick", "qu\u2003ick"} {
+		assert.False(t, ProviderModel{Provider: "openai", Model: model}.Valid(), "%q", model)
+		assert.False(t, ProviderModel{Provider: ModelProvider("open" + model), Model: "m"}.Valid(), "%q", model)
+	}
+	assert.True(t, ProviderModel{Provider: "openrouter", Model: "anthropic/claude/deep"}.Valid())
 }

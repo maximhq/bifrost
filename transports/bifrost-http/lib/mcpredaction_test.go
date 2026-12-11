@@ -26,9 +26,11 @@ func TestRedactMCPClientConfig_SurfacesLiteralConnectionString(t *testing.T) {
 			"Authorization": *schemas.NewSecretVar("Bearer super-secret-token"),
 		},
 		TokenExchange: &schemas.MCPTokenExchangeConfig{
-			Audience:     "api://example",
-			ClientID:     schemas.NewSecretVar("exchange-client-id-value"),
-			ClientSecret: schemas.NewSecretVar("exchange-client-secret-value"),
+			Audience:           "api://example",
+			ClientID:           schemas.NewSecretVar("exchange-client-id-value"),
+			ClientSecret:       schemas.NewSecretVar("exchange-client-secret-value"),
+			Profile:            schemas.TokenExchangeProfileIDJAG,
+			ResourcePrivateKey: schemas.NewSecretVar("-----BEGIN PRIVATE KEY-----resource-key-body-----END PRIVATE KEY-----"),
 		},
 		TLSConfig: &schemas.MCPTLSConfig{
 			CACertPEM: schemas.NewSecretVar("-----BEGIN CERTIFICATE-----secret-pem-body-----END CERTIFICATE-----"),
@@ -48,6 +50,8 @@ func TestRedactMCPClientConfig_SurfacesLiteralConnectionString(t *testing.T) {
 	assert.NotContains(t, redactedHeader.GetValue(), "super-secret-token", "header value leaked")
 	assert.True(t, redacted.TokenExchange.ClientID.IsRedacted(), "token_exchange.client_id leaked")
 	assert.True(t, redacted.TokenExchange.ClientSecret.IsRedacted(), "token_exchange.client_secret leaked")
+	assert.NotContains(t, redacted.TokenExchange.ResourcePrivateKey.GetValue(), "resource-key-body",
+		"token_exchange.resource_private_key leaked")
 	assert.NotContains(t, redacted.TLSConfig.CACertPEM.GetValue(), "secret-pem-body",
 		"tls_config.ca_cert_pem leaked")
 
@@ -81,6 +85,50 @@ func TestRedactMCPClientConfig_MasksSecretBackedConnectionString(t *testing.T) {
 		"resolved env value leaked through connection_string")
 	assert.Equal(t, "env.MCP_REDACTION_TEST_URL", redacted.ConnectionString.GetRawRef(),
 		"secret ref must be preserved so the UI can show it")
+}
+
+// TestRedactMCPClientConfig_ClientCredentials: a read never returns the client
+// secret or private key, and the live block is left untouched.
+func TestRedactMCPClientConfig_ClientCredentials(t *testing.T) {
+	c := &Config{}
+	config := &schemas.MCPClientConfig{
+		ID: "cc-1", Name: "inventory", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeClientCredentials,
+		ClientCredentials: &schemas.MCPClientCredentialsConfig{
+			TokenURL: "https://as.example.com/token", ClientID: schemas.NewSecretVar("bifrost-client-id"),
+			ClientSecret: schemas.NewSecretVar("client-secret-value"), Scopes: []string{"inventory:read"},
+		},
+	}
+	redacted := c.RedactMCPClientConfig(config)
+	require.NotNil(t, redacted.ClientCredentials)
+	assert.NotEqual(t, "client-secret-value", redacted.ClientCredentials.ClientSecret.GetValue())
+	assert.True(t, redacted.ClientCredentials.ClientSecret.IsMaskedPlaceholder())
+	assert.Equal(t, "https://as.example.com/token", redacted.ClientCredentials.TokenURL, "the stored endpoint stays visible")
+	assert.Equal(t, "client-secret-value", config.ClientCredentials.ClientSecret.GetValue(), "the live block is not mutated")
+}
+
+// TestRedactMCPClientConfig_AWSSigV4: a literal role ARN and external ID read back
+// as set, a secret reference is masked, and the live block is left untouched.
+func TestRedactMCPClientConfig_AWSSigV4(t *testing.T) {
+	t.Setenv("SIGV4_REDACT_EXTERNAL_ID", "external-id-from-env")
+	t.Setenv("SIGV4_REDACT_SESSION", "session-from-env")
+	c := &Config{}
+	config := &schemas.MCPClientConfig{
+		ID: "sigv4-1", Name: "gateway", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeAWSSigV4,
+		AWSSigV4: &schemas.MCPAWSSigV4Config{
+			Region: schemas.NewSecretVar("us-gov-west-1"), RoleARN: schemas.NewSecretVar("arn:aws-us-gov:iam::123456789012:role/gateway"),
+			ExternalID: schemas.NewSecretVar("env.SIGV4_REDACT_EXTERNAL_ID"), SessionName: schemas.NewSecretVar("env.SIGV4_REDACT_SESSION"),
+		},
+	}
+	redacted := c.RedactMCPClientConfig(config)
+	require.NotNil(t, redacted.AWSSigV4)
+	assert.Equal(t, "us-gov-west-1", redacted.AWSSigV4.Region.GetValue())
+	assert.Equal(t, "arn:aws-us-gov:iam::123456789012:role/gateway", redacted.AWSSigV4.RoleARN.GetValue(), "a literal role ARN is an identifier, not a secret")
+	assert.NotEqual(t, "external-id-from-env", redacted.AWSSigV4.ExternalID.GetValue())
+	assert.True(t, redacted.AWSSigV4.ExternalID.IsFromEnv(), "the reference itself stays visible")
+	assert.NotEqual(t, "session-from-env", redacted.AWSSigV4.SessionName.GetValue())
+	assert.True(t, redacted.AWSSigV4.SessionName.IsFromEnv())
+	assert.Equal(t, "external-id-from-env", config.AWSSigV4.ExternalID.GetValue(), "the live block is not mutated")
+	assert.NotSame(t, config.AWSSigV4, redacted.AWSSigV4)
 }
 
 // TestRedactMCPClientConfig_OpenAPIConfig: the upstream API credentials inside

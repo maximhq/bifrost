@@ -2,9 +2,12 @@ package logstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/objectstore"
 )
@@ -50,6 +53,32 @@ func CostUpdateFromBreakdown(bd *schemas.BifrostCost) CostUpdate {
 	return u
 }
 
+type lookupContextKey string
+
+// LogTimestampContextKey carries the time.Time of the row a FindByID call
+// addresses, as an earlier list response reported it. It is a hint only:
+// stores whose sort key leads with timestamp use it to prune the lookup and
+// fall back to the id alone when no row matches near it.
+const LogTimestampContextKey lookupContextKey = "logstore-log-timestamp"
+
+// logTimestampFromContext returns the FindByID timestamp hint, if any.
+func logTimestampFromContext(ctx context.Context) (time.Time, bool) {
+	if ctx == nil {
+		return time.Time{}, false
+	}
+	ts, ok := ctx.Value(LogTimestampContextKey).(time.Time)
+	return ts, ok && !ts.IsZero()
+}
+
+// withLogTimestamp attaches ts as the row timestamp hint (LogTimestampContextKey)
+// when it is set, so a store can bound the id lookup an update or read makes.
+func withLogTimestamp(ctx context.Context, ts time.Time) context.Context {
+	if ts.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, LogTimestampContextKey, ts)
+}
+
 // LogStore is the interface for the log store.
 type LogStore interface {
 	// WarpConversationStore is Warp's saved-chat surface. Transcripts live here
@@ -59,6 +88,10 @@ type LogStore interface {
 	// WarpTopicStore is where Warp's topics, and each request's place among
 	// them, are kept. See warptopics.go.
 	WarpTopicStore
+	// ComplexitySuggestionStore is where the complexity router's phrase
+	// suggestions, and the runs that wrote them, are kept. See
+	// complexitysuggestions.go.
+	ComplexitySuggestionStore
 
 	Ping(ctx context.Context) error
 	Create(ctx context.Context, entry *Log) error
@@ -143,10 +176,10 @@ type LogStore interface {
 	GetDimensionTokenHistogram(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64, dimension HistogramDimension) (*DimensionTokenHistogramResult, error)
 	// GetDimensionLatencyHistogram returns time-bucketed latency percentiles grouped by the specified dimension.
 	GetDimensionLatencyHistogram(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64, dimension HistogramDimension) (*DimensionLatencyHistogramResult, error)
-	// GetNodeUsageAfter returns cumulative usage for rows after the provided stable
+	// GetNodeUsageAfter filters actual-reset windows and returns cumulative usage after the stable
 	// cursor. When the cursor has both timestamp and log ID, rows with the same
 	// timestamp but greater log ID are included to avoid skipping same-timestamp rows.
-	GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor) (*NodeUsageAggregate, error)
+	GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, windows NodeUsageWindows) (*NodeUsageAggregate, error)
 	Update(ctx context.Context, id string, entry any) error
 	// BatchUpdate applies the non-zero fields of each entry onto the existing row
 	// with that ID; rows that do not exist are skipped, never inserted.
@@ -160,6 +193,8 @@ type LogStore interface {
 	DeleteLog(ctx context.Context, id string) error
 	DeleteLogs(ctx context.Context, ids []string) error
 	DeleteLogsBatch(ctx context.Context, cutoff time.Time, batchSize int) (deletedCount int64, err error)
+	// RetentionInterval is how often the retention cleaner runs; it lives here so wrappers that embed LogStore forward it.
+	RetentionInterval() time.Duration
 
 	CreateUserAgentMapping(ctx context.Context, mapping *UserAgentMapping) error
 	UpdateUserAgentMapping(ctx context.Context, id string, mapping *UserAgentMapping) error
@@ -182,6 +217,8 @@ type LogStore interface {
 
 	// MCP Tool Log histogram methods
 	GetMCPHistogram(ctx context.Context, filters MCPToolLogSearchFilters, bucketSizeSeconds int64) (*MCPHistogramResult, error)
+	// GetMCPLatencyHistogram returns time-bucketed latency percentiles of finished MCP tool calls.
+	GetMCPLatencyHistogram(ctx context.Context, filters MCPToolLogSearchFilters, bucketSizeSeconds int64) (*LatencyHistogramResult, error)
 	GetMCPCostHistogram(ctx context.Context, filters MCPToolLogSearchFilters, bucketSizeSeconds int64) (*MCPCostHistogramResult, error)
 	GetMCPTopTools(ctx context.Context, filters MCPToolLogSearchFilters, limit int) (*MCPTopToolsResult, error)
 	// GetMCPToolCountsByDimension returns how many distinct tools each user,
@@ -208,6 +245,8 @@ type LogStore interface {
 	// GetAvailableMCPApps returns distinct backend-detected app labels from MCP tool logs.
 	GetAvailableMCPApps(ctx context.Context, limit int, query string) ([]string, error)
 	GetAvailableMCPVirtualKeys(ctx context.Context, limit int, query string) ([]MCPToolLog, error)
+	// GetDistinctMCPKeyPairs returns one MCP tool log dimension's id/name pairs for the filter sidebar.
+	GetDistinctMCPKeyPairs(ctx context.Context, idCol, nameCol string, limit int, query string) ([]KeyPairResult, error)
 
 	// Agent Gateway log methods.
 	BatchCreateAgentLogsIfNotExists(ctx context.Context, entries []*AgentLog) ([]string, error)
@@ -230,6 +269,22 @@ type LogStore interface {
 	DeleteAgentLogs(ctx context.Context, ids []string) error
 	FlushAgentLogs(ctx context.Context, since time.Time) error
 
+	// Relay log methods (Relay Logs).
+	BatchCreateRelayLogsIfNotExists(ctx context.Context, entries []*RelayLog) ([]string, error)
+	FindRelayLog(ctx context.Context, id string) (*RelayLog, error)
+	FindRelayLogsForDeletion(ctx context.Context, ids []string) ([]*RelayLog, error)
+	UpdateRelayLog(ctx context.Context, id string, updates map[string]any) error
+	SearchRelayLogs(ctx context.Context, filters RelayLogFilters, pagination PaginationOptions) (*RelayLogSearchResult, error)
+	GetRelayLogStats(ctx context.Context, filters RelayLogFilters) (*RelayLogStats, error)
+	GetRelayHistogram(ctx context.Context, filters RelayLogFilters, bucketSizeSeconds int64) (*RelayHistogramResult, error)
+	GetRelayLatencyHistogram(ctx context.Context, filters RelayLogFilters, bucketSizeSeconds int64) (*LatencyHistogramResult, error)
+	GetRelayTopEndpoints(ctx context.Context, filters RelayLogFilters, limit int) (*RelayTopResults, error)
+	GetRelayFilterData(ctx context.Context, dimensions []string, limit int, search string) (*RelayFilterData, error)
+	HasRelayLogs(ctx context.Context) (bool, error)
+	DeleteRelayLogs(ctx context.Context, ids []string) error
+	DeleteRelayLogsBatch(ctx context.Context, cutoff time.Time, batchSize int) (int64, error)
+	FlushRelayLogs(ctx context.Context, since time.Time) error
+
 	// Async Job methods
 	CreateAsyncJob(ctx context.Context, job *AsyncJob) error
 	FindAsyncJobByID(ctx context.Context, id string) (*AsyncJob, error)
@@ -250,6 +305,19 @@ type LogStore interface {
 func NewLogStore(ctx context.Context, config *Config, logger schemas.Logger) (LogStore, error) {
 	if config == nil {
 		return nil, fmt.Errorf("logstore: config is nil")
+	}
+	if err := config.ValidateRoutes(); err != nil {
+		return nil, fmt.Errorf("logstore: %w", err)
+	}
+	if len(config.ObjectStorageRoutes) > 0 && config.ObjectStorage == nil {
+		return nil, fmt.Errorf("logstore: object_storage_routes require object_storage")
+	}
+	if err := validateRouteDestinations(config.ObjectStorage, config.ObjectStoragePeers, config.ObjectStorageRoutes); err != nil {
+		return nil, fmt.Errorf("logstore: %w", err)
+	}
+
+	if err := config.ValidateObjectStoragePeers(); err != nil {
+		return nil, err
 	}
 
 	var inner LogStore
@@ -293,10 +361,70 @@ func NewLogStore(ctx context.Context, config *Config, logger schemas.Logger) (Lo
 			_ = inner.Close(ctx)
 			return nil, fmt.Errorf("failed to ping object store: %w", err)
 		}
+		peers, peerErr := newPeerObjectTargets(ctx, config.ObjectStoragePeers, logger)
+		if peerErr != nil {
+			_ = objStore.Close()
+			_ = inner.Close(ctx)
+			return nil, peerErr
+		}
 		hybrid := newHybridLogStore(inner, objStore, config.ObjectStorage.GetPrefix(), logger, config.ObjectStorageExcludeFields, config.ObjectStorageExcludeRequestTypes)
+		hybrid.id = config.ObjectStorage.ID
 		hybrid.setObjectFormat(config.ObjectStorage.ResolvedFormat(), config.ObjectStorage.ResolvedCompression())
 		hybrid.singleFormat = config.ObjectStorage.Type == objectstore.StoreTypeGCS // gcs rejects parquet, so no object is ever in the other format
+		hybrid.peers = peers
+		routes, routeErr := openMirrorRoutes(ctx, config.ObjectStorageRoutes, logger)
+		if routeErr != nil {
+			_ = hybrid.Close(ctx)
+			return nil, fmt.Errorf("logstore: %w", routeErr)
+		}
+		hybrid.mirror = newObjectMirror(routes, logger)
 		return hybrid, nil
 	}
 	return inner, nil
+}
+
+// newPeerObjectTargets opens the peer stores. A peer that fails its ping is still kept: its rows read as
+// missing payloads until it is reachable, rather than keeping this node from starting.
+func newPeerObjectTargets(ctx context.Context, configs []*objectstore.Config, logger schemas.Logger) (map[string]*objectTarget, error) {
+	if len(configs) == 0 {
+		return nil, nil
+	}
+	peers := make(map[string]*objectTarget, len(configs))
+	for _, cfg := range configs {
+		objStore, err := objectstore.NewObjectStore(ctx, cfg, logger)
+		if err != nil {
+			for _, p := range peers {
+				_ = p.objects.Close()
+			}
+			return nil, fmt.Errorf("failed to create peer object store %q: %w", cfg.ID, err)
+		}
+		if err := probePeerObjectStore(ctx, objStore, cfg.GetPrefix(), peerProbeTimeout); err != nil {
+			logger.Warn("objectstore: peer object store %q is not reachable yet: %v", cfg.ID, err)
+		}
+		t := &objectTarget{id: cfg.ID, objects: objStore, prefix: cfg.GetPrefix(), singleFormat: cfg.Type == objectstore.StoreTypeGCS}
+		t.setObjectFormat(cfg.ResolvedFormat(), cfg.ResolvedCompression())
+		peers[cfg.ID] = t
+	}
+	return peers, nil
+}
+
+// peerProbeTimeout bounds the startup read against each peer, so a peer that accepts connections and
+// never answers costs startup at most this long before it is logged as unreachable.
+const peerProbeTimeout = 10 * time.Second
+
+// probePeerObjectStore checks that a peer store answers reads within timeout. Ping is not used: the GCS
+// and Azure stores prove write access by uploading an object, and a peer is only ever read from and
+// deleted from, so credentials scoped that way would fail it. A read under the peer's prefix that comes
+// back not-found proves the bucket is reachable with the access reads need.
+func probePeerObjectStore(ctx context.Context, store objectstore.ObjectStore, prefix string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	key := "__bifrost_peer_probe__/" + uuid.NewString()
+	if prefix != "" {
+		key = strings.TrimSuffix(prefix, "/") + "/" + key
+	}
+	if _, err := store.Get(ctx, key); err != nil && !errors.Is(err, objectstore.ErrNotFound) {
+		return fmt.Errorf("objectstore: peer probe read %s: %w", key, err)
+	}
+	return nil
 }
