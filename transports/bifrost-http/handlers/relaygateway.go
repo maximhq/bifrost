@@ -34,6 +34,10 @@ var relayBaselineHeaders = map[string]struct{}{
 // relayHeaderAllowed applies the global header filter to a caller's direct header (name already
 // lower-cased); a nil matcher allows everything and baseline headers always pass.
 func relayHeaderAllowed(matcher *lib.HeaderMatcher, name string) bool {
+	// No filter configured: skip the baseline lookup so unfiltered requests pay only this check.
+	if matcher == nil {
+		return true
+	}
 	if _, baseline := relayBaselineHeaders[name]; baseline {
 		return true
 	}
