@@ -3299,6 +3299,8 @@ var pricingSyncUpdateColumns = []string{
 	"cache_creation_input_token_cost_above_12hr_above_272k_ultrafast",
 	"cache_read_input_token_cost_fast",
 	"inference_geo_us_multiplier",
+	"regional_processing_uplift_multiplier_us",
+	"regional_processing_uplift_multiplier_eu",
 	// Costs - Image
 	"input_cost_per_image",
 	"input_cost_per_pixel",

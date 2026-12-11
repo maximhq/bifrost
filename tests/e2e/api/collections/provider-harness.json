@@ -379857,6 +379857,279 @@
           }
         }
       ]
+    },
+    {
+      "name": "453. Regional processing uplifts on pricing overrides (regional processing uplift) [SERIAL]",
+      "description": "Pins regional_processing_uplift_multiplier_us and regional_processing_uplift_multiplier_eu on the pricing-override API: a create keeps both multipliers in pricing_patch, an update replaces them, the list returns the updated values, and the override is deleted. Without the fields the patch type has no such keys and the create drops them. Pricing a request with the uplift needs an OpenAI project with data residency on us.api.openai.com or eu.api.openai.com, which this collection's keys cannot reach; the cost engine and the region stamping are covered by Go tests (TestComputeTextCost_RegionalProcessingUplift, TestCalculateCost_RegionalProcessingFromRoutingInfo, TestRequestWorkerStampsProviderProcessingRegion, TestProcessingRegionFromBaseURL).",
+      "item": [
+        {
+          "name": "Setup - pricing override with both regional processing uplifts [EXPECT-201] - openai/regional-uplift-probe",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('regionalUpliftOverrideId');",
+                  "// The list check searches for this unique name, so it finds the override on any page.",
+                  "var overrideName = 'e2e-regional-uplift-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);",
+                  "pm.collectionVariables.set('regionalUpliftOverrideName', overrideName);",
+                  "pm.request.body.raw = JSON.stringify({",
+                  "  name: overrideName,",
+                  "  // Matches a model no other case calls, so the override cannot reprice anything else in the suite.",
+                  "  scope_kind: 'global',",
+                  "  match_type: 'exact',",
+                  "  pattern: 'regional-uplift-probe',",
+                  "  request_types: ['chat_completion'],",
+                  "  patch: {\"input_cost_per_token\":2.5e-06,\"regional_processing_uplift_multiplier_us\":1.1,\"regional_processing_uplift_multiplier_eu\":1.2}",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Override with both regional processing uplifts is created', function () {",
+                  "  pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(201);",
+                  "});",
+                  "var body = null;",
+                  "try { body = pm.response.json(); } catch (e) { body = null; }",
+                  "var ov = body && body.pricing_override;",
+                  "pm.test('Override exposes an id', function () {",
+                  "  pm.expect(ov && ov.id, 'body: ' + pm.response.text()).to.be.a('string').and.not.be.empty;",
+                  "});",
+                  "if (ov && ov.id) { pm.collectionVariables.set('regionalUpliftOverrideId', ov.id); }",
+                  "function assertRegionalPatch(label, patchJSON) {",
+                  "  var want = {\"input_cost_per_token\":2.5e-06,\"regional_processing_uplift_multiplier_us\":1.1,\"regional_processing_uplift_multiplier_eu\":1.2};",
+                  "  var patch = null;",
+                  "  try { patch = typeof patchJSON === 'string' ? JSON.parse(patchJSON) : patchJSON; } catch (e) { patch = null; }",
+                  "  pm.test(label + ': both regional processing uplifts are stored', function () {",
+                  "    pm.expect(patch, 'pricing_patch: ' + JSON.stringify(patchJSON)).to.be.an('object');",
+                  "    Object.keys(want).forEach(function (k) {",
+                  "      pm.expect(patch[k], k + ' in ' + JSON.stringify(patch)).to.be.closeTo(want[k], 1e-12);",
+                  "    });",
+                  "  });",
+                  "}",
+                  "assertRegionalPatch('create response', ov && ov.pricing_patch);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/pricing-overrides",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "pricing-overrides"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Update - pricing override replaces both regional processing uplifts - openai/regional-uplift-probe",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var missing = ['regionalUpliftOverrideId'].filter(function (k) { return !pm.collectionVariables.get(k); });",
+                  "if (missing.length && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Override is updated', function () {",
+                  "  pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = null;",
+                  "try { body = pm.response.json(); } catch (e) { body = null; }",
+                  "var ov = body && body.pricing_override;",
+                  "function assertRegionalPatch(label, patchJSON) {",
+                  "  var want = {\"input_cost_per_token\":2.5e-06,\"regional_processing_uplift_multiplier_us\":1.15,\"regional_processing_uplift_multiplier_eu\":1.25};",
+                  "  var patch = null;",
+                  "  try { patch = typeof patchJSON === 'string' ? JSON.parse(patchJSON) : patchJSON; } catch (e) { patch = null; }",
+                  "  pm.test(label + ': both regional processing uplifts are stored', function () {",
+                  "    pm.expect(patch, 'pricing_patch: ' + JSON.stringify(patchJSON)).to.be.an('object');",
+                  "    Object.keys(want).forEach(function (k) {",
+                  "      pm.expect(patch[k], k + ' in ' + JSON.stringify(patch)).to.be.closeTo(want[k], 1e-12);",
+                  "    });",
+                  "  });",
+                  "}",
+                  "assertRegionalPatch('update response', ov && ov.pricing_patch);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/pricing-overrides/{{regionalUpliftOverrideId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "pricing-overrides",
+                "{{regionalUpliftOverrideId}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"patch\": {\"input_cost_per_token\": 2.5e-06, \"regional_processing_uplift_multiplier_us\": 1.15, \"regional_processing_uplift_multiplier_eu\": 1.25}}"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "pricing override list returns the updated regional processing uplifts - openai/regional-uplift-probe",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var missing = ['regionalUpliftOverrideId'].filter(function (k) { return !pm.collectionVariables.get(k); });",
+                  "if (missing.length && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Override list is returned', function () {",
+                  "  pm.expect(pm.response.code, 'body: ' + pm.response.text().slice(0, 300)).to.equal(200);",
+                  "});",
+                  "var id = pm.collectionVariables.get('regionalUpliftOverrideId');",
+                  "var overrides = (pm.response.json().pricing_overrides || []);",
+                  "var ov = overrides.filter(function (o) { return o.id === id; })[0];",
+                  "pm.test('The updated override is listed', function () {",
+                  "  pm.expect(ov, 'override ' + id + ' among ' + overrides.length).to.be.an('object');",
+                  "});",
+                  "function assertRegionalPatch(label, patchJSON) {",
+                  "  var want = {\"input_cost_per_token\":2.5e-06,\"regional_processing_uplift_multiplier_us\":1.15,\"regional_processing_uplift_multiplier_eu\":1.25};",
+                  "  var patch = null;",
+                  "  try { patch = typeof patchJSON === 'string' ? JSON.parse(patchJSON) : patchJSON; } catch (e) { patch = null; }",
+                  "  pm.test(label + ': both regional processing uplifts are stored', function () {",
+                  "    pm.expect(patch, 'pricing_patch: ' + JSON.stringify(patchJSON)).to.be.an('object');",
+                  "    Object.keys(want).forEach(function (k) {",
+                  "      pm.expect(patch[k], k + ' in ' + JSON.stringify(patch)).to.be.closeTo(want[k], 1e-12);",
+                  "    });",
+                  "  });",
+                  "}",
+                  "assertRegionalPatch('listed override', ov && ov.pricing_patch);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/pricing-overrides?scope_kind=global&search={{regionalUpliftOverrideName}}&limit=100",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "pricing-overrides"
+              ],
+              "query": [
+                {
+                  "key": "scope_kind",
+                  "value": "global"
+                },
+                {
+                  "key": "search",
+                  "value": "{{regionalUpliftOverrideName}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Teardown - delete the regional processing uplift override - openai/regional-uplift-probe",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var missing = ['regionalUpliftOverrideId'].filter(function (k) { return !pm.collectionVariables.get(k); });",
+                  "if (missing.length && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Override deleted', function () {",
+                  "  pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.be.within(200, 299);",
+                  "});",
+                  "pm.collectionVariables.unset('regionalUpliftOverrideId');",
+                  "pm.collectionVariables.unset('regionalUpliftOverrideName');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/pricing-overrides/{{regionalUpliftOverrideId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "pricing-overrides",
+                "{{regionalUpliftOverrideId}}"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }
