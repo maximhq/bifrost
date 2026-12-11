@@ -80,7 +80,7 @@ func decodeChatResponse(body []byte, response *schemas.BifrostChatResponse, requ
 
 type codeSpan struct{ start, end int }
 
-var listMarker = regexp.MustCompile(`^(?:[-+*]|[0-9]{1,9}[.)])([ \t]+)`)
+var listMarker = regexp.MustCompile(`^(?:[-+*]|[0-9]{1,9}[.)])([ \t]+|$)`)
 
 // Markdown tab stops are four columns apart. Keep byte offsets for slicing the original answer.
 func indentColumn(whitespace string, column int) int {
@@ -121,11 +121,15 @@ func backtickCodeSpans(text string) []codeSpan {
 				baseColumn = listColumns[len(listColumns)-1]
 			}
 			if indent-baseColumn <= 3 {
-				if marker := listMarker.FindStringSubmatchIndex(trimmed); marker != nil {
+				lineContent := strings.TrimRight(trimmed, "\r\n")
+				if marker := listMarker.FindStringSubmatchIndex(lineContent); marker != nil {
 					markerEnd := indent + marker[2]
 					indent = indentColumn(trimmed[marker[2]:marker[3]], markerEnd)
 					contentStart := marker[1]
-					if indent-markerEnd > 4 {
+					if contentStart == len(lineContent) {
+						// An empty list item has one column of padding regardless of trailing whitespace.
+						indent = markerEnd + 1
+					} else if indent-markerEnd > 4 {
 						indent = markerEnd + 1
 						contentStart = marker[2] + 1
 					}
