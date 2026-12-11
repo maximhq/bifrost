@@ -584,24 +584,50 @@ func TestExecuteTool_AuthFailureRetry_PerUser_SucceedsOnSecondAttempt(t *testing
 		t.Errorf("per-user path must never call ReconnectClient, got %d calls", got)
 	}
 
-	// Code mode: the connection acquired for the replay comes with fresh discovery, which
-	// decides whether the call is replayed and is the tool the replay runs with.
+	// Code mode: the replay's fresh discovery decides whether it runs and is the tool it runs
+	// with. A failed replay is reported as out of time only when the call's deadline passed.
 	cases := []struct {
 		name       string
 		idempotent bool
+		deadline   time.Duration // when set, the call's remaining time
+		retryErr   error         // when set, the replay fails with it once its context ends
+		exhausted  bool
 	}{
 		{name: "still retry-safe", idempotent: true},
 		{name: "rediscovered as unsafe", idempotent: false},
+		{name: "replay fails before the deadline", idempotent: true, retryErr: errors.New("upstream failure")},
+		{name: "replay outlasts the deadline", idempotent: true, deadline: 50 * time.Millisecond, retryErr: context.DeadlineExceeded, exhausted: true},
 	}
+	safeTool := cm.stateDiscovery.Tools[toolName]
 	for _, tc := range cases {
+		cm.stateDiscovery.Tools[toolName] = safeTool
 		cm.onAcquire = func() {
 			cm.stateDiscovery.Tools[toolName] = schemas.ChatTool{Function: &schemas.ChatToolFunction{Name: toolName}, Annotations: &schemas.MCPToolAnnotations{Title: "rediscovered", IdempotentHint: boolPtr(tc.idempotent)}}
 		}
+		callCtx := ctx
+		if tc.deadline > 0 {
+			callCtx = schemas.NewBifrostContext(context.Background(), time.Now().Add(tc.deadline))
+		}
 		var replayed *schemas.ChatTool
-		recovered, _ := tm.RecoverCodeModeToolCall(ctx, state, conn, toolName, transport.NewError(&transport.AuthorizationRequiredError{}), func(_ context.Context, _ *client.Client, tool *schemas.ChatTool) error { replayed = tool; return nil })
+		recovered, exhausted := tm.RecoverCodeModeToolCall(callCtx, state, conn, toolName, transport.NewError(&transport.AuthorizationRequiredError{}), func(retryCtx context.Context, _ *client.Client, tool *schemas.ChatTool) error {
+			replayed = tool
+			if tc.deadline > 0 {
+				<-retryCtx.Done()
+			}
+			return tc.retryErr
+		})
+		if exhausted != tc.exhausted {
+			t.Errorf("%s: expected budgetExhausted=%v, got %v", tc.name, tc.exhausted, exhausted)
+		}
 		if !tc.idempotent {
 			if recovered || replayed != nil {
 				t.Errorf("%s: expected no replay, got recovered=%v, replayed with %+v", tc.name, recovered, replayed)
+			}
+			continue
+		}
+		if tc.retryErr != nil {
+			if recovered || replayed == nil {
+				t.Errorf("%s: expected a failed replay, got recovered=%v, replayed with %+v", tc.name, recovered, replayed)
 			}
 			continue
 		}
@@ -1071,10 +1097,9 @@ func TestExecuteTool_AuthFailureRetry_Shared_Concurrent401sJoinOneReconnect(t *t
 }
 
 // TestExecuteTool_AuthFailureRetry_Shared_CanceledWhileJoiningReconnect_ReturnsPromptly:
-// a 401 that loses the reconnect race joins the other reconnect through
-// AwaitReconnect. When the caller is canceled during that join it returns at once
-// with the original failure, without a retry, and the reconnect it joined still
-// runs to completion.
+// a 401 that loses the reconnect race joins the other reconnect through AwaitReconnect.
+// When the caller is canceled during that join it returns at once with the original
+// failure, without a retry, and the reconnect it joined still runs to completion.
 func TestExecuteTool_AuthFailureRetry_Shared_CanceledWhileJoiningReconnect_ReturnsPromptly(t *testing.T) {
 	state, stateDiscovery, toolName := newAuthRetryClientState("sharedclient", "dotool", nil, boolPtr(true))
 

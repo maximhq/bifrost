@@ -1361,11 +1361,18 @@ func (m *ToolsManager) recoverCall(
 	retryWait.End()
 	if retryErr != nil {
 		m.logger.Debug("%s Auth-failure retry also failed for %s: %v", MCPLogPrefix, label, retryErr)
-		return false, false
+		return false, deadlinePassed(ctx)
 	}
 
 	m.logger.Debug("%s Auth-failure retry succeeded for %s", MCPLogPrefix, label)
 	return true, false
+}
+
+// deadlinePassed reports whether ctx's deadline has passed: a replay that failed by then ran
+// out of the call's remaining time rather than failing on its own.
+func deadlinePassed(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 // executionTimeout is config's own tool execution timeout, else the global one.
@@ -1509,7 +1516,7 @@ func (m *ToolsManager) recoverSharedConnection(
 	retryWait.End()
 	if retryErr != nil {
 		m.logger.Debug("%s Auth-failure retry after reconnect also failed for %s: %v", MCPLogPrefix, label, retryErr)
-		return false, false
+		return false, deadlinePassed(ctx)
 	}
 
 	m.logger.Debug("%s Auth-failure retry after reconnect succeeded for %s", MCPLogPrefix, label)
