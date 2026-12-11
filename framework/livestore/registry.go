@@ -9,6 +9,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"gorm.io/gorm"
 )
@@ -169,6 +170,9 @@ type Views struct {
 	// provider with no keys has no entry. The slice is shared by every reader and must not be
 	// changed. Get allocates nothing.
 	ProviderKeyLists *Table[string, *[]schemas.Key]
+	// entityGraph holds the organization as one entitygraph snapshot, rebuilt by a Teams subscriber
+	// and by a build through RebuildEntityGraph. Read it through EntityGraph.
+	entityGraph *Table[string, *entitygraph.Graph]
 }
 
 // Singletons holds the typed singleton of each settings kind. New registers every one of them, so a
@@ -208,8 +212,14 @@ func New(opts ...StoreOption) (*Store, error) {
 	if err := s.addTable(providerKeyListsTable, lists, KindProvider); err != nil {
 		return nil, err
 	}
-	s.Views = &Views{ProviderKeyLists: lists}
+	graph := newTable[string, *entitygraph.Graph](entityGraphTable, tableOptions{})
+	if err := s.addTable(entityGraphTable, graph, ""); err != nil {
+		return nil, err
+	}
+	s.Views = &Views{ProviderKeyLists: lists, entityGraph: graph}
 	cols.ProviderKeys.Subscribe(s.rebuildProviderKeyLists)
+	cols.Teams.Subscribe(s.rebuildEntityGraphOnTeams)
+	s.RebuildEntityGraph()
 	return s, nil
 }
 

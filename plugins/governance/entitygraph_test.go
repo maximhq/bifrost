@@ -1,0 +1,106 @@
+package governance
+
+import (
+	"testing"
+
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/entitygraph"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/stretchr/testify/assert"
+)
+
+// teamRef names a team record in these tests.
+func teamRef(id string) entitygraph.Ref { return entitygraph.Ref{Type: schemas.EntityTypeTeam, ID: id} }
+
+// customerRef names a customer record.
+func customerRef(id string) entitygraph.Ref {
+	return entitygraph.Ref{Type: schemas.EntityTypeCustomer, ID: id}
+}
+
+// newGraphHarness loads two customers and two teams, one of them under a customer by its column.
+func newGraphHarness(t *testing.T) (*liveHarness, *LocalGovernanceStore) {
+	t.Helper()
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
+		Customers: []configstoreTables.TableCustomer{{ID: "acme", Name: "Acme"}, {ID: "globex", Name: "Globex"}},
+		Teams: []configstoreTables.TableTeam{
+			{ID: "payments", Name: "Payments", CustomerID: new("acme")},
+			{ID: "search", Name: "Search"},
+		},
+	}, nil)
+	return h, h.mustGovernanceStore(NewMockLogger(), nil)
+}
+
+// A team's customer column is its primary link in the graph from the moment the store loads.
+func TestEntityGraphIsBuiltFromTheTeamCustomerColumn(t *testing.T) {
+	_, store := newGraphHarness(t)
+	g := store.EntityGraph()
+	assert.Equal(t, []entitygraph.Ref{customerRef("acme")}, g.Ancestors(teamRef("payments")))
+	primary, ok := g.PrimaryParent(teamRef("payments"), schemas.EntityTypeCustomer)
+	assert.True(t, ok)
+	assert.Equal(t, customerRef("acme"), primary)
+	assert.Nil(t, g.Ancestors(teamRef("search")))
+	assert.Equal(t, 1, g.Depth(schemas.EntityTypeTeam))
+	assert.Equal(t, 2, g.Depth(schemas.EntityTypeCustomer))
+}
+
+// Creating, moving and deleting a team keeps the graph in step, through the live store's publishes.
+func TestEntityGraphFollowsTeamWrites(t *testing.T) {
+	h, store := newGraphHarness(t)
+
+	h.putTeam(&configstoreTables.TableTeam{ID: "billing", Name: "Billing", CustomerID: new("globex")})
+	assert.Equal(t, []entitygraph.Ref{customerRef("globex")}, store.EntityGraph().Ancestors(teamRef("billing")))
+
+	h.putTeam(&configstoreTables.TableTeam{ID: "payments", Name: "Payments", CustomerID: new("globex")})
+	assert.Equal(t, []entitygraph.Ref{customerRef("globex")}, store.EntityGraph().Ancestors(teamRef("payments")))
+
+	h.deleteTeam("billing")
+	assert.Nil(t, store.EntityGraph().Ancestors(teamRef("billing")))
+	assert.Equal(t, []entitygraph.Ref{teamRef("payments")}, store.EntityGraph().Children(customerRef("globex")))
+}
+
+// A deployment can add a type and links of its own; a link repeating the team's column is kept once
+// and stays primary, and a link the types do not allow is dropped without stalling the graph.
+func TestEntityGraphTakesADeploymentsTypesAndLinks(t *testing.T) {
+	h, store := newGraphHarness(t)
+	links := []entitygraph.Link{
+		{Child: teamRef("payments"), Parent: customerRef("acme")},
+		{Child: teamRef("payments"), Parent: customerRef("globex")},
+		{Child: entitygraph.Ref{Type: "region", ID: "emea"}, Parent: customerRef("acme")},
+		{Child: customerRef("acme"), Parent: teamRef("search")},
+	}
+	h.live.SetEntityGraphSource(livestore.EntityGraphSource{
+		Types: func() []entitygraph.TypeDef {
+			return []entitygraph.TypeDef{
+				{Slug: schemas.EntityTypeTeam, Attachment: entitygraph.AttachmentUsers},
+				{Slug: "region", Attachment: entitygraph.AttachmentUsers, Order: 1},
+				{Slug: schemas.EntityTypeCustomer, Attachment: entitygraph.AttachmentEntities, MemberTypes: []string{schemas.EntityTypeTeam, "region"}, Order: 2},
+			}
+		},
+		Links: func() []entitygraph.Link { return links },
+	})
+
+	g := store.EntityGraph()
+	assert.Equal(t, []entitygraph.Ref{customerRef("acme"), customerRef("globex")}, g.Ancestors(teamRef("payments")))
+	primary, _ := g.PrimaryParent(teamRef("payments"), schemas.EntityTypeCustomer)
+	assert.Equal(t, customerRef("acme"), primary, "the column stays the primary customer")
+	assert.Equal(t, []entitygraph.Ref{customerRef("acme")}, g.Ancestors(entitygraph.Ref{Type: "region", ID: "emea"}))
+	assert.Nil(t, g.Ancestors(customerRef("acme")), "a customer cannot sit under a team")
+
+	links = nil
+	h.live.RebuildEntityGraph()
+	assert.Equal(t, []entitygraph.Ref{customerRef("acme")}, store.EntityGraph().Ancestors(teamRef("payments")), "only the column is left")
+}
+
+// Types that do not validate keep the previous graph.
+func TestEntityGraphKeepsThePreviousGraphOnALoop(t *testing.T) {
+	h, store := newGraphHarness(t)
+	h.live.SetEntityGraphSource(livestore.EntityGraphSource{Types: func() []entitygraph.TypeDef {
+		return []entitygraph.TypeDef{
+			{Slug: schemas.EntityTypeTeam, Attachment: entitygraph.AttachmentEntities, MemberTypes: []string{schemas.EntityTypeCustomer}},
+			{Slug: schemas.EntityTypeCustomer, Attachment: entitygraph.AttachmentEntities, MemberTypes: []string{schemas.EntityTypeTeam}},
+		}
+	}})
+	assert.Equal(t, []entitygraph.Ref{customerRef("acme")}, store.EntityGraph().Ancestors(teamRef("payments")))
+}
