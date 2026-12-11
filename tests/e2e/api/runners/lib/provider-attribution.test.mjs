@@ -131,6 +131,7 @@ test("prompt prose and test scripts do not claim Nace attribution", () => {
   const withNace = makeMatchProvider((p) => ["nace", "openai"].includes(p));
   const row = (model) => ({
     name: "decision through the unified endpoint",
+    description: "Compare Nace and OpenAI",
     request: {
       url: "{{baseUrl}}/v1/decisions",
       body: { mode: "raw", raw: JSON.stringify({ model, input: "Compare Nace and OpenAI, including drex-max-v2." }) },

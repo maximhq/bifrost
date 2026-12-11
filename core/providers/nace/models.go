@@ -40,7 +40,7 @@ func (provider *NaceProvider) listModelsByKey(ctx *schemas.BifrostContext, key s
 	headers := providerUtils.ExtractProviderResponseHeaders(resp)
 	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, headers)
 	if resp.StatusCode() != fasthttp.StatusOK {
-		return nil, providerUtils.SetErrorLatency(parseNaceError(resp), latency)
+		return nil, providerUtils.EnrichError(ctx, parseNaceError(resp), nil, nil, false, provider.sendBackRawResponse, latency)
 	}
 	body, decodeErr := providerUtils.CheckAndDecodeBody(resp)
 	if decodeErr != nil {
@@ -78,7 +78,7 @@ func (provider *NaceProvider) listModelsByKey(ctx *schemas.BifrostContext, key s
 
 // ToBifrostModel preserves native catalog metadata. The gateway enriches limits and pricing from its datasheet.
 func ToBifrostModel(native NaceModel, provider schemas.ModelProvider) schemas.Model {
-	entry := schemas.Model{ID: string(provider) + "/" + native.Name, Name: schemas.Ptr(native.Name), Alias: native.AliasFor, Description: schemas.Ptr(native.Description), OwnedBy: schemas.Ptr("nace"), SupportedMethods: []string{"decisions"}}
+	entry := schemas.Model{ID: string(provider) + "/" + native.Name, Name: schemas.Ptr(native.Name), Alias: native.AliasFor, CanonicalSlug: native.AliasFor, Description: schemas.Ptr(native.Description), OwnedBy: schemas.Ptr("nace"), SupportedMethods: []string{"decisions"}}
 	if date, err := time.Parse("2006-01-02", native.ReleaseDate); err == nil {
 		entry.Created = schemas.Ptr(date.Unix())
 	}

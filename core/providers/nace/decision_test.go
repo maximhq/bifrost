@@ -1,6 +1,7 @@
 package nace_test
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -549,6 +550,15 @@ func TestNaceCatalogAliasRetargeting(t *testing.T) {
 	require.Len(t, catalog.Data, 1)
 	require.Equal(t, schemas.Ptr("drex-max-v2"), catalog.Data[0].Alias)
 	require.Contains(t, string(catalog.Data[0].ProviderExtra), `"alias_for":"drex-max-v2"`)
+	credential := key()
+	credential.Models = []string{"my-drex"}
+	credential.Aliases = schemas.KeyAliases{"my-drex": {ModelID: "drex-next"}}
+	configured, bErr := provider.ListModels(ctx(), []schemas.Key{credential}, &schemas.BifrostListModelsRequest{})
+	require.Nil(t, bErr)
+	require.Len(t, configured.Data, 1)
+	require.Equal(t, "nace/my-drex", configured.Data[0].ID)
+	require.Equal(t, schemas.Ptr("drex-next"), configured.Data[0].Alias)
+	require.Equal(t, schemas.Ptr("drex-max-v2"), configured.Data[0].CanonicalSlug)
 	req := routerShapedDecisionRequest()
 	req.Model = strings.TrimPrefix(catalog.Data[0].ID, "nace/")
 	req.Input = schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{Role: "user", Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("aGVsbG8=")}}}}}}
@@ -603,5 +613,66 @@ func BenchmarkToNaceDecisionRequest(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// Capture errors after HTTP decoding, including conversion failures on a 200.
+func TestNaceErrorsOnlyCapture(t *testing.T) {
+	for _, tc := range []struct {
+		name, answers    string
+		success, capture bool
+	}{
+		{"missing answer", "{}", false, true},
+		{"capture disabled", "{}", false, false},
+		{"successful answer", `{"q":{"type":"score","score":0.8}}`, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := `{"model":"drex-max-v2","answers":` + tc.answers + `}`
+			provider := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				z := gzip.NewWriter(w)
+				_, _ = io.WriteString(z, payload)
+				_ = z.Close()
+			})
+			c := ctx()
+			c.SetValue(schemas.BifrostContextKeyCaptureRawResponse, tc.capture)
+			c.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, true)
+			resp, err := provider.Decision(c, key(), request(t, "hello", map[string]typesafe.TypesafeQuestion{"q": {Type: "score", Criteria: []any{"low", "high"}}}))
+			if tc.success {
+				require.Nil(t, err)
+				require.Nil(t, resp.ExtraFields.RawResponse)
+				return
+			}
+			require.NotNil(t, err)
+			if tc.capture {
+				require.JSONEq(t, payload, string(err.ExtraFields.RawResponse.(json.RawMessage)))
+			} else {
+				require.Nil(t, err.ExtraFields.RawResponse)
+			}
+		})
+	}
+}
+
+func TestNaceListModelsRawErrorPolicy(t *testing.T) {
+	const payload = `{"error":{"message":"invalid key","type":"unauthorized"},"request_id":"fixture"}`
+	provider := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, payload)
+	})
+	for _, capture := range []bool{false, true} {
+		c := ctx()
+		c.SetValue(schemas.BifrostContextKeyCaptureRawResponse, capture)
+		c.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, true)
+		_, err := provider.ListModels(c, []schemas.Key{key()}, &schemas.BifrostListModelsRequest{Provider: schemas.Nace})
+		require.NotNil(t, err)
+		require.Equal(t, http.StatusUnauthorized, *err.StatusCode)
+		require.Equal(t, "invalid key", err.Error.Message)
+		if capture {
+			data, e := json.Marshal(err.ExtraFields.RawResponse)
+			require.NoError(t, e)
+			require.JSONEq(t, payload, string(data))
+		} else {
+			require.Nil(t, err.ExtraFields.RawResponse)
+		}
 	}
 }

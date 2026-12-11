@@ -118,14 +118,12 @@ export function providerOfItem(item, ancestors, matchProvider) {
   const req = item.request || {};
   const url = (typeof req.url === "string" ? req.url : req.url?.raw) || "";
   const leafFolder = ancestors.length ? ancestors[ancestors.length - 1] : "";
-  return (
-    providerOfFolder(leafFolder, matchProvider) ||
-    matchProvider((url + " " + (item.name || "")).toLowerCase()) ||
-    matchProvider((
-      buildHaystack({ ...item, request: { ...req, body: undefined } }, ancestors) +
-      " " + (requestModelOf(item) || "") + " " + (declaredProviderOf(item) || "")
-    ).toLowerCase())
-  );
+  const visible = providerOfFolder(leafFolder, matchProvider) || matchProvider((url + " " + (item.name || "")).toLowerCase());
+  if (visible) return visible;
+  const model = requestModelOf(item) || "";
+  return matchProvider(model.toLowerCase()) || matchProvider((
+    buildHaystack({ ...item, request: { ...req, body: undefined } }, ancestors) + " " + (declaredProviderOf(item) || "")
+  ).toLowerCase());
 }
 
 // providerOfLogLine attributes a newman output line (the numerator side).
