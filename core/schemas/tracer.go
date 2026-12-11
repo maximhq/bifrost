@@ -24,6 +24,7 @@ type StreamAccumulatorResult struct {
 	OutputMessages   []ResponsesMessage  // For responses API
 	TokenUsage       *BifrostLLMUsage    // Token usage
 	ServiceTier      *BifrostServiceTier // Served tier (for example "priority", "fast", "flex", "ultrafast", or "default"); needs its own field because it lives on the response envelope, not on BifrostLLMUsage like Speed and InferenceGeo
+	ProcessingRegion ProcessingRegion    // Processing region the attempt's provider configuration sent the stream to (RoutingInfo.ProcessingRegion)
 	Cost             *float64            // Cost in dollars
 	// Debug spelling is retained for the established Go contract.
 	CacheDebug            *BifrostCacheMetadata           // Semantic cache metadata if available

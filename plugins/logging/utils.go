@@ -1123,6 +1123,7 @@ func convertToProcessedStreamResponse(result *schemas.StreamAccumulatorResult, r
 		Provider:       result.Provider,
 		RequestedModel: result.RequestedModel,
 		ResolvedModel:  result.ResolvedModel,
+		RoutingInfo:    schemas.RoutingInfo{ProcessingRegion: result.ProcessingRegion},
 		Data:           data,
 	}
 

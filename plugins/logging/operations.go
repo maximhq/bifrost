@@ -439,6 +439,7 @@ func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamRe
 	// exactly this reason). ServiceTier is accumulated separately from the streamed
 	// response envelope above.
 	applyServedTierToEntry(entry, nil, streamResponse.Data.TokenUsage)
+	applyRoutingInferenceGeo(entry, streamResponse.RoutingInfo.ProcessingRegion)
 
 	// Cost
 	if streamResponse.Data.Cost != nil {
@@ -575,6 +576,23 @@ func applyServedTierToEntry(entry *logstore.Log, result *schemas.BifrostResponse
 	if inferenceGeo != nil {
 		entry.InferenceGeo = inferenceGeo
 	}
+	if result != nil {
+		if extraFields := result.GetExtraFields(); extraFields != nil {
+			applyRoutingInferenceGeo(entry, extraFields.RoutingInfo.ProcessingRegion)
+		}
+	}
+}
+
+// applyRoutingInferenceGeo records region, the processing region the attempt's
+// provider configuration sent the request to, when the provider reported none.
+// Repricing reads it back from the inference_geo column to apply the model's
+// regional processing uplift.
+func applyRoutingInferenceGeo(entry *logstore.Log, region schemas.ProcessingRegion) {
+	if entry == nil || entry.InferenceGeo != nil || region == schemas.ProcessingRegionNone {
+		return
+	}
+	geo := region.InferenceGeo()
+	entry.InferenceGeo = &geo
 }
 
 // isPassthroughErrorResponse returns true when the result is a passthrough

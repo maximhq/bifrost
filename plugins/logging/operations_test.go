@@ -1455,6 +1455,21 @@ func TestApplyInternalCallCostsRoutingOwnershipAndBudgetFlag(t *testing.T) {
 // the case where stream accumulation already captured token usage on a failed
 // request but no cost was computed: cost must still be backfilled, and the
 // already-parsed token counters must be left untouched (not double-applied).
+// A failed request's billed usage carries the processing region; the row records
+// it so repricing applies the same regional uplift.
+func TestApplyErrorBillingFromBilledUsage_RecordsInferenceGeo(t *testing.T) {
+	plugin := &LoggerPlugin{}
+	entry := &logstore.Log{Provider: string(schemas.OpenAI), Model: "gpt-4o"}
+	billed := &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, InferenceGeo: new(schemas.InferenceGeoUS)}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+
+	if entry.InferenceGeo == nil || *entry.InferenceGeo != schemas.InferenceGeoUS {
+		t.Fatalf("expected inference_geo us on the log entry, got %v", entry.InferenceGeo)
+	}
+}
+
 func TestApplyErrorBillingFromBilledUsage_ComputesCostWhenTokensAlreadyParsed(t *testing.T) {
 	store := newTestStore(t)
 	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, newTestPricingManager(t), nil)
@@ -7749,6 +7764,38 @@ func TestApplyLargePayloadPreviewsToEntry_ErrorsOnlyMode(t *testing.T) {
 			}
 			if stored := captured.RawResponse != ""; stored != tt.wantStored {
 				t.Fatalf("captured raw response kept = %v, want %v", stored, tt.wantStored)
+			}
+		})
+	}
+}
+
+// BenchmarkApplyServedTierToEntry measures the per-request step that copies the served tier onto a
+// log entry, including the processing region fallback: a response with no region, one served from a
+// configured regional endpoint, and one whose provider reported its own region.
+func BenchmarkApplyServedTierToEntry(b *testing.B) {
+	reported := "global"
+	cases := []struct {
+		name   string
+		region schemas.ProcessingRegion
+		geo    *string
+	}{
+		{"no region", schemas.ProcessingRegionNone, nil},
+		{"configured region", schemas.ProcessingRegionUS, nil},
+		{"provider reported region", schemas.ProcessingRegionUS, &reported},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			result := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+				InferenceGeo: tc.geo,
+				ExtraFields:  schemas.BifrostResponseExtraFields{RoutingInfo: schemas.RoutingInfo{Provider: schemas.OpenAI, ProcessingRegion: tc.region}},
+			}}
+			usage := &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}
+			entry := &logstore.Log{}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				entry.InferenceGeo = nil
+				applyServedTierToEntry(entry, result, usage)
 			}
 		})
 	}

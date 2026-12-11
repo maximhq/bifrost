@@ -433,6 +433,11 @@ func (p *LoggerPlugin) applyErrorBillingFromBilledUsage(ctx *schemas.BifrostCont
 	if billed == nil {
 		return
 	}
+	// Repricing reads the region from its own column: the stored usage never carries it.
+	if entry.InferenceGeo == nil && billed.InferenceGeo != nil {
+		geo := *billed.InferenceGeo
+		entry.InferenceGeo = &geo
+	}
 	if entry.TokenUsageParsed == nil || billed.Estimation != nil {
 		entry.TokenUsageParsed = billed.DeepCopy()
 		p.dropIgnoredProviderCost(entry)
@@ -640,9 +645,10 @@ func (p *LoggerPlugin) accountBatchResults(entry *logstore.Log, result *schemas.
 		ClaimedBy:     claimedBy,
 		Scopes:        pricingScopes,
 		Payload: jobaccounting.BatchPayload{
-			Endpoint:    batchResp.Endpoint,
-			Results:     batchResp.Results,
-			ParseErrors: batchResp.ExtraFields.ParseErrors,
+			Endpoint:     batchResp.Endpoint,
+			Results:      batchResp.Results,
+			ParseErrors:  batchResp.ExtraFields.ParseErrors,
+			InferenceGeo: batchResp.ExtraFields.RoutingInfo.ProcessingRegion.InferenceGeo(),
 		},
 	})
 	if err != nil {
