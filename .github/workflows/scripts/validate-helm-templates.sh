@@ -1808,6 +1808,27 @@ assert egress_ports(nps["bifrost"]) == [53, 53, 8080, 50051], "egress ports: %r"
   --set vectorStore.enabled=true --set vectorStore.type=weaviate \
   --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
   --set vectorStore.weaviate.external.grpcHost=grpc.example.com:50051 --set vectorStore.weaviate.external.grpcSecured=true
+check_workload "networkPolicy: Weaviate gRPC bare IPv6 host gets grpc-go's default 443, not its last group" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 443, 8080], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+  --set-json 'vectorStore.weaviate.external.grpcHost="2001:db8::10"'
+check_workload "networkPolicy: Weaviate gRPC bracketed IPv6 host with a port keeps that port" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 8080, 50051], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+  --set-json 'vectorStore.weaviate.external.grpcHost="[2001:db8::10]:50051"' --set vectorStore.weaviate.external.grpcSecured=true
+check_workload "networkPolicy: Weaviate gRPC bracketed IPv6 host without a port gets 443" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 443, 8080], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set vectorStore.enabled=true --set vectorStore.type=weaviate \
+  --set vectorStore.weaviate.external.enabled=true --set vectorStore.weaviate.external.host=weaviate.example.com:8080 \
+  --set-json 'vectorStore.weaviate.external.grpcHost="[2001:db8::10]"'
 check_workload "networkPolicy: external pgvector database port is allowed" \
   "$NP"'
 assert egress_ports(nps["bifrost"]) == [53, 53, 15433], "egress ports: %r" % egress_ports(nps["bifrost"])' \
@@ -1815,6 +1836,14 @@ assert egress_ports(nps["bifrost"]) == [53, 53, 15433], "egress ports: %r" % egr
   --set storage.mode=sqlite --set vectorStore.enabled=true --set vectorStore.type=pgvector \
   --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.host=vec.example.com \
   --set vectorStore.pgvector.external.port=15433 --set vectorStore.pgvector.external.user=vec \
+  --set vectorStore.pgvector.external.database=vectors
+check_workload "networkPolicy: external pgvector with an empty port allows the client's default 5432" \
+  "$NP"'
+assert egress_ports(nps["bifrost"]) == [53, 53, 5432], "egress ports: %r" % egress_ports(nps["bifrost"])' \
+  --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true --set-json 'networkPolicy.egress.ports=[]' \
+  --set storage.mode=sqlite --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.host=vec.example.com \
+  --set-json 'vectorStore.pgvector.external.port=""' --set vectorStore.pgvector.external.user=vec \
   --set vectorStore.pgvector.external.database=vectors
 check_workload "networkPolicy: pgvector on the external PostgreSQL allows its port when storage is not postgres" \
   "$NP"'

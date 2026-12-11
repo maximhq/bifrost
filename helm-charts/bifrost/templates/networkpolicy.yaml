@@ -34,13 +34,22 @@
 {{- end }}
 {{- if and $vs.enabled (eq $vs.type "redis") $vs.redis.external.enabled }}{{ $external = append $external $vs.redis.external.port }}{{ end }}
 {{- if and $vs.enabled (eq $vs.type "qdrant") $vs.qdrant.external.enabled }}{{ $external = append $external $vs.qdrant.external.port }}{{ end }}
-{{- if $pgvectorExternal }}{{ $external = append $external (dig "pgvector" "external" "port" 5432 $vs) }}{{ end }}
+{{- /* The same port the pgvector client dials, so an empty external.port still allows 5432. */}}
+{{- if $pgvectorExternal }}{{ $external = append $external (include "bifrost.pgvector.port" $) }}{{ end }}
 {{- if and $vs.enabled (eq $vs.type "weaviate") $vs.weaviate.external.enabled }}
 {{- $w := $vs.weaviate.external }}
 {{- $external = append $external (regexFind ":[0-9]+$" (toString $w.host) | trimPrefix ":" | default (ternary 443 80 (eq $w.scheme "https"))) }}
-{{- /* The Weaviate client dials a gRPC host without a port on 443 when grpcSecured is true, else on 80. */}}
+{{- /* The Weaviate client adds :443 (grpcSecured) or :80 to a gRPC host without a colon and passes any other
+       host unchanged; grpc-go dials a bare or bracketed IPv6 address without a port on 443. */}}
 {{- with $w.grpcHost }}
-{{- $external = append $external (regexFind ":[0-9]+$" (toString .) | trimPrefix ":" | default (ternary 443 80 (dig "grpcSecured" false $w))) }}
+{{- $g := toString . }}
+{{- if regexMatch "^([^:]+|\\[[^]]+\\]):[0-9]+$" $g }}
+{{- $external = append $external (regexFind "[0-9]+$" $g) }}
+{{- else if contains ":" $g }}
+{{- $external = append $external 443 }}
+{{- else }}
+{{- $external = append $external (ternary 443 80 (dig "grpcSecured" false $w)) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- $externalPorts := list }}
