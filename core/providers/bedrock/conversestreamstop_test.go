@@ -453,3 +453,74 @@ func TestConverseStreamMetadataCarriesMetrics(t *testing.T) {
 		})
 	}
 }
+
+// TestConverseStreamSignatureOnlyReasoningItemEmitsNoStop replays Gemini's stream: a text
+// message followed by a signature-only reasoning item that streams no text. No Converse
+// block is opened for that item, so it must not emit a second contentBlockStop for index 0.
+func TestConverseStreamSignatureOnlyReasoningItemEmitsNoStop(t *testing.T) {
+	messageType := schemas.ResponsesMessageTypeMessage
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+	signature := "c2lnbmF0dXJl"
+	signatureOnly := func() *schemas.ResponsesMessage {
+		return &schemas.ResponsesMessage{
+			Type: &reasoningType,
+			ResponsesReasoning: &schemas.ResponsesReasoning{
+				Summary:          []schemas.ResponsesReasoningSummary{},
+				EncryptedContent: &signature,
+			},
+		}
+	}
+	chunks := []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(0), Item: &schemas.ResponsesMessage{Type: &messageType}},
+		{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0), Delta: schemas.Ptr("Mars")},
+		{Type: schemas.ResponsesStreamResponseTypeOutputTextDone, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0)},
+		{Type: schemas.ResponsesStreamResponseTypeContentPartDone, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0)},
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(0), Item: &schemas.ResponsesMessage{Type: &messageType}},
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(1), Item: signatureOnly()},
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(1), Item: signatureOnly()},
+		{Type: schemas.ResponsesStreamResponseTypeCompleted, Response: &schemas.BifrostResponsesResponse{
+			Usage: &schemas.ResponsesResponseUsage{InputTokens: 5, OutputTokens: 1, TotalTokens: 6},
+		}},
+	}
+
+	events := encodeConverseStream(t, chunks)
+
+	want := []string{"contentBlockDelta", "contentBlockStop", "messageStop", "metadata"}
+	if got := encodedEventTypes(events); !reflect.DeepEqual(got, want) {
+		t.Fatalf("event sequence mismatch:\n  want %v\n  got  %v", want, got)
+	}
+}
+
+// TestConverseStreamEmptySummarySignatureReasoningItemEmitsStop replays a Gemini Interactions
+// thought whose only summary part is empty but which streams a signature delta. The delta opens
+// a Converse block, so the item's done must still close it with a contentBlockStop.
+func TestConverseStreamEmptySummarySignatureReasoningItemEmitsStop(t *testing.T) {
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+	signature := "c2lnbmF0dXJl"
+	item := func() *schemas.ResponsesMessage {
+		return &schemas.ResponsesMessage{
+			Type: &reasoningType,
+			ResponsesReasoning: &schemas.ResponsesReasoning{
+				Summary:          []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: ""}},
+				EncryptedContent: &signature,
+			},
+		}
+	}
+	chunks := []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(0), Item: item()},
+		{Type: schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta, OutputIndex: schemas.Ptr(0), SummaryIndex: schemas.Ptr(0), Delta: schemas.Ptr("")},
+		{Type: schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta, OutputIndex: schemas.Ptr(0), SummaryIndex: schemas.Ptr(0), Signature: &signature},
+		{Type: schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone, OutputIndex: schemas.Ptr(0), SummaryIndex: schemas.Ptr(0)},
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(0), Item: item()},
+		{Type: schemas.ResponsesStreamResponseTypeCompleted, Response: &schemas.BifrostResponsesResponse{
+			Usage: &schemas.ResponsesResponseUsage{InputTokens: 5, OutputTokens: 1, TotalTokens: 6},
+		}},
+	}
+
+	events := encodeConverseStream(t, chunks)
+
+	want := []string{"contentBlockDelta", "contentBlockStop", "messageStop", "metadata"}
+	if got := encodedEventTypes(events); !reflect.DeepEqual(got, want) {
+		t.Fatalf("event sequence mismatch:\n  want %v\n  got  %v", want, got)
+	}
+}
