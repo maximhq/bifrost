@@ -2536,6 +2536,10 @@ type FallbackAttempt struct {
 	Type       string        `json:"type,omitempty"`
 	Message    string        `json:"message,omitempty"`
 	Skipped    bool          `json:"skipped,omitempty"` // never attempted: no provider config, or the request type has no fallback support
+	// Cause is the Go error the fallback's error wrapped (ErrorField.Error), for an in-process
+	// caller that tells a refusal raised by its own plugin from a provider's answer: a provider
+	// body can set a type or a message, never a Go error. Never serialized.
+	Cause error `json:"-"`
 }
 
 // BifrostErrorExtraFields contains additional fields in an error response.
