@@ -598,9 +598,14 @@ func AppendMCPDiscoveryRankerCallOnContext(ctx *BifrostContext, call MCPDiscover
 }
 
 // TakeMCPDiscoveryRankerCallsFromContext returns the discovery ranker calls
-// recorded on ctx and clears them, so each is logged once.
+// recorded on ctx and clears them, so each is logged once. It runs from
+// PostMCPHook on every MCP tool call, so it reads first and takes the
+// context's write lock only when there are calls to clear.
 func TakeMCPDiscoveryRankerCallsFromContext(ctx *BifrostContext) []MCPDiscoveryRankerCall {
 	if ctx == nil {
+		return nil
+	}
+	if calls, _ := ctx.Value(BifrostContextKeyMCPDiscoveryRankerCalls).([]MCPDiscoveryRankerCall); len(calls) == 0 {
 		return nil
 	}
 	calls, _ := ctx.GetAndSetValue(BifrostContextKeyMCPDiscoveryRankerCalls, nil).([]MCPDiscoveryRankerCall)
