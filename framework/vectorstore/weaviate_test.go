@@ -862,6 +862,50 @@ func TestWeaviateStore_CreateNamespaceRejectsDimensionChange(t *testing.T) {
 	assert.Contains(t, err.Error(), "already exists with dimension 512 but config requires 1024")
 }
 
+// TestWeaviateStore_CreateNamespaceAddsMissingProperties pins that reopening an existing class with
+// a property it does not declare adds the property, so it can be written and filtered on, while
+// objects written before keep their data.
+func TestWeaviateStore_CreateNamespaceAddsMissingProperties(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration tests in short mode")
+	}
+
+	setup := NewTestSetup(t)
+	defer setup.Cleanup(t)
+
+	namespace := "TestAddedProperty"
+	properties := map[string]VectorStoreProperties{"kind": {DataType: VectorStorePropertyTypeString, Filterable: true}}
+	_ = setup.Store.DeleteNamespace(setup.ctx, namespace)
+	defer func() { _ = setup.Store.DeleteNamespace(setup.ctx, namespace) }()
+	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, namespace, 8, properties))
+	require.NoError(t, setup.Store.Add(setup.ctx, namespace, generateUUID(), generateTestEmbedding(8), map[string]interface{}{"kind": "old"}))
+
+	// The caller's schema gains a property after the namespace exists.
+	extended := map[string]VectorStoreProperties{
+		"kind":  properties["kind"],
+		"agent": {DataType: VectorStorePropertyTypeString, Filterable: true},
+	}
+	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, namespace, 8, extended))
+	// Reopening once the property exists stays idempotent.
+	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, namespace, 8, extended))
+
+	require.NoError(t, setup.Store.Add(setup.ctx, namespace, generateUUID(), generateTestEmbedding(8), map[string]interface{}{"kind": "new", "agent": "planner"}))
+	require.NoError(t, setup.Store.Add(setup.ctx, namespace, generateUUID(), generateTestEmbedding(8), map[string]interface{}{"kind": "new", "agent": "researcher"}))
+
+	byAgent := []Query{{Field: "agent", Operator: QueryOperatorEqual, Value: "planner"}}
+	require.Eventually(t, func() bool {
+		results, _, err := setup.Store.GetAll(setup.ctx, namespace, byAgent, []string{"kind", "agent"}, nil, 10)
+		return err == nil && len(results) == 1
+	}, 10*time.Second, 200*time.Millisecond, "a filter on the added property should find exactly the entry written with it")
+
+	_, err := setup.Store.DeleteAll(setup.ctx, namespace, byAgent)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		results, _, err := setup.Store.GetAll(setup.ctx, namespace, nil, []string{"kind"}, nil, 10)
+		return err == nil && len(results) == 2
+	}, 10*time.Second, 200*time.Millisecond, "deleting by the added property should remove only its match, keeping the entry written before it existed")
+}
+
 // TestWeaviateStore_GetNearestScoresCosineSimilarity pins GetNearest's threshold and score to
 // cosine similarity, the scale every store uses. Weaviate's certainty is (1 + cosine) / 2, so
 // filtering or scoring by it admits a vector at cosine 0.7 under a 0.8 threshold.

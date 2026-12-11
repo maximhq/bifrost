@@ -34,6 +34,7 @@ Bifrost provides request options that control behavior, enable features, and pas
 | `semanticcache.CacheThresholdKey`          | `x-bf-cache-threshold`                               | `float64`             | Similarity threshold (0.0-1.0)                                                                                                        |
 | `semanticcache.CacheTypeKey`               | `x-bf-cache-type`                                    | `string`              | Cache type                                                                                                                            |
 | `semanticcache.CacheNoStoreKey`            | `x-bf-cache-no-store`                                | `bool`                | Prevent caching                                                                                                                       |
+| `semanticcache.CacheAgentKey`              | `x-bf-cache-agent`                                   | `string`              | Keep cache entries with one agent, within the cache key                                                                               |
 | `mcp-include-clients`                      | `x-bf-mcp-include-clients`                           | `[]string`            | Filter MCP clients (comma-separated).                                                                                                 |
 | `mcp-include-tools`                        | `x-bf-mcp-include-tools`                             | `[]string`            | Filter MCP tools (`clientName-toolName` format, comma-separated)                                                                      |
 | `BifrostContextKeyMCPExtraHeaders`         | _(any header in a client's `allowed_extra_headers`)_ | `map[string][]string` | Headers forwarded to MCP servers at tool execution time, filtered per-client against `allowed_extra_headers`                          |
@@ -1132,6 +1133,45 @@ Input: messages,
 })
 
 ````
+</Tab>
+</Tabs>
+
+### Cache Agent
+
+**Context Key:** `semanticcache.CacheAgentKey`
+**Header:** `x-bf-cache-agent`
+**Type:** `string`
+**Required:** No
+
+Keep this request's cache entries with one agent. Within the cache key, requests scoped to different agents never share an entry, and a request with no agent never shares one with an agent. Surrounding whitespace is ignored; an empty value, or one longer than 256 characters, means no agent. Clear an agent's entries with `DELETE /api/cache/clear-by-agent/{agent}`.
+
+<Tabs>
+<Tab title="Gateway (cURL)">
+```bash
+curl --location 'http://localhost:8080/v1/chat/completions' \
+--header 'x-bf-cache-key: support' \
+--header 'x-bf-cache-agent: triage-agent' \
+--header 'Content-Type: application/json' \
+--data '{
+    "model": "openai/gpt-4o-mini",
+    "messages": [{"role": "user", "content": "Hello!"}]
+}'
+```
+
+</Tab>
+<Tab title="Go SDK">
+```go
+ctx := context.Background()
+ctx = context.WithValue(ctx, semanticcache.CacheKey, "support")
+ctx = context.WithValue(ctx, semanticcache.CacheAgentKey, "triage-agent")
+
+response, err := client.ChatCompletionRequest(schemas.NewBifrostContext(ctx, schemas.NoDeadline), &schemas.BifrostChatRequest{
+Provider: schemas.OpenAI,
+Model: "gpt-4o-mini",
+Input: messages,
+})
+```
+
 </Tab>
 </Tabs>
 

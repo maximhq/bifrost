@@ -35,6 +35,10 @@ type cacheState struct {
 	// identity. See resolveIdentityScope.
 	IdentityScope map[string]interface{}
 
+	// Agent is the agent the request scopes its entries to, "" for none. See
+	// resolveAgentScope.
+	Agent string
+
 	// ShortCircuited is set when PreLLMHook served the response from cache
 	// (returned a non-nil LLMPluginShortCircuit). PostLLMHook uses this to
 	// skip the entire cache-write path: only the FINAL replay chunk carries

@@ -135,7 +135,8 @@
 			"ttl": "<b0>x-bf-cache-ttl</b0>：僅為此請求覆蓋 TTL。",
 			"threshold": "<b0>x-bf-cache-threshold</b0>：覆蓋語義相似度閾值。",
 			"type": "<b0>x-bf-cache-type</b0>：傳送 <code1>direct</code1> 或 <code2>semantic</code2>，將查詢限制為對應的一條路徑。",
-			"noStore": "<b0>x-bf-cache-no-store</b0>：設為 <code1>true</code1> 時跳過響應寫入，仍會返回已命中的快取。"
+			"noStore": "<b0>x-bf-cache-no-store</b0>：設為 <code1>true</code1> 時跳過響應寫入，仍會返回已命中的快取。",
+			"agent": "<b0>x-bf-cache-agent</b0>：在快取鍵內將此請求的項目限定於一個代理。使用 <code1>DELETE /api/cache/clear-by-agent/{agent}</code1> 清除。"
 		},
 		"embeddingProviderModel": "嵌入向量供應商與模型",
 		"configuredProviders": "已配置的供應商",

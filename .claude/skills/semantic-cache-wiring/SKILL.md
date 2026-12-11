@@ -32,11 +32,11 @@ Every semantic cache change sits on some of these axes. Section 3 says which one
 - **Route:** `/v1/*`, and the SDK routes `/openai`, `/anthropic`, `/genai`, `/cohere` and `/bedrock`. Only `/v1` and `/openai` bodies carry `cache_debug`; on the others the outcome is read from the headers (`source: "headers"`, `noBodyCacheDebug: true`) and from the log row.
 - **Where the outcome shows:** `extra_fields.cache_debug` on a JSON body, the final chunk of a stream (`stream.finalOnly`), the `x-bifrost-cache-*` headers (`headersMatch`), the log row reached through `x-bifrost-request-id` (`saveReq`, `logRow`, `cdEquals`), the `cache_hit_types` logs filter and `/api/logs/stats`.
 - **Outcome:** `miss` (looked up and written), `direct`, `semantic`, and `none` (no lookup: no `cache_debug` and no cache headers).
-- **What makes two requests share an entry:** the cache key (`x-bf-cache-key`, `default_cache_key`), the model and provider (`cache_by_model`, `cache_by_provider`), every request parameter, the system prompt (`exclude_system_prompt`), tools and `tool_choice`, attachments, message normalization (letter case, surrounding whitespace, unicode), conversation length (`conversation_history_threshold`) and the earlier turns, `previous_response_id`, stream or not, the request type, the caller's identity, and the namespace.
-- **Per-request headers:** `x-bf-cache-key`, `x-bf-cache-ttl`, `x-bf-cache-threshold`, `x-bf-cache-type` and `x-bf-cache-no-store` (`H.*`), each with valid, edge and invalid values.
+- **What makes two requests share an entry:** the cache key (`x-bf-cache-key`, `default_cache_key`), the agent (`x-bf-cache-agent`), the model and provider (`cache_by_model`, `cache_by_provider`), every request parameter, the system prompt (`exclude_system_prompt`), tools and `tool_choice`, attachments, message normalization (letter case, surrounding whitespace, unicode), conversation length (`conversation_history_threshold`) and the earlier turns, `previous_response_id`, stream or not, the request type, the caller's identity, and the namespace.
+- **Per-request headers:** `x-bf-cache-key`, `x-bf-cache-ttl`, `x-bf-cache-threshold`, `x-bf-cache-type`, `x-bf-cache-no-store` and `x-bf-cache-agent` (`H.*`; agent names go through `H.agent`, which adds the run ID like `H.key`), each with valid, edge and invalid values.
 - **Caller identity:** virtual key A, virtual key B and no virtual key (`H.vk`), with `disable_identity_scoping` off (the default) and on.
 - **Plugin state:** created, updated (a PUT merges over the stored config), disabled, deleted and re-created, all through `/api/plugins`. A plugin loaded from `config.json` at boot is not covered yet (section 6).
-- **Entry lifecycle:** TTL from the plugin and from the header, clear by `cache_id`, clear by key, a namespace switch, a dimension change.
+- **Entry lifecycle:** TTL from the plugin and from the header, clear by `cache_id`, clear by key, clear by agent, a namespace switch, a dimension change.
 - **Embedding provider state:** healthy, an invalid key, deleted and re-created.
 
 ## 3. The cases each kind of change needs
@@ -81,7 +81,7 @@ Each block lists what the cases must prove and the folders they go in (P precond
 
 **The plugin and cache admin API, TTL and entry lifecycle** (M, C, H):
 - Create, conflict, read, list, PUT merge, disable, delete and re-create, with exact statuses and messages; the clear endpoints refused while the plugin is disabled or deleted; entries surviving disable, enable, delete and re-create.
-- Clear by `cache_id` and by key, including a URL-encoded key with spaces and colons; unknown IDs and keys; TTL expiry from the plugin and from the header.
+- Clear by `cache_id`, by key and by agent, including a URL-encoded key or agent with spaces and colons; unknown IDs and keys; TTL expiry from the plugin and from the header.
 
 **Vector store behaviour** (M, S, and `framework/vectorstore`):
 - Every row that touches the store passes on Redis, on Weaviate and on pgvector with the same expectation; similarity is cosine on every store (the cosine check in each store's test file, built with `unitVectorAtCosine`).

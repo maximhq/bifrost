@@ -135,7 +135,8 @@
 			"ttl": "<b0>x-bf-cache-ttl</b0>: invalide TTL para esta solicitud.",
 			"threshold": "<b0>x-bf-cache-threshold</b0>: anula el umbral de similitud semántica.",
 			"type": "<b0>x-bf-cache-type</b0>: enviar<code1>direct</code1>o<code2>semantic</code2>para limitar la búsqueda a un solo camino.",
-			"noStore": "<b0>x-bf-cache-no-store</b0>:<code1>true</code1>para saltar a escribir la respuesta (todavía sirve golpes en caché)."
+			"noStore": "<b0>x-bf-cache-no-store</b0>:<code1>true</code1>para saltar a escribir la respuesta (todavía sirve golpes en caché).",
+			"agent": "<b0>x-bf-cache-agent</b0>: mantiene las entradas de esta solicitud con un agente, dentro de su clave de caché. Bórralas con <code1>DELETE /api/cache/clear-by-agent/{agent}</code1>."
 		},
 		"embeddingProviderModel": "Proveedor de Embedding \" Modelo",
 		"configuredProviders": "Proveedores configurados",

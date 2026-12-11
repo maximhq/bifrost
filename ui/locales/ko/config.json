@@ -135,7 +135,8 @@
 			"ttl": "<b0>x-bf-cache-ttl</b0>: 이 요청에 대해서만 TTL을 재정의해요.",
 			"threshold": "<b0>x-bf-cache-threshold</b0>: 의미 유사성 임계값을 재정의해요.",
 			"type": "<b0>x-bf-cache-type</b0>: <code1>direct</code1> 또는 <code2>semantic</code2>를 전송하여 조회를 하나의 경로로 제한해요.",
-			"noStore": "<b0>x-bf-cache-no-store</b0>: <code1>true</code1> - 응답 쓰기를 건너뜁니다(계속 캐시된 조회수 제공)."
+			"noStore": "<b0>x-bf-cache-no-store</b0>: <code1>true</code1> - 응답 쓰기를 건너뜁니다(계속 캐시된 조회수 제공).",
+			"agent": "<b0>x-bf-cache-agent</b0>: 이 요청의 항목을 캐시 키 안에서 하나의 에이전트로 한정합니다. <code1>DELETE /api/cache/clear-by-agent/{agent}</code1>로 삭제합니다."
 		},
 		"embeddingProviderModel": "임베딩 공급자 및 모델",
 		"configuredProviders": "구성된 공급자",

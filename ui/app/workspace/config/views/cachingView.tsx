@@ -644,6 +644,9 @@ export default function CachingView() {
 										<li>
 											<Trans t={t} i18nKey="caching.overrides.noStore" components={{ b0: <b />, code1: <code /> }} />
 										</li>
+										<li>
+											<Trans t={t} i18nKey="caching.overrides.agent" components={{ b0: <b />, code1: <code /> }} />
+										</li>
 									</ul>
 								</div>
 							</div>

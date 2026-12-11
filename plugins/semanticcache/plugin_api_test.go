@@ -2,6 +2,7 @@ package semanticcache
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -159,6 +160,67 @@ func TestClearCacheForKey_FiltersByCacheKeyAndPluginMarker(t *testing.T) {
 	}
 	if !gotMarker {
 		t.Errorf("expected from_bifrost_semantic_cache_plugin=true filter, got %+v", queries)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// ClearCacheForAgent
+// -----------------------------------------------------------------------------
+
+func TestClearCacheForAgent_FiltersByAgentAndPluginMarker(t *testing.T) {
+	store := newObservableStore()
+	plugin := newTestPlugin(t, store)
+
+	if err := plugin.ClearCacheForAgent(" planner "); err != nil {
+		t.Fatalf("ClearCacheForAgent failed: %v", err)
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.deleteAllQueries) != 1 {
+		t.Fatalf("expected one DeleteAll call, got %d", len(store.deleteAllQueries))
+	}
+	queries := store.deleteAllQueries[0]
+	gotAgent, gotMarker := false, false
+	for _, q := range queries {
+		switch {
+		case q.Field == "agent" && q.Value == "planner" && q.Operator == vectorstore.QueryOperatorEqual:
+			gotAgent = true
+		case q.Field == "from_bifrost_semantic_cache_plugin" && q.Value == true:
+			gotMarker = true
+		case q.Field == "cache_key":
+			t.Errorf("clear-by-agent must reach every cache key, got a cache_key filter %+v", q)
+		}
+	}
+	if !gotAgent {
+		t.Errorf("expected agent=planner filter (trimmed), got %+v", queries)
+	}
+	if !gotMarker {
+		t.Errorf("expected from_bifrost_semantic_cache_plugin=true filter, got %+v", queries)
+	}
+}
+
+func TestClearCacheForAgent_BlankAgentRejected(t *testing.T) {
+	store := newObservableStore()
+	plugin := newTestPlugin(t, store)
+	for _, agent := range []string{"", "   "} {
+		if err := plugin.ClearCacheForAgent(agent); err == nil {
+			t.Fatalf("expected an error for agent %q", agent)
+		}
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.deleteAllQueries) != 0 {
+		t.Fatalf("a blank agent must delete nothing, got %d DeleteAll calls", len(store.deleteAllQueries))
+	}
+}
+
+func TestClearCacheForAgent_StoreErrorReturned(t *testing.T) {
+	store := newObservableStore()
+	store.deleteAllErr = errors.New("store down")
+	plugin := newTestPlugin(t, store)
+	if err := plugin.ClearCacheForAgent("planner"); err == nil {
+		t.Fatal("expected the store error to be returned")
 	}
 }
 

@@ -135,7 +135,8 @@
 			"ttl": "<b0>x-bf-cache-ttl</b0>：このリクエストだけ TTL を上書きします。",
 			"threshold": "<b0>x-bf-cache-threshold</b0>：セマンティック類似度しきい値を上書きします。",
 			"type": "<b0>x-bf-cache-type</b0>：<code1>direct</code1> または <code2>semantic</code2> を送り、検索経路を 1 つに限定します。",
-			"noStore": "<b0>x-bf-cache-no-store</b0>：<code1>true</code1> でレスポンス書き込みをスキップ（ヒットの提供は継続）。"
+			"noStore": "<b0>x-bf-cache-no-store</b0>：<code1>true</code1> でレスポンス書き込みをスキップ（ヒットの提供は継続）。",
+			"agent": "<b0>x-bf-cache-agent</b0>：このリクエストのエントリをキャッシュキー内で 1 つのエージェントに限定します。<code1>DELETE /api/cache/clear-by-agent/{agent}</code1> で削除できます。"
 		},
 		"embeddingProviderModel": "埋め込みプロバイダーとモデル",
 		"configuredProviders": "構成済みプロバイダー",

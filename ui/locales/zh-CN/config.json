@@ -135,7 +135,8 @@
 			"ttl": "<b0>x-bf-cache-ttl</b0>：仅为此请求覆盖 TTL。",
 			"threshold": "<b0>x-bf-cache-threshold</b0>：覆盖语义相似度阈值。",
 			"type": "<b0>x-bf-cache-type</b0>：发送 <code1>direct</code1> 或 <code2>semantic</code2>，将查找限制为对应的一条路径。",
-			"noStore": "<b0>x-bf-cache-no-store</b0>：设为 <code1>true</code1> 时跳过响应写入，仍会返回已命中的缓存。"
+			"noStore": "<b0>x-bf-cache-no-store</b0>：设为 <code1>true</code1> 时跳过响应写入，仍会返回已命中的缓存。",
+			"agent": "<b0>x-bf-cache-agent</b0>：在缓存键内将此请求的条目限定于一个智能体。使用 <code1>DELETE /api/cache/clear-by-agent/{agent}</code1> 清除。"
 		},
 		"embeddingProviderModel": "嵌入向量供应商与模型",
 		"configuredProviders": "已配置的供应商",

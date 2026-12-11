@@ -234,6 +234,9 @@ const H = {
   key: (k) => ({ key: "x-bf-cache-key", value: `${k}-{{run_id}}` }),
   rawKey: (v) => ({ key: "x-bf-cache-key", value: v }),
   noStore: (v = "true") => ({ key: "x-bf-cache-no-store", value: v }),
+  // Agent names carry the run ID like cache keys, since clear-by-agent reaches every key.
+  agent: (a) => ({ key: "x-bf-cache-agent", value: `${a}-{{run_id}}` }),
+  rawAgent: (v) => ({ key: "x-bf-cache-agent", value: v }),
   ttl: (v) => ({ key: "x-bf-cache-ttl", value: v }),
   type: (v) => ({ key: "x-bf-cache-type", value: v }),
   threshold: (v) => ({ key: "x-bf-cache-threshold", value: v }),
@@ -280,6 +283,8 @@ const clearId = (name, cid, spec = {}) =>
   api(name, "DELETE", ["api", "cache", "clear", `{{cid_${cid}}}`], null, { status: 200, fields: [{ path: "message", eq: "Cache cleared successfully" }], ...spec });
 const clearKey = (name, keySeg, spec = {}) =>
   api(name, "DELETE", ["api", "cache", "clear-by-key", keySeg], null, { status: 200, fields: [{ path: "message", eq: "Cache cleared successfully" }], ...spec });
+const clearAgent = (name, agentSeg, spec = {}) =>
+  api(name, "DELETE", ["api", "cache", "clear-by-agent", agentSeg], null, { status: 200, fields: [{ path: "message", eq: "Cache cleared successfully" }], ...spec });
 const logRow = (name, rid, spec) => api(name, "GET", ["api", "logs", `{{rid_${rid}}}`], null, { status: 200, poll: true, source: "log", ...spec });
 
 const folder = (name, items) => ({ name, item: items.flat() });
@@ -368,6 +373,7 @@ function folderM() {
     infer("M6 keyed inference is not cached", "chat", chat("M6: reply with one word: ready."), [H.key("m6"), H.noStore()], { outcome: "none" }),
     api("M6 clear by id is refused", "DELETE", ["api", "cache", "clear", "{{cid_m6}}"], null, notLoaded),
     api("M6 clear by key is refused", "DELETE", ["api", "cache", "clear-by-key", "m6-{{run_id}}"], null, notLoaded),
+    api("M6 clear by agent is refused", "DELETE", ["api", "cache", "clear-by-agent", "m6-{{run_id}}"], null, notLoaded),
     putPlugin("M7 enable the plugin", DIRECT()),
     hit("M7 the entry written before the disable hits", "chat", chat("M6: reply with one word: ready."), [H.key("m6")], { same: "m6" }),
     api("M8 delete the plugin", "DELETE", PLUGIN, null, { status: 200 }),
@@ -375,6 +381,7 @@ function folderM() {
     infer("M8 keyed inference is not cached", "chat", chat("M6: reply with one word: ready."), [H.key("m6"), H.noStore()], { outcome: "none" }),
     api("M8 clear by id is refused", "DELETE", ["api", "cache", "clear", "{{cid_m6}}"], null, notLoaded),
     api("M8 clear by key is refused", "DELETE", ["api", "cache", "clear-by-key", "m6-{{run_id}}"], null, notLoaded),
+    api("M8 clear by agent is refused", "DELETE", ["api", "cache", "clear-by-agent", "m6-{{run_id}}"], null, notLoaded),
     api("M8 deleting again is a 404", "DELETE", PLUGIN, null, { status: 404 }),
     invalid("M10", "an empty config", {}, "requires 'provider' for semantic mode"),
     invalid("M11", "dimension 0", { dimension: 0, vector_store_namespace: "ScwM11{{ns}}" }, "'dimension' must be >= 1"),
@@ -519,6 +526,10 @@ function folderD() {
     write("D6 write on gpt-4o-mini", "chat", chat("D6: reply with one word: ready."), [H.key("d6")], { save: "d6" }),
     hit("D6 gpt-4o-mini hits", "chat", chat("D6: reply with one word: ready."), [H.key("d6")], { same: "d6" }),
     hit("D6 gpt-4o hits the gpt-4o-mini entry", "chat", chat("D6: reply with one word: ready.", { model: MODEL_ALT }), [H.key("d6")], { same: "d6" }),
+    write("D6 agent A writes on gpt-4o-mini", "chat", chat("D6 agent: reply with one word: ready."), [H.key("d6g"), H.agent("d6a")], { save: "d6g" }),
+    hit("D6 agent A on gpt-4o hits its gpt-4o-mini entry", "chat", chat("D6 agent: reply with one word: ready.", { model: MODEL_ALT }), [H.key("d6g"), H.agent("d6a")], { same: "d6g" }),
+    miss("D6 agent B on gpt-4o misses agent A's entry", "chat", chat("D6 agent: reply with one word: ready.", { model: MODEL_ALT }), [H.key("d6g"), H.agent("d6b")], { distinct: ["d6g"] }),
+    miss("D6 no agent on gpt-4o misses agent A's entry", "chat", chat("D6 agent: reply with one word: ready.", { model: MODEL_ALT }), [H.key("d6g")], { distinct: ["d6g"] }),
     putPlugin("D6 restore baseline", DIRECT()),
     write("D7 write on openai", "chat", chat("D7: reply with one word: ready."), [H.key("d7")], { save: "d7" }),
     hit("D7 openai hits", "chat", chat("D7: reply with one word: ready."), [H.key("d7")], { same: "d7" }),
@@ -687,6 +698,10 @@ function folderT() {
     hit("T6 streamed forced tool call replays its tool_calls deltas", "chat", forced(), [H.key("t6b")], { same: "t6b", stream: { finalOnly: true, compare: "t6b" } }),
     putPlugin("T6 restore baseline", DIRECT()),
     logRow("T7 the stream hit's log row", "t2", { outcome: "direct", same: "t1", fields: [{ path: "status", eq: "success" }] }),
+    write("T8 agent A stream writes", "chat", chatStream("T8: count to three."), [H.key("t8"), H.agent("t8a")], { save: "t8", stream: { finalOnly: true, save: "t8" } }),
+    hit("T8 agent A stream replays", "chat", chatStream("T8: count to three."), [H.key("t8"), H.agent("t8a")], { same: "t8", stream: { finalOnly: true, compare: "t8" } }),
+    miss("T8 agent B stream misses", "chat", chatStream("T8: count to three."), [H.key("t8"), H.agent("t8b")], { distinct: ["t8"] }),
+    miss("T8 no-agent stream misses", "chat", chatStream("T8: count to three."), [H.key("t8")], { distinct: ["t8"] }),
   ]);
 }
 
@@ -762,6 +777,23 @@ function folderH() {
     write("H14 responses comparison_response_id changes the hash: different entry", "responses", responses("H14: responses comparison", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14resp")], { save: "h14respr", distinct: ["h14resp"] }),
     hit("H14 responses comparison_response_id entry hits with the same id", "responses", responses("H14: responses comparison", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14resp")], { same: "h14respr" }),
     miss("H14 responses different comparison_response_id misses", "responses", responses("H14: responses comparison", { prompt_cache_options: { comparison_response_id: "resp_ref_2" } }), [H.key("h14resp")], { distinct: ["h14resp", "h14respr"] }),
+    // H15: x-bf-cache-agent keeps entries with one agent inside the key. H12's default_cache_key is
+    // still set, so H16 checks the agent against it.
+    write("H15 agent A writes", "chat", body("H15"), [H.key("h15"), H.agent("h15a")], { save: "h15a" }),
+    hit("H15 agent A hits", "chat", body("H15"), [H.key("h15"), H.agent("h15a")], { same: "h15a" }),
+    miss("H15 agent B misses", "chat", body("H15"), [H.key("h15"), H.agent("h15b")], { distinct: ["h15a"], save: "h15b" }),
+    miss("H15 no agent misses", "chat", body("H15"), [H.key("h15")], { distinct: ["h15a", "h15b"], save: "h15n" }),
+    hit("H15 surrounding whitespace hits agent A", "chat", body("H15"), [H.key("h15"), H.rawAgent("  h15a-{{run_id}}  ")], { same: "h15a" }),
+    miss("H15 agent names are case-sensitive", "chat", body("H15"), [H.key("h15"), H.rawAgent("H15A-{{run_id}}")], { distinct: ["h15a", "h15b", "h15n"] }),
+    write("H15 no agent writes its own entry", "chat", body("H15"), [H.key("h15")], { same: "h15n" }),
+    hit("H15 a blank agent is no agent", "chat", body("H15"), [H.key("h15"), H.rawAgent("   ")], { same: "h15n" }),
+    hit("H15 an agent over 256 characters is no agent", "chat", body("H15"), [H.key("h15"), H.rawAgent("a".repeat(257))], { same: "h15n" }),
+    miss("H15 an agent of 256 characters is scoped", "chat", body("H15"), [H.key("h15"), H.rawAgent("a".repeat(256))], { distinct: ["h15a", "h15b", "h15n"] }),
+    write("H16 agent A writes under default_cache_key", "chat", body("H16"), [H.agent("h16a")], { save: "h16a" }),
+    hit("H16 agent A hits under default_cache_key", "chat", body("H16"), [H.agent("h16a")], { same: "h16a" }),
+    miss("H16 agent B misses under default_cache_key", "chat", body("H16"), [H.agent("h16b")], { distinct: ["h16a"] }),
+    miss("H16 no agent misses under default_cache_key", "chat", body("H16"), [], { distinct: ["h16a"] }),
+    miss("H16 agent A under a header key misses the default-key entry", "chat", body("H16"), [H.key("h16"), H.agent("h16a")], { distinct: ["h16a"] }),
     putPlugin("H cleanup: direct baseline", DIRECT())
   );
   return folder("H: per-request headers", items);
@@ -801,6 +833,33 @@ function folderC() {
     hit("C5 hits", "chat", body("C5"), [H.rawKey(c5Key)], { same: "c5" }),
     clearKey("C5 clear by the URL-encoded key", "c5%20key%3Awith%3Acolons%20{{run_id}}"),
     miss("C5 the entry is gone", "chat", body("C5"), [H.rawKey(c5Key)], { same: "c5", poll: true }),
+    write("C6 agent A writes under key one", "chat", body("C6"), [H.key("c6x"), H.agent("c6a")], { save: "c6a1" }),
+    write("C6 agent A writes under key two", "chat", body("C6"), [H.key("c6y"), H.agent("c6a")], { save: "c6a2" }),
+    write("C6 agent B writes under key one", "chat", body("C6"), [H.key("c6x"), H.agent("c6b")], { save: "c6b" }),
+    write("C6 no agent writes under key one", "chat", body("C6"), [H.key("c6x")], { save: "c6n" }),
+    hit("C6 agent A hits under key one", "chat", body("C6"), [H.key("c6x"), H.agent("c6a")], { same: "c6a1" }),
+    hit("C6 agent A hits under key two", "chat", body("C6"), [H.key("c6y"), H.agent("c6a")], { same: "c6a2" }),
+    hit("C6 agent B hits", "chat", body("C6"), [H.key("c6x"), H.agent("c6b")], { same: "c6b" }),
+    hit("C6 no agent hits", "chat", body("C6"), [H.key("c6x")], { same: "c6n" }),
+    clearAgent("C6 clear by agent A", "c6a-{{run_id}}"),
+    miss("C6 agent A's entry under key one is gone", "chat", body("C6"), [H.key("c6x"), H.agent("c6a")], { same: "c6a1", poll: true }),
+    miss("C6 agent A's entry under key two is gone", "chat", body("C6"), [H.key("c6y"), H.agent("c6a")], { same: "c6a2", poll: true }),
+    hit("C6 agent B still hits", "chat", body("C6"), [H.key("c6x"), H.agent("c6b")], { same: "c6b" }),
+    hit("C6 no agent still hits", "chat", body("C6"), [H.key("c6x")], { same: "c6n" }),
+    write("C7 write under an agent with spaces, colons and a slash", "chat", body("C7"), [H.key("c7"), H.rawAgent("c7 agent:with/slash {{run_id}}")], { save: "c7" }),
+    hit("C7 hits", "chat", body("C7"), [H.key("c7"), H.rawAgent("c7 agent:with/slash {{run_id}}")], { same: "c7" }),
+    clearAgent("C7 clear by the URL-encoded agent", "c7%20agent%3Awith%2Fslash%20{{run_id}}"),
+    miss("C7 the entry is gone", "chat", body("C7"), [H.key("c7"), H.rawAgent("c7 agent:with/slash {{run_id}}")], { same: "c7", poll: true }),
+    clearAgent("C8 clearing an agent with no entries succeeds", "c8-empty-{{run_id}}"),
+    api("C9 clearing a blank agent is refused", "DELETE", ["api", "cache", "clear-by-agent", "%20%20"], null, { status: 400, message: "Invalid agent" }),
+    api("C9 an invalid agent encoding is refused", "DELETE", ["api", "cache", "clear-by-agent", "bad%zzagent"], null, { status: 400, message: "Invalid agent encoding" }),
+    write("C10 agent A writes under the key", "chat", body("C10"), [H.key("c10"), H.agent("c10a")], { save: "c10a" }),
+    write("C10 no agent writes under the key", "chat", body("C10"), [H.key("c10")], { save: "c10n" }),
+    hit("C10 agent A hits", "chat", body("C10"), [H.key("c10"), H.agent("c10a")], { same: "c10a" }),
+    hit("C10 no agent hits", "chat", body("C10"), [H.key("c10")], { same: "c10n" }),
+    clearKey("C10 clear by key", "c10-{{run_id}}"),
+    miss("C10 clear by key removed agent A's entry", "chat", body("C10"), [H.key("c10"), H.agent("c10a")], { same: "c10a", poll: true }),
+    miss("C10 clear by key removed the no-agent entry", "chat", body("C10"), [H.key("c10")], { same: "c10n", poll: true }),
   ]);
 }
 
@@ -830,6 +889,8 @@ function folderK() {
     sdk("K4", "GenAI generateContent", "genai", genai),
     sdk("K5", "Cohere v2 chat", "cohere", cohere),
     sdk("K6", "Bedrock Converse", "bedrock", bedrock),
+    write("K9 agent-scoped chat write: headers equal cache_debug", "chat", chat(say("K9")), [H.key("k9"), H.agent("k9a")], { save: "k9", headersMatch: "all" }),
+    hit("K9 agent-scoped chat hit: headers equal cache_debug", "chat", chat(say("K9")), [H.key("k9"), H.agent("k9a")], { same: "k9", headersMatch: "all" }),
     infer("K8 chat without a cache key sends no cache headers", "chat", chat(say("K8")), [], { outcome: "none" }),
     infer("K8 Anthropic without a cache key sends no cache headers", "anthropic", anthropic("K8"), [H.anthropicVersion()], { source: "headers", outcome: "none" }),
     infer("K8 a skipped lookup sends no cache headers", "chat", chat(say("K8 skipped")), [H.key("k8"), H.type("semantic")], { outcome: "none" }),
@@ -859,6 +920,7 @@ function folderG() {
   const g7 = chat("G7: reply with one word: ready.");
   const g9 = chat("G9: reply with one word: ready.");
   const g10 = chatStream("G10: count to three.");
+  const g11 = chat("G11: reply with one word: ready.");
   const p = PAIRS[3];
   return folder("G: identity scoping", [
     putPlugin("G baseline", DIRECT()),
@@ -908,6 +970,11 @@ function folderG() {
     write("G10 VK-A stream writes", "chat", g10, [H.key("g10"), H.vk("a")], { save: "g10", stream: { finalOnly: true, save: "g10" } }),
     hit("G10 VK-A stream replays", "chat", g10, [H.key("g10"), H.vk("a")], { same: "g10", stream: { finalOnly: true, compare: "g10" } }),
     miss("G10 VK-B stream misses", "chat", g10, [H.key("g10"), H.vk("b")], { distinct: ["g10"] }),
+    write("G11 VK-A agent A writes", "chat", g11, [H.key("g11"), H.vk("a"), H.agent("g11a")], { save: "g11" }),
+    hit("G11 VK-A agent A hits", "chat", g11, [H.key("g11"), H.vk("a"), H.agent("g11a")], { same: "g11" }),
+    miss("G11 VK-B agent A misses", "chat", g11, [H.key("g11"), H.vk("b"), H.agent("g11a")], { distinct: ["g11"] }),
+    miss("G11 VK-A agent B misses", "chat", g11, [H.key("g11"), H.vk("a"), H.agent("g11b")], { distinct: ["g11"] }),
+    miss("G11 VK-A without an agent misses", "chat", g11, [H.key("g11"), H.vk("a")], { distinct: ["g11"] }),
     putPlugin("G cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -1144,6 +1211,15 @@ function folderS() {
     hit("S29 hits", "chat", chat(p1.canonical), [H.key("s29")], { same: "s29" }),
     miss("S29 the same question about another country misses", "chat", chat(NEAR_MISS), [H.key("s29")], { distinct: ["s29"], ...embedded }),
     putPlugin("S29 restore baseline", SEMANTIC()),
+    write("S31 agent A canonical write embeds", "chat", chat(p1.canonical), [H.key("s31"), H.agent("s31a")], { save: "s31", ...embedded }),
+    hit("S31 agent A paraphrase is a semantic hit", "chat", chat(p1.paraphrase), [H.key("s31"), H.agent("s31a")], semanticHit("s31")),
+    miss("S31 agent B paraphrase misses", "chat", chat(p1.paraphrase), [H.key("s31"), H.agent("s31b")], { distinct: ["s31"], ...embedded }),
+    miss("S31 no-agent paraphrase misses", "chat", chat(p1.paraphrase), [H.key("s31")], { distinct: ["s31"], ...embedded }),
+    putPlugin("S31 cache_by_model false", SEMANTIC({ cache_by_model: false })),
+    write("S31 agent A writes on gpt-4o-mini with cache_by_model false", "chat", chat(p2.canonical), [H.key("s31m"), H.agent("s31a")], { save: "s31m", ...embedded }),
+    hit("S31 agent A paraphrase on gpt-4o is a semantic hit", "chat", chat(p2.paraphrase, { model: MODEL_ALT }), [H.key("s31m"), H.agent("s31a")], semanticHit("s31m")),
+    miss("S31 agent B paraphrase on gpt-4o misses", "chat", chat(p2.paraphrase, { model: MODEL_ALT }), [H.key("s31m"), H.agent("s31b")], { distinct: ["s31m"], ...embedded }),
+    putPlugin("S31 restore baseline", SEMANTIC()),
     putPlugin("S24 switch to a new namespace", SEMANTIC({ vector_store_namespace: NS.semanticAlt })),
     miss("S24 the paraphrase misses in the new namespace", "chat", chat(p1.paraphrase), [H.key("s1")], embedded),
     putPlugin("S24 switch back", SEMANTIC()),

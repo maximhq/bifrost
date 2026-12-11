@@ -372,6 +372,16 @@ func (plugin *Plugin) buildRequestMetadataForCaching(state *cacheState, req *sch
 		delete(metadata, "identity_scope")
 	}
 
+	// agent_scope keeps entries with the agent that wrote them (see
+	// resolveAgentScope), set after the params for the same reason. A request
+	// that names no agent adds nothing, so its hash is the one it had before
+	// agents were told apart.
+	if state != nil && state.Agent != "" {
+		metadata["agent_scope"] = state.Agent
+	} else {
+		delete(metadata, "agent_scope")
+	}
+
 	// conversation_history pins a follow-up turn to its exact earlier messages. Semantic search
 	// filters on this hash, so a follow-up can only match an entry written after the same history,
 	// never an earlier turn of the conversation, and only the newest message is compared by meaning
@@ -740,14 +750,18 @@ func (plugin *Plugin) extractTextForEmbedding(state *cacheState, req *schemas.Bi
 
 // buildUnifiedMetadata builds the property map written alongside the cache
 // entry: the columns the vector store indexes for filtering (cache_key,
-// provider, model, params_hash, expires_at) plus the from_bifrost marker
-// used by Cleanup and ClearCacheForKey to scope deletes. Caller still adds
-// the response payload (response or stream_chunks) before Add.
-func (plugin *Plugin) buildUnifiedMetadata(provider schemas.ModelProvider, model string, paramsHash string, cacheKey string, ttl time.Duration) map[string]interface{} {
+// agent, provider, model, params_hash, expires_at) plus the from_bifrost
+// marker used by Cleanup, ClearCacheForKey and ClearCacheForAgent to scope
+// deletes. agent is written only when the request named one. Caller still
+// adds the response payload (response or stream_chunks) before Add.
+func (plugin *Plugin) buildUnifiedMetadata(provider schemas.ModelProvider, model string, paramsHash string, cacheKey string, agent string, ttl time.Duration) map[string]interface{} {
 	unifiedMetadata := make(map[string]interface{})
 	unifiedMetadata["provider"] = string(provider)
 	unifiedMetadata["model"] = model
 	unifiedMetadata["cache_key"] = cacheKey
+	if agent != "" {
+		unifiedMetadata["agent"] = agent
+	}
 	unifiedMetadata["from_bifrost_semantic_cache_plugin"] = true
 	unifiedMetadata["expires_at"] = time.Now().Add(ttl).Unix()
 	if paramsHash != "" {
