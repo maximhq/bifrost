@@ -135,6 +135,11 @@ for v in e2e_seed_prefix bedrock_s3_media_bucket; do
     add_env_var_if_set "$v"
 done
 
+# Only pass a readiness marker to Newman. Bifrost resolves the provider key.
+if [ -n "${GNANI_API_KEY:-}" ] || [ "${GNANI_CONFIGURED:-}" = "1" ]; then
+    cmd+=(--env-var "gnaniConfigured=1")
+fi
+
 # The live-model cache populates with one upstream round-trip's latency, and the
 # in-collection poll loop can busy-wait up to ~4s per attempt. Give scripts and
 # requests generous ceilings.
