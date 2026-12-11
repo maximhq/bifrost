@@ -627,6 +627,18 @@ bifrost:
   #       value: "sk-ant-..."
   #       weight: 1
   #
+  # # Custom provider example: an Anthropic-compatible host that accepts its key only as a bearer token
+  # my-anthropic-host:
+  #   keys:
+  #     - name: "host-key"
+  #       value: "env.MY_ANTHROPIC_HOST_KEY"
+  #       weight: 1
+  #   network_config:
+  #     base_url: "https://anthropic-compatible.example.com"
+  #   custom_provider_config:
+  #     base_provider_type: "anthropic"
+  #     auth_scheme: "bearer"         # Send the key as Authorization: Bearer <key> instead of x-api-key (anthropic base type only)
+  #
   # # Baseten example: Model APIs by default; an alias with deployment_url sends that model to a
   # # dedicated deployment's OpenAI-compatible base URL instead (must be https)
   # baseten:
