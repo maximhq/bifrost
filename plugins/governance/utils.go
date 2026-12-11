@@ -160,6 +160,11 @@ func (p *GovernancePlugin) filterPassthroughModelList(ctx *schemas.BifrostContex
 	if !ok || filter == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return
 	}
+	// Ids a listing returns are used as written (a Bedrock inference profile id is never resolved
+	// through a key alias), so they are matched against the literal access when the route says so.
+	if access != nil && bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeyPassthroughLiteralModel) {
+		access = literalAccessFor(access, p.modelCatalog, p.live)
+	}
 	body, err := filter(resp.Body, func(model string) bool {
 		return access != nil && access.IsModelAllowed(provider, model)
 	})
@@ -169,11 +174,14 @@ func (p *GovernancePlugin) filterPassthroughModelList(ctx *schemas.BifrostContex
 		return
 	}
 	resp.Body = body
-	// The upstream ETag names the unfiltered list.
+	// The upstream ETag names the unfiltered list. A filter answers in JSON, so a body it rebuilt from one
+	// it could not read (a Bedrock listing that fails closed) is labelled as JSON, not as the upstream's.
 	for _, headers := range []map[string]string{resp.Headers, resp.ExtraFields.ProviderResponseHeaders} {
-		for k := range headers {
+		for k, v := range headers {
 			if strings.EqualFold(k, "etag") {
 				delete(headers, k)
+			} else if strings.EqualFold(k, "content-type") && !strings.Contains(strings.ToLower(v), "json") {
+				headers[k] = "application/json"
 			}
 		}
 	}

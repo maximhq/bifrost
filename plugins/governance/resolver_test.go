@@ -1599,6 +1599,135 @@ func TestAllowedModelsMatchKeyAliasesThroughTheHookChain(t *testing.T) {
 	}
 }
 
+// A Bedrock control-plane passthrough forwards the profile id it names as written, so when the transport
+// marks it literal, an alias of an allowed model does not let the key describe the aliased profile,
+// and a listing the route trims keeps only the ids the literal access allows.
+func TestPassthroughLiteralModelIsNotWidenedByKeyAliases(t *testing.T) {
+	store := &liveFixture{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, providerKeys: map[schemas.ModelProvider][]schemas.Key{
+		schemas.Bedrock: {{ID: "k1", Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{"us.other.secret-profile": {ModelID: "us.anthropic.claude-sonnet-4-6"}}}},
+	}}
+	vk := buildVirtualKeyWithProviders("vk-cp", mcpTestVKValue, "cp-vk", []configstoreTables.TableVirtualKeyProviderConfig{
+		withAllKeys(buildProviderConfig("bedrock", []string{"us.anthropic.claude-sonnet-4-6"})),
+	})
+	logger := NewMockLogger()
+	local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+	}, nil, store)
+	require.NoError(t, err)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+
+	for _, tc := range []struct {
+		model   string
+		literal bool
+		blocked bool
+	}{
+		{"us.anthropic.claude-sonnet-4-6", true, false},
+		{"us.other.secret-profile", true, true},   // forwarded as written: the alias must not admit it
+		{"us.other.secret-profile", false, false}, // a route that resolves aliases keeps today's behavior
+	} {
+		t.Run(fmt.Sprintf("%s/literal=%v", tc.model, tc.literal), func(t *testing.T) {
+			ctx := presentCtx(mcpTestVKValue)
+			if tc.literal {
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughLiteralModel, true)
+			}
+			req := &schemas.BifrostRequest{RequestType: schemas.PassthroughRequest, PassthroughRequest: &schemas.BifrostPassthroughRequest{
+				Provider: schemas.Bedrock, Model: tc.model, Method: "GET", Path: "/inference-profiles/" + tc.model,
+			}}
+			require.NoError(t, plugin.PreRequestHook(ctx, req))
+			_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+			require.NoError(t, err)
+			if tc.blocked {
+				require.NotNil(t, shortCircuit, "%q is only an alias of an allowed model", tc.model)
+				return
+			}
+			require.Nil(t, shortCircuit, "%q should be admitted", tc.model)
+		})
+	}
+
+	list := `us.anthropic.claude-sonnet-4-6,us.other.secret-profile`
+	for _, tc := range []struct {
+		literal bool
+		want    string
+	}{
+		{true, "us.anthropic.claude-sonnet-4-6"},
+		{false, list},
+	} {
+		t.Run(fmt.Sprintf("listing/literal=%v", tc.literal), func(t *testing.T) {
+			ctx := presentCtx(mcpTestVKValue)
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughModelListFilter, schemas.PassthroughModelListFilter(csvModelListFilter))
+			if tc.literal {
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughLiteralModel, true)
+			}
+			access, err := plugin.ResolveAccess(ctx)
+			require.NoError(t, err)
+			resp := &schemas.BifrostPassthroughResponse{StatusCode: 200, Body: []byte(list)}
+			plugin.filterPassthroughModelList(ctx, access, "bedrock", resp)
+			assert.Equal(t, tc.want, string(resp.Body))
+		})
+	}
+}
+
+// A Bedrock control-plane id is admitted on the literal access, so the keys it may use come from that access
+// too. Read through the alias-aware access, a blacklist on what the id would become through a key alias
+// refuses the id there, KeysForModel reports no restriction, and a key outside the virtual key's own could
+// serve the request.
+func TestPassthroughLiteralModelKeepsTheKeyRestriction(t *testing.T) {
+	const profile, target = "us.anthropic.claude-sonnet-4-6", "us.other.blocked-profile"
+	store := &liveFixture{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, providerKeys: map[schemas.ModelProvider][]schemas.Key{
+		schemas.Bedrock: {
+			{ID: "k1", Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{profile: {ModelID: target}}},
+			{ID: "k2", Models: schemas.WhiteList{"*"}},
+		},
+	}}
+	pc := buildProviderConfig("bedrock", []string{profile})
+	pc.BlacklistedModels = schemas.BlackList{target}
+	pc.Keys = []configstoreTables.TableKey{{KeyID: "k1"}}
+	vk := buildVirtualKeyWithProviders("vk-cp-keys", mcpTestVKValue, "cp-keys-vk", []configstoreTables.TableVirtualKeyProviderConfig{pc})
+	logger := NewMockLogger()
+	local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+	}, nil, store)
+	require.NoError(t, err)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+
+	ctx := presentCtx(mcpTestVKValue)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughLiteralModel, true)
+	req := &schemas.BifrostRequest{RequestType: schemas.PassthroughRequest, PassthroughRequest: &schemas.BifrostPassthroughRequest{
+		Provider: schemas.Bedrock, Model: profile, Method: "GET", Path: "/inference-profiles/" + profile,
+	}}
+	require.NoError(t, plugin.PreRequestHook(ctx, req))
+	_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+	require.NoError(t, err)
+	require.Nil(t, shortCircuit, "the literal id is allowed")
+	assert.Equal(t, []string{"k1"}, ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys), "only the virtual key's own key may serve it")
+}
+
+// A control-plane list names no model and skips the model check, yet the virtual key's key restriction still
+// reaches key selection: asked about no model, the access answers for the provider alone, so a list cannot be
+// served from an account whose key the virtual key may not use.
+func TestBudgetResolver_ModelFreeListKeepsTheKeyRestriction(t *testing.T) {
+	logger := NewMockLogger()
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{}, nil, nil)
+	require.NoError(t, err)
+	resolver := budgetResolverForTest(t, store, nil, logger)
+
+	ctx := keylessAccessCtx(grant.NewPermit("other", "h1", "Holder", true, false, []schemas.ProviderPermit{{
+		Provider:      "bedrock",
+		AllowedModels: []string{"us.anthropic.claude-sonnet-4-6"},
+		KeyIDs:        []string{"k1"},
+	}}, nil))
+	ctx.SetValue(schemas.BifrostContextKeySkipModelCheck, true)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughLiteralModel, true)
+	result := resolver.evaluateAccess(ctx, &EvaluationRequest{RequestType: schemas.PassthroughRequest, Provider: schemas.Bedrock, ModelUnseen: true, LiteralModel: true}, ctx.Grant().Access())
+
+	assertDecision(t, DecisionAllow, result)
+	assert.Equal(t, []string{"k1"}, ctx.Value(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys))
+}
+
 // withAllKeys lets a test virtual key's provider config use every key of the provider, as a key
 // alias can only be resolved on a key the virtual key may use.
 func withAllKeys(pc configstoreTables.TableVirtualKeyProviderConfig) configstoreTables.TableVirtualKeyProviderConfig {

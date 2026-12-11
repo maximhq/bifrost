@@ -7649,6 +7649,605 @@
       ]
     },
     {
+      "name": "Bedrock control plane: a virtual key's key restriction holds for an id a key aliases",
+      "description": "GetInferenceProfile and ListInferenceProfiles under /bedrock and /bedrock_passthrough check the profile id as written, and so does the key restriction. The virtual key may use only knarrow and may describe the Sonnet profile; knarrow aliases that id to the Haiku profile, which the virtual key blacklists. Read through the alias, knarrow would not serve the id and the pick would fall to kwide, which carries all the weight (1 against 0); read literally, knarrow serves it, and AWS receives the id unchanged, so the profile comes back as asked with no alias routing headers. The listing names no model and stays within the restriction too. A blacklisted or unlisted profile is refused with the full governance message before AWS. Needs bedrock:GetInferenceProfile and bedrock:ListInferenceProfiles on the AWS credentials. Serial-only (global standard provider).",
+      "item": [
+        {
+          "id": "rt-bedrock-control-plane-key-restriction-01-add-provider",
+          "name": "01. add provider [bedrock-control-plane-key-restriction]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [bedrock-control-plane-key-restriction]\";",
+                  "pm.test(\"01. add provider [bedrock-control-plane-key-restriction]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"bedrock\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-bedrock-control-plane-key-restriction-02-add-key",
+          "name": "02. add key kwide [bedrock-control-plane-key-restriction]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [bedrock-control-plane-key-restriction]\";",
+                  "pm.test(\"02. add key kwide [bedrock-control-plane-key-restriction]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/bedrock/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kwide-{{run_id}}\",\"name\":\"catwiring-rt-bedrock-control-plane-key-restriction-kwide-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"bedrock_key_config\":{\"access_key\":\"env.AWS_ACCESS_KEY_ID\",\"secret_key\":\"env.AWS_SECRET_ACCESS_KEY\",\"region\":\"env.AWS_REGION\"},\"aliases\":{\"claude-sonnet-4-5\":\"us.anthropic.claude-sonnet-4-5-20250929-v1:0\"},\"weight\":1}"
+            }
+          }
+        },
+        {
+          "id": "rt-bedrock-control-plane-key-restriction-03-add-key",
+          "name": "03. add key knarrow [bedrock-control-plane-key-restriction]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [bedrock-control-plane-key-restriction]\";",
+                  "pm.test(\"03. add key knarrow [bedrock-control-plane-key-restriction]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/bedrock/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "bedrock",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"knarrow-{{run_id}}\",\"name\":\"catwiring-rt-bedrock-control-plane-key-restriction-knarrow-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"bedrock_key_config\":{\"access_key\":\"env.AWS_ACCESS_KEY_ID\",\"secret_key\":\"env.AWS_SECRET_ACCESS_KEY\",\"region\":\"env.AWS_REGION\"},\"aliases\":{\"claude-sonnet-4-5\":\"us.anthropic.claude-sonnet-4-5-20250929-v1:0\",\"us.anthropic.claude-sonnet-4-5-20250929-v1:0\":\"us.anthropic.claude-haiku-4-5-20251001-v1:0\"},\"weight\":0}"
+            }
+          }
+        },
+        {
+          "id": "rt-bedrock-control-plane-key-restriction-04-create-vk",
+          "name": "04. create vk [bedrock-control-plane-key-restriction]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [bedrock-control-plane-key-restriction]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"04. create vk [bedrock-control-plane-key-restriction]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_bedrock-control-plane-key-restriction', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_bedrock-control-plane-key-restriction', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_bedrock-control-plane-key-restriction', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-bedrock-control-plane-key-restriction-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"bedrock\",\"key_ids\":[\"knarrow-{{run_id}}\"],\"allowed_models\":[\"us.anthropic.claude-sonnet-4-5-20250929-v1:0\"],\"blacklisted_models\":[\"us.anthropic.claude-haiku-4-5-20251001-v1:0\"],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-bedrock-control-plane-key-restriction-05-await-catalog",
+          "name": "05. wait for the catalog to list the provider's models [bedrock-control-plane-key-restriction]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [bedrock-control-plane-key-restriction]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"bedrock\";",
+                  "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [bedrock-control-plane-key-restriction]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [bedrock-control-plane-key-restriction]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=bedrock&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "bedrock"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-bedrock-control-plane-key-restriction-06-control-plane-route",
+          "name": "06. /bedrock GetInferenceProfile: served by the only key the virtual key may use, the id sent as written (200) [bedrock-control-plane-key-restriction]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [bedrock-control-plane-key-restriction]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var expectedKey = 'catwiring-rt-bedrock-control-plane-key-restriction-knarrow-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var bannedPrefix = \"x-bifrost-routing-info-alias-\";",
+                  "  pm.response.headers.each(function (h) { if (String(h.key).toLowerCase().indexOf(bannedPrefix) === 0) { throw new Error('response carries header ' + h.key + ': ' + h.value); } });",
+                  "  if (pm.response.json()[\"inferenceProfileId\"] !== \"us.anthropic.claude-sonnet-4-5-20250929-v1:0\") { throw new Error(\"inferenceProfileId=\" + JSON.stringify(pm.response.json()[\"inferenceProfileId\"]) + \" expected us.anthropic.claude-sonnet-4-5-20250929-v1:0\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"06. /bedrock GetInferenceProfile: served by the only key the virtual key may use, the id sent as written (200) [bedrock-control-plane-key-restriction]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_bedrock-control-plane-key-restriction}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/bedrock/inference-profiles/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "bedrock",
+                "inference-profiles",
+                "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-bedrock-control-plane-key-restriction-07-control-plane-route",
+          "name": "07. /bedrock_passthrough GetInferenceProfile: served by the only key the virtual key may use, the id sent as written (200) [bedrock-control-plane-key-restriction]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [bedrock-control-plane-key-restriction]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var expectedKey = 'catwiring-rt-bedrock-control-plane-key-restriction-knarrow-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var bannedPrefix = \"x-bifrost-routing-info-alias-\";",
+                  "  pm.response.headers.each(function (h) { if (String(h.key).toLowerCase().indexOf(bannedPrefix) === 0) { throw new Error('response carries header ' + h.key + ': ' + h.value); } });",
+                  "  if (pm.response.json()[\"inferenceProfileId\"] !== \"us.anthropic.claude-sonnet-4-5-20250929-v1:0\") { throw new Error(\"inferenceProfileId=\" + JSON.stringify(pm.response.json()[\"inferenceProfileId\"]) + \" expected us.anthropic.claude-sonnet-4-5-20250929-v1:0\"); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"07. /bedrock_passthrough GetInferenceProfile: served by the only key the virtual key may use, the id sent as written (200) [bedrock-control-plane-key-restriction]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_bedrock-control-plane-key-restriction}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/bedrock_passthrough/inference-profiles/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "bedrock_passthrough",
+                "inference-profiles",
+                "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-bedrock-control-plane-key-restriction-08-control-plane-route",
+          "name": "08. /bedrock ListInferenceProfiles: served by the only key the virtual key may use (200) [bedrock-control-plane-key-restriction]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [bedrock-control-plane-key-restriction]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var expectedKey = 'catwiring-rt-bedrock-control-plane-key-restriction-knarrow-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"08. /bedrock ListInferenceProfiles: served by the only key the virtual key may use (200) [bedrock-control-plane-key-restriction]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_bedrock-control-plane-key-restriction}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/bedrock/inference-profiles?type=SYSTEM_DEFINED",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "bedrock",
+                "inference-profiles"
+              ],
+              "query": [
+                {
+                  "key": "type",
+                  "value": "SYSTEM_DEFINED"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-bedrock-control-plane-key-restriction-09-control-plane-route",
+          "name": "09. /bedrock_passthrough GetInferenceProfile: the blacklisted alias target is refused before AWS (403) [bedrock-control-plane-key-restriction]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [bedrock-control-plane-key-restriction]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 403) { throw new Error('expected status 403 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"Model 'us.anthropic.claude-haiku-4-5-20251001-v1:0' is not allowed for virtual key 'catwiring-rtvk-bedrock-control-plane-key-restriction-{{run_id}}'\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  if (body.type !== \"model_blocked\") { throw new Error('error type=' + body.type + ' expected model_blocked'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"09. /bedrock_passthrough GetInferenceProfile: the blacklisted alias target is refused before AWS (403) [bedrock-control-plane-key-restriction]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_bedrock-control-plane-key-restriction}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/bedrock_passthrough/inference-profiles/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "bedrock_passthrough",
+                "inference-profiles",
+                "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-bedrock-control-plane-key-restriction-10-control-plane-route",
+          "name": "10. /bedrock GetInferenceProfile: a profile outside the allowlist is refused before AWS (403) [bedrock-control-plane-key-restriction]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [bedrock-control-plane-key-restriction]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 403) { throw new Error('expected status 403 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"Model 'us.amazon.nova-lite-v1:0' is not allowed for virtual key 'catwiring-rtvk-bedrock-control-plane-key-restriction-{{run_id}}'\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  if (body.type !== \"model_blocked\") { throw new Error('error type=' + body.type + ' expected model_blocked'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"10. /bedrock GetInferenceProfile: a profile outside the allowlist is refused before AWS (403) [bedrock-control-plane-key-restriction]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_bedrock-control-plane-key-restriction}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/bedrock/inference-profiles/us.amazon.nova-lite-v1:0",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "bedrock",
+                "inference-profiles",
+                "us.amazon.nova-lite-v1:0"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-bedrock-control-plane-key-restriction-cleanup-vk",
+              "name": "cleanup: delete vk [bedrock-control-plane-key-restriction]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [bedrock-control-plane-key-restriction]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_bedrock-control-plane-key-restriction}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_bedrock-control-plane-key-restriction}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-bedrock-control-plane-key-restriction-cleanup-provider-self",
+              "name": "cleanup: delete provider [bedrock-control-plane-key-restriction]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [bedrock-control-plane-key-restriction]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/bedrock",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "bedrock"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
       "name": "Governance LBs one openai model across OpenAI and Azure",
       "description": "OpenAI (custom) and Azure (standard) both serve gpt-4o-mini. A VK over both, routing the bare model, has governance distribute across them. Serial-only (Azure is a global standard provider).",
       "item": [

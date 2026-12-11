@@ -7345,6 +7345,16 @@ func streamHoldsStartupEvents(ctx *schemas.BifrostContext, providerKey schemas.M
 		schemas.IsOpenAIModelFamily(ctx, model) || providerUtils.AttemptAbortFromContext(ctx) != nil
 }
 
+// attemptAlias is the key alias an attempt resolves the requested model through, nil when none applies.
+// A model the transport marks literal (a Bedrock control-plane id, forwarded to AWS as written) never
+// resolves through an alias, so the attempt's resolved model and the response metadata name what was sent.
+func attemptAlias(ctx *schemas.BifrostContext, k schemas.Key, model string) *schemas.AliasConfig {
+	if literal, _ := ctx.Value(schemas.BifrostContextKeyPassthroughLiteralModel).(bool); literal {
+		return nil
+	}
+	return k.Aliases.ResolveConfig(model)
+}
+
 // readyHeldStreamCommit runs once per stream attempt, on the chunk that commits it. When a
 // plugin holds the stream, the pause/resume gate buffers that chunk and the retry loop's
 // first-chunk check never sees it, so the transport cannot commit the response or start
@@ -8703,7 +8713,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				if abort := providerUtils.NewAttemptAbort(req.firstTokenTimeout); abort != nil {
 					req.Context.SetValue(schemas.BifrostContextKeyStreamAttemptAbort, abort)
 				}
-				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
+				if aliasConfig := attemptAlias(req.Context, k, originalModelRequested); aliasConfig != nil {
 					resolvedModel = aliasConfig.ModelID
 					req.Context.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: originalModelRequested, Config: aliasConfig})
 				} else {
@@ -8850,7 +8860,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			}, keyProvider, req.RequestType, provider.GetProviderKey(), model, &req.BifrostRequest, bifrost.logger)
 		} else {
 			result, bifrostError = executeRequestWithRetries(req.Context, config, func(k schemas.Key) (*schemas.BifrostResponse, *schemas.BifrostError) {
-				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
+				if aliasConfig := attemptAlias(req.Context, k, originalModelRequested); aliasConfig != nil {
 					resolvedModel = aliasConfig.ModelID
 					req.Context.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: originalModelRequested, Config: aliasConfig})
 				} else {

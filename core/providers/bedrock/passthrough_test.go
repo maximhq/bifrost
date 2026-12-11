@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -35,7 +37,7 @@ func (p *passthroughTarget) requests() []capturedPassthroughRequest {
 	return append([]capturedPassthroughRequest(nil), p.seen...)
 }
 
-// newPassthroughTarget stands in for both bedrock-agent-runtime and bedrock-runtime: the key's
+// newPassthroughTarget stands in for bedrock-agent-runtime, bedrock-runtime and the bedrock control plane: the key's
 // endpoint overrides send each service to the same local TLS server.
 func newPassthroughTarget(t *testing.T, status int, respBody string, respHeader map[string]string) *passthroughTarget {
 	t.Helper()
@@ -63,11 +65,23 @@ func (p *passthroughTarget) key(apiKey string) schemas.Key {
 		AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
 		SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
 		Region:    schemas.NewSecretVar("us-west-2"),
-		Endpoints: &schemas.BedrockEndpoints{AgentRuntime: schemas.NewSecretVar(host), Runtime: schemas.NewSecretVar(host)},
+		Endpoints: &schemas.BedrockEndpoints{AgentRuntime: schemas.NewSecretVar(host), Runtime: schemas.NewSecretVar(host), ControlPlane: schemas.NewSecretVar(host)},
 	}}
 	if apiKey != "" {
 		k.Value = *schemas.NewSecretVar(apiKey)
 	}
+	return k
+}
+
+// controlPlaneOnly points the key's runtime and agent-runtime endpoints at a closed port, so a request sent
+// to any service but the control plane fails instead of reaching the target.
+func controlPlaneOnly(k schemas.Key) schemas.Key {
+	endpoints := *k.BedrockKeyConfig.Endpoints
+	endpoints.Runtime = schemas.NewSecretVar("127.0.0.1:1")
+	endpoints.AgentRuntime = schemas.NewSecretVar("127.0.0.1:1")
+	config := *k.BedrockKeyConfig
+	config.Endpoints = &endpoints
+	k.BedrockKeyConfig = &config
 	return k
 }
 
@@ -142,7 +156,7 @@ func (p *passthroughTarget) apiKeyOnlyKey(apiKey string) schemas.Key {
 		Value: *schemas.NewSecretVar(apiKey),
 		BedrockKeyConfig: &schemas.BedrockKeyConfig{
 			Region:    schemas.NewSecretVar("us-west-2"),
-			Endpoints: &schemas.BedrockEndpoints{AgentRuntime: schemas.NewSecretVar(host), Runtime: schemas.NewSecretVar(host)},
+			Endpoints: &schemas.BedrockEndpoints{AgentRuntime: schemas.NewSecretVar(host), Runtime: schemas.NewSecretVar(host), ControlPlane: schemas.NewSecretVar(host)},
 		},
 	}
 }
@@ -238,7 +252,7 @@ func TestBedrockPassthroughDropsCallerCredentialsAndHostHeaders(t *testing.T) {
 	assert.Empty(t, got[0].Header.Get("X-Amz-Target"))
 }
 
-// Only the three allow-listed operations are reachable. Everything else - other methods, other
+// Only the allow-listed operations are reachable. Everything else - other methods, other
 // services, traversal, extra or empty segments, encoded dots - is refused with a 400 before any
 // request leaves the gateway.
 func TestBedrockPassthroughRejectsEverythingOutsideTheAllowList(t *testing.T) {
@@ -247,7 +261,17 @@ func TestBedrockPassthroughRejectsEverythingOutsideTheAllowList(t *testing.T) {
 	}{
 		{"wrong method on an allowed path", http.MethodGet, "/knowledgebases/KB12345678/retrieve"},
 		{"model invocation is not allowed", http.MethodPost, "/model/anthropic.claude-v2/invoke"},
-		{"control plane is not allowed", http.MethodPost, "/foundation-models"},
+		{"control plane listing only accepts GET", http.MethodPost, "/foundation-models"},
+		{"other control plane operations are not allowed", http.MethodGet, "/model-invocation-jobs"},
+		{"custom models are not allowed", http.MethodGet, "/custom-models"},
+		{"inference profile ARN with a slash", http.MethodGet, "/inference-profiles/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.x"},
+		{"identifier with a slash", http.MethodGet, "/inference-profiles/us.x/y"},
+		{"dot-only inference profile id", http.MethodGet, "/inference-profiles/.."},
+		{"dot-only foundation model id", http.MethodGet, "/foundation-models/..."},
+		{"foundation model id that does not start with an alphanumeric", http.MethodGet, "/foundation-models/.:"},
+		{"inference profile id of colons only", http.MethodGet, "/inference-profiles/::"},
+		{"extra segment after a foundation model", http.MethodGet, "/foundation-models/anthropic.claude-v2/extra"},
+		{"inference profile deletion is not allowed", http.MethodDelete, "/inference-profiles/us.anthropic.claude-sonnet-4-6"},
 		{"traversal in an identifier", http.MethodPost, "/agents/../model/x/agentAliases/a/sessions/s/text"},
 		{"encoded traversal", http.MethodPost, "/agents/%2e%2e/agentAliases/a/sessions/s/text"},
 		{"extra trailing segment", http.MethodPost, "/knowledgebases/KB12345678/retrieve/extra"},
@@ -546,6 +570,186 @@ func (l *passthroughTestLogger) LogHTTPRequest(level schemas.LogLevel, msg strin
 	return schemas.NoopLogEvent
 }
 
+// AWS SDK clients pointed at the /bedrock integration call the read-only control-plane listings on the
+// same base URL as the runtime APIs (Claude Code calls ListInferenceProfiles at startup). They are
+// forwarded to the control-plane host and no other (the key's runtime endpoints are closed), query
+// string included, and AWS's JSON comes back untouched.
+func TestBedrockPassthroughForwardsControlPlaneListings(t *testing.T) {
+	cases := []struct {
+		name, path, query string
+	}{
+		{"ListInferenceProfiles", "/inference-profiles", "type=SYSTEM_DEFINED&maxResults=2"},
+		{"GetInferenceProfile", "/inference-profiles/us.anthropic.claude-sonnet-4-6", ""},
+		{"ListFoundationModels", "/foundation-models", "byProvider=Anthropic"},
+		{"GetFoundationModel", "/foundation-models/anthropic.claude-3-haiku-20240307-v1:0", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"inferenceProfileSummaries":[{"inferenceProfileId":"us.anthropic.claude-sonnet-4-6","status":"ACTIVE"}],"nextToken":"t"}`
+			target := newPassthroughTarget(t, http.StatusOK, body, map[string]string{"Content-Type": "application/json"})
+			resp, bifrostErr := target.provider.Passthrough(passthroughCtx(t), controlPlaneOnly(target.key("")), &schemas.BifrostPassthroughRequest{
+				Method:   http.MethodGet,
+				Path:     tc.path,
+				RawQuery: tc.query,
+			})
+			require.Nil(t, bifrostErr, "a control-plane listing must not be refused")
+			require.NotNil(t, resp)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.JSONEq(t, body, string(resp.Body))
+			assert.Equal(t, "application/json", resp.Headers["Content-Type"])
+
+			got := target.requests()
+			require.Len(t, got, 1)
+			assert.Equal(t, http.MethodGet, got[0].Method)
+			// SigV4 signing puts the query in canonical order; the parameters themselves must all arrive.
+			wantQuery, _ := url.ParseQuery(tc.query)
+			gotQuery, _ := url.ParseQuery(got[0].RawQuery)
+			assert.Equal(t, wantQuery, gotQuery)
+			assert.Empty(t, got[0].Body)
+			auth := got[0].Header.Get("Authorization")
+			assert.Contains(t, auth, "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/", "request must be SigV4 signed")
+			assert.Contains(t, auth, "/us-west-2/bedrock/aws4_request")
+			assert.True(t, IsControlPlaneListingPath(http.MethodGet, tc.path))
+			assert.False(t, IsPassthroughStreamPath(http.MethodGet, tc.path), "listings answer with plain JSON")
+		})
+	}
+}
+
+// A Bedrock API key authenticates control-plane calls with a bearer token, as the native list-models
+// call already does.
+func TestBedrockPassthroughUsesBearerForAPIKeysOnControlPlaneListings(t *testing.T) {
+	target := newPassthroughTarget(t, http.StatusOK, `{}`, nil)
+	_, bifrostErr := target.provider.Passthrough(passthroughCtx(t), controlPlaneOnly(target.apiKeyOnlyKey("bedrock-api-key-123")), &schemas.BifrostPassthroughRequest{Method: http.MethodGet, Path: "/inference-profiles"})
+	require.Nil(t, bifrostErr)
+	got := target.requests()
+	require.Len(t, got, 1)
+	assert.Equal(t, "Bearer bedrock-api-key-123", got[0].Header.Get("Authorization"))
+}
+
+// A listing error (AccessDeniedException when the key's role lacks bedrock:ListInferenceProfiles)
+// reaches the caller as AWS sent it, so SDKs raise the right exception.
+func TestBedrockPassthroughForwardsControlPlaneErrorsVerbatim(t *testing.T) {
+	target := newPassthroughTarget(t, http.StatusForbidden, `{"message":"not authorized"}`, map[string]string{"X-Amzn-Errortype": "AccessDeniedException", "Content-Type": "application/json"})
+	resp, bifrostErr := target.provider.Passthrough(passthroughCtx(t), controlPlaneOnly(target.key("")), &schemas.BifrostPassthroughRequest{Method: http.MethodGet, Path: "/inference-profiles"})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	assert.Equal(t, "AccessDeniedException", resp.Headers["X-Amzn-Errortype"])
+}
+
+func TestIsControlPlaneListingPathIsLimitedToListings(t *testing.T) {
+	assert.False(t, IsControlPlaneListingPath(http.MethodPost, "/inference-profiles"))
+	assert.False(t, IsControlPlaneListingPath(http.MethodPost, retrievePassthroughPath))
+	assert.False(t, IsControlPlaneListingPath(http.MethodGet, "/model-invocation-jobs"))
+}
+
+// A list runs no model and is trimmed to the caller's access; a get addresses its id as the model, so
+// the allowlist applies to it as to an invocation.
+func TestControlPlaneListAndResourceModel(t *testing.T) {
+	assert.True(t, IsControlPlaneListPath(http.MethodGet, "/inference-profiles"))
+	assert.True(t, IsControlPlaneListPath(http.MethodGet, "/foundation-models"))
+	assert.False(t, IsControlPlaneListPath(http.MethodGet, "/inference-profiles/us.anthropic.claude-sonnet-4-6"))
+	assert.False(t, IsControlPlaneListPath(http.MethodPost, retrievePassthroughPath))
+
+	assert.Equal(t, "us.anthropic.claude-sonnet-4-6", ControlPlaneResourceModel(http.MethodGet, "/inference-profiles/us.anthropic.claude-sonnet-4-6"))
+	assert.Equal(t, "anthropic.claude-3-haiku-20240307-v1:0", ControlPlaneResourceModel(http.MethodGet, "/foundation-models/anthropic.claude-3-haiku-20240307-v1:0"))
+	assert.Empty(t, ControlPlaneResourceModel(http.MethodGet, "/inference-profiles"))
+	assert.Empty(t, ControlPlaneResourceModel(http.MethodGet, "/inference-profiles/arn:aws:bedrock:us-east-1:1:application-inference-profile/abc"))
+	assert.Empty(t, ControlPlaneResourceModel(http.MethodPost, retrievePassthroughPath))
+}
+
+// A filter that cannot read the listing fails closed: the caller gets an empty listing, never the account's
+// full one with its application inference profiles and account id.
+func TestControlPlaneListFilterFailsClosed(t *testing.T) {
+	filter := ControlPlaneListFilter(http.MethodGet, "/inference-profiles")
+	require.NotNil(t, filter)
+	body, err := filter([]byte(`<html>arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc`), func(string) bool { return true })
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"inferenceProfileSummaries":[]}`, string(body))
+	body, err = filter([]byte(`{"inferenceProfileSummaries":{"inferenceProfileId":"us.x"},"nextToken":"t"}`), func(string) bool { return false })
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"inferenceProfileSummaries":[],"nextToken":"t"}`, string(body))
+	body, err = filter([]byte(`{"nextToken":"t"}`), func(string) bool { return false })
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"nextToken":"t"}`, string(body))
+}
+
+// A control-plane id is forwarded as written, never resolved through a key alias, so an alias that shares its
+// name (and that core installed on the context for this key) does not move the lookup to the alias's region.
+func TestBedrockPassthroughControlPlaneIgnoresAliasRegion(t *testing.T) {
+	target := newPassthroughTarget(t, http.StatusOK, `{}`, nil)
+	ctx := passthroughCtx(t)
+	ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: "us.anthropic.claude-sonnet-4-6", Config: &schemas.AliasConfig{ModelID: "eu.anthropic.claude-sonnet-4-6", Region: schemas.NewSecretVar("eu-west-1")}})
+	_, bifrostErr := target.provider.Passthrough(ctx, controlPlaneOnly(target.key("")), &schemas.BifrostPassthroughRequest{Method: http.MethodGet, Path: "/inference-profiles/us.anthropic.claude-sonnet-4-6"})
+	require.Nil(t, bifrostErr)
+	got := target.requests()
+	require.Len(t, got, 1)
+	assert.Equal(t, "/inference-profiles/us.anthropic.claude-sonnet-4-6", got[0].Path)
+	assert.Contains(t, got[0].Header.Get("Authorization"), "/us-west-2/bedrock/aws4_request", "the key's region, not the alias's")
+}
+
+// The control-plane hooks the HTTP router asks on every /bedrock_passthrough request answer a POST before
+// reading its path, and match a GET without splitting it: neither allocates.
+func TestControlPlaneHooksDoNotAllocate(t *testing.T) {
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, retrievePassthroughPath},
+		{http.MethodGet, "/inference-profiles"},
+		{http.MethodGet, "/foundation-models/anthropic.claude-3-haiku-20240307-v1:0"},
+	} {
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = IsControlPlaneListPath(tc.method, tc.path)
+			_ = IsControlPlaneListingPath(tc.method, tc.path)
+			_ = ControlPlaneResourceModel(tc.method, tc.path)
+		})
+		assert.Zero(t, allocs, "%s %s", tc.method, tc.path)
+	}
+}
+
+// A method no allow-listed operation uses is refused before the path is split, so it allocates nothing.
+func TestMatchBedrockPassthroughRouteRefusesOtherMethodsWithoutAllocating(t *testing.T) {
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = matchBedrockPassthroughRoute(http.MethodDelete, "/inference-profiles/us.anthropic.claude-sonnet-4-6")
+	})
+	assert.Zero(t, allocs)
+}
+
+func BenchmarkMatchBedrockPassthroughRoute(b *testing.B) {
+	cases := []struct{ name, method, path string }{
+		{"RetrievePOST", http.MethodPost, retrievePassthroughPath},
+		{"RefusedDELETE", http.MethodDelete, "/inference-profiles/us.anthropic.claude-sonnet-4-6"},
+		{"GetFoundationModel", http.MethodGet, "/foundation-models/anthropic.claude-3-haiku-20240307-v1:0"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = matchBedrockPassthroughRoute(tc.method, tc.path)
+			}
+		})
+	}
+}
+
+func BenchmarkControlPlaneListFilter(b *testing.B) {
+	var body strings.Builder
+	body.WriteString(`{"inferenceProfileSummaries":[`)
+	for i := range 1000 {
+		if i > 0 {
+			body.WriteByte(',')
+		}
+		body.WriteString(`{"inferenceProfileId":"us.vendor.model-` + strconv.Itoa(i) + `","inferenceProfileArn":"arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.vendor.model","status":"ACTIVE"}`)
+	}
+	body.WriteString(`],"nextToken":"t"}`)
+	raw := []byte(body.String())
+	filter := ControlPlaneListFilter(http.MethodGet, "/inference-profiles")
+	keep := func(model string) bool { return strings.HasSuffix(model, "7") }
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := filter(raw, keep); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // InvokeAgent files can name s3Location sources AWS reads on the caller's behalf, and the
 // passthrough forwards the body as written. A restricted caller's locations follow the storage
 // rule before the request is signed; an unrestricted caller's body is forwarded as before.
@@ -590,4 +794,24 @@ func TestBedrockPassthroughRestrictedCallerS3Locations(t *testing.T) {
 		require.Nil(t, bifrostErr, "%+v", bifrostErr)
 		assert.Len(t, target.requests(), 1)
 	})
+}
+
+// The control-plane operations are bodyless GETs that read no storage location, so a restricted caller
+// (any virtual-key holder) is not refused for having no JSON body to check, and a body sent anyway is not
+// forwarded.
+func TestBedrockPassthroughControlPlaneSkipsStorageLocationCheck(t *testing.T) {
+	for _, path := range []string{"/inference-profiles", "/inference-profiles/us.anthropic.claude-sonnet-4-6", "/foundation-models", "/foundation-models/anthropic.claude-3-haiku-20240307-v1:0"} {
+		t.Run(path, func(t *testing.T) {
+			target := newPassthroughTarget(t, http.StatusOK, `{}`, nil)
+			ctx := passthroughCtx(t)
+			ctx.RestrictCallerStorageLocations()
+			_, bifrostErr := target.provider.Passthrough(ctx, controlPlaneOnly(target.key("")), &schemas.BifrostPassthroughRequest{
+				Method: http.MethodGet, Path: path, Body: []byte(`{"s3Location":{"uri":"s3://caller-bucket/a"}}`),
+			})
+			require.Nil(t, bifrostErr, "%+v", bifrostErr)
+			got := target.requests()
+			require.Len(t, got, 1)
+			assert.Empty(t, got[0].Body, "a control-plane GET forwards no body")
+		})
+	}
 }
