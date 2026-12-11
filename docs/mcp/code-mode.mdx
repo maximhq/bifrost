@@ -493,6 +493,49 @@ By default Bifrost ranks tools lexically: words of the query found in a server o
 
 Ranking only reorders and shortens the listing the caller already gets. The shortlist holds only tools the caller can see in the complete listing (including the virtual key filter described above), ranking never runs a tool, and it does not change what `executeToolCode` may call.
 
+#### Decision-model ranker
+
+To rank by meaning rather than shared words, point Bifrost at a decision model. Bifrost asks it, through its own [decision API](/quickstart/gateway/decisions), which of the tools the caller can see fit the query, and lists them by the model's answer. On any failure it returns the lexical shortlist instead.
+
+The model does not need a native decisions endpoint. A decisions model (for example `openai/gpt-6-luna`, `typesafe/system-one` or `fireworks/rune`) is asked on its provider's decisions API; any other model, such as `openai/gpt-5-nano`, is answered through its Responses API, the same [emulation](/features/compat-plugin#4-decision-to-responses-emulation) the compat setting `convert_decision_to_responses` turns on for requests. When the provider key maps the configured name to another model through an alias, the model the alias resolves to decides the path. Configuring the model here is the opt-in, so the ranker does not need that setting.
+
+The ranker is deployment configuration, set in the `server` block of `config.json`. It is read at startup, is not stored in the config store and cannot be changed from the UI:
+
+```json
+{
+  "server": {
+    "code_mode_discovery_ranker": {
+      "decision_model": "openai/gpt-5-nano",
+      "fallbacks": ["typesafe/system-one"],
+      "timeout_seconds": 5
+    }
+  }
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `decision_model` | The model that ranks the tools, as `provider/model`. The provider prefix is required. Empty disables the ranker. |
+| `fallbacks` | Optional. Models tried in order when `decision_model` fails or returns an answer that does not pass validation, each as `provider/model`. Requires `decision_model`. |
+| `timeout_seconds` | Optional. Bound on the whole ranking, fallbacks included, 1 to 30 seconds. Defaults to 5. |
+
+`BIFROST_CODE_MODE_DISCOVERY_RANKER_DECISION_MODEL` overrides `decision_model` and keeps the file's `fallbacks` and `timeout_seconds`. An invalid setting stops Bifrost at startup. Without a decision model, `listToolFiles(query=...)` ranks lexically as described above.
+
+Each query that is not an exact tool reference, when the caller can see at least one Code Mode tool, sends a decision request with two questions, with the query as the input:
+
+- A `choice` question with one choice per candidate tool, keyed by its file path and described by `server/name`, the start of its description and its parameter names. Each choice's probability becomes that tool's relevance, shown as `relevance=` beside each file. When the model reports no probabilities, only the chosen tool is listed, at the answer's confidence (or 1 when none is reported).
+- A `predicate` question asking whether the candidate tools cover the request. Below 0.5 the shortlist tells the model to fall back to the complete listing.
+
+At most 26 candidates are sent, the tightest choice limit among the decision providers (some vLLM-served models take one option per letter). When more tools are visible, every server keeps its best lexical match among them and the best lexical matches fill the rest. An answer that names a tool that was not offered, scores one twice, or gives a probability outside [0, 1] is rejected, and an answer that rates no tool above 0 leaves the lexical shortlist in place.
+
+<Note>
+**Latency and cost.** Every ranked query that is not an exact tool reference makes a decision call when the caller can see at least one Code Mode tool. Each such `listToolFiles` call waits for the model and pays for its input: the query plus a short description of up to 26 tools. When a call fails or returns an answer that does not pass validation, the next model in `fallbacks` is asked with the same request, and each of these calls is paid for, so one query costs up to 1 + the number of fallbacks calls. A failure that forbids fallbacks, a cancelled request or the timeout ends the walk.
+
+The ranker's calls are internal requests, like the complexity router's classifier calls: they skip the plugin pipeline, so governance and routing rules do not see them. They are not charged to the caller's virtual key or budget; the deployment pays for them through the configured provider keys. A caller that can use Code Mode can therefore cause these calls; keep the model small and cheap.
+
+Each call is still written to the request logs as its own `decision` row with the provider and model that served it, its tokens, latency, cost and status, including calls that failed, timed out or were rejected. The row carries no virtual key, user, team or customer, matching the billing above, and its metadata holds `internal_request: code_mode_discovery_ranker` and `mcp_request_id`, the request ID of the `listToolFiles` call that made it.
+</Note>
+
 ### 2. readToolFile
 
 Reads a virtual `.pyi` file to get compact Python function signatures for tools.

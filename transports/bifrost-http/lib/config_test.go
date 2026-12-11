@@ -29958,3 +29958,72 @@ func BenchmarkSafeguardNativeScoreEligibility(b *testing.B) {
 		})
 	}
 }
+
+// TestLoadConfig_CodeModeDiscoveryRanker pins that the decision-model ranker is
+// boot-only server configuration: read from config.json's server block, its
+// decision model overridden by the environment, and an invalid setting
+// refused at startup.
+func TestLoadConfig_CodeModeDiscoveryRanker(t *testing.T) {
+	initTestLogger()
+	load := func(t *testing.T, ranker *schemas.MCPCodeModeDiscoveryRanker) (*Config, error) {
+		t.Helper()
+		dir := createTempDir(t)
+		configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{}, dir)
+		configData.Server = &ServerConfig{ReadBufferSize: 1024 * 64, CodeModeDiscoveryRanker: ranker}
+		createConfigFile(t, dir, configData)
+		config, err := LoadConfig(context.Background(), dir)
+		if err == nil {
+			t.Cleanup(func() { config.Close(context.Background()) })
+		}
+		return config, err
+	}
+
+	t.Run("from the file", func(t *testing.T) {
+		t.Setenv(envCodeModeDiscoveryRankerDecisionModel, "")
+		config, err := load(t, &schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", Fallbacks: []string{"anthropic/claude-haiku"}, TimeoutSeconds: 4})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		got := config.ServerConfig.CodeModeDiscoveryRanker
+		if got == nil || got.DecisionModel != "openai/gpt-5-nano" || len(got.Fallbacks) != 1 || got.TimeoutSeconds != 4 {
+			t.Fatalf("unexpected ranker %+v", got)
+		}
+	})
+
+	t.Run("the environment replaces the decision model and keeps the rest", func(t *testing.T) {
+		t.Setenv(envCodeModeDiscoveryRankerDecisionModel, " typesafe/system-one ")
+		config, err := load(t, &schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", Fallbacks: []string{"anthropic/claude-haiku"}, TimeoutSeconds: 4})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		got := config.ServerConfig.CodeModeDiscoveryRanker
+		if got == nil || got.DecisionModel != "typesafe/system-one" || len(got.Fallbacks) != 1 || got.TimeoutSeconds != 4 {
+			t.Fatalf("unexpected ranker %+v", got)
+		}
+	})
+
+	t.Run("the environment alone enables it", func(t *testing.T) {
+		t.Setenv(envCodeModeDiscoveryRankerDecisionModel, "openai/gpt-5-nano")
+		config, err := load(t, nil)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if got := config.ServerConfig.CodeModeDiscoveryRanker; got == nil || got.DecisionModel != "openai/gpt-5-nano" {
+			t.Fatalf("unexpected ranker %+v", got)
+		}
+	})
+
+	t.Run("an invalid setting fails startup", func(t *testing.T) {
+		t.Setenv(envCodeModeDiscoveryRankerDecisionModel, "")
+		for _, ranker := range []schemas.MCPCodeModeDiscoveryRanker{
+			{DecisionModel: "gpt-5-nano"},
+			{DecisionModel: "openai/gpt-5-nano", Fallbacks: []string{"gpt-5-mini"}},
+			{Fallbacks: []string{"openai/gpt-5-nano"}},
+			{DecisionModel: "openai/gpt-5-nano", TimeoutSeconds: 31},
+		} {
+			if _, err := load(t, &ranker); err == nil || !strings.Contains(err.Error(), "code_mode_discovery_ranker") {
+				t.Fatalf("expected %+v to fail startup, got %v", ranker, err)
+			}
+		}
+	})
+}

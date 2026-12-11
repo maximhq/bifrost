@@ -22,6 +22,9 @@ type StarlarkCodeMode struct {
 	bindingLevel         atomic.Value // schemas.CodeModeBindingLevel
 	toolExecutionTimeout atomic.Value // time.Duration
 	limits               atomic.Pointer[schemas.MCPCodeModeLimits]
+	// discoveryRanker ranks listToolFiles queries with a decision model; nil
+	// keeps the lexical ranking
+	discoveryRanker atomic.Pointer[decisionDiscoveryRanker]
 
 	// Dependencies
 	clientManager         mcp.ClientManager
@@ -89,17 +92,17 @@ func (s *StarlarkCodeMode) SetDependencies(deps *mcp.CodeModeDependencies) {
 	}
 }
 
-// SetDecisionRequestFunc gives the decision-model discovery ranker its way to
-// call Bifrost's decision API. Core sets it when it creates the code mode; it is
-// not part of CodeModeConfig or CodeModeDependencies because neither the config
-// updates nor the MCP manager have a handle on the Bifrost client. Until it is
-// set, a decision-model ranker falls back to lexical ranking.
-func (s *StarlarkCodeMode) SetDecisionRequestFunc(decide DecisionRequestFunc) {
-	if decide == nil {
-		s.decisionRequest.Store(nil)
+// SetDiscoveryRanker installs the decision-model ranker for
+// listToolFiles(query=...). config is the boot-only setting, validated by the
+// caller; decide is how the ranker calls Bifrost's decision API, which this
+// package cannot reach itself. A nil config, one without a decision model, or
+// a nil decide leaves the lexical ranking.
+func (s *StarlarkCodeMode) SetDiscoveryRanker(config *schemas.MCPCodeModeDiscoveryRanker, decide DecisionRequestFunc) {
+	if config == nil || config.DecisionModel == "" || decide == nil {
+		s.discoveryRanker.Store(nil)
 		return
 	}
-	s.decisionRequest.Store(&decide)
+	s.discoveryRanker.Store(newDecisionDiscoveryRanker(*config, decide))
 }
 
 // GetTools returns the code mode meta-tools for Starlark execution.

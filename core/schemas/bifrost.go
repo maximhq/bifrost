@@ -45,6 +45,10 @@ type BifrostConfig struct {
 	ModelCatalog             ModelInfoProvider
 	MCPSharedDiscoveryStore  MCPDiscoveryStore
 	MCPPerUserDiscoveryStore MCPDiscoveryStore
+	// CodeModeDiscoveryRanker is the boot-only decision-model ranker for code
+	// mode's listToolFiles(query=...); nil or no decision model keeps the
+	// lexical ranking. Init rejects an invalid one.
+	CodeModeDiscoveryRanker *MCPCodeModeDiscoveryRanker
 
 	UsageEstimationTokenizers []string // Tokenizer families for cancelled-stream usage estimation; process-wide, see streamusage.Configure
 }

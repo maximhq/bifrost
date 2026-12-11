@@ -222,6 +222,32 @@ type ServerConfig struct {
 	A2AGRPCBaseDomain            string `json:"a2a_grpc_base_domain,omitempty"`
 	A2AGRPCPort                  int    `json:"a2a_grpc_port,omitempty"`
 	A2AAllowPrivatePushCallbacks bool   `json:"a2a_allow_private_push_callbacks,omitempty"` // test environments only; default false
+
+	// CodeModeDiscoveryRanker is the decision model that ranks code mode's
+	// listToolFiles(query=...). Deploy-time only: read from config.json at
+	// startup, with BIFROST_CODE_MODE_DISCOVERY_RANKER_DECISION_MODEL overriding
+	// decision_model, never stored in the config store or editable from the UI.
+	// Unset or without a decision model, the ranking is lexical. An invalid
+	// setting fails server startup.
+	CodeModeDiscoveryRanker *schemas.MCPCodeModeDiscoveryRanker `json:"code_mode_discovery_ranker,omitempty"`
+}
+
+// envCodeModeDiscoveryRankerDecisionModel overrides
+// server.code_mode_discovery_ranker.decision_model.
+const envCodeModeDiscoveryRankerDecisionModel = "BIFROST_CODE_MODE_DISCOVERY_RANKER_DECISION_MODEL"
+
+// applyCodeModeDiscoveryRankerEnv applies the environment's decision model
+// over the file's. It keeps the file's fallbacks and timeout, and gives server
+// a ranker when the file has none.
+func applyCodeModeDiscoveryRankerEnv(server *ServerConfig) {
+	value := strings.TrimSpace(os.Getenv(envCodeModeDiscoveryRankerDecisionModel))
+	if value == "" {
+		return
+	}
+	if server.CodeModeDiscoveryRanker == nil {
+		server.CodeModeDiscoveryRanker = &schemas.MCPCodeModeDiscoveryRanker{}
+	}
+	server.CodeModeDiscoveryRanker.DecisionModel = value
 }
 
 // MCPFileConfig is config.json's mcp block: the global MCP settings core takes, and the MCP
@@ -1442,6 +1468,12 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	} else {
 		config.ServerConfig = &ServerConfig{
 			ReadBufferSize: 1024 * 64,
+		}
+	}
+	applyCodeModeDiscoveryRankerEnv(config.ServerConfig)
+	if ranker := config.ServerConfig.CodeModeDiscoveryRanker; ranker != nil {
+		if err := ranker.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid server.code_mode_discovery_ranker: %w", err)
 		}
 	}
 	// 17. Live store, last, so it reads everything the steps above wrote to the config store.

@@ -511,6 +511,57 @@ type MCPToolManagerConfig struct {
 	OAuthPrivateAllowlist []string           `json:"oauth_private_allowlist,omitempty"` // Private hosts, IPs and CIDRs the MCP OAuth chain may reach for clients registered with admin auth
 }
 
+// Bounds on MCPCodeModeDiscoveryRanker.TimeoutSeconds.
+const (
+	DefaultCodeModeDiscoveryRankerTimeout = 5 * time.Second
+	MaxCodeModeDiscoveryRankerTimeout     = 30 * time.Second
+)
+
+// MCPCodeModeDiscoveryRanker configures the optional decision-model ranker for
+// code mode's listToolFiles(query=...): Bifrost asks DecisionModel, through its
+// own decision API, which of the tools the caller can already see fit the
+// query, and falls back to its lexical ranking on any failure. It is boot-only
+// deployment configuration (BifrostConfig.CodeModeDiscoveryRanker), never part
+// of the stored MCP settings; with no decision model the ranking is lexical.
+type MCPCodeModeDiscoveryRanker struct {
+	DecisionModel  string   `json:"decision_model,omitempty"`  // "provider/model" that ranks the tools; empty disables the ranker
+	Fallbacks      []string `json:"fallbacks,omitempty"`       // "provider/model" fallbacks, tried in order when a model fails or its answer is rejected
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty"` // Bound on one ranking, fallbacks included; 0 uses the 5s default, at most 30
+}
+
+// Timeout returns the bound on one ranking, with the default applied.
+func (r MCPCodeModeDiscoveryRanker) Timeout() time.Duration {
+	if r.TimeoutSeconds <= 0 {
+		return DefaultCodeModeDiscoveryRankerTimeout
+	}
+	return time.Duration(r.TimeoutSeconds) * time.Second
+}
+
+// Validate rejects a ranker that cannot be used. One without a decision model
+// is valid and disables ranking, unless it names fallbacks.
+func (r MCPCodeModeDiscoveryRanker) Validate() error {
+	maxSeconds := int(MaxCodeModeDiscoveryRankerTimeout / time.Second)
+	// Compared in seconds: converting first would overflow for huge values.
+	if r.TimeoutSeconds < 0 || r.TimeoutSeconds > maxSeconds {
+		return fmt.Errorf("code mode discovery ranker timeout_seconds must be between 0 and %d", maxSeconds)
+	}
+	if r.DecisionModel == "" {
+		if len(r.Fallbacks) > 0 {
+			return fmt.Errorf("code mode discovery ranker fallbacks require decision_model")
+		}
+		return nil
+	}
+	if _, _, err := ParseCodeModeDiscoveryRankerModel(r.DecisionModel); err != nil {
+		return fmt.Errorf("code mode discovery ranker decision_model: %w", err)
+	}
+	for i, fallback := range r.Fallbacks {
+		if _, _, err := ParseCodeModeDiscoveryRankerModel(fallback); err != nil {
+			return fmt.Errorf("code mode discovery ranker fallbacks[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
 // ParseCodeModeDiscoveryRankerModel splits a "provider/model" reference. The
 // provider prefix is required, since the ranker has no request whose provider
 // it could default to; it is not checked against the known providers, so a

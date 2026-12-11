@@ -163,6 +163,7 @@ type Bifrost struct {
 	mcpInProcessServerFactory  schemas.InProcessServerFactory        // Carried from MCPConfig so a lazily created manager still synthesizes openapi servers
 	mcpSharedDiscoveryStore    schemas.MCPDiscoveryStore             // From BifrostConfig, so a lazily created manager still keeps shared discoveries there
 	mcpPerUserDiscoveryStore   schemas.MCPDiscoveryStore             // From BifrostConfig, so a lazily created manager still serves per-user discoveries
+	codeModeDiscoveryRanker    *schemas.MCPCodeModeDiscoveryRanker   // From BifrostConfig: the boot-only decision-model ranker every code mode gets
 	mcpInitOnce                sync.Once                             // Ensures MCP manager is initialized only once
 	mcpFactoryMu               sync.Mutex                            // Orders factory registration against lazy MCP manager creation
 	mcpDiscoveryChangeCallback mcpDiscoveryChangeFunc                // Installed on a lazily created or injected manager; guarded by mcpFactoryMu
@@ -299,6 +300,11 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 	if config.Account == nil {
 		return nil, fmt.Errorf("account is required to initialize Bifrost")
 	}
+	if ranker := config.CodeModeDiscoveryRanker; ranker != nil {
+		if err := ranker.Validate(); err != nil {
+			return nil, err
+		}
+	}
 
 	if config.Logger == nil {
 		config.Logger = NewDefaultLogger(schemas.LogLevelInfo)
@@ -329,6 +335,7 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 
 		mcpSharedDiscoveryStore:  config.MCPSharedDiscoveryStore,
 		mcpPerUserDiscoveryStore: config.MCPPerUserDiscoveryStore,
+		codeModeDiscoveryRanker:  config.CodeModeDiscoveryRanker,
 	}
 	bifrost.tracer.Store(&tracerWrapper{tracer: tracer})
 	if config.LLMPlugins == nil {
@@ -4787,11 +4794,12 @@ func (bifrost *Bifrost) SetMCPInProcessServerFactory(factory schemas.InProcessSe
 	}
 }
 
-// newCodeMode builds the Starlark code mode with its decision callback, so a
-// decision-model discovery ranker works however the MCP manager was created.
+// newCodeMode builds the Starlark code mode with the boot config's discovery
+// ranker and its decision callback, so the decision-model ranker works however
+// the MCP manager was created.
 func (bifrost *Bifrost) newCodeMode(config *mcp.CodeModeConfig) *starlark.StarlarkCodeMode {
 	codeMode := starlark.NewStarlarkCodeMode(config, bifrost.logger)
-	codeMode.SetDecisionRequestFunc(bifrost.codeModeDecisionRequest)
+	codeMode.SetDiscoveryRanker(bifrost.codeModeDiscoveryRanker, bifrost.codeModeDecisionRequest)
 	return codeMode
 }
 

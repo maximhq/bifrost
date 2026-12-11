@@ -610,6 +610,7 @@ HTTP server settings. Every field is deploy-time only: Bifrost reads them once a
 | `a2a_grpc_base_domain` | string | unset | Base domain for the Agent Gateway's shared gRPC listener. Needs a wildcard DNS record for `*.<base-domain>`. See [Enable gRPC](/features/agent-gateway/configuration#enable-grpc). |
 | `a2a_grpc_port` | integer | unset | Public port advertised for that gRPC listener. gRPC stays off while this or `a2a_grpc_base_domain` is unset. `BIFROST_A2A_GRPC_LISTEN_PORT` overrides the local bind port. |
 | `a2a_allow_private_push_callbacks` | boolean | `false` | Allows Agent push delivery to loopback and private network addresses. For development and test environments only. |
+| `code_mode_discovery_ranker` | object | unset | Decision model that ranks Code Mode's `listToolFiles(query=...)`: `decision_model` (`provider/model`), optional `fallbacks` and `timeout_seconds` (default 5, at most 30). `BIFROST_CODE_MODE_DISCOVERY_RANKER_DECISION_MODEL` overrides `decision_model`. An invalid setting stops startup. See [Decision-model ranker](/mcp/code-mode#decision-model-ranker). |
 
 `base_path` rules:
 

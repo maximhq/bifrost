@@ -51,22 +51,29 @@ func decisionAnswers(probabilities map[string]float64, sufficient *float64) *sch
 	return resp
 }
 
-// useDecisionRanker installs a decision-model ranker answered by fake.
+// useDecisionRanker installs a decision-model ranker answered by fake; a nil
+// fake leaves the decision API unset, which keeps the lexical ranking.
 func useDecisionRanker(t *testing.T, mode *StarlarkCodeMode, config schemas.MCPCodeModeDiscoveryRanker, fake *fakeDecisions) *decisionDiscoveryRanker {
 	t.Helper()
-	mode.UpdateConfig(&codemcp.CodeModeConfig{DiscoveryRanker: &config})
-	ref := mode.discoveryRanker.Load()
-	if ref == nil {
-		t.Fatalf("ranker %+v was not installed", config)
+	if err := config.Validate(); err != nil {
+		t.Fatalf("invalid ranker %+v: %v", config, err)
 	}
-	ranker, ok := (*ref).(*decisionDiscoveryRanker)
-	if !ok {
-		t.Fatalf("installed ranker is %T, not the decision ranker", *ref)
-	}
+	var decide DecisionRequestFunc
 	if fake != nil {
-		mode.SetDecisionRequestFunc(fake.decide)
+		decide = fake.decide
 	}
-	return ranker
+	mode.SetDiscoveryRanker(&config, decide)
+	return mode.discoveryRanker.Load()
+}
+
+func assertLexicalFallback(t *testing.T, out string) {
+	t.Helper()
+	if !strings.Contains(out, "(lexical match)") || !strings.Contains(out, "discovery ranker was not used") {
+		t.Fatalf("expected lexical fallback:\n%s", out)
+	}
+	if paths := shortlistPaths(out); len(paths) == 0 || paths[0] != "servers/github/create_issue.pyi" {
+		t.Fatalf("expected the lexical shortlist, got %v\n%s", paths, out)
+	}
 }
 
 func TestListToolFilesDecisionRanker(t *testing.T) {
@@ -124,10 +131,11 @@ func TestListToolFilesDecisionRanker(t *testing.T) {
 		}
 		ids = append(ids, id)
 	}
-	catalogue, _ := mode.discoveryCatalogue(t.Context(), mode.GetBindingLevel())
+	catalogue := mode.discoveryCatalogue(t.Context())
+	scoreDiscovery(catalogue, "tell the team the deploy finished")
 	var visible []string
-	for _, item := range scoreDiscovery(catalogue, "tell the team the deploy finished") {
-		visible = append(visible, item.candidate.ID)
+	for _, item := range catalogue {
+		visible = append(visible, item.path)
 	}
 	if strings.Join(ids, ",") != strings.Join(visible, ",") {
 		t.Fatalf("choices %v are not the visible candidates %v", ids, visible)
@@ -231,12 +239,6 @@ func TestListToolFilesDecisionRankerFailuresFallBack(t *testing.T) {
 		})
 	}
 
-	t.Run("decision API not set", func(t *testing.T) {
-		mode := newDiscoveryCodeMode(schemas.CodeModeBindingLevelTool)
-		useDecisionRanker(t, mode, schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano"}, nil)
-		assertLexicalFallback(t, listToolFiles(t, mode, `{"query":"create an issue"}`))
-	})
-
 	t.Run("timeout", func(t *testing.T) {
 		fake := &fakeDecisions{answer: func(ctx *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 			<-ctx.Done()
@@ -292,22 +294,99 @@ func TestListToolFilesDecisionRankerCapsChoices(t *testing.T) {
 	}
 }
 
-func TestDecisionRankerConfigUpdates(t *testing.T) {
+// TestDiscoveryRankerSetup pins how the boot config becomes a ranker: the
+// decision model then its fallbacks, the timeout, and no ranker at all without
+// a decision model or a decision API.
+func TestDiscoveryRankerSetup(t *testing.T) {
 	mode := newDiscoveryCodeMode(schemas.CodeModeBindingLevelTool)
-	ranker := useDecisionRanker(t, mode, schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", Fallbacks: []string{"anthropic/claude-haiku"}, TimeoutSeconds: 3}, nil)
-	if ranker.provider != "openai" || ranker.model != "gpt-5-nano" || ranker.timeout != 3*time.Second || len(ranker.fallbacks) != 1 {
+	if mode.discoveryRanker.Load() != nil {
+		t.Fatal("no ranker is configured by default")
+	}
+	fake := &fakeDecisions{}
+	ranker := useDecisionRanker(t, mode, schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano", Fallbacks: []string{"anthropic/claude-haiku", "my-custom/org/model"}, TimeoutSeconds: 3}, fake)
+	want := []schemas.Fallback{{Provider: "openai", Model: "gpt-5-nano"}, {Provider: "anthropic", Model: "claude-haiku"}, {Provider: "my-custom", Model: "org/model"}}
+	if ranker == nil || ranker.timeout != 3*time.Second || fmt.Sprint(ranker.models) != fmt.Sprint(want) {
 		t.Fatalf("unexpected ranker %+v", ranker)
 	}
-	// Both a URL and a decision model is invalid and keeps the current ranker.
-	mode.UpdateConfig(&codemcp.CodeModeConfig{DiscoveryRanker: &schemas.MCPCodeModeDiscoveryRanker{URL: "http://127.0.0.1:1/rank", DecisionModel: "openai/gpt-5-nano"}})
-	if ref := mode.discoveryRanker.Load(); ref == nil || *ref != toolRanker(ranker) {
-		t.Fatal("an invalid update replaced the ranker")
+	for name, config := range map[string]*schemas.MCPCodeModeDiscoveryRanker{"nil": nil, "no decision model": {}} {
+		mode.SetDiscoveryRanker(config, fake.decide)
+		if mode.discoveryRanker.Load() != nil {
+			t.Fatalf("%s: expected no ranker", name)
+		}
 	}
-	useRanker(t, mode, schemas.MCPCodeModeDiscoveryRanker{URL: "http://127.0.0.1:1/rank"})
-	httpRankerOf(t, mode)
-	mode.UpdateConfig(&codemcp.CodeModeConfig{DiscoveryRanker: &schemas.MCPCodeModeDiscoveryRanker{}})
+	mode.SetDiscoveryRanker(&schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano"}, nil)
 	if mode.discoveryRanker.Load() != nil {
-		t.Fatal("an empty config must remove the ranker")
+		t.Fatal("without a decision API there must be no ranker")
+	}
+}
+
+// TestListToolFilesWithoutRankerIsLexical pins that a code mode with no
+// decision model configured answers exactly as the lexical ranking does.
+func TestListToolFilesWithoutRankerIsLexical(t *testing.T) {
+	plain := newDiscoveryCodeMode(schemas.CodeModeBindingLevelTool)
+	unset := newDiscoveryCodeMode(schemas.CodeModeBindingLevelTool)
+	unset.SetDiscoveryRanker(&schemas.MCPCodeModeDiscoveryRanker{}, (&fakeDecisions{}).decide)
+	for _, query := range []string{"create an issue", "github.create_issue", "nothing matches zzz"} {
+		args := `{"query":"` + query + `"}`
+		if want, got := listToolFiles(t, plain, args), listToolFiles(t, unset, args); got != want || strings.Contains(got, "discovery ranker") {
+			t.Fatalf("%q: without a decision model the answer must be lexical:\n%s\nwant:\n%s", query, got, want)
+		}
+	}
+}
+
+// rankedServers checks selected for duplicates and returns its servers.
+func rankedServers(t *testing.T, selected []discoveryTool, maxCandidates int) map[string]bool {
+	t.Helper()
+	if len(selected) != maxCandidates {
+		t.Fatalf("expected %d candidates, got %d", maxCandidates, len(selected))
+	}
+	servers := map[string]bool{}
+	paths := map[string]bool{}
+	for _, item := range selected {
+		servers[item.server] = true
+		if paths[item.path] {
+			t.Fatalf("duplicate candidate %s", item.path)
+		}
+		paths[item.path] = true
+	}
+	return servers
+}
+
+func TestRankCandidatesKeepsEveryServer(t *testing.T) {
+	tools := func(server string, n int, best float64) []discoveryTool {
+		items := make([]discoveryTool, 0, n)
+		for i := range n {
+			items = append(items, discoveryTool{server: server, path: fmt.Sprintf("servers/%s/t%02d.pyi", server, i), lexical: best - float64(i)})
+		}
+		return items
+	}
+
+	// One dominant server and seven smaller ones fit the cap: every server
+	// keeps a candidate, and the rest go to the best matches.
+	items := tools("a", 40, 100)
+	for _, server := range []string{"b", "c", "d", "e", "f", "g", "h"} {
+		items = append(items, tools(server, 3, 10)...)
+	}
+	selected := rankCandidates(items, discoveryMaxDecisionChoices)
+	if servers := rankedServers(t, selected, discoveryMaxDecisionChoices); len(servers) != 8 {
+		t.Fatalf("expected all 8 servers, got %v", servers)
+	}
+	if selected[0].path != "servers/a/t00.pyi" || selected[18].path != "servers/a/t18.pyi" {
+		t.Fatalf("the best lexical matches must fill the remaining slots in order, got %s and %s", selected[0].path, selected[18].path)
+	}
+
+	// More servers than slots: the best matches take three quarters of the
+	// slots and the rest go to servers not yet represented.
+	items = tools("big", 50, 100)
+	for i := range 40 {
+		items = append(items, tools(fmt.Sprintf("small%02d", i), 1, 0)...)
+	}
+	selected = rankCandidates(items, discoveryMaxDecisionChoices)
+	if servers := rankedServers(t, selected, discoveryMaxDecisionChoices); len(servers) != 7 {
+		t.Fatalf("expected the big server plus 6 small servers, got %d servers", len(servers))
+	}
+	if selected[19].path != "servers/big/t19.pyi" || selected[20].server != "small00" {
+		t.Fatalf("unexpected split between lexical and server slots: %s, %s", selected[19].path, selected[20].path)
 	}
 }
 

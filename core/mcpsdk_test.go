@@ -817,20 +817,17 @@ func (l *warnRecorder) joined() string {
 }
 
 // TestLazyMCPManagerWiresDecisionRanker starts without MCPConfig, so the MCP
-// manager is created lazily, then installs a decision-model discovery ranker:
-// a ranked listToolFiles query must reach the decision API.
+// manager is created lazily, with a decision-model discovery ranker in the boot
+// config: a ranked listToolFiles query must reach the decision API.
 func TestLazyMCPManagerWiresDecisionRanker(t *testing.T) {
 	a := newAlphaServer(t)
 	logger := &warnRecorder{Logger: NewNoOpLogger()}
-	b := newSDKClient(t, schemas.BifrostConfig{Logger: logger})
+	b := newSDKClient(t, schemas.BifrostConfig{Logger: logger, CodeModeDiscoveryRanker: &schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "ranker-test-missing/ranker"}})
 	client := alphaClient(a.url)
 	client.IsCodeModeClient = true
 	if err := addMCPClient(context.Background(), b, client); err != nil {
 		t.Fatalf("AddMCPClient: %v", err)
 	}
-	b.MCPManager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{
-		CodeModeDiscoveryRanker: &schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "ranker-test-missing/ranker"},
-	})
 
 	msg, bErr := execChat(b, "listToolFiles", `{"query":"echo this text back"}`)
 	if bErr != nil {
@@ -851,15 +848,12 @@ func TestLazyMCPManagerWiresDecisionRanker(t *testing.T) {
 func TestDecisionRankerIgnoresAgentServedRoute(t *testing.T) {
 	a := newAlphaServer(t)
 	logger := &warnRecorder{Logger: NewNoOpLogger()}
-	b := newSDKClient(t, schemas.BifrostConfig{Logger: logger})
+	b := newSDKClient(t, schemas.BifrostConfig{Logger: logger, CodeModeDiscoveryRanker: &schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "ranker-test-missing/ranker"}})
 	client := alphaClient(a.url)
 	client.IsCodeModeClient = true
 	if err := addMCPClient(context.Background(), b, client); err != nil {
 		t.Fatalf("AddMCPClient: %v", err)
 	}
-	b.MCPManager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{
-		CodeModeDiscoveryRanker: &schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "ranker-test-missing/ranker"},
-	})
 
 	ctx := newCtx()
 	ctx.SetValue(schemas.BifrostContextKeyMCPAgentServedRoute, &schemas.RoutingInfo{Provider: "conversation-test-missing", Model: "conversation"})
@@ -979,15 +973,12 @@ func TestDecisionRankerChoosesDecisionPath(t *testing.T) {
 			account.SetKeysForProvider(provider, []schemas.Key{{ID: "k1", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1, Aliases: tc.aliases}})
 			a := newAlphaServer(t)
 			logger := &warnRecorder{Logger: NewNoOpLogger()}
-			b := newSDKClient(t, schemas.BifrostConfig{Account: account, Logger: logger})
+			b := newSDKClient(t, schemas.BifrostConfig{Account: account, Logger: logger, CodeModeDiscoveryRanker: &schemas.MCPCodeModeDiscoveryRanker{DecisionModel: string(provider) + "/" + tc.model}})
 			client := alphaClient(a.url)
 			client.IsCodeModeClient = true
 			if err := addMCPClient(context.Background(), b, client); err != nil {
 				t.Fatalf("AddMCPClient: %v", err)
 			}
-			b.MCPManager.UpdateToolManagerConfig(&schemas.MCPToolManagerConfig{
-				CodeModeDiscoveryRanker: &schemas.MCPCodeModeDiscoveryRanker{DecisionModel: string(provider) + "/" + tc.model},
-			})
 
 			ctx := newCtx()
 			if tc.callerMarked {

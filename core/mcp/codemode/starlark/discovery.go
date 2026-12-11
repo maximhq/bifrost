@@ -39,13 +39,14 @@ const (
 	discoveryExplicitWeight    = 1000
 )
 
-// discoveryTool is one visible tool with its lexical score. name is the tool's
-// callable name, which is unique per server (see callableChatToolNames); path
-// is its .pyi file at tool binding and ref its "server.name" reference.
+// discoveryTool is one visible tool with its lexical score and, once the
+// decision ranker scored it, its relevance. name is the tool's callable name,
+// which is unique per server (see callableChatToolNames); path is its .pyi
+// file at tool binding and ref its "server.name" reference.
 type discoveryTool struct {
 	server, name, path, ref string
 	function                *schemas.ChatToolFunction
-	lexical                 float64
+	lexical, relevance      float64
 }
 
 // parseListToolFilesArgs reads the optional query and limit. An empty query
@@ -227,30 +228,57 @@ func (s *StarlarkCodeMode) handleRankedToolFiles(ctx context.Context, toolCall s
 	for _, equal := range []func(a, b string) bool{func(a, b string) bool { return a == b }, strings.EqualFold} {
 		for _, item := range catalogue {
 			if equal(query, item.path) || equal(query, item.ref) {
-				return createToolResponseMessage(toolCall, s.discoveryShortlist(ctx, bindingLevel, []discoveryTool{item}, limit,
+				return createToolResponseMessage(toolCall, s.discoveryShortlist(ctx, bindingLevel, []discoveryTool{item}, false, limit,
 					fmt.Sprintf("# Exact match for this query: 1 of %d tools visible to this caller.", visible)), false), nil
 			}
 		}
 	}
 
+	// scoreDiscovery leaves the whole catalogue in lexical order, matched first.
 	matched := scoreDiscovery(catalogue, query)
+	notRanked := ""
+	if ranker := s.discoveryRanker.Load(); ranker != nil {
+		candidates := rankCandidates(catalogue, discoveryMaxDecisionChoices)
+		ranking, err := ranker.rank(ctx, query, candidates)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			s.logger.Warn("%s discovery ranker failed, using lexical ranking: %v", codemcp.CodeModeLogPrefix, err)
+			notRanked = "it did not return a usable answer"
+		} else if selected := rankedByRelevance(candidates, ranking.relevance); len(selected) == 0 {
+			// Zero scores must not empty the shortlist: the lexical one stands.
+			notRanked = "it found no relevant tool"
+		} else {
+			header := fmt.Sprintf("# Ranked shortlist for this query (discovery ranker): %d of %d tools visible to this caller were ranked.", len(candidates), visible)
+			if ranking.sufficient != nil && *ranking.sufficient < discoveryInsufficientBelow {
+				header += "\n# The ranker reports these tools may not cover the request; call listToolFiles without query for the complete listing."
+			}
+			return createToolResponseMessage(toolCall, s.discoveryShortlist(ctx, bindingLevel, selected, true, limit, header), false), nil
+		}
+	}
+
 	if len(matched) == 0 {
 		return createToolResponseMessage(toolCall, fmt.Sprintf(
 			"No tool names or descriptions matched this query among the %d tools visible to this caller. "+
 				"Try other words, or call listToolFiles without query for the complete listing.", visible), false), nil
 	}
 	header := fmt.Sprintf("# Ranked shortlist for this query (lexical match): %d of %d tools visible to this caller matched.", len(matched), visible)
-	return createToolResponseMessage(toolCall, s.discoveryShortlist(ctx, bindingLevel, matched, limit, header), false), nil
+	if notRanked != "" {
+		header += "\n# The discovery ranker was not used (" + notRanked + ")."
+	}
+	return createToolResponseMessage(toolCall, s.discoveryShortlist(ctx, bindingLevel, matched, false, limit, header), false), nil
 }
 
 // discoveryShortlist renders up to limit tool files in rank order. At server
 // binding several tools share one file, which is listed once with the matching
-// tool names.
-func (s *StarlarkCodeMode) discoveryShortlist(ctx context.Context, bindingLevel schemas.CodeModeBindingLevel, items []discoveryTool, limit int, header string) string {
+// tool names. scored annotates each file with its best relevance.
+func (s *StarlarkCodeMode) discoveryShortlist(ctx context.Context, bindingLevel schemas.CodeModeBindingLevel, items []discoveryTool, scored bool, limit int, header string) string {
 	type file struct {
-		path   string
-		server string
-		tools  []string
+		path      string
+		server    string
+		tools     []string
+		relevance float64
 	}
 	files := make([]*file, 0, limit)
 	byPath := map[string]*file{}
@@ -264,7 +292,7 @@ func (s *StarlarkCodeMode) discoveryShortlist(ctx context.Context, bindingLevel 
 			if len(files) == limit {
 				continue
 			}
-			f = &file{path: path, server: item.server}
+			f = &file{path: path, server: item.server, relevance: item.relevance}
 			byPath[path] = f
 			files = append(files, f)
 		}
@@ -299,15 +327,22 @@ func (s *StarlarkCodeMode) discoveryShortlist(ctx context.Context, bindingLevel 
 	}
 	lines = append(lines, "")
 	for _, f := range files {
-		if bindingLevel != schemas.CodeModeBindingLevelServer {
+		var notes []string
+		if bindingLevel == schemas.CodeModeBindingLevelServer {
+			tools := f.tools
+			if len(tools) > discoveryMaxToolsPerFile {
+				tools = append(tools[:discoveryMaxToolsPerFile:discoveryMaxToolsPerFile], fmt.Sprintf("+%d more", len(f.tools)-discoveryMaxToolsPerFile))
+			}
+			notes = append(notes, "tools: "+strings.Join(tools, ", "))
+		}
+		if scored {
+			notes = append(notes, fmt.Sprintf("relevance=%.2f", f.relevance))
+		}
+		if len(notes) == 0 {
 			lines = append(lines, f.path)
 			continue
 		}
-		tools := f.tools
-		if len(tools) > discoveryMaxToolsPerFile {
-			tools = append(tools[:discoveryMaxToolsPerFile:discoveryMaxToolsPerFile], fmt.Sprintf("+%d more", len(f.tools)-discoveryMaxToolsPerFile))
-		}
-		lines = append(lines, f.path+"  # tools: "+strings.Join(tools, ", "))
+		lines = append(lines, f.path+"  # "+strings.Join(notes, "; "))
 	}
 	return strings.Join(lines, "\n")
 }
