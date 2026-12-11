@@ -4401,6 +4401,61 @@ func (s *RDBConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *table
 	return nil
 }
 
+// virtualKeyRotationColumns are the columns a rotation owns. RotateVirtualKeyValue writes
+// these and nothing else.
+var virtualKeyRotationColumns = []string{"value", "value_hash", "encryption_status", "previous_value", "previous_value_hash", "previous_value_expires_at", "rotated_at", "updated_at"}
+
+// RotateVirtualKeyValue replaces the key's value with newValue. It reads the row under the
+// row lock and writes only virtualKeyRotationColumns, so every other column keeps what is
+// stored: an update that committed after the caller read the key (is_active switched off,
+// a new owner, a new expiry) is not written back from a stale copy. The retired value is
+// the one stored at that moment; with a cooldown it keeps authenticating until
+// now+cooldown, and without one the grace state is cleared. It returns the row as stored,
+// with its values in plain text.
+func (s *RDBConfigStore) RotateVirtualKeyValue(ctx context.Context, id string, newValue string, cooldown time.Duration, tx ...*gorm.DB) (*tables.TableVirtualKey, error) {
+	if len(tx) == 0 {
+		var rotated *tables.TableVirtualKey
+		err := s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+			var err error
+			rotated, err = s.RotateVirtualKeyValue(ctx, id, newValue, cooldown, transaction)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		return rotated, nil
+	}
+	txDB := tx[0]
+
+	var vk tables.TableVirtualKey
+	if err := dbForUpdate(txDB.WithContext(ctx)).First(&vk, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, s.parseGormError(err)
+	}
+	oldValue := vk.Value.GetValue()
+	if newValue == "" || newValue == oldValue {
+		return nil, fmt.Errorf("virtual key %s: the new value must be set and differ from the current one", id)
+	}
+	now := time.Now().UTC()
+	vk.Value = *schemas.NewSecretVar(newValue)
+	vk.RotatedAt = &now
+	if cooldown > 0 {
+		vk.PreviousValue = *schemas.NewSecretVar(oldValue)
+		expiresAt := now.Add(cooldown)
+		vk.PreviousValueExpiresAt = &expiresAt
+	} else {
+		vk.ClearPreviousValue()
+	}
+	stored := vk // BeforeSave encrypts the values in place
+	if err := txDB.WithContext(ctx).Select(virtualKeyRotationColumns).Updates(&stored).Error; err != nil {
+		return nil, s.parseGormError(err)
+	}
+	vk.ValueHash, vk.PreviousValueHash, vk.EncryptionStatus, vk.UpdatedAt = stored.ValueHash, stored.PreviousValueHash, stored.EncryptionStatus, stored.UpdatedAt
+	return &vk, nil
+}
+
 // GetKeysByIDs retrieves multiple keys by their IDs
 func (s *RDBConfigStore) GetKeysByIDs(ctx context.Context, ids []string) ([]tables.TableKey, error) {
 	if len(ids) == 0 {

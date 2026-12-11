@@ -134,6 +134,33 @@ func (m *mockRotateConfigStore) UpdateVirtualKey(_ context.Context, virtualKey *
 	return nil
 }
 
+// RotateVirtualKeyValue mirrors RDBConfigStore.RotateVirtualKeyValue: it rotates the stored
+// row, not a copy the caller read, and touches the value and rotation fields only.
+func (m *mockRotateConfigStore) RotateVirtualKeyValue(_ context.Context, id string, newValue string, cooldown time.Duration, _ ...*gorm.DB) (*configstoreTables.TableVirtualKey, error) {
+	if m.updateErr != nil {
+		return nil, m.updateErr
+	}
+	existing, ok := m.virtualKeys[id]
+	if !ok {
+		return nil, configstore.ErrNotFound
+	}
+	updated := cloneTestVirtualKey(existing)
+	now := time.Now().UTC()
+	oldValue := updated.Value.GetValue()
+	updated.Value = *schemas.NewSecretVar(newValue)
+	updated.RotatedAt = &now
+	if cooldown > 0 {
+		updated.PreviousValue = *schemas.NewSecretVar(oldValue)
+		expiresAt := now.Add(cooldown)
+		updated.PreviousValueExpiresAt = &expiresAt
+	} else {
+		updated.ClearPreviousValue()
+	}
+	m.virtualKeys[id] = updated
+	m.updates++
+	return cloneTestVirtualKey(updated), nil
+}
+
 // lookupVKModelConfig resolves a VK-scoped wildcard model config from the provided
 // map, mirroring the shape hydrateVKGovernance expects (scope=virtual_key,
 // model_name='*'). Returns ErrNotFound when absent so callers exercise the

@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,10 +24,14 @@ import (
 // store, which is all RotateVirtualKey needs from the manager here.
 type rotationTestGovernanceManager struct {
 	pricingOverrideTestGovernanceManager
-	store configstore.ConfigStore
+	store     configstore.ConfigStore
+	reloadErr error // when set, the reload fails with it
 }
 
 func (m rotationTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
+	if m.reloadErr != nil {
+		return nil, m.reloadErr
+	}
 	return m.store.GetVirtualKey(ctx, id)
 }
 
@@ -148,8 +154,8 @@ type failingUpdateStore struct {
 	*configstore.RDBConfigStore
 }
 
-func (s failingUpdateStore) UpdateVirtualKey(context.Context, *configstoreTables.TableVirtualKey, ...*gorm.DB) error {
-	return errors.New("virtual key write failed")
+func (s failingUpdateStore) RotateVirtualKeyValue(context.Context, string, string, time.Duration, ...*gorm.DB) (*configstoreTables.TableVirtualKey, error) {
+	return nil, errors.New("virtual key write failed")
 }
 
 // TestRotateVirtualKeyRollsBackGrantRevocationWhenKeyUpdateFails: revoking the key's grants and
@@ -176,6 +182,135 @@ func TestRotateVirtualKeyRollsBackGrantRevocationWhenKeyUpdateFails(t *testing.T
 	stored, err := rdb.GetVirtualKey(ctx, "vk-rotated")
 	require.NoError(t, err)
 	assert.Equal(t, "sk-bf-vk-rotated", stored.Value.GetValue())
+}
+
+// writeAfterReadStore is a real SQLite config store that runs afterRead once, right after
+// the rotator has read the key and before it writes: the window in which another admin
+// request can commit.
+type writeAfterReadStore struct {
+	*configstore.RDBConfigStore
+	afterRead     func()
+	reads         int
+	failReadBacks int // how many reads after the first fail with a passing error; -1 fails them all for good
+}
+
+func (s *writeAfterReadStore) GetVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+	s.reads++
+	if s.reads > 1 && s.failReadBacks < 0 {
+		// A row this version cannot read: reading again cannot change that, so the read back
+		// gives up at once, with no deadline on the test to make it.
+		return nil, fmt.Errorf("read back failed: %w", configstore.ErrConfigUnreadable)
+	}
+	if s.reads > 1 && s.reads-1 <= s.failReadBacks {
+		return nil, errors.New("read back failed")
+	}
+	vk, err := s.RDBConfigStore.GetVirtualKey(ctx, id)
+	if hook := s.afterRead; hook != nil {
+		s.afterRead = nil
+		hook()
+	}
+	return vk, err
+}
+
+// TestRotateVirtualKeyKeepsAConcurrentDeactivation: an admin switches the key off after
+// the rotation has read it and before the rotation writes. Rotation owns the value and the
+// grace-period fields only, so the key is still inactive afterwards (and keeps the other
+// fields that update changed), and the value is rotated all the same.
+func TestRotateVirtualKeyKeepsAConcurrentDeactivation(t *testing.T) {
+	rdb := newRotationTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, rdb.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-rotated", Name: "vk-rotated", Description: "before", Value: *schemas.NewSecretVar("sk-bf-vk-rotated"), IsActive: schemas.Ptr(true),
+	}))
+
+	store := &writeAfterReadStore{RDBConfigStore: rdb}
+	store.afterRead = func() {
+		// What PUT /api/governance/virtual-keys/{id} does with {"is_active": false}.
+		vk, err := rdb.GetVirtualKey(ctx, "vk-rotated")
+		require.NoError(t, err)
+		vk.IsActive = schemas.Ptr(false)
+		vk.Description = "switched off"
+		require.NoError(t, rdb.UpdateVirtualKey(ctx, vk))
+	}
+
+	rotator, err := NewVirtualKeyRotator(store, rotationTestGovernanceManager{store: rdb}, livestoretest.Loaded(t))
+	require.NoError(t, err)
+	rotated, err := rotator.RotateVirtualKey(ctx, "vk-rotated")
+	require.NoError(t, err)
+	require.Nil(t, store.afterRead, "the deactivation ran inside the rotation")
+
+	stored, err := rdb.GetVirtualKey(ctx, "vk-rotated")
+	require.NoError(t, err)
+	assert.False(t, stored.IsActiveValue(), "rotation must not switch the key back on")
+	assert.Equal(t, "switched off", stored.Description, "rotation must not write back fields it did not change")
+	assert.NotEqual(t, "sk-bf-vk-rotated", stored.Value.GetValue(), "the value is rotated")
+	assert.Equal(t, rotated.Value.GetValue(), stored.Value.GetValue())
+	require.NotNil(t, stored.RotatedAt)
+	assert.False(t, rotated.IsActiveValue(), "the rotation answers with the key as stored")
+}
+
+// TestRotateVirtualKeyAnswersWithTheStoredRowWhenTheReloadFails: the same concurrent
+// update, followed by a failed in-memory reload. The answer is then built without the
+// manager: the key read again from the store after the commit, so it carries the other
+// request's changes and the relations as stored. That read is retried, so one that fails
+// once still answers from the store. When it cannot succeed, the answer is the row the
+// rotation stored with the relations of the first read. All three carry the same columns
+// here; they differ only in where the relations come from.
+func TestRotateVirtualKeyAnswersWithTheStoredRowWhenTheReloadFails(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		failReadBacks int // how many reads after the first fail; -1 is all of them
+		wantReads     int
+	}{
+		{name: "read back after the commit", wantReads: 2},
+		{name: "a read back that fails once is retried", failReadBacks: 1, wantReads: 3},
+		{name: "the read back cannot succeed", failReadBacks: -1, wantReads: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) { rotateWithAFailedReload(t, tc.failReadBacks, tc.wantReads) })
+	}
+}
+
+func rotateWithAFailedReload(t *testing.T, failReadBacks, wantReads int) {
+	rdb := newRotationTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, rdb.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-rotated", Name: "vk-rotated", Description: "before", Value: *schemas.NewSecretVar("sk-bf-vk-rotated"), IsActive: schemas.Ptr(true),
+	}))
+	require.NoError(t, rdb.CreateVirtualKeyProviderConfig(ctx, &configstoreTables.TableVirtualKeyProviderConfig{
+		VirtualKeyID: "vk-rotated", Provider: "openai",
+	}))
+	expiry := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+
+	store := &writeAfterReadStore{RDBConfigStore: rdb, failReadBacks: failReadBacks}
+	store.afterRead = func() {
+		vk, err := rdb.GetVirtualKey(ctx, "vk-rotated")
+		require.NoError(t, err)
+		vk.IsActive = schemas.Ptr(false)
+		vk.Description = "switched off"
+		vk.ExpiresAt = &expiry
+		require.NoError(t, rdb.UpdateVirtualKey(ctx, vk))
+	}
+
+	manager := rotationTestGovernanceManager{store: rdb, reloadErr: errors.New("reload failed")}
+	rotator, err := NewVirtualKeyRotator(store, manager, livestoretest.Loaded(t))
+	require.NoError(t, err)
+	rotated, err := rotator.RotateVirtualKey(ctx, "vk-rotated")
+	require.True(t, lib.IsSavedNotApplied(err), "the rotation is saved and the reload failure is reported: %v", err)
+	require.NotNil(t, rotated)
+
+	stored, err := rdb.GetVirtualKey(ctx, "vk-rotated")
+	require.NoError(t, err)
+	assert.Equal(t, stored.Value.GetValue(), rotated.Value.GetValue(), "the answer carries the new value in plain text")
+	assert.NotEqual(t, "sk-bf-vk-rotated", rotated.Value.GetValue())
+	assert.False(t, rotated.IsActiveValue())
+	assert.Equal(t, "switched off", rotated.Description)
+	require.NotNil(t, rotated.ExpiresAt)
+	assert.True(t, expiry.Equal(*rotated.ExpiresAt), "expires_at = %v, want %v", rotated.ExpiresAt, expiry)
+	assert.Equal(t, stored.RotatedAt, rotated.RotatedAt)
+	assert.False(t, rotated.PreviousValue.IsSet(), "no cooldown is configured, so no retired value is carried")
+	require.Equal(t, wantReads, store.reads, "the rotation read the key before the write and again after the commit")
+	require.Len(t, rotated.ProviderConfigs, 1, "the answer carries the key's relations")
+	assert.Equal(t, "openai", rotated.ProviderConfigs[0].Provider)
 }
 
 // TestVKRotationCooldownReadsTheClientSettingsRecord checks that the rotation cooldown is the
