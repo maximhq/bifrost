@@ -2138,7 +2138,7 @@ func TestPostMCPHookDropsArgumentsWhenContentIsDisabledLate(t *testing.T) {
 // pipeline, are each written as their own decision row with the model, tokens
 // and cost, while the code mode tool itself stays unlogged.
 func TestPostMCPHookLogsDiscoveryRankerCalls(t *testing.T) {
-	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 6), pricingManager: newTestPricingManager(t)}
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 6), writerConfig: (&logstore.WriterConfig{}).WithDefaults(), pricingManager: newTestPricingManager(t)}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-list-tool-files")
 	ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-caller")
@@ -2177,11 +2177,16 @@ func TestPostMCPHookLogsDiscoveryRankerCalls(t *testing.T) {
 		t.Fatalf("PostMCPHook() error = %v", err)
 	}
 
+	// Queued rows are serialized with their parsed payloads cleared, so each is
+	// rebuilt from its columns as the store would read it.
 	var rows []*logstore.Log
 	for len(plugin.writeQueue) > 0 {
 		qe := <-plugin.writeQueue
 		if qe.mcpLog != nil {
 			t.Fatalf("the code mode tool call must stay unlogged, got MCP row %+v", qe.mcpLog)
+		}
+		if err := qe.log.DeserializeFields(); err != nil {
+			t.Fatalf("DeserializeFields() error = %v", err)
 		}
 		rows = append(rows, qe.log)
 	}
