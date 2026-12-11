@@ -427,27 +427,11 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 		} else if callErr != nil && s.recoverToolCall != nil {
 			// A dead session or an auth rejection: reconnect and retry once, as a direct
 			// tool call does, inside what is left of this call's budget.
-			recoveryCtx := schemas.NewBifrostContext(toolCtx, schemas.NoDeadline)
-			recovered, budgetExhausted := s.recoverToolCall(recoveryCtx, client, conn, effectivePrefixedName, callErr, func(retryCtx context.Context, retryConn *mcpclient.Client) error {
-				retryRequest := callRequest
-				// Use the bindings published by the reconnect, as the direct recovery path does.
-				retryTool := resolvedTool
-				if s.clientManager != nil && client.ExecutionConfig != nil {
-					if t, ok := s.clientManager.GetToolsForClient(nestedCtx, client.ExecutionConfig.ID)[effectivePrefixedName]; ok {
-						retryTool = &t
-					}
-				}
-				codemcp.ApplyParamHeaders(retryConn, &retryRequest, retryTool)
-				retryResponse, err := codemcp.CallUpstreamTool(retryCtx, retryConn, retryRequest, false)
-				if err == nil {
-					toolResponse = retryResponse
-				}
-				return err
-			})
-			if recovered {
-				callErr = nil
+			retryResponse, budgetExhausted := s.recoverFailedToolCall(toolCtx, client, conn, effectivePrefixedName, callErr, callRequest)
+			if retryResponse != nil {
+				toolResponse, callErr = retryResponse, nil
 			} else if budgetExhausted {
-				callErr = fmt.Errorf("MCP tool call timed out after %v: %s", toolExecutionTimeout, effectiveToolName)
+				callErr = fmt.Errorf("MCP tool call for %s ran out of time during recovery: %v", effectiveToolName, callErr)
 			}
 		}
 		latency := time.Since(startTime).Milliseconds()
@@ -561,6 +545,28 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 	}
 
 	return nil, fmt.Errorf("plugin post-hooks returned invalid response")
+}
+
+// recoverFailedToolCall runs the dead-session and auth recovery for a nested tool call that
+// failed with callErr, within what is left of toolCtx. It returns the retried call's response,
+// nil when nothing was recovered, and whether recovery ran out of the call's budget. Kept out
+// of callMCPTool so the retry closure, and what it captures, is only built after a failure.
+func (s *StarlarkCodeMode) recoverFailedToolCall(toolCtx context.Context, client *schemas.MCPClientState, conn *mcpclient.Client, toolName string, callErr error, callRequest mcp.CallToolRequest) (*mcp.CallToolResult, bool) {
+	var retryResponse *mcp.CallToolResult
+	recoveryCtx := schemas.NewBifrostContext(toolCtx, schemas.NoDeadline)
+	recovered, budgetExhausted := s.recoverToolCall(recoveryCtx, client, conn, toolName, callErr, func(retryCtx context.Context, retryConn *mcpclient.Client, retryTool *schemas.ChatTool) error {
+		// Use the bindings published by the reconnect, as the direct recovery path does.
+		codemcp.ApplyParamHeaders(retryConn, &callRequest, retryTool)
+		response, err := codemcp.CallUpstreamTool(retryCtx, retryConn, callRequest, false)
+		if err == nil {
+			retryResponse = response
+		}
+		return err
+	})
+	if !recovered {
+		return nil, budgetExhausted
+	}
+	return retryResponse, false
 }
 
 // Bound response decoding before constructing generic JSON containers. The

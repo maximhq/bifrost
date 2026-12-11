@@ -257,6 +257,8 @@ type authRetryClientManager struct {
 	// reconnectRejected counts callers that lost the in-flight race and got
 	// the "already in progress" error, mirroring the real manager's guard.
 	reconnectRejected atomic.Int32
+	// awaitSignal, when non-nil, is sent to when a caller starts AwaitReconnect.
+	awaitSignal chan struct{}
 
 	// rerouteToolState, when non-nil, is what GetClientForTool returns
 	// instead of state — simulating global tool routing having picked a
@@ -405,6 +407,12 @@ func (m *authRetryClientManager) AwaitReconnect(_ string, budget time.Duration) 
 	m.inflightMu.Unlock()
 	if op == nil {
 		return false, nil
+	}
+	if m.awaitSignal != nil {
+		select {
+		case m.awaitSignal <- struct{}{}:
+		default:
+		}
 	}
 	timer := time.NewTimer(budget)
 	defer timer.Stop()
@@ -1029,6 +1037,87 @@ func TestExecuteTool_AuthFailureRetry_Shared_Concurrent401sJoinOneReconnect(t *t
 	}
 	if got := cm.acquireCalls.Load(); got != 2 {
 		t.Errorf("expected each concurrent caller to acquire the healed connection once, got %d", got)
+	}
+}
+
+// TestExecuteTool_AuthFailureRetry_Shared_CanceledWhileJoiningReconnect_ReturnsPromptly:
+// a 401 that loses the reconnect race joins the other reconnect through
+// AwaitReconnect. When the caller is canceled during that join it returns at
+// once with the original failure, without a retry, and the reconnect it joined
+// still runs to completion.
+func TestExecuteTool_AuthFailureRetry_Shared_CanceledWhileJoiningReconnect_ReturnsPromptly(t *testing.T) {
+	state, stateDiscovery, toolName := newAuthRetryClientState("sharedclient", "dotool", nil, boolPtr(true))
+
+	ft := &fakeCallToolTransport{callErrs: []error{errors.New("tool call failed: 401 Unauthorized")}}
+	conn := client.NewClient(ft, client.WithSession())
+
+	reconnectGate := make(chan struct{})
+	reconnectSignal := make(chan struct{}, 1)
+	awaitSignal := make(chan struct{}, 1)
+	cm := &authRetryClientManager{state: state, stateDiscovery: stateDiscovery, acquireConn: conn, reconnectGate: reconnectGate, reconnectSignal: reconnectSignal, awaitSignal: awaitSignal}
+	cs := &authRetryCredStore{requiresPerCall: false}
+	tm := newAuthRetryToolsManager(cm, cs)
+
+	// Another reconnect of the same client (as from the health monitor) is in
+	// flight and held open.
+	otherReconnect := make(chan error, 1)
+	go func() { otherReconnect <- cm.ReconnectClient(state.ExecutionConfig.ID) }()
+	select {
+	case <-reconnectSignal:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected the other reconnect to start, but it did not")
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := schemas.NewBifrostContext(cancelCtx, schemas.NoDeadline)
+	req := newAuthRetryToolCallRequest(toolName)
+
+	callDone := make(chan error, 1)
+	go func() {
+		_, err := tm.ExecuteTool(ctx, req, conn, state.ExecutionConfig)
+		callDone <- err
+	}()
+
+	// Cancel only once the call is waiting in AwaitReconnect, joining the other reconnect.
+	select {
+	case <-awaitSignal:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected the call to join the other reconnect, but it did not")
+	}
+	cancel()
+
+	select {
+	case err := <-callDone:
+		if err == nil {
+			t.Fatal("expected the original auth failure to surface for a canceled caller, got no error")
+		}
+		if errors.Is(err, ErrMCPToolTimeout) {
+			t.Errorf("a canceled caller is not a timeout, got: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(reconnectGate)
+		t.Fatal("a caller canceled while joining another reconnect must return promptly, it kept waiting")
+	}
+	if got := ft.CallCount(); got != 1 {
+		t.Errorf("a canceled caller must not retry, got %d CallTool invocations", got)
+	}
+	if got := cm.acquireCalls.Load(); got != 0 {
+		t.Errorf("a canceled caller must not acquire a connection, got %d AcquireClientConn calls", got)
+	}
+
+	// The joined reconnect is not affected by the caller leaving.
+	close(reconnectGate)
+	select {
+	case err := <-otherReconnect:
+		if err != nil {
+			t.Errorf("expected the joined reconnect to complete, got: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected the joined reconnect to complete, but it did not")
+	}
+	if got := cm.reconnectCalls.Load(); got != 1 {
+		t.Errorf("expected exactly one actual reconnect, got %d", got)
 	}
 }
 

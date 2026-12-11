@@ -1267,60 +1267,58 @@ func TestCodeMode_UpstreamNeedsUserInput_ExplainsWhy(t *testing.T) {
 }
 
 // A code-mode tool call whose upstream forgot the session (it restarted, so the old
-// Mcp-Session-Id now gets a 404) reconnects the client and retries the call once, as a direct
-// tool call does, instead of failing on every later call until a manual reconnect.
+// Mcp-Session-Id now gets a 404) or rejected its auth (401) reconnects the client, as a direct
+// tool call does, instead of failing on every later call until a manual reconnect. A tool safe to
+// replay is retried once; one that is not (unannotated, destructive, or rediscovered as unsafe by
+// the reconnect) fails without a replay, and the next call runs on the healed connection.
 func TestCodeMode_DeadSession_ReconnectsAndRetries(t *testing.T) {
 	t.Parallel()
 
-	manager, restart, calls := setupRestartingCodeModeUpstream(t, "dead-session-codemode", mcpgo.WithReadOnlyHintAnnotation(true))
-	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
-
-	value, hasError, errorMsg := ParseCodeModeResponse(t, runRestartingEcho(t, bifrost))
-	require.False(t, hasError, "sanity: the tool works before the restart: %s", errorMsg)
-	require.Equal(t, "ok", value)
-
-	restart()
-
-	reply := runRestartingEcho(t, bifrost)
-	value, hasError, errorMsg = ParseCodeModeResponse(t, reply)
-	require.False(t, hasError, "a dead session must be reconnected and the call retried: %s", errorMsg)
-	assert.Equal(t, "ok", value)
-	assert.NotContains(t, reply, "session terminated")
-	assert.Equal(t, int64(2), calls.Load(), "the retried call runs on the upstream exactly once")
-}
-
-// A code-mode call to a tool that is not safe to replay (unannotated, so the spec defaults make
-// it destructive and non-idempotent, or annotated so) reconnects the client after a dead session
-// but is not retried: the call fails, and the next call runs on the healed connection.
-func TestCodeMode_DeadSession_UnsafeToolReconnectsWithoutReplay(t *testing.T) {
-	t.Parallel()
-
+	readOnly := []mcpgo.ToolOption{mcpgo.WithReadOnlyHintAnnotation(true)}
 	cases := []struct {
-		name string
-		opts []mcpgo.ToolOption
+		name       string
+		status     int
+		opts       []mcpgo.ToolOption
+		rediscover bool // the restarted upstream serves echo unannotated
+		replayed   bool
 	}{
-		{name: "unannotated"},
-		{name: "destructive", opts: []mcpgo.ToolOption{mcpgo.WithDestructiveHintAnnotation(true), mcpgo.WithIdempotentHintAnnotation(false)}},
+		{name: "safe", status: http.StatusNotFound, opts: readOnly, replayed: true},
+		{name: "auth", status: http.StatusUnauthorized, opts: readOnly, replayed: true},
+		{name: "unannotated", status: http.StatusNotFound},
+		{name: "destructive", status: http.StatusNotFound, opts: []mcpgo.ToolOption{mcpgo.WithDestructiveHintAnnotation(true), mcpgo.WithIdempotentHintAnnotation(false)}},
+		{name: "rediscovered", status: http.StatusNotFound, opts: readOnly, rediscover: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			manager, restart, calls := setupRestartingCodeModeUpstream(t, "dead-session-codemode-"+tc.name, tc.opts...)
+			manager, s, restart, calls := setupRestartingCodeModeUpstream(t, "dead-session-codemode-"+tc.name, tc.status, tc.opts...)
 			bifrost := setupBifrost(t)
 			bifrost.SetMCPManager(manager)
 
 			_, hasError, errorMsg := ParseCodeModeResponse(t, runRestartingEcho(t, bifrost))
 			require.False(t, hasError, "sanity: the tool works before the restart: %s", errorMsg)
 
+			if tc.rediscover {
+				// The upstream does not announce list changes, so only the reconnect sees this.
+				s.AddTool(mcpgo.NewTool("echo"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+					calls.Add(1)
+					return mcpgo.NewToolResultText("ok"), nil
+				})
+			}
 			restart()
 
-			_, hasError, _ = ParseCodeModeResponse(t, runRestartingEcho(t, bifrost))
-			require.True(t, hasError, "an unsafe tool must not be replayed after a dead session")
+			reply := runRestartingEcho(t, bifrost)
+			value, hasError, errorMsg := ParseCodeModeResponse(t, reply)
+			if tc.replayed {
+				require.False(t, hasError, "the client must be reconnected and the call retried: %s", errorMsg)
+				assert.Equal(t, "ok", value)
+				assert.NotContains(t, reply, "session terminated")
+				assert.Equal(t, int64(2), calls.Load(), "the retried call runs on the upstream exactly once")
+				return
+			}
+			require.True(t, hasError, "a tool unsafe to replay must not be retried")
 			assert.Equal(t, int64(1), calls.Load(), "the failed call is not replayed on the upstream")
-
-			// The client is still reconnected, so a later call goes through.
 			require.Eventually(t, func() bool {
 				_, hasError, _ := ParseCodeModeResponse(t, runRestartingEcho(t, bifrost))
 				return !hasError
@@ -1332,11 +1330,12 @@ func TestCodeMode_DeadSession_UnsafeToolReconnectsWithoutReplay(t *testing.T) {
 
 // setupRestartingCodeModeUpstream registers a code-mode HTTP client for a stateful upstream with
 // one "echo" tool built with opts. Calling restart makes the upstream forget every session issued
-// so far, answering them with a 404 as a restarted server does. calls counts tool executions.
-func setupRestartingCodeModeUpstream(t *testing.T, id string, opts ...mcpgo.ToolOption) (*mcp.MCPManager, func(), *atomic.Int64) {
+// so far, answering them with status (a 404 as a restarted server does, or a 401 for an auth
+// rejection). calls counts tool executions. The upstream does not announce tool list changes.
+func setupRestartingCodeModeUpstream(t *testing.T, id string, status int, opts ...mcpgo.ToolOption) (*mcp.MCPManager, *server.MCPServer, func(), *atomic.Int64) {
 	t.Helper()
 
-	s := server.NewMCPServer("restarting-upstream", "1.0.0", server.WithToolCapabilities(true))
+	s := server.NewMCPServer("restarting-upstream", "1.0.0", server.WithToolCapabilities(false))
 	calls := &atomic.Int64{}
 	s.AddTool(mcpgo.NewTool("echo", opts...), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 		calls.Add(1)
@@ -1356,7 +1355,7 @@ func setupRestartingCodeModeUpstream(t *testing.T, id string, opts ...mcpgo.Tool
 			}
 			mu.Unlock()
 			if dead {
-				http.Error(w, "session not found", http.StatusNotFound)
+				http.Error(w, http.StatusText(status), status)
 				return
 			}
 		}
@@ -1381,7 +1380,7 @@ func setupRestartingCodeModeUpstream(t *testing.T, id string, opts ...mcpgo.Tool
 		restarted = true
 		mu.Unlock()
 	}
-	return manager, restart, calls
+	return manager, s, restart, calls
 }
 
 // runRestartingEcho calls restarting.echo through executeToolCode and returns the tool message.

@@ -3921,6 +3921,26 @@ const CONN12 = folder("CONN-12 Dead session (sticky)", "Setup: alpha (echo_ro an
   deleteClient("CONN-12", "conn12-c"),
 ]);
 
+// execCodeAfter is code with a pre-request script, for an executeToolCode call that must wait for something first.
+const execCodeAfter = (id, title, src, asserts, pre) => request(id, title, "POST", "/v1/mcp/tool/execute", {
+  noAuth: true, noCookies: true, asserts, pre, body: toolCall("executeToolCode", { code: src }),
+});
+
+const CONN31 = folder("CONN-31 Dead session (sticky, code mode)", "Setup: alpha (echo_ro annotated readOnlyHint true and replying \"hi\", echo_tool unannotated); an HTTP client on alpha named conn31, a code-mode client, auth none, needs_session_stickiness true, tools_to_execute [\"*\"]. Both tools are called through executeToolCode. alpha's sessions are killed before the read-only call and again before the two unannotated calls; the second unannotated call waits up to 10s for Bifrost's background reconnect to open a new session.", [
+  ...serveTools("CONN-31", "alpha", [{ ...READ_ONLY_TOOL, reply: HI_REPLY }, { name: "echo_tool" }], "echo_ro (readOnlyHint true, replying \"hi\") and echo_tool"),
+  createClient("CONN-31", httpClient("conn31-c", "conn31", "alpha", { needs_session_stickiness: true, is_code_mode_client: true, tools_to_execute: ["*"] })),
+  saveSessions("CONN-31", "alpha", "conn31_s1"),
+  mockPost("CONN-31", "alpha", "sessions/kill", "setup: kill alpha's sessions"),
+  code("CONN-31", "call the read-only tool through executeToolCode", "result = conn31.echo_ro(text=\"hi\")", [A.status(200), noIsError(), contentHas("hi")]),
+  mockGet("CONN-31", "alpha", "the read-only call's reconnect opened two sessions", [sessionsPlus("conn31_s1", 2)]),
+  mockPost("CONN-31", "alpha", "sessions/kill", "setup: kill alpha's sessions again"),
+  saveSessions("CONN-31", "alpha", "conn31_s2"),
+  code("CONN-31", "first executeToolCode call of the unannotated tool", "result = conn31.echo_tool(text=\"hi\")", [A.status(200), isError(), contentHas("session terminated")]),
+  execCodeAfter("CONN-31", "second executeToolCode call of the unannotated tool, once the background reconnect has opened a session", "result = conn31.echo_tool(text=\"hi\")", [A.status(200), noIsError()],
+    waitForMock("alpha", "s.counters.sessions >= Number(pm.collectionVariables.get('conn31_s2')) + 2")),
+  deleteClient("CONN-31", "conn31-c"),
+]);
+
 const CONN20 = folder("CONN-20 STDIO spawn, args and env", "Setup: a fleet server delta serving env_tool, which answers with CHAOS_TAG from the environment its STDIO bridge registers; a STDIO client named delta whose command is the mcpchaos bridge for delta (-stdio -fleet <fleet URL> -server delta), envs [\"CHAOS_TAG=t1\"], auth none, tools_to_execute [\"*\"].", [
   ...serveTools("CONN-20", "delta", [{ name: "env_tool", reply_env: "CHAOS_TAG" }], "env_tool (answering with CHAOS_TAG)"),
   createClient("CONN-20", stdioClient("conn20-d", "delta", "delta", { tools_to_execute: ["*"], stdio_config: { command: "{{chaos_bin}}", args: ["-stdio", "-fleet", CHAOS, "-server", "delta"], envs: ["CHAOS_TAG=t1"] } }), "setup: create the STDIO client delta"),
@@ -15251,7 +15271,7 @@ const collection = {
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77]),
-    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
+    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, CONN31, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),

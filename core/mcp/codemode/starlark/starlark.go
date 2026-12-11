@@ -29,7 +29,7 @@ type StarlarkCodeMode struct {
 	clientManager         mcp.ClientManager
 	fetchNewRequestIDFunc func(ctx *schemas.BifrostContext) string
 	credStore             schemas.MCPCredentialStore
-	recoverToolCall       func(ctx *schemas.BifrostContext, state *schemas.MCPClientState, conn *client.Client, toolName string, callErr error, retry func(context.Context, *client.Client) error) (bool, bool)
+	recoverToolCall       func(ctx *schemas.BifrostContext, state *schemas.MCPClientState, conn *client.Client, toolName string, callErr error, retry func(context.Context, *client.Client, *schemas.ChatTool) error) (bool, bool)
 
 	// Logger for this instance
 	logger schemas.Logger
