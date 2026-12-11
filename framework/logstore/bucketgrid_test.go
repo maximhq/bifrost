@@ -37,6 +37,7 @@ func gridCases() []gridCase {
 		{"santiago daily, midnight skipped", "America/Santiago", day, d(2026, 9, 2), 10},
 		{"amman daily, midnight repeated", "Asia/Amman", day, d(2021, 10, 25), 10},
 		{"apia daily, whole day skipped", "Pacific/Apia", day, d(2011, 12, 25), 12},
+		{"apia 2-day, whole day skipped", "Pacific/Apia", 2 * day, d(2011, 12, 21), 16},
 		{"kiritimati daily, +14", "Pacific/Kiritimati", day, d(2026, 11, 22), 8},
 		{"honolulu daily, -10", "Pacific/Honolulu", day, d(2026, 11, 22), 8},
 		{"utc daily", "UTC", day, d(2026, 11, 22), 8},
@@ -170,6 +171,11 @@ func TestBucketGridHourAlignment(t *testing.T) {
 	lhStart := time.Date(2026, 3, 30, 0, 0, 0, 0, time.UTC)
 	lhEnd := lhStart.Add(12 * 24 * time.Hour)
 	assert.False(t, newBucketGridIn(mustLoad(t, "Australia/Lord_Howe"), &lhStart, &lhEnd, secondsPerDay).hourAligned())
+	// Sub-day buckets in a whole-hour zone line up with the hours only when their size does too.
+	paris := mustLoad(t, "Europe/Paris")
+	for size, want := range map[int64]bool{3600: true, 2 * 3600: true, 8 * 3600: true, 5400: false, 16200: false} {
+		assert.Equal(t, want, newBucketGridIn(paris, &start, &end, size).hourAligned(), "Europe/Paris, %ds buckets", size)
+	}
 }
 
 func TestBucketLocationDefaultsToUTC(t *testing.T) {
@@ -187,11 +193,73 @@ func mustLoad(t *testing.T, zone string) *time.Location {
 
 // assertGridSQL evaluates the grid's SQL on every sample instant and compares it with startOf.
 // literal renders an instant as an expression of the dialect's timestamp type.
-func assertGridSQL(t *testing.T, db *gorm.DB, dialect string, literal func(time.Time) string) {
+// sqlGrid is a grid and the instants its SQL is checked on.
+type sqlGrid struct {
+	name    string
+	grid    bucketGrid
+	samples []int64
+}
+
+func sqlGrids(t *testing.T) []sqlGrid {
+	var out []sqlGrid
 	for _, c := range gridCases() {
+		out = append(out, sqlGrid{c.name, c.grid(t), gridSamples(c)})
+	}
+	open, openSamples := openStartGrid(t)
+	out = append(out, sqlGrid{"new york daily, no start", open, openSamples})
+	long, longSamples := longWindowGrid(t)
+	return append(out, sqlGrid{"new york 31-day over 424 years", long, longSamples})
+}
+
+// openStartGrid is a New York day grid with no start time, sampled around local midnights back to 2001.
+func openStartGrid(t *testing.T) (bucketGrid, []int64) {
+	end := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	g := newBucketGridIn(mustLoad(t, "America/New_York"), nil, &end, secondsPerDay)
+	var samples []int64
+	for u := time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC).Unix(); u < end.Unix(); u += 37*secondsPerDay + 3600 {
+		samples = append(samples, u-1800, u, u+1800, u+4*3600+1800)
+	}
+	return g, samples
+}
+
+// longWindowGrid is the longest window a bucket_size override allows, 5000 buckets of 31 days, in a
+// DST zone and reaching past both ends of the years logs can be in.
+func longWindowGrid(t *testing.T) (bucketGrid, []int64) {
+	start := time.Date(1931, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 5000*31)
+	g := newBucketGridIn(mustLoad(t, "America/New_York"), &start, &end, 31*secondsPerDay)
+	// Samples stay inside the years every dialect's timestamp type holds.
+	var samples []int64
+	for u := time.Date(1971, 1, 1, 0, 0, 0, 0, time.UTC).Unix(); u < time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC).Unix(); u += 97*secondsPerDay + 5*3600 + 7 {
+		samples = append(samples, u)
+	}
+	return g, samples
+}
+
+// Rows older than a year still land in their own local day when a histogram has no start time.
+func TestBucketGridOpenStartCoversOlderRows(t *testing.T) {
+	loc := mustLoad(t, "America/New_York")
+	g, samples := openStartGrid(t)
+	for _, u := range samples {
+		want, _ := referenceBucket(loc, time.Unix(u, 0), secondsPerDay, u)
+		require.Equal(t, want, g.startOf(u), "bucket of %s", time.Unix(u, 0).In(loc))
+	}
+}
+
+// Offsets are worked out only for the years logs can be in, so even a window of centuries keeps the
+// bucket SQL far below ClickHouse's 256 KiB default max_query_size.
+func TestBucketGridSQLStaysSmall(t *testing.T) {
+	g, _ := longWindowGrid(t)
+	for _, dialect := range []string{"sqlite", "postgres", "mysql", "clickhouse"} {
+		assert.Less(t, len(g.expr(dialect, "timestamp")), 64<<10, dialect)
+	}
+}
+
+func assertGridSQL(t *testing.T, db *gorm.DB, dialect string, literal func(time.Time) string) {
+	for _, c := range sqlGrids(t) {
 		t.Run(c.name, func(t *testing.T) {
-			g := c.grid(t)
-			samples := gridSamples(c)
+			g := c.grid
+			samples := c.samples
 			for len(samples) > 0 {
 				n := min(len(samples), 150)
 				chunk := samples[:n]
