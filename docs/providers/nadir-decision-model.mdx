@@ -18,7 +18,7 @@ icon: "signs-post"
 | **Questions** | Exactly one `choice` question whose values are `SIMPLE`, `MEDIUM`, and `COMPLEX` (any case, any subset). Anything else is a `400` |
 
 <Note>
-Nadir is a trained classifier, not a prompted model. It accepts [tier guidance](/features/complexity-router#tier-guidance) (definitions, signals, examples) and ignores it, so editing the guidance does not change its answers.
+Nadir is a trained classifier, not a prompted model. It accepts [tier guidance](/features/routers#tier-guidance) (definitions, signals, examples) and ignores it, so editing the guidance does not change its answers.
 </Note>
 
 ---
@@ -85,7 +85,7 @@ Create an API key in the Nadir dashboard under **API Keys**. The provider needs 
 
 ## 3. Use it in the Complexity Router
 
-Pick the custom provider and `nadir-bucket` as the decision model in [**Complexity Router**](/features/complexity-router#choosing-the-decision-model), or set it in `config.json`:
+Pick the custom provider and `nadir-bucket` as the decision model in [**Complexity Router**](/features/routers#choosing-the-decision-model), or set it in `config.json`:
 
 ```json
 {
@@ -110,7 +110,7 @@ Pick the custom provider and `nadir-bucket` as the decision model in [**Complexi
 The `keywords` lists are required in `config.json` even when the decision model classifies; a block without them is rejected at startup. Then add a [routing rule](/features/complexity-router#routing-with-complexity_tier) for each tier you want to route.
 
 - **Timeout.** Each classification is a call to a hosted API, so it includes a network round trip. If your gateway is far from `us-east-1`, check the classification latency in the logs and raise `decision.timeout` (`1.5s` by default) if requests go unclassified.
-- **Failures.** A timeout, a rejected request, or an outage produces no tier from Nadir. If [session-aware routing](/features/complexity-router#session-aware-routing) holds a tier for the session, the request reuses it and logs `complexity_mechanism=session`, not `decision`; otherwise it goes unclassified and continues through normal routing.
+- **Failures.** A timeout, a rejected request, or an outage produces no tier from Nadir. If [session-aware routing](/features/routers#session-aware-routing) holds a tier for the session, the request reuses it and logs `complexity_mechanism=session`, not `decision`; otherwise it goes unclassified and continues through normal routing.
 - **Data.** Requests are logged to your Nadir account, including the classified text unless prompt storage is turned off in your Nadir settings.
 
 ---
