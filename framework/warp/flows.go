@@ -173,6 +173,9 @@ func queryLogsTool() Tool {
 			if err != nil {
 				return nil, err
 			}
+			if includeContent {
+				hydrateConversations(ctx, deps.logManager, result.Logs)
+			}
 			rows := make([]logRow, 0, len(result.Logs))
 			for i := range result.Logs {
 				rows = append(rows, projectLog(&result.Logs[i], includeContent, LogContentChars))
@@ -192,6 +195,48 @@ func queryLogsTool() Tool {
 				"window":  resolvedWindow(filters),
 			}, filters), nil
 		},
+	}
+}
+
+// hydrateConversations fills list rows in with their message history, so a
+// content preview is read from the conversation and not from the list query's
+// content_summary column - which on the plain store is every message joined
+// from the top, and for a coding agent nothing but its setup.
+//
+// Only the history and output are copied in; every other field stays the list
+// row's. A reader that cannot hydrate, or a failed read, leaves the rows as
+// they were and their previews fall back to the summary.
+func hydrateConversations(ctx context.Context, reader LogReader, logs []logstore.Log) {
+	hydrator, ok := reader.(SemanticHydrator)
+	if !ok {
+		return
+	}
+	ids := make([]string, 0, len(logs))
+	for i := range logs {
+		if !logs[i].ContentHidden {
+			ids = append(ids, logs[i].ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	full, err := hydrator.GetLogsByIDs(ctx, ids)
+	if err != nil {
+		return
+	}
+	byID := make(map[string]*logstore.Log, len(full))
+	for i := range full {
+		byID[full[i].ID] = &full[i]
+	}
+	for i := range logs {
+		entry := byID[logs[i].ID]
+		if entry == nil || entry.ContentHidden {
+			continue
+		}
+		logs[i].InputHistoryParsed = entry.InputHistoryParsed
+		logs[i].ResponsesInputHistoryParsed = entry.ResponsesInputHistoryParsed
+		logs[i].OutputMessageParsed = entry.OutputMessageParsed
+		logs[i].ResponsesOutputParsed = entry.ResponsesOutputParsed
 	}
 }
 
@@ -903,6 +948,7 @@ var rankingDimensions = []struct {
 	{logstore.RankingDimensionApp, "the client app that sent the request"},
 	{logstore.RankingDimensionUserAgent, "the raw User-Agent string"},
 	{logstore.RankingDimensionRoutingRule, "the routing rule that handled the request, by name - requests no rule handled are left out, so compare against count_logs for the share"},
+	{logstore.RankingDimensionModelRouter, "the model router that classified the request for its complexity tier, by name - only requests a router classified"},
 	{logstore.RankingDimensionRoutingEngine, "the routing engines a request passed through, e.g. routing-rule, governance, loadbalancing - one request can pass through several, so totals can exceed the request count"},
 	{logstore.RankingDimensionSelectedKey, "the provider API key Bifrost sent the request with, by name - not the provider and not a virtual key; pair with status error to find a failing key"},
 	{logstore.RankingDimensionAlias, "the model alias the request was addressed to before Bifrost resolved it - empty when a request named its model directly - never a stand-in for the model; for which models were involved use query_model_performance"},
@@ -1117,6 +1163,7 @@ func describeFilterSpaceTool() Tool {
 		name: "describe_filter_space",
 		description: "Report who is asking, what teams/customers/business units they could mean, and the real values that appear in this deployment's logs - models, apps, stop reasons, virtual keys, routing rules, provider keys, aliases, routing engines, tool call names and metadata keys - up to 50 of each, not necessarily every one that exists. " +
 			"Call this before filtering by a name you are not certain about: guessing a model or key name returns an empty result that looks like a real finding. " +
+			"It does not list users: take a named person's user id from query_usage_by with dimension user. " +
 			"Every list here is what logged traffic contains, not what is configured - the result's coverage note says so - so a virtual key that exists but has not been used is absent here and is still found by describe_virtual_key by its exact name. " +
 			"If a deployment has more than 50 of something, this list is a sample, not the full set - pass search to narrow to the specific value you need rather than treating an absence here as proof it does not exist. " +
 			"Also call it whenever a question about usage, spend or performance does not say whose traffic it means - with a known user, their own traffic is the default; without one there is no default, so ask. " +

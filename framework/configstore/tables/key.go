@@ -3,6 +3,7 @@ package tables
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -51,6 +52,7 @@ type TableKey struct {
 	VertexForceSingleRegion       *bool              `gorm:"column:vertex_force_single_region" json:"vertex_force_single_region,omitempty"`
 	VertexUseSessionRouting       *bool              `gorm:"column:vertex_use_session_routing" json:"vertex_use_session_routing,omitempty"`
 	VertexAWSWorkloadIdentityJSON *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.VertexAWSWorkloadIdentityConfig
+	VertexBatchGCSConfigJSON      *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.BatchGCSConfig
 
 	// Bedrock config fields (embedded)
 	BedrockAccessKey         *schemas.SecretVar `gorm:"type:text" json:"bedrock_access_key,omitempty"`
@@ -77,6 +79,16 @@ type TableKey struct {
 	BedrockMantleProjectID       *schemas.SecretVar `gorm:"type:text" json:"bedrock_mantle_project_id,omitempty"`
 	BedrockMantleEndpointsJSON   *string            `gorm:"type:text" json:"-"` // JSON serialized schemas.BedrockEndpoints
 
+	// SageMaker config fields (embedded)
+	SageMakerAccessKey       *schemas.SecretVar `gorm:"type:text;column:sagemaker_access_key" json:"sagemaker_access_key,omitempty"`
+	SageMakerSecretKey       *schemas.SecretVar `gorm:"type:text;column:sagemaker_secret_key" json:"sagemaker_secret_key,omitempty"`
+	SageMakerSessionToken    *schemas.SecretVar `gorm:"type:text;column:sagemaker_session_token" json:"sagemaker_session_token,omitempty"`
+	SageMakerRegion          *schemas.SecretVar `gorm:"type:text;column:sagemaker_region" json:"sagemaker_region,omitempty"`
+	SageMakerRoleARN         *schemas.SecretVar `gorm:"type:text;column:sagemaker_role_arn" json:"sagemaker_role_arn,omitempty"`
+	SageMakerExternalID      *schemas.SecretVar `gorm:"type:text;column:sagemaker_external_id" json:"sagemaker_external_id,omitempty"`
+	SageMakerRoleSessionName *schemas.SecretVar `gorm:"type:text;column:sagemaker_role_session_name" json:"sagemaker_role_session_name,omitempty"`
+	SageMakerEndpointsJSON   *string            `gorm:"type:text;column:sagemaker_endpoints_json" json:"-"` // JSON serialized schemas.SageMakerEndpoints
+
 	// VLLM config fields (embedded)
 	VLLMUrl       *schemas.SecretVar `gorm:"type:text" json:"vllm_url,omitempty"`
 	VLLMModelName *string            `gorm:"type:varchar(255)" json:"vllm_model_name,omitempty"`
@@ -93,15 +105,24 @@ type TableKey struct {
 	// Cloudflare config fields (embedded)
 	CloudflareAccountID *schemas.SecretVar `gorm:"type:text" json:"cloudflare_account_id,omitempty"`
 
+	// Anthropic config fields (embedded)
+	AnthropicWorkloadIdentityJSON *string `gorm:"type:text" json:"-"` // JSON serialized schemas.AnthropicWorkloadIdentityConfig
+
 	// Databricks config fields (embedded)
 	DatabricksWorkspaceURL       *schemas.SecretVar `gorm:"type:text" json:"databricks_workspace_url,omitempty"`
 	DatabricksClientID           *schemas.SecretVar `gorm:"type:text" json:"databricks_client_id,omitempty"`
 	DatabricksClientSecret       *schemas.SecretVar `gorm:"type:text" json:"databricks_client_secret,omitempty"`
 	DatabricksAPIFormat          *string            `gorm:"type:varchar(50)" json:"databricks_api_format,omitempty"`
 	DatabricksForwardGatewayTags *bool              `gorm:"column:databricks_forward_gateway_tags" json:"databricks_forward_gateway_tags,omitempty"`
+	DatabricksScopes             *string            `gorm:"column:databricks_scopes;type:text" json:"databricks_scopes,omitempty"` // OAuth scopes, space-joined
 
 	// Batch API configuration
 	UseForBatchAPI *bool `gorm:"default:false" json:"use_for_batch_api,omitempty"` // Whether this key can be used for batch API operations
+
+	// DisableContentLogging is the key's own content-logging decision: nil inherits, true forces
+	// content off, false forces it on. No gorm default: a default tag would make GORM write the
+	// default for a nil pointer on insert and collapse "inherit" into "false".
+	DisableContentLogging *bool `gorm:"type:boolean" json:"disable_content_logging,omitempty"`
 
 	// UseAnthropicEndpoints routes inference through the provider's Anthropic-compatible
 	// endpoints instead of its OpenAI-compatible ones.
@@ -111,6 +132,8 @@ type TableKey struct {
 	// instead of Converse. Column name is pinned: the default naming strategy does not
 	// split OpenAI the way the JSON tag does.
 	UseOpenAIEndpoints *bool `gorm:"column:use_openai_endpoints;default:false" json:"use_openai_endpoints,omitempty"`
+
+	ServiceTier *schemas.BifrostServiceTier `gorm:"type:varchar(50)" json:"service_tier,omitempty"` // tier sent on requests that set none
 
 	Status      string `gorm:"type:varchar(50);default:'unknown'" json:"status"`
 	Description string `gorm:"type:text" json:"description,omitempty"`
@@ -135,12 +158,14 @@ type TableKey struct {
 	VertexKeyConfig        *schemas.VertexKeyConfig        `gorm:"-" json:"vertex_key_config,omitempty"`
 	BedrockKeyConfig       *schemas.BedrockKeyConfig       `gorm:"-" json:"bedrock_key_config,omitempty"`
 	BedrockMantleKeyConfig *schemas.BedrockMantleKeyConfig `gorm:"-" json:"bedrock_mantle_key_config,omitempty"`
+	SageMakerKeyConfig     *schemas.SageMakerKeyConfig     `gorm:"-" json:"sagemaker_key_config,omitempty"`
 	VLLMKeyConfig          *schemas.VLLMKeyConfig          `gorm:"-" json:"vllm_key_config,omitempty"`
 	ReplicateKeyConfig     *schemas.ReplicateKeyConfig     `gorm:"-" json:"replicate_key_config,omitempty"`
 	OllamaKeyConfig        *schemas.OllamaKeyConfig        `gorm:"-" json:"ollama_key_config,omitempty"`
 	SGLKeyConfig           *schemas.SGLKeyConfig           `gorm:"-" json:"sgl_key_config,omitempty"`
 	DatabricksKeyConfig    *schemas.DatabricksKeyConfig    `gorm:"-" json:"databricks_key_config,omitempty"`
 	CloudflareKeyConfig    *schemas.CloudflareKeyConfig    `gorm:"-" json:"cloudflare_key_config,omitempty"`
+	AnthropicKeyConfig     *schemas.AnthropicKeyConfig     `gorm:"-" json:"anthropic_key_config,omitempty"`
 	OAuthKeyConfig         *schemas.OAuthKeyConfig         `gorm:"-" json:"oauth_key_config,omitempty"`
 }
 
@@ -272,6 +297,11 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 			return err
 		}
 		k.VertexAWSWorkloadIdentityJSON = wif
+		batchGCS, err := MarshalVertexBatchGCSConfigJSON(k.VertexKeyConfig.BatchGCSConfig)
+		if err != nil {
+			return err
+		}
+		k.VertexBatchGCSConfigJSON = batchGCS
 	} else {
 		k.VertexProjectID = nil
 		k.VertexProjectNumber = nil
@@ -280,6 +310,7 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		k.VertexForceSingleRegion = nil
 		k.VertexUseSessionRouting = nil
 		k.VertexAWSWorkloadIdentityJSON = nil
+		k.VertexBatchGCSConfigJSON = nil
 	}
 	if k.BedrockKeyConfig != nil {
 		if k.BedrockKeyConfig.AccessKey.IsSet() {
@@ -452,6 +483,71 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		k.BedrockMantleEndpointsJSON = nil
 	}
 
+	// Copy to avoid encrypting the shared SageMakerKeyConfig through the pointer.
+	if k.SageMakerKeyConfig != nil {
+		if k.SageMakerKeyConfig.AccessKey.IsSet() {
+			ak := k.SageMakerKeyConfig.AccessKey
+			k.SageMakerAccessKey = &ak
+		} else {
+			k.SageMakerAccessKey = nil
+		}
+		if k.SageMakerKeyConfig.SecretKey.IsSet() {
+			sk := k.SageMakerKeyConfig.SecretKey
+			k.SageMakerSecretKey = &sk
+		} else {
+			k.SageMakerSecretKey = nil
+		}
+		if k.SageMakerKeyConfig.SessionToken != nil {
+			v := *k.SageMakerKeyConfig.SessionToken
+			k.SageMakerSessionToken = &v
+		} else {
+			k.SageMakerSessionToken = nil
+		}
+		if k.SageMakerKeyConfig.Region != nil {
+			v := *k.SageMakerKeyConfig.Region
+			k.SageMakerRegion = &v
+		} else {
+			k.SageMakerRegion = nil
+		}
+		if k.SageMakerKeyConfig.RoleARN != nil {
+			v := *k.SageMakerKeyConfig.RoleARN
+			k.SageMakerRoleARN = &v
+		} else {
+			k.SageMakerRoleARN = nil
+		}
+		if k.SageMakerKeyConfig.ExternalID != nil {
+			v := *k.SageMakerKeyConfig.ExternalID
+			k.SageMakerExternalID = &v
+		} else {
+			k.SageMakerExternalID = nil
+		}
+		if k.SageMakerKeyConfig.RoleSessionName != nil {
+			v := *k.SageMakerKeyConfig.RoleSessionName
+			k.SageMakerRoleSessionName = &v
+		} else {
+			k.SageMakerRoleSessionName = nil
+		}
+		if k.SageMakerKeyConfig.Endpoints != nil {
+			data, err := sonic.Marshal(k.SageMakerKeyConfig.Endpoints)
+			if err != nil {
+				return err
+			}
+			s := string(data)
+			k.SageMakerEndpointsJSON = &s
+		} else {
+			k.SageMakerEndpointsJSON = nil
+		}
+	} else {
+		k.SageMakerAccessKey = nil
+		k.SageMakerSecretKey = nil
+		k.SageMakerSessionToken = nil
+		k.SageMakerRegion = nil
+		k.SageMakerRoleARN = nil
+		k.SageMakerExternalID = nil
+		k.SageMakerRoleSessionName = nil
+		k.SageMakerEndpointsJSON = nil
+	}
+
 	if k.Aliases != nil {
 		data, err := sonic.Marshal(k.Aliases)
 		if err != nil {
@@ -509,6 +605,16 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		k.CloudflareAccountID = nil
 	}
 
+	if k.AnthropicKeyConfig.HasWorkloadIdentity() {
+		wif, err := marshalAnthropicWorkloadIdentityJSON(k.AnthropicKeyConfig.WorkloadIdentity)
+		if err != nil {
+			return err
+		}
+		k.AnthropicWorkloadIdentityJSON = wif
+	} else {
+		k.AnthropicWorkloadIdentityJSON = nil
+	}
+
 	if k.DatabricksKeyConfig != nil {
 		if k.DatabricksKeyConfig.WorkspaceURL.IsSet() {
 			u := k.DatabricksKeyConfig.WorkspaceURL // Value-copy to prevent shared pointer mutation
@@ -536,12 +642,19 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		}
 		t := k.DatabricksKeyConfig.ForwardGatewayTags
 		k.DatabricksForwardGatewayTags = &t
+		if len(k.DatabricksKeyConfig.Scopes) > 0 {
+			scopes := strings.Join(k.DatabricksKeyConfig.Scopes, " ")
+			k.DatabricksScopes = &scopes
+		} else {
+			k.DatabricksScopes = nil
+		}
 	} else {
 		k.DatabricksWorkspaceURL = nil
 		k.DatabricksClientID = nil
 		k.DatabricksClientSecret = nil
 		k.DatabricksAPIFormat = nil
 		k.DatabricksForwardGatewayTags = nil
+		k.DatabricksScopes = nil
 	}
 	// oauth_key_config. The credential fields are value-copied into their own columns, per
 	// the invariant above; the rest is serialised with those fields cleared so no secret
@@ -625,6 +738,9 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		if err := encryptString(k.VertexAWSWorkloadIdentityJSON); err != nil {
 			return fmt.Errorf("failed to encrypt vertex aws workload identity: %w", err)
 		}
+		if err := encryptString(k.VertexBatchGCSConfigJSON); err != nil {
+			return fmt.Errorf("failed to encrypt vertex batch gcs config: %w", err)
+		}
 		// Bedrock
 		if err := encryptSecretVarPtr(&k.BedrockAccessKey); err != nil {
 			return fmt.Errorf("failed to encrypt bedrock access key: %w", err)
@@ -690,6 +806,31 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		if err := encryptString(k.BedrockMantleEndpointsJSON); err != nil {
 			return fmt.Errorf("failed to encrypt bedrock mantle endpoints: %w", err)
 		}
+		// SageMaker
+		if err := encryptSecretVarPtr(&k.SageMakerAccessKey); err != nil {
+			return fmt.Errorf("failed to encrypt sagemaker access key: %w", err)
+		}
+		if err := encryptSecretVarPtr(&k.SageMakerSecretKey); err != nil {
+			return fmt.Errorf("failed to encrypt sagemaker secret key: %w", err)
+		}
+		if err := encryptSecretVarPtr(&k.SageMakerSessionToken); err != nil {
+			return fmt.Errorf("failed to encrypt sagemaker session token: %w", err)
+		}
+		if err := encryptSecretVarPtr(&k.SageMakerRegion); err != nil {
+			return fmt.Errorf("failed to encrypt sagemaker region: %w", err)
+		}
+		if err := encryptSecretVarPtr(&k.SageMakerRoleARN); err != nil {
+			return fmt.Errorf("failed to encrypt sagemaker role arn: %w", err)
+		}
+		if err := encryptSecretVarPtr(&k.SageMakerExternalID); err != nil {
+			return fmt.Errorf("failed to encrypt sagemaker external id: %w", err)
+		}
+		if err := encryptSecretVarPtr(&k.SageMakerRoleSessionName); err != nil {
+			return fmt.Errorf("failed to encrypt sagemaker role session name: %w", err)
+		}
+		if err := encryptString(k.SageMakerEndpointsJSON); err != nil {
+			return fmt.Errorf("failed to encrypt sagemaker endpoints: %w", err)
+		}
 		// Aliases
 		if err := encryptString(k.AliasesJSON); err != nil {
 			return fmt.Errorf("failed to encrypt aliases: %w", err)
@@ -709,6 +850,10 @@ func (k *TableKey) BeforeSave(tx *gorm.DB) error {
 		// Cloudflare
 		if err := encryptSecretVarPtr(&k.CloudflareAccountID); err != nil {
 			return fmt.Errorf("failed to encrypt cloudflare account id: %w", err)
+		}
+		// Anthropic. An inline identity_source token may be a literal JWT.
+		if err := encryptString(k.AnthropicWorkloadIdentityJSON); err != nil {
+			return fmt.Errorf("failed to encrypt anthropic workload identity: %w", err)
 		}
 		// Databricks
 		if err := encryptSecretVarPtr(&k.DatabricksWorkspaceURL); err != nil {
@@ -779,6 +924,9 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 		if err := decryptString(k.VertexAWSWorkloadIdentityJSON); err != nil {
 			return fmt.Errorf("failed to decrypt vertex aws workload identity: %w", err)
 		}
+		if err := decryptString(k.VertexBatchGCSConfigJSON); err != nil {
+			return fmt.Errorf("failed to decrypt vertex batch gcs config: %w", err)
+		}
 		// Bedrock
 		if err := decryptSecretVarPtr(&k.BedrockAccessKey); err != nil {
 			return fmt.Errorf("failed to decrypt bedrock access key: %w", err)
@@ -844,6 +992,31 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 		if err := decryptString(k.BedrockMantleEndpointsJSON); err != nil {
 			return fmt.Errorf("failed to decrypt bedrock mantle endpoints: %w", err)
 		}
+		// SageMaker
+		if err := decryptSecretVarPtr(&k.SageMakerAccessKey); err != nil {
+			return fmt.Errorf("failed to decrypt sagemaker access key: %w", err)
+		}
+		if err := decryptSecretVarPtr(&k.SageMakerSecretKey); err != nil {
+			return fmt.Errorf("failed to decrypt sagemaker secret key: %w", err)
+		}
+		if err := decryptSecretVarPtr(&k.SageMakerSessionToken); err != nil {
+			return fmt.Errorf("failed to decrypt sagemaker session token: %w", err)
+		}
+		if err := decryptSecretVarPtr(&k.SageMakerRegion); err != nil {
+			return fmt.Errorf("failed to decrypt sagemaker region: %w", err)
+		}
+		if err := decryptSecretVarPtr(&k.SageMakerRoleARN); err != nil {
+			return fmt.Errorf("failed to decrypt sagemaker role arn: %w", err)
+		}
+		if err := decryptSecretVarPtr(&k.SageMakerExternalID); err != nil {
+			return fmt.Errorf("failed to decrypt sagemaker external id: %w", err)
+		}
+		if err := decryptSecretVarPtr(&k.SageMakerRoleSessionName); err != nil {
+			return fmt.Errorf("failed to decrypt sagemaker role session name: %w", err)
+		}
+		if err := decryptString(k.SageMakerEndpointsJSON); err != nil {
+			return fmt.Errorf("failed to decrypt sagemaker endpoints: %w", err)
+		}
 		// Aliases
 		if err := decryptString(k.AliasesJSON); err != nil {
 			return fmt.Errorf("failed to decrypt aliases: %w", err)
@@ -863,6 +1036,10 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 		// Cloudflare
 		if err := decryptSecretVarPtr(&k.CloudflareAccountID); err != nil {
 			return fmt.Errorf("failed to decrypt cloudflare account id: %w", err)
+		}
+		// Anthropic
+		if err := decryptString(k.AnthropicWorkloadIdentityJSON); err != nil {
+			return fmt.Errorf("failed to decrypt anthropic workload identity: %w", err)
 		}
 
 		// Databricks
@@ -949,7 +1126,7 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 		k.AzureKeyConfig = azureConfig
 	}
 	// Reconstruct Vertex config if fields are present
-	if k.VertexProjectID != nil || k.VertexProjectNumber != nil || k.VertexRegion != nil || k.VertexAuthCredentials != nil || k.VertexForceSingleRegion != nil || k.VertexUseSessionRouting != nil || (k.VertexAWSWorkloadIdentityJSON != nil && *k.VertexAWSWorkloadIdentityJSON != "") {
+	if k.VertexProjectID != nil || k.VertexProjectNumber != nil || k.VertexRegion != nil || k.VertexAuthCredentials != nil || k.VertexForceSingleRegion != nil || k.VertexUseSessionRouting != nil || (k.VertexAWSWorkloadIdentityJSON != nil && *k.VertexAWSWorkloadIdentityJSON != "") || (k.VertexBatchGCSConfigJSON != nil && *k.VertexBatchGCSConfigJSON != "") {
 		config := &schemas.VertexKeyConfig{}
 
 		if k.VertexProjectID != nil {
@@ -978,6 +1155,13 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 				return err
 			}
 			config.AWSWorkloadIdentity = &wif
+		}
+		if k.VertexBatchGCSConfigJSON != nil && *k.VertexBatchGCSConfigJSON != "" {
+			var batchGCSConfig schemas.BatchGCSConfig
+			if err := json.Unmarshal([]byte(*k.VertexBatchGCSConfigJSON), &batchGCSConfig); err != nil {
+				return err
+			}
+			config.BatchGCSConfig = &batchGCSConfig
 		}
 		k.VertexKeyConfig = config
 	}
@@ -1044,6 +1228,29 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 		}
 		k.BedrockMantleKeyConfig = mantleConfig
 	}
+	// Reconstruct SageMaker config if fields are present
+	if k.SageMakerAccessKey != nil || k.SageMakerSecretKey != nil || k.SageMakerSessionToken != nil || k.SageMakerRegion != nil || k.SageMakerRoleARN != nil || k.SageMakerExternalID != nil || k.SageMakerRoleSessionName != nil || (k.SageMakerEndpointsJSON != nil && *k.SageMakerEndpointsJSON != "") {
+		smConfig := &schemas.SageMakerKeyConfig{}
+		if k.SageMakerAccessKey != nil {
+			smConfig.AccessKey = *k.SageMakerAccessKey
+		}
+		if k.SageMakerSecretKey != nil {
+			smConfig.SecretKey = *k.SageMakerSecretKey
+		}
+		smConfig.SessionToken = k.SageMakerSessionToken
+		smConfig.Region = k.SageMakerRegion
+		smConfig.RoleARN = k.SageMakerRoleARN
+		smConfig.ExternalID = k.SageMakerExternalID
+		smConfig.RoleSessionName = k.SageMakerRoleSessionName
+		if k.SageMakerEndpointsJSON != nil && *k.SageMakerEndpointsJSON != "" {
+			var endpoints schemas.SageMakerEndpoints
+			if err := json.Unmarshal([]byte(*k.SageMakerEndpointsJSON), &endpoints); err != nil {
+				return err
+			}
+			smConfig.Endpoints = &endpoints
+		}
+		k.SageMakerKeyConfig = smConfig
+	}
 	// Reconstruct Aliases
 	if k.AliasesJSON != nil && *k.AliasesJSON != "" {
 		var aliases schemas.KeyAliases
@@ -1099,10 +1306,21 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 	} else {
 		k.CloudflareKeyConfig = nil
 	}
+	// Reconstruct Anthropic config if the workload identity block is present
+	if k.AnthropicWorkloadIdentityJSON != nil && *k.AnthropicWorkloadIdentityJSON != "" {
+		var wif schemas.AnthropicWorkloadIdentityConfig
+		if err := json.Unmarshal([]byte(*k.AnthropicWorkloadIdentityJSON), &wif); err != nil {
+			return fmt.Errorf("failed to parse anthropic workload identity: %w", err)
+		}
+		k.AnthropicKeyConfig = &schemas.AnthropicKeyConfig{WorkloadIdentity: &wif}
+	} else {
+		k.AnthropicKeyConfig = nil
+	}
 
 	// Reconstruct Databricks config if fields are present
 	if k.DatabricksWorkspaceURL != nil || k.DatabricksClientID != nil || k.DatabricksClientSecret != nil ||
-		(k.DatabricksAPIFormat != nil && *k.DatabricksAPIFormat != "") || k.DatabricksForwardGatewayTags != nil {
+		(k.DatabricksAPIFormat != nil && *k.DatabricksAPIFormat != "") || k.DatabricksForwardGatewayTags != nil ||
+		(k.DatabricksScopes != nil && *k.DatabricksScopes != "") {
 		databricksConfig := &schemas.DatabricksKeyConfig{
 			ClientID:     k.DatabricksClientID,
 			ClientSecret: k.DatabricksClientSecret,
@@ -1115,6 +1333,9 @@ func (k *TableKey) AfterFind(tx *gorm.DB) error {
 		}
 		if k.DatabricksForwardGatewayTags != nil {
 			databricksConfig.ForwardGatewayTags = *k.DatabricksForwardGatewayTags
+		}
+		if k.DatabricksScopes != nil {
+			databricksConfig.Scopes = strings.Fields(*k.DatabricksScopes)
 		}
 		k.DatabricksKeyConfig = databricksConfig
 	} else {
@@ -1188,6 +1409,19 @@ func secretVarStorageString(sv *schemas.SecretVar) string {
 	return sv.GetValue()
 }
 
+// MarshalVertexBatchGCSConfigJSON serializes a Vertex key's bucket list for the
+// vertex_batch_gcs_config_json column, returning nil when the key has none so the column stays NULL.
+func MarshalVertexBatchGCSConfigJSON(cfg *schemas.BatchGCSConfig) (*string, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	data, err := sonic.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return new(string(data)), nil
+}
+
 // MarshalVertexAWSWorkloadIdentityJSON serializes the Vertex AWS workload identity block for the
 // vertex_aws_workload_identity_json column in reference-preserving form, returning nil when the block
 // is absent so the column stays NULL for keys that do not federate.
@@ -1201,6 +1435,50 @@ func MarshalVertexAWSWorkloadIdentityJSON(cfg *schemas.VertexAWSWorkloadIdentity
 		TokenLifetimeSeconds: cfg.TokenLifetimeSeconds,
 		AWSRegion:            secretVarStorageString(cfg.AWSRegion),
 		AWSRoleARN:           secretVarStorageString(cfg.AWSRoleARN),
+	}
+	data, err := sonic.Marshal(record)
+	if err != nil {
+		return nil, err
+	}
+	s := string(data)
+	return &s, nil
+}
+
+// anthropicWorkloadIdentityRecord is the storage form of anthropic_key_config.workload_identity,
+// reduced to reference-preserving strings the same way as vertexAWSWorkloadIdentityRecord.
+type anthropicWorkloadIdentityRecord struct {
+	FederationRuleID string                `json:"federation_rule_id,omitempty"`
+	OrganizationID   string                `json:"organization_id,omitempty"`
+	ServiceAccountID string                `json:"service_account_id,omitempty"`
+	WorkspaceID      string                `json:"workspace_id,omitempty"`
+	IdentitySource   *identitySourceRecord `json:"identity_source,omitempty"`
+}
+
+// identitySourceRecord is the storage form of a schemas.IdentitySource.
+type identitySourceRecord struct {
+	Type  string `json:"type"`
+	Path  string `json:"path,omitempty"`
+	Token string `json:"token,omitempty"`
+}
+
+// marshalAnthropicWorkloadIdentityJSON serializes the workload identity block for the
+// anthropic_workload_identity_json column, returning nil when the block is absent.
+func marshalAnthropicWorkloadIdentityJSON(cfg *schemas.AnthropicWorkloadIdentityConfig) (*string, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	record := anthropicWorkloadIdentityRecord{
+		FederationRuleID: secretVarStorageString(&cfg.FederationRuleID),
+		OrganizationID:   secretVarStorageString(&cfg.OrganizationID),
+		ServiceAccountID: secretVarStorageString(&cfg.ServiceAccountID),
+		WorkspaceID:      secretVarStorageString(cfg.WorkspaceID),
+	}
+	if src := cfg.IdentitySource; src != nil {
+		record.IdentitySource = &identitySourceRecord{
+			Type:  string(src.Type),
+			Path:  secretVarStorageString(src.Path),
+			Token: secretVarStorageString(src.Token),
+		}
 	}
 	data, err := sonic.Marshal(record)
 	if err != nil {

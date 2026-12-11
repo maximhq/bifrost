@@ -7,6 +7,7 @@ export class MCPSettingsPage extends BasePage {
   readonly saveBtn: Locator
   readonly maxAgentDepthInput: Locator
   readonly toolTimeoutInput: Locator
+  readonly codeModeTrigger: Locator
   readonly codeModeLimits: Locator
   readonly oauthPrivateAllowlistInput: Locator
   readonly advancedTrigger: Locator
@@ -18,7 +19,14 @@ export class MCPSettingsPage extends BasePage {
   readonly issuerUrlSecurityLink: Locator
   readonly securityIssuerUrlInput: Locator
   readonly securityIssuerUrlChangeWarning: Locator
+  readonly securityBrowserBaseUrlInput: Locator
+  readonly securityAdditionalIssuerInputs: Locator
+  readonly securityAdditionalIssuerRemoveBtns: Locator
+  readonly securityAdditionalIssuerAddBtn: Locator
+  readonly securityAdditionalIssuerRemovedWarning: Locator
   readonly securitySaveBtn: Locator
+  readonly maxProtocolVersionSelect: Locator
+  readonly serverMaxProtocolVersionSelect: Locator
 
   constructor(page: Page) {
     super(page)
@@ -27,6 +35,7 @@ export class MCPSettingsPage extends BasePage {
     this.saveBtn = page.getByTestId('mcp-settings-save-btn')
     this.maxAgentDepthInput = page.getByTestId('mcp-agent-depth-input').or(page.locator('#mcp-agent-depth'))
     this.toolTimeoutInput = page.getByTestId('mcp-tool-timeout-input').or(page.locator('#mcp-tool-execution-timeout'))
+    this.codeModeTrigger = page.getByTestId('mcp-settings-code-mode-trigger')
     this.codeModeLimits = page.getByTestId('mcp-code-mode-limits')
     this.oauthPrivateAllowlistInput = page.getByTestId('mcp-oauth-private-allowlist-input')
     this.advancedTrigger = page.getByTestId('mcp-settings-advanced-trigger')
@@ -39,7 +48,15 @@ export class MCPSettingsPage extends BasePage {
     // The issuer is edited under Settings > Security, since Cross App Access uses it too.
     this.securityIssuerUrlInput = page.getByTestId('oauth2-issuer-url-input')
     this.securityIssuerUrlChangeWarning = page.getByTestId('oauth2-issuer-url-change-warning')
+    this.securityBrowserBaseUrlInput = page.getByTestId('oauth2-browser-base-url-input')
+    this.securityAdditionalIssuerInputs = page.getByTestId('oauth2-additional-issuer-input')
+    this.securityAdditionalIssuerRemoveBtns = page.getByTestId('oauth2-additional-issuer-remove-btn')
+    this.securityAdditionalIssuerAddBtn = page.getByTestId('oauth2-additional-issuer-add-btn')
+    this.securityAdditionalIssuerRemovedWarning = page.getByTestId('oauth2-additional-issuer-removed-warning')
     this.securitySaveBtn = page.getByTestId('security-save-btn')
+    this.maxProtocolVersionSelect = page.getByTestId('mcp-max-protocol-version-select')
+    // Under Advanced Settings: the cap on what Bifrost's own /mcp serves.
+    this.serverMaxProtocolVersionSelect = page.getByTestId('mcp-server-max-protocol-version-select')
   }
 
   /** The remove button of one OAuth private allowlist entry, present while the entry is listed. */
@@ -52,9 +69,27 @@ export class MCPSettingsPage extends BasePage {
     return this.page.getByRole('button', { name: `Remove ${uri}`, exact: true })
   }
 
+  /** Expands the collapsed Code Mode Settings section, which holds the binding level and the limits. */
+  async openCodeModeSettings(): Promise<void> {
+    await this.codeModeTrigger.click()
+    await this.codeModeLimits.waitFor({ state: 'visible' })
+  }
+
   /** Input for one code mode limit, keyed by its config field (e.g. 'max_tool_calls'). */
   codeModeLimitInput(field: string): Locator {
     return this.page.getByTestId(`mcp-code-mode-${field.replace(/_/g, '-')}-input`)
+  }
+
+  /** Picks a global max protocol version ('auto' or a version) from the select. */
+  async selectMaxProtocolVersion(value: string): Promise<void> {
+    await this.maxProtocolVersionSelect.click()
+    await this.page.getByTestId(`mcp-max-protocol-version-${value}`).click()
+  }
+
+  /** Picks the version cap of Bifrost's own MCP server; Advanced Settings must be open. */
+  async selectServerMaxProtocolVersion(value: string): Promise<void> {
+    await this.serverMaxProtocolVersionSelect.click()
+    await this.page.getByTestId(`mcp-server-max-protocol-version-${value}`).click()
   }
 
   async goto(): Promise<void> {

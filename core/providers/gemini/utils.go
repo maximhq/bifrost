@@ -7,11 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
-	"time"
+	"unsafe"
 
 	"github.com/bytedance/sonic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -26,20 +26,26 @@ var defaultGeminiImageURLSchemes = []string{"http", "https"}
 // isGemini3Plus returns true if the model is Gemini 3.0 or higher.
 // Uses simple string operations for hot path performance.
 func isGemini3Plus(model string) bool {
+	return schemas.IsGemini3PlusModel(model)
+}
+
+// isGemini4Plus reports whether model is Gemini 4.0 or newer.
+func isGemini4Plus(model string) bool {
 	model = strings.ToLower(model)
 	idx := strings.Index(model, "gemini-")
 	if idx == -1 {
 		return false
 	}
 	afterPrefix := model[idx+7:] // len("gemini-") = 7
-	if len(afterPrefix) == 0 {
+	end := 0
+	for end < len(afterPrefix) && afterPrefix[end] >= '0' && afterPrefix[end] <= '9' {
+		end++
+	}
+	if end == 0 {
 		return false
 	}
-	firstChar := afterPrefix[0]
-	if firstChar < '0' || firstChar > '9' {
-		return false
-	}
-	return firstChar >= '3'
+	major, err := strconv.Atoi(afterPrefix[:end])
+	return err == nil && major >= 4
 }
 
 // ---- Name-based capability defaults ----
@@ -64,6 +70,13 @@ func defaultCanDisableReasoning(model string) bool {
 	return !strings.Contains(strings.ToLower(model), "gemini-2.5-pro")
 }
 
+// defaultSupportsReasoningBudget: Gemini 4 removed thinkingBudget and answers it
+// with a 400, so only thinkingLevel reaches those models.
+// Source: https://ai.google.dev/gemini-api/docs/thinking
+func defaultSupportsReasoningBudget(model string) bool {
+	return !isGemini4Plus(model)
+}
+
 // defaultEffortControl is the thinkingLevel surface for Gemini 3+, taken from
 // the per-model rung table below. nil for models that take a budget instead,
 // which is what tells callers to convert an effort into thinkingBudget.
@@ -77,10 +90,47 @@ func defaultEffortControl(model string) *schemas.EffortControl {
 	return &schemas.EffortControl{Levels: supportedThinkingLevels(model)}
 }
 
+// setRawServiceTier writes the attempt's service tier into a raw generateContent body, so a key
+// or alias tier also reaches client bytes sent as-is. flex and priority set service_tier; default
+// removes it, since Google documents an omitted tier as Standard. A camelCase serviceTier is
+// replaced so the body carries one value. The typed path, a request with no tier, and a body
+// already in that state are returned unchanged.
+func setRawServiceTier(ctx *schemas.BifrostContext, body []byte, tier *schemas.BifrostServiceTier) []byte {
+	if tier == nil || len(body) == 0 {
+		return body
+	}
+	if raw, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !ok || !raw {
+		return body
+	}
+	out := body
+	if providerUtils.JSONFieldExists(out, "serviceTier") {
+		if updated, err := providerUtils.DeleteJSONField(out, "serviceTier"); err == nil {
+			out = updated
+		}
+	}
+	want := mapBifrostServiceTierToGemini(*tier)
+	if want != ServiceTierFlex && want != ServiceTierPriority {
+		if providerUtils.JSONFieldExists(out, "service_tier") {
+			if updated, err := providerUtils.DeleteJSONField(out, "service_tier"); err == nil {
+				out = updated
+			}
+		}
+		return out
+	}
+	if providerUtils.GetJSONField(out, "service_tier").String() == string(want) {
+		return out
+	}
+	if updated, err := providerUtils.SetJSONField(out, "service_tier", string(want)); err == nil {
+		out = updated
+	}
+	return out
+}
+
 // NormalizeRawGenerateContentRequestForCompatibility applies the same
 // provider-compatibility cleanup expected by the typed conversion path, while
-// preserving JSON key order with gjson/sjson-style byte edits.
-func NormalizeRawGenerateContentRequestForCompatibility(jsonBody []byte) []byte {
+// preserving JSON key order with gjson/sjson-style byte edits. model is the target
+// model, used to translate a thinking budget the model would reject; "" skips that.
+func NormalizeRawGenerateContentRequestForCompatibility(ctx *schemas.BifrostContext, jsonBody []byte, providerName schemas.ModelProvider, model string) []byte {
 	if len(jsonBody) == 0 {
 		return jsonBody
 	}
@@ -101,6 +151,7 @@ func NormalizeRawGenerateContentRequestForCompatibility(jsonBody []byte) []byte 
 			}
 		}
 	}
+	out = rewriteRawThinkingBudgetToLevel(ctx, out, providerName, model)
 
 	contents := gjson.GetBytes(out, "contents")
 	if !contents.IsArray() {
@@ -173,6 +224,187 @@ func NormalizeRawGenerateContentRequestForCompatibility(jsonBody []byte) []byte 
 	return out
 }
 
+// rawThinkingBudgetKeys pairs each budget key spelling with the level key of the same
+// spelling, so a rewrite keeps the caller's casing. The native decoder accepts either
+// spelling of each field independently, so every pair is checked under both config keys.
+var rawThinkingBudgetKeys = [...]struct{ budget, level string }{
+	{"thinkingBudget", "thinkingLevel"},
+	{"thinking_budget", "thinking_level"},
+}
+
+// rawThinkingTarget resolves the target model's capabilities at most once per body, and
+// only after a budget is found, so bodies without one never pay for the lookup. The
+// lookup uses the canonical model so an alias with an opaque wire id still resolves.
+type rawThinkingTarget struct {
+	ctx      *schemas.BifrostContext
+	provider schemas.ModelProvider
+	model    string
+	caps     schemas.ModelCaps
+	resolved bool
+}
+
+func (t *rawThinkingTarget) resolve() schemas.ModelCaps {
+	if !t.resolved {
+		t.caps = schemas.ResolveModelCaps(t.provider, schemas.ResolveCanonicalModel(t.ctx, t.model))
+		t.resolved = true
+	}
+	return t.caps
+}
+
+// rewriteRawThinkingBudgetToLevel is the raw-body twin of applyThinkingBudget. Raw
+// passthrough forwards the client's thinkingConfig as sent, so a budget aimed at a
+// model that rejects budgets (Gemini 4) is swapped here for the nearest level. Inline
+// batch items carry their own generationConfig and are rewritten the same way.
+func rewriteRawThinkingBudgetToLevel(ctx *schemas.BifrostContext, body []byte, providerName schemas.ModelProvider, model string) []byte {
+	if model == "" {
+		return body
+	}
+	view := rawJSONView(body)
+	for _, genKey := range [...]string{"generationConfig", "generation_config"} {
+		genConfig := gjson.Get(view, genKey)
+		if !genConfig.IsObject() {
+			continue
+		}
+		target := rawThinkingTarget{ctx: ctx, provider: providerName, model: model}
+		if updated, changed := rewriteGenerationConfigThinkingBudget(genConfig.Raw, &target); changed {
+			if rewritten, err := providerUtils.SetRawJSONField(body, genKey, updated); err == nil {
+				body = rewritten
+			}
+		}
+		return body
+	}
+	return rewriteRawBatchThinkingBudgets(ctx, body, view, providerName, model)
+}
+
+// rawJSONView reads body as a string without copying it, so probing a body that has no
+// thinking budget allocates nothing (gjson.GetBytes copies every match). Results taken
+// from the view alias body: callers only read them before any edit, and every edit
+// goes through sjson, which writes a new buffer.
+func rawJSONView(body []byte) string {
+	return unsafe.String(unsafe.SliceData(body), len(body))
+}
+
+// rewriteRawBatchThinkingBudgets applies the rewrite to every inline request of a
+// batchGenerateContent body. Nothing is copied until the first item that needs a
+// rewrite: the untouched items before it are copied as one slice of the body, each
+// later item is edited on its own bytes, and the array is set once. An unchanged batch
+// allocates nothing.
+func rewriteRawBatchThinkingBudgets(ctx *schemas.BifrostContext, body []byte, view string, providerName schemas.ModelProvider, model string) []byte {
+	const itemsPath = "batch.inputConfig.requests.requests"
+	items := gjson.Get(view, itemsPath)
+	if !items.IsArray() || items.Index <= 0 || view[items.Index] != '[' {
+		return body
+	}
+	target := rawThinkingTarget{ctx: ctx, provider: providerName, model: model}
+	var rebuilt *bytes.Buffer
+	items.ForEach(func(_, item gjson.Result) bool {
+		var updatedItem []byte
+		for _, genKey := range [...]string{"request.generationConfig", "request.generation_config"} {
+			genConfig := item.Get(genKey)
+			if !genConfig.IsObject() {
+				continue
+			}
+			if updated, changed := rewriteGenerationConfigThinkingBudget(genConfig.Raw, &target); changed {
+				if rewritten, err := providerUtils.SetRawJSONField([]byte(item.Raw), genKey, updated); err == nil {
+					updatedItem = rewritten
+				}
+			}
+			break
+		}
+		if rebuilt == nil {
+			if updatedItem == nil {
+				return true
+			}
+			// First rewritten item: carry over everything before it verbatim, commas included.
+			rebuilt = bytes.NewBuffer(make([]byte, 0, len(items.Raw)+64))
+			rebuilt.WriteString(view[items.Index:item.Index])
+		} else {
+			rebuilt.WriteByte(',')
+		}
+		if updatedItem != nil {
+			rebuilt.Write(updatedItem)
+		} else {
+			rebuilt.WriteString(item.Raw)
+		}
+		return true
+	})
+	if rebuilt == nil {
+		return body
+	}
+	rebuilt.WriteByte(']')
+	if rewritten, err := providerUtils.SetRawJSONField(body, itemsPath, rebuilt.Bytes()); err == nil {
+		return rewritten
+	}
+	return body
+}
+
+// rawThinkingBudgetValue reads a budget the way Google's JSON parser does: an int32 as a
+// JSON number or as a quoted string. null means unset, and anything else (booleans,
+// objects, fractions, non-numeric strings) is invalid, so neither is rewritten into a
+// level that would silently change the request.
+func rawThinkingBudgetValue(budget gjson.Result) (int, bool) {
+	var text string
+	switch budget.Type {
+	case gjson.Number:
+		text = budget.Raw
+	case gjson.String:
+		text = budget.Str
+	default:
+		return 0, false
+	}
+	value, err := strconv.ParseInt(text, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return int(value), true
+}
+
+// rewriteGenerationConfigThinkingBudget swaps a thinking budget inside one
+// generationConfig object for the nearest level when the target model rejects budgets.
+// An explicit level in either spelling wins, since Google rejects a budget and a level
+// together. 0 lands on the model's floor and -1 leaves the level to the model default.
+// Any other negative budget is invalid, so it is left for Google to reject rather than
+// turned into a valid level. genConfig is probed as a string and only copied once a
+// budget is found, so a config without one costs no allocation.
+func rewriteGenerationConfigThinkingBudget(genConfig string, target *rawThinkingTarget) ([]byte, bool) {
+	for _, configKey := range [...]string{"thinkingConfig", "thinking_config"} {
+		thinking := gjson.Get(genConfig, configKey)
+		if !thinking.IsObject() {
+			continue
+		}
+		for _, keys := range rawThinkingBudgetKeys {
+			budget := thinking.Get(keys.budget)
+			if !budget.Exists() {
+				continue
+			}
+			value, ok := rawThinkingBudgetValue(budget)
+			if !ok || value < DynamicReasoningBudget {
+				return nil, false
+			}
+			caps := target.resolve()
+			if caps.SupportsReasoningBudget(defaultSupportsReasoningBudget(caps.Model())) {
+				return nil, false
+			}
+			updated, err := providerUtils.DeleteJSONField([]byte(genConfig), configKey+"."+keys.budget)
+			if err != nil {
+				return nil, false
+			}
+			hasLevel := thinking.Get("thinkingLevel").Exists() || thinking.Get("thinking_level").Exists()
+			if !hasLevel && value != DynamicReasoningBudget {
+				level := lowestThinkingLevel(caps.Model())
+				if value != 0 {
+					level = effortToThinkingLevel(caps, thinkingLevelFromBudget(value))
+				}
+				if updated, err = providerUtils.SetJSONField(updated, configKey+"."+keys.level, level); err != nil {
+					return nil, false
+				}
+			}
+			return updated, true
+		}
+	}
+	return nil, false
+}
+
 func isValidAudioBase64Payload(data string) bool {
 	decoded, err := decodeBase64StringToBytes(data)
 	return err == nil && len(decoded) > 0
@@ -194,6 +426,7 @@ var geminiThinkingLevelSupport = []struct {
 	prefix string
 	levels []string
 }{
+	{"gemini-4-argon", []string{"low", "medium", "high"}},
 	{"gemini-3.1-flash-lite-image", []string{"minimal", "high"}},
 	{"gemini-3.1-flash-lite", []string{"minimal", "low", "medium", "high"}},
 	{"gemini-3.7-flash", []string{"low", "medium", "high"}},
@@ -315,6 +548,50 @@ func effortToThinkingLevel(caps schemas.ModelCaps, effort string) string {
 		return "" // Empty string for no thinking
 	}
 	return caps.NormalizeReasoningEffort(effort, defaultEffortControl(caps.Model()))
+}
+
+// thinkingLevelFromBudget picks the thinkingLevel a token budget stands for on a
+// model that only takes a level. The cut-offs are fixed rather than scaled to a
+// budget range because these models publish no range to scale against.
+func thinkingLevelFromBudget(budget int) string {
+	switch {
+	case budget <= 1024:
+		return schemas.ReasoningEffortLow
+	case budget <= 8192:
+		return schemas.ReasoningEffortMedium
+	default:
+		return schemas.ReasoningEffortHigh
+	}
+}
+
+// applyThinkingBudget writes an explicit thinking budget onto config. A model that
+// rejects budgets gets the nearest thinkingLevel instead: 0 lands on its floor
+// (thinking cannot be turned off there) and -1 leaves the level to the model default.
+func applyThinkingBudget(config *GenerationConfig, caps schemas.ModelCaps, budget int) error {
+	if budget == 0 {
+		setThinkingBudgetZeroIfSupported(config, caps)
+		return nil
+	}
+	if budget < DynamicReasoningBudget {
+		return validateThinkingBudget(caps, budget)
+	}
+	if !caps.SupportsReasoningBudget(defaultSupportsReasoningBudget(caps.Model())) {
+		if budget != DynamicReasoningBudget {
+			if level := effortToThinkingLevel(caps, thinkingLevelFromBudget(budget)); level != "" {
+				config.ThinkingConfig.ThinkingLevel = schemas.Ptr(level)
+			}
+		}
+		return nil
+	}
+	if budget == DynamicReasoningBudget {
+		config.ThinkingConfig.ThinkingBudget = schemas.Ptr(int32(DynamicReasoningBudget))
+		return nil
+	}
+	if err := validateThinkingBudget(caps, budget); err != nil {
+		return err
+	}
+	config.ThinkingConfig.ThinkingBudget = schemas.Ptr(int32(budget))
+	return nil
 }
 
 func getThinkingBudgetRange(caps schemas.ModelCaps, defaultMaxTokens int) thinkingBudgetRange {
@@ -852,6 +1129,28 @@ func ConvertGeminiFinishReasonToBifrost(providerReason FinishReason) string {
 	return string(providerReason)
 }
 
+// MalformedOutputError returns a retryable error when the first candidate ended with
+// MALFORMED_FUNCTION_CALL or MALFORMED_RESPONSE, and nil otherwise. Gemini uses these
+// when the model produced output it could not encode, typically a broken tool call,
+// so the candidate carries nothing usable. The finish reason map above renders them
+// as "stop", which a caller sees as a successful, empty turn: an agent client then
+// ends its turn mid-task. Failing with a 502 instead lets the retry loop and any
+// configured fallbacks treat it like the transient upstream failure it is.
+func (response *GenerateContentResponse) MalformedOutputError() *schemas.BifrostError {
+	if response == nil || len(response.Candidates) == 0 || response.Candidates[0] == nil {
+		return nil
+	}
+	reason := response.Candidates[0].FinishReason
+	if reason != FinishReasonMalformedFunctionCall && reason != FinishReasonMalformedResponse {
+		return nil
+	}
+	message := "gemini returned " + string(reason) + " with no usable output"
+	if finishMessage := response.Candidates[0].FinishMessage; finishMessage != "" {
+		message += ": " + finishMessage
+	}
+	return providerUtils.NewProviderAPIError(message, nil, fasthttp.StatusBadGateway, schemas.Ptr(strings.ToLower(string(reason))), nil)
+}
+
 // geminiResponsesStatus derives the Responses status and incomplete_details from a
 // stop reason already converted by ConvertGeminiFinishReasonToBifrost. Error finish
 // reasons are handled by the callers (status "failed") before this is consulted.
@@ -862,6 +1161,24 @@ func geminiResponsesStatus(stopReason string) (*string, *schemas.ResponsesRespon
 		return schemas.Ptr(schemas.ResponsesResponseStatusIncomplete), nil
 	}
 	return &status, details
+}
+
+// geminiToolTurnStopReason converts finishReason, reporting tool_calls for a turn that hands
+// the caller a tool call. Gemini has no tool finish reason and ends such a turn with STOP, as
+// the chat conversion also handles. Only a clean STOP qualifies: error reasons such as
+// MALFORMED_FUNCTION_CALL also convert to "stop" but can leave a half-streamed call in output.
+// Gemini's only tool_search_call is the caller's client tool_search.
+func geminiToolTurnStopReason(finishReason FinishReason, output []schemas.ResponsesMessage) string {
+	stopReason := ConvertGeminiFinishReasonToBifrost(finishReason)
+	if finishReason != FinishReasonStop {
+		return stopReason
+	}
+	for i := range output {
+		if t := output[i].Type; t != nil && (*t == schemas.ResponsesMessageTypeFunctionCall || *t == schemas.ResponsesMessageTypeToolSearchCall) {
+			return string(schemas.BifrostFinishReasonToolCalls)
+		}
+	}
+	return stopReason
 }
 
 // promptBlockError returns the Responses error for a prompt Gemini refused before generating
@@ -1121,6 +1438,15 @@ func convertGeminiUsageMetadataToImageUsage(metadata *GenerateContentResponseUsa
 		usage.OutputTokensDetails = outputDetails
 	}
 
+	// thoughtsTokenCount sits outside candidatesTokenCount; fold it into output like the chat and responses converters
+	if metadata.ThoughtsTokenCount > 0 {
+		if usage.OutputTokensDetails == nil {
+			usage.OutputTokensDetails = &schemas.ImageTokenDetails{}
+		}
+		usage.OutputTokensDetails.ReasoningTokens = int(metadata.ThoughtsTokenCount)
+		usage.OutputTokens += int(metadata.ThoughtsTokenCount)
+	}
+
 	return usage
 }
 
@@ -1134,6 +1460,10 @@ func convertBifrostImageUsageToGeminiUsageMetadata(usage *schemas.ImageUsage) *G
 		PromptTokenCount:     int32(usage.InputTokens),
 		CandidatesTokenCount: int32(usage.OutputTokens),
 		TotalTokenCount:      int32(usage.TotalTokens),
+	}
+	if usage.OutputTokensDetails != nil && usage.OutputTokensDetails.ReasoningTokens > 0 {
+		metadata.ThoughtsTokenCount = int32(usage.OutputTokensDetails.ReasoningTokens)
+		metadata.CandidatesTokenCount -= metadata.ThoughtsTokenCount
 	}
 
 	// Process input token details to PromptTokensDetails
@@ -1288,6 +1618,15 @@ func ConvertBifrostResponsesUsageToGeminiUsageMetadata(usage *schemas.ResponsesR
 	return metadata
 }
 
+// toGeminiSeed narrows a caller-supplied seed to the int32 Gemini accepts, refusing
+// out-of-range values as a caller error instead of letting them wrap around.
+func toGeminiSeed(seed int) (*int32, error) {
+	if seed < math.MinInt32 || seed > math.MaxInt32 {
+		return nil, providerUtils.InvalidRequestErrorf("seed must be between %d and %d for Gemini generationConfig.seed, got %d", math.MinInt32, math.MaxInt32, seed)
+	}
+	return schemas.Ptr(int32(seed)), nil
+}
+
 // convertParamsToGenerationConfig converts Bifrost parameters to Gemini GenerationConfig
 func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseModalities []string, provider schemas.ModelProvider, model string) (GenerationConfig, error) {
 	config := GenerationConfig{}
@@ -1310,6 +1649,13 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 	}
 	if params.Stop != nil {
 		config.StopSequences = params.Stop
+	}
+	if params.Seed != nil {
+		seed, err := toGeminiSeed(*params.Seed)
+		if err != nil {
+			return config, err
+		}
+		config.Seed = seed
 	}
 	if params.MaxCompletionTokens != nil {
 		config.MaxOutputTokens = int32(*params.MaxCompletionTokens)
@@ -1348,19 +1694,10 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 		if !hasMaxTokens && hasEffort && *params.Reasoning.Effort == "none" {
 			setThinkingBudgetZeroIfSupported(&config, caps)
 		} else if hasMaxTokens {
-			// User provided max_tokens - use thinkingBudget (all Gemini models support this)
+			// User provided max_tokens - use thinkingBudget, or the nearest level on models without one
 			// If both max_tokens and effort are present, we ignore effort and use ONLY max_tokens
-			budget := *params.Reasoning.MaxTokens
-			switch budget {
-			case 0:
-				setThinkingBudgetZeroIfSupported(&config, caps)
-			case DynamicReasoningBudget: // Special case: -1 means dynamic budget
-				config.ThinkingConfig.ThinkingBudget = schemas.Ptr(int32(DynamicReasoningBudget))
-			default:
-				if err := validateThinkingBudget(caps, budget); err != nil {
-					return config, err
-				}
-				config.ThinkingConfig.ThinkingBudget = schemas.Ptr(int32(budget))
+			if err := applyThinkingBudget(&config, caps, *params.Reasoning.MaxTokens); err != nil {
+				return config, err
 			}
 		} else if hasEffort {
 			// User provided effort only (no max_tokens)
@@ -1466,8 +1803,53 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 	}
 }
 
-// convertBifrostToolsToGemini converts Bifrost tools to Gemini format
-func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool) ([]Tool, error) {
+// marshalGeminiToolParameters marshals tool parameters for Gemini's parametersJsonSchema,
+// dropping an explicit empty root required and bounding recursive maps that Gemini and
+// Vertex both reject.
+func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
+	params = schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0)
+	raw, err := providerUtils.MarshalSorted(withoutEmptyRootRequired(params))
+	if err != nil || !bound {
+		return raw, err
+	}
+	return schemas.BoundRecursiveToolSchemaMaps(raw), nil
+}
+
+// withoutEmptyRootRequired returns params without an explicit empty root required, copying
+// rather than mutating. Gemini has no strict mode that needs it, so it is omitted as before.
+func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
+	if params == nil || params.Required == nil || len(params.Required) > 0 {
+		return params
+	}
+	cp := *params
+	cp.Required = nil
+	return &cp
+}
+
+// boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
+func boundGeminiInteractionsParameters(params *schemas.ToolFunctionParameters) (*schemas.ToolFunctionParameters, error) {
+	if params == nil || (params.Defs.Len() == 0 && params.Definitions.Len() == 0) {
+		return params, nil
+	}
+	raw, err := providerUtils.MarshalSorted(params)
+	if err != nil {
+		return nil, err
+	}
+	out := schemas.BoundRecursiveToolSchemaMaps(raw)
+	if bytes.Equal(out, raw) {
+		return params, nil
+	}
+	var bounded schemas.ToolFunctionParameters
+	if err := schemas.Unmarshal(out, &bounded); err != nil {
+		return nil, err
+	}
+	return &bounded, nil
+}
+
+// convertBifrostToolsToGemini converts Bifrost tools to Gemini format. flattenRoot merges a
+// root oneOf/anyOf/allOf that carries every parameter for models that cannot read one in
+// every function-calling mode; a schema with root properties is sent as declared.
+func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool, flattenRoot, bound bool) ([]Tool, error) {
 	geminiTool := Tool{}
 
 	for _, tool := range bifrostTools {
@@ -1479,11 +1861,11 @@ func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool) ([]Tool, error
 				Name: tool.Function.Name,
 			}
 			if tool.Function.Parameters != nil {
-				raw, err := providerUtils.MarshalSorted(tool.Function.Parameters)
+				raw, err := marshalGeminiToolParameters(tool.Function.Parameters, flattenRoot, bound)
 				if err != nil {
 					return nil, fmt.Errorf("marshal tool %q parameters: %w", tool.Function.Name, err)
 				}
-				fd.ParametersJSONSchema = json.RawMessage(raw)
+				fd.ParametersJSONSchema = raw
 			}
 			if tool.Function.Description != nil {
 				fd.Description = *tool.Function.Description
@@ -2070,6 +2452,25 @@ func inlineGeminiChatSystemReminder(message schemas.ChatMessage) *Content {
 	return content
 }
 
+// thoughtSignatureFromExtraContent reads extra_content.google.thought_signature, the base64 field
+// Google's OpenAI-compatible endpoint uses to carry a function call's thought signature.
+func thoughtSignatureFromExtraContent(extraContent json.RawMessage) []byte {
+	if len(extraContent) == 0 {
+		return nil
+	}
+	signature := gjson.GetBytes(extraContent, "google.thought_signature")
+	if signature.Type != gjson.String || signature.Str == "" {
+		return nil
+	}
+	// the field's alphabet and padding are not specified, so accept all four base64 variants
+	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if decoded, err := encoding.DecodeString(signature.Str); err == nil {
+			return decoded
+		}
+	}
+	return nil
+}
+
 // convertBifrostMessagesToGemini converts Bifrost messages to Gemini format
 func convertBifrostMessagesToGemini(messages []schemas.ChatMessage, allowedImageURLSchemes ...string) ([]Content, *Content, error) {
 	if len(allowedImageURLSchemes) == 0 {
@@ -2165,14 +2566,14 @@ func convertBifrostMessagesToGemini(messages []schemas.ChatMessage, allowedImage
 			var responseData json.RawMessage
 			var contentStr string
 
-			if message.Content != nil {
+			if content := schemas.FlattenToolResultMedia(message.Content, nil); content != nil {
 				// Extract content string from ContentStr or ContentBlocks
-				if message.Content.ContentStr != nil && *message.Content.ContentStr != "" {
-					contentStr = *message.Content.ContentStr
-				} else if message.Content.ContentBlocks != nil {
+				if content.ContentStr != nil && *content.ContentStr != "" {
+					contentStr = *content.ContentStr
+				} else if content.ContentBlocks != nil {
 					// Fallback: try to extract text from content blocks
 					var textParts []string
-					for _, block := range message.Content.ContentBlocks {
+					for _, block := range content.ContentBlocks {
 						if block.Text != nil && *block.Text != "" {
 							textParts = append(textParts, *block.Text)
 						}
@@ -2439,7 +2840,12 @@ func convertBifrostMessagesToGemini(messages []schemas.ChatMessage, allowedImage
 						}
 					}
 
-					if part.ThoughtSignature == nil {
+					// Google's OpenAI-compatible endpoint hands the signature back in extra_content
+					if len(part.ThoughtSignature) == 0 {
+						part.ThoughtSignature = thoughtSignatureFromExtraContent(toolCall.ExtraContent)
+					}
+
+					if len(part.ThoughtSignature) == 0 {
 						part.ThoughtSignature = []byte(skipThoughtSignatureValidator)
 					}
 
@@ -3102,16 +3508,17 @@ func geminiFunctionOutputValue(output string) any {
 }
 
 // extractFunctionResponseOutput extracts the output text from a FunctionResponse.
-// It first tries to extract the "output" field if present, otherwise marshals the entire response.
-// Returns an empty string if the response is nil or extraction fails.
+// It unwraps only the documented {"output": X} envelope, where "output" is the sole key.
+// Any sibling field (stderr, ok, error, ...) means the whole object is the tool result,
+// so the raw response is returned intact rather than dropping the siblings.
+// Returns an empty string if the response is nil.
 func extractFunctionResponseOutput(funcResp *FunctionResponse) string {
 	if funcResp == nil || funcResp.Response == nil {
 		return ""
 	}
 
-	// Try to extract "output" field first
 	var respMap map[string]json.RawMessage
-	if err := sonic.Unmarshal(funcResp.Response, &respMap); err == nil {
+	if err := sonic.Unmarshal(funcResp.Response, &respMap); err == nil && len(respMap) == 1 {
 		if outputVal, ok := respMap["output"]; ok {
 			var outputStr string
 			if err := sonic.Unmarshal(outputVal, &outputStr); err == nil {
@@ -3121,7 +3528,7 @@ func extractFunctionResponseOutput(funcResp *FunctionResponse) string {
 		}
 	}
 
-	// If no "output" key or unmarshal failed, return raw JSON
+	// No sole "output" key, or not a JSON object: return the raw JSON
 	return string(funcResp.Response)
 }
 
@@ -3170,38 +3577,16 @@ func encodeBytesToBase64String(bytes []byte) string {
 	return base64str
 }
 
-// downloadImageFromURL downloads an image from a URL and returns the base64-encoded string
+// downloadImageFromURL downloads an image from a URL and returns the base64-encoded string.
+// It goes through the shared resource fetcher, so the download uses the serving
+// provider's proxy, accepts http/https only, connects to public addresses only and
+// is bounded in size and time like every other remote resource Bifrost fetches.
 func downloadImageFromURL(ctx context.Context, imageURL string) (string, error) {
-	client := fasthttp.Client{
-		ReadTimeout: time.Second * 30,
-	}
-	req := fasthttp.AcquireRequest()
-	resp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseRequest(req)
-	defer fasthttp.ReleaseResponse(resp)
-
-	req.SetRequestURI(imageURL)
-	req.Header.SetMethod(http.MethodGet)
-
-	_, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, &client, req, resp)
-	defer wait()
-	if bifrostErr != nil {
-		return "", fmt.Errorf("failed to download image: %v", bifrostErr)
-	}
-
-	if resp.StatusCode() != fasthttp.StatusOK {
-		return "", fmt.Errorf("failed to download image: status=%d", resp.StatusCode())
-	}
-
-	body, err := providerUtils.CheckAndDecodeBody(resp)
+	_, encoded, err := providerUtils.FetchAndEncodeURL(ctx, imageURL)
 	if err != nil {
-		return "", fmt.Errorf("failed to read image data: %w", err)
+		return "", fmt.Errorf("failed to download image: %w", err)
 	}
-
-	// Copy the body to avoid use-after-free
-	imageCopy := append([]byte(nil), body...)
-
-	return encodeBytesToBase64String(imageCopy), nil
+	return encoded, nil
 }
 
 // tokenToBytes converts a token string to its UTF-8 byte representation as []int
@@ -3252,6 +3637,7 @@ func ConvertGeminiLogprobsResultToBifrost(result *LogprobsResult) *schemas.Bifro
 // application/pdf, which sent a lie upstream for non-PDF content; filedata_mime_test.go pins that
 // bug shut. Reading an extension the caller already wrote is not the same as inventing a type, so
 // an extensionless URI - notably the Files API form https://.../v1beta/files/abc - still yields "".
+// The one exception is a YouTube URL, which Gemini only reads as a video: it yields video/mp4.
 //
 // The table is explicit rather than mime.TypeByExtension because that consults the host's
 // /etc/mime.types and appends charset parameters, making the wire format depend on the machine
@@ -3289,19 +3675,54 @@ func mimeTypeFromURI(uri string) string {
 	}
 	// Strip query and fragment first: "report.pdf?sig=abc" must still resolve, and a "." inside a
 	// query value must not be mistaken for the extension.
-	if i := strings.IndexAny(uri, "?#"); i >= 0 {
-		uri = uri[:i]
+	name := uri
+	if i := strings.IndexAny(name, "?#"); i >= 0 {
+		name = name[:i]
 	}
 	// Only the LAST path segment can carry the extension. Without this, a versioned directory such
 	// as "/v1.2/files/abc" would look like an ".2/files/abc" extension.
-	if i := strings.LastIndex(uri, "/"); i >= 0 {
-		uri = uri[i+1:]
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
 	}
-	dot := strings.LastIndex(uri, ".")
-	if dot < 0 {
+	if dot := strings.LastIndex(name, "."); dot >= 0 {
+		if mimeType, ok := uriExtensionMIMETypes[strings.ToLower(name[dot:])]; ok {
+			return mimeType
+		}
+	}
+	if IsYouTubeHost(uriHost(uri)) {
+		return "video/mp4"
+	}
+	return ""
+}
+
+// uriHost returns an absolute URI's host without allocating: the authority after "://", minus any
+// userinfo and port. It returns "" when the URI has no scheme.
+func uriHost(uri string) string {
+	scheme, rest, ok := strings.Cut(uri, "://")
+	if !ok || scheme == "" || strings.ContainsAny(scheme, "/?#") {
 		return ""
 	}
-	return uriExtensionMIMETypes[strings.ToLower(uri[dot:])]
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	if i := strings.LastIndexByte(rest, '@'); i >= 0 {
+		rest = rest[i+1:]
+	}
+	if i := strings.LastIndexByte(rest, ':'); i >= 0 && !strings.HasSuffix(rest, "]") {
+		rest = rest[:i]
+	}
+	return rest
+}
+
+// youTubeHosts are the hosts whose video URLs Gemini and Vertex read themselves from a fileUri.
+var youTubeHosts = map[string]bool{"youtube.com": true, "www.youtube.com": true, "m.youtube.com": true, "youtu.be": true}
+
+// IsYouTubeHost reports whether host is a YouTube host, compared case-insensitively.
+func IsYouTubeHost(host string) bool {
+	if len(host) > len("www.youtube.com") { // the longest entry; skips lowercasing and hashing other hosts
+		return false
+	}
+	return youTubeHosts[strings.ToLower(host)]
 }
 
 // schemaNeedsGeminiNormalization reports whether a raw JSON Schema contains any

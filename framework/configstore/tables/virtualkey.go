@@ -186,6 +186,17 @@ func (pc *TableVirtualKeyProviderConfig) AfterFind(tx *gorm.DB) error {
 			key.BedrockMantleRoleSessionName = nil
 			key.BedrockMantleKeyConfig = nil
 
+			// Clear all SageMaker-related sensitive fields
+			key.SageMakerAccessKey = nil
+			key.SageMakerSecretKey = nil
+			key.SageMakerSessionToken = nil
+			key.SageMakerRegion = nil
+			key.SageMakerRoleARN = nil
+			key.SageMakerExternalID = nil
+			key.SageMakerRoleSessionName = nil
+			key.SageMakerEndpointsJSON = nil
+			key.SageMakerKeyConfig = nil
+
 			pc.Keys[i] = *key
 		}
 	}
@@ -252,6 +263,11 @@ type TableVirtualKey struct {
 	ProviderConfigs   []TableVirtualKeyProviderConfig `gorm:"foreignKey:VirtualKeyID;constraint:OnDelete:CASCADE" json:"provider_configs"` // Empty means no providers allowed (deny-by-default)
 	MCPConfigs        []TableVirtualKeyMCPConfig      `gorm:"foreignKey:VirtualKeyID;constraint:OnDelete:CASCADE" json:"mcp_configs"`
 	AgentGrants       []TableVirtualKeyAgentGrant     `gorm:"foreignKey:VirtualKeyID;constraint:OnDelete:CASCADE" json:"agent_grants"`
+	RelayConfigs      []TableVirtualKeyRelayGrant     `gorm:"foreignKey:VirtualKeyID;constraint:OnDelete:CASCADE" json:"relay_configs"`
+	// Deprecated: use RelayConfigs. Each relay named here is granted on every route, as before routes
+	// existed; it is read only when relay_configs is absent. Responses list the relays the key
+	// reaches on every route.
+	RelayGrants []TableVirtualKeyRelayGrant `gorm:"-" json:"relay_grants"`
 
 	// Foreign key relationships. TeamID, CustomerID and BusinessUnitID are mutually exclusive: a
 	// key belongs to at most one owner, which is what decides whose money it spends and whose
@@ -389,6 +405,9 @@ func (vk *TableVirtualKey) VaultStoreSelfManaged() {}
 // assignee" for a key that has one instead of refetching it.
 func (vk TableVirtualKey) MarshalJSON() ([]byte, error) {
 	type Alias TableVirtualKey
+	if vk.RelayConfigs != nil {
+		vk.RelayGrants = WholeRelayGrants(vk.RelayConfigs)
+	}
 	b, err := json.Marshal(&struct {
 		Alias
 		Value string `json:"value"`

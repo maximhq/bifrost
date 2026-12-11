@@ -116,7 +116,15 @@ export type MCPConnectionState =
 	// single-instance deployment.
 	| "degraded";
 
-export type MCPAuthType = "none" | "headers" | "oauth" | "per_user_oauth" | "per_user_headers" | "token_exchange";
+export type MCPAuthType =
+	| "none"
+	| "headers"
+	| "oauth"
+	| "per_user_oauth"
+	| "per_user_headers"
+	| "token_exchange"
+	| "client_credentials"
+	| "aws_sigv4";
 
 // Which step of Bifrost's own connection handling failed. Mirrors the Go
 // MCPConnectionFailureStage constants.
@@ -214,6 +222,39 @@ export type MCPResourceClientAuthMethod = "" | "client_secret_basic" | "client_s
 
 export type MCPResourceAuthMode = "secret" | "private_key";
 
+// OAuth client_credentials grant for auth_type === "client_credentials", with
+// credentials registered at the upstream's authorization server beforehand.
+// token_url, auth_method and signing_algorithm are filled in on save when empty.
+export interface MCPClientCredentialsConfig {
+	token_url?: string; // discovered on save when empty
+	client_id?: SecretVar; // Redacted on GET.
+	client_secret?: SecretVar; // or private_key, never both. Redacted on GET.
+	auth_method?: MCPResourceClientAuthMethod; // how the secret is sent; "" follows the server
+	private_key?: SecretVar; // PEM RSA or EC key signing the client assertion. Redacted on GET.
+	key_id?: string; // kid header of the client assertion
+	signing_algorithm?: string; // "" chooses from the key on save
+	assertion_audience?: string; // client assertion aud; defaults to token_url
+	scopes?: string[];
+	resource?: string; // resource indicator; omitted = the server URL
+	audience?: string; // audience parameter (Auth0); omitted = not sent
+	auth_mode?: MCPResourceAuthMode; // form only, never sent
+	scopes_text?: string; // form only: comma-separated scopes
+	omit_resource?: boolean; // form only: send resource "" so none is sent
+}
+
+// SigV4 signing for auth_type === "aws_sigv4": Bifrost signs every request with
+// its own AWS identity, optionally assuming role_arn first. Values held in an env
+// or vault reference are masked on GET; literals read back as set.
+export interface MCPAWSSigV4Config {
+	region: SecretVar; // signing region, required
+	service?: MCPAWSSigV4Service; // empty: bedrock-agentcore
+	role_arn?: SecretVar; // role to assume before signing
+	external_id?: SecretVar; // needs role_arn
+	session_name?: SecretVar; // needs role_arn; empty: bifrost-session
+}
+
+export type MCPAWSSigV4Service = "bedrock-agentcore" | "aws-mcp" | "lambda" | "execute-api";
+
 export interface OAuthConfig {
 	client_id: SecretVar;
 	client_secret?: SecretVar; // Optional for public clients using PKCE
@@ -223,6 +264,7 @@ export interface OAuthConfig {
 	scopes?: string[]; // Optional, can be discovered
 	server_url?: string; // MCP server URL for OAuth discovery (automatically set from connection_string)
 	resource?: string; // Optional OAuth resource indicator; omitted when empty
+	use_client_metadata_document?: boolean; // Register with Bifrost's Client ID Metadata Document; excludes client_id
 }
 
 /** OAuth fields allowed on MCP client update. Any field left unset keeps its stored value. */
@@ -236,11 +278,16 @@ export interface OAuthConfigUpdate {
 	resource?: string;
 }
 
+// Code mode on a client's own /mcp/<slug>; "inherit" follows is_code_mode_client.
+export type MCPServerTypeOnSlug = "inherit" | "enabled" | "disabled";
+
 export interface MCPClientConfig {
 	client_id: string; // Maps to ClientID in TableMCPClient
 	name: string;
+	description?: string; // One-line summary shown to models in the code mode catalogue (omitted = none)
 	endpoint_slug?: string; // URL-safe, immutable after creation; served at /mcp/<slug>
 	is_code_mode_client?: boolean;
+	server_type_on_slug?: MCPServerTypeOnSlug;
 	connection_type: MCPConnectionType;
 	connection_string?: SecretVar;
 	stdio_config?: MCPStdioConfig;
@@ -260,6 +307,8 @@ export interface MCPClientConfig {
 	oauth_resource?: string;
 	tools_to_execute?: string[];
 	tools_to_auto_execute?: string[];
+	prompts_to_expose?: string[] | null; // Prompts served through the gateway; null/absent = all, [] = none
+	resources_to_expose?: string[] | null; // Resource URIs and URI templates served; null/absent = all, [] = none
 	headers?: Record<string, SecretVar>;
 	// per_user_header_keys: admin-declared header *names* that each caller
 	// must supply when auth_type === "per_user_headers". Values live per-user
@@ -269,6 +318,8 @@ export interface MCPClientConfig {
 	// token_exchange-only: audience/scopes the exchanged tokens are scoped to.
 	// Required (with a non-empty audience) for token_exchange auth.
 	token_exchange?: MCPTokenExchangeConfig;
+	client_credentials?: MCPClientCredentialsConfig; // client_credentials only
+	aws_sigv4?: MCPAWSSigV4Config; // aws_sigv4 only
 	is_ping_available?: boolean;
 	// Only meaningful when connection_type === "http": whether this client
 	// maintains one persistent connection reused across every caller (true)
@@ -280,7 +331,12 @@ export interface MCPClientConfig {
 	// admin credential check, so every connection to it must resolve to a
 	// public address. Never cleared once set.
 	require_public_target?: boolean;
+	// Per-user auth types only (not openapi): each caller's tools are
+	// discovered with their own credential, and the server keeps no admin
+	// credential or tool list of its own.
+	per_user_discovery?: boolean;
 	tool_pricing?: Record<string, number>;
+	max_protocol_version?: string; // Per-client cap on the MCP protocol version ("" = use global, "auto" = newest)
 	// Per-client override (0 = use global). API returns NANOSECONDS
 	// (Go time.Duration), while updates send minutes — convert with
 	// toolSyncIntervalToMinutes before showing or resending this value.
@@ -330,9 +386,57 @@ export interface MCPClientCredential {
 	updated_at: string;
 }
 
+export interface MCPToolIcon {
+	src: string;
+	mimeType?: string;
+	sizes?: string[];
+	theme?: string;
+}
+
+// A tool as an MCP client lists it, with what its MCP server declares about it.
+export interface MCPClientTool extends ToolFunction {
+	title?: string;
+	icons?: MCPToolIcon[];
+	output_schema?: Record<string, unknown>;
+	annotations?: {
+		title?: string;
+		readOnlyHint?: boolean;
+		destructiveHint?: boolean;
+		idempotentHint?: boolean;
+		openWorldHint?: boolean;
+	};
+}
+
+// A prompt, resource or resource template an MCP server lists. Prompt names carry the client prefix.
+export interface MCPPrompt {
+	name: string;
+	title?: string;
+	description?: string;
+	arguments?: { name: string; description?: string; required?: boolean }[];
+}
+
+export interface MCPResource {
+	uri: string;
+	name: string;
+	title?: string;
+	description?: string;
+	mimeType?: string;
+}
+
+export interface MCPResourceTemplate {
+	uriTemplate: string;
+	name: string;
+	title?: string;
+	description?: string;
+	mimeType?: string;
+}
+
 export interface MCPClient {
 	config: MCPClientConfig;
-	tools: ToolFunction[];
+	tools: MCPClientTool[];
+	prompts?: MCPPrompt[];
+	resources?: MCPResource[];
+	resource_templates?: MCPResourceTemplate[];
 	state: MCPConnectionState;
 	vk_configs: MCPVKConfigResponse[];
 	// The failure behind a `state` other than healthy, as recorded by the
@@ -348,12 +452,18 @@ export interface MCPClient {
 	// types without one (none, headers) and for servers that have not
 	// completed their one-time authorization yet.
 	credential?: MCPClientCredential;
+	// Set for a server with per_user_discovery on, whose `tools` are the names
+	// seen in its callers' discoveries: how many of those discoveries include
+	// each. Absent until a caller holds one.
+	callers_by_tool?: Record<string, number>;
 }
 
 export interface CreateMCPClientRequest {
 	name: string;
+	description?: string; // One-line summary shown to models in code mode; at most 200 characters, no control characters
 	endpoint_slug?: string; // Optional on create (derived from name when blank); immutable after
 	is_code_mode_client?: boolean;
+	server_type_on_slug?: MCPServerTypeOnSlug;
 	connection_type: MCPConnectionType;
 	connection_string?: SecretVar;
 	stdio_config?: MCPStdioConfig;
@@ -372,6 +482,8 @@ export interface CreateMCPClientRequest {
 	// identity-provider token is the exchange subject); sessions without one
 	// (e.g. API-key auth) create the client in pending_verification.
 	token_exchange?: MCPTokenExchangeConfig;
+	client_credentials?: MCPClientCredentialsConfig; // client_credentials only
+	aws_sigv4?: MCPAWSSigV4Config; // aws_sigv4 only
 	// per_user_headers-only: a sample set of header values supplied by the
 	// admin so the server can verify upstream + discover tools in the same
 	// create call. Discarded after verification (never persisted). Mirrors
@@ -382,8 +494,11 @@ export interface CreateMCPClientRequest {
 	// Only meaningful when connection_type === "http". See MCPClientConfig's
 	// field doc for the full contract.
 	needs_session_stickiness?: boolean;
+	max_protocol_version?: string; // omitted or "" = follow the global setting, "auto" = newest supported
 	// Allowlist of x-bf-eh-* headers forwarded to this MCP server. ["*"] = allow all.
 	allowed_extra_headers?: string[];
+	// Per-user auth types only (not openapi). See MCPClientConfig's field doc.
+	per_user_discovery?: boolean;
 }
 
 export interface OAuthFlowResponse {
@@ -417,7 +532,9 @@ export interface MCPVKConfig {
 
 export interface UpdateMCPClientRequest {
 	name?: string;
+	description?: string; // Omitted = keep, "" = clear; at most 200 characters, no control characters
 	is_code_mode_client?: boolean;
+	server_type_on_slug?: MCPServerTypeOnSlug;
 	headers?: Record<string, SecretVar>;
 	// Set to a new list (including empty) to replace per-user-headers schema.
 	// Omitted = preserve existing. When this list changes against the stored
@@ -426,14 +543,21 @@ export interface UpdateMCPClientRequest {
 	per_user_header_keys?: string[];
 	tools_to_execute?: string[];
 	tools_to_auto_execute?: string[];
+	prompts_to_expose?: string[]; // ["*"] = all, [] = none; omitted = keep
+	resources_to_expose?: string[]; // ["*"] = all, [] = none; omitted = keep
 	is_ping_available?: boolean;
 	// Only meaningful when connection_type === "http". Toggling this on an
 	// existing client takes effect immediately: switching to true dials the
 	// persistent connection now, switching to false closes it. See
 	// MCPClientConfig's field doc for the full contract.
 	needs_session_stickiness?: boolean;
+	// Per-user auth types only (not openapi). Turning it on deletes the admin
+	// credential and tool list the server keeps; turning it off deletes every
+	// caller's discovery, and the server needs an admin credential again.
+	per_user_discovery?: boolean;
 	tool_pricing?: Record<string, number>;
 	tool_sync_interval?: number; // Per-client override in minutes (0 = use global)
+	max_protocol_version?: string; // "" = use global, "auto" = newest
 	tool_execution_timeout?: number; // Per-client tool execution timeout in seconds (0 = use global)
 	max_instructions_length?: number; // Per-client cap on forwarded instructions in bytes (0 = use global)
 	allowed_extra_headers?: string[]; // Allowlist of x-bf-eh-* headers forwarded to this MCP server. ["*"] = allow all.
@@ -442,6 +566,8 @@ export interface UpdateMCPClientRequest {
 	tls_config?: MCPTLSConfig; // TLS configuration for HTTP/SSE connections
 	oauth_config?: OAuthConfigUpdate; // Only supported for existing oauth/per_user_oauth clients (credential rotation)
 	token_exchange?: MCPTokenExchangeConfig; // Only supported for existing token_exchange clients; omitted = preserve
+	client_credentials?: MCPClientCredentialsConfig; // Only for existing client_credentials clients; replaced whole, omitted = preserve
+	aws_sigv4?: MCPAWSSigV4Config; // Only for existing aws_sigv4 clients; replaced whole, omitted = preserve
 	// openapi clients only: replaces the document and/or credentials (merged
 	// onto the stored block; a redacted credential keeps the stored secret) and
 	// rebuilds the server. Omitted = preserve.
@@ -457,7 +583,7 @@ export interface GetMCPClientsParams {
 	server?: string;
 	// Comma-separated exact-match filters (OR semantics), mirroring the library page.
 	connection_type?: string; // http,sse,stdio
-	auth_type?: string; // none,headers,oauth,per_user_oauth,per_user_headers,token_exchange
+	auth_type?: string; // none,headers,oauth,per_user_oauth,per_user_headers,token_exchange,client_credentials,aws_sigv4
 	state?: string; // connected,disconnected — resolved against live engine state
 	virtual_keys?: string; // comma-separated VK IDs the client is assigned to
 	// Boolean facets — omit for "no filter".

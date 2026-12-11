@@ -2,19 +2,20 @@ import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { useGetBrandingQuery, type BrandingState } from "@/lib/store/apis/brandingApi";
 import { getApiBaseUrl } from "@/lib/utils/port";
 import { useEffect } from "react";
+import { withBasePath } from "@/lib/utils/basePath";
 
 /** Bundled Bifrost assets. These are the OSS values and the fallback for every
  * slot an enterprise deployment has not overridden. */
-const DEFAULT_LOGO_LIGHT = "/bifrost-logo.webp";
-const DEFAULT_LOGO_DARK = "/bifrost-logo-dark.webp";
-const DEFAULT_ICON_LIGHT = "/bifrost-icon.webp";
-const DEFAULT_ICON_DARK = "/bifrost-icon-dark.webp";
+const DEFAULT_LOGO_LIGHT = withBasePath("/bifrost-logo.webp");
+const DEFAULT_LOGO_DARK = withBasePath("/bifrost-logo-dark.webp");
+const DEFAULT_ICON_LIGHT = withBasePath("/bifrost-icon.webp");
+const DEFAULT_ICON_DARK = withBasePath("/bifrost-icon-dark.webp");
 
 /**
  * Resolves a branding asset URL returned by the API against the current API
- * base. The server returns paths rooted at /api; in development the app is
- * served from a different origin than the API, so those need the resolved base
- * prepended or the browser would request them from the Vite dev server.
+ * base. The server returns paths rooted at /api; behind a server.base_path the
+ * browser must request them under that prefix, so the resolved base replaces the
+ * leading /api. In development the Vite dev server proxies /api to the gateway.
  */
 export function resolveBrandingAssetUrl(url: string | undefined): string {
 	if (!url) return "";

@@ -1,5 +1,5 @@
 # --- UI Build Stage: Build the React + Vite frontend ---
-FROM node:25-alpine3.23@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4 AS ui-builder
+FROM node:26-alpine3.23@sha256:b8c56f4bf34a261b6f580d6b0bc56cee3bd0271208a8457935d47d5778b411cc AS ui-builder
 WORKDIR /app
 
 # Apply latest alpine security patches before installing packages
@@ -17,7 +17,7 @@ RUN npm run build-enterprise
 # Skip the copy-build step since we'll copy the files in the Go build stage
 
 # --- Go Build Stage: Compile the Go binary ---
-FROM golang:1.27.3-alpine3.24@sha256:f2c872bcee949b7be9c490efd02b48a8a2fbf947cdf533f1c58525ec9d8170fd AS builder
+FROM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 WORKDIR /app
 
 # Install dependencies including gcc for CGO and sqlite (with latest security patches)
@@ -120,8 +120,9 @@ EXPOSE $APP_PORT
 # curl-minimal is pre-installed in ubi9-minimal and is a drop-in for curl.
 # start-period is raised to 15s to allow the Go service time to run migrations
 # before the first liveness probe fires.
+# The entrypoint records the port it listens on (after PORT and --port) in /tmp/bifrost.port; probe that, falling back to PORT then APP_PORT.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-  CMD curl-minimal -f -s http://127.0.0.1:${APP_PORT}/health || exit 1
+  CMD curl-minimal -f -s "http://127.0.0.1:$(cat "${BIFROST_PORT_FILE:-/tmp/bifrost.port}" 2>/dev/null || echo "${PORT:-${APP_PORT}}")/health" || exit 1
 
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
 CMD ["/app/main"]

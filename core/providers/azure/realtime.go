@@ -59,6 +59,10 @@ func (provider *AzureProvider) RealtimeWebSocketURL(ctx *schemas.BifrostContext,
 		if intent != "" {
 			return "", newAzureRealtimeError(fasthttp.StatusBadRequest, "invalid_request_error", "azure voice live does not take a realtime intent", nil)
 		}
+		// Voice Live turns are priced at the model's _voice_live rates.
+		if ctx != nil {
+			ctx.SetValue(schemas.BifrostContextKeyRealtimePricingSurface, schemas.PricingSurfaceVoiceLive)
+		}
 		return fmt.Sprintf("%s/voice-live/realtime?api-version=%s&model=%s", endpoint, url.QueryEscape(resolveAPIVersion(ctx, azureVoiceLiveAPIVersion)), url.QueryEscape(model)), nil
 	}
 
@@ -320,7 +324,7 @@ func (provider *AzureProvider) realtimeWebRTCUpstreamError(ctx *schemas.BifrostC
 	// the deprecated Provider in sync per its backward-compatibility contract.
 	bifrostErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()
 	bifrostErr.ExtraFields.Provider = provider.GetProviderKey()
-	if !providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
+	if !providerUtils.ShouldCaptureRawResponseOnError(ctx, provider.sendBackRawResponse) {
 		bifrostErr.ExtraFields.RawResponse = nil
 	}
 	providerUtils.ApplyRetryAfter(bifrostErr, &resp.Header)
@@ -392,7 +396,7 @@ func (provider *AzureProvider) parseRealtimeClientSecretError(ctx *schemas.Bifro
 			Provider:    provider.GetProviderKey(),
 		},
 	}
-	if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
+	if providerUtils.ShouldCaptureRawResponseOnError(ctx, provider.sendBackRawResponse) {
 		bifrostErr.ExtraFields.RawResponse = map[string]any{
 			"status": resp.StatusCode(),
 			"body":   string(body),

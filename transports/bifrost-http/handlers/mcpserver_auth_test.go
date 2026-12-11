@@ -8,9 +8,13 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -21,8 +25,24 @@ import (
 // resolves nothing; tests of the admission step install a fakeAdmitter.
 func newTestMCPHandler(cfg *lib.Config) *MCPServerHandler {
 	h := &MCPServerHandler{config: cfg}
-	h.mcpServer.Store(server.NewMCPServer("test", "v0", server.WithToolCapabilities(true)))
+	h.mcpServer = server.NewMCPServer("test", "v0", server.WithToolCapabilities(true))
+	h.transport = newMCPTransport(h.mcpServer)
 	return h
+}
+
+// liveKeys is a live store holding keys and the client settings record of cfg, as one loaded from
+// the config store would hold them.
+func liveKeys(t *testing.T, cfg *lib.Config, keys ...*configtables.TableVirtualKey) *livestore.Store {
+	t.Helper()
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	records := []livestore.Record{livestore.Rec(live.Singletons.ClientSettings.Collection, cfg.ClientSettings())}
+	for _, k := range keys {
+		records = append(records, livestore.Rec(live.Collections.VirtualKeys, registry.VirtualKeyFromTable(k, nil, nil)))
+	}
+	require.NoError(t, live.LoadRecords(context.Background(), records))
+	return live
 }
 
 // fakeAdmitter stands in for governance: it hands back a fixed access or a fixed refusal, and
@@ -62,7 +82,7 @@ func stringFromCtx(ctx *schemas.BifrostContext, key schemas.BifrostContextKey) s
 func restrictedAccess(client string, tools ...string) schemas.Access {
 	permit := grant.NewPermit(grant.PermitVirtualKey, "vk-1", "Caller Key", true, false, nil,
 		[]schemas.MCPPermit{{Client: client + "-id", ClientName: client, Tools: tools}})
-	return grant.NewAccess([]schemas.Permit{permit}, nil, "", nil)
+	return grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
 }
 
 // TestGetVKFromRequest verifies the VK value is extracted from each supported
@@ -95,6 +115,11 @@ func TestGetVKFromRequest(t *testing.T) {
 		{
 			name:   "x-goog-api-key header",
 			setup:  func(ctx *fasthttp.RequestCtx) { ctx.Request.Header.Set("x-goog-api-key", vk) },
+			wantVK: vk,
+		},
+		{
+			name:   "xi-api-key header",
+			setup:  func(ctx *fasthttp.RequestCtx) { ctx.Request.Header.Set("xi-api-key", vk) },
 			wantVK: vk,
 		},
 		{
@@ -158,8 +183,9 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("oauth mode: vk JWT stamps the key's value for governance to resolve", func(t *testing.T) {
 		activeVK := &configtables.TableVirtualKey{ID: "vk-row-1", Value: *schemas.NewSecretVar("sk-bf-active"), IsActive: new(true)}
-		store := &mockOAuth2Store{signingKey: key, vksByID: map[string]*configtables.TableVirtualKey{"vk-row-1": activeVK}}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, false))
+		cfg := newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeOAuth, false)
+		cfg.LiveStore = liveKeys(t, cfg, activeVK)
+		h := newTestMCPHandler(cfg)
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+vkToken("vk-row-1"))
@@ -173,8 +199,9 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 	// same key is refused the same way on every path. Authentication only stamps it.
 	t.Run("vk JWT with an inactive key is stamped rather than refused here", func(t *testing.T) {
 		inactiveVK := &configtables.TableVirtualKey{ID: "vk-row-1", Value: *schemas.NewSecretVar("sk-bf-x"), IsActive: new(false)}
-		store := &mockOAuth2Store{signingKey: key, vksByID: map[string]*configtables.TableVirtualKey{"vk-row-1": inactiveVK}}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false))
+		cfg := newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeBoth, false)
+		cfg.LiveStore = liveKeys(t, cfg, inactiveVK)
+		h := newTestMCPHandler(cfg)
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+vkToken("vk-row-1"))
@@ -184,8 +211,9 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 	})
 
 	t.Run("vk JWT for an unknown key is rejected", func(t *testing.T) {
-		store := &mockOAuth2Store{signingKey: key, vksByID: map[string]*configtables.TableVirtualKey{}}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false))
+		cfg := newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeBoth, false)
+		cfg.LiveStore = liveKeys(t, cfg)
+		h := newTestMCPHandler(cfg)
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+vkToken("missing-vk"))
@@ -197,8 +225,8 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 	t.Run("vk JWT is rejected once virtual-key identity is disabled and user mode is offered", func(t *testing.T) {
 		activeVK := &configtables.TableVirtualKey{ID: "vk-row-1", Value: *schemas.NewSecretVar("sk-bf-active"), IsActive: new(true)}
 		store := &mockOAuth2Store{signingKey: key, vksByID: map[string]*configtables.TableVirtualKey{"vk-row-1": activeVK}}
-		cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false)
-		cfg.ClientConfig.OAuth2ServerConfig.DisableVKIdentity = true
+		cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false)
+		libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.DisableVKIdentity = true })
 		h := newTestMCPHandler(cfg)
 		h.identityResolver = &fakeResolver{userModeAvailable: true}
 
@@ -213,7 +241,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("user JWT without a session stamps the user", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+userToken("user-1"))
@@ -225,7 +253,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("user JWT is rejected when the user is no longer active", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false))
 		h.identityResolver = &fakeResolver{userInactive: true}
 
 		ctx, bifrostCtx := newRequestCtx()
@@ -237,7 +265,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("user JWT with a matching session is accepted", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+userToken("user-1"))
@@ -248,7 +276,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("user JWT with a mismatched session is rejected", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+userToken("user-1"))
@@ -266,7 +294,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("both mode: a bearer an upstream auth layer authenticated is accepted as the stamped user", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, true))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, true))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+idpToken)
@@ -279,7 +307,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("both mode: a bearer no upstream auth layer authenticated is refused on its key id", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, true))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, true))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+idpToken)
@@ -291,7 +319,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("oauth strict mode verifies the bearer even when an identity is stamped upstream", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, true))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeOAuth, true))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+idpToken)
@@ -304,7 +332,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("session JWT is rejected when auth is enforced", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, true))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, true))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+sessionToken("session-abc"))
@@ -315,7 +343,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("session JWT stamps the session when auth is not enforced", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+sessionToken("session-abc"))
@@ -326,7 +354,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("both mode: session token with a header VK is rejected", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+sessionToken("session-abc"))
@@ -339,7 +367,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("both mode: vk token with a header VK is rejected", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set("Authorization", "Bearer "+vkToken("vk-row-1"))
@@ -361,7 +389,7 @@ func TestAuthenticate_HeaderAndAnonPath(t *testing.T) {
 	// stamped, and refuses one that does not exist, is inactive or has expired.
 	t.Run("headers mode: a header VK is accepted without being looked up", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, true))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, true))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set(string(schemas.BifrostContextKeyVirtualKey), "sk-bf-anything")
@@ -371,7 +399,7 @@ func TestAuthenticate_HeaderAndAnonPath(t *testing.T) {
 
 	t.Run("anonymous access is accepted when auth is not enforced", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false))
 
 		ctx, bifrostCtx := newRequestCtx()
 		require.NoError(t, h.authenticate(ctx, bifrostCtx))
@@ -379,7 +407,7 @@ func TestAuthenticate_HeaderAndAnonPath(t *testing.T) {
 
 	t.Run("no credentials rejected when auth is enforced", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, true))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, true))
 
 		ctx, bifrostCtx := newRequestCtx()
 		require.Error(t, h.authenticate(ctx, bifrostCtx))
@@ -388,7 +416,7 @@ func TestAuthenticate_HeaderAndAnonPath(t *testing.T) {
 	for _, mode := range []configtables.MCPServerAuthMode{configtables.MCPServerAuthModeHeaders, configtables.MCPServerAuthModeBoth} {
 		t.Run(string(mode)+" mode: an identity stamped upstream satisfies enforced auth", func(t *testing.T) {
 			store := &mockOAuth2Store{signingKey: key}
-			h := newTestMCPHandler(newTestOAuth2Config(store, mode, true))
+			h := newTestMCPHandler(newTestOAuth2Config(t, store, mode, true))
 
 			ctx, bifrostCtx := newRequestCtx()
 			bifrostCtx.SetValue(schemas.BifrostContextKeyUserID, "user-1")
@@ -400,7 +428,7 @@ func TestAuthenticate_HeaderAndAnonPath(t *testing.T) {
 
 	t.Run("oauth strict mode ignores an identity stamped upstream", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, true))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeOAuth, true))
 
 		ctx, bifrostCtx := newRequestCtx()
 		bifrostCtx.SetValue(schemas.BifrostContextKeyUserID, "user-1")
@@ -412,7 +440,7 @@ func TestAuthenticate_HeaderAndAnonPath(t *testing.T) {
 
 	t.Run("oauth strict mode rejects a header VK with WWW-Authenticate", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, false))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeOAuth, false))
 
 		ctx, bifrostCtx := newRequestCtx()
 		ctx.Request.Header.Set(string(schemas.BifrostContextKeyVirtualKey), "sk-bf-active")
@@ -423,7 +451,7 @@ func TestAuthenticate_HeaderAndAnonPath(t *testing.T) {
 
 	t.Run("oauth strict mode with no credentials sets WWW-Authenticate", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, false))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeOAuth, false))
 
 		ctx, bifrostCtx := newRequestCtx()
 		require.Error(t, h.authenticate(ctx, bifrostCtx))
@@ -432,7 +460,7 @@ func TestAuthenticate_HeaderAndAnonPath(t *testing.T) {
 
 	t.Run("headers mode: a JWT bearer is not treated as a credential", func(t *testing.T) {
 		store := &mockOAuth2Store{signingKey: key}
-		h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, true))
+		h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, true))
 
 		// A JWT-looking bearer in headers mode: discovery is off, so the JWT path
 		// is skipped and the token is not a VK; with auth enforced this rejects.
@@ -449,7 +477,7 @@ func TestAdmit(t *testing.T) {
 	SetLogger(&mockLogger{})
 	key, _ := newTestSigningKey(t)
 	newHandler := func(mode configtables.MCPServerAuthMode, admitter MCPGatewayAdmitter) *MCPServerHandler {
-		h := newTestMCPHandler(newTestOAuth2Config(&mockOAuth2Store{signingKey: key}, mode, false))
+		h := newTestMCPHandler(newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, mode, false))
 		h.admitter = admitter
 		return h
 	}
@@ -555,13 +583,66 @@ func TestAdmit(t *testing.T) {
 
 	t.Run("a request that fails authentication is refused before governance is asked", func(t *testing.T) {
 		admitter := &fakeAdmitter{access: restrictedAccess("sentry", "find_projects")}
-		h := newTestMCPHandler(newTestOAuth2Config(&mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeHeaders, true))
+		h := newTestMCPHandler(newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeHeaders, true))
 		h.admitter = admitter
 		ctx, bifrostCtx := newRequestCtx()
 		refusal := h.admit(ctx, bifrostCtx)
 		require.NotNil(t, refusal)
 		assert.Equal(t, fasthttp.StatusUnauthorized, refusal.status)
 		assert.Nil(t, admitter.seen)
+	})
+}
+
+// TestMCPRefusals checks what a refused /mcp request is answered with: every 401 in a mode that
+// accepts Bifrost-issued tokens points at the authorization server, and a governance refusal keeps
+// the error type that execute and chat return for it.
+func TestMCPRefusals(t *testing.T) {
+	SetLogger(&mockLogger{})
+	key, priv := newTestSigningKey(t)
+	goneVKToken := mintTestToken(t, priv, key.KID, func(c jwt.MapClaims) {
+		c["bf_mode"] = string(schemas.MCPAuthModeVK)
+		c["sub"] = "deleted-vk"
+	})
+
+	t.Run("a token whose virtual key is gone gets a 401 with WWW-Authenticate", func(t *testing.T) {
+		for _, mode := range []configtables.MCPServerAuthMode{configtables.MCPServerAuthModeBoth, configtables.MCPServerAuthModeOAuth} {
+			store := &mockOAuth2Store{signingKey: key, vksByID: map[string]*configtables.TableVirtualKey{}}
+			cfg := newTestOAuth2Config(t, store, mode, false)
+			cfg.LiveStore = liveKeys(t, cfg)
+			h := newTestMCPHandler(cfg)
+			ctx, bifrostCtx := newRequestCtx()
+			ctx.Request.Header.Set("Authorization", "Bearer "+goneVKToken)
+
+			refusal := h.admit(ctx, bifrostCtx)
+			require.NotNil(t, refusal, mode)
+			assert.Equal(t, fasthttp.StatusUnauthorized, refusal.status, mode)
+			assert.NotEmpty(t, ctx.Response.Header.Peek("WWW-Authenticate"), mode)
+		}
+	})
+
+	t.Run("a governance refusal keeps its error type on the wire", func(t *testing.T) {
+		h := newTestMCPHandler(newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeHeaders, false))
+		h.admitter = &fakeAdmitter{refusal: &schemas.BifrostError{
+			Type:       new("access_blocked"),
+			StatusCode: new(fasthttp.StatusForbidden),
+			Error:      &schemas.ErrorField{Message: "virtual key is inactive"},
+		}}
+		ctx, _ := newRequestCtx()
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetBodyString(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+
+		h.handleMCPServer(ctx)
+		require.Equal(t, fasthttp.StatusForbidden, ctx.Response.StatusCode())
+		var body struct {
+			Type  *string `json:"type"`
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(ctx.Response.Body(), &body), string(ctx.Response.Body()))
+		require.NotNil(t, body.Type, string(ctx.Response.Body()))
+		assert.Equal(t, "access_blocked", *body.Type)
+		assert.Equal(t, "virtual key is inactive", body.Error.Message)
 	})
 }
 
@@ -577,7 +658,7 @@ func TestAuthenticate_TokenValidator(t *testing.T) {
 		c["bf_test"] = "client-1"
 	})
 	store := &mockOAuth2Store{signingKey: key}
-	h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, false))
+	h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeOAuth, false))
 	var seen MCPTokenClaims
 	refuse := false
 	h.SetTokenValidator(func(_ context.Context, claims MCPTokenClaims) error {
@@ -607,7 +688,7 @@ func TestVerifyBifrostToken(t *testing.T) {
 	SetLogger(&mockLogger{})
 	key, priv := newTestSigningKey(t)
 	store := &mockOAuth2Store{signingKey: key}
-	h := newTestMCPHandler(newTestOAuth2Config(store, configtables.MCPServerAuthModeOAuth, false))
+	h := newTestMCPHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeOAuth, false))
 	gateway := h.GatewayAudience(bgCtx())
 	both := mintTestToken(t, priv, key.KID, func(c jwt.MapClaims) { c["aud"] = jwt.ClaimStrings{testMCPResource, gateway} })
 	mcpOnly := mintTestToken(t, priv, key.KID, nil)
@@ -631,8 +712,8 @@ func TestVerifyBifrostToken(t *testing.T) {
 	// With MCP OAuth off and the issuer cleared, a request whose Host rebuilds
 	// the old issuer must not make an already-issued token verify again.
 	cfg := h.config
-	cfg.ClientConfig.MCPServerAuthMode = configtables.MCPServerAuthModeHeaders
-	cfg.ClientConfig.OAuth2ServerConfig.IssuerURL = nil
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.MCPServerAuthMode = configtables.MCPServerAuthModeHeaders })
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.IssuerURL = nil })
 	spoofed := &fasthttp.RequestCtx{}
 	spoofed.Request.Header.SetHost("bifrost.test")
 	spoofed.Request.Header.Set("X-Forwarded-Proto", "https")

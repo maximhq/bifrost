@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -98,6 +99,9 @@ func (s *BifrostHTTPServer) WireBatchAccountingSweeper() {
 	if s == nil || s.Client == nil || s.Config == nil {
 		return
 	}
+	// Relay jobs settle on their own sweeper, restarted before the logging check so a governance
+	// reload reaches it. Only the logging plugin records relay jobs, so with logging off it has none.
+	s.startEndpointJobSweeper(s.endpointUsageReporter())
 	loggerPlugin, err := lib.FindPluginAs[*logging.LoggerPlugin](s.Config, logging.PluginName)
 	if err != nil || loggerPlugin == nil {
 		logger.Warn("batch accounting sweeper not wired: logging plugin not found (err=%v)", err)
@@ -117,10 +121,16 @@ func (s *BifrostHTTPServer) WireBatchAccountingSweeper() {
 	// Re-wire the settlement tracer on reload. No-op at first bootstrap (tracer not
 	// built yet); Bootstrap calls it again once the tracer exists.
 	s.setSettlementTracer()
-	loggerPlugin.StartBatchAccountingSweeper(&bifrostBatchResultFetcher{client: s.Client}, time.Minute, s.Config.KVStore)
+	loggerPlugin.StartBatchAccountingSweeper(&bifrostBatchResultFetcher{client: s.Client}, time.Minute, s.Config.SharedTables.BatchPollLeases)
 	// Video jobs finish in minutes, not hours, so their sweeper runs on a much
 	// tighter tick than the batch one.
-	loggerPlugin.StartVideoAccountingSweeper(&bifrostVideoRetriever{client: s.Client}, 30*time.Second, s.Config.KVStore)
+	loggerPlugin.StartVideoAccountingSweeper(&bifrostVideoRetriever{client: s.Client}, 30*time.Second, s.Config.SharedTables.VideoPollLeases)
+	// Stored interactions (Gemini Deep Research runs) settle once, from their final read; this
+	// sweeper reads the runs no client read to the end.
+	loggerPlugin.StartInteractionAccountingSweeper(&bifrostInteractionPoller{client: s.Client}, time.Minute, s.Config.SharedTables.InteractionPollLeases)
+	// Background Responses API responses settle once, from the first retrieve that finds them
+	// finished; this sweeper reads the ones no client polled to the end.
+	loggerPlugin.StartResponseAccountingSweeper(&bifrostResponsePoller{client: s.Client}, time.Minute, s.Config.SharedTables.ResponsePollLeases)
 }
 
 // setSettlementTracer gives the logging plugin the tracer for emitSettlementSpan.
@@ -162,4 +172,82 @@ func (f *bifrostVideoRetriever) RetrieveVideo(ctx context.Context, job *cstables
 		return nil, jobaccounting.NewProviderCallError(bifrostErr)
 	}
 	return resp, nil
+}
+
+type bifrostInteractionPoller struct {
+	client *bifrost.Bifrost
+}
+
+// PollInteraction reads a stored interaction through passthrough, pinned to the key that created
+// it: an interaction is stored under the project of the key that created it, so another key would
+// be told it does not exist. A passthrough answers a provider error as a response, not an error,
+// so a non-2xx status is turned into a ProviderCallError here for the settler to classify.
+func (f *bifrostInteractionPoller) PollInteraction(ctx context.Context, job *cstables.TableProviderJob) (*schemas.BifrostPassthroughResponse, error) {
+	if f == nil || f.client == nil {
+		return nil, fmt.Errorf("bifrost client is nil")
+	}
+	if job == nil || job.Endpoint == "" {
+		return nil, fmt.Errorf("interaction job has no poll path")
+	}
+	params := jobaccounting.InteractionParamsFromJob(job)
+	resp, bifrostErr := f.client.Passthrough(internalJobContext(ctx, job.SelectedKeyID), schemas.ModelProvider(job.Provider), &schemas.BifrostPassthroughRequest{
+		Model:      job.Model,
+		Method:     http.MethodGet,
+		Path:       job.Endpoint,
+		APIVersion: params.APIVersion,
+	})
+	if bifrostErr != nil {
+		return nil, jobaccounting.NewProviderCallError(bifrostErr)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, &jobaccounting.ProviderCallError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("interaction poll returned status %d: %s", resp.StatusCode, truncateForError(resp.Body)),
+		}
+	}
+	return resp, nil
+}
+
+type bifrostResponsePoller struct {
+	client *bifrost.Bifrost
+}
+
+// unsupportedOperationCode is the error code core answers with when a provider has no
+// implementation for a request type.
+const unsupportedOperationCode = "unsupported_operation"
+
+// RetrieveResponse reads a background response through the Responses retrieve call, pinned to the
+// key that created it: a stored response belongs to the account of the key that created it, so
+// another key would be told it does not exist.
+//
+// A provider that has no retrieve for stored responses answers before any upstream call, with no
+// status. That answer never changes, so it is reported as a refused request for the settler to
+// park, instead of a failure worth retrying until the attempts run out.
+func (f *bifrostResponsePoller) RetrieveResponse(ctx context.Context, job *cstables.TableProviderJob) (*schemas.BifrostResponsesResponse, error) {
+	if f == nil || f.client == nil {
+		return nil, fmt.Errorf("bifrost client is nil")
+	}
+	if job == nil || job.JobID == "" {
+		return nil, fmt.Errorf("response job has no response id")
+	}
+	resp, bifrostErr := f.client.ResponsesRetrieveRequest(internalJobContext(ctx, job.SelectedKeyID), &schemas.BifrostResponsesRetrieveRequest{
+		Provider:   schemas.ModelProvider(job.Provider),
+		ResponseID: job.JobID,
+	})
+	if bifrostErr != nil {
+		if bifrostErr.StatusCode == nil && bifrostErr.Error != nil && bifrostErr.Error.Code != nil && *bifrostErr.Error.Code == unsupportedOperationCode {
+			return nil, &jobaccounting.ProviderCallError{StatusCode: http.StatusMethodNotAllowed, Message: bifrostErr.GetErrorString()}
+		}
+		return nil, jobaccounting.NewProviderCallError(bifrostErr)
+	}
+	return resp, nil
+}
+
+// truncateForError keeps a provider error body short enough for a job row's last_error.
+func truncateForError(body []byte) string {
+	const limit = 512
+	if len(body) > limit {
+		return string(body[:limit])
+	}
+	return string(body)
 }

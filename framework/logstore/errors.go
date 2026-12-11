@@ -17,10 +17,15 @@ var (
 	// ErrInvalidWebhookReference marks a submit whose webhook endpoint
 	// reference is unusable — a caller mistake, not a server failure.
 	ErrInvalidWebhookReference = fmt.Errorf("invalid webhook endpoint reference")
+	// ErrAsyncJobNotAdmitted marks a submit the executor's admission check
+	// refused. Nothing was written for it; the wrapped error says why.
+	ErrAsyncJobNotAdmitted = fmt.Errorf("async job not admitted")
 	// ErrPartialLogDelete marks a log delete whose log rows are gone but whose
 	// Warp topic rows could not be removed after them. Only ClickHouse returns
 	// it: it has no transaction to roll the log delete back with.
 	ErrPartialLogDelete = fmt.Errorf("logs deleted but their warp topic rows were not")
+	// ErrRetentionBusy marks a retention batch skipped because another replica holds that table's retention lock.
+	ErrRetentionBusy = fmt.Errorf("another replica is draining this table")
 )
 
 // postgresSQLStateError is the subset of *pgconn.PgError (and any other
