@@ -4135,6 +4135,148 @@ func TestSettledRowsAreCollectableWhileTheBatchGoesOn(t *testing.T) {
 	}
 }
 
+// splitPanicStore times out a batch of more than one row, writes one-row
+// calls, and panics on the call for panicID.
+type splitPanicStore struct {
+	logstore.LogStore
+	panicID string
+}
+
+// BatchCreateIfNotExists times out on more than one row and panics on panicID.
+func (s *splitPanicStore) BatchCreateIfNotExists(ctx context.Context, entries []*logstore.Log) error {
+	if len(entries) > 1 {
+		return fmt.Errorf("insert: %w", sqlStateErr("57014"))
+	}
+	if entries[0].ID == s.panicID {
+		panic("store failed")
+	}
+	return s.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// TestRowsConfirmedBeforeAPanicAreNotLost: when a split batch writes its first
+// half and a later store call panics, the confirmed row keeps its callback and
+// is not counted as dropped; only the row the panic interrupted is.
+func TestRowsConfirmedBeforeAPanicAreNotLost(t *testing.T) {
+	store := &splitPanicStore{LogStore: newTestStore(t), panicID: "split-second"}
+	p := limitedPlugin(t, store, 256<<20, 4)
+	var announced atomic.Int32
+	callback := func(*logstore.Log) { announced.Add(1) }
+	p.enqueueLogEntry(makeTestLog("split-first"), callback)
+	p.enqueueLogEntry(makeTestLog("split-second"), callback)
+	p.safeProcessBatch(context.Background(), []*writeQueueEntry{<-p.writeQueue, <-p.writeQueue})
+	waitFor(t, "the confirmed row's callback", func() bool { return announced.Load() == 1 })
+	if got := p.droppedRequests.Load(); got != 1 {
+		t.Fatalf("dropped %d, want only the row the panic interrupted", got)
+	}
+	waitFor(t, "every charge released", func() bool { return p.chargedBytes.Load() == 0 })
+}
+
+// interruptingRelayStore applies relay updates and cancels the batch on the
+// update for cancelID.
+type interruptingRelayStore struct {
+	logstore.LogStore
+	cancel   context.CancelFunc
+	cancelID string
+	mu       sync.Mutex
+	applied  []string
+}
+
+// UpdateRelayLog records the update, or cancels the batch on cancelID.
+func (s *interruptingRelayStore) UpdateRelayLog(ctx context.Context, id string, updates map[string]any) error {
+	if id == s.cancelID && s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+		return ctx.Err()
+	}
+	s.mu.Lock()
+	s.applied = append(s.applied, id)
+	s.mu.Unlock()
+	return nil
+}
+
+// TestConfirmedRelayUpdatesAreNotHandedBack: when the batch is cancelled in
+// the middle of its relay updates, only the updates not confirmed go to the
+// drain, so none is applied twice or counted as dropped.
+func TestConfirmedRelayUpdatesAreNotHandedBack(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &interruptingRelayStore{LogStore: newTestStore(t), cancel: cancel, cancelID: "relay-b"}
+	p := limitedPlugin(t, store, 256<<20, 4)
+	a := &writeQueueEntry{endpointLogUpdate: &relayLogUpdate{id: "relay-a", updates: map[string]any{"status": "success"}}}
+	b := &writeQueueEntry{endpointLogUpdate: &relayLogUpdate{id: "relay-b", updates: map[string]any{"status": "success"}}}
+	left := p.processBatch(ctx, []*writeQueueEntry{a, b})
+	if len(left) != 1 || left[0] != b {
+		t.Fatalf("handed back %d entries, want only the unconfirmed update", len(left))
+	}
+	p.processBatch(context.Background(), left)
+	if got := strings.Join(store.applied, ","); got != "relay-a,relay-b" {
+		t.Fatalf("applied %s, want each update once", got)
+	}
+	if got := p.droppedRequests.Load(); got != 0 {
+		t.Fatalf("dropped %d, want 0", got)
+	}
+}
+
+// agentInterruptStore rejects agent batches of more than one row, writes
+// single rows, cancels the batch the first time it writes cancelID, and
+// records reconciliations.
+type agentInterruptStore struct {
+	logstore.LogStore
+	cancel      context.CancelFunc
+	cancelID    string
+	interrupted bool
+	reconciled  []string
+}
+
+// BatchCreateAgentLogsIfNotExists rejects batches and writes single rows; the
+// first write of cancelID cancels the batch instead, and later ones write it.
+func (s *agentInterruptStore) BatchCreateAgentLogsIfNotExists(ctx context.Context, logs []*logstore.AgentLog) ([]string, error) {
+	if len(logs) > 1 {
+		return nil, errors.New("row rejected")
+	}
+	if logs[0].ID == s.cancelID && !s.interrupted {
+		s.interrupted = true
+		s.cancel()
+		return nil, ctx.Err()
+	}
+	return s.LogStore.BatchCreateAgentLogsIfNotExists(ctx, logs)
+}
+
+// ReconcileAgentCorrelation fails under a context that already ended or has
+// no deadline, as a bounded reconciliation must have one; otherwise it
+// reconciles through the underlying store and records the rows.
+func (s *agentInterruptStore) ReconcileAgentCorrelation(ctx context.Context, logs []*logstore.AgentLog) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		return errors.New("reconciliation without a deadline")
+	}
+	if err := s.LogStore.ReconcileAgentCorrelation(ctx, logs); err != nil {
+		return err
+	}
+	for _, l := range logs {
+		s.reconciled = append(s.reconciled, l.ID)
+	}
+	return nil
+}
+
+// TestConfirmedAgentRowsAreReconciledWhenOthersAreHandedBack: agent rows
+// written in a batch whose other agent rows go to the drain are reconciled.
+func TestConfirmedAgentRowsAreReconciledWhenOthersAreHandedBack(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &agentInterruptStore{LogStore: newTestStore(t), cancel: cancel, cancelID: "agent-b"}
+	p := limitedPlugin(t, store, 256<<20, 4)
+	now := time.Now()
+	a := &writeQueueEntry{agentLog: &logstore.AgentLog{ID: "agent-a", Timestamp: now}}
+	b := &writeQueueEntry{agentLog: &logstore.AgentLog{ID: "agent-b", Timestamp: now}}
+	if left := p.processBatch(ctx, []*writeQueueEntry{a, b}); len(left) != 1 || left[0] != b {
+		t.Fatalf("handed back %d entries, want the interrupted row", len(left))
+	}
+	if got := strings.Join(store.reconciled, ","); got != "agent-a" {
+		t.Fatalf("reconciled %q, want the confirmed row", got)
+	}
+}
+
 // TestDrainKeepsEveryCorrectionRequeuedInOneChunk: corrections the drain
 // sends back stay with the drain, not the bounded queue, so more of them in
 // one chunk than the queue has slots are all written once their turn is.
@@ -6892,5 +7034,81 @@ func TestWriterCountersReportedThroughLogManager(t *testing.T) {
 	}
 	if got["refused_oversize"] != 1 || got["refused_oversize_bytes"] != oversize {
 		t.Fatalf("refused_oversize = %d (%d bytes), want 1 (%d bytes)", got["refused_oversize"], got["refused_oversize_bytes"], oversize)
+	}
+}
+
+// TestCallbacksRunOnlyForPersistedRows: a completion callback announces a
+// written row, so it runs for the rows the store took and never for a row the
+// writer dropped (here rejected by the store on every attempt).
+func TestCallbacksRunOnlyForPersistedRows(t *testing.T) {
+	store := &rowRejectingStore{LogStore: newTestStore(t), reject: map[string]bool{"cb-bad-1": true, "cb-bad-2": true}}
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	var mu sync.Mutex
+	announced := map[string]int{}
+	callback := func(l *logstore.Log) { mu.Lock(); announced[l.ID]++; mu.Unlock() }
+	var batch []*writeQueueEntry
+	for _, id := range []string{"cb-good-1", "cb-bad-1", "cb-good-2", "cb-bad-2"} {
+		batch = append(batch, &writeQueueEntry{log: makeTestLog(id), callback: callback})
+	}
+	plugin.processBatch(context.Background(), batch)
+
+	// The callback worker runs every queued callback in order and stops once
+	// the queue is empty, so an idle worker has run all of them.
+	waitFor(t, "the callback worker to finish", func() bool {
+		plugin.callbacks.mu.Lock()
+		defer plugin.callbacks.mu.Unlock()
+		return !plugin.callbacks.running && len(plugin.callbacks.jobs) == 0
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	want := map[string]int{"cb-good-1": 1, "cb-good-2": 1}
+	for _, id := range []string{"cb-good-1", "cb-bad-1", "cb-good-2", "cb-bad-2"} {
+		if announced[id] != want[id] {
+			t.Fatalf("callbacks ran %v, want once for each written row and never for a dropped one", announced)
+		}
+	}
+	if got := plugin.droppedRequests.Load(); got != 2 {
+		t.Fatalf("expected the 2 rejected rows dropped, got %d", got)
+	}
+}
+
+// TestAgentReconciliationOnlyForPersistedRows: correlation reconciliation reads
+// the agent rows back, so it runs for the rows the store took and never for a
+// dropped row.
+func TestAgentReconciliationOnlyForPersistedRows(t *testing.T) {
+	store := &rowRejectingStore{LogStore: newTestStore(t), reject: map[string]bool{"agent-bad": true}}
+	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 1)}
+	plugin.processBatch(context.Background(), []*writeQueueEntry{
+		{agentLog: makeTestAgentLog("agent-good")},
+		{agentLog: makeTestAgentLog("agent-bad")},
+	})
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if !reflect.DeepEqual(store.reconciled, []string{"agent-good"}) {
+		t.Fatalf("reconciled %v, want only the persisted row [agent-good]", store.reconciled)
+	}
+}
+
+// TestRelayUpdatePrefixNotReplayed: relay reconciles are written one by one;
+// after a transient failure on the second, the retry resumes at the second and
+// does not apply the first again.
+func TestRelayUpdatePrefixNotReplayed(t *testing.T) {
+	store := &relayUpdateCountingStore{LogStore: newTestStore(t), calls: map[string]int{}, failOnce: "relay-2"}
+	plugin := &LoggerPlugin{ctx: context.Background(), logger: testLogger{}, store: store, writeQueue: make(chan *writeQueueEntry, 1)}
+	var batch []*writeQueueEntry
+	for _, id := range []string{"relay-1", "relay-2", "relay-3"} {
+		batch = append(batch, &writeQueueEntry{endpointLogUpdate: &relayLogUpdate{id: id, updates: map[string]any{"status": "success"}}})
+	}
+	plugin.processBatch(context.Background(), batch)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	want := map[string]int{"relay-1": 1, "relay-2": 2, "relay-3": 1}
+	if !reflect.DeepEqual(store.calls, want) {
+		t.Fatalf("UpdateRelayLog calls %v, want %v (a written prefix is not replayed)", store.calls, want)
 	}
 }
