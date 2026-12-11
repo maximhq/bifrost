@@ -828,12 +828,17 @@ test("Soniox rows run only in the soniox partition", () => {
   assert.deepEqual(runFilter(["--provider", "soniox"], { source }), ["soniox-speech-native", "soniox-speech-openai-route", "soniox-transcription-openai-route", "soniox-models"]);
 });
 
-test("Gnani chat on the OpenAI route runs once in its own shard", () => {
+test("Gnani folder and model take precedence over provider names in prompts", () => {
   const source = join(WORK, "source-gnani.json");
-  const item = { name: "Evon", request: { method: "POST", url: "http://localhost/openai/v1/chat/completions", body: { mode: "raw", raw: JSON.stringify({ model: "gnani/evon-v3.5" }) } } };
-  writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item: [{ name: "Gnani AI", item: [item] }] }));
-  assert.deepEqual(runFilter(["--provider", "gnani"], { source }), ["Evon"]);
-  assert.deepEqual(runFilter(["--provider", "openai"], { source }), []);
+  const item = { name: "Evon", request: { method: "POST", url: "http://localhost/openai/v1/chat/completions",
+    body: { mode: "raw", raw: JSON.stringify({ model: "gnani/evon-v3.5", messages: [{ role: "user", content: "Explain OpenRouter." }] }) } } };
+  const list = { name: "List Evon", request: { method: "GET", url: "http://localhost/v1/models?provider=gnani" } };
+  const collection = { info: { name: "providers" }, item: [item, { name: "451. Gnani AI", item: [list] }] };
+  writeFileSync(source, JSON.stringify(collection));
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "List Evon"]);
+  for (const other of ["openai", "openrouter"]) {
+    assert.deepEqual(runFilter(["--provider", other], { source }), []);
+  }
 });
 
 rmSync(WORK, { recursive: true, force: true });

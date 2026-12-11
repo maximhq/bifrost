@@ -79,7 +79,8 @@ func RunEnd2EndToolCallingTest(t *testing.T, client *bifrost.Bifrost, ctx contex
 				Model:    testConfig.ChatModel,
 				Input:    []schemas.ResponsesMessage{responsesUserMessage},
 				Params: &schemas.ResponsesParameters{
-					Tools: []schemas.ResponsesTool{*responsesTool},
+					MaxOutputTokens: testConfig.ResponsesMaxOutputTokens,
+					Tools:           []schemas.ResponsesTool{*responsesTool},
 				},
 			}
 			return client.ResponsesRequest(bfCtx, responsesReq)

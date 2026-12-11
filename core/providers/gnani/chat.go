@@ -45,20 +45,44 @@ func decodeChatResponse(body []byte, response *schemas.BifrostChatResponse, requ
 			}
 			marker := "[" + strconv.FormatInt(source.Get("id").Int(), 10) + "]"
 			content := *msg.Content.ContentStr
-			offset := 0
+			offset, codeTicks := 0, 0
 			for {
 				before, after, found := strings.Cut(content, marker)
 				if !found {
 					break
 				}
-				if msg.ChatAssistantMessage == nil {
-					msg.ChatAssistantMessage = &schemas.ChatAssistantMessage{}
-				}
 				start := offset + utf8.RuneCountInString(before)
-				msg.Annotations = append(msg.Annotations, schemas.ChatAssistantMessageAnnotation{Type: "url_citation", URLCitation: schemas.ChatAssistantMessageAnnotationCitation{URL: new(url), Title: title, StartIndex: start, EndIndex: start + len(marker)}})
+				codeTicks = scanCodeDelimiters(before, codeTicks)
+				if codeTicks == 0 {
+					if msg.ChatAssistantMessage == nil {
+						msg.ChatAssistantMessage = &schemas.ChatAssistantMessage{}
+					}
+					msg.Annotations = append(msg.Annotations, schemas.ChatAssistantMessageAnnotation{
+						Type:        "url_citation",
+						URLCitation: schemas.ChatAssistantMessageAnnotationCitation{URL: new(url), Title: title, StartIndex: start, EndIndex: start + len(marker)},
+					})
+				}
 				offset, content = start+len(marker), after
 			}
 		}
 	}
 	return req, resp, nil
+}
+
+// Track backtick runs across markers so indexes inside inline and fenced code stay literal.
+func scanCodeDelimiters(text string, open int) int {
+	for {
+		_, rest, found := strings.Cut(text, "`")
+		if !found {
+			return open
+		}
+		text = strings.TrimLeft(rest, "`")
+		run := 1 + len(rest) - len(text)
+		switch {
+		case open == 0:
+			open = run
+		case open == run:
+			open = 0
+		}
+	}
 }

@@ -539,6 +539,9 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 		// Text sent alongside the calls becomes its own message item ahead of them.
 		if cm.Content != nil && ((cm.Content.ContentStr != nil && *cm.Content.ContentStr != "") || len(cm.Content.ContentBlocks) > 0) {
 			textOnly := ChatMessage{Role: cm.Role, Content: cm.Content}
+			if len(cm.Annotations) != 0 {
+				textOnly.ChatAssistantMessage = &ChatAssistantMessage{Annotations: cm.Annotations}
+			}
 			messages = append(messages, textOnly.ToResponsesMessages()...)
 		}
 		// Expand multiple tool calls into separate function_call items
@@ -645,6 +648,19 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 		if messageType == ResponsesMessageTypeFunctionCallOutput {
 			// Don't set content for function_call_output - it will be set in ResponsesToolMessage.Output
 		} else if cm.Role == ChatMessageRoleAssistant {
+			annotations := []ResponsesOutputMessageContentTextAnnotation{}
+			if cm.ChatAssistantMessage != nil {
+				for i := range cm.Annotations {
+					a := &cm.Annotations[i]
+					if a.Type == "url_citation" {
+						c := &a.URLCitation
+						annotations = append(annotations, ResponsesOutputMessageContentTextAnnotation{
+							Type: a.Type, URL: c.URL, Title: &c.Title, Text: c.Text,
+							StartIndex: &c.StartIndex, EndIndex: &c.EndIndex,
+						})
+					}
+				}
+			}
 			rm.Content = &ResponsesMessageContent{
 				ContentBlocks: []ResponsesMessageContentBlock{
 					{
@@ -652,7 +668,7 @@ func (cm *ChatMessage) ToResponsesMessages() []ResponsesMessage {
 						Text: cm.Content.ContentStr,
 						ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{
 							LogProbs:    []ResponsesOutputMessageContentTextLogProb{},
-							Annotations: []ResponsesOutputMessageContentTextAnnotation{},
+							Annotations: annotations,
 						},
 					},
 				},
@@ -2000,6 +2016,11 @@ type ChatToResponsesStreamState struct {
 	ServiceTier           *BifrostServiceTier // Served tier from the latest chunk that carried one
 	Speed                 *string             // Served speed from the latest chunk that carried one
 	InferenceGeo          *string             // Served inference geo from the latest chunk that carried one
+	// Search metadata can arrive on a frame that yields no Responses event.
+	citations            []string
+	searchResults        []SearchResult
+	emittedCitations     int
+	emittedSearchResults int
 }
 
 // chatToResponsesStreamStatePool provides a pool for ChatToResponsesStreamState objects.
@@ -2116,6 +2137,10 @@ func ReleaseChatToResponsesStreamState(state *ChatToResponsesStreamState) {
 		state.ServiceTier = nil
 		state.Speed = nil
 		state.InferenceGeo = nil
+		state.citations = nil
+		state.searchResults = nil
+		state.emittedCitations = 0
+		state.emittedSearchResults = 0
 		chatToResponsesStreamStatePool.Put(state)
 	}
 }
@@ -2140,6 +2165,9 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 	if cr.InferenceGeo != nil {
 		state.InferenceGeo = cr.InferenceGeo
 	}
+
+	state.citations = append(state.citations, cr.Citations...)
+	state.searchResults = append(state.searchResults, cr.SearchResults...)
 
 	// If no choices to convert, return early
 	if len(cr.Choices) == 0 {
@@ -2718,6 +2746,8 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			ServiceTier:       state.ServiceTier,
 			Speed:             state.Speed,
 			InferenceGeo:      state.InferenceGeo,
+			Citations:         state.citations,
+			SearchResults:     state.searchResults,
 		}
 
 		if state.Model != nil {
@@ -2829,15 +2859,17 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		state.SequenceNumber++
 	}
 
-	// Set RequestType for all responses
+	// Emit each source once as it becomes available and keep the complete set on the terminal response.
+	if len(responses) > 0 {
+		first := responses[0]
+		first.Citations = state.citations[state.emittedCitations:]
+		first.SearchResults = state.searchResults[state.emittedSearchResults:]
+		state.emittedCitations = len(state.citations)
+		state.emittedSearchResults = len(state.searchResults)
+	}
 	for _, resp := range responses {
-		if resp != nil {
-			resp.ExtraFields.RequestType = ResponsesStreamRequest
-			// Copy other extra fields
-			resp.SearchResults = cr.SearchResults
-			resp.Videos = cr.Videos
-			resp.Citations = cr.Citations
-		}
+		resp.ExtraFields.RequestType = ResponsesStreamRequest
+		resp.Videos = cr.Videos
 	}
 
 	return responses

@@ -1,3 +1,4 @@
+import i18n from "@/lib/i18n";
 import { Database, Landmark, Link2, Network, Shuffle, Workflow } from "lucide-react";
 import { useTheme } from "next-themes";
 import { cn } from "../utils";
@@ -1103,7 +1104,7 @@ export const ProviderIcons = {
 		return (
 			<img
 				src={withBasePath("/images/gnani.png")}
-				alt="Gnani AI"
+				alt={i18n.t("providerLogo", { ns: "common", provider: "Gnani AI" })}
 				width={resolvedSize}
 				height={resolvedSize}
 				loading="lazy"

@@ -162,6 +162,9 @@ type ComprehensiveTestConfig struct {
 	// reject a function schema whose properties object is empty or absent (e.g. Runware, whose
 	// OpenAI-compatible endpoint requires a non-empty properties object).
 	SkipEmptyToolSchemas bool
+
+	// Optional output cap for chat and tool Responses fixtures on quota-limited accounts.
+	ResponsesMaxOutputTokens *int
 }
 
 // ComprehensiveTestAccount provides a test implementation of the Account interface for comprehensive testing.
