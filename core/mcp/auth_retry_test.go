@@ -595,7 +595,7 @@ func TestExecuteTool_AuthFailureRetry_PerUser_SucceedsOnSecondAttempt(t *testing
 	}{
 		{name: "still retry-safe", idempotent: true},
 		{name: "rediscovered as unsafe", idempotent: false},
-		{name: "replay fails before the deadline", idempotent: true, retryErr: errors.New("upstream failure")},
+		{name: "replay fails before the deadline", idempotent: true, deadline: time.Minute, retryErr: errors.New("upstream failure")},
 		{name: "replay outlasts the deadline", idempotent: true, deadline: 50 * time.Millisecond, retryErr: context.DeadlineExceeded, exhausted: true},
 	}
 	safeTool := cm.stateDiscovery.Tools[toolName]
@@ -611,7 +611,7 @@ func TestExecuteTool_AuthFailureRetry_PerUser_SucceedsOnSecondAttempt(t *testing
 		var replayed *schemas.ChatTool
 		recovered, exhausted := tm.RecoverCodeModeToolCall(callCtx, state, conn, toolName, transport.NewError(&transport.AuthorizationRequiredError{}), func(retryCtx context.Context, _ *client.Client, tool *schemas.ChatTool) error {
 			replayed = tool
-			if tc.deadline > 0 {
+			if tc.exhausted {
 				<-retryCtx.Done()
 			}
 			return tc.retryErr
