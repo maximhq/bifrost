@@ -620,3 +620,39 @@ func TestHTTPPartialSuccessDiagnosticRedactsEndpointCredentials(t *testing.T) {
 	}
 	require.Equal(t, strings.TrimSpace(strings.Repeat("[redacted] ", 6)), got)
 }
+
+func TestHTTPDiagnosticRedactsRawQueryAndUsernameOnlyCredentials(t *testing.T) {
+	logger = bifrost.NewDefaultLogger(schemas.LogLevelInfo)
+	for _, tc := range []struct{ name, suffix, echo string }{
+		{"username_only", "", base64.StdEncoding.EncodeToString([]byte("fixture-token:"))},
+		{"raw_query", "?credential=fixture%20query%2fvalue", "fixture%20query%2fvalue"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if tc.name == "username_only" {
+					username, password, ok := req.BasicAuth()
+					require.True(t, ok)
+					require.Equal(t, "fixture-token", username)
+					require.Empty(t, password)
+				}
+				body, err := proto.Marshal(&collectorpb.ExportTraceServiceResponse{PartialSuccess: &collectorpb.ExportTracePartialSuccess{RejectedSpans: 1, ErrorMessage: "collector echoed " + tc.echo}})
+				require.NoError(t, err)
+				_, _ = w.Write(body)
+			}))
+			defer collector.Close()
+			endpoint := collector.URL + tc.suffix
+			if tc.name == "username_only" {
+				u, err := url.Parse(endpoint)
+				require.NoError(t, err)
+				u.User = url.User("fixture-token")
+				endpoint = u.String()
+			}
+			client, err := NewOtelClientHTTP(endpoint, nil, "", false, time.Second)
+			require.NoError(t, err)
+			defer client.Close()
+			result, err := client.emit(context.Background(), nil)
+			require.NoError(t, err)
+			require.Equal(t, "collector echoed [redacted]", result.diagnostic())
+		})
+	}
+}
