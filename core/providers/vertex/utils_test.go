@@ -254,7 +254,7 @@ func TestVertexEndpointResponsesAndStreaming(t *testing.T) {
 
 // TestVertexOpenAIPublisherResponses pins GPT-6 on Vertex to the openai publisher's native
 // Responses endpoint, the only surface Vertex serves them on (chat/completions answers 404).
-// gpt-oss stays on the openapi MaaS endpoint.
+// Muse goes to the meta publisher the same way. gpt-oss stays on openapi.
 func TestVertexOpenAIPublisherResponses(t *testing.T) {
 	const completed = `{"type":"response.completed","sequence_number":3,"response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-6.2-sol","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hi!","annotations":[]}]}],"usage":{"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}},"input_tokens":7,"input_tokens_details":{"cached_tokens":0},"output_tokens":11,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":18}}}`
 	for _, tc := range []struct {
@@ -265,6 +265,9 @@ func TestVertexOpenAIPublisherResponses(t *testing.T) {
 		{"global stream", "gpt-6.2-sol", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/openai/v1/responses", "gpt-6.2-sol", true},
 		{"openai prefix is sent as given", "openai/gpt-6.2-astra", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/openai/v1/responses", "openai/gpt-6.2-astra", false},
 		{"us multi-region key", "gpt-6.2-sol", "us", "aiplatform.us.rep.googleapis.com", "/v1/projects/project-123/locations/us/publishers/openai/v1/responses", "gpt-6.2-sol", true},
+		{"muse on meta publisher", "muse-ember-1.1", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.1", false},
+		{"muse stream", "muse-ember-1.1", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.1", true},
+		{"muse 1.0 stream", "muse-ember-1.0", "global", "aiplatform.googleapis.com", "/v1/projects/project-123/locations/global/publishers/meta/v1/responses", "muse-ember-1.0", true},
 		{"gpt-oss stays on openapi", "openai/gpt-oss-120b-maas", "global", "aiplatform.googleapis.com", "/v1beta1/projects/project-123/locations/global/endpoints/openapi/chat/completions", "openai/gpt-oss-120b-maas", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -367,8 +370,9 @@ func TestVertexOpenAIPublisherResponses(t *testing.T) {
 				if !gjson.Get(call.body, "input").Exists() || gjson.Get(call.body, "messages").Exists() {
 					t.Fatalf("expected a native Responses body, got %s", call.body)
 				}
-				if gjson.Get(call.body, "temperature").Exists() {
-					t.Fatalf("temperature must be dropped for a GPT-6 reasoning model: %s", call.body)
+				// GPT-6 drops temperature; Muse accepts it (live 2026-12-09) and keeps it.
+				if isMuse := strings.Contains(tc.wantPath, "/publishers/meta/"); gjson.Get(call.body, "temperature").Exists() != isMuse {
+					t.Fatalf("temperature kept=%v, want %v: %s", !isMuse, isMuse, call.body)
 				}
 				if gjson.Get(call.body, "stream").Bool() != tc.stream {
 					t.Fatalf("stream flag = %v, want %v: %s", gjson.Get(call.body, "stream").Bool(), tc.stream, call.body)
@@ -2205,6 +2209,8 @@ func TestPassthroughWireFormat(t *testing.T) {
 		{"/projects/p/locations/us-central1/endpoints/openapi/chat/completions", schemas.OpenAI},
 		{"/projects/p/locations/global/publishers/meta/v1/responses", schemas.OpenAI},
 		{"/projects/p/locations/global/publishers/openai/v1/responses", schemas.OpenAI},
+		{"/v1/projects/p/locations/global/publishers/openai/v1/responses", schemas.OpenAI},
+		{"/v1/projects/p/locations/global/publishers/meta/v1/responses?alt=sse", schemas.OpenAI},
 		{"/projects/p/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent", schemas.Gemini},
 		{"/models/gemini-2.5-flash:streamGenerateContent", schemas.Gemini},
 	}
