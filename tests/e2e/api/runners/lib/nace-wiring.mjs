@@ -11,9 +11,15 @@ export function naceWiring(kind) {
   const canonical = "drex-max-v2-{{run_id}}";
   const nativeAlias = "drex-latest-{{run_id}}";
   const keyAlias = "my-drex-{{run_id}}";
+  const alternateWire = "alternate-{{run_id}}";
+  const alternateCanonical = "alternate-version-{{run_id}}";
+  const pricedAlias = "priced-drex-{{run_id}}";
+  const keyID = "nace-catalog-key-{{run_id}}";
+  const updatedNames = [keyAlias, "updated-{{run_id}}"];
   const overrides = ["api", "models", "datasheet", "overrides"];
   const pricingRows = [
     { name: "canonical", model: canonical, price: 0.000004, limit: 64000 },
+    { name: "alternate", model: alternateCanonical, price: 0.000007, limit: 32000 },
     { name: "stale", model: nativeAlias, price: 0.000009, limit: 4096 },
   ];
   const routers = ["api", "routing", "model-routers"];
@@ -27,16 +33,59 @@ export function naceWiring(kind) {
   create("Configure native Nace", ["api", "providers"], { provider: "nace", network_config: {
     base_url: "{{wiring_fixture_url}}", allow_private_network: true, max_retries: 0,
   } });
-  create("Add wildcard discovery key", [...provider, "keys"], {
+  const keyBody = {
     name: "nace-wiring-{{run_id}}", value: catalog ? "nace-catalog-{{run_id}}" : "nace-fixture",
-    ...(catalog ? { aliases: { [keyAlias]: { model_id: nativeAlias } } } : {}), models: ["*"], enabled: true, weight: 1,
-  });
+    ...(catalog ? { id: keyID, aliases: {
+      [keyAlias]: { model_id: nativeAlias },
+      [pricedAlias]: { model_id: nativeAlias, model_name: nativeAlias },
+    } } : {}),
+    models: ["*"], enabled: true, weight: 1,
+  };
+  create("Add wildcard discovery key", [...provider, "keys"], keyBody);
+
+  function checkCatalog(label, present, onFailure) {
+    for (const details of [false, true]) {
+      const name = label + (details ? " in model details" : " in the model list");
+      const path = details ? ["api", "models", "details"] : ["api", "models"];
+      const lines = [
+        "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+        "var rows = pm.response.json().models;",
+        `for (const id of ${JSON.stringify(updatedNames)}.map(m => pm.variables.replaceIn(m))) {`,
+        "  const row = rows.find(r => r.provider === 'nace' && r.name === id);",
+      ];
+      if (present) {
+        lines.push("  pm.expect(row, id).to.exist;");
+        if (details) lines.push("  pm.expect(row.input_cost_per_token).to.equal(0.000007);",
+          "  pm.expect(row.max_input_tokens).to.equal(32000);");
+      } else {
+        lines.push("  pm.expect(row, id).to.be.undefined;");
+      }
+      add(name, "GET", path, null, pollTest(name, [...lines, "}"], onFailure),
+        [{ key: "provider", value: "nace" }, { key: "limit", value: "100" }], pollPrerequest(0));
+    }
+  }
+  function checkDecision(name, alias, served, onFailure) {
+    const assertions = served ? [
+      "pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+      "var result = pm.response.json();",
+      `pm.expect(result.model).to.equal(pm.variables.replaceIn('${served}'));`,
+      "pm.expect(result.answers[0].name).to.equal('greeting');",
+      "pm.expect(result.answers[0].probability).to.equal(0.9);",
+    ] : [
+      "pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+      "pm.expect(pm.response.json().error.message).to.match(/key|provider|not configured/i);",
+    ];
+    add(name, "POST", ["v1", "decisions"], { model: "nace/" + alias, input: "hello",
+      questions: [{ name: "greeting", type: "predicate", instructions: "Is this a greeting?" }] },
+      singleTest(name, assertions, onFailure));
+  }
   if (catalog) {
     const query = [{ key: "provider", value: "nace" }];
+    const managementQuery = [...query, { key: "limit", value: "100" }];
     const name = "Discover Drex Max v2 in the decision picker";
     add(name, "GET", ["api", "models"], null,
       pollTest(name, catalogReadyAssertLines("'nace'", ["drex-max-v2", canonical, nativeAlias, keyAlias]), cleanup),
-      [...query, { key: "decisions", value: "true" }], pollPrerequest(0));
+      [...managementQuery, { key: "decisions", value: "true" }], pollPrerequest(0));
     // Run-scoped targets allow this scenario to supply conflicting catalog rows
     // without touching the operator's pricing for actual Drex models.
     for (const { name: label, model, price, limit } of pricingRows) {
@@ -60,6 +109,9 @@ export function naceWiring(kind) {
       "  if (id !== canonical) pm.expect(row.canonical_slug).to.equal(canonical);",
       "  if (id !== canonical) pm.expect(row.alias).to.equal(id === keyAlias ? nativeAlias : canonical);",
       "}",
+      `var priced = rows.find(r => r.id === pm.variables.replaceIn('nace/${pricedAlias}'));`,
+      "pm.expect(Number(priced.pricing.prompt)).to.equal(0.000009);",
+      "pm.expect(priced.max_input_tokens).to.equal(4096);",
     ], cleanup), query);
     const details = "Read canonical Nace pricing and limits from management details";
     add(details, "GET", ["api", "models", "details"], null, singleTest(details, [
@@ -71,16 +123,30 @@ export function naceWiring(kind) {
       "  pm.expect(row.input_cost_per_token, id).to.equal(0.000004);",
       "  pm.expect(row.max_input_tokens, id).to.equal(64000);",
       "}",
-    ], cleanup), query);
-    const decide = "Send a decision through the configured alias to the native wire ID";
-    add(decide, "POST", ["v1", "decisions"], { model: "nace/" + keyAlias, input: "hello",
-      questions: [{ name: "greeting", type: "predicate", instructions: "Is this a greeting?" }] }, singleTest(decide, [
-      "pm.expect(pm.response.code, pm.response.text()).to.equal(200);", ids,
-      "var result = pm.response.json();",
-      "pm.expect(result.model).to.equal(canonical);",
-      "pm.expect(result.answers[0].name).to.equal('greeting');",
-      "pm.expect(result.answers[0].probability).to.equal(0.9);",
-    ], cleanup));
+      `var priced = rows.find(r => r.name === pm.variables.replaceIn('${pricedAlias}'));`,
+      "pm.expect(priced.input_cost_per_token).to.equal(0.000009);",
+      "pm.expect(priced.max_input_tokens).to.equal(4096);",
+    ], cleanup), [...managementQuery, { key: "keys", value: "missing-{{run_id}}" }]);
+    checkDecision("Send a decision through the configured alias", keyAlias, canonical, cleanup);
+    const updatedKey = { ...keyBody, aliases: {
+      [keyAlias]: { model_id: alternateWire }, [updatedNames[1]]: { model_id: alternateWire },
+      "regex:^pattern-(.+)$": { model_id: "alternate-$1" },
+    } };
+    const keyPath = [...provider, "keys", keyID];
+    const update = "Point the Nace key aliases at the alternate model";
+    add(update, "PUT", keyPath, updatedKey, mutationTest(update, [200], cleanup));
+    checkCatalog("Updated Nace aliases appear", true, cleanup);
+    checkDecision("An updated exact alias serves the new target", keyAlias, alternateCanonical, cleanup);
+    checkDecision("A mixed-case alias serves the new target", "My-DreX-{{run_id}}", alternateCanonical, cleanup);
+    checkDecision("A regex alias expands to the native wire ID", "pattern-{{run_id}}", alternateCanonical, cleanup);
+    const disable = "Disable the Nace discovery key";
+    add(disable, "PUT", keyPath, { ...updatedKey, enabled: false }, mutationTest(disable, [200], cleanup));
+    checkCatalog("Disabled Nace aliases disappear", false, cleanup);
+    checkDecision("A disabled Nace key cannot serve decisions", keyAlias, null, cleanup);
+    const enable = "Re-enable the Nace key before provider removal";
+    add(enable, "PUT", keyPath, updatedKey, mutationTest(enable, [200], cleanup));
+    checkCatalog("Re-enabled Nace aliases return", true, cleanup);
+    checkDecision("A re-enabled Nace key serves decisions again", keyAlias, alternateCanonical, cleanup);
   } else {
     const targetProvider = "nace-chat-{{run_id}}";
     const originalModel = "upstream-ok";
@@ -140,6 +206,9 @@ export function naceWiring(kind) {
   const remove = catalog ? cleanup : "Remove Nace classifier provider";
   add(remove, "DELETE", provider, null, cleanupTest(remove));
   if (catalog) {
+    const removeRows = "Remove canonical Nace datasheet row";
+    checkCatalog("Deleted provider aliases disappear", false, removeRows);
+    checkDecision("A deleted Nace provider cannot serve decisions", keyAlias, null, removeRows);
     for (const { name: label } of pricingRows) {
       const remove = "Remove " + label + " Nace datasheet row";
       const variable = "nace_" + label + "_row";

@@ -1174,6 +1174,7 @@ type listedModel struct {
 	Provider         schemas.ModelProvider
 	IsDeprecated     bool
 	AccessibleByKeys []string
+	listingKeyIDs    []string // effective key filter for this provider; nil is provider-wide
 }
 
 // listModels handles GET /api/models - List models with filtering
@@ -1285,10 +1286,6 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 	// Take one snapshot per provider for this page. A live canonical slug is
 	// metadata for the advertised name, not a replacement for its routing ID.
 	canonicalByProvider := make(map[schemas.ModelProvider]map[string]string)
-	keys := query.KeyIDs
-	if query.Unfiltered {
-		keys = nil
-	}
 	for _, model := range allModels {
 		details := ModelDetailsResponse{
 			Name:     model.Name,
@@ -1299,12 +1296,12 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		}
 		targets, ok := canonicalByProvider[model.Provider]
 		if !ok {
-			targets = modelCatalog.LiveCanonicalSlugs(model.Provider, query.Unfiltered, keys)
+			targets = modelCatalog.LiveCanonicalSlugs(model.Provider, query.Unfiltered, model.listingKeyIDs)
 			canonicalByProvider[model.Provider] = targets
 		}
 		var capabilities *modelcatalog.PricingEntry
 		if target := targets[model.Name]; target != "" {
-			capabilities = modelCatalog.GetPricingEntryForModel(target, model.Provider)
+			capabilities = modelCatalog.GetLiveAliasPricing(model.Name, model.Provider, target)
 		}
 		if capabilities == nil {
 			capabilities = modelCatalog.GetModelCapabilityEntryForModel(model.Name, model.Provider)
@@ -1606,13 +1603,13 @@ func (h *ProviderHandler) listManagementModelsForProvider(
 	}
 
 	if len(query.KeyIDs) == 0 || query.Unfiltered {
-		return buildListedModels(provider, models, nil, query.Query), nil
+		return buildListedModels(provider, models, nil, nil, query.Query), nil
 	}
 
 	keys, err := h.providerKeys(ctx, provider) // read only: may be the live store's
 	if errors.Is(err, lib.ErrNotFound) {
 		logger.Warn("Failed to get config for provider %s: %v", provider, err)
-		return buildListedModels(provider, models, nil, query.Query), nil
+		return buildListedModels(provider, models, nil, nil, query.Query), nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get keys of provider %s: %w", provider, err)
@@ -1620,7 +1617,7 @@ func (h *ProviderHandler) listManagementModelsForProvider(
 
 	validKeyIDs := getValidKeyIDsForProvider(keys, query.KeyIDs)
 	if len(validKeyIDs) == 0 {
-		return buildListedModels(provider, models, nil, query.Query), nil
+		return buildListedModels(provider, models, nil, nil, query.Query), nil
 	}
 
 	filteredModels, accessByModel := filterModelsByKeysWithAccessMap(
@@ -1631,7 +1628,7 @@ func (h *ProviderHandler) listManagementModelsForProvider(
 		validKeyIDs,
 	)
 
-	return buildListedModels(provider, filteredModels, accessByModel, query.Query), nil
+	return buildListedModels(provider, filteredModels, accessByModel, validKeyIDs, query.Query), nil
 }
 
 // buildListedModels filters model names by query and projects them into internal rows.
@@ -1639,6 +1636,7 @@ func buildListedModels(
 	provider schemas.ModelProvider,
 	models []string,
 	accessByModel map[string][]string,
+	listingKeyIDs []string,
 	query string,
 ) []listedModel {
 	listedModels := make([]listedModel, 0, len(models))
@@ -1648,8 +1646,9 @@ func buildListedModels(
 		}
 
 		entry := listedModel{
-			Name:     model,
-			Provider: provider,
+			listingKeyIDs: listingKeyIDs,
+			Name:          model,
+			Provider:      provider,
 		}
 		if len(accessByModel[model]) > 0 {
 			entry.AccessibleByKeys = accessByModel[model]

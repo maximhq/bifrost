@@ -525,3 +525,11 @@ func TestNaceNativeAliasEnrichedFromCanonicalRow(t *testing.T) {
 	require.NotNil(t, got.Architecture)
 	require.Equal(t, []string{"text", "image"}, got.Architecture.InputModalities)
 }
+
+func TestNaceShadowedNameUsesWirePriceWhenTargetsConflict(t *testing.T) {
+	model := schemas.Model{ID: "nace/drex-latest", Alias: schemas.Ptr("drex-max-v2")}
+	mc := modelInfoCatalog(t)
+	mc.enrichModel(&model)
+	require.Equal(t, schemas.Ptr("0.0000000400"), model.Pricing.Prompt)
+	require.Nil(t, model.CanonicalSlug)
+}

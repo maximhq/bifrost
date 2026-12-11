@@ -11718,7 +11718,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"nace-wiring-{{run_id}}\",\"value\":\"nace-catalog-{{run_id}}\",\"aliases\":{\"my-drex-{{run_id}}\":{\"model_id\":\"drex-latest-{{run_id}}\"}},\"models\":[\"*\"],\"enabled\":true,\"weight\":1}"
+              "raw": "{\"name\":\"nace-wiring-{{run_id}}\",\"value\":\"nace-catalog-{{run_id}}\",\"id\":\"nace-catalog-key-{{run_id}}\",\"aliases\":{\"my-drex-{{run_id}}\":{\"model_id\":\"drex-latest-{{run_id}}\"},\"priced-drex-{{run_id}}\":{\"model_id\":\"drex-latest-{{run_id}}\",\"model_name\":\"drex-latest-{{run_id}}\"}},\"models\":[\"*\"],\"enabled\":true,\"weight\":1}"
             }
           }
         },
@@ -11781,7 +11781,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=nace&decisions=true",
+              "raw": "{{base_url}}/api/models?provider=nace&limit=100&decisions=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -11793,6 +11793,10 @@
                 {
                   "key": "provider",
                   "value": "nace"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
                 },
                 {
                   "key": "decisions",
@@ -11850,6 +11854,52 @@
         },
         {
           "id": "nace-decision-catalog-4",
+          "name": "Seed alternate Nace datasheet row",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "pm.test(\"Seed alternate Nace datasheet row\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "if (pm.response.code === 200) pm.collectionVariables.set('nace_alternate_row', pm.response.json().override.id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/models/datasheet/overrides",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "datasheet",
+                "overrides"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"nace\",\"model\":\"alternate-version-{{run_id}}\",\"mode\":\"decisions\",\"is_custom\":true,\"pricing_patch\":{\"input_cost_per_token\":0.000007,\"max_input_tokens\":32000}}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-5",
           "name": "Seed stale Nace datasheet row",
           "event": [
             {
@@ -11895,7 +11945,7 @@
           }
         },
         {
-          "id": "nace-decision-catalog-5",
+          "id": "nace-decision-catalog-6",
           "name": "List Nace aliases with their advertised names and canonical pricing",
           "event": [
             {
@@ -11916,6 +11966,9 @@
                   "    if (id !== canonical) pm.expect(row.canonical_slug).to.equal(canonical);",
                   "    if (id !== canonical) pm.expect(row.alias).to.equal(id === keyAlias ? nativeAlias : canonical);",
                   "  }",
+                  "  var priced = rows.find(r => r.id === pm.variables.replaceIn('nace/priced-drex-{{run_id}}'));",
+                  "  pm.expect(Number(priced.pricing.prompt)).to.equal(0.000009);",
+                  "  pm.expect(priced.max_input_tokens).to.equal(4096);",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -11947,7 +12000,7 @@
           }
         },
         {
-          "id": "nace-decision-catalog-6",
+          "id": "nace-decision-catalog-7",
           "name": "Read canonical Nace pricing and limits from management details",
           "event": [
             {
@@ -11966,6 +12019,9 @@
                   "    pm.expect(row.input_cost_per_token, id).to.equal(0.000004);",
                   "    pm.expect(row.max_input_tokens, id).to.equal(64000);",
                   "  }",
+                  "  var priced = rows.find(r => r.name === pm.variables.replaceIn('priced-drex-{{run_id}}'));",
+                  "  pm.expect(priced.input_cost_per_token).to.equal(0.000009);",
+                  "  pm.expect(priced.max_input_tokens).to.equal(4096);",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -11979,7 +12035,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models/details?provider=nace",
+              "raw": "{{base_url}}/api/models/details?provider=nace&limit=100&keys=missing-{{run_id}}",
               "host": [
                 "{{base_url}}"
               ],
@@ -11992,14 +12048,22 @@
                 {
                   "key": "provider",
                   "value": "nace"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
+                },
+                {
+                  "key": "keys",
+                  "value": "missing-{{run_id}}"
                 }
               ]
             }
           }
         },
         {
-          "id": "nace-decision-catalog-7",
-          "name": "Send a decision through the configured alias to the native wire ID",
+          "id": "nace-decision-catalog-8",
+          "name": "Send a decision through the configured alias",
           "event": [
             {
               "listen": "test",
@@ -12009,15 +12073,14 @@
                   "var cleanupReq = \"Remove Nace catalog provider\";",
                   "function assertNow() {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
-                  "  var [canonical, nativeAlias, keyAlias] = [\"drex-max-v2-{{run_id}}\",\"drex-latest-{{run_id}}\",\"my-drex-{{run_id}}\"].map(m => pm.variables.replaceIn(m));",
                   "  var result = pm.response.json();",
-                  "  pm.expect(result.model).to.equal(canonical);",
+                  "  pm.expect(result.model).to.equal(pm.variables.replaceIn('drex-max-v2-{{run_id}}'));",
                   "  pm.expect(result.answers[0].name).to.equal('greeting');",
                   "  pm.expect(result.answers[0].probability).to.equal(0.9);",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"Send a decision through the configured alias to the native wire ID\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"Send a decision through the configured alias\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -12048,7 +12111,856 @@
           }
         },
         {
-          "id": "nace-decision-catalog-8",
+          "id": "nace-decision-catalog-9",
+          "name": "Point the Nace key aliases at the alternate model",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "pm.test(\"Point the Nace key aliases at the alternate model\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/nace/keys/nace-catalog-key-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "nace",
+                "keys",
+                "nace-catalog-key-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"nace-wiring-{{run_id}}\",\"value\":\"nace-catalog-{{run_id}}\",\"id\":\"nace-catalog-key-{{run_id}}\",\"aliases\":{\"my-drex-{{run_id}}\":{\"model_id\":\"alternate-{{run_id}}\"},\"updated-{{run_id}}\":{\"model_id\":\"alternate-{{run_id}}\"},\"regex:^pattern-(.+)$\":{\"model_id\":\"alternate-$1\"}},\"models\":[\"*\"],\"enabled\":true,\"weight\":1}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-10",
+          "name": "Updated Nace aliases appear in the model list",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var rows = pm.response.json().models;",
+                  "  for (const id of [\"my-drex-{{run_id}}\",\"updated-{{run_id}}\"].map(m => pm.variables.replaceIn(m))) {",
+                  "    const row = rows.find(r => r.provider === 'nace' && r.name === id);",
+                  "    pm.expect(row, id).to.exist;",
+                  "  }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Updated Nace aliases appear in the model list\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Updated Nace aliases appear in the model list\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=nace&limit=100",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "nace"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-11",
+          "name": "Updated Nace aliases appear in model details",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var rows = pm.response.json().models;",
+                  "  for (const id of [\"my-drex-{{run_id}}\",\"updated-{{run_id}}\"].map(m => pm.variables.replaceIn(m))) {",
+                  "    const row = rows.find(r => r.provider === 'nace' && r.name === id);",
+                  "    pm.expect(row, id).to.exist;",
+                  "    pm.expect(row.input_cost_per_token).to.equal(0.000007);",
+                  "    pm.expect(row.max_input_tokens).to.equal(32000);",
+                  "  }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Updated Nace aliases appear in model details\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Updated Nace aliases appear in model details\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=nace&limit=100",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "nace"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-12",
+          "name": "An updated exact alias serves the new target",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var result = pm.response.json();",
+                  "  pm.expect(result.model).to.equal(pm.variables.replaceIn('alternate-version-{{run_id}}'));",
+                  "  pm.expect(result.answers[0].name).to.equal('greeting');",
+                  "  pm.expect(result.answers[0].probability).to.equal(0.9);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"An updated exact alias serves the new target\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"nace/my-drex-{{run_id}}\",\"input\":\"hello\",\"questions\":[{\"name\":\"greeting\",\"type\":\"predicate\",\"instructions\":\"Is this a greeting?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-13",
+          "name": "A mixed-case alias serves the new target",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var result = pm.response.json();",
+                  "  pm.expect(result.model).to.equal(pm.variables.replaceIn('alternate-version-{{run_id}}'));",
+                  "  pm.expect(result.answers[0].name).to.equal('greeting');",
+                  "  pm.expect(result.answers[0].probability).to.equal(0.9);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"A mixed-case alias serves the new target\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"nace/My-DreX-{{run_id}}\",\"input\":\"hello\",\"questions\":[{\"name\":\"greeting\",\"type\":\"predicate\",\"instructions\":\"Is this a greeting?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-14",
+          "name": "A regex alias expands to the native wire ID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var result = pm.response.json();",
+                  "  pm.expect(result.model).to.equal(pm.variables.replaceIn('alternate-version-{{run_id}}'));",
+                  "  pm.expect(result.answers[0].name).to.equal('greeting');",
+                  "  pm.expect(result.answers[0].probability).to.equal(0.9);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"A regex alias expands to the native wire ID\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"nace/pattern-{{run_id}}\",\"input\":\"hello\",\"questions\":[{\"name\":\"greeting\",\"type\":\"predicate\",\"instructions\":\"Is this a greeting?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-15",
+          "name": "Disable the Nace discovery key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "pm.test(\"Disable the Nace discovery key\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/nace/keys/nace-catalog-key-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "nace",
+                "keys",
+                "nace-catalog-key-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"nace-wiring-{{run_id}}\",\"value\":\"nace-catalog-{{run_id}}\",\"id\":\"nace-catalog-key-{{run_id}}\",\"aliases\":{\"my-drex-{{run_id}}\":{\"model_id\":\"alternate-{{run_id}}\"},\"updated-{{run_id}}\":{\"model_id\":\"alternate-{{run_id}}\"},\"regex:^pattern-(.+)$\":{\"model_id\":\"alternate-$1\"}},\"models\":[\"*\"],\"enabled\":false,\"weight\":1}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-16",
+          "name": "Disabled Nace aliases disappear in the model list",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var rows = pm.response.json().models;",
+                  "  for (const id of [\"my-drex-{{run_id}}\",\"updated-{{run_id}}\"].map(m => pm.variables.replaceIn(m))) {",
+                  "    const row = rows.find(r => r.provider === 'nace' && r.name === id);",
+                  "    pm.expect(row, id).to.be.undefined;",
+                  "  }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Disabled Nace aliases disappear in the model list\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Disabled Nace aliases disappear in the model list\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=nace&limit=100",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "nace"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-17",
+          "name": "Disabled Nace aliases disappear in model details",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var rows = pm.response.json().models;",
+                  "  for (const id of [\"my-drex-{{run_id}}\",\"updated-{{run_id}}\"].map(m => pm.variables.replaceIn(m))) {",
+                  "    const row = rows.find(r => r.provider === 'nace' && r.name === id);",
+                  "    pm.expect(row, id).to.be.undefined;",
+                  "  }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Disabled Nace aliases disappear in model details\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Disabled Nace aliases disappear in model details\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=nace&limit=100",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "nace"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-18",
+          "name": "A disabled Nace key cannot serve decisions",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.json().error.message).to.match(/key|provider|not configured/i);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"A disabled Nace key cannot serve decisions\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"nace/my-drex-{{run_id}}\",\"input\":\"hello\",\"questions\":[{\"name\":\"greeting\",\"type\":\"predicate\",\"instructions\":\"Is this a greeting?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-19",
+          "name": "Re-enable the Nace key before provider removal",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "pm.test(\"Re-enable the Nace key before provider removal\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/nace/keys/nace-catalog-key-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "nace",
+                "keys",
+                "nace-catalog-key-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"nace-wiring-{{run_id}}\",\"value\":\"nace-catalog-{{run_id}}\",\"id\":\"nace-catalog-key-{{run_id}}\",\"aliases\":{\"my-drex-{{run_id}}\":{\"model_id\":\"alternate-{{run_id}}\"},\"updated-{{run_id}}\":{\"model_id\":\"alternate-{{run_id}}\"},\"regex:^pattern-(.+)$\":{\"model_id\":\"alternate-$1\"}},\"models\":[\"*\"],\"enabled\":true,\"weight\":1}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-20",
+          "name": "Re-enabled Nace aliases return in the model list",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var rows = pm.response.json().models;",
+                  "  for (const id of [\"my-drex-{{run_id}}\",\"updated-{{run_id}}\"].map(m => pm.variables.replaceIn(m))) {",
+                  "    const row = rows.find(r => r.provider === 'nace' && r.name === id);",
+                  "    pm.expect(row, id).to.exist;",
+                  "  }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Re-enabled Nace aliases return in the model list\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Re-enabled Nace aliases return in the model list\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=nace&limit=100",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "nace"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-21",
+          "name": "Re-enabled Nace aliases return in model details",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var rows = pm.response.json().models;",
+                  "  for (const id of [\"my-drex-{{run_id}}\",\"updated-{{run_id}}\"].map(m => pm.variables.replaceIn(m))) {",
+                  "    const row = rows.find(r => r.provider === 'nace' && r.name === id);",
+                  "    pm.expect(row, id).to.exist;",
+                  "    pm.expect(row.input_cost_per_token).to.equal(0.000007);",
+                  "    pm.expect(row.max_input_tokens).to.equal(32000);",
+                  "  }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Re-enabled Nace aliases return in model details\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Re-enabled Nace aliases return in model details\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=nace&limit=100",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "nace"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-22",
+          "name": "A re-enabled Nace key serves decisions again",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var result = pm.response.json();",
+                  "  pm.expect(result.model).to.equal(pm.variables.replaceIn('alternate-version-{{run_id}}'));",
+                  "  pm.expect(result.answers[0].name).to.equal('greeting');",
+                  "  pm.expect(result.answers[0].probability).to.equal(0.9);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"A re-enabled Nace key serves decisions again\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"nace/my-drex-{{run_id}}\",\"input\":\"hello\",\"questions\":[{\"name\":\"greeting\",\"type\":\"predicate\",\"instructions\":\"Is this a greeting?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-23",
           "name": "Remove Nace catalog provider",
           "event": [
             {
@@ -12080,7 +12992,208 @@
           }
         },
         {
-          "id": "nace-decision-catalog-9",
+          "id": "nace-decision-catalog-24",
+          "name": "Deleted provider aliases disappear in the model list",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"Remove canonical Nace datasheet row\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var rows = pm.response.json().models;",
+                  "  for (const id of [\"my-drex-{{run_id}}\",\"updated-{{run_id}}\"].map(m => pm.variables.replaceIn(m))) {",
+                  "    const row = rows.find(r => r.provider === 'nace' && r.name === id);",
+                  "    pm.expect(row, id).to.be.undefined;",
+                  "  }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Deleted provider aliases disappear in the model list\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Deleted provider aliases disappear in the model list\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=nace&limit=100",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "nace"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-25",
+          "name": "Deleted provider aliases disappear in model details",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"Remove canonical Nace datasheet row\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var rows = pm.response.json().models;",
+                  "  for (const id of [\"my-drex-{{run_id}}\",\"updated-{{run_id}}\"].map(m => pm.variables.replaceIn(m))) {",
+                  "    const row = rows.find(r => r.provider === 'nace' && r.name === id);",
+                  "    pm.expect(row, id).to.be.undefined;",
+                  "  }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Deleted provider aliases disappear in model details\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"Deleted provider aliases disappear in model details\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=nace&limit=100",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "nace"
+                },
+                {
+                  "key": "limit",
+                  "value": "100"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-26",
+          "name": "A deleted Nace provider cannot serve decisions",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove canonical Nace datasheet row\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.json().error.message).to.match(/key|provider|not configured/i);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"A deleted Nace provider cannot serve decisions\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"nace/my-drex-{{run_id}}\",\"input\":\"hello\",\"questions\":[{\"name\":\"greeting\",\"type\":\"predicate\",\"instructions\":\"Is this a greeting?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-27",
           "name": "Remove canonical Nace datasheet row",
           "event": [
             {
@@ -12123,7 +13236,50 @@
           }
         },
         {
-          "id": "nace-decision-catalog-10",
+          "id": "nace-decision-catalog-28",
+          "name": "Remove alternate Nace datasheet row",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('nace_alternate_row')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Remove alternate Nace datasheet row\", function () {",
+                  "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/datasheet/overrides/{{nace_alternate_row}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "datasheet",
+                "overrides",
+                "{{nace_alternate_row}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-29",
           "name": "Remove stale Nace datasheet row",
           "event": [
             {
