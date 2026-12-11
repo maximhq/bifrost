@@ -295,7 +295,7 @@ func SendBifrostError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostError
 // latency) included, as GenericRouter.sendError writes them.
 func sendBifrostErrorWithContext(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) {
 	// Before sanitizing: the span keeps the unredacted detail core already stamps.
-	stampRootSpanError(ctx, bifrostErr)
+	lib.StampRootSpanError(ctx, bifrostErr)
 	bifrostErr = lib.SanitizeBifrostErrorForClient(bifrostErr)
 	if bifrostErr == nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, lib.ClientSafeInternalErrorMessage)
@@ -327,39 +327,6 @@ func sendBifrostErrorWithContext(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.B
 		logger.Warn(fmt.Sprintf("Failed to encode error response: %v", encodeErr))
 		ctx.SetStatusCode(fasthttp.StatusInternalServerError)
 		ctx.SetBodyString(fmt.Sprintf("Failed to encode error response: %v", encodeErr))
-	}
-}
-
-// stampRootSpanError records the failure identity on the root span. A request
-// rejected before dispatch has no llm.call span to carry it.
-func stampRootSpanError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostError) {
-	if bifrostErr == nil {
-		return
-	}
-	tracer, ok := ctx.UserValue(schemas.BifrostContextKeyTracer).(schemas.Tracer)
-	if !ok || tracer == nil {
-		return
-	}
-	traceID, _ := ctx.UserValue(schemas.BifrostContextKeyTraceID).(string)
-	if traceID == "" {
-		return
-	}
-	// A nil span ID resolves to the root span.
-	span := tracer.SpanFromHandle(tracer.GetSpanHandleByID(traceID, nil))
-	if span == nil {
-		return
-	}
-	span.SetAttributes(schemas.RootSpanErrorAttributes(bifrostErr,
-		schemas.ClassifyErrorType(bifrostErr, bifrostErr.ExtraFields.RequestType)))
-
-	// A request that reached a provider already propagated its resolved identity up.
-	ef := bifrostErr.ExtraFields
-	if _, exists := span.GetAttribute(schemas.AttrRequestModel); !exists && ef.OriginalModelRequested != "" {
-		span.SetAttribute(schemas.AttrRequestModel, ef.OriginalModelRequested)
-	}
-	if _, exists := span.GetAttribute(schemas.AttrProviderName); !exists && ef.Provider != "" {
-		span.SetAttribute(schemas.AttrProviderName, schemas.OTelProviderName(ef.Provider))
-		span.SetAttribute(schemas.AttrBifrostProviderName, string(ef.Provider))
 	}
 }
 
@@ -573,14 +540,47 @@ const SavedNotAppliedCode = "saved_not_applied"
 // saved names the change ("Team updated"), with the code SavedNotAppliedCode. The answer carries no
 // error text or ID; the failure itself is logged where it happened.
 func SendReloadFailure(ctx *fasthttp.RequestCtx, saved string) {
+	sendSaveFailures(ctx, []string{reloadFailure(saved)}, true)
+}
+
+// SendRestartNoticeFailure answers a write that is saved and needs a restart, but whose notice saying
+// so could not be saved, with a 500 that tells the caller to restart. saved names the change ("Proxy
+// config updated"). loaded is false when the in-memory reload after the write failed too: the answer
+// then names that failure first and carries SavedNotAppliedCode, as SendReloadFailure's does.
+func SendRestartNoticeFailure(ctx *fasthttp.RequestCtx, saved string, loaded bool) {
+	failures := []string{restartNoticeFailure(saved)}
+	if !loaded {
+		failures = append([]string{reloadFailure(saved)}, failures...)
+	}
+	sendSaveFailures(ctx, failures, !loaded)
+}
+
+// reloadFailure is the sentence naming saved, a change written whose in-memory reload failed.
+func reloadFailure(saved string) string {
+	return saved + " in database but failed to reload in-memory state"
+}
+
+// restartNoticeFailure is the sentence naming saved, a change written that needs a restart, whose
+// notice saying so could not be saved.
+func restartNoticeFailure(saved string) string {
+	return saved + ", but the restart notice could not be saved. Restart Bifrost for all changes to take effect"
+}
+
+// sendSaveFailures answers a write that saved what it was asked to but some of whose steps after a
+// commit failed, with one 500 naming each failure in order, so none hides another. It carries
+// SavedNotAppliedCode when notLoaded: memory did not follow a saved change. The answer carries no
+// error text; each failure is logged where it happened.
+func sendSaveFailures(ctx *fasthttp.RequestCtx, failures []string, notLoaded bool) {
+	message := strings.Join(failures, "; ")
+	if !notLoaded {
+		SendError(ctx, fasthttp.StatusInternalServerError, message)
+		return
+	}
 	code := SavedNotAppliedCode
 	statusCode := fasthttp.StatusInternalServerError
 	SendBifrostError(ctx, &schemas.BifrostError{
 		StatusCode: &statusCode,
-		Error: &schemas.ErrorField{
-			Code:    &code,
-			Message: saved + " in database but failed to reload in-memory state",
-		},
+		Error:      &schemas.ErrorField{Code: &code, Message: message},
 	})
 }
 
@@ -610,8 +610,9 @@ func MissingDependency(handler, param string) error {
 }
 
 // reloadGrantingVirtualKeys refreshes, in one batched reload through governanceManager, which is
-// never nil, the virtual keys holding a grant that a change to what they grant (an MCP client, an
-// agent, a relay, a Virtual MCP) just touched. Each id is reloaded once and empty ids are skipped.
+// never nil, the virtual keys holding a grant that a create or update of what they grant (an MCP
+// client, an agent) just touched; a delete's removal re-reads them through the live store's links.
+// Each id is reloaded once and empty ids are skipped.
 // The change itself is already saved, so the reload's error is returned for the caller to answer:
 // the keys keep their previous records until it succeeds.
 func reloadGrantingVirtualKeys(ctx context.Context, governanceManager GovernanceManager, idSets ...[]string) error {

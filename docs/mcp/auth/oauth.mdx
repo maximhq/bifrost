@@ -189,7 +189,7 @@ For applications without a client secret, omit `client_secret` and Bifrost will 
 
 ## Client ID Metadata Documents
 
-Bifrost publishes a client metadata document describing itself: its name, the redirect URI it signs in with, and that it is a public client with no secret. An authorization server that supports these documents accepts the document's address as the client ID and reads it during sign-in, so nothing has to be registered beforehand and there is no client secret to manage.
+Bifrost publishes a client metadata document describing itself: its [name](#client-name-website-and-logo), the redirect URI it signs in with, and that it is a public client with no secret. An authorization server that supports these documents accepts the document's address as the client ID and reads it during sign-in, so nothing has to be registered beforehand and there is no client secret to manage.
 
 When **Client ID** is left blank, Bifrost uses its document automatically when all of these hold, and falls back to [Dynamic Client Registration](#dynamic-client-registration-rfc-7591) otherwise:
 
@@ -273,6 +273,70 @@ Bifrost will:
 <Warning>
 The `redirect_uri` Bifrost registers with the upstream provider is locked to Bifrost's current public URL (`mcp_external_client_url`, or the request `Host` header if unset). If you change Bifrost's public URL later, the upstream provider will reject the next authorize call with **"Invalid redirect URI"**. Plain reauthorization reuses the registered client, so it cannot fix the mismatch on its own: use [Reauthorize with a new client](#reauthorizing-with-a-new-client) so Bifrost re-runs DCR against the new URL. (For manually registered credentials, add the new redirect URI in the provider's dashboard instead, then [reauthorize](#reauthorization).)
 </Warning>
+
+---
+
+## Client name, website and logo
+
+When a user signs in to an upstream MCP server through Bifrost, that server's consent screen names the application asking for access. By default it shows **Bifrost MCP Gateway**. You can replace it with your own name, and add your website and logo, so users see a name they recognize.
+
+| Setting | What users see | When left empty |
+|---------|----------------|-----------------|
+| **Client name** | The application name on the consent screen | `Bifrost MCP Gateway` |
+| **Client website URL** | A link to the application's website | Bifrost's own public URL in the [client metadata document](#client-id-metadata-documents); nothing is sent with [Dynamic Client Registration](#dynamic-client-registration-rfc-7591) |
+| **Logo URL** | The logo next to the name | No logo |
+
+The same values are used for every upstream MCP server, both in Bifrost's client metadata document and when it registers through Dynamic Client Registration. Whether a server shows the website and logo is up to that server.
+
+<Tabs>
+<Tab title="Web UI">
+
+Open **MCP Settings** > **Advanced Settings**, fill in the fields under **Client identity**, then save.
+
+</Tab>
+<Tab title="API">
+
+`PUT /api/config` takes the whole `client_config`, so read the current one, set the fields, and send it back. Both calls need the admin credentials:
+
+```bash
+curl -s -u "$BIFROST_ADMIN_USER:$BIFROST_ADMIN_PASSWORD" http://localhost:8080/api/config \
+  | jq '{client_config: (.client_config + {
+      mcp_oauth_client_name: "Acme AI Gateway",
+      mcp_oauth_client_uri: "https://acme.example.com",
+      mcp_oauth_logo_uri: "https://acme.example.com/logo.png"
+    })}' \
+  | curl -X PUT -u "$BIFROST_ADMIN_USER:$BIFROST_ADMIN_PASSWORD" http://localhost:8080/api/config \
+      -H "Content-Type: application/json" -d @-
+```
+
+A `client_config` without one of these fields keeps its current value. Send `""` to go back to the default.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "client": {
+    "mcp_oauth_client_name": "Acme AI Gateway",
+    "mcp_oauth_client_uri": "https://acme.example.com",
+    "mcp_oauth_logo_uri": "https://acme.example.com/logo.png"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+- The name can be up to 255 bytes and cannot contain control characters.
+- The website and logo must be HTTPS URLs of up to 512 bytes, without a username, password or fragment (`#...`).
+- The upstream server loads the logo itself, so host it somewhere that server can reach.
+
+A change does not reach every server at once:
+
+- **Servers using the client metadata document** pick it up the next time they read the document. They may cache it, so this can take a while.
+- **A document you [host yourself](#hosting-the-document-yourself)** has to be published again, since your copy still carries the old values.
+- **Servers Bifrost registered with through Dynamic Client Registration** keep the name they were given at registration. Use [Reauthorize with a new client](#reauthorizing-with-a-new-client) to register again with the new values.
+- **Servers with a client ID you entered by hand** show whatever you set when you registered that client with them.
 
 ---
 

@@ -1029,6 +1029,7 @@ MCP client operations are exported as `mcp.client.operation.duration` (histogram
 | `metrics_push_interval` | `integer` | ❌ No | Push interval in seconds (default: `15`, range: 1-300) |
 | `metrics_headers` | `object` | ❌ No | Extra headers sent only to the metrics endpoint, overlaid on `headers`. See [Per-signal headers](#per-signal-headers) |
 | `overhead_breakdown_enabled` | `boolean` | ❌ No | Export the per-component overhead histogram `bifrost_overhead_component_microseconds`. Requires `metrics_enabled: true` (no metric is exported otherwise). Default `false`. See [Overhead breakdown](#overhead-breakdown) |
+| `custom_labels` | `string[]` | ❌ No | Extra label names added to the pushed metrics, filled per request. Requires `metrics_enabled: true`. See [Custom labels](#custom-labels) |
 
 <Note>
 The collector is dialed lazily, so an unreachable metrics endpoint never blocks Bifrost startup or request handling. Metrics that fail to push are dropped and retried on the next interval.
@@ -1239,6 +1240,7 @@ The metric is **off by default**. Enable it per profile with `overhead_breakdown
           {
             "service_name": "bifrost",
             "protocol": "http",
+            "traces_enabled": false,
             "metrics_enabled": true,
             "metrics_endpoint": "http://otel-collector:4318/v1/metrics",
             "overhead_breakdown_enabled": true
@@ -1253,6 +1255,67 @@ The metric is **off by default**. Enable it per profile with `overhead_breakdown
 <Note>
 The breakdown is computed from completed trace spans, so it only populates when tracing/observability is active for the request. With tracing off, `bifrost_overhead_component_microseconds` stays empty even when `overhead_breakdown_enabled` is on.
 </Note>
+
+### Custom labels
+
+`custom_labels` adds your own dimensions to the pushed metrics, such as an internal application ID or an environment name. List the label names on the profile, and Bifrost fills each one per request.
+
+Set it per profile with `custom_labels` (a sibling of `metrics_enabled`), or enter the names in the **Custom Labels** field on the Metrics tab of the **Observability → OpenTelemetry** page in the UI.
+
+```json
+{
+  "plugins": [
+    {
+      "enabled": true,
+      "name": "otel",
+      "config": {
+        "profiles": [
+          {
+            "service_name": "bifrost",
+            "protocol": "http",
+            "traces_enabled": false,
+            "metrics_enabled": true,
+            "metrics_endpoint": "http://otel-collector:4318/v1/metrics",
+            "custom_labels": ["app_id", "environment"]
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+Each label takes its value from the first source that has one:
+
+1. **A request header.** Send `x-bf-dim-<label>` with the request.
+2. **A plugin.** A [custom plugin](/plugins/getting-started) can compute the value, for example from several request headers, and store it on the request context under the label name.
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "x-bf-dim-app_id: billing" \
+  -H "x-bf-dim-environment: production" \
+  -d '{
+    "model": "openai/gpt-4o-mini",
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'
+```
+
+```go
+// In a plugin's PreLLMHook
+ctx.SetValue(schemas.BifrostContextKey("app_id"), "billing")
+```
+
+Things to know:
+
+- The labels are added to every metric in [Pushed Metrics](#pushed-metrics) except the `http_*` ones.
+- A label with no value for a request is exported as an empty string, so every data point of a metric has the same label set.
+- A value set by a plugin applies to model requests. For MCP and Agent Gateway metrics, send the `x-bf-dim-*` header.
+- A name that Bifrost already uses as a label, such as `model` or `status_code`, is ignored.
+
+<Warning>
+Every distinct value of a custom label creates a new metric series. Use labels with a bounded set of values (application, environment, tenant tier), not request or user IDs.
+</Warning>
 
 ### OTEL Collector Configuration
 

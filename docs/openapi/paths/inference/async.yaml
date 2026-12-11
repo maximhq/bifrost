@@ -30,6 +30,8 @@ async-chat-completions:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -65,6 +67,8 @@ async-text-completions:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -100,6 +104,8 @@ async-responses:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -134,6 +140,8 @@ async-embeddings:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -169,6 +177,8 @@ async-speech:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -204,6 +214,8 @@ async-transcriptions:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -239,6 +251,8 @@ async-image-generation:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -277,6 +291,8 @@ async-image-edit:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -311,6 +327,8 @@ async-image-variation:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -662,6 +680,8 @@ async-rerank:
               $ref: '../../schemas/inference/async.yaml#/AsyncJobResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
     security:
@@ -721,6 +741,9 @@ components:
       description: |
         Time-to-live in seconds for the job result after completion. Defaults to 3600 (1 hour).
         After expiry, the job result is automatically cleaned up.
+        The value is capped at 2592000 (30 days). If the configured default
+        `client.async_job_result_ttl` is longer than 30 days, that default is the cap instead.
+        A larger value is clamped to the cap; the request is not rejected.
       schema:
         type: integer
         default: 3600

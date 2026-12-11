@@ -1223,6 +1223,19 @@ func (a anthropicRootAliasAccount) GetConfigForProvider(p schemas.ModelProvider)
 	return &schemas.ProviderConfig{NetworkConfig: network, ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize}, nil
 }
 
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (anthropicRootAliasAccount) GetConfiguredMCPClients() ([]string, error) { return nil, nil }
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (anthropicRootAliasAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (anthropicRootAliasAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
 // TestAnthropicRouterServesMessagesAtRootAndPrefix dispatches real requests through the registered
 // routes: a client whose base URL is the bare gateway (ANTHROPIC_BASE_URL=https://host) reaches
 // /v1/messages and /v1/messages/count_tokens exactly as it does under /anthropic, and the root
