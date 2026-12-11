@@ -810,6 +810,8 @@ export interface LogEntry {
 	customer_names?: string[];
 	business_unit_ids?: string[];
 	business_unit_names?: string[];
+	// Every organization record the request is attributed to, as "<entity_type>:<id>".
+	entity_ids?: string[];
 	project_id?: string;
 	project_name?: string;
 	user_id?: string;
@@ -970,6 +972,8 @@ export interface LogFilters {
 	team_ids?: string[];
 	customer_ids?: string[];
 	business_unit_ids?: string[];
+	// Organization records as "<entity_type>:<id>", sent as repeated entity= params and ANDed.
+	entity?: string[];
 	project_ids?: string[];
 	topic_ids?: string[]; // Warp topics the request was filed under
 	apps?: string[]; // Backend-detected client apps
@@ -1515,6 +1519,8 @@ export interface MCPToolLogEntry {
 	customer_names?: string[];
 	business_unit_ids?: string[];
 	business_unit_names?: string[];
+	// Every organization record the request is attributed to, as "<entity_type>:<id>".
+	entity_ids?: string[];
 	budget_ids?: string[];
 	rate_limit_ids?: string[];
 	project_id?: string | null;
@@ -1555,6 +1561,8 @@ export interface MCPToolLogFilters {
 	team_ids?: string[];
 	customer_ids?: string[];
 	business_unit_ids?: string[];
+	// Organization records as "<entity_type>:<id>", sent as repeated entity= params and ANDed.
+	entity?: string[];
 	project_ids?: string[];
 	device_ids?: string[];
 

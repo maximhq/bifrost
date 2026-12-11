@@ -641,13 +641,17 @@ func applyLogDenormalizations(entry *logstore.Log, source *logstore.Log) {
 	entry.CustomerNamesParsed = source.CustomerNamesParsed
 	entry.BusinessUnitIDsParsed = source.BusinessUnitIDsParsed
 	entry.BusinessUnitNamesParsed = source.BusinessUnitNamesParsed
+	entry.EntityIDsParsed = source.EntityIDsParsed
 	entry.ClusterNodeID = source.ClusterNodeID
 	entry.Alias = source.Alias
 	entry.CanonicalModelName = source.CanonicalModelName
 	entry.AliasModelFamily = source.AliasModelFamily
 }
 
+// applyJobAttribution copies the job's create-time billing identity onto the aggregate row.
 func applyJobAttribution(entry *logstore.Log, job *cstables.TableProviderJob) {
+	// The job's own team and customer join whatever records the source row carried.
+	defer entry.ApplyEntityContext(nil)
 	entry.SelectedKeyID = job.SelectedKeyID
 	entry.VirtualKeyID = job.VirtualKeyID
 	entry.BudgetIDs = job.BudgetIDs

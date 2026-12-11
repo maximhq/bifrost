@@ -31,6 +31,7 @@ const Agent_MULTI_FILTER_KEYS = [
 	"team_id",
 	"customer_id",
 	"business_unit_id",
+	"entity",
 	"project_id",
 	"status",
 	"record_kind",

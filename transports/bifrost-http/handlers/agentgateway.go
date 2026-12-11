@@ -730,6 +730,11 @@ func parseAgentHistorySearch(ctx *fasthttp.RequestCtx) (logstore.AgentLogHistory
 		DeliveryID: value("delivery_id"), AttemptID: value("attempt_id"), CallerCorrelationID: value("caller_correlation_id"), EventType: values("event_type"), TaskState: values("task_state"), Status: values("status"), RecordKind: values("record_kind"),
 		Search: value("search"), GroupSessions: args.GetBool("group_sessions"),
 	}
+	entityIDs, err := parseEntityFilter(args)
+	if err != nil {
+		return filter, logstore.PaginationOptions{}, err
+	}
+	filter.EntityIDs = entityIDs
 	for name, target := range map[string]**time.Time{"start_time": &filter.StartTime, "end_time": &filter.EndTime} {
 		if raw := value(name); raw != "" {
 			parsed, err := time.Parse(time.RFC3339Nano, raw)

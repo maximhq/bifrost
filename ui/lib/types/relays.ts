@@ -302,6 +302,8 @@ export interface RelayLog {
 	customer_name?: string;
 	business_unit_id?: string;
 	business_unit_name?: string;
+	// Every organization record the request is attributed to, as "<entity_type>:<id>".
+	entity_ids?: string[];
 	project_id?: string;
 	project_name?: string;
 	session_id?: string; // session identity resolved at ingress (x-bf-session-id), as on LLM and MCP rows
@@ -332,6 +334,8 @@ export interface RelayLogFilters {
 	team_ids?: string[];
 	customer_ids?: string[];
 	business_unit_ids?: string[];
+	// Organization records as "<entity_type>:<id>", sent as repeated entity= params and ANDed.
+	entity?: string[];
 	project_ids?: string[];
 	apps?: string[];
 	billable?: boolean;

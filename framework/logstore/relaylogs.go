@@ -84,6 +84,7 @@ type RelayLog struct {
 	CustomerNames           *string               `gorm:"type:text" json:"-"` // JSON serialized []string
 	BusinessUnitIDs         *string               `gorm:"type:text" json:"-"` // JSON serialized []string
 	BusinessUnitNames       *string               `gorm:"type:text" json:"-"` // JSON serialized []string
+	EntityIDs               *string               `gorm:"type:text" json:"-"` // JSON []string of "<entity_type>:<id>"
 	BudgetIDs               *string               `gorm:"type:text" json:"-"`
 	RateLimitIDs            *string               `gorm:"type:text" json:"-"`
 	RequestID               string                `gorm:"type:varchar(255);index:idx_relay_logs_request_id;not null" json:"request_id"`
@@ -110,6 +111,7 @@ type RelayLog struct {
 	CustomerNamesParsed     []string              `gorm:"-" json:"customer_names,omitempty"`
 	BusinessUnitIDsParsed   []string              `gorm:"-" json:"business_unit_ids,omitempty"`
 	BusinessUnitNamesParsed []string              `gorm:"-" json:"business_unit_names,omitempty"`
+	EntityIDsParsed         []string              `gorm:"-" json:"entity_ids,omitempty"`
 	// Content retained as hidden (retain_content_in_object_storage with content logging off) that
 	// has no body column: the full path with its query string, and the error with its raw request
 	// and response. The hybrid store writes them to the row's object only; the database row keeps
@@ -207,6 +209,7 @@ func (l *RelayLog) SerializeFields() error {
 		{"team ids", l.TeamIDsParsed, &l.TeamIDs}, {"team names", l.TeamNamesParsed, &l.TeamNames},
 		{"customer ids", l.CustomerIDsParsed, &l.CustomerIDs}, {"customer names", l.CustomerNamesParsed, &l.CustomerNames},
 		{"business unit ids", l.BusinessUnitIDsParsed, &l.BusinessUnitIDs}, {"business unit names", l.BusinessUnitNamesParsed, &l.BusinessUnitNames},
+		{"entity ids", l.EntityIDsParsed, &l.EntityIDs},
 	} {
 		if len(column.parsed) == 0 {
 			continue
@@ -265,6 +268,7 @@ func (l *RelayLog) DeserializeFields() error {
 	unmarshal(l.CustomerNames, &l.CustomerNamesParsed)
 	unmarshal(l.BusinessUnitIDs, &l.BusinessUnitIDsParsed)
 	unmarshal(l.BusinessUnitNames, &l.BusinessUnitNamesParsed)
+	unmarshal(l.EntityIDs, &l.EntityIDsParsed)
 	unmarshal(l.Metadata, &l.MetadataParsed)
 	unmarshal(l.RequestHeaders, &l.RequestHeadersParsed)
 	l.ErrorDetailsParsed = nil
@@ -299,6 +303,7 @@ type RelayLogFilters struct {
 	TeamIDs            []string   `json:"team_ids,omitempty"`
 	CustomerIDs        []string   `json:"customer_ids,omitempty"`
 	BusinessUnitIDs    []string   `json:"business_unit_ids,omitempty"`
+	EntityIDs          []string   `json:"entity_ids,omitempty"` // "<entity_type>:<id>" records the call must be attributed to, all of them
 	ProjectIDs         []string   `json:"project_ids,omitempty"`
 	Apps               []string   `json:"apps,omitempty"`
 	Billable           *bool      `json:"billable,omitempty"`
@@ -436,6 +441,10 @@ func (s *RDBLogStore) applyRelayLogFilters(query *gorm.DB, f RelayLogFilters) *g
 			sql, args := dimensionMembershipFilterSQL(s.db.Dialector.Name(), dimension.scalar, dimension.array, dimension.values)
 			query = query.Where(sql, args...)
 		}
+	}
+	if len(f.EntityIDs) > 0 {
+		sql, args := entityIDsFilterSQL(s.db.Dialector.Name(), f.EntityIDs)
+		query = query.Where(sql, args...)
 	}
 	if f.Billable != nil {
 		query = query.Where("billable = ?", *f.Billable)

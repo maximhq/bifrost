@@ -1,6 +1,7 @@
 import { InteractiveValue, type FilterTarget } from "./interactiveValue";
 import { formatLatency } from "@/app/workspace/dashboard/utils/chartUtils";
 import BlockHeader from "@/app/workspace/logs/views/blockHeader";
+import { LogEntityRows } from "@/app/workspace/logs/views/logEntityRows";
 import LogEntryDetailsView from "@/app/workspace/logs/views/logEntryDetailsView";
 import PluginLogsView from "@/app/workspace/logs/views/pluginLogsView";
 import { OverheadBreakdown } from "@/components/logs/overheadBreakdown";
@@ -1144,6 +1145,7 @@ export function AgentLogDetailView({
 										}
 									/>
 								))}
+								<LogEntityRows entityIds={displayLog.entity_ids} />
 							</div>
 						</div>
 						{diagnosticSections

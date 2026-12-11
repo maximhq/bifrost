@@ -10,6 +10,7 @@ import {
 	Pagination,
 } from "@/lib/types/logs";
 import { getPeriodTimezone } from "@/lib/utils/timeRange";
+import { withEntityParams } from "@/lib/utils/entityRefs";
 import { baseApi } from "./baseApi";
 
 // Helper function to build MCP filter params
@@ -77,7 +78,7 @@ export const mcpLogsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters, pagination }) => ({
-				url: "/mcp-logs",
+				url: withEntityParams("/mcp-logs", filters.entity),
 				params: {
 					limit: pagination.limit,
 					offset: pagination.offset,
@@ -105,7 +106,7 @@ export const mcpLogsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters, comparePrevious }) => ({
-				url: "/mcp-logs/stats",
+				url: withEntityParams("/mcp-logs/stats", filters.entity),
 				params: { ...buildMCPFilterParams(filters), ...(comparePrevious ? { compare_to_previous: "true" } : {}) },
 			}),
 			providesTags: ["MCPLogs"],
@@ -133,7 +134,7 @@ export const mcpLogsApi = baseApi.injectEndpoints({
 		// Get MCP tool call volume histogram
 		getMCPHistogram: builder.query<MCPHistogramResponse, { filters: MCPToolLogFilters }>({
 			query: ({ filters }) => ({
-				url: "/mcp-logs/histogram",
+				url: withEntityParams("/mcp-logs/histogram", filters.entity),
 				params: buildMCPFilterParams(filters),
 			}),
 			providesTags: ["MCPLogs"],
@@ -142,7 +143,7 @@ export const mcpLogsApi = baseApi.injectEndpoints({
 		// Get MCP latency percentiles, in the /logs/histogram/latency shape
 		getMCPLatencyHistogram: builder.query<LatencyHistogramResponse, { filters: MCPToolLogFilters }>({
 			query: ({ filters }) => ({
-				url: "/mcp-logs/histogram/latency",
+				url: withEntityParams("/mcp-logs/histogram/latency", filters.entity),
 				params: buildMCPFilterParams(filters),
 			}),
 			providesTags: ["MCPLogs"],
@@ -151,7 +152,7 @@ export const mcpLogsApi = baseApi.injectEndpoints({
 		// Get MCP cost histogram
 		getMCPCostHistogram: builder.query<MCPCostHistogramResponse, { filters: MCPToolLogFilters }>({
 			query: ({ filters }) => ({
-				url: "/mcp-logs/histogram/cost",
+				url: withEntityParams("/mcp-logs/histogram/cost", filters.entity),
 				params: buildMCPFilterParams(filters),
 			}),
 			providesTags: ["MCPLogs"],
@@ -160,7 +161,7 @@ export const mcpLogsApi = baseApi.injectEndpoints({
 		// Get top MCP tools by call count
 		getMCPTopTools: builder.query<MCPTopToolsResponse, { filters: MCPToolLogFilters }>({
 			query: ({ filters }) => ({
-				url: "/mcp-logs/histogram/top-tools",
+				url: withEntityParams("/mcp-logs/histogram/top-tools", filters.entity),
 				params: buildMCPFilterParams(filters),
 			}),
 			providesTags: ["MCPLogs"],

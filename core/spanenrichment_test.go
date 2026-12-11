@@ -58,6 +58,7 @@ var derivedDimSources = []struct {
 	want     any
 }{
 	{schemas.AttrBifrostApp, schemas.BifrostContextKeyUserAgent, "claude-code/1.0", "Claude Code"},
+	{schemas.AttrBifrostEntityIDs, schemas.BifrostContextKeyGovernanceEntities, []schemas.EntityRef{{Type: "region", ID: "emea"}, {Type: "region", ID: "emea"}}, []string{"region:emea"}},
 }
 
 // TestDerivedContextSpanAttributesEmit pins the derivation, not just the wiring.

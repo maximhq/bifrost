@@ -2651,6 +2651,8 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		entry.CustomerNamesParsed = customerNames
 	}
 	applyGrantAttribution(ctx, entry)
+	// After the per-type fields, so the grant's teams and customers are folded in too.
+	entry.ApplyEntityContext(ctx)
 	entry.MetadataParsed = pending.InitialData.Metadata
 	if pending.InitialData.Safeguards != nil {
 		safeguards := *pending.InitialData.Safeguards

@@ -1,4 +1,5 @@
 import { useTranslation } from "react-i18next";
+import { EntityRecordsFilter } from "@/components/filters/entityRecordsFilter";
 import { FilterSidebarTrigger } from "@/components/filters/filterSidebarTrigger";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -145,6 +146,7 @@ export function LogsFilterSidebar({ filters, onFiltersChange }: LogsSidebarProps
 					<TeamFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<CustomerFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<BusinessUnitFilter filters={filters} onFiltersChange={onFiltersChange} />
+					<EntityRecordsFilter filters={filters} onFiltersChange={onFiltersChange} testIdPrefix="logs-entity-filter" />
 					<ProjectFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<TopicFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<SessionFilter filters={filters} onFiltersChange={onFiltersChange} />

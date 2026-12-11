@@ -1,5 +1,6 @@
 import { formatLatency } from "@/app/workspace/dashboard/utils/chartUtils";
 import BlockHeader from "@/app/workspace/logs/views/blockHeader";
+import { LogEntityRows } from "@/app/workspace/logs/views/logEntityRows";
 import LogEntryDetailsView from "@/app/workspace/logs/views/logEntryDetailsView";
 import { LogErrorCard } from "@/app/workspace/logs/views/logErrorCard";
 import PluginLogsView from "@/app/workspace/logs/views/pluginLogsView";
@@ -770,6 +771,7 @@ export function MCPLogDetailView({
 										}
 									/>
 								))}
+								<LogEntityRows entityIds={displayLog.entity_ids} />
 								{(displayLog.virtual_key || displayLog.virtual_key_id) && (
 									<LogEntryDetailsView
 										className="w-full"
