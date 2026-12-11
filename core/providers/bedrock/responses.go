@@ -2209,7 +2209,7 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 		for i, tool := range request.ToolConfig.Tools {
 			if tool.ToolSpec != nil {
 				if tool.ToolSpec.Description != nil && *tool.ToolSpec.Description == "" {
-					return nil, fmt.Errorf("1 validation error detected: Value '' at 'toolConfig.tools.%d.member.toolSpec.description' failed to satisfy constraint: Member must have length greater than or equal to 1", i+1)
+					return nil, &ValidationError{Message: fmt.Sprintf("1 validation error detected: Value '' at 'toolConfig.tools.%d.member.toolSpec.description' failed to satisfy constraint: Member must have length greater than or equal to 1", i+1)}
 				}
 				bifrostTool := schemas.ResponsesTool{
 					Type:                  schemas.ResponsesToolTypeFunction,

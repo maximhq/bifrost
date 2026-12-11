@@ -1932,8 +1932,19 @@ func TestConverseToolEmptyDescriptionUsesFallback(t *testing.T) {
 				}},
 			},
 		}
-		if _, err := converseReq.ToBifrostResponsesRequest(ctx); err == nil {
+		_, err := converseReq.ToBifrostResponsesRequest(ctx)
+		if err == nil {
 			t.Fatal("expected native Converse ingress to reject empty toolSpec.description")
+		}
+		wrapped := fmt.Errorf("failed to convert bedrock request: %w", err)
+		bedrockErr := ToBedrockError(&schemas.BifrostError{
+			Error: &schemas.ErrorField{Message: "failed to convert request to Bifrost format", Error: wrapped},
+		})
+		if bedrockErr.Type != "ValidationException" {
+			t.Errorf("__type = %q, want ValidationException", bedrockErr.Type)
+		}
+		if !strings.Contains(bedrockErr.Message, "toolConfig.tools.1.member.toolSpec.description") {
+			t.Errorf("message = %q, want the validation detail", bedrockErr.Message)
 		}
 	})
 

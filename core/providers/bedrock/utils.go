@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -4317,6 +4318,15 @@ func convertToolCallToContentBlock(ctx context.Context, toolCall schemas.ChatAss
 	}
 }
 
+// ValidationError is a request validation failure that ToBedrockError reports
+// to clients as a Bedrock ValidationException.
+type ValidationError struct {
+	Message string
+}
+
+// Error returns the validation message.
+func (e *ValidationError) Error() string { return e.Message }
+
 // ToBedrockError converts a BifrostError to BedrockError
 // This is a standalone function similar to ToAnthropicChatCompletionError
 func ToBedrockError(bifrostErr *schemas.BifrostError) *BedrockError {
@@ -4331,6 +4341,11 @@ func ToBedrockError(bifrostErr *schemas.BifrostError) *BedrockError {
 	message := ""
 	if bifrostErr.Error != nil {
 		message = bifrostErr.Error.Message
+	}
+
+	var validationErr *ValidationError
+	if bifrostErr.Error != nil && errors.As(bifrostErr.Error.Error, &validationErr) {
+		return &BedrockError{Type: "ValidationException", Message: validationErr.Message}
 	}
 
 	bedrockErr := &BedrockError{
