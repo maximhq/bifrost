@@ -5,3 +5,4 @@
 - fix: /bedrock InvokeModel routes forward Claude Code auto-mode safeguards and return stop_details and safeguard_results; guardrail blocks report end_turn instead of refusal, and unary stop reasons translate max_output_tokens and content_filter like the stream does
 - fix: Bedrock logs a one-time warning when a request is blocked because the endpoint resolves to a private IP and network_config.allow_private_network is off (thanks [@Zeming-Yuan](https://github.com/Zeming-Yuan)!)
 - fix: the Bedrock Converse stream metadata event now includes metrics.latencyMs
+- fix: bedrock - Invoke responses keep the cache-write TTL usage breakdown (5m / 1h) (thanks [@gauravch-code](https://github.com/gauravch-code)!)
