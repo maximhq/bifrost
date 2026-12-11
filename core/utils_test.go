@@ -1197,6 +1197,34 @@ func TestClearContextForInternalRequestKeepsTheAnthropicStreamPromptUsageWitness
 	}
 }
 
+// passesKeyListToProvider decides both which keyed requests get every key and which keyless
+// requests get the single zero key, so it must keep the exact set the worker used before:
+// every batch, file, container and cached content operation except the creates.
+func TestPassesKeyListToProvider(t *testing.T) {
+	legacy := func(rt schemas.RequestType) bool {
+		return (isBatchRequestType(rt) && rt != schemas.BatchCreateRequest) ||
+			(isFileRequestType(rt) && rt != schemas.FileUploadRequest) ||
+			(isContainerRequestType(rt) && rt != schemas.ContainerCreateRequest && rt != schemas.ContainerFileCreateRequest) ||
+			(isCachedContentRequestType(rt) && rt != schemas.CachedContentCreateRequest)
+	}
+	for _, rt := range []schemas.RequestType{
+		schemas.BatchCreateRequest, schemas.BatchListRequest, schemas.BatchRetrieveRequest, schemas.BatchCancelRequest, schemas.BatchResultsRequest, schemas.BatchDeleteRequest,
+		schemas.FileUploadRequest, schemas.FileListRequest, schemas.FileRetrieveRequest, schemas.FileDeleteRequest, schemas.FileContentRequest,
+		schemas.ContainerCreateRequest, schemas.ContainerListRequest, schemas.ContainerRetrieveRequest, schemas.ContainerDeleteRequest,
+		schemas.ContainerFileCreateRequest, schemas.ContainerFileListRequest, schemas.ContainerFileRetrieveRequest, schemas.ContainerFileContentRequest, schemas.ContainerFileDeleteRequest,
+		schemas.CachedContentCreateRequest, schemas.CachedContentListRequest, schemas.CachedContentRetrieveRequest, schemas.CachedContentUpdateRequest, schemas.CachedContentDeleteRequest,
+		schemas.ListModelsRequest, schemas.ChatCompletionRequest, schemas.ResponsesRequest, schemas.ResponsesRetrieveRequest,
+		schemas.VideoListRequest, schemas.VideoRetrieveRequest, schemas.PassthroughRequest,
+	} {
+		if got, want := passesKeyListToProvider(rt), legacy(rt); got != want {
+			t.Errorf("%s: passesKeyListToProvider = %v, want %v", rt, got, want)
+		}
+	}
+	if !passesKeyListToProvider(schemas.FileContentRequest) {
+		t.Fatal("file content must walk the key list")
+	}
+}
+
 // Only a video edit that names an existing video is walked across keys; one that uploads content keeps normal key selection.
 func TestIsKeyScopedLookupRequest_VideoEdit(t *testing.T) {
 	byID := &schemas.BifrostRequest{RequestType: schemas.VideoEditRequest, VideoEditRequest: &schemas.BifrostVideoEditRequest{Input: &schemas.VideoEditInput{Video: schemas.VideoInput{ID: "video_1"}}}}
