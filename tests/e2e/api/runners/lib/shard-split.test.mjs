@@ -14,7 +14,7 @@
 //
 // Run directly: `node shard-split.test.mjs`.
 import assert from "node:assert";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve, join } from "node:path";
@@ -839,6 +839,15 @@ test("Gnani folder and model take precedence over provider names in prompts", ()
   for (const other of ["openai", "openrouter"]) {
     assert.deepEqual(runFilter(["--provider", other], { source }), []);
   }
+});
+
+test("an explicit Gnani run requires a key or the configured-gateway override", () => {
+  const result = spawnSync("make", [
+    "-o", "install-newman", "run-provider-harness-test", "PROVIDER=gnani",
+    "GNANI_API_KEY=", "GNANI_CONFIGURED=", "EXPOSE_ENV=:", "USE_NODE=:",
+  ], { cwd: dirname(MAKEFILE), encoding: "utf8", timeout: 10000 });
+  assert.strictEqual(result.status, 2, result.stderr);
+  assert.match(result.stderr, /Gnani harness requires GNANI_API_KEY or GNANI_CONFIGURED=1/);
 });
 
 rmSync(WORK, { recursive: true, force: true });

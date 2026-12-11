@@ -29,6 +29,11 @@ func decodeChatResponse(body []byte, response *schemas.BifrostChatResponse, requ
 			msg = choice.Message
 			sources = wire.Get("message.web_search.sources")
 		}
+		var answer string
+		if msg != nil && msg.Content != nil && msg.Content.ContentStr != nil {
+			answer = *msg.Content.ContentStr
+		}
+		code := backtickCodeSpans(answer)
 		for _, source := range sources.Array() {
 			url, title := source.Get("url").String(), source.Get("title").String()
 			if url == "" {
@@ -40,20 +45,23 @@ func decodeChatResponse(body []byte, response *schemas.BifrostChatResponse, requ
 			}
 			response.Citations = append(response.Citations, url)
 			response.SearchResults = append(response.SearchResults, result)
-			if msg == nil || msg.Content == nil || msg.Content.ContentStr == nil || !source.Get("id").Exists() {
+			if answer == "" || !source.Get("id").Exists() {
 				continue
 			}
 			marker := "[" + strconv.FormatInt(source.Get("id").Int(), 10) + "]"
-			content := *msg.Content.ContentStr
-			offset, codeTicks := 0, 0
+			content, spans := answer, code
+			offset := 0
 			for {
 				before, after, found := strings.Cut(content, marker)
 				if !found {
 					break
 				}
 				start := offset + utf8.RuneCountInString(before)
-				codeTicks = scanCodeDelimiters(before, codeTicks)
-				if codeTicks == 0 {
+				byteIndex := len(answer) - len(after) - len(marker)
+				for len(spans) > 0 && spans[0].end <= byteIndex {
+					spans = spans[1:]
+				}
+				if len(spans) == 0 || byteIndex < spans[0].start {
 					if msg.ChatAssistantMessage == nil {
 						msg.ChatAssistantMessage = &schemas.ChatAssistantMessage{}
 					}
@@ -69,20 +77,83 @@ func decodeChatResponse(body []byte, response *schemas.BifrostChatResponse, requ
 	return req, resp, nil
 }
 
-// Track backtick runs across markers so indexes inside inline and fenced code stay literal.
-func scanCodeDelimiters(text string, open int) int {
-	for {
-		_, rest, found := strings.Cut(text, "`")
-		if !found {
-			return open
+type codeSpan struct{ start, end int }
+
+// Backtick fences end on a matching or longer fence, or at the end of the answer.
+// Inline spans can cross lines within a paragraph and require equal-length delimiters.
+func backtickCodeSpans(text string) []codeSpan {
+	if !strings.Contains(text, "`") {
+		return nil
+	}
+	var spans, ticks []codeSpan
+	var pos, fenceStart, fenceSize int
+	for line := range strings.SplitAfterSeq(text, "\n") {
+		end := pos + len(line)
+		trimmed := strings.TrimLeft(line, " ")
+		rest := strings.TrimLeft(trimmed, "`")
+		size := len(trimmed) - len(rest)
+		fence := len(line)-len(trimmed) <= 3 && size >= 3
+		switch {
+		case fenceSize > 0:
+			if fence && size >= fenceSize && strings.Trim(rest, " \t\r\n") == "" {
+				spans = append(spans, codeSpan{fenceStart, end})
+				fenceSize = 0
+			}
+		case fence && !strings.Contains(rest, "`"):
+			spans = appendInlineCodeSpans(spans, text, ticks)
+			ticks = ticks[:0]
+			fenceStart, fenceSize = pos, size
+		case strings.Trim(line, " \t\r\n") == "":
+			spans = appendInlineCodeSpans(spans, text, ticks)
+			ticks = ticks[:0]
+		default:
+			for cursor := 0; cursor < len(line); {
+				i := strings.IndexByte(line[cursor:], '`')
+				if i < 0 {
+					break
+				}
+				start := cursor + i
+				cursor = len(line) - len(strings.TrimLeft(line[start:], "`"))
+				ticks = append(ticks, codeSpan{pos + start, pos + cursor})
+			}
 		}
-		text = strings.TrimLeft(rest, "`")
-		run := 1 + len(rest) - len(text)
-		switch open {
-		case 0:
-			open = run
-		case run:
-			open = 0
+		pos = end
+	}
+	if fenceSize > 0 {
+		return append(spans, codeSpan{fenceStart, len(text)})
+	}
+	return appendInlineCodeSpans(spans, text, ticks)
+}
+
+func appendInlineCodeSpans(spans []codeSpan, text string, ticks []codeSpan) []codeSpan {
+	if len(ticks) < 2 {
+		return spans
+	}
+	// Count possible closers once. An unmatched run stays literal and cannot hide later spans.
+	remaining := make(map[int]int)
+	for _, tick := range ticks {
+		remaining[tick.end-tick.start]++
+	}
+	var start, open int
+	for _, tick := range ticks {
+		size := tick.end - tick.start
+		remaining[size]--
+		if open != 0 {
+			if size == open {
+				spans = append(spans, codeSpan{start, tick.end})
+				open = 0
+			}
+			continue
+		}
+		// Outside code, an odd number of backslashes escapes the first backtick.
+		i := tick.start
+		for i > 0 && text[i-1] == '\\' {
+			i--
+		}
+		escaped := (tick.start - i) % 2
+		if size > escaped && remaining[size-escaped] > 0 {
+			start, open = tick.start+escaped, size-escaped
 		}
 	}
+	return spans
 }

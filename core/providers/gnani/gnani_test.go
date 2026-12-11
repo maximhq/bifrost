@@ -257,40 +257,54 @@ func TestEvonForwardsNewModelIDs(t *testing.T) {
 }
 
 func TestEvonCitationOffsetsExcludeMarkdownCode(t *testing.T) {
-	const answer = "पुणे [1] `arr[1]`\n```go\narr[1]\n```\nपुणे [1]"
-	encoded, err := json.Marshal(answer)
-	require.NoError(t, err)
-	body := strings.Replace(completion, `"पुणे [1] आहे [1]"`, string(encoded), 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, body)
-	}))
-	defer server.Close()
-	ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	p := providerFor(t, server.URL)
-	chat, bErr := p.ChatCompletion(ctx, schemas.Key{}, chatRequest())
-	require.Nil(t, bErr)
-	annotations := chat.Choices[0].Message.Annotations
-	require.Len(t, annotations, 2)
-	response, bErr := p.Responses(ctx, schemas.Key{}, chatRequest().ToResponsesRequest())
-	require.Nil(t, bErr)
-	var output []schemas.ResponsesOutputMessageContentTextAnnotation
-	for _, item := range response.Output {
-		for _, part := range item.Content.ContentBlocks {
-			if part.Type == schemas.ResponsesOutputMessageContentTypeText {
-				output = part.Annotations
+	for _, tc := range []struct{ name, before, after string }{
+		{"inline and fenced code", "`arr[1]`\n```go\narr[1]\n```\n", ""},
+		{"unmatched backtick", "Use a ` character. ", ""},
+		{"escaped delimiters around prose", "Use \\` before ", " and \\` after."},
+		{"different length runs", "Use `` then `arr[1]`. ", ""},
+		{"nested literal backtick", "Use ``array `arr[1]` ``. ", ""},
+		{"backslash inside code", "`arr[1]\\`. ", ""},
+		{"longer closing fence", "\n```go\narr[1]\n````\n", ""},
+		{"unclosed fence", "", "\n```go\narr[1]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := "पुणे [1] " + tc.before
+			answer := prefix + "उत्तर [1]" + tc.after
+			encoded, err := json.Marshal(answer)
+			require.NoError(t, err)
+			body := strings.Replace(completion, `"पुणे [1] आहे [1]"`, string(encoded), 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, body)
+			}))
+			defer server.Close()
+			ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			p := providerFor(t, server.URL)
+			chat, bErr := p.ChatCompletion(ctx, schemas.Key{}, chatRequest())
+			require.Nil(t, bErr)
+			annotations := chat.Choices[0].Message.Annotations
+			require.Len(t, annotations, 2)
+			response, bErr := p.Responses(ctx, schemas.Key{}, chatRequest().ToResponsesRequest())
+			require.Nil(t, bErr)
+			var output []schemas.ResponsesOutputMessageContentTextAnnotation
+			for _, item := range response.Output {
+				for _, part := range item.Content.ContentBlocks {
+					if part.Type == schemas.ResponsesOutputMessageContentTypeText {
+						output = part.Annotations
+					}
+				}
 			}
-		}
-	}
-	require.Len(t, output, 2)
-	for i, start := range []int{5, len([]rune(answer)) - 3} {
-		require.Equal(t, start, annotations[i].URLCitation.StartIndex)
-		require.Equal(t, start, *output[i].StartIndex)
-		require.Equal(t, start+3, *output[i].EndIndex)
-		require.Equal(t, "url_citation", output[i].Type)
-		require.Equal(t, "Pune", *output[i].Title)
-		require.Equal(t, "https://example.org/pune", *output[i].URL)
+			require.Len(t, output, 2)
+			for i, start := range []int{5, len([]rune(prefix + "उत्तर "))} {
+				require.Equal(t, start, annotations[i].URLCitation.StartIndex)
+				require.Equal(t, start, *output[i].StartIndex)
+				require.Equal(t, start+3, *output[i].EndIndex)
+				require.Equal(t, "url_citation", output[i].Type)
+				require.Equal(t, "Pune", *output[i].Title)
+				require.Equal(t, "https://example.org/pune", *output[i].URL)
+			}
+		})
 	}
 }
 

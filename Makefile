@@ -2588,10 +2588,12 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 	GNANI_READY=""; GNANI_FILTER=""; \
 	if [ -n "$$GNANI_API_KEY" ] || [ "$$GNANI_CONFIGURED" = "1" ]; then \
 		GNANI_READY=1; \
+	elif [ "$(PROVIDER)" = "gnani" ]; then \
+		echo "$(RED)Gnani harness requires GNANI_API_KEY or GNANI_CONFIGURED=1 for a configured gateway.$(NC)" >&2; \
+		exit 2; \
 	else \
 		GNANI_FILTER="--skip-gnani"; \
-		echo "$(YELLOW)SKIP Gnani live harness: set GNANI_API_KEY or GNANI_CONFIGURED=1 for a configured gateway.$(NC)"; \
-		if [ "$(PROVIDER)" = "gnani" ]; then exit 0; fi; \
+		if [ -z "$(PROVIDER)" ]; then echo "$(YELLOW)SKIP Gnani live harness: set GNANI_API_KEY or GNANI_CONFIGURED=1 for a configured gateway.$(NC)"; fi; \
 	fi; \
 	mkdir -p tmp; \
 	BASE_URL_VAL="$(or $(BASE_URL),http://localhost:8080)"; \
