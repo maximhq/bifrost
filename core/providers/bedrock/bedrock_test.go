@@ -4093,8 +4093,8 @@ func TestAnthropicReasoningConfigUsesThinkingField(t *testing.T) {
 // TestAnthropicForceFixedBudgetThinkingOverride verifies the per-alias
 // ForceFixedBudgetThinking override decouples "attach a canonical model_name to
 // an alias" (for cachePoint/pricing) from "opt into the adaptive-thinking wire
-// shape". The wire model id stays opaque (mirroring the Bedrock resource id from
-// the incident); capModel is resolved from the alias ModelName.
+// shape". The wire model id is an opaque Bedrock resource id, so capModel is
+// resolved from the alias ModelName.
 func TestAnthropicForceFixedBudgetThinkingOverride(t *testing.T) {
 	tests := []struct {
 		name               string
@@ -4142,7 +4142,7 @@ func TestAnthropicForceFixedBudgetThinkingOverride(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			const wireModelID = "a1b2c3d4e5f6" // opaque Bedrock resource id (like the incident)
+			const wireModelID = "a1b2c3d4e5f6" // opaque Bedrock resource id
 			bifrostReq := &schemas.BifrostChatRequest{
 				Model: wireModelID,
 				Input: []schemas.ChatMessage{

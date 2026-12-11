@@ -1248,10 +1248,9 @@ func TestToAnthropicChatRequest_NonOpus47_ReasoningMaxTokens_EnabledWithBudget(t
 
 // TestToAnthropicChatRequest_ForceFixedBudgetThinkingOverride verifies the
 // per-alias ForceFixedBudgetThinking override on the direct Anthropic chat path.
-// The wire model id is opaque (mirroring the incident); capModel is resolved
-// from the alias ModelName.
+// The wire model id is opaque, so capModel is resolved from the alias ModelName.
 func TestToAnthropicChatRequest_ForceFixedBudgetThinkingOverride(t *testing.T) {
-	const wireModelID = "a1b2c3d4e5f6" // opaque resource id, like the incident alias's model_id
+	const wireModelID = "a1b2c3d4e5f6" // opaque resource id used as the alias model_id
 
 	tests := []struct {
 		name         string

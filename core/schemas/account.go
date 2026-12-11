@@ -340,28 +340,8 @@ type AliasConfig struct {
 	UseAnthropicEndpoints *bool      `json:"use_anthropic_endpoints,omitempty"` // Whether to use anthropic endpoints for this alias
 	UseOpenAIEndpoints    *bool      `json:"use_openai_endpoints,omitempty"`    // Whether to use OpenAI-compatible endpoints for this alias
 
-	// ForceFixedBudgetThinking, when true, pins Anthropic reasoning requests for
-	// this alias to the classic thinking:{type:"enabled",budget_tokens:N} wire
-	// shape even when the resolved canonical model (ModelName/ModelID; see
-	// ResolveCanonicalModel) supports the newer adaptive-thinking surface
-	// (thinking:{type:"adaptive"} + output_config.effort).
-	//
-	// Use this when adding ModelName/ModelID metadata to an alias for an
-	// unrelated reason (e.g. enabling Bedrock cachePoint via
-	// BedrockModelSupportsCachePoints, which also needs the canonical model to
-	// be resolvable) and you do NOT want to also opt into the adaptive-thinking
-	// behavior that resolving the canonical model incidentally unlocks —
-	// adaptive thinking removes the budget_tokens cap that previously bounded
-	// generation length under a given effort level, which can materially
-	// change latency/token-usage characteristics for existing callers tuned
-	// against the budget_tokens behavior.
-	//
-	// Has no effect on adaptive-ONLY models (Opus 4.7+, Sonnet 5+, Fable/Mythos
-	// — see IsAdaptiveOnlyThinkingModel in the anthropic package) since those
-	// reject budget_tokens outright; the override is silently ignored for
-	// those models and adaptive thinking is used regardless.
-	ForceFixedBudgetThinking *bool               `json:"force_fixed_budget_thinking,omitempty"`
-	ServiceTier              *BifrostServiceTier `json:"service_tier,omitempty"` // Overrides the key's service_tier for this alias
+	ForceFixedBudgetThinking *bool               `json:"force_fixed_budget_thinking,omitempty"` // Keeps budget_tokens thinking on adaptive-capable models; see ShouldUseAdaptiveThinking
+	ServiceTier              *BifrostServiceTier `json:"service_tier,omitempty"`                // Overrides the key's service_tier for this alias
 
 	*AzureAliasCfg
 	*VertexAliasCfg
@@ -699,6 +679,13 @@ func ResolveCanonicalModel(ctx *BifrostContext, fallbackModel string) string {
 // adaptiveOnly must be true for models where budget_tokens is rejected
 // outright (Opus 4.7+, Sonnet 5+, Fable/Mythos); the override never applies to
 // those regardless of alias config.
+//
+// AliasConfig.ForceFixedBudgetThinking lets an alias set ModelName/ModelID for
+// another reason (pricing, or Bedrock cachePoint via
+// BedrockModelSupportsCachePoints, which needs the canonical model) without
+// also switching to adaptive thinking. Adaptive thinking has no budget_tokens
+// cap, so it changes latency and token usage for callers tuned against a
+// fixed budget.
 func ShouldUseAdaptiveThinking(ctx *BifrostContext, supportsAdaptive bool, adaptiveOnly bool) bool {
 	if !supportsAdaptive {
 		return false
