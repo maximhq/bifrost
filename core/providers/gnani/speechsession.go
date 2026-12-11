@@ -64,8 +64,10 @@ func (provider *GnaniProvider) OpenSpeechSession(ctx *schemas.BifrostContext, ke
 	}
 	headers["x-api-key-id"] = key.Value.GetValue()
 	sessionCtx, cancel := schemas.NewBifrostContextWithCancel(ctx)
-	connect := func() (schemas.RealtimeUpstream, *schemas.BifrostError) { return dial(sessionCtx, url, headers) }
-	conn, bErr := connect()
+	connect := func(ctx *schemas.BifrostContext) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+		return dial(ctx, url, headers)
+	}
+	conn, bErr := connect(sessionCtx)
 	if bErr != nil {
 		cancel()
 		return nil, bErr
@@ -266,11 +268,19 @@ func (p *timbrePlayback) receive(frame []byte) error {
 	return nil
 }
 
-func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstream, connect func() (schemas.RealtimeUpstream, *schemas.BifrostError)) {
+type timbreDialResult struct {
+	conn schemas.RealtimeUpstream
+	err  *schemas.BifrostError
+}
+
+func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstream, connect func(*schemas.BifrostContext) (schemas.RealtimeUpstream, *schemas.BifrostError)) {
 	p := timbrePlayback{options: options, nextID: 1}
 	incoming := make(chan timbreIncoming)
 	var readers sync.WaitGroup
 	var stopReader context.CancelFunc
+	// Keep one dial in flight until it returns, even if a cancel retires it.
+	var connecting <-chan timbreDialResult
+	var stopDial context.CancelFunc
 	var writing <-chan error
 	var afterEvent *schemas.BifrostSpeechSessionEvent
 	attach := func(c schemas.RealtimeUpstream) {
@@ -296,6 +306,10 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 		})
 	}
 	detach := func() {
+		if stopDial != nil {
+			stopDial()
+			stopDial = nil
+		}
 		if p.conn != nil {
 			stopReader()
 			_ = p.conn.Close()
@@ -310,15 +324,23 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 	attach(first)
 	defer func() { s.cancel(); detach(); readers.Wait(); close(s.events); close(s.done) }()
 	for {
-		if len(p.queue) > 0 && p.conn == nil {
-			conn, err := connect()
-			if err != nil {
-				s.failure.Store(err)
-				return
-			}
-			attach(conn)
+		if len(p.queue) > 0 && p.conn == nil && connecting == nil {
+			dialCtx, cancel := schemas.NewBifrostContextWithCancel(s.ctx)
+			stopDial = cancel
+			result := make(chan timbreDialResult)
+			connecting = result
+			go func() {
+				conn, err := connect(dialCtx)
+				select {
+				case result <- timbreDialResult{conn, err}:
+				case <-s.ctx.Done():
+					if conn != nil {
+						_ = conn.Close()
+					}
+				}
+			}()
 		}
-		if p.active == 0 && len(p.queue) > 0 {
+		if p.conn != nil && p.active == 0 && len(p.queue) > 0 {
 			var err error
 			writing, err = p.start(&s.submitted)
 			if err != nil {
@@ -344,6 +366,22 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 		select {
 		case <-s.ctx.Done():
 			return
+		case dial := <-connecting:
+			connecting = nil
+			if stopDial == nil {
+				// Dispose of a late connection from the cancelled attempt before redialing.
+				if dial.conn != nil {
+					_ = dial.conn.Close()
+				}
+				continue
+			}
+			if dial.err != nil {
+				if s.ctx.Err() == nil {
+					s.failure.Store(dial.err)
+				}
+				return
+			}
+			attach(dial.conn)
 		case err := <-writing:
 			writing = nil
 			if err != nil {

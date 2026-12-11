@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -171,6 +172,59 @@ func TestPoolClose(t *testing.T) {
 	// Getting from a closed pool should fail
 	_, err = pool.Get(key, nil, nil)
 	assert.Error(t, err)
+}
+
+func TestPoolCancelsStalledUpgrade(t *testing.T) {
+	entered, disconnected := make(chan struct{}), make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		select {
+		case <-r.Context().Done():
+			close(disconnected)
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+	pool := NewPool(&schemas.WSPoolConfig{MaxTotalConnections: 1})
+	defer pool.Close()
+	key := PoolKey{Provider: schemas.Gnani, Endpoint: "ws" + strings.TrimPrefix(server.URL, "http")}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := pool.GetContext(ctx, key, nil, nil)
+		done <- err
+	}()
+	<-entered
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not interrupt the WebSocket upgrade")
+	}
+	select {
+	case <-disconnected:
+	case <-time.After(time.Second):
+		t.Fatal("provider connection remained open")
+	}
+	// With a one-slot pool the next upgrade proves the cancelled dial released its slot.
+	next := startTestWSServer(t)
+	defer next.Close()
+	key.Endpoint = "ws" + strings.TrimPrefix(next.URL, "http")
+	nextCtx, stop := context.WithCancel(t.Context())
+	defer stop()
+	conn, err := pool.GetContext(nextCtx, key, nil, nil)
+	require.NoError(t, err)
+	defer pool.Discard(conn)
+	stop() // The established connection has outlived the handshake.
+	require.NoError(t, conn.conn.SetReadDeadline(time.Now().Add(time.Second)))
+	require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte("ready")))
+	_, data, err := conn.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, "ready", string(data))
 }
 
 func TestPoolDialIncludesHandshakeDetails(t *testing.T) {

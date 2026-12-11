@@ -58,10 +58,6 @@ func (s *timbreSocket) complete() {
 }
 func timbreSessionFor(t *testing.T, sockets ...*timbreSocket) schemas.SpeechSession {
 	t.Helper()
-	p := providerFor(t, "https://example.org")
-	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
-	t.Cleanup(cancel)
-	req := &schemas.BifrostSpeechRequest{Model: "timbre-v3.0", Params: &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: new("Avinash")}, LanguageCode: new("en-IN"), ResponseFormat: "pcm", ExtraParams: map[string]any{"audio_config": map[string]any{"sample_rate": 16000}}}}
 	// The dialer also runs on the session worker after a cancel. Report failures on the test goroutine.
 	dial := func(_ *schemas.BifrostContext, url string, h map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
 		if url != "wss://example.org/api/v1/tts" || h["x-api-key-id"] != "selected" || len(sockets) == 0 {
@@ -71,6 +67,15 @@ func timbreSessionFor(t *testing.T, sockets ...*timbreSocket) schemas.SpeechSess
 		sockets = sockets[1:]
 		return c, nil
 	}
+	return timbreSessionWithDial(t, dial)
+}
+
+func timbreSessionWithDial(t *testing.T, dial schemas.SpeechSessionDialer) schemas.SpeechSession {
+	t.Helper()
+	p := providerFor(t, "https://example.org")
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	t.Cleanup(cancel)
+	req := &schemas.BifrostSpeechRequest{Model: "timbre-v3.0", Params: &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: new("Avinash")}, LanguageCode: new("en-IN"), ResponseFormat: "pcm", ExtraParams: map[string]any{"audio_config": map[string]any{"sample_rate": 16000}}}}
 	s, bErr := p.OpenSpeechSession(ctx, schemas.Key{Value: *schemas.NewSecretVar("selected")}, req, dial)
 	require.Nil(t, bErr)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
@@ -255,4 +260,70 @@ func TestTimbreCancelStalledWriteAfterEnd(t *testing.T) {
 		require.Zero(t, timbreNext(t, s, schemas.SpeechSessionEventAudioDone).Usage.InputChars)
 		require.Zero(t, s.(schemas.SpeechSessionInputMeter).SubmittedCharacters())
 	})
+}
+
+func TestTimbreRetiresPendingReconnect(t *testing.T) {
+	for _, action := range []string{"cancel", "close"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first, late, fresh := newTimbreSocket(), newTimbreSocket(), newTimbreSocket()
+				attempt := make(chan *schemas.BifrostContext, 1)
+				release := make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				defer unblock()
+				dials := 0
+				s := timbreSessionWithDial(t, func(ctx *schemas.BifrostContext, _ string, _ map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+					dials++
+					switch dials {
+					case 1:
+						return first, nil
+					case 2:
+						attempt <- ctx
+						<-release // An upgrade can deliver a connection after cancellation.
+						return late, nil
+					default:
+						return fresh, nil
+					}
+				})
+				require.NoError(t, s.Cancel())
+				timbreNext(t, s, schemas.SpeechSessionEventCancelled)
+				require.NoError(t, s.SendText("discard me"))
+				require.NoError(t, s.Flush())
+				ctx := <-attempt
+				stop := s.Cancel
+				if action == "close" {
+					stop = s.Close
+				}
+				done := make(chan error, 1)
+				go func() { done <- stop() }()
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-time.After(time.Second):
+					t.Fatal("session waited for the pending reconnect")
+				}
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+				if action == "cancel" {
+					timbreNext(t, s, schemas.SpeechSessionEventCancelled)
+					require.NoError(t, s.SendText("fresh"))
+					require.NoError(t, s.End())
+				}
+				unblock()
+				select {
+				case <-late.closed:
+				case <-time.After(time.Second):
+					t.Fatal("late upstream connection remained open")
+				}
+				require.Empty(t, late.writes)
+				if action == "cancel" {
+					require.Equal(t, "fresh", fresh.written(t).Get("text").String())
+					fresh.complete()
+					timbreNext(t, s, schemas.SpeechSessionEventAudioDelta)
+					timbreNext(t, s, schemas.SpeechSessionEventSegmentDone)
+					require.Equal(t, 5, timbreNext(t, s, schemas.SpeechSessionEventAudioDone).Usage.InputChars)
+				}
+				require.Nil(t, s.Err())
+			})
+		})
+	}
 }
