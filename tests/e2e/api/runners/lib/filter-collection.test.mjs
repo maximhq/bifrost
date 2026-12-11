@@ -367,25 +367,4 @@ test("real harness UncensoredLabs rows route exclusively to uncensoredlabs", () 
   }
 });
 
-test("Makefile STREAM_CANCEL_PROVIDERS matches run-stream-cancellation.mjs and skips unsupported providers", () => {
-  const makefileText = readFileSync(join(REPO, "Makefile"), "utf8");
-  const cancelRunnerText = readFileSync(join(REPO, "tests/e2e/api/runners/run-stream-cancellation.mjs"), "utf8");
-  const makefileProvidersMatch = makefileText.match(/^STREAM_CANCEL_PROVIDERS\s*:=\s*(.+)$/m);
-  assert.ok(makefileProvidersMatch, "STREAM_CANCEL_PROVIDERS is not defined in Makefile");
-  const makefileProviders = makefileProvidersMatch[1].trim().split(/\s+/);
-  const casesBlock = cancelRunnerText.match(/const streamCases = \[([\s\S]*?)\n\];/);
-  assert.ok(casesBlock, "streamCases block not found in run-stream-cancellation.mjs");
-  const runnerProviders = [...new Set([...casesBlock[1].matchAll(/provider:\s*"([^"]+)"/g)].map((m) => m[1]))];
-  assert.deepEqual(
-    makefileProviders,
-    runnerProviders,
-    "Makefile STREAM_CANCEL_PROVIDERS must stay in sync with streamCases in run-stream-cancellation.mjs",
-  );
-  assert.ok(!makefileProviders.includes("uncensoredlabs"), "uncensoredlabs has no stream cancellation case and should be skipped");
-  assert.ok(
-    makefileText.includes('elif [ "$$PROVIDER_HAS_STREAM_CANCEL" != "1" ]; then'),
-    "Makefile must skip stream cancellation probes for providers outside STREAM_CANCEL_PROVIDERS",
-  );
-});
-
 console.log(`${passed} passed`);

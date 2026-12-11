@@ -1,5 +1,4 @@
-// Package providers implements various LLM providers and their utility functions.
-// This file contains the UncensoredLabs provider implementation.
+// Package uncensoredlabs implements the UncensoredLabs LLM provider.
 package uncensoredlabs
 
 import (
@@ -24,8 +23,8 @@ type UncensoredLabsProvider struct {
 }
 
 // NewUncensoredLabsProvider creates a new UncensoredLabs provider instance.
-// It initializes the HTTP client with the provided configuration and sets up response pools.
-// The client is configured with timeouts, concurrency limits, and optional proxy settings.
+// It initializes the unary and streaming HTTP clients with the provided configuration,
+// including timeouts, concurrency limits, TLS, and optional proxy settings.
 func NewUncensoredLabsProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*UncensoredLabsProvider, error) {
 	config.CheckAndSetDefaults()
 
