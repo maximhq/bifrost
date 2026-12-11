@@ -1,4 +1,3 @@
 - feat: logs record the provider's response ID as `provider_response_id`, including for a stream that fails or is cancelled after the provider named the response
-- feat: logs record safeguard requests, per-tool outcomes and classifier stages, and hold the parent row until the verdicts arrive
-- feat: honor the provider's `raw_request_response_mode` when storing raw payloads
-- chore: upgraded core to v1.19.0 and framework to v1.16.0
+- fix: the async writer serializes rows when queued, caps the write queue by max_batch_bytes and splits Postgres inserts by size, fixing out-of-memory crashes on large requests
+- chore: upgraded core to v1.20.0 and framework to v1.17.0
