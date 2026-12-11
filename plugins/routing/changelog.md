@@ -1,1 +1,2 @@
+- feat: every record a request belongs to, teams and customers included, is its own routing rule and model router scope level, ordered by type depth then membership order; a user in two teams matches the first team's rules, then the second's
 - chore: upgraded core to v1.20.0 and framework to v1.17.0

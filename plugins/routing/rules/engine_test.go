@@ -174,8 +174,8 @@ func testTypeDepths(entityType string) (int, bool) {
 	return depth, ok
 }
 
-// Records of other entity types join the chain by how far their type sits from people, while team and
-// customer keep their place and still come from the single-valued scope.
+// Every record is its own level, ordered by type depth, then by the type's first arrival, then by
+// arrival; the scalar team and customer lead their type.
 func TestBuildScopeChain_EntityRecordsOrderedByTypeDepth(t *testing.T) {
 	chain := buildScopeChain(GovernanceScope{
 		VirtualKeyID:    "vk-1",
@@ -187,20 +187,58 @@ func TestBuildScopeChain_EntityRecordsOrderedByTypeDepth(t *testing.T) {
 	})
 
 	assert.Equal(t, []string{
-		"virtual_key(vk-1)", "user(user-1)", "team(team-1)", "department(eng)", "department(ops)",
+		"virtual_key(vk-1)", "user(user-1)", "team(team-1)", "team(team-2)", "department(eng)", "department(ops)",
 		"customer(cust-1)", "region(emea)", "global",
 	}, scopeChainToStrings(chain))
 }
 
-// Without type depths, other records still match, after the team and customer.
+// Without type depths, team and customer default to depths 1 and 2 and other records come last.
 func TestBuildScopeChain_EntityRecordsWithoutDepthsComeLast(t *testing.T) {
 	chain := buildScopeChain(GovernanceScope{
 		TeamID:     "team-1",
 		CustomerID: "cust-1",
-		Entities:   []string{"region:emea", "department:eng"},
+		Entities:   []string{"region:emea", "customer:cust-2", "department:eng", "team:team-2"},
 	})
 
-	assert.Equal(t, []string{"team(team-1)", "customer(cust-1)", "region(emea)", "department(eng)", "global"}, scopeChainToStrings(chain))
+	assert.Equal(t, []string{
+		"team(team-1)", "team(team-2)", "customer(cust-1)", "customer(cust-2)", "region(emea)", "department(eng)", "global",
+	}, scopeChainToStrings(chain))
+}
+
+// A member of two teams gets a level for each, in the order the teams arrive.
+func TestBuildScopeChain_EveryTeamIsALevel(t *testing.T) {
+	chain := buildScopeChain(GovernanceScope{
+		UserID:          "user-1",
+		TeamID:          "team-a",
+		Entities:        []string{"team:team-a", "team:team-b"},
+		EntityTypeDepth: testTypeDepths,
+	})
+
+	assert.Equal(t, []string{"user(user-1)", "team(team-a)", "team(team-b)", "global"}, scopeChainToStrings(chain))
+}
+
+// The scalar team (the key owner's) leads its type even when the entity list names another team first.
+func TestBuildScopeChain_ScalarTeamLeadsItsType(t *testing.T) {
+	chain := buildScopeChain(GovernanceScope{
+		VirtualKeyID: "vk-1",
+		TeamID:       "team-b",
+		CustomerID:   "cust-y",
+		Entities:     []string{"team:team-a", "customer:cust-x", "team:team-b", "customer:cust-y"},
+	})
+
+	assert.Equal(t, []string{
+		"virtual_key(vk-1)", "team(team-b)", "team(team-a)", "customer(cust-y)", "customer(cust-x)", "global",
+	}, scopeChainToStrings(chain))
+}
+
+// Team and customer records reach the chain from the entity list alone, with no scalar set.
+func TestBuildScopeChain_RecordsFromEntitiesWithoutScalars(t *testing.T) {
+	chain := buildScopeChain(GovernanceScope{
+		Entities:        []string{"customer:cust-x", "team:team-a", "team:team-a"},
+		EntityTypeDepth: testTypeDepths,
+	})
+
+	assert.Equal(t, []string{"team(team-a)", "customer(cust-x)", "global"}, scopeChainToStrings(chain))
 }
 
 // TestGetDefaultRouting tests getting default routing from context
@@ -546,6 +584,42 @@ func TestEvaluateRoutingRules_EntityTypeScope(t *testing.T) {
 	assert.Equal(t, "region-rule", evaluate("region:emea").MatchedRuleID)
 	assert.Equal(t, "department-rule", evaluate("region:emea", "department:eng").MatchedRuleID)
 	assert.Nil(t, evaluate("region:apac"))
+}
+
+// A member of two teams matches the second team's rule when the first has none, and the first team's
+// rule when both do; a single-team member never sees the other team's rule.
+func TestEvaluateRoutingRules_EveryTeamOfAMember(t *testing.T) {
+	store, err := newTestRuleStore(t)
+	require.NoError(t, err)
+	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
+	engine, err := NewEngine(store.Store, NewMockGovernanceStore(), NewMockLogger())
+	require.NoError(t, err)
+
+	rule := func(id, scopeID, provider string) *configstoreTables.TableRoutingRule {
+		return &configstoreTables.TableRoutingRule{
+			ID: id, Name: id, CelExpression: "model == 'gpt-4o'", Enabled: bifrost.Ptr(true),
+			Scope: "team", ScopeID: bifrost.Ptr(scopeID),
+			Targets: []configstoreTables.TableRoutingTarget{{Provider: bifrost.Ptr(provider), Model: bifrost.Ptr("gpt-4o"), Weight: 1.0}},
+		}
+	}
+	evaluate := func(teamID string, entities ...string) *Decision {
+		decision, err := engine.EvaluateRoutingRules(bgCtx, &EvaluationContext{
+			Scope:    GovernanceScope{UserID: "user-1", TeamID: teamID, Entities: entities, EntityTypeDepth: testTypeDepths},
+			Provider: schemas.OpenAI, Model: "gpt-4o", Headers: map[string]string{}, QueryParams: map[string]string{},
+		})
+		require.NoError(t, err)
+		return decision
+	}
+
+	require.NoError(t, store.Put(context.Background(), rule("team-b-rule", "team-b", "anthropic")))
+	decision := evaluate("team-a", "team:team-a", "team:team-b")
+	require.NotNil(t, decision)
+	assert.Equal(t, "team-b-rule", decision.MatchedRuleID)
+	assert.Nil(t, evaluate("team-a", "team:team-a"))
+
+	require.NoError(t, store.Put(context.Background(), rule("team-a-rule", "team-a", "azure")))
+	assert.Equal(t, "team-a-rule", evaluate("team-a", "team:team-a", "team:team-b").MatchedRuleID)
+	assert.Equal(t, "team-b-rule", evaluate("team-b", "team:team-a", "team:team-b").MatchedRuleID)
 }
 
 // TestEvaluateRoutingRules_PriorityOrdering tests rules within scope are evaluated by priority.

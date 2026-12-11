@@ -61,6 +61,18 @@ func TestModelRouterMatcherOrder(t *testing.T) {
 		"another team's router never matches")
 }
 
+// TestModelRouterMatcherEveryTeamOfAMember pins that a member of two teams reaches the second team's
+// router when the first has none, and the first team's when both do.
+func TestModelRouterMatcherEveryTeamOfAMember(t *testing.T) {
+	matcher := newTestModelRouterMatcher(t)
+	member := GovernanceScope{TeamID: "team-a", Entities: []string{"team:team-a", "team:team-b"}}
+	require.NoError(t, matcher.Set("team-b", "Team B", routerRouting("team", "team-b", 0, "")))
+	assert.Equal(t, "team-b", matchID(t, matcher, &EvaluationContext{Model: "gpt-4o", Scope: member}))
+
+	require.NoError(t, matcher.Set("team-a", "Team A", routerRouting("team", "team-a", 9, "")))
+	assert.Equal(t, "team-a", matchID(t, matcher, &EvaluationContext{Model: "gpt-4o", Scope: member}))
+}
+
 // TestModelRouterMatcherConditions pins how conditions are read: an empty one
 // takes everything in scope, a condition sees the model the routing rules
 // settled on, and a disabled router never matches.
