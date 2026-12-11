@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "啟用後，/health 端點將跳過資料庫連通性檢查並立即返回 OK。",
 		"dumpErrors": "在控制台日誌中輸出錯誤",
 		"dumpErrorsHelp": "啟用後，完整錯誤詳情會寫入伺服器控制台日誌。便於除錯，但在生產環境可能噪音較大。",
+		"providerUserAgent": "向供應商傳送 Bifrost User-Agent",
+		"providerUserAgentHelp": "啟用後，發往供應商 API 的請求會帶上 <code>bifrost/&lt;version&gt;</code> User-Agent，方便供應商識別來自 Bifrost 的流量。停用後，改為傳送 HTTP 函式庫的預設值。自行設定 User-Agent 的供應商會保留其值。需要重新啟動。",
 		"asyncJobTtl": "非同步任務結果 TTL（秒）",
 		"asyncJobTtlHelp": "非同步任務結果的預設存活時間（秒）。過期後結果會自動清理。",
 		"bifrostUrl": "Bifrost URL",

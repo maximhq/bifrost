@@ -61,6 +61,7 @@ type TableClientConfig struct {
 	RetainContentInObjectStorage            bool                           `gorm:"default:false" json:"retain_content_in_object_storage"` // When content logging is disabled, still offload content to object storage as hidden instead of dropping it
 	DisableDBPingsInHealth                  bool                           `gorm:"default:false" json:"disable_db_pings_in_health"`
 	DumpErrorsInConsoleLogs                 bool                           `gorm:"default:false" json:"dump_errors_in_console_logs"`       // Dump full error details to the server console logs
+	DisableProviderUserAgent                bool                           `gorm:"default:false" json:"disable_provider_user_agent"`       // Send the HTTP library's default User-Agent to providers instead of bifrost/<version>
 	LogRetentionDays                        int                            `gorm:"default:365" json:"log_retention_days" validate:"min=1"` // Number of days to retain logs (minimum 1 day)
 	EnforceAuthOnInference                  bool                           `gorm:"default:false" json:"enforce_auth_on_inference"`
 	EnforceGovernanceHeader                 bool                           `gorm:"" json:"enforce_governance_header"`

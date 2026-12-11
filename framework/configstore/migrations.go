@@ -634,6 +634,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_agent_push_config_secret_storage_column"}, run: migrationAddAgentPushConfigSecretStorageColumn},
 	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
+	{IDs: []string{"add_disable_provider_user_agent_column"}, run: migrationAddDisableProviderUserAgentColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -16860,6 +16861,35 @@ func migrationAddRawRequestResponseModeColumn(ctx context.Context, db *gorm.DB, 
 		Rollback: func(tx *gorm.DB) error {
 			// Reversible: without the column every provider is back on the "all" default.
 			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableProvider{}, "raw_request_response_mode")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("failed to run migration %s: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddDisableProviderUserAgentColumn adds the disable_provider_user_agent column to config_client.
+// It defaults to false, so an existing row keeps sending the Bifrost User-Agent after an upgrade.
+func migrationAddDisableProviderUserAgentColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_disable_provider_user_agent_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "disable_provider_user_agent"); err != nil {
+				return fmt.Errorf("failed to add disable_provider_user_agent column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			// Reversible: without the column the User-Agent is back on, the default.
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableClientConfig{}, "disable_provider_user_agent")
 		},
 	}})
 	if err := m.Migrate(); err != nil {

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/network/proxytest"
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -152,6 +153,39 @@ func TestFetchAndEncodeURL_ErrorsAreRedacted(t *testing.T) {
 				if strings.Contains(err.Error(), secret) {
 					t.Errorf("error leaks %q: %s", secret, err.Error())
 				}
+			}
+		})
+	}
+}
+
+// TestFetchAndEncodeURL_KeepsFetchUserAgent pins that a remote file fetch sends its own
+// bifrost-fetch/1 User-Agent whether the provider User-Agent is on or off: the fetch sets
+// it before DoHTTPRequest, which keeps any User-Agent other than the library default. The
+// docs for client.disable_provider_user_agent state this exception.
+func TestFetchAndEncodeURL_KeepsFetchUserAgent(t *testing.T) {
+	var got atomic.Value
+	proxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.Header.Get("User-Agent"))
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("PNGDATA"))
+	})
+	t.Cleanup(func() { network.SetProviderUserAgent("dev", true) })
+
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("provider User-Agent enabled=%v", enabled), func(t *testing.T) {
+			network.SetProviderUserAgent("v9.9.9", enabled)
+			got.Store("")
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			ctx = context.WithValue(ctx, schemas.BifrostContextKeyProviderProxyConfig, &schemas.ProxyConfig{
+				Type: schemas.HTTPProxy,
+				URL:  schemas.NewSecretVar(proxy.URL),
+			})
+			if _, _, err := FetchAndEncodeURL(ctx, "http://203.0.113.10/img.png"); err != nil {
+				t.Fatalf("fetch through proxy failed: %v", err)
+			}
+			if ua := got.Load(); ua != "bifrost-fetch/1" {
+				t.Fatalf("User-Agent = %q, want bifrost-fetch/1", ua)
 			}
 		})
 	}

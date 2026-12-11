@@ -17,6 +17,7 @@ export class ConfigSettingsPage extends BasePage {
   // Client Settings
   readonly dropExcessRequestsSwitch: Locator
   readonly disableDBPingsSwitch: Locator
+  readonly providerUserAgentSwitch: Locator
   readonly asyncJobResultTtlInput: Locator
   readonly extraFieldsPlacementSelect: Locator
   readonly extraFieldsPlacementDroppedNote: Locator
@@ -76,6 +77,7 @@ export class ConfigSettingsPage extends BasePage {
     // Client Settings locators
     this.dropExcessRequestsSwitch = page.locator('#drop-excess-requests')
     this.disableDBPingsSwitch = page.locator('#disable-db-pings-in-health')
+    this.providerUserAgentSwitch = page.getByTestId('client-settings-provider-user-agent-switch')
     this.asyncJobResultTtlInput = page.getByTestId('client-settings-async-job-result-ttl-input')
     this.extraFieldsPlacementSelect = page.getByTestId('client-settings-extra-fields-placement-select')
     this.extraFieldsPlacementDroppedNote = page.getByTestId('client-settings-extra-fields-placement-dropped-note')

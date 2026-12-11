@@ -392358,6 +392358,429 @@
           ]
         }
       ]
+    },
+    {
+      "name": "495. Provider User-Agent opt-out over the API (provider-user-agent-optout) [SERIAL]",
+      "description": "Provider clients send a bifrost/<version> User-Agent unless client_config.disable_provider_user_agent is true. The clients read it when they are built, so a change is stored and reported as needing a restart, not applied live. This folder pins the API contract: the stored value defaults to a boolean, a save that turns it on records the restart reason (the folder saves false first, so that save is always a change whatever the gateway started with), a save that omits the key keeps the stored opt-out, and an explicit null is refused with 400 instead of silently re-enabling the header. The outbound header itself is pinned by the core/network Go tests, because the harness cannot see what a live provider receives. The openai keyword is only a harness filter label; no provider calls are made, and cleanup writes the original client config back.",
+      "item": [
+        {
+          "name": "openai setup: read the stored client config - provider-user-agent-optout",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('uaOptoutClientConfig');",
+                  "pm.test('provider-user-agent-optout: read the stored client config', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc, pm.response.text()).to.be.an('object');",
+                  "  pm.expect(cc.disable_provider_user_agent, 'the stored client config has no boolean disable_provider_user_agent: ' + JSON.stringify(cc)).to.be.a('boolean');",
+                  "  pm.collectionVariables.set('uaOptoutClientConfig', JSON.stringify(cc));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai start from the User-Agent on - provider-user-agent-optout",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('uaOptoutClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - provider-user-agent-optout', function () { pm.expect(saved, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!saved && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(saved || '{}');",
+                  "cc.disable_provider_user_agent = false;",
+                  "pm.variables.set('uaOptoutBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('provider-user-agent-optout: the opt-out is saved as false first, so the next save is always a change', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{uaOptoutBody}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai turn the provider User-Agent off - provider-user-agent-optout",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('uaOptoutClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - provider-user-agent-optout', function () { pm.expect(saved, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!saved && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(saved || '{}');",
+                  "cc.disable_provider_user_agent = true;",
+                  "pm.variables.set('uaOptoutBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('provider-user-agent-optout: the opt-out is saved', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{uaOptoutBody}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai the change is reported as needing a restart - provider-user-agent-optout",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('provider-user-agent-optout: the restart notice names the provider User-Agent', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.client_config.disable_provider_user_agent, 'failed: ' + JSON.stringify(body.client_config)).to.equal(true);",
+                  "  pm.expect(body.restart_required, 'failed: ' + JSON.stringify(body.restart_required)).to.be.an('object');",
+                  "  pm.expect(body.restart_required.reason, 'failed: ' + JSON.stringify(body.restart_required)).to.include('Provider User-Agent');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai a save without the key keeps the opt-out - provider-user-agent-optout",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('uaOptoutClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - provider-user-agent-optout', function () { pm.expect(saved, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!saved && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(saved || '{}');",
+                  "delete cc.disable_provider_user_agent;",
+                  "pm.variables.set('uaOptoutBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('provider-user-agent-optout: a save that omits the key succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{uaOptoutBody}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai the stored opt-out survives the save without the key - provider-user-agent-optout",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('provider-user-agent-optout: the stored opt-out is still true', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc.disable_provider_user_agent, 'failed: ' + JSON.stringify(cc)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai a null opt-out is refused - provider-user-agent-optout",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('uaOptoutClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - provider-user-agent-optout', function () { pm.expect(saved, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!saved && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(saved || '{}');",
+                  "cc.disable_provider_user_agent = null;",
+                  "pm.variables.set('uaOptoutBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('provider-user-agent-optout: null is refused with 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('disable_provider_user_agent');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{uaOptoutBody}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai the refused null leaves the opt-out in place - provider-user-agent-optout",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('provider-user-agent-optout: the stored opt-out is still true after the refused null', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc.disable_provider_user_agent, 'failed: ' + JSON.stringify(cc)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai cleanup: restore the original client config - provider-user-agent-optout",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var saved = pm.collectionVariables.get('uaOptoutClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - provider-user-agent-optout', function () { pm.expect(saved, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!saved && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(saved || '{}');",
+                  "pm.variables.set('uaOptoutBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('provider-user-agent-optout: the original client config is written back', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.collectionVariables.unset('uaOptoutClientConfig');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{{uaOptoutBody}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

@@ -918,6 +918,11 @@
               "description": "Dump full error details to the server console logs. Useful for debugging; may be noisy in production.",
               "default": false
             },
+            "disableProviderUserAgent": {
+              "type": "boolean",
+              "description": "Stop sending the bifrost/<version> User-Agent on provider API calls and relay requests, so they get the HTTP library default instead. Takes effect on restart.",
+              "default": false
+            },
             "webhookConfig": {
               "type": "object",
               "description": "Global webhook delivery settings; per-endpoint tuning lives on each bifrost.webhooks[] entry.",

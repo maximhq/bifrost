@@ -3621,6 +3621,9 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to load config %v", err)
 	}
+	// Provider clients read the User-Agent when they are built, so it is set before
+	// bifrost.Init builds them; changing disable_provider_user_agent takes a restart.
+	network.SetProviderUserAgent(s.Version, !s.Config.ClientSettings().DisableProviderUserAgent)
 	// The base path is resolved once, before any handler is built.
 	if err := s.ApplyBasePath(); err != nil {
 		return err

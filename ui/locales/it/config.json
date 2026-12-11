@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "Se abilitato, l'endpoint /health salterà i controlli di connettività al database e restituirà immediatamente OK.",
 		"dumpErrors": "Esegui il dump degli errori nei log della console",
 		"dumpErrorsHelp": "Se abilitato, i dettagli completi degli errori vengono scritti nei log della console del server. Utile per il debug, ma può risultare rumoroso in produzione.",
+		"providerUserAgent": "Invia lo User-Agent di Bifrost ai provider",
+		"providerUserAgentHelp": "Se abilitato, le richieste alle API dei provider portano lo User-Agent <code>bifrost/&lt;version&gt;</code>, così un provider sa che il traffico proviene da Bifrost. Se disabilitato, viene inviato il valore predefinito della libreria HTTP. Un provider che imposta il proprio User-Agent lo mantiene. Richiede un riavvio.",
 		"asyncJobTtl": "TTL dei risultati dei job asincroni (secondi)",
 		"asyncJobTtlHelp": "Time-to-live predefinito per i risultati dei job asincroni in secondi. I risultati vengono rimossi automaticamente dopo la scadenza.",
 		"bifrostUrl": "URL di Bifrost",

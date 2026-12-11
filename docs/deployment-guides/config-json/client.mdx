@@ -281,6 +281,18 @@ The max MCP protocol version is set under `mcp`, not `client`: use `mcp.max_prot
 
 ---
 
+## Provider User-Agent
+
+Requests to provider APIs carry a `bifrost/<version>` User-Agent, so a provider can tell the traffic comes from Bifrost. A provider that sets its own User-Agent keeps it. The same applies to [relay](/relays/configuration) requests (`/relay/*`) whose caller sends no User-Agent.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `disable_provider_user_agent` | boolean | `false` | Send the HTTP library's default User-Agent to providers and relays instead of `bifrost/<version>` |
+
+Provider clients read this setting when they are built, so a change takes effect after a restart. It covers provider API calls and relay requests only. Remote files Bifrost downloads to pass inline to a provider are sent with their own `bifrost-fetch/1` User-Agent, which this setting does not change; MCP connections, webhooks, OAuth discovery, pricing sync and OTel export use their own clients.
+
+---
+
 ## Prometheus Labels
 
 Add custom labels to every Prometheus metric emitted by Bifrost:

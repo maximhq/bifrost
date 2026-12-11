@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "Wenn aktiviert, wird der /health-Endpoint die Datenbankverbindungsüberprüfungen überspringen und sofort OK zurückgeben.",
 		"dumpErrors": "Fehler in der Konsole dumpen",
 		"dumpErrorsHelp": "Wenn aktiviert, werden vollständige Fehlerdetails in den Server-Konsoleprotokollen geschrieben. Nutzbar für Debugging, aber kann im Produktivumgebung lautlos sein.",
+		"providerUserAgent": "Bifrost-User-Agent an Anbieter senden",
+		"providerUserAgentHelp": "Wenn aktiviert, tragen API-Anfragen an Anbieter den User-Agent <code>bifrost/&lt;version&gt;</code>, damit ein Anbieter erkennt, dass der Verkehr von Bifrost kommt. Wenn deaktiviert, wird stattdessen der Standardwert der HTTP-Bibliothek gesendet. Ein Anbieter, der einen eigenen User-Agent setzt, behält ihn. Erfordert einen Neustart.",
 		"asyncJobTtl": "Async-Aufgaben Ergebnis TTL (Sekunden)",
 		"asyncJobTtlHelp": "Standardzeit zum Automatischen Löschen von async-Aufgabenergebnissen in Sekunden. Ergebnisse werden nach Expire-Zeit automatisch gelöscht.",
 		"bifrostUrl": "Bifrost-URL",

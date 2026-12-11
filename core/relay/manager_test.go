@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/network"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -191,6 +192,46 @@ func TestRelayProxyConfigFollowsProviderRule(t *testing.T) {
 			if tc.viaGlobal {
 				assert.Equal(t, upstreamHost, globalHits()[len(globalHits())-1])
 			}
+		})
+	}
+}
+
+// Relay requests go through providerUtils.DoHTTPRequest, so a call whose caller sends no
+// User-Agent carries the provider User-Agent, a caller's own User-Agent is forwarded as is, and
+// turning the provider User-Agent off leaves the HTTP library default.
+func TestRelayProviderUserAgent(t *testing.T) {
+	var got atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.Header.Get("User-Agent"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(func() { network.SetProviderUserAgent("dev", true) })
+
+	cases := []struct {
+		name    string
+		enabled bool
+		headers map[string]string
+		want    string
+	}{
+		{name: "no caller User-Agent gets the provider User-Agent", enabled: true, headers: map[string]string{}, want: "bifrost/v9.9.9"},
+		{name: "a caller User-Agent is forwarded as is", enabled: true, headers: map[string]string{"user-agent": "sdk/1.0"}, want: "sdk/1.0"},
+		{name: "turned off sends the library default", enabled: false, headers: map[string]string{}, want: "Go-http-client/1.1"},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			network.SetProviderUserAgent("v9.9.9", tc.enabled)
+			name := fmt.Sprintf("ua-%d", i)
+			cfg := bearerConfig(name, upstream.URL)
+			cfg.Routes = []schemas.RelayRouteConfig{{Method: "POST", Path: "/**"}}
+			m, _ := newTestManager(t, cfg)
+			got.Store("")
+			res, bErr := m.Serve(testCtx(t), Request{Endpoint: name, Method: "POST", Path: "/x", Headers: tc.headers})
+			require.Nil(t, bErr)
+			require.NotNil(t, res.Response)
+			require.Equal(t, http.StatusOK, res.Response.StatusCode)
+			assert.Equal(t, tc.want, got.Load())
 		})
 	}
 }
