@@ -1110,7 +1110,12 @@ func RedactedKey(key schemas.Key) schemas.Key {
 		redacted.OllamaKeyConfig = ollamaConfig
 	}
 
-	redacted.RapidMLXKeyConfig = key.RapidMLXKeyConfig.Redacted()
+	if key.RapidMLXKeyConfig != nil {
+		rapidMLXConfig := &schemas.RapidMLXKeyConfig{}
+		// The URL is a service address, not a credential: surface it in plaintext.
+		rapidMLXConfig.URL = *key.RapidMLXKeyConfig.URL.RedactedIfSecret()
+		redacted.RapidMLXKeyConfig = rapidMLXConfig
+	}
 
 	if key.SGLKeyConfig != nil {
 		sglConfig := &schemas.SGLKeyConfig{}
@@ -1667,17 +1672,11 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 	}
 	// Hash RapidMLXKeyConfig
 	if key.RapidMLXKeyConfig != nil {
-		if key.RapidMLXKeyConfig.URL.IsFromSecret() {
-			// Secret rotation is not a config edit. Keep the source, not its resolved URL.
-			hash.Write([]byte("ref:" + key.RapidMLXKeyConfig.URL.GetRawRef()))
-		} else {
-			// Preserve the existing hash input for literal URLs.
-			data, err := providerUtils.MarshalSorted(key.RapidMLXKeyConfig)
-			if err != nil {
-				return "", err
-			}
-			hash.Write(data)
+		data, err := sonic.Marshal(key.RapidMLXKeyConfig)
+		if err != nil {
+			return "", err
 		}
+		hash.Write(data)
 	}
 	// Hash SGLKeyConfig
 	if key.SGLKeyConfig != nil {

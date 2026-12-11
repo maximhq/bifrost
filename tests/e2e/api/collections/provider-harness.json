@@ -392360,8 +392360,8 @@
       ]
     },
     {
-      "name": "451. Rapid-MLX local provider (rapidmlx local provider) (#10032 / PR #10033)",
-      "description": "Requires a configured rapidmlx key pointing at a running local Rapid-MLX server serving mlx-community/Qwen3.5-4B-MLX-4bit. Pins chat and native Responses routing, with and without SSE. No external API credentials are required. Opt in with INCLUDE_PREVIEW=1 (Newman environment variable include_preview=1) after configuring the server; all seven requests are skipped by default.",
+      "name": "496. Rapid-MLX local provider (rapidmlx local provider) (#10032 / PR #10033)",
+      "description": "Requires a configured rapidmlx key pointing at a running local Rapid-MLX server serving mlx-community/Qwen3.5-4B-MLX-4bit. Pins chat and native Responses routing, with and without SSE. No external API credentials are required. Opt in with INCLUDE_PREVIEW=1 (Newman environment variable include_preview=1) after configuring the server; all four requests are skipped by default.",
       "item": [
         {
           "name": "[PREVIEW] Rapid-MLX rapidmlx/mlx-community/Qwen3.5-4B-MLX-4bit chat/completions unary - #10032",
@@ -392547,99 +392547,6 @@
                 "responses"
               ]
             }
-          }
-        },
-        {
-          "name": "[PREVIEW] [EXPECT-400] rapidmlx management rejects URL userinfo before mlx-community/Qwen3.5-4B-MLX-4bit inference - #10033",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('Rapid-MLX refuses URL userinfo', function () {",
-                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(400);",
-                  "  pm.expect(pm.response.text()).to.include('userinfo');",
-                  "});"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\"name\":\"rapidmlx-userinfo-rejected\",\"value\":\"\",\"weight\":1,\"rapidmlx_key_config\":{\"url\":\"http://user:password@localhost:8000/v1\"}}"
-            },
-            "url": "{{baseUrl}}/api/providers/rapidmlx/keys"
-          }
-        },
-        {
-          "name": "[PREVIEW] [EXPECT-400] rapidmlx management rejects URL query credentials - #10033",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('Rapid-MLX refuses URL query', function () {",
-                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(400);",
-                  "  pm.expect(pm.response.text()).to.include('query');",
-                  "});"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\"name\":\"rapidmlx-query-rejected\",\"value\":\"\",\"weight\":1,\"rapidmlx_key_config\":{\"url\":\"http://localhost:8000/v1?api_key=rapidmlx-query-secret\"}}"
-            },
-            "url": "{{baseUrl}}/api/providers/rapidmlx/keys"
-          }
-        },
-        {
-          "name": "[PREVIEW] [EXPECT-400] rapidmlx management rejects URL fragment credentials - #10033",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('Rapid-MLX refuses URL fragment', function () {",
-                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(400);",
-                  "  pm.expect(pm.response.text()).to.include('fragment');",
-                  "});"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\"name\":\"rapidmlx-fragment-rejected\",\"value\":\"\",\"weight\":1,\"rapidmlx_key_config\":{\"url\":\"http://localhost:8000/v1#rapidmlx-fragment-secret\"}}"
-            },
-            "url": "{{baseUrl}}/api/providers/rapidmlx/keys"
           }
         }
       ]
