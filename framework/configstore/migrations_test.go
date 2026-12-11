@@ -7112,6 +7112,11 @@ func TestMigrationAddTargetTablesPrimaryKey(t *testing.T) {
 			}
 			assertMigrated(t)
 
+			err := targetTablesPrimaryKeyMigration(ctx, testMigrationLogger, "add_target_tables_primary_key").Rollback(db)
+			require.Error(t, err, "the migration must refuse to roll back")
+			require.Contains(t, err.Error(), "non-rollbackable")
+			assertMigrated(t)
+
 			require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_target_tables_primary_key").Error)
 			require.NoError(t, migrationAddTargetTablesPrimaryKey(ctx, db, testMigrationLogger), "re-running the migration must be a no-op")
 			assertMigrated(t)

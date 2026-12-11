@@ -18697,7 +18697,11 @@ func migrationAddTargetTablesPrimaryKey(ctx context.Context, db *gorm.DB, logger
 	migrationName := "add_target_tables_primary_key"
 	logger.Info("[configstore] starting migration %s", migrationName)
 	defer logger.Info("[configstore] finished migration %s", migrationName)
-	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+	return RunSingleMigration(ctx, nil, db, logger, targetTablesPrimaryKeyMigration(ctx, logger, migrationName))
+}
+
+func targetTablesPrimaryKeyMigration(ctx context.Context, logger schemas.Logger, migrationName string) *migrator.Migration {
+	return &migrator.Migration{
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
@@ -18712,12 +18716,13 @@ func migrationAddTargetTablesPrimaryKey(ctx context.Context, db *gorm.DB, logger
 			return nil
 		},
 		Rollback: func(*gorm.DB) error {
-			// Forward-only: the id column carries no config, and code from
-			// before it reads and writes the tables unchanged, since inserts
-			// that leave id out take its generated default.
-			return nil
+			// The id column carries no config, and code from before it reads
+			// and writes the tables unchanged, since inserts that leave id out
+			// take its generated default. Dropping it would only bring back
+			// the SQLSTATE 55000 failures.
+			return fmt.Errorf("%s is non-rollbackable: removing the primary keys would make target writes fail again under publications that publish deletes", migrationName)
 		},
-	})
+	}
 }
 
 // addSurrogatePrimaryKey adds an auto-incrementing id primary key to table when
