@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -244,11 +245,7 @@ func TestPrismaReplaysNegotiatedSettings(t *testing.T) {
 func TestPrismaUnsupportedWebRTC(t *testing.T) {
 	p := providerFor(t, "https://example.org")
 	_, bErr := p.ExchangeRealtimeWebRTCSDP(nil, schemas.Key{}, "", "", nil)
-	require.NotNil(t, bErr)
-	require.NotNil(t, bErr.Error.Code)
-	require.Equal(t, "unsupported_operation", *bErr.Error.Code)
-	require.Equal(t, schemas.RealtimeRequest, bErr.ExtraFields.RequestType)
-	require.Equal(t, p.GetProviderKey(), bErr.ExtraFields.Provider)
+	require.Equal(t, providerUtils.NewUnsupportedOperationError(schemas.RealtimeRequest, p.GetProviderKey()), bErr)
 }
 
 func TestPrismaReplaysLanguageAroundAudio(t *testing.T) {
