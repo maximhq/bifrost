@@ -1,6 +1,9 @@
 import http from "node:http";
 
+// Port 0 takes any free port; the listening line reports the one bound. The host is loopback unless a
+// server elsewhere (another container) must reach the fixture.
 const port = Number(process.env.PROVIDER_ERROR_FIXTURE_PORT || "8791");
+const host = process.env.PROVIDER_ERROR_FIXTURE_HOST || "127.0.0.1";
 
 // Per-model behaviour for POST /v1/chat/completions. The model name in the request
 // body selects the response, so one fixture serves every case. A model may carry a
@@ -83,13 +86,22 @@ const azureFiltered = () => ({
 
 // POST /v1/decisions answers a decision provider's request in OpenAI's Decisions shape: one choice answer
 // to the request's first question, which is the complexity_tier question when the complexity router asks.
-// The router sends the latest user turn as the input, so a marker in that text picks the answer:
-// "[fixture-tier:SIMPLE]", "[fixture-tier:MEDIUM]" or "[fixture-tier:COMPLEX]" answers that tier, and
-// "[fixture-tier:slow]" answers COMPLEX after SLOW_MS, past a short classifier timeout. An input with no
-// marker is refused with 400, so a request the case did not script cannot pass as a classification.
+// The router sends the latest user turn last, after up to previous_message_count earlier user turns, and
+// only a marker in that latest turn picks the answer: "[fixture-tier:SIMPLE]", "[fixture-tier:MEDIUM]" or
+// "[fixture-tier:COMPLEX]" answers that tier, and "[fixture-tier:slow]" answers COMPLEX after SLOW_MS, past
+// a short classifier timeout. A latest turn with no marker is refused with 400, even when an earlier turn
+// has one, so a request the case did not script cannot pass as a classification.
 const DECISION_TIER_MARKER = /\[fixture-tier:(SIMPLE|MEDIUM|COMPLEX|slow)\]/;
+// latestUserTurn is the text of the input's last user message (its parts as JSON when it has parts), or
+// the input itself when it is a string.
+const latestUserTurn = (input) => {
+	if (typeof input === "string") return input;
+	const turn = Array.isArray(input) ? input.findLast((m) => m && m.role === "user") : undefined;
+	if (!turn) return "";
+	return typeof turn.content === "string" ? turn.content : JSON.stringify(turn.content ?? "");
+};
 const decisionFor = (body) => {
-	const match = JSON.stringify(body.input ?? "").match(DECISION_TIER_MARKER);
+	const match = latestUserTurn(body.input).match(DECISION_TIER_MARKER);
 	if (!match) {
 		return { status: 400, headers: {}, body: errorBody("no [fixture-tier:...] marker in the decision input", "invalid_request_error", "no_tier_marker") };
 	}
@@ -353,6 +365,6 @@ const server = http.createServer((req, res) => {
 	});
 });
 
-server.listen(port, "127.0.0.1", () => {
-	console.log(`provider-error-fixture listening on http://127.0.0.1:${port}`);
+server.listen(port, host, () => {
+	console.log(`provider-error-fixture listening on http://${host}:${server.address().port}`);
 });

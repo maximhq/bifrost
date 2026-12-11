@@ -29553,7 +29553,7 @@
     },
     {
       "name": "Nadir as the complexity router's decision model: its tier picks the route, a timeout falls through",
-      "description": "Offline: every upstream is the scripted fixture. The complexity router's decision classifier names the standard nadir provider, whose /v1/decisions answers the tier marked in the user turn. A rule sends this run's alias to B when complexity_tier is COMPLEX; otherwise the catalog serves it from A, the only provider listing it. SIMPLE stays on A; a decision slower than the 500ms classifier timeout publishes no tier, so the rule does not match and A serves; COMPLEX moves the request to B. The trail of each request names the tier or the timeout and the decision model. The timeout runs before COMPLEX so no earlier tier is held for it.",
+      "description": "Offline: every upstream is the scripted fixture. The complexity router's decision classifier names the standard nadir provider, whose /v1/decisions answers the tier marked in the user turn. A rule sends this run's alias to B when complexity_tier is COMPLEX; otherwise the catalog serves it from A, the only provider listing it. SIMPLE and MEDIUM stay on A; a decision slower than the 500ms classifier timeout publishes no tier, so the rule does not match and A serves; COMPLEX moves the request to B. Each route checks the key that served it, and the trail of each request names the tier or the timeout and the decision model. The timeout runs before COMPLEX so no earlier tier is held for it. The teardown puts back the complexity router config read before the scenario.",
       "item": [
         {
           "id": "rt-nadir-decision-complexity-tier-01-add-provider",
@@ -29830,6 +29830,7 @@
                 "exec": [
                   "var cleanupReq = \"cleanup: delete routing rule [nadir-decision-complexity-tier]\";",
                   "function assertNow() {",
+                  "  pm.collectionVariables.set('cxcfg_nadir-decision-complexity-tier', '');",
                   "  if (pm.response.code !== 200) { throw new Error('complexity config status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  pm.collectionVariables.set('cxcfg_nadir-decision-complexity-tier', pm.response.text());",
                   "}",
@@ -29866,10 +29867,24 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cfg = JSON.parse(pm.collectionVariables.get('cxcfg_nadir-decision-complexity-tier') || '{}');",
-                  "cfg.classifier = \"decision\";",
-                  "cfg.decision = Object.assign({}, cfg.decision || {}, {\"provider\":\"nadir\",\"model\":\"nadir-complexity\",\"timeout\":\"500ms\"});",
-                  "pm.request.body.update(JSON.stringify(cfg));"
+                  "var saved = JSON.parse(pm.collectionVariables.get('cxcfg_nadir-decision-complexity-tier'));",
+                  "var savedDecision = saved.decision || {};",
+                  "pm.request.body.update(JSON.stringify({",
+                  "  tier_boundaries: saved.tier_boundaries,",
+                  "  keywords: saved.keywords,",
+                  "  classifier: \"decision\",",
+                  "  semantic: saved.semantic,",
+                  "  decision: {",
+                  "    timeout: \"500ms\",",
+                  "    provider: \"nadir\",",
+                  "    model: \"nadir-complexity\",",
+                  "    previous_message_count: savedDecision.previous_message_count,",
+                  "    min_confidence: savedDecision.min_confidence,",
+                  "    criteria: savedDecision.criteria,",
+                  "  },",
+                  "  llm: saved.llm,",
+                  "  session: saved.session,",
+                  "}));"
                 ]
               }
             },
@@ -30144,6 +30159,8 @@
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-nadir-decision-complexity-tier-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-nadir-decision-complexity-tier-ka-' + pm.variables.get('run_id');",
+                  "  if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -30254,7 +30271,7 @@
         },
         {
           "id": "rt-nadir-decision-complexity-tier-14-route",
-          "name": "14. Nadir answers after the timeout: no tier, the rule does not match and A serves [nadir-decision-complexity-tier]",
+          "name": "14. Nadir answers MEDIUM: the rule does not match and A serves [nadir-decision-complexity-tier]",
           "event": [
             {
               "listen": "prerequest",
@@ -30280,10 +30297,150 @@
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-nadir-decision-complexity-tier-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-nadir-decision-complexity-tier-ka-' + pm.variables.get('run_id');",
+                  "  if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"14. Nadir answers after the timeout: no tier, the rule does not match and A serves [nadir-decision-complexity-tier]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"14. Nadir answers MEDIUM: the rule does not match and A serves [nadir-decision-complexity-tier]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-nd01-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"[fixture-tier:MEDIUM] Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "rt-nadir-decision-complexity-tier-15-assert-trail",
+          "name": "15. trail: the decision model published MEDIUM [nadir-decision-complexity-tier]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete routing rule [nadir-decision-complexity-tier]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
+                  "  var row = pm.response.json() || {};",
+                  "  var trail = row.routing_engine_logs || '';",
+                  "  var expected = [\"Decision model complexity: tier=MEDIUM\",\"model=nadir/nadir-complexity\"].map(function (s) { return pm.variables.replaceIn(s); });",
+                  "  expected.forEach(function (s) {",
+                  "    if (String(trail).indexOf(s) < 0) { throw new Error('routing_engine_logs missing ' + JSON.stringify(s) + '; got ' + JSON.stringify(trail)); }",
+                  "  });",
+                  "  var absent = [].map(function (s) { return pm.variables.replaceIn(s); });",
+                  "  absent.forEach(function (s) {",
+                  "    if (String(trail).indexOf(s) >= 0) { throw new Error('routing_engine_logs should not contain ' + JSON.stringify(s) + '; got ' + JSON.stringify(trail)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"15. trail: the decision model published MEDIUM [nadir-decision-complexity-tier]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"15. trail: the decision model published MEDIUM [nadir-decision-complexity-tier]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs/{{reqid_nadir-decision-complexity-tier}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "{{reqid_nadir-decision-complexity-tier}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-nadir-decision-complexity-tier-16-route",
+          "name": "16. Nadir answers after the timeout: no tier, the rule does not match and A serves [nadir-decision-complexity-tier]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-nadir-decision-complexity-tier-16-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_nadir-decision-complexity-tier', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete routing rule [nadir-decision-complexity-tier]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  var ri = (body.extra_fields || {}).routing_info || {};",
+                  "  var allowedProviders = ['catwiring-rt-nadir-decision-complexity-tier-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-nadir-decision-complexity-tier-ka-' + pm.variables.get('run_id');",
+                  "  if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"16. Nadir answers after the timeout: no tier, the rule does not match and A serves [nadir-decision-complexity-tier]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -30315,8 +30472,8 @@
           }
         },
         {
-          "id": "rt-nadir-decision-complexity-tier-15-assert-trail",
-          "name": "15. trail: the classification timed out and published no tier [nadir-decision-complexity-tier]",
+          "id": "rt-nadir-decision-complexity-tier-17-assert-trail",
+          "name": "17. trail: the classification timed out and published no tier [nadir-decision-complexity-tier]",
           "event": [
             {
               "listen": "prerequest",
@@ -30357,7 +30514,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"15. trail: the classification timed out and published no tier [nadir-decision-complexity-tier]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"17. trail: the classification timed out and published no tier [nadir-decision-complexity-tier]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -30365,7 +30522,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"15. trail: the classification timed out and published no tier [nadir-decision-complexity-tier]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"17. trail: the classification timed out and published no tier [nadir-decision-complexity-tier]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -30389,15 +30546,15 @@
           }
         },
         {
-          "id": "rt-nadir-decision-complexity-tier-16-route",
-          "name": "16. Nadir answers COMPLEX: the rule routes the request to B [nadir-decision-complexity-tier]",
+          "id": "rt-nadir-decision-complexity-tier-18-route",
+          "name": "18. Nadir answers COMPLEX: the rule routes the request to B [nadir-decision-complexity-tier]",
           "event": [
             {
               "listen": "prerequest",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var rid = 'rw-nadir-decision-complexity-tier-16-' + pm.variables.get('run_id');",
+                  "var rid = 'rw-nadir-decision-complexity-tier-18-' + pm.variables.get('run_id');",
                   "pm.collectionVariables.set('reqid_nadir-decision-complexity-tier', rid);",
                   "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
                 ]
@@ -30416,10 +30573,12 @@
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-nadir-decision-complexity-tier-b-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-nadir-decision-complexity-tier-kb-' + pm.variables.get('run_id');",
+                  "  if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"16. Nadir answers COMPLEX: the rule routes the request to B [nadir-decision-complexity-tier]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"18. Nadir answers COMPLEX: the rule routes the request to B [nadir-decision-complexity-tier]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -30451,8 +30610,8 @@
           }
         },
         {
-          "id": "rt-nadir-decision-complexity-tier-17-assert-trail",
-          "name": "17. trail: the decision model published COMPLEX [nadir-decision-complexity-tier]",
+          "id": "rt-nadir-decision-complexity-tier-19-assert-trail",
+          "name": "19. trail: the decision model published COMPLEX [nadir-decision-complexity-tier]",
           "event": [
             {
               "listen": "prerequest",
@@ -30493,7 +30652,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"17. trail: the decision model published COMPLEX [nadir-decision-complexity-tier]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"19. trail: the decision model published COMPLEX [nadir-decision-complexity-tier]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -30501,7 +30660,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"17. trail: the decision model published COMPLEX [nadir-decision-complexity-tier]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"19. trail: the decision model published COMPLEX [nadir-decision-complexity-tier]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -30562,14 +30721,24 @@
             },
             {
               "id": "rt-nadir-decision-complexity-tier-cleanup-complexity",
-              "name": "cleanup: reset the complexity router config [nadir-decision-complexity-tier]",
+              "name": "cleanup: restore the complexity router config [nadir-decision-complexity-tier]",
               "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var saved = pm.collectionVariables.get('cxcfg_nadir-decision-complexity-tier');",
+                      "if (saved) { pm.request.body.update(saved); } else { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
                 {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: reset the complexity router config [nadir-decision-complexity-tier]\", function () {",
+                      "pm.test(\"cleanup: restore the complexity router config [nadir-decision-complexity-tier]\", function () {",
                       "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
                       "});"
                     ]
@@ -30577,19 +30746,27 @@
                 }
               ],
               "request": {
-                "method": "POST",
-                "header": [],
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
                 "url": {
-                  "raw": "{{base_url}}/api/routing/complexity-analyzer-config/reset",
+                  "raw": "{{base_url}}/api/routing/complexity-analyzer-config",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "routing",
-                    "complexity-analyzer-config",
-                    "reset"
+                    "complexity-analyzer-config"
                   ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{}"
                 }
               }
             },

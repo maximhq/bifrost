@@ -8,25 +8,26 @@ import { fileURLToPath } from "node:url";
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), "..", "provider-error-fixture.mjs");
 
-// startFixture boots the fixture on a random port and resolves once it listens. The returned post
-// sends one chat completion and, when the fixture does not answer, fails with what it printed on its
-// way out.
+// startFixture boots the fixture on port 0, as the routing wiring runner does, and resolves with the
+// port its listening line reports. The returned post sends one chat completion and, when the fixture
+// does not answer, fails with what it printed on its way out.
 async function startFixture(t) {
-  const port = 20000 + Math.floor(Math.random() * 20000);
   const child = spawn(process.execPath, [FIXTURE], {
-    env: { ...process.env, PROVIDER_ERROR_FIXTURE_PORT: String(port) },
+    env: { ...process.env, PROVIDER_ERROR_FIXTURE_PORT: "0" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   t.after(() => child.kill());
   let output = "";
   child.stderr.on("data", (c) => (output += c));
-  await new Promise((resolve, reject) => {
+  const port = await new Promise((resolve, reject) => {
     child.stdout.on("data", (c) => {
       output += c;
-      if (output.includes("listening")) resolve();
+      const listening = output.match(/listening on http:\/\/127\.0\.0\.1:(\d+)\n/);
+      if (listening) resolve(Number(listening[1]));
     });
     child.on("exit", (code) => reject(new Error(`the fixture exited (${code}) before it listened: ${output}`)));
   });
+  assert.ok(port > 0, `the fixture reported port ${port}`);
   const post = async (body, path = "/v1/chat/completions") => {
     try {
       return await fetch(`http://127.0.0.1:${port}${path}`, {
@@ -119,4 +120,32 @@ test("/v1/decisions answers the marked tier to the request's question, slow late
   const unmarked = await post(decision("a task with no marker"), "/v1/decisions");
   assert.equal(unmarked.status, 400, "no marker");
   assert.equal((await unmarked.json()).error.code, "no_tier_marker", "no marker");
+});
+
+// With previous_message_count > 0 the router sends earlier user turns before the latest one, and its
+// question carries structured instructions and a description per choice. Only the latest user turn's
+// marker counts.
+test("/v1/decisions reads the marker from the latest user turn only", async (t) => {
+  const post = await startFixture(t);
+  const decision = (input) => ({
+    model: "nadir-complexity",
+    input,
+    questions: [{
+      type: "choice",
+      name: "complexity_tier",
+      instructions: { question: "What is the task complexity of the latest human request?", tier_order: ["SIMPLE", "MEDIUM", "COMPLEX"] },
+      choices: ["SIMPLE", "MEDIUM", "COMPLEX"].map((value) => ({ value, description: { definition: `a ${value} task [fixture-tier:COMPLEX]` } })),
+    }],
+  });
+  const answer = async (input) => {
+    const res = await post(decision(input), "/v1/decisions");
+    const body = await res.json();
+    return res.status === 200 ? body.answers[0].choice : body.error.code;
+  };
+  const earlier = { role: "user", content: "[fixture-tier:COMPLEX] an earlier task" };
+  assert.equal(await answer([earlier, { role: "user", content: "[fixture-tier:SIMPLE] the latest task" }]), "SIMPLE");
+  assert.equal(await answer([earlier, { role: "user", content: "[fixture-tier:MEDIUM] the latest task" }, { role: "assistant", content: "[fixture-tier:COMPLEX]" }]), "MEDIUM");
+  assert.equal(await answer([earlier, { role: "user", content: [{ type: "input_text", text: "[fixture-tier:SIMPLE] the latest task" }] }]), "SIMPLE");
+  assert.equal(await answer([earlier, { role: "user", content: "the latest task, unmarked" }]), "no_tier_marker");
+  assert.equal(await answer("[fixture-tier:MEDIUM] a task sent as text"), "MEDIUM");
 });

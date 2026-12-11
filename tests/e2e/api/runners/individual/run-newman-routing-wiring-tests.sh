@@ -8,6 +8,15 @@
 # --binary the runner boots a clean one for the run (CI does this); without it,
 # it runs against BIFROST_BASE_URL, else the environment file's base_url.
 #
+# Its offline scenarios (the fixture and nadir providers) send their upstream calls to the
+# provider-error fixture, which this runner starts on its own machine. A server it boots reaches the
+# fixture on loopback. An external server in another container or network namespace cannot, so give
+# the fixture an address that server can reach: PROVIDER_ERROR_FIXTURE_HOST is the address the fixture
+# listens on (e.g. 0.0.0.0), PROVIDER_ERROR_FIXTURE_URL_HOST the host name the server reaches this
+# machine by (e.g. host.docker.internal), and PROVIDER_ERROR_FIXTURE_PORT fixes the port (default: a
+# free one). Both hosts default to 127.0.0.1 and are ignored with --binary. Without a reachable
+# fixture the offline scenarios fail.
+#
 # Usage: run-newman-routing-wiring-tests.sh [--binary <bifrost-http> [--port <port>]]
 
 set -e
@@ -47,6 +56,11 @@ while [ $# -gt 0 ]; do
             echo "Usage: $0 [--binary <bifrost-http> [--port <port>]]"
             echo "  --binary <path>   Boot a clean server from this binary for the run"
             echo "  --port <port>     Port for that server (default: 8094)"
+            echo "Without --binary, the offline scenarios need the server to reach the provider-error fixture this"
+            echo "runner starts. For a server in another container or network namespace, set:"
+            echo "  PROVIDER_ERROR_FIXTURE_HOST      address the fixture listens on (e.g. 0.0.0.0)"
+            echo "  PROVIDER_ERROR_FIXTURE_URL_HOST  host the server reaches this machine by (e.g. host.docker.internal)"
+            echo "  PROVIDER_ERROR_FIXTURE_PORT      fixture port (default: a free one)"
             exit 0 ;;
         *) echo -e "${RED}Unknown option: $1${NC}" >&2; exit 1 ;;
     esac
@@ -147,35 +161,47 @@ if [ "$ci_normalized" = "1" ] || [ "$ci_normalized" = "true" ]; then
 fi
 
 # The offline scenarios (fixture-backed providers and the Nadir decision model) are answered by the
-# provider-error fixture, which needs no credentials. It runs beside the server for the whole run.
-FIXTURE_PORT="${PROVIDER_ERROR_FIXTURE_PORT:-$((PORT + 100))}"
+# provider-error fixture, which needs no credentials. It runs beside the server for the whole run, on a
+# free port of its own unless PROVIDER_ERROR_FIXTURE_PORT names one. A server this runner boots reaches
+# it on loopback; an external one may not (see the usage), so there the host is configurable.
+FIXTURE_PORT="${PROVIDER_ERROR_FIXTURE_PORT:-0}"
+FIXTURE_HOST="127.0.0.1"
+FIXTURE_URL_HOST="127.0.0.1"
+if [ -z "$BIFROST_BINARY" ]; then
+    FIXTURE_HOST="${PROVIDER_ERROR_FIXTURE_HOST:-127.0.0.1}"
+    FIXTURE_URL_HOST="${PROVIDER_ERROR_FIXTURE_URL_HOST:-127.0.0.1}"
+fi
 FIXTURE_LOG="$API_DIR/$REPORT_DIR/provider-error-fixture.log"
 # stop_clean_bifrost reads $? to decide whether to keep the server log, so the run's exit code is
-# restored before it is called.
+# restored before it is called. errexit is turned off first: under it, restoring a nonzero code would
+# end this handler before the server is stopped. The helper exists only once --binary sourced it.
 stop_runner_processes() {
     local code=$?
+    set +e
     if [ -n "${FIXTURE_PID:-}" ]; then
-        kill "$FIXTURE_PID" 2>/dev/null || true
+        kill "$FIXTURE_PID" 2>/dev/null
     fi
-    if [ -n "$BIFROST_BINARY" ]; then
+    if declare -F stop_clean_bifrost > /dev/null; then
         (exit "$code")
         stop_clean_bifrost "$API_DIR/$REPORT_DIR"
     fi
     return "$code"
 }
 trap stop_runner_processes EXIT
-PROVIDER_ERROR_FIXTURE_PORT="$FIXTURE_PORT" node "$SCRIPT_DIR/../provider-error-fixture.mjs" > "$FIXTURE_LOG" 2>&1 &
+PROVIDER_ERROR_FIXTURE_PORT="$FIXTURE_PORT" PROVIDER_ERROR_FIXTURE_HOST="$FIXTURE_HOST" node "$SCRIPT_DIR/../provider-error-fixture.mjs" > "$FIXTURE_LOG" 2>&1 &
 FIXTURE_PID=$!
 for _ in $(seq 1 50); do
     grep -q "listening" "$FIXTURE_LOG" 2>/dev/null && break
     sleep 0.1
 done
-if ! grep -q "listening" "$FIXTURE_LOG" 2>/dev/null; then
-    echo -e "${RED}Error: the provider-error fixture did not start on port $FIXTURE_PORT${NC}" >&2
+# The listening line ends with the port the fixture bound.
+FIXTURE_PORT="$(sed -n 's/^provider-error-fixture listening on .*:\([0-9][0-9]*\)$/\1/p' "$FIXTURE_LOG" 2>/dev/null)"
+if [ -z "$FIXTURE_PORT" ]; then
+    echo -e "${RED}Error: the provider-error fixture did not start${NC}" >&2
     cat "$FIXTURE_LOG" >&2
     exit 1
 fi
-cmd+=(--env-var "provider_error_fixture_url=http://127.0.0.1:$FIXTURE_PORT")
+cmd+=(--env-var "provider_error_fixture_url=http://$FIXTURE_URL_HOST:$FIXTURE_PORT")
 
 if [ -n "$BIFROST_BINARY" ]; then
     source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
