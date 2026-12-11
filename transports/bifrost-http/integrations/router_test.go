@@ -2799,6 +2799,45 @@ func TestPassthroughQueryStreams(t *testing.T) {
 	assert.False(t, passthroughQueryStreams(http.MethodPost, "stream=true"), "a POST declares streaming in its body")
 }
 
+func TestPassthroughSafeQuery(t *testing.T) {
+	assert.Equal(t, "alt=sse", passthroughSafeQuery(schemas.Gemini, "alt=sse&key=caller"))
+	assert.Equal(t, "alt=sse", passthroughSafeQuery(schemas.Vertex, "key=caller&alt=sse"))
+	assert.Equal(t, "", passthroughSafeQuery(schemas.Gemini, "key=caller"))
+	assert.Equal(t, "", passthroughSafeQuery(schemas.Gemini, "key"), "a bare key name is still the credential parameter")
+	assert.Equal(t, "pageSize=5", passthroughSafeQuery(schemas.Gemini, "k%65y=caller&pageSize=5"), "a percent-encoded name is decoded as the upstream decodes it")
+	assert.Equal(t, "pageSize=5", passthroughSafeQuery(schemas.Gemini, "%6B%65%79=caller&pageSize=5"), "the longest spelling of key (every letter encoded) is still the credential parameter")
+	assert.Equal(t, "%6B%65%79%20=caller&pageSize=5", passthroughSafeQuery(schemas.Gemini, "%6B%65%79%20=caller&pageSize=5"), "a longer encoded name is not key")
+	assert.Equal(t, "api_key=x&keys=y&monkey=z", passthroughSafeQuery(schemas.Gemini, "api_key=x&keys=y&monkey=z"))
+	assert.Equal(t, "pageToken=a%26b", passthroughSafeQuery(schemas.Gemini, "pageToken=a%26b"))
+	assert.Equal(t, "key=caller&alt=sse", passthroughSafeQuery(schemas.OpenAI, "key=caller&alt=sse"), "only Google upstreams read ?key= as a credential")
+	assert.Equal(t, "key=caller", passthroughSafeQuery(schemas.Anthropic, "key=caller"))
+	assert.Equal(t, "", passthroughSafeQuery(schemas.Gemini, ""))
+}
+
+// BenchmarkPassthroughSafeQuery measures the query filter every passthrough request runs: one provider comparison
+// for non-Google upstreams, a substring check for a Google query without a key parameter, and one rebuild of the
+// query only when a key parameter is dropped.
+func BenchmarkPassthroughSafeQuery(b *testing.B) {
+	for _, tc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		query    string
+	}{
+		{"openai", schemas.OpenAI, "api-version=2024-10-21"},
+		{"gemini without key", schemas.Gemini, "alt=sse"},
+		{"gemini with a key-like name", schemas.Gemini, "alt=sse&monkey=1"},
+		{"gemini with key", schemas.Gemini, "alt=sse&key=sk-bf-caller"},
+		{"gemini with encoded names, no key", schemas.Gemini, strings.Repeat("filter%5Bname%5D=a&", 60) + "alt=sse"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = passthroughSafeQuery(tc.provider, tc.query)
+			}
+		})
+	}
+}
+
 // After provider-injected tools ran, a non-stream response is assembled from several
 // model turns, while RawResponse holds only the last one. Every integration whose
 // converter answers with the raw upstream bytes (OpenAI, Bedrock, Cohere, GenAI,
@@ -3083,6 +3122,45 @@ func TestGenAIPassthroughInteractionsAgentIsTheModel(t *testing.T) {
 			require.Equal(t, tc.wantModel, plugin.request.PassthroughRequest.Model)
 			require.Equal(t, tc.wantModelFree, plugin.skipModelCheck)
 			require.Equal(t, tc.body, string(plugin.request.PassthroughRequest.Body), "the body is forwarded unchanged")
+		})
+	}
+}
+
+// TestGenAIPassthroughDropsTheCallersKeyQuery covers a GenAI passthrough call that sends its credential the other
+// way Google APIs read one, ?key=: the key Bifrost selected is the only credential the provider sees, as when the
+// caller's key comes in x-goog-api-key, and the rest of the query is forwarded unchanged.
+func TestGenAIPassthroughDropsTheCallersKeyQuery(t *testing.T) {
+	tests := []struct {
+		name         string
+		uri          string
+		wantQuery    string
+		wantProvider schemas.ModelProvider
+	}{
+		{name: "key after the stream flag", uri: "/genai_passthrough/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=sk-bf-caller", wantQuery: "alt=sse", wantProvider: schemas.Gemini},
+		{name: "key before the stream flag", uri: "/genai_passthrough/v1beta/models/gemini-2.5-flash:streamGenerateContent?key=sk-bf-caller&alt=sse", wantQuery: "alt=sse", wantProvider: schemas.Gemini},
+		{name: "key alone", uri: "/genai_passthrough/v1beta/models/gemini-2.5-flash:generateContent?key=sk-bf-caller", wantQuery: "", wantProvider: schemas.Gemini},
+		{name: "percent-encoded key name", uri: "/genai_passthrough/v1beta/models/gemini-2.5-flash:generateContent?k%65y=sk-bf-caller&alt=sse", wantQuery: "alt=sse", wantProvider: schemas.Gemini},
+		{name: "repeated key", uri: "/genai_passthrough/v1beta/models/gemini-2.5-flash:generateContent?key=a&alt=sse&key=b", wantQuery: "alt=sse", wantProvider: schemas.Gemini},
+		{name: "names that only contain key stay", uri: "/genai_passthrough/v1beta/models/gemini-2.5-flash:generateContent?api_key=x&keys=y&monkey=z", wantQuery: "api_key=x&keys=y&monkey=z", wantProvider: schemas.Gemini},
+		{name: "vertex", uri: "/genai_passthrough/v1beta1/projects/p/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=sk-bf-caller", wantQuery: "alt=sse", wantProvider: schemas.Vertex},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: geminiPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			r := router.New()
+			NewGenAIPassthroughRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI(tc.uri)
+			ctx.Request.Header.SetContentType("application/json")
+			ctx.Request.SetBodyString(`{"contents":[]}`)
+			r.Handler(&ctx)
+			require.NotNil(t, plugin.request, string(ctx.Response.Body()))
+			require.Equal(t, tc.wantProvider, plugin.request.PassthroughRequest.Provider)
+			require.Equal(t, tc.wantQuery, plugin.request.PassthroughRequest.RawQuery)
 		})
 	}
 }
