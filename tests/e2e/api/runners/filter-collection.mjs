@@ -323,7 +323,8 @@ const sdkRouteProviderOf = (item, ancestorNames) => {
   return route[2] ? undefined : route[1];
 };
 
-function hasGnaniModel(body) {
+function hasGnaniModel(request) {
+  const body = request?.body;
   if (body?.mode === "formdata") {
     return body.formdata?.some((field) => !field.disabled && field.key === "model" &&
       typeof field.value === "string" && field.value.startsWith("gnani/"));
@@ -333,7 +334,17 @@ function hasGnaniModel(body) {
   if (!raw.includes("gnani") && !raw.includes("\\u")) return false;
   try {
     // Newman can fill unquoted numeric or boolean variables after the collection has been filtered.
-    const json = raw.includes("{{") ? raw.replace(/\{\{[^{}]+\}\}/g, "null") : raw;
+    let json = raw.includes("{{") ? raw.replace(/\{\{[^{}]+\}\}/g, "null") : raw;
+    if (body.mode === "raw" && (json.includes("//") || json.includes("/*"))) {
+      const language = body.options?.raw?.language;
+      const contentType = Array.isArray(request.header)
+        ? request.header.find((h) => !h.disabled && h.key?.toLowerCase() === "content-type")?.value
+        : undefined;
+      if (language ? language === "json" : /^application\/(\S+\+)?json/i.test(contentType || "")) {
+        // Match complete JSON strings first so URLs and quoted comment markers remain literal.
+        json = json.replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*.*?(?:\*\/|$)/gs, (token) => token[0] === '"' ? token : "");
+      }
+    }
     const model = JSON.parse(json)?.model;
     return typeof model === "string" && model.startsWith("gnani/");
   } catch {
@@ -351,7 +362,7 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   const declared = declaredProviderOf(item);
   if (declared === "gnani" || (declared && Object.hasOwn(PROVIDER_KEYWORDS, declared))) return declared === provider;
   // Prompts and metadata can name another provider. Only the actual model or a Gnani folder identifies this shard.
-  const isGnani = (ancestorNames || []).some((name) => /^\d+\. Gnani AI\b/.test(name)) || hasGnaniModel(item.request?.body);
+  const isGnani = (ancestorNames || []).some((name) => /^\d+\. Gnani AI\b/.test(name)) || hasGnaniModel(item.request);
   if (isGnani || provider === "gnani") return isGnani && provider === "gnani";
   // A request on a provider SDK route (/genai, /openai) whose body names its model or agent with
   // another provider's prefix runs on that provider: the route only picks the wire shape. The

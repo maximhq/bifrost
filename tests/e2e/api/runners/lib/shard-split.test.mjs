@@ -852,6 +852,25 @@ test("Gnani folder and model take precedence over provider names in prompts", ()
   assert.deepEqual(runFilter(["--provider", "openrouter"], { source }), []);
 });
 
+test("Gnani detection follows Newman raw JSON comments", () => {
+  const source = join(WORK, "source-json-comments.json");
+  const request = (name, model, language) => ({ name, request: {
+    method: "POST", url: "http://localhost/v1/chat/completions", body: {
+      mode: "raw", options: { raw: { language } },
+      raw: `{/* "model":"gnani/ignored" */ "note":${JSON.stringify('URL https://example.org and "/* literal */"')},\n` +
+        `"model":"${model}", // request budget\n "max_tokens":{{budget}}}`,
+    },
+  } });
+  const headerOnly = request("Header JSON", "gnani/evon-v3.5");
+  headerOnly.request.header = [{ key: "Content-Type", value: "application/vnd.test+json" }];
+  writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item: [
+    headerOnly, request("Commented Evon", "gnani/evon-v3.5", "json"),
+    request("Comment mentions Gnani", "openai/gpt-4o", "json"),
+    request("Plain text", "gnani/evon-v3.5", "text"),
+  ] }));
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Commented Evon", "Header JSON"]);
+});
+
 test("independent Gnani requests run serially within the selected feature", () => {
   const source = join(WORK, "source-independent.json");
   const folder = { name: "451. Gnani AI [SERIAL] [INDEPENDENT]", item: [
