@@ -1,2 +1,3 @@
+- feat: Claude Code subagent requests are logged with their agent ID as `agent_correlation_id`
 - fix: the async writer serializes rows when queued, caps the write queue by max_batch_bytes and splits Postgres inserts by size, fixing out-of-memory crashes on large requests
 - chore: upgraded core to v1.20.0 and framework to v1.17.0
