@@ -312,6 +312,21 @@ func ClientForwardedIP(ctx *fasthttp.RequestCtx) string {
 	return strings.TrimSpace(string(ctx.Request.Header.Peek("X-Real-IP")))
 }
 
+// matchMCPHeaderAllowlist reports how the MCP clients' combined allowed_extra_headers covers
+// header: named when an entry other than "*" matches it, allowed when any entry does.
+func matchMCPHeaderAllowlist(allowlist schemas.WhiteList, header string) (named, allowed bool) {
+	for _, entry := range allowlist {
+		if entry == "*" {
+			allowed = true
+			continue
+		}
+		if schemas.MatchEntry(entry, header) {
+			return true, true
+		}
+	}
+	return false, allowed
+}
+
 func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*schemas.BifrostContext, context.CancelFunc) {
 	// "transport-context" overhead phase: building the request-scoped BifrostContext —
 	// child-context alloc, request-id resolution, and the full request-header iteration
@@ -701,6 +716,15 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			}
 			return true
 		}
+		mcpNamed, mcpAllowed := matchMCPHeaderAllowlist(mcpHeaderCombinedAllowlist, keyStr)
+		// A header an MCP client names always goes to MCP servers, and to providers
+		// only when the global allowlist names it too and the global filter passes it.
+		if mcpNamed {
+			mcpExtraHeaders[keyStr] = append(mcpExtraHeaders[keyStr], string(value))
+			if !matcher.NamesAllow(keyStr) {
+				return true
+			}
+		}
 		// Direct header forwarding: when allowlist is configured, any header explicitly
 		// in the allowlist can be forwarded directly without the x-bf-eh- prefix.
 		// This enables forwarding arbitrary headers like "anthropic-beta" directly.
@@ -724,11 +748,14 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 					logger.Debug("forwarding header via allowlist: %s", keyStr)
 				}
 				extraHeaders[keyStr] = append(extraHeaders[keyStr], string(value))
+				if mcpAllowed && !mcpNamed {
+					mcpExtraHeaders[keyStr] = append(mcpExtraHeaders[keyStr], string(value))
+				}
 				return true
 			}
 		}
 		// Handle MCP extra headers
-		if mcpHeaderCombinedAllowlist.IsAllowed(keyStr) {
+		if mcpAllowed {
 			mcpExtraHeaders[keyStr] = append(mcpExtraHeaders[keyStr], string(value))
 			return true
 		}
