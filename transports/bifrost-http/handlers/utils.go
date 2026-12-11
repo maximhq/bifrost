@@ -210,6 +210,7 @@ var periodLocations sync.Map // string -> *time.Location
 // Empty and unknown names resolve to UTC, and so does "Local", which
 // time.LoadLocation would otherwise map to the server's own timezone.
 func periodLocation(name string) *time.Location {
+	name = strings.TrimSpace(name)
 	if name == "" || name == "UTC" || name == "Local" {
 		return time.UTC
 	}

@@ -511,6 +511,7 @@ func TestHistogramTimezone(t *testing.T) {
 		{"timezone=UTC", "UTC", false},
 		{"timezone=America/New_York", "America/New_York", false},
 		{"timezone=Asia/Kolkata", "Asia/Kolkata", false},
+		{"timezone=%20America/New_York%20", "America/New_York", false},
 		{"timezone=Local", "", true},
 		{"timezone=Mars/Olympus_Mons", "", true},
 	}
@@ -530,4 +531,12 @@ func TestHistogramTimezone(t *testing.T) {
 			require.Equal(t, c.want, loc.String(), c.query)
 		}
 	}
+}
+
+// A padded zone resolves the period from the same midnight the buckets split at.
+func TestResolvePeriodTrimsTimezone(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	start, _ := resolvePeriodAt("today", " America/New_York ", now)
+	require.NotNil(t, start)
+	require.Equal(t, time.Date(2026, 12, 11, 5, 0, 0, 0, time.UTC), start.UTC())
 }
