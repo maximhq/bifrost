@@ -1250,7 +1250,10 @@ func TestPrismaPacedInputKeepsHeartbeatAndTranscriptsLive(t *testing.T) {
 		_ = client.Close()
 		upstream.unblock()
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil {
+				t.Errorf("closing the realtime session: %v", err)
+			}
 		case <-time.After(3 * time.Second):
 			t.Error("realtime workers did not stop")
 		}
