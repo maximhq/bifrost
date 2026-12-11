@@ -2114,6 +2114,7 @@ type ChatToResponsesStreamState struct {
 	// Search metadata can arrive on a frame that yields no Responses event.
 	citations            []string
 	searchResults        []SearchResult
+	seenSearchURLs       map[string]struct{}
 	emittedCitations     int
 	emittedSearchResults int
 }
@@ -2234,6 +2235,7 @@ func ReleaseChatToResponsesStreamState(state *ChatToResponsesStreamState) {
 		state.InferenceGeo = nil
 		state.citations = nil
 		state.searchResults = nil
+		state.seenSearchURLs = nil
 		state.emittedCitations = 0
 		state.emittedSearchResults = 0
 		chatToResponsesStreamStatePool.Put(state)
@@ -2262,7 +2264,20 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 	}
 
 	state.citations = append(state.citations, cr.Citations...)
-	state.searchResults = append(state.searchResults, cr.SearchResults...)
+	// Full-mode streams can repeat the same source with refreshed metadata.
+	// Preserve the first result for each URL, in order. URL-less entries have no shared identity.
+	for _, result := range cr.SearchResults {
+		if result.URL != "" {
+			if _, seen := state.seenSearchURLs[result.URL]; seen {
+				continue
+			}
+			if state.seenSearchURLs == nil {
+				state.seenSearchURLs = make(map[string]struct{}, len(cr.SearchResults))
+			}
+			state.seenSearchURLs[result.URL] = struct{}{}
+		}
+		state.searchResults = append(state.searchResults, result)
+	}
 
 	// If no choices to convert, return early
 	if len(cr.Choices) == 0 {

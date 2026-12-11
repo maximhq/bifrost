@@ -30,7 +30,7 @@ func listModelsByKey(_ *schemas.BifrostContext, key schemas.Key, request *schema
 	}
 	// A pattern can only name a concrete alias when the key lists it explicitly.
 	for _, model := range pipeline.BackfillModels(included) {
-		if model.Alias != nil && *model.Alias == advertisedModel {
+		if model.Alias != nil && strings.EqualFold(*model.Alias, advertisedModel) {
 			response.Data = append(response.Data, model)
 		}
 	}
