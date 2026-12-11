@@ -87,7 +87,7 @@ function SingleProviderTooltip({ active, payload }: any) {
 }
 
 function ProviderThroughputChartImpl({ data, chartType, startTime, endTime, selectedProvider }: ProviderThroughputChartProps) {
-	useLocale();
+	const locale = useLocale();
 	const { chartData, mode, displayProviders } = useMemo(() => {
 		if (!data?.buckets || !data.bucket_size_seconds) {
 			return { chartData: [], mode: "all" as const, displayProviders: [] };
@@ -104,7 +104,11 @@ function ProviderThroughputChartImpl({ data, chartType, startTime, endTime, sele
 				...bucket,
 				index,
 				formattedTime: formatTimestamp(bucket.timestamp, data.bucket_size_seconds),
-				rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, startTime, endTime),
+				rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, {
+					windowStart: startTime,
+					windowEnd: endTime,
+					locale,
+				}),
 			};
 
 			if (isSingleProvider) {
@@ -122,7 +126,7 @@ function ProviderThroughputChartImpl({ data, chartType, startTime, endTime, sele
 		});
 
 		return { chartData: processed, mode: isSingleProvider ? ("single" as const) : ("all" as const), displayProviders: providers };
-	}, [data, selectedProvider, startTime, endTime]);
+	}, [data, selectedProvider, startTime, endTime, locale]);
 
 	if (!data?.buckets || chartData.length === 0) {
 		return <NoChartData />;

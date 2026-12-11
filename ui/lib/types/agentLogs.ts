@@ -85,6 +85,8 @@ export interface AgentLogOperation extends AgentLogDetail {
 // Client-side filter state for the Agent logs page. The page always supplies a
 // period or an explicit start/end unless an identifier is set.
 export interface AgentLogFilters {
+	/** IANA zone calendar periods and histogram days follow; the zone the user picked when unset. */
+	timezone?: string;
 	// Multi-value filters match any of their values; filters are ANDed together.
 	agent_name?: string[];
 	operation?: string[];

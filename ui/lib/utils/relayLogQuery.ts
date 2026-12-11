@@ -60,7 +60,7 @@ export function buildRelayLogQuery(filters: RelayLogFilters, pagination?: RelayL
 		params.set("end_time", filters.end_time);
 	}
 	// Calendar periods start, and histogram days split, at midnight in the zone the charts label.
-	params.set("timezone", chartTimezone());
+	params.set("timezone", filters.timezone || chartTimezone());
 	return params.toString();
 }
 

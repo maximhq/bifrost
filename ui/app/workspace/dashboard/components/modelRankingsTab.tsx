@@ -193,6 +193,7 @@ function TopModelsChart({
 	controls?: ReactNode;
 }) {
 	const { t } = useTranslation("observability");
+	const locale = getLocale();
 	const { chartData, displayModels } = useMemo(() => {
 		if (!modelData?.buckets || !modelData.bucket_size_seconds) {
 			return { chartData: [], displayModels: [] };
@@ -212,7 +213,11 @@ function TopModelsChart({
 				...bucket,
 				index,
 				formattedTime: formatTimestamp(bucket.timestamp, modelData.bucket_size_seconds),
-				rangeLabel: formatBucketRange(modelData.buckets, index, modelData.bucket_size_seconds, startTime, endTime),
+				rangeLabel: formatBucketRange(modelData.buckets, index, modelData.bucket_size_seconds, {
+					windowStart: startTime,
+					windowEnd: endTime,
+					locale,
+				}),
 			};
 			let otherTotal = 0;
 			if (hasOther && bucket.by_model) {
@@ -227,7 +232,7 @@ function TopModelsChart({
 		});
 
 		return { chartData: processed, displayModels: models };
-	}, [modelData, startTime, endTime]);
+	}, [modelData, startTime, endTime, locale]);
 
 	const grandTotal = useMemo(() => {
 		if (!modelData?.buckets) return null;

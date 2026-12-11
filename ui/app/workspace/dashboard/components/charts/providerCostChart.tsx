@@ -78,7 +78,7 @@ function CustomTooltip({ active, payload, selectedProvider, displayProviders }: 
 }
 
 function ProviderCostChartImpl({ data, chartType, startTime, endTime, selectedProvider }: ProviderCostChartProps) {
-	useLocale();
+	const locale = useLocale();
 	const { chartData, displayProviders } = useMemo(() => {
 		if (!data?.buckets || !data.bucket_size_seconds) {
 			return { chartData: [], displayProviders: [] };
@@ -99,7 +99,11 @@ function ProviderCostChartImpl({ data, chartType, startTime, endTime, selectedPr
 				...bucket,
 				index,
 				formattedTime: formatTimestamp(bucket.timestamp, data.bucket_size_seconds),
-				rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, startTime, endTime),
+				rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, {
+					windowStart: startTime,
+					windowEnd: endTime,
+					locale,
+				}),
 			};
 			if (hasOther && bucket.by_provider) {
 				let otherSum = 0;
@@ -115,7 +119,7 @@ function ProviderCostChartImpl({ data, chartType, startTime, endTime, selectedPr
 		});
 
 		return { chartData: processed, displayProviders: providers };
-	}, [data, selectedProvider, startTime, endTime]);
+	}, [data, selectedProvider, startTime, endTime, locale]);
 
 	if (!data?.buckets || chartData.length === 0) {
 		return <NoChartData />;

@@ -62,7 +62,7 @@ function CustomTooltip({ active, payload }: any) {
 }
 
 function TokenUsageChartImpl({ data, chartType, startTime, endTime }: TokenUsageChartProps) {
-	useLocale();
+	const locale = useLocale();
 	const chartData = useMemo(() => {
 		if (!data?.buckets || !data.bucket_size_seconds) {
 			return [];
@@ -73,9 +73,9 @@ function TokenUsageChartImpl({ data, chartType, startTime, endTime }: TokenUsage
 			uncached_prompt_tokens: Math.max(bucket.prompt_tokens - bucket.cached_read_tokens, 0),
 			index,
 			formattedTime: formatTimestamp(bucket.timestamp, data.bucket_size_seconds),
-			rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, startTime, endTime),
+			rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, { windowStart: startTime, windowEnd: endTime, locale }),
 		}));
-	}, [data, startTime, endTime]);
+	}, [data, startTime, endTime, locale]);
 
 	if (!data?.buckets || chartData.length === 0) {
 		return <NoChartData />;

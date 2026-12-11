@@ -80,7 +80,7 @@ function CustomTooltip({ active, payload, selectedModel, displayModels }: any) {
 }
 
 function CostChartImpl({ data, chartType, startTime, endTime, selectedModel }: CostChartProps) {
-	useLocale();
+	const locale = useLocale();
 	const { chartData, displayModels } = useMemo(() => {
 		if (!data?.buckets || !data.bucket_size_seconds) {
 			return { chartData: [], displayModels: [] };
@@ -101,7 +101,11 @@ function CostChartImpl({ data, chartType, startTime, endTime, selectedModel }: C
 				...bucket,
 				index,
 				formattedTime: formatTimestamp(bucket.timestamp, data.bucket_size_seconds),
-				rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, startTime, endTime),
+				rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, {
+					windowStart: startTime,
+					windowEnd: endTime,
+					locale,
+				}),
 			};
 			if (hasOther && bucket.by_model) {
 				let otherSum = 0;
@@ -117,7 +121,7 @@ function CostChartImpl({ data, chartType, startTime, endTime, selectedModel }: C
 		});
 
 		return { chartData: processed, displayModels: models };
-	}, [data, selectedModel, startTime, endTime]);
+	}, [data, selectedModel, startTime, endTime, locale]);
 
 	if (!data?.buckets || chartData.length === 0) {
 		return <NoChartData />;

@@ -176,6 +176,7 @@ export function LogsVolumeChart({
 		return { startTime, endTime };
 	}, [period, startTime, endTime]);
 
+	const locale = getLocale();
 	// The server returns every bucket of the window, empty ones included, laid out in the chart's
 	// timezone, so the points are its buckets as they are.
 	const chartData = useMemo((): LogVolumeDataPoint[] => {
@@ -189,7 +190,11 @@ export function LogsVolumeChart({
 			cancelled: bucket.cancelled ?? 0,
 			index,
 			formattedTime: formatBucketTick(bucket.timestamp, size),
-			rangeLabel: formatBucketRange(buckets, index, size, effectingTimeRange.startTime, effectingTimeRange.endTime),
+			rangeLabel: formatBucketRange(buckets, index, size, {
+				windowStart: effectingTimeRange.startTime,
+				windowEnd: effectingTimeRange.endTime,
+				locale,
+			}),
 			bucketEnd: bucketSpan(buckets, index, size).end / 1000,
 		}));
 		// Recharts needs two points to draw an axis.
@@ -203,12 +208,12 @@ export function LogsVolumeChart({
 				cancelled: 0,
 				index: 1,
 				formattedTime: formatBucketTick(timestamp, size),
-				rangeLabel: formatBucketRange([{ timestamp }], 0, size),
+				rangeLabel: formatBucketRange([{ timestamp }], 0, size, { locale }),
 				bucketEnd: points[0].bucketEnd + size,
 			});
 		}
 		return points;
-	}, [data, effectingTimeRange.startTime, effectingTimeRange.endTime]);
+	}, [data, effectingTimeRange.startTime, effectingTimeRange.endTime, locale]);
 
 	// Handle mouse down on chart (start selection)
 	const handleMouseDown = useCallback((e: ChartMouseEvent) => {

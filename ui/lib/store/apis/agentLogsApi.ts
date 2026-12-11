@@ -72,7 +72,7 @@ function buildAgentHistoryQuery(filters: AgentLogFilters, pagination?: AgentPagi
 		params.set("end_time", filters.end_time);
 	}
 	// Histogram days split at midnight in the zone the charts label.
-	params.set("timezone", chartTimezone());
+	params.set("timezone", filters.timezone || chartTimezone());
 	return params.toString();
 }
 

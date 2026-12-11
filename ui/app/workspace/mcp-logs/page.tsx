@@ -1,4 +1,5 @@
 import { LogsVolumeChart } from "@/app/workspace/logs/views/logsVolumeChart";
+import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { MCPFilterSidebar } from "@/components/filters/mcpFilterSidebar";
 import FullPageLoader from "@/components/fullPageLoader";
 import { useColumnConfig } from "@/components/table";
@@ -97,11 +98,13 @@ export default function MCPLogsPage() {
 	const polling = urlState.polling;
 	const [isChartOpen, setIsChartOpen] = useState(true);
 
+	const [timezone] = useTimezonePreference();
 	// Convert URL state to filters and pagination for API calls.
 	// When period is set, send it to the backend so the server computes the time window fresh
 	// on every request. For custom absolute ranges (period === "") use the stored timestamps.
 	const filters: MCPToolLogFilters = useMemo(
 		() => ({
+			timezone,
 			tool_names: urlState.tool_names,
 			user_ids: urlState.user_ids,
 			team_ids: urlState.team_ids,
@@ -127,6 +130,7 @@ export default function MCPLogsPage() {
 					}),
 		}),
 		[
+			timezone,
 			urlState.tool_names,
 			urlState.user_ids,
 			urlState.team_ids,

@@ -104,7 +104,7 @@ function CustomTooltip({ active, payload, selectedModel, displayModels }: any) {
 }
 
 function ModelUsageChartImpl({ data, chartType, startTime, endTime, selectedModel }: ModelUsageChartProps) {
-	useLocale();
+	const locale = useLocale();
 	const { chartData, displayModels } = useMemo(() => {
 		if (!data?.buckets || !data.bucket_size_seconds) {
 			return { chartData: [], displayModels: [] };
@@ -125,7 +125,11 @@ function ModelUsageChartImpl({ data, chartType, startTime, endTime, selectedMode
 				...bucket,
 				index,
 				formattedTime: formatTimestamp(bucket.timestamp, data.bucket_size_seconds),
-				rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, startTime, endTime),
+				rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, {
+					windowStart: startTime,
+					windowEnd: endTime,
+					locale,
+				}),
 			};
 
 			if (selectedModel === "all") {
@@ -154,7 +158,7 @@ function ModelUsageChartImpl({ data, chartType, startTime, endTime, selectedMode
 		});
 
 		return { chartData: processed, displayModels: displayList };
-	}, [data, selectedModel, startTime, endTime]);
+	}, [data, selectedModel, startTime, endTime, locale]);
 
 	if (!data?.buckets || chartData.length === 0) {
 		return <NoChartData />;
