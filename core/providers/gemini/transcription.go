@@ -217,6 +217,10 @@ func ToGeminiTranscriptionResponse(bifrostResp *schemas.BifrostTranscriptionResp
 		},
 	}
 
+	if bifrostResp.Truncated {
+		candidate.FinishReason = FinishReasonMaxTokens
+	}
+
 	// Set usage metadata from transcription usage with modality details
 	genaiResp.UsageMetadata = convertBifrostTranscriptionUsageToGeminiUsageMetadata(bifrostResp.Usage)
 
