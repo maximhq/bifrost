@@ -305,14 +305,14 @@ Replace `bifrost` with your database and `bifrost_user` with your user.
 |-----------|----------|
 | `SELECT`, `INSERT` | Reading and writing logs |
 | `CREATE TABLE` | Creating tables at startup |
-| `ALTER` | Adding columns and skip indexes, updating the table TTL, and deleting logs |
+| `ALTER` | Adding columns and skip indexes, updating the table TTL, deleting logs, and, with object storage, marking each log whose payload was uploaded (`ALTER TABLE ... UPDATE has_object`). Without it uploaded payloads are never read back, and Bifrost logs an error |
 | `SELECT` on `system.tables`, `system.columns`, `system.data_skipping_indices` | Schema checks during startup migrations |
 | `CLUSTER` | Running DDL `ON CLUSTER`. Needed only when `cluster` is set |
 
 <Note>
 Managed services such as ClickHouse Cloud do not let a user read `system` tables without an explicit grant. A missing grant fails startup with `Not enough privileges ... SELECT ON system.data_skipping_indices`.
 
-The user's settings profile must not be `readonly`. Bifrost sets query settings such as `final`, `mutations_sync` and `max_query_size` on its connections.
+The user's settings profile must not be `readonly`. Bifrost sets query settings such as `final`, `mutations_sync` and `max_query_size` on its connections, and `max_execution_time` (at most 30 seconds) on the reads it makes before updating a log. If the profile's constraints do not allow that value, Bifrost logs an error once and runs those reads without a server-side time limit until it restarts; after allowing the setting, restart Bifrost to restore the limit.
 </Note>
 
 ### Disabled
@@ -634,6 +634,10 @@ Restart after changing storage configuration or credentials; identity tokens ref
   }
 }
 ```
+
+#### Bucket lifecycle rule
+
+Set a lifecycle rule that expires objects under every log prefix Bifrost writes: `<prefix>/logs/`, `<prefix>/mcp-logs/`, `<prefix>/agent-logs/` and `<prefix>/relay-logs/`, with an age at least as long as your log retention. Bifrost deletes a log's object together with the log only when the log row says its payload is in object storage. With a ClickHouse logs store that flag is set in the background, normally at most once every 15 seconds per table (a backlog or a slow statement can delay it further), and it is best effort: when ClickHouse is slow or refuses the update, or more logs finish uploading than the flag updates can keep up with, the flag is not retried. Such a log keeps its object but shows only the fields kept in the database, and deleting the log leaves the object in the bucket. The lifecycle rule is what removes those objects.
 
 #### Object tags
 
