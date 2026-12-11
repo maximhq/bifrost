@@ -114,11 +114,11 @@ func TestTimbreSessionSegments(t *testing.T) {
 	require.Equal(t, "नमस्ते", socket.written(t).Get("text").Str)
 	socket.reads <- `{"type":"complete","message":"Streaming completed"}`
 	socket.reads <- `{"type":"start"}`
-	socket.reads <- `{"type":"audio","data":{"chunk_index":2,"audio":"AQI="}}`
+	socket.reads <- `{"type":"audio","data":{"chunk_index":2,"audio":"AQ\r\nI="}}`
 	socket.reads <- `{"type":"complete","data":{"chunk_index":3,"is_final":true}}`
 	second := timbreNext(t, s, schemas.SpeechSessionEventAudioDelta)
 	require.Equal(t, 2, second.Segment)
-	require.Equal(t, "AQI=", second.Audio)
+	require.Equal(t, "AQ\r\nI=", second.Audio)
 	require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventSegmentDone).Segment)
 	require.Equal(t, 2054, timbreNext(t, s, schemas.SpeechSessionEventAudioDone).Usage.InputChars)
 	_, ok := <-s.Events()
@@ -158,9 +158,12 @@ func TestTimbreSessionCancelBeforeFlush(t *testing.T) {
 
 func TestTimbreSessionFailures(t *testing.T) {
 	for name, frame := range map[string]string{
-		"base64":   `{"type":"audio","data":{"chunk_index":0,"audio":"?"}}`,
-		"order":    `{"type":"audio","data":{"chunk_index":6,"audio":"AQI="}}`,
-		"upstream": `{"type":"error","message":"synthesis failed"}`, "malformed": "[", "disconnect": "",
+		"base64":             `{"type":"audio","data":{"chunk_index":0,"audio":"?"}}`,
+		"data after padding": `{"type":"audio","data":{"chunk_index":0,"audio":"` + strings.Repeat("A", 1020) + `AQI=AAAA"}}`,
+		"excess padding":     `{"type":"audio","data":{"chunk_index":0,"audio":"A==="}}`,
+		"short quantum":      `{"type":"audio","data":{"chunk_index":0,"audio":"QQ="}}`,
+		"order":              `{"type":"audio","data":{"chunk_index":6,"audio":"AQI="}}`,
+		"upstream":           `{"type":"error","message":"synthesis failed"}`, "malformed": "[", "disconnect": "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
