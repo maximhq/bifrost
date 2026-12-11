@@ -158,16 +158,7 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 		run     *speechSessionRun
 		failure *schemas.BifrostError
 	)
-	defer func() {
-		chars := 0
-		if run != nil {
-			chars = run.billedCharacters()
-			if failure == nil {
-				failure = run.failure
-			}
-		}
-		unit.settle(req, key, chars, failure)
-	}()
+	defer func() { unit.settleRun(req, key, run, failure) }()
 	key, err = h.client.SelectKeyForProviderRequestType(unit.ctx, schemas.SpeechStreamRequest, req.Provider, req.Model)
 	if err != nil {
 		failure = newRealtimeWireBifrostError(400, "invalid_request_error", err.Error())
@@ -546,6 +537,18 @@ func (u *speechSessionUnit) newContext() *schemas.BifrostContext {
 	}
 	ctx.SetValue(schemas.BifrostContextKeyParentRequestID, parentID)
 	return ctx
+}
+
+// settleRun accounts for a provider's submitted text, including when a session fails.
+func (u *speechSessionUnit) settleRun(req *schemas.BifrostSpeechRequest, key schemas.Key, run *speechSessionRun, failure *schemas.BifrostError) {
+	chars := 0
+	if run != nil {
+		chars = run.billedCharacters()
+		if failure == nil {
+			failure = run.failure
+		}
+	}
+	u.settle(req, key, chars, failure)
 }
 
 // settle runs the post-hooks. Whatever ended the session, the characters the client sent are billed:

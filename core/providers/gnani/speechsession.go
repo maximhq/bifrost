@@ -3,9 +3,9 @@ package gnani
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,8 +40,8 @@ type timbreSegment struct {
 	text string
 }
 
-// One worker owns the segment queue, upstream writes and client events. Each connection has one
-// reader. Cancelling a segment retires its connection because Timbre has no cancel frame.
+// The worker owns segment state and client events. One upstream write can run at a time.
+// Cancelling a segment retires its connection because Timbre has no cancel frame.
 type timbreSession struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -157,25 +157,27 @@ func (p *timbrePlayback) flush() {
 	p.queue = append(p.queue, timbreSegment{p.nextID, text})
 	p.nextID++
 }
-func (p *timbrePlayback) start(submitted *atomic.Int64) error {
-	if p.active != 0 || len(p.queue) == 0 {
-		return nil
-	}
+func (p *timbrePlayback) start(submitted *atomic.Int64) (<-chan error, error) {
 	segment := p.queue[0]
-	p.queue[0] = timbreSegment{}
-	p.queue = p.queue[1:]
 	request := p.options
 	request.Text = segment.text
 	data, err := providerUtils.MarshalProviderRequest(request)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err = p.conn.WriteMessage(1, data); err != nil {
-		return err
-	}
+	p.queue[0] = timbreSegment{}
+	p.queue = p.queue[1:]
 	p.active, p.started = segment.id, false
-	submitted.Add(int64(utf8.RuneCountInString(segment.text)))
-	return nil
+	conn := p.conn
+	done := make(chan error, 1)
+	go func() {
+		err := conn.WriteMessage(1, data)
+		if err == nil {
+			submitted.Add(int64(utf8.RuneCountInString(segment.text)))
+		}
+		done <- err
+	}()
+	return done, nil
 }
 
 func (p *timbrePlayback) receive(frame []byte) error {
@@ -191,7 +193,7 @@ func (p *timbrePlayback) receive(frame []byte) error {
 			Final bool   `json:"is_final"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(frame, &msg); err != nil {
+	if err := schemas.Unmarshal(frame, &msg); err != nil {
 		return fmt.Errorf("invalid Timbre WebSocket frame: %w", err)
 	}
 	if msg.Type == "error" {
@@ -242,7 +244,8 @@ func (p *timbrePlayback) receive(frame []byte) error {
 		if msg.Data.Final || msg.Data.Audio == "" || len(msg.Data.Audio) > timbreMaxAudioBytes {
 			return errors.New("invalid Timbre audio chunk")
 		}
-		if _, err := base64.StdEncoding.DecodeString(msg.Data.Audio); err != nil {
+		// Discard validated bytes as they are decoded. The gateway forwards the encoded audio.
+		if _, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(msg.Data.Audio))); err != nil {
 			return fmt.Errorf("invalid Timbre base64 audio: %w", err)
 		}
 		p.event = &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventAudioDelta, Segment: p.active, Audio: msg.Data.Audio}
@@ -257,6 +260,8 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 	incoming := make(chan timbreIncoming)
 	var readers sync.WaitGroup
 	var stopReader context.CancelFunc
+	var writing <-chan error
+	var afterEvent *schemas.BifrostSpeechSessionEvent
 	attach := func(c schemas.RealtimeUpstream) {
 		p.conn = c
 		p.lastChunk = -1
@@ -265,10 +270,7 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 		gen := p.generation
 		readCtx, cancel := context.WithCancel(s.ctx)
 		stopReader = cancel
-		// Closing also interrupts a write when a client disconnects with synthesis in flight.
-		stopClose := context.AfterFunc(readCtx, func() { _ = c.Close() })
 		readers.Go(func() {
-			defer stopClose()
 			for {
 				_, data, err := c.ReadMessage()
 				select {
@@ -286,6 +288,10 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 		if p.conn != nil {
 			stopReader()
 			_ = p.conn.Close()
+			if writing != nil {
+				_ = <-writing // Close interrupts an in-flight write before its meter is settled.
+				writing = nil
+			}
 			p.conn = nil
 			p.generation++
 		}
@@ -301,30 +307,45 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 			}
 			attach(conn)
 		}
-		if err := p.start(&s.submitted); err != nil {
-			if s.ctx.Err() == nil {
-				s.failure.Store(providerUtils.NewBifrostUpstreamConnectionError("could not send the Timbre synthesis request", err))
+		if p.active == 0 && len(p.queue) > 0 {
+			var err error
+			writing, err = p.start(&s.submitted)
+			if err != nil {
+				s.failure.Store(providerUtils.NewBifrostOperationError("encode Timbre synthesis request", err))
+				return
 			}
-			return
 		}
 		if p.ending && p.active == 0 && len(p.queue) == 0 && p.event == nil {
-			select {
-			case s.events <- &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventAudioDone, Usage: &schemas.SpeechUsage{InputChars: s.SubmittedCharacters()}}:
-			case <-s.ctx.Done():
-			}
-			return
+			p.event = &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventAudioDone, Usage: &schemas.SpeechUsage{InputChars: s.SubmittedCharacters()}}
 		}
 		var output chan *schemas.BifrostSpeechSessionEvent
 		reads := incoming
 		if p.event != nil {
 			output = s.events
+		}
+		if p.event != nil || writing != nil {
 			reads = nil
+		}
+		commands := s.commands
+		if afterEvent != nil {
+			commands = nil
 		}
 		select {
 		case <-s.ctx.Done():
 			return
+		case err := <-writing:
+			writing = nil
+			if err != nil {
+				if s.ctx.Err() == nil {
+					s.failure.Store(providerUtils.NewBifrostUpstreamConnectionError("could not send the Timbre synthesis request", err))
+				}
+				return
+			}
 		case output <- p.event:
-			p.event = nil
+			if p.event.Type == schemas.SpeechSessionEventAudioDone {
+				return
+			}
+			p.event, afterEvent = afterEvent, nil
 		case msg := <-reads:
 			if msg.generation != p.generation {
 				continue
@@ -339,9 +360,24 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 				s.failure.Store(providerUtils.NewBifrostOperationError(err.Error(), err))
 				return
 			}
-		case cmd := <-s.commands:
+		case cmd := <-commands:
 			var err error
 			switch {
+			case cmd.kind == schemas.SpeechSessionEventCancel:
+				detach()
+				last := p.nextID - 1
+				if len(p.text) > 0 || (p.active == 0 && len(p.queue) == 0) {
+					last = p.nextID
+					p.nextID++
+				}
+				p.active = 0
+				p.queue, p.text = nil, nil
+				cancelled := &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventCancelled, Segment: last}
+				if p.event != nil && (p.event.Type == schemas.SpeechSessionEventSegmentDone || p.event.Type == schemas.SpeechSessionEventCancelled) {
+					afterEvent = cancelled
+				} else {
+					p.event = cancelled
+				}
 			case p.ending:
 				err = errors.New("speech session is ending")
 			case cmd.kind == schemas.SpeechSessionEventText:
@@ -351,16 +387,6 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 			case cmd.kind == schemas.SpeechSessionEventEnd:
 				p.flush()
 				p.ending = true
-			case cmd.kind == schemas.SpeechSessionEventCancel:
-				detach()
-				last := p.nextID - 1
-				if len(p.text) > 0 || (p.active == 0 && len(p.queue) == 0 && p.event == nil) {
-					last = p.nextID
-					p.nextID++
-				}
-				p.active = 0
-				p.queue, p.text = nil, nil
-				p.event = &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventCancelled, Segment: last}
 			}
 			cmd.reply <- err
 		}

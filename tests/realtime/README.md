@@ -144,6 +144,6 @@ New scenarios go in the file for their area; a helper goes next to the code it d
 | `REALTIME_FAKE_ADDR` | `127.0.0.1:9421` | where the fake listens; `fake/config.json` names this address, so change both |
 | `REALTIME_LONG` | | set by `make test-realtime-long`: run the 11-minute sessions |
 
-Run both Gnani Timbre models through the incremental speech gateway with
-`BIFROST_BASE_URL=http://localhost:8080 BIFROST_VIRTUAL_KEY=... make test-realtime PATTERN=TestGnaniTimbreSpeechSession`.
+Export `GNANI_API_KEY` in the gateway shell before starting the real profile above. In the dashboard, open **Governance → Virtual Keys** and create a key that allows the Gnani provider and both `timbre-v2.5` and `timbre-v3.0`. Set `BIFROST_VIRTUAL_KEY` in the test shell to that virtual key. Run both models with
+`BIFROST_BASE_URL=http://localhost:8187 make test-realtime PATTERN=TestGnaniTimbreSpeechSession`.
 Each model speaks two segments and returns a single terminal event.

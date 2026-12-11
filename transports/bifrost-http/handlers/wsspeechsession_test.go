@@ -81,11 +81,16 @@ type speechRelayFixture struct {
 
 func startSpeechRelay(t *testing.T, idleTimeout time.Duration) *speechRelayFixture {
 	t.Helper()
+	speech := newFakeSpeechSession()
+	return startSpeechRelayWithSession(t, idleTimeout, speech, speech)
+}
+
+func startSpeechRelayWithSession(t *testing.T, idleTimeout time.Duration, speech *fakeSpeechSession, session schemas.SpeechSession) *speechRelayFixture {
+	t.Helper()
 	bifrostSide, app, cleanup := dialRealtimeTestConn(t)
 	t.Cleanup(cleanup)
-	speech := newFakeSpeechSession()
 	clientConn := newRealtimeClientConn(bifrostSide)
-	run := &speechSessionRun{clientConn: clientConn, speech: speech, idleTimeout: idleTimeout, text: newSpeechSessionText()}
+	run := &speechSessionRun{clientConn: clientConn, speech: session, idleTimeout: idleTimeout, text: newSpeechSessionText()}
 	done := make(chan error, 1)
 	go func() {
 		done <- runRealtimeRelays(bifrostSide, run.relayClient, run.relayEvents, func() {
@@ -183,6 +188,54 @@ func TestReadSpeechSessionConfig(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Contains(t, string(frame), "speech.config")
+		})
+	}
+}
+
+type meteredSpeechSession struct {
+	*fakeSpeechSession
+	submitted int
+}
+
+func (m meteredSpeechSession) SubmittedCharacters() int { return m.submitted }
+
+func TestSpeechSessionMeteredSettlement(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		metered bool
+		want    int
+	}{
+		{"provider meter", true, 3}, {"accepted characters", false, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeSpeechSession()
+			var session schemas.SpeechSession = fake
+			if tc.metered {
+				session = meteredSpeechSession{fake, 3}
+			}
+			f := startSpeechRelayWithSession(t, time.Minute, fake, session)
+			recorder := &speechHookRecorder{}
+			client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: splitKeysAccount{}, LLMPlugins: []schemas.LLMPlugin{recorder}, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			req := &schemas.BifrostSpeechRequest{Provider: schemas.Gnani, Model: "timbre-v3.0", Input: &schemas.SpeechInput{}, Params: &schemas.SpeechParameters{}}
+			unit, bErr := openSpeechSessionUnit(client, schemas.NewBifrostContext(t.Context(), schemas.NoDeadline), "meter", req)
+			require.Nil(t, bErr)
+			sendFrame(t, f.app, `{"type":"speech.text","text":"héllö!"}`)
+			sendFrame(t, f.app, `{"type":"speech.end"}`)
+			require.Eventually(t, func() bool { return len(fake.recorded()) == 2 }, time.Second, time.Millisecond)
+			fake.events <- &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventAudioDone, Usage: &schemas.SpeechUsage{InputChars: 99, AudioSeconds: 4, OutputTokens: 7}}
+			event := readSpeechEvent(t, f.app)
+			require.Equal(t, "speech.audio.done", event["type"])
+			usage := event["usage"].(map[string]any)
+			require.EqualValues(t, tc.want, usage["input_chars"])
+			require.EqualValues(t, 4, usage["audio_seconds"])
+			require.EqualValues(t, 7, usage["output_tokens"])
+			f.waitDone(t)
+			unit.settleRun(req, schemas.Key{}, f.run, nil)
+			require.Equal(t, 1, recorder.posts)
+			require.NotNil(t, recorder.postUsage)
+			require.Equal(t, tc.want, recorder.postUsage.InputChars)
 		})
 	}
 }

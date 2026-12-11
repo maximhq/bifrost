@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -210,5 +211,45 @@ func TestTimbreSessionFailures(t *testing.T) {
 		require.NoError(t, s.Close())
 		require.Nil(t, s.Err())
 		require.Error(t, s.SendText("late"))
+	})
+}
+
+func TestTimbreCancelPreservesCompletedSegment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sock := newTimbreSocket()
+		s := timbreSessionFor(t, sock)
+		require.NoError(t, s.SendText("one"))
+		require.NoError(t, s.Flush())
+		sock.written(t)
+		sock.complete()
+		timbreNext(t, s, schemas.SpeechSessionEventAudioDelta)
+		synctest.Wait() // The completion is waiting for the client.
+		require.NoError(t, s.Cancel())
+		require.Equal(t, 1, timbreNext(t, s, schemas.SpeechSessionEventSegmentDone).Segment)
+		require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventCancelled).Segment)
+		require.NoError(t, s.End())
+		timbreNext(t, s, schemas.SpeechSessionEventAudioDone)
+	})
+}
+
+func TestTimbreCancelStalledWriteAfterEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sock := newTimbreSocket()
+		sock.writes = make(chan []byte)
+		s := timbreSessionFor(t, sock)
+		require.NoError(t, s.SendText("never submitted"))
+		require.NoError(t, s.End())
+		synctest.Wait()
+		result := make(chan error, 1)
+		go func() { result <- s.Cancel() }()
+		select {
+		case err := <-result:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("cancel waited for the blocked write")
+		}
+		timbreNext(t, s, schemas.SpeechSessionEventCancelled)
+		require.Zero(t, timbreNext(t, s, schemas.SpeechSessionEventAudioDone).Usage.InputChars)
+		require.Zero(t, s.(schemas.SpeechSessionInputMeter).SubmittedCharacters())
 	})
 }
