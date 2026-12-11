@@ -646,17 +646,11 @@ func MarshalRelayLogPayload(l *RelayLog) ([]byte, error) {
 	})
 }
 
-// relayObjectErrorDetails is the error a hidden row keeps in its object, since its database row
-// keeps none (PrepareRelayLogDBEntry), as an LLM row offloads error_details: the full error retained
-// with its raw payloads, else the sanitized one.
+// relayObjectErrorDetails is the error a hidden row keeps in its object: the full error retained
+// with its raw payloads. The database row keeps only a cut-down copy (PrepareRelayLogDBEntry). A
+// hidden row whose content is not retained has none, and nothing is uploaded for its error.
 func relayObjectErrorDetails(l *RelayLog) *schemas.BifrostError {
-	if l.RetainedErrorDetails != nil {
-		return l.RetainedErrorDetails
-	}
-	if l.ContentHidden {
-		return l.ErrorDetailsParsed
-	}
-	return nil
+	return l.RetainedErrorDetails
 }
 
 // MergeRelayLogPayloadFromJSON restores the full bodies read back from object storage.
@@ -683,7 +677,7 @@ func PrepareRelayLogDBEntry(l *RelayLog, objectKey string) {
 	if l.ContentHidden {
 		// A hidden row carries no bodies in the database, as an LLM row's ClearPayload leaves none.
 		// The error stays, cut down to its message, type, code, status and provider/model, as on a
-		// hidden LLM row (prepareDBEntry); the full one goes to the object
+		// hidden LLM row (prepareDBEntry); the full one, when retained, goes to the object
 		// (relayObjectErrorDetails).
 		l.RequestBody = nil
 		l.ResponseBody = nil
@@ -701,9 +695,10 @@ func PrepareRelayLogDBEntry(l *RelayLog, objectKey string) {
 }
 
 // RelayLogHasPayload reports whether a Relay Logs row carries content to offload: a body, or
-// hidden content retained without a body column (the query string, a raw error).
+// hidden content retained without a body column (the query string, a raw error). A hidden row
+// whose content was dropped rather than retained carries neither, so nothing is uploaded for it.
 func RelayLogHasPayload(l *RelayLog) bool {
-	return l != nil && (l.RequestBody != nil || l.ResponseBody != nil || l.RetainedPath != nil || l.RetainedErrorDetails != nil || (l.ContentHidden && l.ErrorDetailsParsed != nil))
+	return l != nil && (l.RequestBody != nil || l.ResponseBody != nil || l.RetainedPath != nil || l.RetainedErrorDetails != nil)
 }
 
 // MarshalMCPToolLogPayload serializes a full MCP tool log for object storage.
