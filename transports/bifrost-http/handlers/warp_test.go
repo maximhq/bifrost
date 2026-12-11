@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,7 +16,6 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
-	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/maximhq/bifrost/framework/sidekiq"
@@ -719,11 +719,10 @@ func TestWarpSnapshotGrantCarriesHeaderVirtualKey(t *testing.T) {
 // A grant the snapshot drops, settles without its user, or settles past a
 // presented key breaks the chat or widens it, and either shows up here.
 func TestWarpChatGovernsTheDashboardCallerEndToEnd(t *testing.T) {
-	live := libtest.FileOnly(t, &lib.Config{}, nil, nil).LiveStore
+	live := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: false}}), nil, nil).LiveStore
 	store, err := governance.NewLocalGovernanceStore(context.Background(), &mockLogger{}, nil, live, nil)
 	require.NoError(t, err)
-	isVkMandatory := false
-	plugin, err := governance.InitFromStore(context.Background(), &governance.Config{IsVkMandatory: &isVkMandatory},
+	plugin, err := governance.InitFromStore(context.Background(), &governance.Config{},
 		&mockLogger{}, store, nil, nil, nil, live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
@@ -1470,12 +1469,11 @@ func TestWarpChatPresentsWarpVirtualKeyForACallerWithNoIdentity(t *testing.T) {
 		ID: "vk-warp", Name: "warp", Value: *schemas.NewSecretVar("sk-bf-warp"), IsActive: &active,
 		ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai", AllowedModels: []string{"*"}, Weight: new(1.0)}},
 	}
-	live := libtest.FileOnlyGovernance(t, &lib.Config{}, nil, nil,
+	live := libtest.FileOnlyGovernance(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: true}}), nil, nil,
 		&configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{warpKey}}).LiveStore
 	store, err := governance.NewLocalGovernanceStore(context.Background(), &mockLogger{}, nil, live, nil)
 	require.NoError(t, err)
-	isVkMandatory := true
-	plugin, err := governance.InitFromStore(context.Background(), &governance.Config{IsVkMandatory: &isVkMandatory},
+	plugin, err := governance.InitFromStore(context.Background(), &governance.Config{},
 		&mockLogger{}, store, nil, nil, nil, live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
@@ -1573,18 +1571,6 @@ func TestWarpChatPresentsWarpVirtualKeyForACallerWithNoIdentity(t *testing.T) {
 	})
 }
 
-// Warp's virtual key is read from the live store, so a handler built without one
-// cannot resolve it. That is a wiring fault (the chat's 500), not a key that no
-// longer exists (its 409).
-func TestWarpVirtualKeyWithoutLiveStoreIsNotMissing(t *testing.T) {
-	handler := &WarpHandler{}
-
-	_, err := handler.warpVirtualKey(&fasthttp.RequestCtx{}, "vk-warp")
-
-	require.ErrorIs(t, err, livestore.ErrNoLiveStore)
-	require.NotErrorIs(t, err, errWarpVirtualKeyMissing, "an unwired live store is not a deleted key")
-}
-
 // warpServiceForTest builds a Warp service over store with a fresh live store, failing the test
 // on an error.
 func warpServiceForTest(t testing.TB, store configstore.ConfigStore, opts ...warp.Option) *warp.Service {
@@ -1594,4 +1580,114 @@ func warpServiceForTest(t testing.TB, store configstore.ConfigStore, opts ...war
 		t.Fatal(err)
 	}
 	return service
+}
+
+// newIndexingWarpService returns a Warp service with a working log indexer: the test config, a no-op
+// vector store, and an embedder that sends each embedded text to the returned channel.
+func newIndexingWarpService(t *testing.T) (*warp.Service, <-chan string) {
+	t.Helper()
+	var row tables.TableWarpConfig
+	if err := sonic.Unmarshal([]byte(validWarpConfigJSON), &row); err != nil {
+		t.Fatalf("parse Warp config: %v", err)
+	}
+	embedded := make(chan string, 1)
+	embed := func(_ *schemas.BifrostContext, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+		embedded <- *request.Input[0].Content[0].Text
+		vector := make([]float64, row.EmbeddingDimension)
+		return &schemas.BifrostEmbeddingResponse{Data: []schemas.EmbeddingData{{Embedding: schemas.EmbeddingStruct{EmbeddingArray: vector}}}}, nil
+	}
+	service := warpServiceForTest(t, nil, warp.WithConfigStore(&recordingWarpStore{row: &row}), warp.WithVectorStore(handlerVectorStore{}), warp.WithEmbeddingExecutor(embed))
+	t.Cleanup(service.Shutdown)
+	if !service.IndexesLogs() {
+		t.Fatal("test service has no log indexer")
+	}
+	return service, embedded
+}
+
+// TestWarpIndexLogHandsQueuedRowsToTheIndexer pins that a row from the logging writer, which arrives
+// serialized with its parsed payloads dropped, is embedded exactly as the same row with its parsed
+// messages intact: the indexer builds its text from the opening question, the latest question and the
+// reply. Without indexLog rebuilding the messages, the indexer falls back to the stored search summary
+// and embeds different text; without the IndexLog call nothing is embedded at all.
+func TestWarpIndexLogHandsQueuedRowsToTheIndexer(t *testing.T) {
+	service, embedded := newIndexingWarpService(t)
+	handler := &WarpHandler{service: service, enabled: func() bool { return true }}
+
+	opening, followUp, answer := "how do tides work?", "and why are there two a day?", "the moon's gravity pulls the oceans."
+	chatRow := func(id string) *logstore.Log {
+		return &logstore.Log{
+			ID:     id,
+			Object: "chat.completion",
+			Status: "success",
+			InputHistoryParsed: []schemas.ChatMessage{
+				{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &opening}},
+				{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &answer}},
+				{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &followUp}},
+			},
+			OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &answer}},
+		}
+	}
+	waitForEmbedding := func(what string) string {
+		select {
+		case text := <-embedded:
+			return text
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the indexer never embedded the %s", what)
+			return ""
+		}
+	}
+
+	handler.indexLog(context.Background(), chatRow("parsed-row"))
+	want := waitForEmbedding("row with parsed messages")
+	if !strings.Contains(want, opening) || !strings.Contains(want, followUp) {
+		t.Fatalf("reference text = %q, want both questions in it", want)
+	}
+
+	queued := chatRow("queued-row")
+	// What the logging writer does when it queues the row.
+	if err := queued.SerializeFields(); err != nil {
+		t.Fatalf("SerializeFields() error = %v", err)
+	}
+	logstore.ClearParsedPayload(queued)
+	handler.indexLog(context.Background(), queued)
+	if got := waitForEmbedding("queued row"); got != want {
+		t.Fatalf("queued row embedded as %q, want the same text as the row with parsed messages: %q", got, want)
+	}
+}
+
+// TestWarpIndexLogSkipsDeserializeForRowsItCannotIndex pins that an enabled Warp leaves a queued row
+// the indexer would reject (here an embedding request) as the writer sent it, so an embedding's
+// payload-sized input and output are not parsed again only to be thrown away.
+func TestWarpIndexLogSkipsDeserializeForRowsItCannotIndex(t *testing.T) {
+	entry := &logstore.Log{ID: "queued-embedding", Object: "embedding", Status: "success",
+		EmbeddingInput: `[{"content":[{"type":"text","text":"hi"}]}]`, EmbeddingOutput: `[{"index":0,"object":"embedding","embedding":[0.5]}]`}
+	service, _ := newIndexingWarpService(t)
+	handler := &WarpHandler{service: service, enabled: func() bool { return true }}
+	handler.indexLog(context.Background(), entry)
+	if entry.EmbeddingInputParsed != nil || entry.EmbeddingOutputParsed != nil {
+		t.Fatalf("Warp parsed an embedding row it cannot index: input=%+v output=%+v", entry.EmbeddingInputParsed, entry.EmbeddingOutputParsed)
+	}
+}
+
+// TestWarpIndexLogSkipsDeserializeWithoutAnIndexer pins that an enabled Warp with no log indexer
+// (no vector store configured) leaves a queued chat row as the writer sent it: IndexLog would do
+// nothing with it, so parsing its messages again is wasted work.
+func TestWarpIndexLogSkipsDeserializeWithoutAnIndexer(t *testing.T) {
+	entry := &logstore.Log{ID: "queued-chat", Object: "chat.completion", Status: "success", InputHistory: `[{"role":"user","content":"hi"}]`}
+	handler := &WarpHandler{service: warpServiceForTest(t, nil), enabled: func() bool { return true }}
+	handler.indexLog(context.Background(), entry)
+	if entry.InputHistoryParsed != nil {
+		t.Fatalf("Warp without an indexer parsed the row: %+v", entry.InputHistoryParsed)
+	}
+}
+
+// TestWarpIndexLogSkipsDeserializeWhileDisabled pins that a disabled Warp leaves queued rows as the
+// writer sent them, so turning the flag off costs no re-parsing on the log path.
+func TestWarpIndexLogSkipsDeserializeWhileDisabled(t *testing.T) {
+	entry := &logstore.Log{ID: "queued-row", InputHistory: `[{"role":"user","content":"hi"}]`}
+	handler := &WarpHandler{service: warpServiceForTest(t, nil), enabled: func() bool { return false }}
+	handler.indexLog(context.Background(), entry)
+	if entry.InputHistoryParsed != nil {
+		t.Fatalf("disabled Warp parsed the row: %+v", entry.InputHistoryParsed)
+	}
 }

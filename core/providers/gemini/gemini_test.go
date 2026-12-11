@@ -4524,6 +4524,142 @@ func TestGenAIPartMediaResolution_AcceptsSnakeCaseKey(t *testing.T) {
 	})
 }
 
+// Regression: videoMetadata offsets are protobuf Durations, sent as "60s" by Google's SDKs and as
+// {"seconds":60} in the Vertex REST reference. Typed as time.Duration they failed to decode (/genai
+// answered 400 "Invalid JSON") and would have re-encoded as nanosecond integers.
+func TestGenAIPartVideoMetadata_OffsetsPassThroughInBothForms(t *testing.T) {
+	t.Run("string form from the reported request", func(t *testing.T) {
+		var req gemini.GeminiGenerationRequest
+		require.NoError(t, sonic.Unmarshal([]byte(`{"contents":[{"role":"user","parts":[`+
+			`{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc","mimeType":"video/*"},`+
+			`"videoMetadata":{"startOffset":"60s","endOffset":"120s"}},`+
+			`{"text":"Transcribe this clip verbatim."}]}],"generationConfig":{"maxOutputTokens":2000}}`), &req))
+
+		encoded, err := sonic.Marshal(req.Contents)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"startOffset":"60s"`)
+		assert.Contains(t, string(encoded), `"endOffset":"120s"`)
+	})
+
+	t.Run("fractional seconds and fps are kept verbatim", func(t *testing.T) {
+		var part gemini.Part
+		require.NoError(t, sonic.Unmarshal([]byte(
+			`{"fileData":{"fileUri":"gs://b/clip.mp4","mimeType":"video/mp4"},`+
+				`"videoMetadata":{"startOffset":"1.5s","endOffset":"10.25s","fps":2.5}}`), &part))
+
+		encoded, err := sonic.Marshal(part)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"startOffset":"1.5s"`)
+		assert.Contains(t, string(encoded), `"endOffset":"10.25s"`)
+		assert.Contains(t, string(encoded), `"fps":2.5`)
+	})
+
+	t.Run("object form from the Vertex reference", func(t *testing.T) {
+		var part gemini.Part
+		require.NoError(t, sonic.Unmarshal([]byte(
+			`{"fileData":{"fileUri":"gs://b/clip.mp4","mimeType":"video/mp4"},`+
+				`"videoMetadata":{"startOffset":{"seconds":60},"endOffset":{"seconds":70,"nanos":500000000}}}`), &part))
+
+		encoded, err := sonic.Marshal(part)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"startOffset":{"seconds":60}`)
+		assert.Contains(t, string(encoded), `"endOffset":{"seconds":70,"nanos":500000000}`)
+	})
+
+	// The decoder reuses the offset for a repeated key, so an earlier object must not outlive a later string.
+	t.Run("a repeated offset key keeps the last value", func(t *testing.T) {
+		const youtube = `{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc","mimeType":"video/*"},`
+		for _, c := range []struct{ offsets, want string }{
+			{`"startOffset":{"seconds":1},"startOffset":"5s"`, `"startOffset":"5s"`},
+			{`"startOffset":"5s","startOffset":{"seconds":1}`, `"startOffset":{"seconds":1}`},
+		} {
+			var part gemini.Part
+			require.NoError(t, sonic.Unmarshal([]byte(youtube+`"videoMetadata":{`+c.offsets+`}}`), &part))
+			encoded, err := sonic.Marshal(part)
+			require.NoError(t, err)
+			assert.Contains(t, string(encoded), c.want, "re-emitted for %s", c.offsets)
+
+			out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+youtube+`"videoMetadata":{`+c.offsets+`}}]}]}`)
+			want := `"startOffset":"5s"`
+			if strings.Contains(c.want, "seconds") {
+				want = `"startOffset":"1s"`
+			}
+			assert.Contains(t, out, want, "through Bifrost for %s", c.offsets)
+		}
+	})
+}
+
+// roundTripGeminiJSON runs a raw /genai body through Gemini → Bifrost → Gemini and returns the
+// outgoing contents as JSON.
+func roundTripGeminiJSON(t *testing.T, body string) string {
+	t.Helper()
+	var req gemini.GeminiGenerationRequest
+	require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+	encoded, err := sonic.Marshal(roundTripGeminiRequest(t, &req).Contents)
+	require.NoError(t, err)
+	return string(encoded)
+}
+
+// Regression: a /genai YouTube fileData sent without mimeType reached Vertex typeless, and Vertex
+// rejects that ("empty mimeType parameter in fileData") while the Gemini API infers it.
+func TestGenAIYouTubeFileDataWithoutMimeType_GetsVideoMIME(t *testing.T) {
+	out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+
+		`{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc"}},{"text":"describe"}]}]}`)
+	assert.Contains(t, out, `"mimeType":"video/mp4"`)
+}
+
+// Regression: videoMetadata decoded on /genai but had no carrier on the Bifrost block, so the
+// clip range and frame rate were dropped and Google billed and answered on the whole video.
+func TestGenAIPartVideoMetadata_PreservedThroughBifrostRoundTrip(t *testing.T) {
+	const youtube = `{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc","mimeType":"video/*"},`
+
+	t.Run("string offsets and fps on a fileData part", func(t *testing.T) {
+		out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+youtube+
+			`"videoMetadata":{"startOffset":"2s","endOffset":"12s","fps":2}},{"text":"describe"}]}]}`)
+		assert.Contains(t, out, `"startOffset":"2s"`)
+		assert.Contains(t, out, `"endOffset":"12s"`)
+		assert.Contains(t, out, `"fps":2`)
+		assert.Equal(t, 1, strings.Count(out, "videoMetadata"), "only the video part may carry videoMetadata: %s", out)
+	})
+
+	t.Run("object offsets arrive as the equivalent string", func(t *testing.T) {
+		out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+youtube+
+			`"videoMetadata":{"startOffset":{"seconds":2,"nanos":500000000},"endOffset":{"seconds":12}}}]}]}`)
+		assert.Contains(t, out, `"startOffset":"2.5s"`)
+		assert.Contains(t, out, `"endOffset":"12s"`)
+	})
+
+	t.Run("inline video part", func(t *testing.T) {
+		out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+
+			`{"inlineData":{"mimeType":"video/mp4","data":"AAAAIGZ0eXBpc29t"},"videoMetadata":{"startOffset":"1.5s"}}]}]}`)
+		assert.Contains(t, out, `"startOffset":"1.5s"`)
+	})
+
+	t.Run("omitted stays omitted", func(t *testing.T) {
+		out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+youtube[:len(youtube)-1]+`}]}]}`)
+		assert.NotContains(t, out, "videoMetadata")
+	})
+}
+
+// /v1/responses and the Go SDK enter at the Bifrost block, so video_metadata sent there must
+// reach Gemini as Part.videoMetadata.
+func TestResponsesVideoMetadata_ReachesGeminiPart(t *testing.T) {
+	var input []schemas.ResponsesMessage
+	require.NoError(t, sonic.Unmarshal([]byte(`[{"role":"user","content":[`+
+		`{"type":"input_file","file_url":"https://www.youtube.com/watch?v=abc","file_type":"video/mp4",`+
+		`"video_metadata":{"fps":1.5,"start_offset":"2s","end_offset":"12s"}},`+
+		`{"type":"input_text","text":"describe","video_metadata":{"start_offset":"2s"}}]}]`), &input))
+
+	out, err := gemini.ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{Model: "gemini-2.5-flash", Input: input})
+	require.NoError(t, err)
+	encoded, err := sonic.Marshal(out.Contents)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"startOffset":"2s"`)
+	assert.Contains(t, string(encoded), `"endOffset":"12s"`)
+	assert.Contains(t, string(encoded), `"fps":1.5`)
+	assert.Equal(t, 1, strings.Count(string(encoded), "videoMetadata"), "a text part must not carry videoMetadata: %s", encoded)
+}
+
 // Per-part media resolution applies to PDFs and file URIs too, not just inline images. Those take
 // different branches of the Gemini↔Bifrost part conversion (File block rather than Image block),
 // so each needs its own coverage.
@@ -6179,4 +6315,33 @@ func TestGenAIPartMediaResolution_SurvivesBatchConversion(t *testing.T) {
 	got := batchReq.Contents[0].Parts[0].MediaResolution
 	require.NotNil(t, got, "batch conversion must preserve per-part media resolution")
 	assert.Equal(t, "MEDIA_RESOLUTION_ULTRA_HIGH", got.Level)
+}
+
+// BenchmarkGenAIVideoPartRoundTrip measures a /genai video part through decode, Gemini → Bifrost →
+// Gemini and encode, without and with videoMetadata (the second case 400'd before it was carried).
+func BenchmarkGenAIVideoPartRoundTrip(b *testing.B) {
+	const part = `{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc","mimeType":"video/mp4"}`
+	for _, c := range []struct{ name, body string }{
+		{"no_video_metadata", `{"contents":[{"role":"user","parts":[` + part + `},{"text":"describe"}]}]}`},
+		{"video_metadata", `{"contents":[{"role":"user","parts":[` + part + `,"videoMetadata":{"startOffset":"2s","endOffset":"12s","fps":2}},{"text":"describe"}]}]}`},
+	} {
+		body := []byte(c.body)
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var req gemini.GeminiGenerationRequest
+				if err := sonic.Unmarshal(body, &req); err != nil {
+					b.Fatal(err)
+				}
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				out, err := gemini.ToGeminiResponsesRequest(nil, req.ToBifrostResponsesRequest(ctx))
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := sonic.Marshal(out); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

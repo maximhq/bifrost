@@ -137,6 +137,9 @@ func warpVirtualKeyDecorator(store vkModelConfigReader, resolvers WarpResolvers)
 // new logs. live, which is required, holds the service's runtime state; Shutdown
 // releases it, so a reload builds the next handler on the same store.
 func NewWarpHandler(store configstore.ConfigStore, live *livestore.Store, loggerPlugin *logging.LoggerPlugin, client *bifrost.Bifrost, logsStore logstore.LogStore, vectors vectorstore.VectorStore, runner *sidekiq.Runner, catalog *modelcatalog.ModelCatalog, logger schemas.Logger, enabled func() bool, resolvers WarpResolvers) (*WarpHandler, error) {
+	if live == nil {
+		return nil, MissingDependency("warp", "live store")
+	}
 	opts := []warp.Option{warp.WithLogger(logger), warp.WithModelCatalog(catalog), warp.WithVectorStore(vectors)}
 	if store != nil {
 		opts = append(opts, warp.WithVirtualKeyDecorator(warpVirtualKeyDecorator(store, resolvers)))
@@ -205,8 +208,20 @@ func (h *WarpHandler) isEnabled() bool {
 // a feature nobody can use should not be paying for them. Logs written while it
 // was off can be indexed afterwards with a backfill.
 func (h *WarpHandler) indexLog(ctx context.Context, entry *logstore.Log) {
-	if !h.isEnabled() {
+	// With no indexer (Warp enabled without a vector store) IndexLog does nothing,
+	// so there is no reason to parse the row below.
+	if !h.isEnabled() || !h.service.IndexesLogs() {
 		return
+	}
+	// The logging writer serializes a row and drops its parsed payloads when it
+	// queues it. The indexer builds its text from the parsed messages and, without
+	// them, falls back to the stored search summary, so rebuild them here. Only for
+	// rows the indexer could embed: an embedding or image request would be parsed
+	// in full and then rejected.
+	if warp.IndexableLog(entry) {
+		if err := entry.DeserializeFields(); err != nil {
+			return
+		}
 	}
 	h.service.IndexLog(ctx, entry)
 }

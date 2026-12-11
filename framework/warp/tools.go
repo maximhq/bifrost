@@ -219,10 +219,15 @@ const FilterSchema = `{
     "request_id": {"type": "string", "minLength": 1, "description": "Exact request id."},
     "parent_request_id": {"type": "string", "minLength": 1, "description": "Requests spawned by this request, e.g. the fallback attempts of one call."},
     "missing_cost_only": {"type": "boolean", "description": "Only successful requests whose cost could not be computed."},
+    "safeguard_classifier_only": {"type": "boolean", "description": "Only the classifier calls Bifrost made to review agent tool calls (safeguard stage 1 and stage 2), not the requests they reviewed."},
     "error_types": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "The provider's error classification on failed requests, e.g. invalid_request_error, overloaded_error - the ids a query_usage_by error_type ranking returns. This is how to fetch the rows behind one row of that ranking."},
     "error_codes": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "The provider's finer-grained error code, e.g. context_length_exceeded. Many providers leave it empty - prefer error_types or status_codes unless an error_code ranking shows values. overloaded_error and rate_limit_error are error types - put them in error_types, never here."},
     "status_codes": {"type": "array", "items": {"type": "integer", "minimum": 100, "maximum": 599}, "minItems": 1, "maxItems": 50, "description": "HTTP status the failure came back with, e.g. 400, 429, 529. Populated on every failed request."},
     "guardrail_outcomes": {"type": "array", "items": {"type": "string", "enum": ["blocked", "detected"]}, "minItems": 1, "description": "Requests a guardrail acted on: blocked (a guardrail stopped the request) or detected (a detect-only rule matched). Several values are OR-ed together."},
+    "guardrail_actions": {"type": "array", "items": {"type": "string", "enum": ["blocked", "redacted", "detected", "monitored"]}, "minItems": 1, "description": "What a guardrail did on one recorded match: blocked, redacted (content masked or rewritten), detected (flagged, request continued) or monitored (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on that same match."},
+    "guardrail_rule_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "Guardrail rule ids, as a log's guardrail matches record them (rule_id): requests one of these rules matched."},
+    "guardrail_profile_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50, "description": "Guardrail profile ids, as a log's guardrail matches record them (profile_id): requests one of these profiles matched."},
+    "guardrail_phases": {"type": "array", "items": {"type": "string", "enum": ["input", "output"]}, "minItems": 1, "description": "Where the guardrail match happened: input (the request) or output (the response)."},
     "content_search": {"type": "string", "minLength": 1, "maxLength": 500, "description": "Substring match against request and response content. Omit the field rather than sending an empty string."},
     "scope": {"type": "string", "enum": ["all"], "description": "Set to \"all\" when the question is explicitly about everyone's traffic. Without it, an identified caller with no team, customer, business unit, project, user or virtual key named is scoped to their own traffic. It widens the question, not the permission: results are still limited to what the caller may see."}
   }
@@ -268,10 +273,11 @@ func parseFiltersWithLookback(raw map[string]any, now time.Time, lookback time.D
 		"min_tokens": true, "max_tokens": true, "min_cost": true, "max_cost": true,
 		"cache_hit_types": true, "content_search": true, "scope": true,
 		"error_types": true, "error_codes": true, "status_codes": true, "guardrail_outcomes": true,
+		"guardrail_actions": true, "guardrail_rule_ids": true, "guardrail_profile_ids": true, "guardrail_phases": true,
 		"routing_rule_ids": true, "routing_engine_used": true, "selected_key_ids": true, "aliases": true,
 		"model_router_ids": true, "complexity_tiers": true, "complexity_mechanisms": true, "tool_call_names": true, "user_agents": true,
 		"metadata_filters": true, "session_id": true, "request_id": true, "parent_request_id": true,
-		"missing_cost_only": true, "agent_names": true, "agent_correlation_id": true,
+		"missing_cost_only": true, "safeguard_classifier_only": true, "agent_names": true, "agent_correlation_id": true,
 	}
 	unknown := []string{}
 	for key := range raw {
@@ -332,6 +338,8 @@ func parseFiltersWithLookback(raw map[string]any, now time.Time, lookback time.D
 		"business_unit_ids": &filters.BusinessUnitIDs, "project_ids": &filters.ProjectIDs, "topic_ids": &filters.TopicIDs,
 		"apps": &filters.Apps, "cache_hit_types": &filters.CacheHitTypes,
 		"error_types": &filters.ErrorTypes, "error_codes": &filters.ErrorCodes, "guardrail_outcomes": &filters.GuardrailOutcomes,
+		"guardrail_actions": &filters.GuardrailActions, "guardrail_rule_ids": &filters.GuardrailRuleIDs,
+		"guardrail_profile_ids": &filters.GuardrailProfileIDs, "guardrail_phases": &filters.GuardrailPhases,
 		"routing_rule_ids": &filters.RoutingRuleIDs, "routing_engine_used": &filters.RoutingEngineUsed,
 		"model_router_ids": &filters.ModelRouterIDs,
 		"selected_key_ids": &filters.SelectedKeyIDs, "aliases": &filters.Aliases,
@@ -380,6 +388,13 @@ func parseFiltersWithLookback(raw map[string]any, now time.Time, lookback time.D
 			return nil, fmt.Errorf("missing_cost_only must be true or false")
 		}
 		filters.MissingCostOnly = flag
+	}
+	if value, present := raw["safeguard_classifier_only"]; present {
+		flag, ok := value.(bool)
+		if !ok {
+			return nil, fmt.Errorf("safeguard_classifier_only must be true or false")
+		}
+		filters.SafeguardClassifierOnly = flag
 	}
 	metadata, err := metadataFiltersField(raw)
 	if err != nil {
@@ -975,6 +990,78 @@ func groupByProvider(args map[string]any) (bool, error) {
 	}
 }
 
+// toolError is the JSON object handed back to the model for a tool call that was refused or failed.
+type toolError struct {
+	Error     string `json:"error"`
+	Truncated bool   `json:"truncated,omitempty"` // the result was dropped for being over the byte budget
+}
+
+// toolErrorEncoder escapes every string the way encoding/json does (quotes,
+// control characters, bytes that are not UTF-8), so a tool error is valid JSON
+// whatever its message carries. HTML characters are left as they are.
+var toolErrorEncoder = sonic.Config{ValidateString: true}.Froze()
+
+// toolErrorResult returns the tool result {"error": message}: valid JSON whose
+// error field, once parsed, is message (with any bytes that are not UTF-8
+// replaced), cut when the result would be over the byte budget. It runs only
+// when a tool call is refused or fails, never on a call that succeeds.
+func toolErrorResult(message string) string {
+	return encodeToolError(toolError{Error: message})
+}
+
+// truncatedToolErrorResult returns the tool result {"error": message,
+// "truncated": true}, for a result dropped for being over the byte budget.
+func truncatedToolErrorResult(message string) string {
+	return encodeToolError(toolError{Error: message, Truncated: true})
+}
+
+// encodeToolError serializes a tool error within MaxToolResultBytes.
+//
+// The budget is on the encoded result, not on the message: escaping turns a
+// control character, a quote or a byte that is not UTF-8 into several bytes,
+// so a short message can encode to a long result. Over budget, the message is
+// cut in proportion to the overshoot, marked, flagged as truncated and encoded
+// again, until the result fits. Each pass keeps strictly less of the message,
+// and an escaped byte grows at most sixfold, so a few passes settle it:
+// O(len(message)) time, and one string of at most the budget kept.
+func encodeToolError(e toolError) string {
+	encoded, ok := marshalToolError(e)
+	message := e.Error
+	for ok && len(encoded) > MaxToolResultBytes && len(message) > 0 {
+		keep := len(message)*MaxToolResultBytes/len(encoded) - len(truncationMarker) - toolErrorEnvelopeBytes
+		message = cutBytes(message, max(min(keep, len(message)-1), 0))
+		e.Error, e.Truncated = message+truncationMarker, true
+		encoded, ok = marshalToolError(e)
+	}
+	if !ok {
+		return `{"error":"the tool error could not be encoded"}`
+	}
+	return encoded
+}
+
+// toolErrorEnvelopeBytes is the room an encoded tool error takes beside its
+// message: the braces, both keys and the truncated flag.
+const toolErrorEnvelopeBytes = len(`{"error":"","truncated":true}`)
+
+// marshalToolError encodes a tool error, and reports whether it could. A
+// struct with one string and one bool always encodes.
+func marshalToolError(e toolError) (string, bool) {
+	encoded, err := toolErrorEncoder.MarshalToString(e)
+	return encoded, err == nil
+}
+
+// cutBytes returns at most limit bytes of text, ending on a character boundary
+// so a multi-byte character is dropped whole rather than split.
+func cutBytes(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	return text[:limit]
+}
+
 // boundToolResult serializes a result and enforces the byte budget.
 //
 // Over budget, the payload is discarded entirely and replaced with an
@@ -985,15 +1072,15 @@ func groupByProvider(args map[string]any) (bool, error) {
 func boundToolResult(result any) string {
 	encoded, err := sonic.MarshalString(result)
 	if err != nil {
-		return fmt.Sprintf(`{"error":"could not serialize result: %s"}`, err.Error())
+		return toolErrorResult("could not serialize result: " + err.Error())
 	}
 	if len(encoded) <= MaxToolResultBytes {
 		return encoded
 	}
-	return fmt.Sprintf(
-		`{"error":"result too large (%d bytes, limit %d). Narrow the time range, add filters, or lower the limit, then try again.","truncated":true}`,
+	return truncatedToolErrorResult(fmt.Sprintf(
+		"result too large (%d bytes, limit %d). Narrow the time range, add filters, or lower the limit, then try again.",
 		len(encoded), MaxToolResultBytes,
-	)
+	))
 }
 
 // truncateText caps a string and marks it, so the model can tell it is reading

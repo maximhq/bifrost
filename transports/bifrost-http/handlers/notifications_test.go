@@ -326,7 +326,9 @@ func (s *partialResolveStore) ResolveNotifications(_ context.Context, subjectTyp
 
 func TestNotificationServiceResolveKeepsCommittedRowsOnError(t *testing.T) {
 	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
-	service := &NotificationService{store: &partialResolveStore{}, websocket: NewWebSocketHandler(context.Background(), nil), now: func() time.Time { return now }}
+	websocket, err := NewWebSocketHandler(context.Background(), nil)
+	require.NoError(t, err)
+	service := &NotificationService{store: &partialResolveStore{}, websocket: websocket, now: func() time.Time { return now }}
 	resolved, err := service.Resolve(context.Background(), schemas.NotificationResolveInput{SubjectType: "budget_request", SubjectID: "req-1", Resolution: "Approved"})
 	require.ErrorContains(t, err, "connection reset")
 	require.Len(t, resolved, 1, "rows committed before the failure are still returned and broadcast")
