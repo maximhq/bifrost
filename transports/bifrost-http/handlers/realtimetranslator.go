@@ -1,7 +1,10 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"net"
 
 	ws "github.com/fasthttp/websocket"
 	openaiProvider "github.com/maximhq/bifrost/core/providers/openai"
@@ -46,6 +49,92 @@ func newRealtimeTranslator(ctx *schemas.BifrostContext, provider schemas.Realtim
 		return nil, newRealtimeWireBifrostError(500, "server_error", "provider returned no realtime translator")
 	}
 	return translator, bifrostErr
+}
+
+// A small pending control such as a commit can follow a large append while the socket
+// reader continues handling pings. A second large frame waits for the first processor
+// before its body is read, so read-ahead adds at most two small frame prefixes.
+const realtimeReadAheadBytes = 4 << 10
+
+type pacedRealtimeInput struct {
+	frames       chan realtimeWebSocketFrame
+	large        chan struct{}
+	releaseLarge bool // owned by the client-event processor
+}
+
+func (c *realtimeClientConn) runRelays(translator schemas.RealtimeTranslator, toProvider, toClient func() error, closeBoth func()) error {
+	paced, ok := translator.(schemas.RealtimePacedInputTranslator)
+	if !ok || !paced.PacesRealtimeInput() {
+		return runRealtimeRelays(c.conn, toProvider, toClient, closeBoth)
+	}
+	c.pacedInput = &pacedRealtimeInput{
+		frames: make(chan realtimeWebSocketFrame, 1),
+		large:  make(chan struct{}, 1),
+	}
+	return runRealtimeRelayWorkers(c.conn, c.readPacedInput, toClient, toProvider, closeBoth)
+}
+
+func (c *realtimeClientConn) readPacedInput() error {
+	input := c.pacedInput
+	for {
+		// A full handoff intentionally stopped socket reads. Give the peer its
+		// normal heartbeat window again when we can process its replies.
+		if err := c.refreshReadDeadline(); err != nil {
+			return err
+		}
+		if c.closing() {
+			return net.ErrClosed
+		}
+		kind, reader, err := c.conn.NextReader()
+		if err != nil {
+			return err
+		}
+		data, err := io.ReadAll(io.LimitReader(reader, realtimeReadAheadBytes+1))
+		if err != nil {
+			return err
+		}
+		if len(data) > realtimeReadAheadBytes {
+			select {
+			case input.large <- struct{}{}:
+			case <-c.done:
+				return net.ErrClosed
+			}
+			if err := c.refreshReadDeadline(); err != nil {
+				return err
+			}
+			if c.closing() {
+				return net.ErrClosed
+			}
+			buf := bytes.NewBuffer(data)
+			if _, err := buf.ReadFrom(reader); err != nil {
+				return err
+			}
+			data = buf.Bytes()
+		}
+		select {
+		case input.frames <- realtimeWebSocketFrame{messageType: kind, data: data}:
+		case <-c.done:
+			return net.ErrClosed
+		}
+	}
+}
+
+func (c *realtimeClientConn) readRelayMessage() (int, []byte, error) {
+	input := c.pacedInput
+	if input == nil {
+		return c.ReadMessage()
+	}
+	if input.releaseLarge {
+		<-input.large
+		input.releaseLarge = false
+	}
+	select {
+	case <-c.done:
+		return 0, nil, net.ErrClosed
+	case frame := <-input.frames:
+		input.releaseLarge = len(frame.data) > realtimeReadAheadBytes
+		return frame.messageType, frame.data, nil
+	}
 }
 
 // writeRealtimeProviderFrames sends a translation's provider frames, in order, as text unless the

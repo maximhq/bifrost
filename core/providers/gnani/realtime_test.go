@@ -241,6 +241,55 @@ func TestPrismaReplaysNegotiatedSettings(t *testing.T) {
 	require.Len(t, connected.Client, 2)
 }
 
+func TestPrismaUnsupportedWebRTC(t *testing.T) {
+	p := providerFor(t, "https://example.org")
+	_, bErr := p.ExchangeRealtimeWebRTCSDP(nil, schemas.Key{}, "", "", nil)
+	require.NotNil(t, bErr)
+	require.NotNil(t, bErr.Error.Code)
+	require.Equal(t, "unsupported_operation", *bErr.Error.Code)
+	require.Equal(t, schemas.RealtimeRequest, bErr.ExtraFields.RequestType)
+	require.Equal(t, p.GetProviderKey(), bErr.ExtraFields.Provider)
+}
+
+func TestPrismaReplaysLanguageAroundAudio(t *testing.T) {
+	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+	defer cancel()
+	p := providerFor(t, "https://example.org")
+	frames := [][]byte{
+		[]byte(`{"type":"session.update","session":{"audio":{"input":{"transcription":{"language":"hi"},"format":{"type":"audio/pcm","rate":16000}}}}}`),
+		[]byte(`{"type":"input_audio_buffer.append","audio":"AQI="}`),
+		prismaUpdate("prisma-v3.0", "en", 16000),
+	}
+	var language string
+	stream, bErr := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{}, "prisma-v3.0", "transcription", frames, func(_ *schemas.BifrostContext, _ string, headers map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+		language = headers["language_code"]
+		return &prismaSocket{make(chan prismaWrite, 1)}, nil
+	})
+	require.Nil(t, bErr)
+	defer func() { require.NoError(t, stream.Close()) }()
+	tr, bErr := p.NewRealtimeTranslator(ctx, schemas.Key{}, "prisma-v3.0")
+	require.Nil(t, bErr)
+	tr.Open()
+	audioFrames := 0
+	for _, wire := range frames {
+		event, err := schemas.ParseRealtimeEvent(wire)
+		require.NoError(t, err)
+		out, err := tr.ToProvider(event)
+		require.NoError(t, err)
+		for i, frame := range out.Provider {
+			if out.IsProviderBinary(i) {
+				audioFrames++
+				require.Equal(t, "hi-IN", language)
+				require.Equal(t, []byte{1, 2}, []byte(frame))
+			} else if gjson.GetBytes(frame, "type").Str == "update_settings" {
+				language = gjson.GetBytes(frame, "language_code").Str
+			}
+		}
+	}
+	require.Equal(t, 1, audioFrames)
+	require.Equal(t, "en-IN", language)
+}
+
 func TestPrismaBlockedAppendCancels(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())

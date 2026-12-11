@@ -81,18 +81,11 @@ func (t *prismaTranslator) ToProvider(e *schemas.BifrostRealtimeEvent) (out sche
 	case schemas.RTEventInputAudioCommit:
 		out.Provider = []json.RawMessage{prismaCommit}
 	case schemas.RTEventSessionUpdate, "transcription_session.update":
-		// The handshake already applied the buffered updates. Replay audio and
-		// control events in order and acknowledge the final negotiated settings.
-		if t.settings.bootstrapUpdates > 0 {
+		// The sample rate is fixed by the handshake. Language changes still
+		// apply at their original position relative to buffered audio.
+		bootstrap := t.settings.bootstrapUpdates > 0
+		if bootstrap {
 			t.settings.bootstrapUpdates--
-			if t.settings.bootstrapUpdates == 0 {
-				if t.connected {
-					out.Client = []json.RawMessage{t.sessionEvent(schemas.RTEventSessionUpdated)}
-				} else {
-					t.ackOnConnect = true
-				}
-			}
-			return out, nil
 		}
 		next := t.settings
 		next.language = t.requestedLanguage
@@ -104,10 +97,13 @@ func (t *prismaTranslator) ToProvider(e *schemas.BifrostRealtimeEvent) (out sche
 		if err != nil {
 			return out, err
 		}
-		if next.rate != t.settings.rate {
+		if !bootstrap && next.rate != t.settings.rate {
 			return out, errors.New("open a new Prisma connection to change the sample rate")
 		}
 		if t.pendingUpdates == 0 && next.language == t.settings.language {
+			if bootstrap && t.settings.bootstrapUpdates > 0 {
+				return out, nil
+			}
 			if t.connected {
 				out.Client = []json.RawMessage{t.sessionEvent(schemas.RTEventSessionUpdated)}
 			} else {

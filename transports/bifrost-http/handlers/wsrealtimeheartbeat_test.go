@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/azure"
 	geminiProvider "github.com/maximhq/bifrost/core/providers/gemini"
+	"github.com/maximhq/bifrost/core/providers/gnani"
 	openaiProvider "github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -1173,6 +1176,117 @@ func TestRealtimeTranslatorKeepsProviderFrameOrderAcrossRelays(t *testing.T) {
 	for i := range events {
 		require.Equal(t, fmt.Sprintf(`{"item":"item-%03d"}`, i), readRealtimeTestFrame(t, providerConn), "event %d left out of order", i)
 	}
+}
+
+// A blocked admission stands in for the Prisma writer waiting for its byte budget.
+type stalledRealtimeWrite struct {
+	schemas.RealtimeUpstream
+	started chan struct{}
+	resume  chan struct{}
+	once    sync.Once
+	unblock func()
+}
+
+func (u *stalledRealtimeWrite) WriteMessage(kind int, data []byte) error {
+	u.once.Do(func() {
+		close(u.started)
+		<-u.resume
+	})
+	return u.RealtimeUpstream.WriteMessage(kind, data)
+}
+
+func (u *stalledRealtimeWrite) Close() error {
+	u.unblock()
+	return u.RealtimeUpstream.Close()
+}
+
+func TestPrismaPacedInputKeepsHeartbeatAndTranscriptsLive(t *testing.T) {
+	gateway := newLiveOwnerTestGateway(t, nil)
+	server, client, cleanup := dialRealtimeTestConn(t)
+	defer cleanup()
+	socket, peer := dialLiveTestUpstream(t)
+	release := make(chan struct{})
+	upstream := &stalledRealtimeWrite{RealtimeUpstream: socket, started: make(chan struct{}), resume: release, unblock: sync.OnceFunc(func() { close(release) })}
+	conn := newRealtimeClientConn(server)
+	ctx := liveCallerCtx(t, "")
+	translator, bifrostErr := (&gnani.GnaniProvider{}).NewRealtimeTranslator(ctx, schemas.Key{}, "prisma-v3.0")
+	require.Nil(t, bifrostErr)
+	translator.Open()
+	session := bfws.NewSession(nil)
+	defer session.Close()
+	session.SetRealtimeTranslator(translator)
+	handler := &WSRealtimeHandler{client: gateway.client, config: gateway.config}
+	pong := make(chan struct{}, 1)
+	client.SetPongHandler(func(string) error { pong <- struct{}{}; return nil })
+	final := make(chan string, 1)
+	clientEnded := make(chan struct{})
+	go func() {
+		defer close(clientEnded)
+		for {
+			_, raw, err := client.ReadMessage()
+			if err != nil {
+				return
+			}
+			if gjson.GetBytes(raw, "type").String() == string(schemas.RTEventInputAudioTransCompleted) {
+				final <- gjson.GetBytes(raw, "transcript").String()
+			}
+		}
+	}()
+	conn.startHeartbeat()
+	defer conn.stopHeartbeat()
+	done := make(chan error, 1)
+	go func() {
+		done <- conn.runRelays(translator, func() error {
+			return handler.relayClientToRealtimeProvider(conn, session, upstream, openAIRealtimeWire, ctx, schemas.Gnani, "prisma-v3.0", schemas.Key{}, true, nil)
+		}, func() error {
+			return handler.relayRealtimeProviderToClient(conn, session, upstream, openAIRealtimeWire, ctx, schemas.Gnani, "prisma-v3.0", schemas.Key{}, true)
+		}, func() {
+			_ = conn.Close()
+			_ = upstream.Close()
+		})
+	}()
+	defer func() {
+		_ = client.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(ws.CloseNormalClosure, ""), time.Now().Add(time.Second))
+		_ = client.Close()
+		upstream.unblock()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("realtime workers did not stop")
+		}
+		<-clientEnded
+	}()
+
+	pcm := bytes.Repeat([]byte{0, 1}, 960000)
+	appendEvent := []byte(`{"type":"input_audio_buffer.append","audio":"` + base64.StdEncoding.EncodeToString(pcm) + `"}`)
+	require.NoError(t, client.WriteMessage(ws.TextMessage, appendEvent))
+	select {
+	case <-upstream.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("audio never reached the provider write")
+	}
+	require.NoError(t, client.WriteMessage(ws.TextMessage, []byte(`{"type":"input_audio_buffer.commit"}`)))
+	require.NoError(t, client.WriteControl(ws.PingMessage, []byte("still here"), time.Now().Add(time.Second)))
+	require.NoError(t, peer.WriteMessage(ws.TextMessage, []byte(`{"type":"transcript","text":"early","segment_index":1,"is_final":true}`)))
+	select {
+	case <-pong:
+	case <-time.After(time.Second):
+		t.Error("client ping waited for audio capacity")
+	}
+	select {
+	case text := <-final:
+		require.Equal(t, "early", text)
+	case <-time.After(time.Second):
+		t.Error("provider transcript waited for audio capacity")
+	}
+
+	upstream.unblock()
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(3*time.Second)))
+	kind, data, err := peer.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, ws.BinaryMessage, kind)
+	require.True(t, bytes.Equal(pcm, data), "audio was modified or dropped")
+	require.JSONEq(t, `{"type":"commit"}`, readRealtimeTestFrame(t, peer))
 }
 
 // BenchmarkRealtimeRelayProviderToClient measures the per-frame cost of the provider-to-client relay for a

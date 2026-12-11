@@ -89,7 +89,7 @@ func (provider *GnaniProvider) SupportsRealtimeAPI() bool { return true }
 
 func (provider *GnaniProvider) RealtimeWebSocketURL(_ *schemas.BifrostContext, _ schemas.Key, model, intent string) (string, *schemas.BifrostError) {
 	if intent != "transcription" {
-		return "", providerUtils.NewUnsupportedOperationError(schemas.RealtimeRequest, schemas.Gnani)
+		return "", providerUtils.NewUnsupportedOperationError(schemas.RealtimeRequest, provider.GetProviderKey())
 	}
 	if model != "prisma-v2.5" && model != "prisma-v3.0" {
 		return "", providerUtils.NewBifrostBadRequestError("unknown Prisma transcription model: " + model)
@@ -136,6 +136,8 @@ func (provider *GnaniProvider) ConnectRealtimeWithBootstrap(ctx *schemas.Bifrost
 	return newPrismaAudioWriter(ctx, socket, settings.rate), nil
 }
 
+func (*prismaTranslator) PacesRealtimeInput() bool { return true }
+
 func (provider *GnaniProvider) NewRealtimeTranslator(ctx *schemas.BifrostContext, _ schemas.Key, model string) (schemas.RealtimeTranslator, *schemas.BifrostError) {
 	if model != "prisma-v2.5" && model != "prisma-v3.0" {
 		return nil, providerUtils.NewBifrostBadRequestError("unknown Prisma transcription model: " + model)
@@ -149,7 +151,7 @@ func (provider *GnaniProvider) SupportsRealtimeWebRTC() bool {
 
 // ExchangeRealtimeWebRTCSDP is not supported by Prisma.
 func (provider *GnaniProvider) ExchangeRealtimeWebRTCSDP(_ *schemas.BifrostContext, _ schemas.Key, _ string, _ string, _ json.RawMessage) (string, *schemas.BifrostError) {
-	return "", providerUtils.NewBifrostBadRequestError("WebRTC SDP exchange is not supported by Prisma")
+	return "", providerUtils.NewUnsupportedOperationError(schemas.RealtimeRequest, provider.GetProviderKey())
 }
 
 var errRealtimeTranslated = errors.New("realtime transcription requires the Prisma translator")
