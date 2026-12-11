@@ -274366,7 +274366,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"What is the weather in Paris? Answer with the temperature only.\"},{\"type\":\"function_call\",\"call_id\":\"call_replay_23240\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_replay_23240\",\"output\":\"{\\\"temperature\\\":\\\"18\\\",\\\"unit\\\":\\\"celsius\\\"}\"}],\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for one city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":\"none\"}"
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"max_output_tokens\":64,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"What is the weather in Paris? Answer with the temperature only.\"},{\"type\":\"function_call\",\"call_id\":\"call_replay_23240\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_replay_23240\",\"output\":\"{\\\"temperature\\\":\\\"18\\\",\\\"unit\\\":\\\"celsius\\\"}\"}],\"tool_choice\":\"none\"}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
