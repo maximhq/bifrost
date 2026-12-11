@@ -297,9 +297,8 @@ func TestProviderRefreshReadsAnOutsideWrite(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "sk-2", key.Value.GetValue())
 
-	// A provider with no row yet is reported after the retries and is not invented in memory.
-	var missing *livestore.MissingError
-	require.ErrorAs(t, refreshProviderRow(ctx, cfg, schemas.Anthropic), &missing)
+	// A provider with no row yet is read again, then left out: it is not invented in memory.
+	require.NoError(t, refreshProviderRow(ctx, cfg, schemas.Anthropic))
 	require.False(t, cfg.IsProviderConfigured(schemas.Anthropic))
 }
 
@@ -347,11 +346,10 @@ func TestProviderKeyWritesReachMemoryThroughTheDatabase(t *testing.T) {
 	require.Equal(t, "from-file", providersOf(cfg)[schemas.OpenAI].ConfigHash)
 }
 
-// TestDBLookupRetryRereadsAFailedRead checks that DBLookupRetry reads a row again after a read
-// that fails with an error, not only after one that finds no row: applying a change made
-// elsewhere has no caller to report a failed read to, so one transient error would leave memory
-// behind the database.
-func TestDBLookupRetryRereadsAFailedRead(t *testing.T) {
+// TestRefreshRetryRereadsAFailedRead checks that RefreshRetry reads a row again after a read that
+// fails with an error, not only after one that finds no row, so one transient error does not leave
+// memory behind the database, on the node that took the write or on a peer applying its message.
+func TestRefreshRetryRereadsAFailedRead(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	live, err := livestore.New()
@@ -378,7 +376,7 @@ func TestDBLookupRetryRereadsAFailedRead(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, live.LoadAll(ctx, sqliteConfigStore(t).DB()))
 
-	require.NoError(t, live.Refresh(ctx, []livestore.Ref{{Kind: "lib_test_row", ID: "r1"}}, DBLookupRetry()...))
+	require.NoError(t, live.Refresh(ctx, []livestore.Ref{{Kind: "lib_test_row", ID: "r1"}}, RefreshRetry()...))
 	_, ok := rows.Get("r1")
 	require.True(t, ok, "the row the retry read is published")
 	require.Equal(t, int32(2), reads.Load(), "the failed read and one retry")
@@ -490,7 +488,7 @@ func TestRemoveProviderKeyDropsTheKeyWithoutReadingTheDatabase(t *testing.T) {
 	require.Len(t, keys, 1)
 }
 
-// TestProviderKeyWritesRetryAFailedReread checks that a key write re-reads its row with AdminRetry:
+// TestProviderKeyWritesRetryAFailedReread checks that a key write re-reads its row with RefreshRetry:
 // a read that fails once is retried and the write succeeds, and when the context's deadline leaves
 // no time for a retry the write fails and memory keeps the previous record.
 func TestProviderKeyWritesRetryAFailedReread(t *testing.T) {
@@ -505,7 +503,7 @@ func TestProviderKeyWritesRetryAFailedReread(t *testing.T) {
 	reads := &failingReads{}
 	reads.install(t, cfg.ConfigStore.DB(), "config_keys")
 
-	// One failed read: the retry 2*DBLookupDelay later reads the row.
+	// One failed read: the retry livestore.DefaultWriteRetryWait later reads the row.
 	reads.left.Store(1)
 	reads.on.Store(true)
 	require.NoError(t, cfg.AddProviderKey(ctx, schemas.OpenAI, schemas.Key{ID: "k2", Name: "second", Value: *schemas.NewSecretVar("sk-2"), Models: schemas.WhiteList{"*"}, Weight: 1}))
@@ -593,7 +591,7 @@ func TestDisableMCPClientRollbackKeepsADisabledClientDisabled(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1"), AuthType: schemas.MCPAuthTypeNone,
 		ToolsToExecute: schemas.WhiteList{"*"}, Disabled: true,
 	}
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 
 	require.Error(t, c.DisableMCPClient(ctx, client.ID), "the runtime has no MCP manager to disable the client in")
 	stored, err := c.ConfigStore.GetMCPClientByID(ctx, client.ID)
@@ -632,7 +630,7 @@ func TestAddMCPClientAgainKeepsTheHeldClient(t *testing.T) {
 		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
 	}
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 	require.NoError(t, c.AddMCPClient(ctx, client.ID))
 
 	require.Error(t, c.AddMCPClient(ctx, client.ID), "the runtime already holds the client")
@@ -712,8 +710,7 @@ func TestAddMCPClientServesTheDiscoveryItsRowHolds(t *testing.T) {
 	ctx := context.Background()
 	c, client := newDiscoveryRestoreConfig(t)
 	stored := tokenExchangeClient()
-	stored.DiscoveredTools = tokenExchangeTools()
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, stored))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, stored, &schemas.MCPDiscovery{Tools: tokenExchangeTools()}))
 
 	require.NoError(t, c.AddMCPClient(ctx, stored.ID))
 	requireServesTheRowsTools(t, client, stored.ID)
@@ -727,7 +724,7 @@ func TestUpdateMCPClientCredentialsServesTheDiscoveryItsRowHolds(t *testing.T) {
 	c, client := newDiscoveryRestoreConfig(t)
 	stored := tokenExchangeClient()
 	stored.PendingVerification = true
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, stored))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, stored, nil))
 	require.NoError(t, c.AddMCPClient(ctx, stored.ID))
 	clients, err := client.GetMCPClients()
 	require.NoError(t, err)
@@ -758,7 +755,7 @@ func TestMCPClientWritesReachMemoryThroughTheDatabase(t *testing.T) {
 		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
 	}
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 	_, ok := c.liveMCPClient(client.ID)
 	require.False(t, ok, "a written row is not in memory until the runtime has taken the client")
 
@@ -817,7 +814,7 @@ func TestRemoveMCPClientDropsItsRecordWhenTheRuntimeCannotStopIt(t *testing.T) {
 		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
 	}
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 	require.NoError(t, c.AddMCPClient(ctx, client.ID))
 	require.NoError(t, c.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
 		ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
@@ -845,8 +842,8 @@ func TestRemoveMCPClientDropsItsRecordWhenTheRuntimeCannotStopIt(t *testing.T) {
 }
 
 // TestMCPHeaderAllowlistFollowsTheClients checks the MCP header allowlist view: it combines every
-// client's allowed extra headers, follows a client's row as it is written and refreshed, and becomes
-// unrestricted while any client allows every header.
+// client's allowed extra headers, follows a client's row as it is written and refreshed, and adds "*"
+// once, last, while any client allows every header, keeping the headers other clients name.
 func TestMCPHeaderAllowlistFollowsTheClients(t *testing.T) {
 	ctx := context.Background()
 	c := providerStore(t, nil, nil)
@@ -858,15 +855,21 @@ func TestMCPHeaderAllowlistFollowsTheClients(t *testing.T) {
 	}
 	require.Empty(t, c.GetMCPHeaderCombinedAllowlist(), "no clients, no headers")
 
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client("docs", "x-docs")))
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client("search", "x-search")))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client("docs", "x-docs"), nil))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client("search", "x-search"), nil))
 	require.NoError(t, c.refreshMCPClient(ctx, "docs"))
 	require.NoError(t, c.refreshMCPClient(ctx, "search"))
 	require.ElementsMatch(t, schemas.WhiteList{"x-docs", "x-search"}, c.GetMCPHeaderCombinedAllowlist())
 
 	storeMCPClientEdit(t, c, client("docs", "*"))
 	require.NoError(t, c.refreshMCPClient(ctx, "docs"))
-	require.Equal(t, schemas.WhiteList{"*"}, c.GetMCPHeaderCombinedAllowlist(), "one client allowing every header allows every header")
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client("wiki", "*"), nil))
+	require.NoError(t, c.refreshMCPClient(ctx, "wiki"))
+	combined := c.GetMCPHeaderCombinedAllowlist()
+	require.ElementsMatch(t, schemas.WhiteList{"x-search", "*"}, combined, "a client allowing every header keeps the headers other clients name, with \"*\" once")
+	require.Equal(t, "*", combined[len(combined)-1], "\"*\" comes last")
+	require.NoError(t, c.ConfigStore.DeleteMCPClientConfig(ctx, "wiki"))
+	require.NoError(t, c.refreshMCPClient(ctx, "wiki"))
 
 	require.NoError(t, c.ConfigStore.DeleteMCPClientConfig(ctx, "docs"))
 	require.NoError(t, c.refreshMCPClient(ctx, "docs"))
@@ -1009,11 +1012,12 @@ func TestOAuth2SigningKeyFailedLoadIsNotCached(t *testing.T) {
 	require.Equal(t, int32(2), store.calls.Load(), "the failed load is retried once and the key is then cached")
 }
 
-// TestReadDBRowWithRetriesRetriesAFailedReadAndNotAMissingRow pins the retried pre-read a reload makes
-// of a row its write just committed: a read that fails is retried until it succeeds, a missing row
-// is returned at once, and a read that keeps failing past the context's deadline is a saved but
-// not applied error.
-func TestReadDBRowWithRetriesRetriesAFailedReadAndNotAMissingRow(t *testing.T) {
+// TestReadDBRowWithRetriesRetriesAFailedReadAndWaitsForAMissingRow pins the retried pre-read a reload
+// makes of a row a write committed: by default a read that fails is retried until it succeeds and a
+// row not found yet is read again until it shows; a row still missing after the retries is a saved
+// but not applied not-found, and a read that keeps failing past the context's deadline is a saved
+// but not applied error.
+func TestReadDBRowWithRetriesRetriesAFailedReadAndWaitsForAMissingRow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	calls := 0
@@ -1029,12 +1033,24 @@ func TestReadDBRowWithRetriesRetriesAFailedReadAndNotAMissingRow(t *testing.T) {
 	}
 
 	calls = 0
+	row, err = ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
+		calls++
+		if calls == 1 {
+			return "", configstore.ErrNotFound
+		}
+		return "late", nil
+	})
+	if err != nil || row != "late" || calls != 2 {
+		t.Fatalf("late row: %q, %v after %d reads; want the row after two reads", row, err, calls)
+	}
+
+	calls = 0
 	_, err = ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
 		calls++
 		return "", configstore.ErrNotFound
-	})
-	if calls != 1 || !errors.Is(err, configstore.ErrNotFound) || !IsSavedNotApplied(err) {
-		t.Fatalf("missing row: %v after %d reads; want one read and a saved but not applied not-found", err, calls)
+	}, livestore.RetryMissing(2, time.Millisecond))
+	if calls != 3 || !errors.Is(err, configstore.ErrNotFound) || !IsSavedNotApplied(err) {
+		t.Fatalf("missing row: %v after %d reads; want three reads and a saved but not applied not-found", err, calls)
 	}
 
 	short, cancelShort := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -1048,7 +1064,8 @@ func TestReadDBRowWithRetriesRetriesAFailedReadAndNotAMissingRow(t *testing.T) {
 }
 
 // TestReadDBRowWithRetriesReturnsAnUnreadableRowAtOnce pins that a row this version cannot read is
-// returned after one read, as a missing row is: reading it again cannot change what is stored.
+// returned after one read, as a missing row is, whatever the options say: reading it again cannot
+// change what is stored.
 func TestReadDBRowWithRetriesReturnsAnUnreadableRowAtOnce(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -1056,8 +1073,69 @@ func TestReadDBRowWithRetriesReturnsAnUnreadableRowAtOnce(t *testing.T) {
 	_, err := ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
 		calls++
 		return "", fmt.Errorf("%w: row 1", configstore.ErrConfigUnreadable)
-	})
+	}, livestore.RetryErrors(3, time.Millisecond))
 	if calls != 1 || !errors.Is(err, configstore.ErrConfigUnreadable) || !IsSavedNotApplied(err) {
 		t.Fatalf("unreadable row: %v after %d reads; want one read and a saved but not applied unreadable error", err, calls)
+	}
+}
+
+// TestReadDBRowWithRetriesFollowsItsOptions checks the pre-read a reload makes retries as the
+// reload's refresh given the same options does: with options that retry a missing row, as a peer
+// applying a change made elsewhere passes, a row not readable yet is waited for and read; without
+// them it is returned as not found after one read; and a read that fails with an error is retried
+// as many times as the options allow.
+func TestReadDBRowWithRetriesFollowsItsOptions(t *testing.T) {
+	ctx := context.Background()
+	// hiddenFor answers not found for the first n reads, as a replica that has not caught up yet does.
+	hiddenFor := func(n int, calls *int) func(context.Context) (string, error) {
+		return func(context.Context) (string, error) {
+			*calls++
+			if *calls <= n {
+				return "", configstore.ErrNotFound
+			}
+			return "row", nil
+		}
+	}
+
+	calls := 0
+	row, err := ReadDBRowWithRetries(ctx, hiddenFor(2, &calls), livestore.RetryMissing(3, time.Millisecond))
+	if err != nil || row != "row" || calls != 3 {
+		t.Fatalf("waiting for a missing row: %q, %v after %d reads; want the row on the third read", row, err, calls)
+	}
+
+	calls = 0
+	_, err = ReadDBRowWithRetries(ctx, hiddenFor(5, &calls), livestore.RetryMissing(2, time.Millisecond))
+	if calls != 3 || !errors.Is(err, configstore.ErrNotFound) || !IsSavedNotApplied(err) {
+		t.Fatalf("row missing past the retries: %v after %d reads; want three reads and a saved but not applied not-found", err, calls)
+	}
+
+	calls = 0
+	_, err = ReadDBRowWithRetries(ctx, hiddenFor(2, &calls), livestore.RetryErrors(3, time.Millisecond))
+	if calls != 1 || !errors.Is(err, configstore.ErrNotFound) {
+		t.Fatalf("options that retry only errors: %v after %d reads; want the row not found after one read", err, calls)
+	}
+
+	calls = 0
+	_, err = ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
+		calls++
+		return "", errors.New("connection reset")
+	}, livestore.RetryErrors(2, time.Millisecond))
+	if calls != 3 || !IsSavedNotApplied(err) || errors.Is(err, configstore.ErrNotFound) {
+		t.Fatalf("failing read: %v after %d reads; want three reads and the read's error, saved but not applied", err, calls)
+	}
+
+	calls = 0
+	row, err = ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
+		calls++
+		switch calls {
+		case 1:
+			return "", errors.New("connection reset")
+		case 2:
+			return "", configstore.ErrNotFound
+		}
+		return "row", nil
+	}, livestore.RetryMissing(2, time.Millisecond), livestore.RetryErrors(2, time.Millisecond))
+	if err != nil || row != "row" || calls != 3 {
+		t.Fatalf("a failed read, then a missing row: %q, %v after %d reads; want the row on the third read", row, err, calls)
 	}
 }

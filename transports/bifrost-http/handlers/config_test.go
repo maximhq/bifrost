@@ -121,7 +121,11 @@ func TestUpdateConfig_InferenceAuthBlocksUpstream(t *testing.T) {
 				case "files":
 					_, failure = client.FileListRequest(ctx, &schemas.BifrostFileListRequest{Provider: schemas.OpenAI})
 				case "responses":
-					_, failure = client.ResponsesRetrieveRequest(ctx, &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.OpenAI, ResponseID: "resp_test"})
+					// A create, not a retrieve: reading a stored response by id is bound to the key
+					// that created it, and this fixture has no config store to check that against.
+					// What is under test here is whether a request needs a credential at all.
+					_, failure = client.ResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini",
+						Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("ok")}}}})
 				}
 				if credential == "" {
 					require.NotNil(t, failure)
@@ -361,7 +365,7 @@ func TestStartSetupSession_IssuesHttpOnlyCookie(t *testing.T) {
 	newLocked := func() (*SessionHandler, *AuthMiddleware) {
 		am := &AuthMiddleware{}
 		am.setupToken.Store(&token)
-		h := &SessionHandler{configStore: newRealOAuth2Store(t)}
+		h := &SessionHandler{configStore: newRealOAuth2Store(t), live: livestoretest.Loaded(t)}
 		h.SetSetupLock(am)
 		return h, am
 	}
@@ -423,6 +427,9 @@ func TestStartSetupSession_IssuesHttpOnlyCookie(t *testing.T) {
 		h, _ := newLocked()
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.Header.SetMethod("POST")
+		// The dashboard's logout carries the setup session cookie it ends; a logout with no
+		// cookie at all has nothing to expire.
+		ctx.Request.Header.SetCookie(SetupSessionCookie, "v1.123.abc.sig")
 		h.logout(ctx)
 		cookie := fasthttp.AcquireCookie()
 		defer fasthttp.ReleaseCookie(cookie)
@@ -1174,6 +1181,75 @@ func TestUpdateConfig_EmptyDatasheetURLsResetToDefaults(t *testing.T) {
 	assert.Equal(t, modelcatalog.DefaultMCPLibraryURL, *cfg.FrameworkSettings().Pricing.MCPLibraryURL)
 }
 
+// TestUpdateConfig_MarksAPISavedURLsPublicOnly: a catalog URL changed through
+// PUT /api/config is stored as public-only, so later syncs fetch it under the
+// public-address rule it was accepted under. A URL the save sends back
+// unchanged keeps the rule it already had, and a reset to the built-in default
+// clears the mark.
+func TestUpdateConfig_MarksAPISavedURLsPublicOnly(t *testing.T) {
+	prevDial := checkURLAccessibilityDialContext
+	checkURLAccessibilityDialContext = (&net.Dialer{}).DialContext
+	t.Cleanup(func() { checkURLAccessibilityDialContext = prevDial })
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+
+	// What startup stores for a config.json mirror on the operator's network.
+	mirror := "http://10.0.0.5/pricing.json"
+	require.NoError(t, store.UpdateFrameworkConfig(bgCtx(), &configtables.TableFrameworkConfig{
+		PricingURL:         &mirror,
+		ModelParametersURL: bifrost.Ptr(modelcatalog.DefaultModelParametersURL),
+		MCPLibraryURL:      bifrost.Ptr(modelcatalog.DefaultMCPLibraryURL),
+	}))
+	customURL := newDatasheetServer(t).URL
+
+	save := func(t *testing.T, framework string) *configtables.TableFrameworkConfig {
+		t.Helper()
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"framework_config":` + framework + `}`)
+		h.updateConfig(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		persisted, err := store.GetFrameworkConfig(bgCtx())
+		require.NoError(t, err)
+		require.NotNil(t, persisted)
+		return persisted
+	}
+
+	// The stored mirror is sent back unchanged; the other two URLs are new.
+	persisted := save(t, `{"pricing_url":"`+mirror+`","model_parameters_url":"`+customURL+`","mcp_library_url":"`+customURL+`"}`)
+	assert.Equal(t, mirror, *persisted.PricingURL)
+	assert.False(t, persisted.PricingURLPublicOnly, "an unchanged config.json URL keeps the config.json rule")
+	assert.True(t, persisted.ModelParametersURLPublicOnly)
+	assert.True(t, persisted.MCPLibraryURLPublicOnly)
+	runtime := cfg.FrameworkSettings().Pricing
+	assert.False(t, runtime.PricingURLPublicOnly)
+	assert.True(t, runtime.ModelParametersURLPublicOnly)
+	assert.True(t, runtime.MCPLibraryURLPublicOnly)
+
+	// A save that resends the API-saved URLs and changes something else keeps their mark,
+	// and the request body cannot clear it.
+	persisted = save(t, `{"pricing_url":"`+mirror+`","model_parameters_url":"`+customURL+`","mcp_library_url":"`+customURL+`","pricing_sync_interval":7200,"model_parameters_url_public_only":false,"mcp_library_url_public_only":false}`)
+	assert.False(t, persisted.PricingURLPublicOnly)
+	assert.True(t, persisted.ModelParametersURLPublicOnly)
+	assert.True(t, persisted.MCPLibraryURLPublicOnly)
+	assert.True(t, cfg.FrameworkSettings().Pricing.ModelParametersURLPublicOnly)
+
+	// Replacing the config.json mirror through the API marks it too.
+	persisted = save(t, `{"pricing_url":"`+customURL+`"}`)
+	assert.True(t, persisted.PricingURLPublicOnly)
+	assert.True(t, cfg.FrameworkSettings().Pricing.PricingURLPublicOnly)
+
+	// Back to the built-in defaults: no mark.
+	persisted = save(t, `{"pricing_url":"","model_parameters_url":"","mcp_library_url":""}`)
+	assert.False(t, persisted.PricingURLPublicOnly)
+	assert.False(t, persisted.ModelParametersURLPublicOnly)
+	assert.False(t, persisted.MCPLibraryURLPublicOnly)
+	runtime = cfg.FrameworkSettings().Pricing
+	assert.False(t, runtime.PricingURLPublicOnly)
+	assert.False(t, runtime.ModelParametersURLPublicOnly)
+	assert.False(t, runtime.MCPLibraryURLPublicOnly)
+}
+
 // TestUpdateConfig_MCPLibrarySyncInterval pins /api/config to the config.json
 // contract for mcp_library_sync_interval: 0 (sync disabled) or at least 3600
 // seconds. Anything else is refused rather than stored.
@@ -1908,6 +1984,57 @@ func TestUpdateConfig_SkillsExternalClientURLPresence(t *testing.T) {
 	assert.Empty(t, persisted.SkillsExternalClientURL.GetValue())
 }
 
+// TestUpdateConfig_RequiredHeadersPresence checks that a save without required_headers keeps
+// the stored list, and that an explicit null or empty list clears it.
+func TestUpdateConfig_RequiredHeadersPresence(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	seed := func() {
+		libtest.SaveClientSettings(t, cfg, func(cc *configstore.ClientConfig) {
+			cc.RequiredHeaders = []string{"x-tenant-id"}
+		})
+	}
+	seed()
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+
+	requireStored := func(t *testing.T, want []string) {
+		t.Helper()
+		assert.Equal(t, want, cfg.ClientSettings().RequiredHeaders)
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		assert.Equal(t, want, persisted.RequiredHeaders)
+	}
+	requireCleared := func(t *testing.T) {
+		t.Helper()
+		assert.Empty(t, cfg.ClientSettings().RequiredHeaders)
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		assert.Empty(t, persisted.RequiredHeaders)
+	}
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	requireStored(t, []string{"x-tenant-id"})
+
+	replaced := putConfigCtx(`{"client_config":{"log_retention_days":8,"required_headers":["x-team-id"]}}`)
+	h.updateConfig(replaced)
+	require.Equal(t, fasthttp.StatusOK, replaced.Response.StatusCode(), string(replaced.Response.Body()))
+	requireStored(t, []string{"x-team-id"})
+
+	emptied := putConfigCtx(`{"client_config":{"log_retention_days":8,"required_headers":[]}}`)
+	h.updateConfig(emptied)
+	require.Equal(t, fasthttp.StatusOK, emptied.Response.StatusCode(), string(emptied.Response.Body()))
+	requireCleared(t)
+
+	seed()
+	nulled := putConfigCtx(`{"client_config":{"log_retention_days":8,"required_headers":null}}`)
+	h.updateConfig(nulled)
+	require.Equal(t, fasthttp.StatusOK, nulled.Response.StatusCode(), string(nulled.Response.Body()))
+	requireCleared(t)
+}
+
 // TestUpdateConfig_MCPClientMetadataURL pins persistence, partial-update semantics, and validation of the
 // hosted Client ID Metadata Document URL.
 func TestUpdateConfig_MCPClientMetadataURL(t *testing.T) {
@@ -2250,5 +2377,91 @@ func TestUpdateProxyConfig_ErrorsDoNotEchoURLPassword(t *testing.T) {
 			require.Equal(t, fasthttp.StatusBadRequest, put.Response.StatusCode(), string(put.Response.Body()))
 			assert.NotContains(t, string(put.Response.Body()), "s3cret", "the 400 must not quote the stored password")
 		})
+	}
+}
+
+func TestUpdateConfig_ObjectStorageTags(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	storedTags := func() configtables.ObjectStorageTags {
+		t.Helper()
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		return persisted.ObjectStorageTags
+	}
+
+	saved := putConfigCtx(`{"client_config":{"log_retention_days":8,"object_storage_tags":{"logs":[{"key":"provider","field":"provider"},{"key":"team","value":"platform"}]}}}`)
+	h.updateConfig(saved)
+	require.Equal(t, fasthttp.StatusOK, saved.Response.StatusCode(), string(saved.Response.Body()))
+	require.Len(t, storedTags()["logs"], 2)
+	assert.Equal(t, "platform", storedTags()["logs"][1].Value.GetValue())
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.Len(t, storedTags()["logs"], 2, "an omitted field keeps the stored tags")
+
+	for _, body := range []string{
+		`{"client_config":{"object_storage_tags":{"logs":[{"key":"p","field":"nope"}]}}}`,
+		`{"client_config":{"object_storage_tags":{"logs":[{"key":"team","value":"a,b"}]}}}`,
+		`{"client_config":{"object_storage_tags":{"logs":[{"key":"env","value":"env.BIFROST_TEST_TAG_UNSET"}]}}}`,
+		`{"client_config":{"object_storage_tags":{"traces":[]}}}`,
+	} {
+		refused := putConfigCtx(body)
+		h.updateConfig(refused)
+		assert.Equal(t, fasthttp.StatusBadRequest, refused.Response.StatusCode(), "%s: %s", body, refused.Response.Body())
+		assert.Contains(t, string(refused.Response.Body()), "object_storage_tags")
+		assert.Len(t, storedTags()["logs"], 2, "%s left the stored tags unchanged", body)
+	}
+
+	reset := putConfigCtx(`{"client_config":{"log_retention_days":8,"object_storage_tags":{}}}`)
+	h.updateConfig(reset)
+	require.Equal(t, fasthttp.StatusOK, reset.Response.StatusCode(), string(reset.Response.Body()))
+	assert.Empty(t, storedTags(), "an empty object resets every table to defaults")
+}
+
+// A save from another settings page resends the stored tags; an env var unset on this node must not block it.
+func TestUpdateConfig_UnchangedObjectStorageTagsSkipEnvCheck(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	cc := *cfg.ClientSettings()
+	cc.ObjectStorageTags = configtables.ObjectStorageTags{"logs": {{Key: "env", Value: schemas.NewSecretVar("env.BIFROST_TEST_TAG_UNSET")}}}
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), &cc))
+	require.NoError(t, cfg.RefreshClientSettings(bgCtx()))
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+
+	resent := putConfigCtx(`{"client_config":{"log_retention_days":8,"object_storage_tags":{"logs":[{"key":"env","value":{"value":"<REDACTED>","ref":"env.BIFROST_TEST_TAG_UNSET","type":"env"}}]}}}`)
+	h.updateConfig(resent)
+	require.Equal(t, fasthttp.StatusOK, resent.Response.StatusCode(), string(resent.Response.Body()))
+}
+
+func TestUpdateConfig_SafeguardsClassifier(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	for _, tc := range []struct {
+		field, want string
+		status      int
+	}{
+		{`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"reviewer"},"reviewer":{"provider":"openai","model":"deep"}}`, "openai/reviewer", 200}, {"", "openai/reviewer", 200}, {`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"only"}}`, "openai/reviewer", 400}, {`,"safeguards_classifier":null`, "", 200},
+	} {
+		req := putConfigCtx(`{"client_config":{"log_retention_days":8` + tc.field + `}}`)
+		h.updateConfig(req)
+		require.Equal(t, tc.status, req.Response.StatusCode(), string(req.Response.Body()))
+		stored, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		_, global, _ := cfg.SafeguardModels("")
+		require.Equal(t, stored.SafeguardsClassifier, global)
+		if tc.want == "" {
+			require.Nil(t, global)
+		} else {
+			require.NotNil(t, global)
+			require.Equal(t, tc.want, global.Classifier.QualifiedName())
+			require.Equal(t, "openai/deep", global.Reviewer.QualifiedName())
+		}
 	}
 }

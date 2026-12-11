@@ -88,6 +88,7 @@ import CollapsibleBox from "../views/collapsibleBox";
 import ImageView from "../views/imageView";
 import LogChatMessageView, { LogChatFileBlockView } from "../views/logChatMessageView";
 import LogEntryDetailsView from "../views/logEntryDetailsView";
+import { SafeguardsBadge, SafeguardsDetail, safeguardToolNames } from "../views/safeguardsDetail";
 import LogLevelTabs from "../views/logLevelTabs";
 import OCRView from "../views/ocrView";
 import PassthroughBodyBox from "../views/passthroughBodyBox";
@@ -350,6 +351,7 @@ const OUTPUT_COST_LABELS: [keyof OutputCostDetails, ParseKeys<"observability">][
 	["reasoning_cost", "logs.detail.costDetails.reasoning"],
 	["citation_cost", "logs.detail.costDetails.citations"],
 	["search_queries_cost", "logs.detail.costDetails.webSearch"],
+	["avatar_cost", "logs.detail.costDetails.avatar"],
 ];
 
 // Lists the non-zero cost categories; undefined when there are none or text is the only one.
@@ -1096,6 +1098,7 @@ export function LogDetailView({
 								</Badge>
 								{showsPassthroughTag(log) && <PassthroughTag testId="logdetails-passthrough-tag" />}
 								<StatusPill status={log.status as Status} />
+								<SafeguardsBadge log={log} />
 								{statusCode != null && (
 									<Badge
 										variant="outline"
@@ -2572,6 +2575,15 @@ export function LogDetailView({
 											</div>
 										))}
 									</div>
+								</div>
+							</>
+						)}
+						{!isContainer && (log.safeguards?.outcome || log.safeguards?.stage) && (
+							<>
+								<DottedSeparator />
+								<div className="space-y-4" data-testid="logdetails-safeguards">
+									<BlockHeader title={t("logs.detail.safeguards")} />
+									<SafeguardsDetail safeguards={log.safeguards} toolNames={safeguardToolNames(log)} />
 								</div>
 							</>
 						)}

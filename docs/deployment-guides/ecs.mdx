@@ -4,6 +4,8 @@ description: "Deploy Bifrost as a service in ECS AWS clusters"
 icon: "aws"
 ---
 
+import { AwsMark } from "/snippets/deploy-marks.jsx";
+
 Deploy Bifrost on AWS ECS using either Makefile automation or direct AWS CLI commands. This guide covers both Fargate and EC2 launch types, with options for managing configuration secrets.
 
 <Note>
@@ -21,6 +23,40 @@ This guide assumes you already have:
 <Note>
 If you use PostgreSQL for `config_store` or `logs_store`, ensure the target database is UTF8 encoded. See [PostgreSQL UTF8 Requirement](../quickstart/gateway/setting-up#postgresql-utf8-requirement).
 </Note>
+
+## One-click deploy
+
+<a className="deploy-btn" href="https://console.aws.amazon.com/cloudshell/home" target="_blank" rel="noopener noreferrer"><AwsMark />Deploy on AWS</a>
+
+The button opens AWS CloudShell in your account. Paste one line into it:
+
+```bash
+( git -C bifrost pull --ff-only || git clone --depth 1 https://github.com/maximhq/bifrost ) && bifrost/deploy/aws/deploy.sh
+```
+
+The script installs Terraform if CloudShell lacks it, asks for a region, and applies [`terraform/examples/aws-ecs-postgres`](https://github.com/maximhq/bifrost/tree/main/terraform/examples/aws-ecs-postgres). It needs no prepared VPC, cluster, or secrets; everything in the note above is created for you:
+
+| Resource | What it is |
+|---|---|
+| VPC, two public subnets, security groups | Network for the service and the database |
+| ECS cluster and Fargate service | One task running the Bifrost image, 1 vCPU and 2 GB by default |
+| RDS PostgreSQL 16 (`db.t4g.small`, 20 GB encrypted gp3, 7-day backups, private) | Configuration store and log store |
+| Secrets Manager `<prefix>/config` and `<prefix>/runtime` | `config.json`, the database password, `BIFROST_ENCRYPTION_KEY`, `BIFROST_SETUP_TOKEN` |
+| Application Load Balancer | Public HTTP entry point. It has its own security group that admits `allowed_cidr` on port 80; the task accepts traffic only from the load balancer |
+
+Apply takes about ten minutes, most of it RDS. The script then prints the dashboard URL and the setup token.
+
+**Before you open the dashboard:** the listener is plain HTTP, so the setup token, the admin password and every provider key you paste would travel unencrypted. Put an ACM certificate and an HTTPS listener in front of the load balancer before you enter any credential, and use the HTTPS URL from then on. The module can add that listener for you: request or import an ACM certificate in the deployment region for a hostname you control, point that hostname at the load balancer (a CNAME or Route 53 alias to its DNS name, which is the host of the HTTP URL the script printed and the module's `alb_dns_name` output), then add `ecs_enable_https = true`, `ecs_https_hostname = "<hostname>"` and `certificate_arn = "<certificate ARN>"` to the `module "bifrost"` block in `terraform/examples/aws-ecs-postgres/main.tf` and apply. The load balancer then serves HTTPS on 443 with a policy that accepts TLS 1.2 and 1.3, port 80 answers only with a redirect to `https://<hostname>` (the hostname, not the address the client used, because the certificate does not cover the load balancer's own DNS name), `allowed_cidr` is admitted on both ports, and the printed URLs use `https://<hostname>`. The redirect is a listener rule at priority 1 that Terraform creates only after the HTTPS listener and the 443 rule exist, so if the certificate is refused, port 80 keeps serving. Priority 1 must be free on the port 80 listener: if you added a rule of your own at that priority, the load balancer refuses the redirect rule and port 80 keeps forwarding until you move yours. To go back, set `ecs_enable_https = false` and apply: Terraform removes the redirect first, so port 80 serves again before the HTTPS listener is deleted. `ecs_https_hostname` must be a bare DNS name (no scheme, port or path). If you pass your own security groups (`existing_security_group_ids`), the module adds no rule to them: make the load balancer's group admit 443 before you turn `ecs_enable_https` on, or every request is redirected to a closed port. With `ecs_enable_https` off the listener stays plain HTTP, also when `certificate_arn` is set. Narrowing `allowed_cidr` in `terraform.tfvars` to your own address (and applying again) limits who can reach the endpoint and is worth doing as well, but it does not encrypt anything, so it is not a substitute for TLS.
+
+The load balancer's security group sends traffic anywhere by default. Add `restrict_load_balancer_egress = true` to the same block to limit it to the task security group on the container port, which covers both requests and the target group's health checks. The task itself keeps open egress, because Bifrost calls provider APIs. The two subnets the stack creates are public and are shared by the load balancer, the Fargate task (which gets a public IP so it reaches provider APIs without a NAT gateway) and the database subnet group; the database itself is not publicly accessible and admits only the task's security group. The load balancer and the tasks use the same subnet list (`existing_subnet_ids` when you pass one), and the load balancer is internet-facing, so those subnets must be public; the module cannot place the tasks in private subnets while the load balancer stays public.
+
+Then open the URL, [create the first admin account](/quickstart/gateway/setting-up-auth) with the token, add a provider key, and [create a virtual key](/features/governance/virtual-keys); inference routes require one because the load balancer is public.
+
+Terraform state stays in the example directory inside CloudShell's persistent home. Standard CloudShell home directories persist across sessions but are deleted after 120 days without use in that region; CloudShell VPC environments do not retain their home directory between sessions at all. If the clone holds the only state file, either condition leaves your deployed resources without the state needed to update or destroy them. Configure an [S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3) before deployment, or back up the state file to S3 manually after each run. The state file holds the database password, the encryption key and the setup token: restrict access to that storage or backend, and never commit or share the file. Keep the clone to change or destroy the stack.
+
+Environment overrides for the first run: `AWS_REGION`, `BIFROST_NAME_PREFIX`, `BIFROST_IMAGE_TAG` (pin a release; without it a first deploy of `maximhq/bifrost` uses the release tag in `deploy/image-tag`, and a custom repository uses `latest`), `BIFROST_IMAGE_REPOSITORY`, and `BIFROST_AUTO_APPROVE=1`. They seed `terraform.tfvars`; the script keeps that file on reruns, so later changes such as a new image tag go into `terraform.tfvars` followed by `terraform apply`. Do not change `region` on an existing deployment that way: the database cannot move, so Terraform would replace it and the plan would destroy both stores; a region move is a new stack plus a database migration. Tear down with `terraform destroy` in the example directory. The example sets `database_skip_final_snapshot = true` and disables deletion protection, so `terraform destroy` permanently deletes the RDS instance without a final snapshot and all data is lost. To retain the data first, set `database_skip_final_snapshot = false` in `terraform.tfvars`, run `terraform apply` to enable the snapshot, then run `terraform destroy`.
+
+**Enterprise:** set `BIFROST_IMAGE_REPOSITORY` to the registry path issued for your organization before running the script. Private registries need pull credentials on the task execution role; see the [enterprise AWS guide](/deployment-guides/enterprise/aws).
 
 ## Deployment Methods
 
