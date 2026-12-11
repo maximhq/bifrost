@@ -625,6 +625,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_raw_request_response_mode_column"}, run: migrationAddRawRequestResponseModeColumn},
 	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
+	{IDs: []string{"add_target_tables_primary_key"}, run: migrationAddTargetTablesPrimaryKey},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18319,6 +18320,136 @@ func migrationAddMCPClientDescriptionColumn(ctx context.Context, db *gorm.DB, lo
 	}})
 	if err := m.Migrate(); err != nil {
 		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// surrogatePrimaryKeyTables are the tables created without a primary key, keyed
+// only by a unique index over nullable columns.
+var surrogatePrimaryKeyTables = []string{"routing_targets", "model_router_targets"}
+
+// migrationAddTargetTablesPrimaryKey gives routing_targets and
+// model_router_targets a surrogate id primary key. Without one PostgreSQL has
+// no replica identity for them, so once a publication publishes deletes (a
+// FOR ALL TABLES publication feeding CDC, for example) every DELETE fails with
+// SQLSTATE 55000, and routing rule and model router target writes with it.
+// Existing rows are kept. A table that already has a primary key, as on a
+// fresh database, is left alone.
+func migrationAddTargetTablesPrimaryKey(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_target_tables_primary_key"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, table := range surrogatePrimaryKeyTables {
+				if err := addSurrogatePrimaryKey(tx, logger, table); err != nil {
+					return fmt.Errorf("add primary key to %s: %w", table, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(*gorm.DB) error {
+			// Forward-only: the id column carries no config, and code from
+			// before it reads and writes the tables unchanged, since inserts
+			// that leave id out take its generated default.
+			return nil
+		},
+	})
+}
+
+// addSurrogatePrimaryKey adds an auto-incrementing id primary key to table when
+// the table exists and has no primary key yet.
+func addSurrogatePrimaryKey(tx *gorm.DB, logger schemas.Logger, table string) error {
+	if !tx.Migrator().HasTable(table) {
+		return nil
+	}
+	hasPK, err := tableHasPrimaryKey(tx, table)
+	if err != nil {
+		return err
+	}
+	if hasPK {
+		return nil
+	}
+	logger.Info("[configstore] adding id primary key to %s", table)
+	switch tx.Dialector.Name() {
+	case "postgres":
+		return tx.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN id BIGSERIAL PRIMARY KEY", tx.Statement.Quote(table))).Error
+	case "sqlite":
+		return sqliteAddSurrogatePrimaryKey(tx, table)
+	default:
+		return fmt.Errorf("unsupported dialect %q", tx.Dialector.Name())
+	}
+}
+
+// tableHasPrimaryKey reports whether table, in the current schema, has a
+// primary key.
+func tableHasPrimaryKey(tx *gorm.DB, table string) (bool, error) {
+	var count int64
+	switch tx.Dialector.Name() {
+	case "postgres":
+		if err := tx.Raw(`SELECT COUNT(*) FROM information_schema.table_constraints
+			WHERE table_schema = CURRENT_SCHEMA() AND table_name = ? AND constraint_type = 'PRIMARY KEY'`, table).Scan(&count).Error; err != nil {
+			return false, err
+		}
+	case "sqlite":
+		if err := tx.Raw(fmt.Sprintf("SELECT COUNT(*) FROM pragma_table_info(%s) WHERE pk > 0", quoteSQLiteIdentifier(table))).Scan(&count).Error; err != nil {
+			return false, err
+		}
+	default:
+		return false, fmt.Errorf("unsupported dialect %q", tx.Dialector.Name())
+	}
+	return count > 0, nil
+}
+
+// sqliteAddSurrogatePrimaryKey rebuilds a SQLite table with a leading
+// `id INTEGER PRIMARY KEY AUTOINCREMENT` column, since SQLite cannot add a
+// primary key with ALTER TABLE. The rebuild reuses the table's own DDL, so its
+// columns, defaults and foreign keys are unchanged, copies every row in rowid
+// order, and recreates the table's indexes from their own DDL. GORM's
+// recreateTable is not used because it drops the indexes. No table references
+// the rebuilt ones, so dropping the original is safe with foreign keys on.
+func sqliteAddSurrogatePrimaryKey(tx *gorm.DB, table string) error {
+	var createSQL string
+	if err := tx.Raw("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&createSQL).Error; err != nil {
+		return fmt.Errorf("read table DDL: %w", err)
+	}
+	open := strings.Index(createSQL, "(")
+	if open < 0 {
+		return fmt.Errorf("unexpected table DDL %q", createSQL)
+	}
+	columns, err := sqliteTableColumns(tx, table)
+	if err != nil {
+		return fmt.Errorf("read columns: %w", err)
+	}
+	var indexSQL []string
+	if err := tx.Raw("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL ORDER BY name", table).Scan(&indexSQL).Error; err != nil {
+		return fmt.Errorf("read index DDL: %w", err)
+	}
+
+	quotedTable := quoteSQLiteIdentifier(table)
+	rebuilt := quoteSQLiteIdentifier(table + "__pk_rebuild")
+	quotedColumns := make([]string, len(columns))
+	for i, column := range columns {
+		quotedColumns[i] = quoteSQLiteIdentifier(column)
+	}
+	columnList := strings.Join(quotedColumns, ", ")
+
+	statements := []string{
+		"CREATE TABLE " + rebuilt + " (`id` integer PRIMARY KEY AUTOINCREMENT, " + createSQL[open+1:],
+		fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s ORDER BY rowid", rebuilt, columnList, columnList, quotedTable),
+		"DROP TABLE " + quotedTable,
+		fmt.Sprintf("ALTER TABLE %s RENAME TO %s", rebuilt, quotedTable),
+	}
+	statements = append(statements, indexSQL...)
+	for _, statement := range statements {
+		if err := tx.Exec(statement).Error; err != nil {
+			return fmt.Errorf("rebuild table: %w", err)
+		}
 	}
 	return nil
 }

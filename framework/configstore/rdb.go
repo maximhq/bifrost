@@ -6655,6 +6655,7 @@ func (s *RDBConfigStore) CreateRoutingRule(ctx context.Context, rule *tables.Tab
 		rule.Targets = targets
 
 		for i := range rule.Targets {
+			rule.Targets[i].ID = 0
 			rule.Targets[i].RuleID = rule.ID
 			if err := tx.Create(&rule.Targets[i]).Error; err != nil {
 				return err
@@ -6723,6 +6724,7 @@ func (s *RDBConfigStore) UpdateRoutingRule(ctx context.Context, rule *tables.Tab
 			return err
 		}
 		for i := range rule.Targets {
+			rule.Targets[i].ID = 0
 			rule.Targets[i].RuleID = rule.ID
 			if err := tx.Create(&rule.Targets[i]).Error; err != nil {
 				return err
@@ -6772,6 +6774,7 @@ func (s *RDBConfigStore) SyncRoutingRules(ctx context.Context, toAdd []tables.Ta
 
 		putTargets := func(rule *tables.TableRoutingRule) error {
 			for i := range rule.Targets {
+				rule.Targets[i].ID = 0
 				rule.Targets[i].RuleID = rule.ID
 				if err := tx.Create(&rule.Targets[i]).Error; err != nil {
 					return err

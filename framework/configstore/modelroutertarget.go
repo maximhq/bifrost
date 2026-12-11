@@ -169,6 +169,7 @@ func writeModelRouterTargets(ctx context.Context, txDB *gorm.DB, routerID string
 	}
 	for i := range targets {
 		row := targets[i]
+		row.ID = 0
 		row.RouterID = routerID
 		if err := txDB.WithContext(ctx).Create(&row).Error; err != nil {
 			return err
