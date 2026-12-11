@@ -870,6 +870,76 @@ func TestCustomProviderDoesNotSendDoneMarkerEndsParkedStream(t *testing.T) {
 	}
 }
 
+// A keyless custom provider builds no key pool, and file content walks the key list, so an
+// empty list meant the provider made no call and returned no response and no error; the HTTP
+// handler then dereferenced the nil response and panicked. The provider must make the call
+// with no credential, as inference on a keyless provider does.
+func TestKeylessCustomProviderFileContentReachesUpstream(t *testing.T) {
+	var gotPath, gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/jsonl")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	const customProvider = schemas.ModelProvider("keyless-openai")
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(customProvider, 1, 1, server.URL)
+	account.configs[customProvider].NetworkConfig.MaxRetries = 0
+	account.SetCustomProviderConfig(customProvider, &schemas.CustomProviderConfig{
+		BaseProviderType: schemas.OpenAI,
+		IsKeyLess:        true,
+	})
+	account.SetKeysForProvider(customProvider, nil)
+
+	client := newStreamTestClient(t, account)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bifrostErr := client.FileContentRequest(ctx, &schemas.BifrostFileContentRequest{
+		Provider: customProvider,
+		FileID:   "file-abc",
+	})
+	if bifrostErr != nil {
+		t.Fatalf("file content failed: %v", bifrostErr.Error.Message)
+	}
+	if resp == nil {
+		t.Fatal("file content returned no response and no error")
+	}
+	if string(resp.Content) != `{"ok":true}` || resp.ContentType != "application/jsonl" {
+		t.Errorf("got content %q type %q, want the upstream body", resp.Content, resp.ContentType)
+	}
+	if gotPath != "/v1/files/file-abc/content" {
+		t.Errorf("upstream path %q, want /v1/files/file-abc/content", gotPath)
+	}
+	if gotAuth != "" {
+		t.Errorf("a keyless provider sent Authorization %q", gotAuth)
+	}
+}
+
+type nilFileContentProvider struct{ stubProvider }
+
+func (nilFileContentProvider) FileContent(_ *schemas.BifrostContext, _ []schemas.Key, _ *schemas.BifrostFileContentRequest) (*schemas.BifrostFileContentResponse, *schemas.BifrostError) {
+	return nil, nil
+}
+
+// A provider that returns no file content and no error must surface as an error: every caller
+// reads the content fields of a successful response.
+func TestHandleProviderRequest_FileContentNilResponseIsError(t *testing.T) {
+	msg := &ChannelMessage{
+		Context: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
+		BifrostRequest: schemas.BifrostRequest{
+			RequestType:        schemas.FileContentRequest,
+			FileContentRequest: &schemas.BifrostFileContentRequest{Provider: schemas.OpenAI, FileID: "file-abc"},
+		},
+	}
+	provider := nilFileContentProvider{stubProvider{key: schemas.OpenAI}}
+	resp, bifrostErr := (&Bifrost{}).handleProviderRequest(provider, &schemas.ProviderConfig{}, msg, schemas.Key{}, nil)
+	if bifrostErr == nil {
+		t.Fatalf("want an error for a nil file content response, got response %+v", resp)
+	}
+}
+
 // TestExecuteRequestWithRetries_529RetriesSameKeyWithoutRotation pins the behavior behind the
 // transient classification. TestClassifyFailure_StatusOnly only proves 529 is *classified* as
 // transient; this proves executeRequestWithRetries acts on that classification (retry on the
@@ -5063,6 +5133,142 @@ func TestApplyRawCaptureSignals_RunsAfterPassthroughClear(t *testing.T) {
 	}
 }
 
+// TestApplyRawCaptureSignals_ErrorsOnlyMode pins that errors_only moves capture off the
+// success path and onto the error helpers, and that a later "all" attempt clears it.
+func TestApplyRawCaptureSignals_ErrorsOnlyMode(t *testing.T) {
+	tests := []struct {
+		name                                 string
+		config                               schemas.ProviderConfig
+		overrides                            map[schemas.BifrostContextKey]bool
+		wantReq, wantResp                    bool // captured on a successful attempt
+		wantReqOnError, wantRespOnError      bool // captured on a failed attempt
+		wantDropReq, wantDropResp, wantStore bool
+	}{
+		{
+			name:   "errors_only keeps a passthrough route's raw response on success",
+			config: schemas.ProviderConfig{RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			overrides: map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeyPassthroughOverridesPresent: true,
+				schemas.BifrostContextKeySendBackRawResponse:         true,
+			},
+			wantResp: true, wantRespOnError: true,
+		},
+		{
+			name:   "errors_only keeps header-requested sides on success",
+			config: schemas.ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			overrides: map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeyAllowPerRequestRawOverride: true,
+				schemas.BifrostContextKeySendBackRawRequest:         true,
+				schemas.BifrostContextKeySendBackRawResponse:        true,
+			},
+			wantReq: true, wantResp: true, wantReqOnError: true, wantRespOnError: true, wantStore: true,
+		},
+		{
+			name:   "errors_only ignores a header when per-request overrides are not allowed",
+			config: schemas.ProviderConfig{SendBackRawResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			overrides: map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeySendBackRawRequest: true,
+			},
+			wantRespOnError: true,
+		},
+		{
+			name:   "errors_only with a header turning a side off",
+			config: schemas.ProviderConfig{SendBackRawRequest: true, SendBackRawResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			overrides: map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeyAllowPerRequestRawOverride: true,
+				schemas.BifrostContextKeySendBackRawResponse:        false,
+			},
+			wantReqOnError: true,
+		},
+		{
+			name:    "all mode captures on every request",
+			config:  schemas.ProviderConfig{SendBackRawRequest: true, StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeAll},
+			wantReq: true, wantResp: true, wantReqOnError: true, wantRespOnError: true, wantDropResp: true, wantStore: true,
+		},
+		{
+			name:     "empty mode is all",
+			config:   schemas.ProviderConfig{SendBackRawResponse: true},
+			wantResp: true, wantRespOnError: true,
+		},
+		{
+			name:           "errors_only with store",
+			config:         schemas.ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			wantReqOnError: true, wantRespOnError: true, wantDropReq: true, wantDropResp: true, wantStore: true,
+		},
+		{
+			name:           "errors_only with send back request only",
+			config:         schemas.ProviderConfig{SendBackRawRequest: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			wantReqOnError: true,
+		},
+		{
+			name:   "errors_only with every toggle off",
+			config: schemas.ProviderConfig{RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			for key, value := range tt.overrides {
+				ctx.SetValue(key, value)
+			}
+			applyRawCaptureSignals(ctx, &tt.config)
+			errorsOnly := tt.config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly
+			for name, check := range map[string][2]bool{
+				"success raw request":  {providerUtils.ShouldSendBackRawRequest(ctx, false), tt.wantReq},
+				"success raw response": {providerUtils.ShouldSendBackRawResponse(ctx, false), tt.wantResp},
+				"error raw request":    {providerUtils.ShouldCaptureRawRequestOnError(ctx, false), tt.wantReqOnError},
+				"error raw response":   {providerUtils.ShouldCaptureRawResponseOnError(ctx, false), tt.wantRespOnError},
+			} {
+				if check[0] != check[1] {
+					t.Errorf("%s capture = %v, want %v", name, check[0], check[1])
+				}
+			}
+			for key, want := range map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeyCaptureRawErrorsOnly:      errorsOnly,
+				schemas.BifrostContextKeyDropRawRequestFromClient:  tt.wantDropReq,
+				schemas.BifrostContextKeyDropRawResponseFromClient: tt.wantDropResp,
+				schemas.BifrostContextKeyShouldStoreRawInLogs:      tt.wantStore,
+			} {
+				got, ok := ctx.Value(key).(bool)
+				if !ok || got != want {
+					t.Errorf("%s = %v (set=%v), want %v", key, got, ok, want)
+				}
+			}
+		})
+	}
+
+	// A fallback to an "all" provider on the same context must not inherit errors_only.
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	applyRawCaptureSignals(ctx, &schemas.ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly})
+	applyRawCaptureSignals(ctx, &schemas.ProviderConfig{StoreRawRequestResponse: true})
+	if errorsOnly, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawErrorsOnly).(bool); errorsOnly {
+		t.Error("RawErrorsOnly leaked from the previous attempt")
+	}
+	if !providerUtils.ShouldSendBackRawResponse(ctx, false) {
+		t.Error("success raw response capture = false, want true on the all-mode attempt")
+	}
+}
+
+func BenchmarkApplyRawCaptureSignals(b *testing.B) {
+	for _, bm := range []struct {
+		name   string
+		config schemas.ProviderConfig
+	}{
+		{"off", schemas.ProviderConfig{}},
+		{"all", schemas.ProviderConfig{StoreRawRequestResponse: true}},
+		{"errors_only", schemas.ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly}},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				applyRawCaptureSignals(ctx, &bm.config)
+			}
+		})
+	}
+}
+
 // TestApplyProviderProxySignal_RewritesPerAttempt pins that each attempt publishes its
 // own provider's proxy, so a fallback from a proxied provider (Vertex behind a corporate
 // proxy) to a directly reachable one (Bedrock over a VPC endpoint) does not send the
@@ -5665,6 +5871,17 @@ func TestClearCtxForFallback_ClearsPreviousFallbackPin(t *testing.T) {
 	}
 }
 
+// BenchmarkClearCtxForFallback is the per-attempt reset a fallback pays before it runs.
+// It does not run on a request served by its first attempt.
+func BenchmarkClearCtxForFallback(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	b.ReportAllocs()
+	for b.Loop() {
+		clearCtxForFallback(ctx)
+	}
+}
+
 // TestStreamFallbackUsesPinnedKey proves the pin, not the weighted selector, picks which credential goes upstream (the unpinned key carries all the weight).
 func TestStreamFallbackUsesPinnedKey(t *testing.T) {
 	primary := httptest.NewServer(sseHandler(`{"error":{"message":"rate limited","type":"rate_limit_error"}}`))
@@ -6025,6 +6242,67 @@ func TestNarrowContinuationKeys(t *testing.T) {
 	narrowContinuationKeys(ctx, provider, request(schemas.Ptr("v1_x")), keys[:1])
 	if provider.calls != 1 {
 		t.Errorf("the provider was asked %d times, want 1", provider.calls)
+	}
+}
+
+// storageKeysProvider is a provider that keeps the keys allowing a request's storage locations.
+type storageKeysProvider struct {
+	schemas.Provider
+	keep  string
+	calls int
+}
+
+func (p *storageKeysProvider) CallerStorageKeys(_ *schemas.BifrostContext, _ *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key {
+	p.calls++
+	var kept []schemas.Key
+	for _, key := range keys {
+		if key.ID == p.keep {
+			kept = append(kept, key)
+		}
+	}
+	return kept
+}
+
+// TestNarrowCallerStorageKeys pins that a restricted caller's pool keeps only the keys that allow
+// every storage location the request names, before a key is picked, so the request does not
+// succeed or fail by the luck of the pick. A single key (a pin) is left for the provider to refuse,
+// an empty answer leaves the pool as it was for the provider to refuse with its 403, and an
+// unrestricted caller or a provider without the hook is never narrowed.
+func TestNarrowCallerStorageKeys(t *testing.T) {
+	restricted := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	restricted.RestrictCallerStorageLocations()
+	open := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	keys := []schemas.Key{{ID: "a"}, {ID: "b"}}
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest}
+
+	provider := &storageKeysProvider{keep: "b"}
+	if got := narrowCallerStorageKeys(restricted, provider, req, keys); len(got) != 1 || got[0].ID != "b" {
+		t.Errorf("got %v, want only the key that allows the request's locations", got)
+	}
+	for name, got := range map[string][]schemas.Key{
+		"unrestricted caller": narrowCallerStorageKeys(open, &storageKeysProvider{keep: "b"}, req, keys),
+		"no key allows":       narrowCallerStorageKeys(restricted, &storageKeysProvider{keep: "none"}, req, keys),
+		"other provider":      narrowCallerStorageKeys(restricted, struct{ schemas.Provider }{}, req, keys),
+	} {
+		if len(got) != 2 {
+			t.Errorf("%s: got %v, want every key", name, got)
+		}
+	}
+	pinned := &storageKeysProvider{keep: "none"}
+	if got := narrowCallerStorageKeys(restricted, pinned, req, keys[:1]); len(got) != 1 || pinned.calls != 0 {
+		t.Errorf("a single key must reach the provider unchanged without asking it, got %v after %d calls", got, pinned.calls)
+	}
+}
+
+// BenchmarkNarrowCallerStorageKeys measures what an unrestricted request pays: one context read.
+func BenchmarkNarrowCallerStorageKeys(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	keys := []schemas.Key{{ID: "a"}, {ID: "b"}}
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest}
+	provider := &storageKeysProvider{keep: "b"}
+	b.ReportAllocs()
+	for b.Loop() {
+		narrowCallerStorageKeys(ctx, provider, req, keys)
 	}
 }
 
@@ -11179,6 +11457,781 @@ func TestChatToolImages(t *testing.T) {
 			})
 		}
 	}
+}
+
+type uniqueTraceTracer struct {
+	schemas.NoOpTracer
+	seq atomic.Int64
+}
+
+func (t *uniqueTraceTracer) CreateTrace(_ string, _ ...string) string {
+	return fmt.Sprintf("trace-%d", t.seq.Add(1))
+}
+
+type observedContextIdentity struct {
+	requestID  string
+	traceID    string
+	virtualKey string
+	customVal  any
+	rootCtx    *schemas.BifrostContext
+	isStream   bool
+}
+
+func drainStreamWithDeadline(ch <-chan *schemas.BifrostStreamChunk, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return nil
+			}
+		case <-timer.C:
+			return fmt.Errorf("timed out after %v waiting for stream to close", timeout)
+		}
+	}
+}
+
+type identityRecordingPlugin struct {
+	mu            sync.Mutex
+	observed      []observedContextIdentity
+	capturedCtx   *schemas.BifrostContext
+	shortCircuit  bool
+	customKey     any
+	streamFactory func(ctx *schemas.BifrostContext) chan *schemas.BifrostStreamChunk
+}
+
+func (p *identityRecordingPlugin) GetName() string { return "identity-recording" }
+func (p *identityRecordingPlugin) Cleanup() error  { return nil }
+func (p *identityRecordingPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	return nil
+}
+
+func (p *identityRecordingPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	reqID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+	traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
+	vk, _ := ctx.Value(schemas.BifrostContextKeyVirtualKey).(string)
+	var customVal any
+	if p.customKey != nil {
+		customVal = ctx.Value(p.customKey)
+	}
+
+	p.mu.Lock()
+	p.observed = append(p.observed, observedContextIdentity{
+		requestID:  reqID,
+		traceID:    traceID,
+		virtualKey: vk,
+		customVal:  customVal,
+		rootCtx:    ctx.Root(),
+		isStream:   req.RequestType == schemas.ChatCompletionStreamRequest,
+	})
+	p.capturedCtx = ctx.Root()
+	p.mu.Unlock()
+
+	if p.shortCircuit {
+		switch req.RequestType {
+		case schemas.ChatCompletionStreamRequest:
+			if p.streamFactory != nil {
+				return req, &schemas.LLMPluginShortCircuit{Stream: p.streamFactory(ctx)}, nil
+			}
+			ch := make(chan *schemas.BifrostStreamChunk, 1)
+			ch <- &schemas.BifrostStreamChunk{
+				BifrostChatResponse: &schemas.BifrostChatResponse{Model: "gpt-4o-mini"},
+			}
+			close(ch)
+			return req, &schemas.LLMPluginShortCircuit{Stream: ch}, nil
+		case schemas.ChatCompletionRequest:
+			return req, &schemas.LLMPluginShortCircuit{
+				Response: &schemas.BifrostResponse{
+					ChatResponse: &schemas.BifrostChatResponse{Model: "gpt-4o-mini"},
+				},
+			}, nil
+		case schemas.ResponsesRequest:
+			return req, &schemas.LLMPluginShortCircuit{
+				Response: &schemas.BifrostResponse{
+					ResponsesResponse: &schemas.BifrostResponsesResponse{Model: "gpt-4o-mini"},
+				},
+			}, nil
+		case schemas.ListModelsRequest:
+			return req, &schemas.LLMPluginShortCircuit{
+				Response: &schemas.BifrostResponse{
+					ListModelsResponse: &schemas.BifrostListModelsResponse{},
+				},
+			}, nil
+		case schemas.ModelRetrieveRequest:
+			return req, &schemas.LLMPluginShortCircuit{
+				Response: &schemas.BifrostResponse{
+					ModelRetrieveResponse: &schemas.BifrostModelRetrieveResponse{},
+				},
+			}, nil
+		}
+	}
+	return req, nil, nil
+}
+
+func (p *identityRecordingPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+type mcpIdentityRecordingPlugin struct {
+	schemas.MCPPluginNoOpHooks
+	mu        sync.Mutex
+	observed  []observedContextIdentity
+	customKey any
+}
+
+func (p *mcpIdentityRecordingPlugin) GetName() string { return "mcp-identity-recording" }
+func (p *mcpIdentityRecordingPlugin) Cleanup() error  { return nil }
+
+func (p *mcpIdentityRecordingPlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPRequest, *schemas.MCPPluginShortCircuit, error) {
+	reqID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+	traceID, _ := ctx.Value(schemas.BifrostContextKeyTraceID).(string)
+	vk, _ := ctx.Value(schemas.BifrostContextKeyVirtualKey).(string)
+	var customVal any
+	if p.customKey != nil {
+		customVal = ctx.Value(p.customKey)
+	}
+
+	p.mu.Lock()
+	p.observed = append(p.observed, observedContextIdentity{
+		requestID:  reqID,
+		traceID:    traceID,
+		virtualKey: vk,
+		customVal:  customVal,
+		rootCtx:    ctx.Root(),
+		isStream:   false,
+	})
+	p.mu.Unlock()
+
+	switch req.RequestType {
+	case schemas.MCPRequestTypeChatToolCall:
+		return req, &schemas.MCPPluginShortCircuit{
+			Response: &schemas.BifrostMCPResponse{
+				ChatMessage: &schemas.ChatMessage{
+					Role:    schemas.ChatMessageRoleTool,
+					Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("ok")},
+				},
+			},
+		}, nil
+	case schemas.MCPRequestTypeResponsesToolCall:
+		return req, &schemas.MCPPluginShortCircuit{
+			Response: &schemas.BifrostMCPResponse{
+				ResponsesMessage: &schemas.ResponsesMessage{},
+			},
+		}, nil
+	}
+	return req, nil, nil
+}
+
+func TestNilContextSDKRequestsHaveIsolatedIdentity(t *testing.T) {
+	type customCtxKey struct{}
+
+	// Seed Init parent context with stale identity, governance, and custom keys to verify
+	// nil-context requests isolate from both sibling requests and the instance context.
+	initCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	initCtx.SetValue(schemas.BifrostContextKeyRequestID, "init-req-id")
+	initCtx.SetValue(schemas.BifrostContextKeyTraceID, "init-trace-id")
+	initCtx.SetValue(schemas.BifrostContextKeyVirtualKey, "init-vk")
+	initCtx.SetValue(customCtxKey{}, "init-custom")
+	defer initCtx.Cancel()
+
+	tracer := &uniqueTraceTracer{}
+	plugin := &identityRecordingPlugin{shortCircuit: true, customKey: customCtxKey{}}
+	mcpPlugin := &mcpIdentityRecordingPlugin{customKey: customCtxKey{}}
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 10)
+	client, err := Init(initCtx, schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		Tracer:     tracer,
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+		MCPPlugins: []schemas.MCPPlugin{mcpPlugin},
+		MCPConfig:  &schemas.MCPConfig{},
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	// 1. Realtime turn with nil context, followed by cleanup.
+	rtHooks, rtErr := client.RunRealtimeTurnPreHooks(nil, &schemas.BifrostRequest{
+		RequestType:      schemas.RealtimeRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-4o-realtime"},
+	})
+	require.Nil(t, rtErr)
+	require.NotNil(t, rtHooks)
+	rtHooks.Cleanup()
+
+	// 2. Chat stream with nil context.
+	streamCh, streamErr := client.ChatCompletionStreamRequest(nil, &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+	})
+	require.Nil(t, streamErr)
+	require.NoError(t, drainStreamWithDeadline(streamCh, 2*time.Second))
+
+	// 3. Non-stream chat request with nil context.
+	_, chatErr := client.ChatCompletionRequest(nil, &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+	})
+	require.Nil(t, chatErr)
+
+	// 4. WebSocket stream pre-hooks with nil context.
+	wsHooks, wsErr := client.RunStreamPreHooks(nil, &schemas.BifrostRequest{
+		RequestType: schemas.WebSocketResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o-mini",
+		},
+	})
+	require.Nil(t, wsErr)
+	require.NotNil(t, wsHooks)
+	wsHooks.Cleanup()
+
+	// 5. Responses request with nil context.
+	_, respErr := client.ResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+	})
+	require.Nil(t, respErr)
+
+	// 6. ListModels request with nil context.
+	_, listModelsErr := client.ListModelsRequest(nil, &schemas.BifrostListModelsRequest{
+		Provider: schemas.OpenAI,
+	})
+	require.Nil(t, listModelsErr)
+
+	// 7. ModelRetrieve request with nil context.
+	_, retrieveErr := client.ModelRetrieveRequest(nil, &schemas.BifrostModelRetrieveRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+	})
+	require.Nil(t, retrieveErr)
+
+	// 8. Standalone MCP chat tool execution with nil context.
+	_, mcpChatErr := client.ExecuteChatMCPTool(nil, &schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-1"),
+		Type:     schemas.Ptr("function"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("alpha-echo"), Arguments: `{}`},
+	})
+	require.Nil(t, mcpChatErr)
+
+	// 9. Standalone MCP responses tool execution with nil context.
+	_, mcpRespErr := client.ExecuteResponsesMCPTool(nil, &schemas.ResponsesToolMessage{
+		CallID:    schemas.Ptr("call-2"),
+		Name:      schemas.Ptr("alpha-echo"),
+		Arguments: schemas.Ptr(`{}`),
+	})
+	require.Nil(t, mcpRespErr)
+
+	plugin.mu.Lock()
+	observed := append([]observedContextIdentity(nil), plugin.observed...)
+	plugin.mu.Unlock()
+	require.Len(t, observed, 7)
+
+	mcpPlugin.mu.Lock()
+	mcpObserved := append([]observedContextIdentity(nil), mcpPlugin.observed...)
+	mcpPlugin.mu.Unlock()
+	require.Len(t, mcpObserved, 2)
+
+	// Completed nil-context operations release their internal cancellation watchers.
+	assert.Error(t, observed[0].rootCtx.Err(), "realtime turn cleanup should cancel nil-context watcher")
+	require.Eventually(t, func() bool {
+		return observed[1].rootCtx.Err() != nil
+	}, 2*time.Second, 10*time.Millisecond, "completed stream should cancel nil-context watcher")
+	assert.Error(t, observed[2].rootCtx.Err(), "completed chat request should cancel nil-context watcher")
+	assert.Error(t, observed[3].rootCtx.Err(), "websocket pre-hooks cleanup should cancel nil-context watcher")
+	assert.Error(t, observed[4].rootCtx.Err(), "completed responses request should cancel nil-context watcher")
+	assert.Error(t, observed[5].rootCtx.Err(), "completed list models request should cancel nil-context watcher")
+	assert.Error(t, observed[6].rootCtx.Err(), "completed model retrieve request should cancel nil-context watcher")
+	assert.Error(t, mcpObserved[0].rootCtx.Err(), "completed chat MCP tool call should cancel nil-context watcher")
+	assert.Error(t, mcpObserved[1].rootCtx.Err(), "completed responses MCP tool call should cancel nil-context watcher")
+
+	seenReqIDs := make(map[string]struct{}, len(observed)+len(mcpObserved))
+	seenTraceIDs := make(map[string]struct{}, 3)
+	for i, item := range observed {
+		assert.NotEmpty(t, item.requestID, "call %d requestID should be populated", i)
+		assert.NotEqual(t, "init-req-id", item.requestID, "call %d must not inherit init request ID", i)
+		assert.Empty(t, item.virtualKey, "call %d must not inherit init virtual key", i)
+		assert.Nil(t, item.customVal, "call %d must not inherit init custom key", i)
+		assert.NotContains(t, seenReqIDs, item.requestID, "call %d reused a request ID", i)
+		seenReqIDs[item.requestID] = struct{}{}
+
+		// Unary LLM calls do not allocate a stream trace in core, so they must observe an
+		// empty trace ID rather than inheriting one from Init.
+		if i != 0 && i != 1 && i != 3 {
+			assert.Empty(t, item.traceID, "unary call %d must not inherit a stale trace ID", i)
+			continue
+		}
+		assert.NotEmpty(t, item.traceID, "call %d traceID should be populated", i)
+		assert.NotEqual(t, "init-trace-id", item.traceID, "call %d must not inherit init trace ID", i)
+		assert.NotContains(t, seenTraceIDs, item.traceID, "call %d reused a trace ID", i)
+		seenTraceIDs[item.traceID] = struct{}{}
+	}
+	for i, item := range mcpObserved {
+		assert.NotEmpty(t, item.requestID, "mcp call %d requestID should be populated", i)
+		assert.NotEqual(t, "init-req-id", item.requestID, "mcp call %d must not inherit init request ID", i)
+		assert.Empty(t, item.virtualKey, "mcp call %d must not inherit init virtual key", i)
+		assert.Nil(t, item.customVal, "mcp call %d must not inherit init custom key", i)
+		assert.Empty(t, item.traceID, "mcp call %d must not inherit init trace ID", i)
+		assert.NotContains(t, seenReqIDs, item.requestID, "mcp call %d reused a request ID", i)
+		seenReqIDs[item.requestID] = struct{}{}
+	}
+
+	// Explicit caller context keeps its caller-supplied values and is not canceled by Bifrost.
+	callerCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	callerCtx.SetValue(schemas.BifrostContextKeyRequestID, "caller-req-123")
+	callerCtx.SetValue(schemas.BifrostContextKeyTraceID, "caller-trace-456")
+	callerCtx.SetValue(customCtxKey{}, "caller-custom")
+	defer callerCtx.Cancel()
+
+	explicitCh, explicitErr := client.ChatCompletionStreamRequest(callerCtx, &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+	})
+	require.Nil(t, explicitErr)
+	require.NoError(t, drainStreamWithDeadline(explicitCh, 2*time.Second))
+	assert.NoError(t, callerCtx.Err())
+
+	plugin.mu.Lock()
+	explicitObs := plugin.observed[len(plugin.observed)-1]
+	plugin.mu.Unlock()
+	assert.Equal(t, "caller-req-123", explicitObs.requestID)
+	assert.Equal(t, "caller-trace-456", explicitObs.traceID)
+	assert.Equal(t, "caller-custom", explicitObs.customVal)
+	assert.NoError(t, explicitObs.rootCtx.Err())
+
+	// Instance shutdown cancels an in-flight nil-context operation while it is still active.
+	activeHooks, activeErr := client.RunStreamPreHooks(nil, &schemas.BifrostRequest{
+		RequestType: schemas.WebSocketResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o-mini",
+		},
+	})
+	require.Nil(t, activeErr)
+	require.NotNil(t, activeHooks)
+	defer activeHooks.Cleanup()
+
+	plugin.mu.Lock()
+	activeNilRootCtx := plugin.capturedCtx
+	plugin.mu.Unlock()
+
+	require.NoError(t, activeNilRootCtx.Err())
+	client.Shutdown()
+	select {
+	case <-activeNilRootCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected active nil-context request context to cancel on client.Shutdown()")
+	}
+	assert.Error(t, activeNilRootCtx.Err())
+}
+
+func TestNilContextStreamForwardingStopsOnShutdown(t *testing.T) {
+	initCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer initCtx.Cancel()
+
+	secondChunkHandedOff := make(chan struct{})
+	producerDone := make(chan struct{})
+
+	plugin := &identityRecordingPlugin{
+		shortCircuit: true,
+		streamFactory: func(ctx *schemas.BifrostContext) chan *schemas.BifrostStreamChunk {
+			ch := make(chan *schemas.BifrostStreamChunk)
+			go func() {
+				defer close(producerDone)
+				defer close(ch)
+				select {
+				case ch <- &schemas.BifrostStreamChunk{
+					BifrostChatResponse: &schemas.BifrostChatResponse{Model: "gpt-4o-mini"},
+				}:
+				case <-ctx.Done():
+					return
+				}
+				select {
+				case ch <- &schemas.BifrostStreamChunk{
+					BifrostChatResponse: &schemas.BifrostChatResponse{Model: "gpt-4o-mini"},
+				}:
+					close(secondChunkHandedOff)
+				case <-ctx.Done():
+					return
+				}
+				<-ctx.Done()
+			}()
+			return ch
+		},
+	}
+
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 10)
+	client, err := Init(initCtx, schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	forwarderDone := make(chan struct{})
+	var forwarderOnce sync.Once
+	client.streamForwarderDoneHook = func() {
+		forwarderOnce.Do(func() {
+			close(forwarderDone)
+		})
+	}
+
+	streamCh, streamErr := client.ChatCompletionStreamRequest(nil, &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+	})
+	require.Nil(t, streamErr)
+	require.NotNil(t, streamCh)
+
+	// Consume only the first chunk, then abandon reading.
+	select {
+	case chunk, ok := <-streamCh:
+		require.True(t, ok)
+		require.NotNil(t, chunk)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first stream chunk")
+	}
+
+	// Wait until the forwarder has read chunk 2 from rawStream and blocked trying to send it.
+	select {
+	case <-secondChunkHandedOff:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for forwarder to accept second chunk")
+	}
+
+	// Shutting down the client must unblock the blocked send and exit the forwarder while streamCh stays unread.
+	client.Shutdown()
+	select {
+	case <-forwarderDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("nil-context stream forwarding blocked after client.Shutdown()")
+	}
+
+	select {
+	case _, ok := <-streamCh:
+		assert.False(t, ok, "expected wrapped output stream to close on shutdown without draining in-flight chunks")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out reading closed state from wrapped stream")
+	}
+
+	select {
+	case <-producerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected producer goroutine to observe shutdown cancellation")
+	}
+}
+
+func TestConcurrentNilContextSDKRequestsHaveIsolatedIdentity(t *testing.T) {
+	type customCtxKey struct{}
+
+	initCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	initCtx.SetValue(schemas.BifrostContextKeyRequestID, "init-req-id")
+	initCtx.SetValue(schemas.BifrostContextKeyTraceID, "init-trace-id")
+	initCtx.SetValue(schemas.BifrostContextKeyVirtualKey, "init-vk")
+	initCtx.SetValue(customCtxKey{}, "init-custom")
+	defer initCtx.Cancel()
+
+	tracer := &uniqueTraceTracer{}
+	plugin := &identityRecordingPlugin{shortCircuit: true, customKey: customCtxKey{}}
+	mcpPlugin := &mcpIdentityRecordingPlugin{customKey: customCtxKey{}}
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 10)
+	client, err := Init(initCtx, schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		Tracer:     tracer,
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+		MCPPlugins: []schemas.MCPPlugin{mcpPlugin},
+		MCPConfig:  &schemas.MCPConfig{},
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	const workers = 64
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var workerErrs []string
+	recordErr := func(msg string) {
+		errMu.Lock()
+		workerErrs = append(workerErrs, msg)
+		errMu.Unlock()
+	}
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+
+			streamCh, streamErr := client.ChatCompletionStreamRequest(nil, &schemas.BifrostChatRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-4o-mini",
+				Input: []schemas.ChatMessage{{
+					Role:    schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+				}},
+			})
+			if streamErr != nil {
+				recordErr(fmt.Sprintf("worker %d stream err: %v", idx, streamErr))
+			} else if err := drainStreamWithDeadline(streamCh, 2*time.Second); err != nil {
+				recordErr(fmt.Sprintf("worker %d stream drain err: %v", idx, err))
+			}
+
+			switch idx % 5 {
+			case 0:
+				if _, callErr := client.ChatCompletionRequest(nil, &schemas.BifrostChatRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4o-mini",
+					Input: []schemas.ChatMessage{{
+						Role:    schemas.ChatMessageRoleUser,
+						Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")},
+					}},
+				}); callErr != nil {
+					recordErr(fmt.Sprintf("worker %d chat err: %v", idx, callErr))
+				}
+			case 1:
+				if _, callErr := client.ResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4o-mini",
+					Input: []schemas.ResponsesMessage{{
+						Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+						Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+					}},
+				}); callErr != nil {
+					recordErr(fmt.Sprintf("worker %d responses err: %v", idx, callErr))
+				}
+			case 2:
+				if _, callErr := client.ListModelsRequest(nil, &schemas.BifrostListModelsRequest{
+					Provider: schemas.OpenAI,
+				}); callErr != nil {
+					recordErr(fmt.Sprintf("worker %d list models err: %v", idx, callErr))
+				}
+			case 3:
+				if _, callErr := client.ModelRetrieveRequest(nil, &schemas.BifrostModelRetrieveRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4o-mini",
+				}); callErr != nil {
+					recordErr(fmt.Sprintf("worker %d model retrieve err: %v", idx, callErr))
+				}
+			case 4:
+				if _, callErr := client.ExecuteChatMCPTool(nil, &schemas.ChatAssistantMessageToolCall{
+					ID:       schemas.Ptr("call-concurrent"),
+					Type:     schemas.Ptr("function"),
+					Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("alpha-echo"), Arguments: `{}`},
+				}); callErr != nil {
+					recordErr(fmt.Sprintf("worker %d mcp err: %v", idx, callErr))
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	require.Empty(t, workerErrs)
+
+	plugin.mu.Lock()
+	llmObserved := append([]observedContextIdentity(nil), plugin.observed...)
+	plugin.mu.Unlock()
+	mcpPlugin.mu.Lock()
+	mcpObserved := append([]observedContextIdentity(nil), mcpPlugin.observed...)
+	mcpPlugin.mu.Unlock()
+
+	allObserved := make([]observedContextIdentity, 0, len(llmObserved)+len(mcpObserved))
+	allObserved = append(allObserved, llmObserved...)
+	allObserved = append(allObserved, mcpObserved...)
+	require.Len(t, allObserved, workers*2)
+
+	seenReqIDs := make(map[string]struct{}, len(allObserved))
+	seenTraceIDs := make(map[string]struct{}, workers)
+	for i, item := range allObserved {
+		assert.NotEmpty(t, item.requestID, "call %d missing requestID", i)
+		assert.NotEqual(t, "init-req-id", item.requestID, "call %d inherited init request ID", i)
+		assert.Empty(t, item.virtualKey, "call %d inherited init virtual key", i)
+		assert.Nil(t, item.customVal, "call %d inherited init custom value", i)
+		assert.NotContains(t, seenReqIDs, item.requestID, "call %d reused requestID", i)
+		seenReqIDs[item.requestID] = struct{}{}
+		if item.isStream {
+			assert.NotEmpty(t, item.traceID, "stream call %d missing traceID", i)
+			assert.NotEqual(t, "init-trace-id", item.traceID, "stream call %d inherited init trace ID", i)
+			assert.NotContains(t, seenTraceIDs, item.traceID, "stream call %d reused traceID", i)
+			seenTraceIDs[item.traceID] = struct{}{}
+		} else {
+			assert.Empty(t, item.traceID, "unary call %d unexpectedly inherited traceID", i)
+		}
+	}
+	assert.Len(t, seenTraceIDs, workers)
+
+	require.Eventually(t, func() bool {
+		for _, item := range allObserved {
+			if item.rootCtx.Err() == nil {
+				return false
+			}
+		}
+		return true
+	}, 2*time.Second, 10*time.Millisecond, "expected all concurrent nil-context request watchers to cancel on completion")
+}
+
+func BenchmarkNewRequestContext(b *testing.B) {
+	b.Run("caller-ctx", func(b *testing.B) {
+		initCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		defer initCtx.Cancel()
+		client := &Bifrost{ctx: initCtx}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		defer ctx.Cancel()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			got, cancel := client.newRequestContext(ctx)
+			if got != ctx || cancel != nil {
+				b.Fatal("expected caller context passthrough with nil cancel")
+			}
+		}
+	})
+	b.Run("nil-ctx", func(b *testing.B) {
+		initCtx, initCancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer initCancel()
+		client := &Bifrost{ctx: initCtx}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			got, cancel := client.newRequestContext(nil)
+			if got == nil || cancel == nil {
+				b.Fatal("expected isolated context and cancel func")
+			}
+			cancel()
+		}
+	})
+}
+
+func TestNilContextLiveSessionContentDownloadCompletesAndCloses(t *testing.T) {
+	initCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer initCtx.Cancel()
+
+	releaseTail := make(chan struct{})
+	stallRelease := make(chan struct{})
+	defer close(stallRelease)
+
+	var reqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		w.Header().Set("Content-Type", "audio/wav")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("RIFF"))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		if n == 1 {
+			select {
+			case <-releaseTail:
+				_, _ = w.Write([]byte("....WAVEfmt "))
+			case <-r.Context().Done():
+			}
+			return
+		}
+		select {
+		case <-r.Context().Done():
+		case <-stallRelease:
+		}
+	}))
+	defer srv.Close()
+
+	plugin := &identityRecordingPlugin{shortCircuit: false}
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, srv.URL)
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	account.configs[schemas.OpenAI].NetworkConfig.AllowPrivateNetwork = true
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{
+		ID:     "key-openai",
+		Value:  *schemas.NewSecretVar("dummy-test-key"),
+		Models: schemas.WhiteList{"*"},
+		Weight: 1,
+	}})
+
+	client, err := Init(initCtx, schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	// 1. Full streamed download keeps owned nil-ctx alive after LiveSessionContentRequest returns
+	// and cancels it once Body.Close finishes.
+	content, bifrostErr := client.LiveSessionContentRequest(nil, &schemas.BifrostLiveContentRequest{
+		Provider:  schemas.OpenAI,
+		SessionID: "live_123",
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, content)
+	require.NotNil(t, content.Body)
+
+	plugin.mu.Lock()
+	firstRootCtx := plugin.capturedCtx
+	plugin.mu.Unlock()
+	require.NotNil(t, firstRootCtx)
+	require.NoError(t, firstRootCtx.Err(), "nil-ctx must remain active while LiveContentResponse.Body is still open")
+
+	close(releaseTail)
+	body, readErr := io.ReadAll(content.Body)
+	require.NoError(t, readErr)
+	assert.Equal(t, "RIFF....WAVEfmt ", string(body))
+	require.NoError(t, firstRootCtx.Err(), "nil-ctx must stay active until Body.Close is called")
+
+	require.NoError(t, content.Body.Close())
+	assert.Error(t, firstRootCtx.Err(), "Body.Close must cancel owned nil-ctx watcher")
+
+	// 2. Early Close before EOF cancels the owned context first so an unconsumed recording does
+	// not block waiting for the upstream stream to finish.
+	partial, partialErr := client.LiveSessionContentRequest(nil, &schemas.BifrostLiveContentRequest{
+		Provider:  schemas.OpenAI,
+		SessionID: "live_123",
+	})
+	require.Nil(t, partialErr)
+	require.NotNil(t, partial)
+	require.NotNil(t, partial.Body)
+
+	plugin.mu.Lock()
+	secondRootCtx := plugin.capturedCtx
+	plugin.mu.Unlock()
+	require.NotNil(t, secondRootCtx)
+	require.NoError(t, secondRootCtx.Err())
+
+	buf := make([]byte, 4)
+	n, err := io.ReadFull(partial.Body, buf)
+	require.NoError(t, err)
+	assert.Equal(t, "RIFF", string(buf[:n]))
+
+	closed := make(chan error, 1)
+	go func() {
+		closed <- partial.Body.Close()
+	}()
+	select {
+	case closeErr := <-closed:
+		require.NoError(t, closeErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("early Body.Close blocked waiting on stalled upstream stream")
+	}
+	assert.Error(t, secondRootCtx.Err(), "early Body.Close must cancel owned nil-ctx watcher")
 }
 
 // keyServiceTierUpstream answers OpenAI chat completions, recording which API key each call

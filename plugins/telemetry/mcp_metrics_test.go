@@ -18,10 +18,10 @@ func TestInitFiltersCustomLabelsCollidingWithMCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if containsLabel(p.customLabels, "mcp_client") || containsLabel(p.customLabels, "error_type") {
+	if schemas.MetricLabelIn(p.customLabels, "mcp_client") || schemas.MetricLabelIn(p.customLabels, "error_type") {
 		t.Fatalf("MCP-colliding custom labels not filtered: %v", p.customLabels)
 	}
-	if !containsLabel(p.customLabels, "keep_me") {
+	if !schemas.MetricLabelIn(p.customLabels, "keep_me") {
 		t.Fatalf("non-colliding custom label was dropped: %v", p.customLabels)
 	}
 }

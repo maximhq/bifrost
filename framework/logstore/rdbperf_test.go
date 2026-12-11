@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"context"
+	"fmt"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -13,6 +14,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -845,4 +847,202 @@ func TestNodeUsageWindowsFilterBeforeAggregation(t *testing.T) {
 	wrapped, err := hybrid.GetNodeUsageAfter(ctx, node, cursor, windows)
 	require.NoError(t, err)
 	require.Equal(t, 7.0, wrapped.BudgetCosts["b"])
+}
+
+// seedCachedReadNodeUsage writes a disconnected node's log rows charged to two rate limits, "net" and
+// "gross": one row before net's token reset, one mostly read from the cache, one with no reads, and
+// one whose read count exceeds its total. It returns the cursor that starts before all of them and
+// windows holding net's token and request resets.
+func seedCachedReadNodeUsage(t *testing.T, store *RDBLogStore, node string) (NodeUsageCursor, NodeUsageWindows) {
+	t.Helper()
+	ctx := context.Background()
+	boundary := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	rows := []struct {
+		id          string
+		at          time.Time
+		total, read int
+	}{
+		{"before-reset", boundary.Add(-time.Minute), 50, 10},
+		{"mostly-cached", boundary.Add(time.Minute), 1000, 800},
+		{"no-reads", boundary.Add(2 * time.Minute), 500, 0},
+		{"reads-above-total", boundary.Add(3 * time.Minute), 100, 300},
+	}
+	for i, row := range rows {
+		inc := int64(i + 1)
+		require.NoError(t, store.Create(ctx, &Log{
+			ID: row.id, IncNumber: &inc, Timestamp: row.at, Object: "chat.completion", Provider: "anthropic",
+			Model: "test", Status: "success", ClusterNodeID: &node, TotalTokens: row.total, CachedReadTokens: row.read,
+			RateLimitIDsParsed: []string{"net", "gross"},
+		}))
+	}
+	return NodeUsageCursor{Timestamp: boundary.Add(-2 * time.Minute)},
+		NodeUsageWindows{Tokens: map[string]int64{"net": boundary.UnixNano()}, Requests: map[string]int64{"net": boundary.UnixNano()}}
+}
+
+// TestNodeUsageRecoveryCountsCachedReadsByDefault pins how a disconnected node's rows are counted by default:
+// every rate limit on a row takes the row's total, cached reads included, within its own reset window.
+func TestNodeUsageRecoveryCountsCachedReadsByDefault(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	cursor, windows := seedCachedReadNodeUsage(t, store, "disconnected")
+
+	usage, err := store.GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
+	require.NoError(t, err)
+	require.Equal(t, int64(1600), usage.RateLimitTokens["net"], "rows after net's reset, cached reads included")
+	require.Equal(t, int64(1650), usage.RateLimitTokens["gross"], "every row, cached reads included")
+	require.Equal(t, int64(3), usage.RateLimitRequests["net"])
+	require.Equal(t, int64(4), usage.RateLimitRequests["gross"])
+}
+
+// TestNodeUsageRecoveryLeavesCachedReadsOutForOptedInLimits: when the windows name a rate limit as one
+// that leaves cached reads out, each of its rows contributes its total minus its cached reads, never
+// below zero, while a limit on the same rows that is not named takes the totals. Requests, the reset
+// windows and the cursor behave as for any limit, and the hybrid store reads the same way.
+func TestNodeUsageRecoveryLeavesCachedReadsOutForOptedInLimits(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	cursor, windows := seedCachedReadNodeUsage(t, store, "disconnected")
+	windows.ExcludeCachedReadTokens = map[string]bool{"net": true}
+	queries := captureNodeUsageQueries(t, store)
+
+	for name, read := range map[string]func() (*NodeUsageAggregate, error){
+		"rdb": func() (*NodeUsageAggregate, error) {
+			return store.GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
+		},
+		"hybrid": func() (*NodeUsageAggregate, error) {
+			return (&HybridLogStore{inner: store}).GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			usage, err := read()
+			require.NoError(t, err)
+			require.Equal(t, int64(700), usage.RateLimitTokens["net"], "200 + 500 + 0: reads left out, clamped at zero, the row before the reset skipped")
+			require.True(t, queries.readCachedReads(t), "the scan reads the cached read column when a limit leaves reads out")
+			require.Equal(t, int64(1650), usage.RateLimitTokens["gross"], "the limit not named takes every total")
+			require.Equal(t, int64(3), usage.RateLimitRequests["net"])
+			require.Equal(t, int64(4), usage.RateLimitRequests["gross"])
+			require.Equal(t, 4, usage.RowCount)
+			require.NotNil(t, usage.NextCursor.IncNumber)
+			require.Equal(t, int64(4), *usage.NextCursor.IncNumber)
+		})
+	}
+}
+
+// BenchmarkGetNodeUsageAfterCachedReads measures one scan of a disconnected node's 500 rows, each
+// charged to two rate limits, with no limit leaving cached reads out and with one that does.
+func BenchmarkGetNodeUsageAfterCachedReads(b *testing.B) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(b.TempDir(), "logs.db")}, testLogger{})
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = store.Close(ctx) })
+	node := "disconnected"
+	start := time.Now().Add(-time.Hour).UTC()
+	for i := range 500 {
+		inc := int64(i + 1)
+		require.NoError(b, store.Create(ctx, &Log{
+			ID: fmt.Sprintf("row-%03d", i), IncNumber: &inc, Timestamp: start.Add(time.Duration(i) * time.Second),
+			Object: "chat.completion", Provider: "anthropic", Model: "test", Status: "success", ClusterNodeID: &node,
+			TotalTokens: 1000, CachedReadTokens: 800, RateLimitIDsParsed: []string{"net", "gross"},
+		}))
+	}
+	cursor := NodeUsageCursor{Timestamp: start.Add(-time.Minute)}
+	for _, bc := range []struct {
+		name    string
+		windows NodeUsageWindows
+	}{
+		{name: "no opted-in limits"},
+		{name: "one opted-in limit", windows: NodeUsageWindows{ExcludeCachedReadTokens: map[string]bool{"net": true}}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := store.GetNodeUsageAfter(ctx, node, cursor, bc.windows); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// nodeUsageQueries records the SQL of the node usage scans run on a store since it was set up.
+type nodeUsageQueries struct {
+	mu  sync.Mutex
+	sql []string
+}
+
+// captureNodeUsageQueries records every query the store runs against the logs table that filters by
+// cluster node, so a test can tell which columns a node usage scan selected.
+func captureNodeUsageQueries(t *testing.T, store *RDBLogStore) *nodeUsageQueries {
+	t.Helper()
+	q := &nodeUsageQueries{}
+	name := "test:capture_node_usage_" + strings.ReplaceAll(t.Name(), "/", "_")
+	require.NoError(t, store.db.Callback().Query().After("gorm:query").Register(name, func(tx *gorm.DB) {
+		sql := tx.Statement.SQL.String()
+		if strings.Contains(sql, "cluster_node_id") {
+			q.mu.Lock()
+			q.sql = append(q.sql, sql)
+			q.mu.Unlock()
+		}
+	}))
+	t.Cleanup(func() { _ = store.db.Callback().Query().Remove(name) })
+	return q
+}
+
+// readCachedReads reports whether the last recorded scan selected the cached read column; it fails
+// the test when no scan was recorded.
+func (q *nodeUsageQueries) readCachedReads(t *testing.T) bool {
+	t.Helper()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.sql) == 0 {
+		t.Fatal("no node usage scan was recorded")
+	}
+	return strings.Contains(q.sql[len(q.sql)-1], "cached_read_tokens")
+}
+
+// TestNodeUsageRecoveryWithNoOptedInLimitsCountsCachedReads pins a scan of a disconnected node's rows
+// where no rate limit on the rows leaves cached reads out: windows that name no limit, name an empty
+// set, or name only a limit with no rows here all count every limit's totals, on the rdb and hybrid
+// stores. Only the last selects the cached read column; the first two read the columns a scan read
+// before the setting existed.
+func TestNodeUsageRecoveryWithNoOptedInLimitsCountsCachedReads(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	cursor, base := seedCachedReadNodeUsage(t, store, "disconnected")
+	queries := captureNodeUsageQueries(t, store)
+
+	for _, variant := range []struct {
+		name      string
+		optedIn   map[string]bool
+		readsRead bool
+	}{
+		{name: "unset", optedIn: nil},
+		{name: "empty", optedIn: map[string]bool{}},
+		{name: "a limit with no rows here", optedIn: map[string]bool{"elsewhere": true}, readsRead: true},
+	} {
+		windows := base
+		windows.ExcludeCachedReadTokens = variant.optedIn
+		for name, read := range map[string]func() (*NodeUsageAggregate, error){
+			"rdb": func() (*NodeUsageAggregate, error) {
+				return store.GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
+			},
+			"hybrid": func() (*NodeUsageAggregate, error) {
+				return (&HybridLogStore{inner: store}).GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
+			},
+		} {
+			t.Run(variant.name+"/"+name, func(t *testing.T) {
+				usage, err := read()
+				require.NoError(t, err)
+				require.Equal(t, int64(1600), usage.RateLimitTokens["net"], "rows after net's reset, cached reads included")
+				require.Equal(t, int64(1650), usage.RateLimitTokens["gross"])
+				require.Equal(t, int64(3), usage.RateLimitRequests["net"])
+				require.Equal(t, int64(4), usage.RateLimitRequests["gross"])
+				require.Equal(t, 4, usage.RowCount)
+				require.Equal(t, variant.readsRead, queries.readCachedReads(t), "whether the scan selects the cached read column")
+			})
+		}
+	}
 }

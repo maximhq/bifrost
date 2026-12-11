@@ -1339,18 +1339,32 @@ def test_genai_interactions_input_types_match_the_decoder():
 
 
 def test_access_programs_contract():
-    """OpenAI's access_programs (Daybreak): cyber takes exactly the three documented
-    programs, members Bifrost does not model are allowed and forwarded so OpenAI can
-    reject them, and every Responses body that carries the field references the one
-    component, in the YAML sources and in both bundles."""
+    """OpenAI's access_programs (Daybreak): cyber documents the three known programs
+    without restricting the value, because Bifrost forwards unlisted strings and
+    non-string values for OpenAI to validate; members Bifrost does not model are
+    allowed and forwarded too, and every Responses body that carries the field
+    references the one component, in the YAML sources and in both bundles."""
+    import jsonschema
+
     programs = ["standard", "daybreak_blue", "daybreak_red"]
+    forwarded = [{"cyber": p} for p in programs] + [{"cyber": "daybreak_future"}, {"cyber": 1}, {"cyebr": "daybreak_red"}]
+
+    def cyber_problems(name, schema):
+        found = []
+        rejected = [v for v in forwarded if not jsonschema.Draft202012Validator(schema).is_valid(v)]
+        if rejected:
+            found.append(f"{name} AccessPrograms rejects values Bifrost forwards to OpenAI: {rejected}")
+        cyber_doc = ((schema.get("properties") or {}).get("cyber") or {}).get("description") or ""
+        missing = [p for p in programs if p not in cyber_doc]
+        if missing:
+            found.append(f"{name} AccessPrograms.cyber description does not name {missing}")
+        return found
     inference = load(HERE / "schemas" / "inference" / "responses.yaml")
     integration = load(HERE / "schemas" / "integrations" / "openai" / "responses.yaml")
     problems = []
 
     component = inference.get("AccessPrograms") or {}
-    if component.get("properties", {}).get("cyber", {}).get("enum") != programs:
-        problems.append(f"responses.yaml AccessPrograms.cyber enum is {component.get('properties', {}).get('cyber', {}).get('enum')}, want {programs}")
+    problems += cyber_problems("responses.yaml", component)
     if component.get("additionalProperties") is not True:
         problems.append("responses.yaml AccessPrograms must set additionalProperties: true (unknown members are forwarded to OpenAI)")
     if "forward" not in (component.get("description") or ""):
@@ -1369,13 +1383,56 @@ def test_access_programs_contract():
     for bundle_name in ("openapi.json", "openapi-oss.json"):
         schemas = json.loads((HERE / bundle_name).read_text(encoding="utf-8"))["components"]["schemas"]
         bundled = schemas.get("AccessPrograms") or {}
-        if bundled.get("properties", {}).get("cyber", {}).get("enum") != programs or bundled.get("additionalProperties") is not True:
+        problems += cyber_problems(bundle_name, bundled)
+        if bundled.get("properties") != component.get("properties") or bundled.get("additionalProperties") is not True:
             problems.append(f"{bundle_name} AccessPrograms drifted from responses.yaml: {bundled}")
         for owner in ("ResponsesRequest", "ResponsesResponse", "OpenAIResponsesRequest"):
             got = ((schemas.get(owner) or {}).get("properties") or {}).get("access_programs", {}).get("$ref")
             if got != "#/components/schemas/AccessPrograms":
                 problems.append(f"{bundle_name} {owner}.access_programs $ref is {got}")
     assert not problems, "access_programs contract drift:\n    " + "\n    ".join(problems)
+
+
+def test_users_service_account_contract():
+    """Creating a user requires an email unless is_service_account is true, which refuses one; the
+    list filters by user_type, role_id, team_id and business_unit_id; a user carries is_service_account."""
+    try:
+        import jsonschema
+    except ImportError as exc:
+        raise AssertionError("needs the jsonschema package: pip install jsonschema") from exc
+
+    schemas = load(HERE / "schemas" / "management" / "users.yaml")
+    validator = jsonschema.Draft202012Validator(schemas["CreateUserRequest"])
+    cases = [
+        ("human with email", {"name": "Alice", "email": "alice@example.com"}, True),
+        ("human without email", {"name": "Alice"}, False),
+        ("explicit human without email", {"name": "Alice", "is_service_account": False}, False),
+        ("explicit human with email", {"name": "Alice", "email": "alice@example.com", "is_service_account": False}, True),
+        ("service account without email", {"name": "Bot", "is_service_account": True}, True),
+        ("service account with email", {"name": "Bot", "is_service_account": True, "email": "bot@example.com"}, False),
+        ("service account with a role", {"name": "Bot", "is_service_account": True, "role_id": 2}, True),
+        ("no name", {"email": "alice@example.com"}, False),
+    ]
+    problems = [
+        f"{name}: OpenAPI says {'valid' if validator.is_valid(body) else 'invalid'}, server says {'valid' if want else 'invalid'}"
+        for name, body, want in cases
+        if validator.is_valid(body) != want
+    ]
+    if schemas["UserObject"]["properties"].get("is_service_account", {}).get("type") != "boolean":
+        problems.append("UserObject.is_service_account is not a boolean property")
+
+    params = {p["name"]: p for p in load(PATHS_DIR / "users.yaml")["users"]["get"]["parameters"]}
+    for name in ("user_type", "role_id", "team_id", "business_unit_id"):
+        if params.get(name, {}).get("in") != "query":
+            problems.append(f"listUsers has no {name} query parameter")
+    user_type = params.get("user_type", {}).get("schema", {})
+    if user_type.get("enum") != ["all", "human", "service_account"] or user_type.get("default") != "all":
+        problems.append(f"listUsers user_type is {user_type}")
+    # role_id also takes the words none and all, so it cannot be an integer.
+    role_id = params.get("role_id", {}).get("schema", {})
+    if role_id.get("type") != "string" or role_id.get("default") != "all":
+        problems.append(f"listUsers role_id is {role_id}")
+    assert not problems, "users service account contract drift:\n    " + "\n    ".join(problems)
 
 
 check("legacy aliases are mounted and their successors documented", test_legacy_aliases_mount_legacy_fragments)
@@ -1405,5 +1462,6 @@ check("pricing patch OpenAI 12h cache-creation rates are non-negative numbers in
 check("clamped list endpoints document limit maximum 100 and default 25", test_clamped_list_endpoints_document_the_page_bounds)
 check("genai interactions input types match the decoder", test_genai_interactions_input_types_match_the_decoder)
 check("access_programs schema: cyber programs, forwarded unknown members, one component on every Responses body", test_access_programs_contract)
+check("users: email required unless is_service_account, list filters by user type, role, team and business unit", test_users_service_account_contract)
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(0 if failed == 0 else 1)

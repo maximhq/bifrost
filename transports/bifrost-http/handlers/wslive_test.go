@@ -580,7 +580,7 @@ func TestLiveAttachRefusesBeforeUpgrade(t *testing.T) {
 	t.Parallel()
 
 	attach := func(enforceAuth bool, id string) *fasthttp.RequestCtx {
-		config := libtest.FileOnly(t, &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth}}, nil, nil)
+		config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth}}), nil, nil)
 		h := &WSLiveHandler{gateway: &liveGateway{config: config}, config: config}
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.SetRequestURI("/v1/live/sessions/" + id + "/attach")
