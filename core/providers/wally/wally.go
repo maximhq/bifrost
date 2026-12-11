@@ -138,6 +138,7 @@ func (provider *WallyProvider) ChatCompletionStream(ctx *schemas.BifrostContext,
 	)
 }
 
+// Responses serves the Responses API through chat completions, since Wally has no /responses endpoint.
 func (provider *WallyProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 	chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
 	if err != nil {
@@ -381,6 +382,7 @@ func (provider *WallyProvider) Passthrough(_ *schemas.BifrostContext, _ schemas.
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.PassthroughRequest, provider.GetProviderKey())
 }
 
+// PassthroughStream is not supported by the Wally provider.
 func (provider *WallyProvider) PassthroughStream(_ *schemas.BifrostContext, _ schemas.PostHookRunner, _ func(context.Context), _ schemas.Key, _ *schemas.BifrostPassthroughRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.PassthroughStreamRequest, provider.GetProviderKey())
 }
