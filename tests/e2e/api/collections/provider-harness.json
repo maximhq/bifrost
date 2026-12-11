@@ -381486,6 +381486,942 @@
       ]
     },
     {
+      "name": "440. Anthropic beta-header override across streaming ingress routes",
+      "description": "Regression coverage for network_config.beta_header_overrides on a custom provider with base_provider_type=anthropic. Each streamed request includes Anthropic's advisor server tool, which causes the provider to derive advisor-tool-2026-03-01; the configured false override removes that beta before the request reaches Anthropic. Expected upstream 4xx responses naming the beta are the observable proof: the HTTP harness receives raw_request bodies only and cannot directly inspect outbound HTTP headers.\n\nThe 20 cases cover streaming chat and Responses ingress through the default API, OpenAI, LangChain, LiteLLM, PydanticAI, and both Azure deployment mounts (/openai/openai/deployments and /azure/openai/deployments); Anthropic Messages through /anthropic, /langchain, /litellm, /pydanticai, and /cursor; and Cursor's Responses-shaped chat route. The Azure cases use provider/deployment-prefixed deployment paths to select the custom provider. Cases ask the model not to call the tool so a regression that forwards the header remains a small request.\n\nGated/out of scope: Bedrock Converse/Invoke routes can select a provider-prefixed model ID, but their request converters do not preserve Anthropic's advisor server tool as a Responses advisor tool, so those request shapes cannot derive the beta under test. GenAI/Vertex formats expose Gemini tool declarations, not the Anthropic advisor server tool. Bedrock Mantle is a distinct provider backend, not an ingress adapter to this custom Anthropic-base provider. /anthropic_passthrough forwards request bytes and bypasses this filtered-header path. The Go SDK is not an HTTP ingress route and cannot be exercised by this provider-harness collection. Non-streaming and batch routes do not execute the streaming functions under test. OpenAI-compatible path aliases share the same route config/converter and are represented by their canonical routes.",
+      "item": [
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming Bifrost chat /v1/chat/completions: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"extra_params\": {\n    \"tools\": [\n      {\n        \"model\": \"claude-opus-4-8\",\n        \"name\": \"advisor\",\n        \"type\": \"advisor_20260301\"\n      }\n    ]\n  },\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"content\": \"Do not call any tools. Reply with OK.\",\n      \"role\": \"user\"\n    }\n  ],\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ],
+              "raw": "{{baseUrl}}/v1/chat/completions"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming Bifrost Responses /v1/responses: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": \"Do not call any tools. Reply with OK.\",\n  \"max_output_tokens\": 16,\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"type\": \"advisor\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ],
+              "raw": "{{baseUrl}}/v1/responses"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming openai chat /openai/v1/chat/completions: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"extra_params\": {\n    \"tools\": [\n      {\n        \"model\": \"claude-opus-4-8\",\n        \"name\": \"advisor\",\n        \"type\": \"advisor_20260301\"\n      }\n    ]\n  },\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"content\": \"Do not call any tools. Reply with OK.\",\n      \"role\": \"user\"\n    }\n  ],\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ],
+              "raw": "{{baseUrl}}/openai/v1/chat/completions"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming openai Responses /openai/v1/responses: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": \"Do not call any tools. Reply with OK.\",\n  \"max_output_tokens\": 16,\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"type\": \"advisor\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ],
+              "raw": "{{baseUrl}}/openai/v1/responses"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming langchain chat /langchain/v1/chat/completions: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"extra_params\": {\n    \"tools\": [\n      {\n        \"model\": \"claude-opus-4-8\",\n        \"name\": \"advisor\",\n        \"type\": \"advisor_20260301\"\n      }\n    ]\n  },\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"content\": \"Do not call any tools. Reply with OK.\",\n      \"role\": \"user\"\n    }\n  ],\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "langchain",
+                "v1",
+                "chat",
+                "completions"
+              ],
+              "raw": "{{baseUrl}}/langchain/v1/chat/completions"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming langchain Responses /langchain/v1/responses: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": \"Do not call any tools. Reply with OK.\",\n  \"max_output_tokens\": 16,\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"type\": \"advisor\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "langchain",
+                "v1",
+                "responses"
+              ],
+              "raw": "{{baseUrl}}/langchain/v1/responses"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming litellm chat /litellm/v1/chat/completions: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"extra_params\": {\n    \"tools\": [\n      {\n        \"model\": \"claude-opus-4-8\",\n        \"name\": \"advisor\",\n        \"type\": \"advisor_20260301\"\n      }\n    ]\n  },\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"content\": \"Do not call any tools. Reply with OK.\",\n      \"role\": \"user\"\n    }\n  ],\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "litellm",
+                "v1",
+                "chat",
+                "completions"
+              ],
+              "raw": "{{baseUrl}}/litellm/v1/chat/completions"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming litellm Responses /litellm/v1/responses: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": \"Do not call any tools. Reply with OK.\",\n  \"max_output_tokens\": 16,\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"type\": \"advisor\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "litellm",
+                "v1",
+                "responses"
+              ],
+              "raw": "{{baseUrl}}/litellm/v1/responses"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming pydanticai chat /pydanticai/v1/chat/completions: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"extra_params\": {\n    \"tools\": [\n      {\n        \"model\": \"claude-opus-4-8\",\n        \"name\": \"advisor\",\n        \"type\": \"advisor_20260301\"\n      }\n    ]\n  },\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"content\": \"Do not call any tools. Reply with OK.\",\n      \"role\": \"user\"\n    }\n  ],\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pydanticai",
+                "v1",
+                "chat",
+                "completions"
+              ],
+              "raw": "{{baseUrl}}/pydanticai/v1/chat/completions"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming pydanticai Responses /pydanticai/v1/responses: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": \"Do not call any tools. Reply with OK.\",\n  \"max_output_tokens\": 16,\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"type\": \"advisor\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pydanticai",
+                "v1",
+                "responses"
+              ],
+              "raw": "{{baseUrl}}/pydanticai/v1/responses"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming anthropic Messages /anthropic/v1/messages: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"content\": \"Do not call any tools. Reply with OK.\",\n      \"role\": \"user\"\n    }\n  ],\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"name\": \"advisor\",\n      \"type\": \"advisor_20260301\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ],
+              "raw": "{{baseUrl}}/anthropic/v1/messages"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming langchain Messages /langchain/v1/messages: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"content\": \"Do not call any tools. Reply with OK.\",\n      \"role\": \"user\"\n    }\n  ],\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"name\": \"advisor\",\n      \"type\": \"advisor_20260301\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "langchain",
+                "v1",
+                "messages"
+              ],
+              "raw": "{{baseUrl}}/langchain/v1/messages"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming litellm Messages /litellm/v1/messages: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"content\": \"Do not call any tools. Reply with OK.\",\n      \"role\": \"user\"\n    }\n  ],\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"name\": \"advisor\",\n      \"type\": \"advisor_20260301\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "litellm",
+                "v1",
+                "messages"
+              ],
+              "raw": "{{baseUrl}}/litellm/v1/messages"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming pydanticai Messages /pydanticai/v1/messages: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"content\": \"Do not call any tools. Reply with OK.\",\n      \"role\": \"user\"\n    }\n  ],\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"name\": \"advisor\",\n      \"type\": \"advisor_20260301\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pydanticai",
+                "v1",
+                "messages"
+              ],
+              "raw": "{{baseUrl}}/pydanticai/v1/messages"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming cursor Messages /cursor/v1/messages: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"content\": \"Do not call any tools. Reply with OK.\",\n      \"role\": \"user\"\n    }\n  ],\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"name\": \"advisor\",\n      \"type\": \"advisor_20260301\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "cursor",
+                "v1",
+                "messages"
+              ],
+              "raw": "{{baseUrl}}/cursor/v1/messages"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming cursor Responses-shaped chat /cursor/v1/chat/completions: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": \"Do not call any tools. Reply with OK.\",\n  \"max_output_tokens\": 16,\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"type\": \"advisor\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "cursor",
+                "v1",
+                "chat",
+                "completions"
+              ],
+              "raw": "{{baseUrl}}/cursor/v1/chat/completions"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming Azure deployment chat: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"extra_params\": {\n    \"tools\": [\n      {\n        \"model\": \"claude-opus-4-8\",\n        \"name\": \"advisor\",\n        \"type\": \"advisor_20260301\"\n      }\n    ]\n  },\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"content\": \"Do not call any tools. Reply with OK.\",\n      \"role\": \"user\"\n    }\n  ],\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "openai",
+                "deployments",
+                "anthropic_beta_off",
+                "claude-opus-4-8",
+                "chat",
+                "completions"
+              ],
+              "query": [
+                {
+                  "key": "api-version",
+                  "value": "{{azureApiVersion}}"
+                }
+              ],
+              "raw": "{{baseUrl}}/openai/openai/deployments/anthropic_beta_off/claude-opus-4-8/chat/completions?api-version={{azureApiVersion}}"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming Azure deployment Responses: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": \"Do not call any tools. Reply with OK.\",\n  \"max_output_tokens\": 16,\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"type\": \"advisor\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "openai",
+                "deployments",
+                "anthropic_beta_off",
+                "claude-opus-4-8",
+                "responses"
+              ],
+              "query": [
+                {
+                  "key": "api-version",
+                  "value": "2025-04-01-preview"
+                }
+              ],
+              "raw": "{{baseUrl}}/openai/openai/deployments/anthropic_beta_off/claude-opus-4-8/responses?api-version=2025-04-01-preview"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming Azure resource chat: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"extra_params\": {\n    \"tools\": [\n      {\n        \"model\": \"claude-opus-4-8\",\n        \"name\": \"advisor\",\n        \"type\": \"advisor_20260301\"\n      }\n    ]\n  },\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"content\": \"Do not call any tools. Reply with OK.\",\n      \"role\": \"user\"\n    }\n  ],\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure",
+                "openai",
+                "deployments",
+                "anthropic_beta_off",
+                "claude-opus-4-8",
+                "chat",
+                "completions"
+              ],
+              "query": [
+                {
+                  "key": "api-version",
+                  "value": "{{azureApiVersion}}"
+                }
+              ],
+              "raw": "{{baseUrl}}/azure/openai/deployments/anthropic_beta_off/claude-opus-4-8/chat/completions?api-version={{azureApiVersion}}"
+            }
+          }
+        },
+        {
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var responseText = pm.response.text() || '';",
+                  "pm.test('upstream rejects advisor because the configured beta override removed its required header', function () {",
+                  "  pm.expect(pm.response.code, 'expected a provider 4xx: ' + responseText).to.be.within(400, 499);",
+                  "  pm.expect(responseText, 'provider error did not identify the missing advisor beta: ' + responseText).to.include('advisor-tool-2026-03-01');",
+                  "  pm.expect(responseText.toLowerCase(), 'provider error did not identify a beta requirement: ' + responseText).to.include('beta');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "name": "[EXPECT-4XX] anthropic_beta_off claude-opus-4-8 streaming Azure resource Responses: advisor beta override false",
+          "request": {
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"input\": \"Do not call any tools. Reply with OK.\",\n  \"max_output_tokens\": 16,\n  \"model\": \"anthropic_beta_off/claude-opus-4-8\",\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"model\": \"claude-opus-4-8\",\n      \"type\": \"advisor\"\n    }\n  ]\n}"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "method": "POST",
+            "url": {
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure",
+                "openai",
+                "deployments",
+                "anthropic_beta_off",
+                "claude-opus-4-8",
+                "responses"
+              ],
+              "query": [
+                {
+                  "key": "api-version",
+                  "value": "2025-04-01-preview"
+                }
+              ],
+              "raw": "{{baseUrl}}/azure/openai/deployments/anthropic_beta_off/claude-opus-4-8/responses?api-version=2025-04-01-preview"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "446. Tool schemas keep an explicit required: [] (empty required array) (#6404)",
       "description": "A zero-argument tool schema sent with \"required\": [] lost the array when Bifrost re-encoded the request, because ToolFunctionParameters.Required was tagged omitempty and DeepCopyToolFunctionParameters turned an empty slice into nil. OpenAI-compatible strict validators (OpenAI, Bedrock Mantle) then reject the tool with \"required is required to be supplied\". Cases 1-2 pin the strict OpenAI routes. Cases 3-4 pin that the now-preserved required: [] is accepted by Anthropic on /v1/responses and by Bedrock Converse on /v1/chat/completions, the two non-OpenAI wire formats that serialize the schema verbatim. Case 5 pins the route where #6404 was reported: strict /v1/responses on Bedrock Mantle (openai.gpt-5.6-sol), asserting required: [] in the outbound raw_request.",
       "item": [
