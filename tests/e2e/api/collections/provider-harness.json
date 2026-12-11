@@ -392358,6 +392358,210 @@
           ]
         }
       ]
+    },
+    {
+      "name": "416. Virtual key quota reports next reset times (PR #10050) (vk-quota-next-reset) [SERIAL]",
+      "description": "GET /api/governance/virtual-keys/quota returns each budget and rate limit with its reset_duration and last_reset, but not when the gateway next resets it, so a client has to re-derive the window rules (rolling or calendar-aligned) to show a countdown. PR #10050 adds next_reset to each budget and token_next_reset / request_next_reset to rate_limit and rate_limits[], computed from the same window rules the gateway resets by and omitted for a counter with no reset duration. The seed creates one key with a 1d budget of 10 and a rate limit of 1000 tokens per 1h with no request limit (the request counter has no reset duration); the quota row reads it with the key's own value in x-bf-vk and pins the existing rate-limit fields, token_next_reset within the 1h window on rate_limit and rate_limits[0], request_next_reset absent from both, and the budget next_reset within its 1d window; the cleanup row deletes the key. Management API only: no provider is called.",
+      "item": [
+        {
+          "name": "openai vk-quota-next-reset seed: create a virtual key with a 1d budget and a token-only 1h rate limit",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A fresh run id per seed: collection variables outlive a run in Postman. Only the key this run creates is deleted.",
+                  "pm.collectionVariables.set('vkQuotaNextRun', 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));",
+                  "// A value from an earlier run must not survive a seed whose response cannot be read: the rows below use only what this seed sets.",
+                  "pm.collectionVariables.unset('vkQuotaNextVkValue');",
+                  "// A key an earlier run failed to delete is retained by its id; delete it before this run replaces the id.",
+                  "// Its id is the only reference to it, so it is cleared only once the delete is confirmed.",
+                  "var staleVkId = pm.collectionVariables.get('vkQuotaNextVkId');",
+                  "if (staleVkId) {",
+                  "  var headers = {};",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/virtual-keys/' + staleVkId, method: 'DELETE', header: headers}, function (err, response) {",
+                  "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                  "    pm.test('vk-quota-next-reset seed: the key retained from an earlier run is deleted', function () {",
+                  "      pm.expect(err, 'stale key ' + staleVkId + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'stale key ' + staleVkId + ' not deleted: ' + response.text()).to.include(response.code);",
+                  "    });",
+                  "    if (deleted) { pm.collectionVariables.unset('vkQuotaNextVkId'); return; }",
+                  "    // Keep the id so the cleanup row and the next run retry the delete.",
+                  "    pm.execution.skipRequest();",
+                  "  });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The create response carries virtual_key.value, so failure messages report only non-secret fields.",
+                  "function vkQuotaNextSeedInfo() {",
+                  "  var body;",
+                  "  try { body = pm.response.json() || {}; } catch (e) { return 'HTTP ' + pm.response.code + ', non-JSON body of ' + pm.response.text().length + ' bytes'; }",
+                  "  var k = body.virtual_key || {};",
+                  "  return 'HTTP ' + pm.response.code + ' ' + JSON.stringify({ id: k.id, budgets: k.budgets, rate_limit: k.rate_limit, error: body.error });",
+                  "}",
+                  "pm.test('vk-quota-next-reset seed: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + vkQuotaNextSeedInfo()).to.equal(200);",
+                  "});",
+                  "var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "// The id goes first so the cleanup row deletes the key even when the other fields are missing.",
+                  "if (vk.id) { pm.collectionVariables.set('vkQuotaNextVkId', vk.id); } else { pm.collectionVariables.unset('vkQuotaNextVkId'); }",
+                  "if (vk.value) { pm.collectionVariables.set('vkQuotaNextVkValue', vk.value); } else { pm.collectionVariables.unset('vkQuotaNextVkValue'); }",
+                  "pm.test('vk-quota-next-reset seed: the key has a value, a 1d budget and a token-only rate limit', function () {",
+                  "  pm.expect(vk.value, 'virtual_key: ' + vkQuotaNextSeedInfo()).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(((vk.budgets || [])[0] || {}).reset_duration, 'virtual_key: ' + vkQuotaNextSeedInfo()).to.equal('1d');",
+                  "  pm.expect((vk.rate_limit || {}).token_reset_duration, 'virtual_key: ' + vkQuotaNextSeedInfo()).to.equal('1h');",
+                  "  pm.expect(vk.rate_limit || {}, 'virtual_key: ' + vkQuotaNextSeedInfo()).to.not.have.property('request_reset_duration');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-vk-quota-next-reset-{{vkQuotaNextRun}}\",\"budgets\":[{\"max_limit\":10,\"reset_duration\":\"1d\"}],\"rate_limit\":{\"token_max_limit\":1000,\"token_reset_duration\":\"1h\"}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-quota-next-reset: quota reports next reset times and omits the one for a counter with no reset duration",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-quota-next-reset: quota responds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var q = pm.response.json() || {};",
+                  "var rl = q.rate_limit || {};",
+                  "var rls = q.rate_limits || [];",
+                  "var b = (q.budgets || [])[0] || {};",
+                  "// The window the next reset must fall in: after the request was sent, and no later than one reset period from now.",
+                  "var now = Date.now();",
+                  "var sentAt = now - pm.response.responseTime - 5000;",
+                  "var slack = 60000;",
+                  "var iso = /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$/;",
+                  "function within(value, periodMs) {",
+                  "  var t = Date.parse(value);",
+                  "  return typeof value === 'string' && iso.test(value) && t > sentAt && t <= now + periodMs + slack;",
+                  "}",
+                  "pm.test('vk-quota-next-reset: the existing rate-limit fields are unchanged', function () {",
+                  "  pm.expect(rl.token_max_limit, 'rate_limit: ' + JSON.stringify(rl)).to.equal(1000);",
+                  "  pm.expect(rl.token_reset_duration, 'rate_limit: ' + JSON.stringify(rl)).to.equal('1h');",
+                  "  pm.expect(rl.token_current_usage, 'rate_limit: ' + JSON.stringify(rl)).to.equal(0);",
+                  "  pm.expect(rl.request_current_usage, 'rate_limit: ' + JSON.stringify(rl)).to.equal(0);",
+                  "  pm.expect(rls.length, 'rate_limits: ' + JSON.stringify(rls)).to.equal(1);",
+                  "  pm.expect(rls[0].token_max_limit, 'rate_limits: ' + JSON.stringify(rls)).to.equal(1000);",
+                  "});",
+                  "pm.test('vk-quota-next-reset: token_next_reset is set within the 1h token window', function () {",
+                  "  pm.expect(within(rl.token_next_reset, 3600000), 'rate_limit: ' + JSON.stringify(rl)).to.equal(true);",
+                  "  pm.expect(within((rls[0] || {}).token_next_reset, 3600000), 'rate_limits: ' + JSON.stringify(rls)).to.equal(true);",
+                  "});",
+                  "pm.test('vk-quota-next-reset: request_next_reset is omitted for the request counter with no reset duration', function () {",
+                  "  pm.expect(rl, 'rate_limit: ' + JSON.stringify(rl)).to.not.have.property('request_next_reset');",
+                  "  pm.expect(rls[0] || {}, 'rate_limits: ' + JSON.stringify(rls)).to.not.have.property('request_next_reset');",
+                  "});",
+                  "pm.test('vk-quota-next-reset: the budget next_reset is set within its 1d window', function () {",
+                  "  pm.expect(b.max_limit, 'budgets: ' + JSON.stringify(q.budgets)).to.equal(10);",
+                  "  pm.expect(within(b.next_reset, 86400000), 'budgets: ' + JSON.stringify(q.budgets)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkQuotaNextVkValue}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/quota",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "quota"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-quota-next-reset cleanup: delete the seeded virtual key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-quota-next-reset cleanup: delete succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// Keep the id when the key is still there, so the next seed retries the delete.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) {",
+                  "  pm.collectionVariables.unset('vkQuotaNextVkId');",
+                  "  pm.collectionVariables.unset('vkQuotaNextVkValue');",
+                  "}",
+                  "pm.collectionVariables.unset('vkQuotaNextRun');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/{{vkQuotaNextVkId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{vkQuotaNextVkId}}"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }
