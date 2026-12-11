@@ -14,6 +14,7 @@
 - **MCP Extra Headers Under a Global Allowlist** - Headers that an MCP client lists in `allowed_extra_headers` are now forwarded when a global header allowlist matches them. One client allowing `*` no longer hides other clients' named headers.
 - **Required Headers Preserved on Config Save** - `PUT /api/config` without `required_headers` no longer clears the list and turns off the inference header check. An explicit `null` or `[]` still clears it.
 - **Logging Write Queue Memory** - Large requests could exhaust memory with a Postgres logs store. Rows are now serialized when queued, the queue is capped by `max_batch_bytes`, and inserts are split by size.
+- **Repeated Passthrough Request Headers** - Passthrough requests forward every value of a header the client repeats instead of only the first (thanks [@Zzzisey](https://github.com/Zzzisey)!)
 
 ## 🗄️ Database Migrations
 
