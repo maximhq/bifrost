@@ -462,3 +462,15 @@ func TestSafeguardLargeResponseThreshold(t *testing.T) {
 		}
 	}
 }
+
+func TestDecisionStateTextKeepsOrderAndCompactsStructuredInput(t *testing.T) {
+	var input schemas.DecisionInput
+	if err := input.UnmarshalJSON([]byte(`{ "z": 9007199254740993, "a": "two  spaces" }`)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := decisionStateText(input)
+	want := `{"z":9007199254740993,"a":"two  spaces"}`
+	if err != nil || got != want {
+		t.Fatalf("decision prompt = %q, err = %v, want %q", got, err, want)
+	}
+}

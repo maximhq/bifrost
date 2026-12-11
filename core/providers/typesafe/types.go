@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -26,8 +27,7 @@ type TypesafeQuestion struct {
 	Instructions interface{} `json:"instructions,omitempty"` // string, object, array, or absent
 	Criteria     interface{} `json:"criteria,omitempty"`     // map for noul/choice, ordered array for score; null descriptions allowed
 
-	// Zero position means the question came from an unordered Go map.
-	position    int
+	position    int // zero for questions from unordered Go maps
 	choiceOrder []string
 }
 
@@ -48,7 +48,14 @@ func (q *TypesafeQuestion) UnmarshalJSON(data []byte) error {
 		q.Type = decoded.Kind
 	}
 	if q.Type == TypesafeQuestionTypeChoice {
-		raw := gjson.GetBytes(data, "criteria")
+		// The decoder uses the last matching field, even when it is null.
+		var raw gjson.Result
+		gjson.ParseBytes(data).ForEach(func(key, value gjson.Result) bool {
+			if strings.EqualFold(key.String(), "criteria") {
+				raw = value
+			}
+			return true
+		})
 		if raw.IsObject() {
 			raw.ForEach(func(key, _ gjson.Result) bool {
 				q.choiceOrder = append(q.choiceOrder, key.String())
@@ -63,7 +70,10 @@ func (q *TypesafeQuestion) UnmarshalJSON(data []byte) error {
 // usable as an ordinary Go map.
 func (q TypesafeQuestion) MarshalJSON() ([]byte, error) {
 	type alias TypesafeQuestion
-	if criteria, ok := q.Criteria.(map[string]any); ok && len(q.choiceOrder) > 0 {
+	if len(q.choiceOrder) == 0 {
+		return schemas.MarshalSorted(alias(q))
+	}
+	if criteria, ok := q.Criteria.(map[string]any); ok {
 		q.Criteria = q.orderedChoices(criteria)
 	}
 	return schemas.MarshalSorted(alias(q))
@@ -165,20 +175,23 @@ var typesafeDecisionRequestKnownFields = map[string]bool{
 // present, and captures unknown top-level properties verbatim (compacted) so
 // they can be forwarded losslessly.
 func (r *TypesafeDecisionRequest) UnmarshalJSON(data []byte) error {
-	type Alias TypesafeDecisionRequest
-	if err := sonic.Unmarshal(data, (*Alias)(r)); err != nil {
+	type alias TypesafeDecisionRequest
+	decoded := struct {
+		*alias
+		State sonic.NoCopyRawMessage `json:"state"`
+	}{alias: (*alias)(r)}
+	if err := sonic.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
+	state, err := DecodeDecisionState(decoded.State)
+	if err != nil {
+		return err
+	}
+	r.State = state
+	r.stateSet = len(decoded.State) != 0
 	r.ExtraParams = nil
-	r.stateSet = false
 	gjson.ParseBytes(data).ForEach(func(key, value gjson.Result) bool {
 		name := key.String()
-		if name == "state" {
-			r.stateSet = true
-			if value.IsObject() || value.IsArray() {
-				r.State = json.RawMessage(value.Raw)
-			}
-		}
 		if typesafeDecisionRequestKnownFields[name] {
 			return true
 		}
@@ -194,6 +207,28 @@ func (r *TypesafeDecisionRequest) UnmarshalJSON(data []byte) error {
 		return true
 	})
 	return nil
+}
+
+// DecodeDecisionState keeps arrays and objects as compact JSON so callers keep
+// their field order and numeric precision without allocating an intermediate
+// map or array. Strings and other scalars retain their decoded Go representation.
+func DecodeDecisionState(raw []byte) (any, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if raw[0] == '{' || raw[0] == '[' {
+		var compact bytes.Buffer
+		compact.Grow(len(raw))
+		if err := json.Compact(&compact, raw); err != nil {
+			return nil, err
+		}
+		return json.RawMessage(compact.Bytes()), nil
+	}
+	var state any
+	if err := sonic.Unmarshal(raw, &state); err != nil {
+		return nil, err
+	}
+	return state, nil
 }
 
 // GetExtraParams implements providerUtils.RequestBodyWithExtraParams: the

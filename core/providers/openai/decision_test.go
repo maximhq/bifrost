@@ -591,3 +591,17 @@ func TestOpenAIDecisionUsageKeepsTokenDetails(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"input_tokens":3,"output_tokens":0,"total_tokens":3}`, string(plain), "absent details are left out")
 }
+
+func TestOpenAIDecisionPromptCompactsStructuredInput(t *testing.T) {
+	var input schemas.DecisionInput
+	require.NoError(t, input.UnmarshalJSON([]byte(`{ "z": 9007199254740993, "a": "two  spaces" }`)))
+	request, err := ToOpenAIDecisionRequest(&schemas.BifrostDecisionRequest{
+		Input: input,
+		Questions: []schemas.DecisionQuestion{{
+			Type: schemas.DecisionTypePredicate, Instructions: schemas.NewDecisionText("Check the state."),
+		}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, request.Input.Text)
+	require.Equal(t, `{"z":9007199254740993,"a":"two  spaces"}`, *request.Input.Text)
+}

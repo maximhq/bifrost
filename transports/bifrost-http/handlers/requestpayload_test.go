@@ -67,7 +67,8 @@ func TestDecisionRoutesPreserveSystemOneOrder(t *testing.T) {
 	handler.RegisterRoutes(routes)
 	integrations.NewTypesafeRouter(client, cfg, nil, logger).RegisterRoutes(routes)
 
-	const state = `{"zulu":{"z_nested":9007199254740993,"a_nested":2},"alpha":"turn 3"}`
+	const state = `{ "zulu": { "z_nested": 9007199254740993, "a_nested": 2 }, "alpha": "turn  3" }`
+	const compactState = `{"zulu":{"z_nested":9007199254740993,"a_nested":2},"alpha":"turn  3"}`
 	const nativeQuestions = `{"z_step":{"type":"choice","criteria":{"proceed":"first","change_same_topic":"same","change_new_topic":null}},"a_confirm":{"type":"noul"}}`
 	const unifiedQuestions = `[{"type":"choice","name":"z_step","choices":[{"value":"proceed","description":"first"},{"value":"change_same_topic","description":"same"},{"value":"change_new_topic"}]},{"type":"predicate","name":"a_confirm"}]`
 	for _, tc := range []struct{ name, path, body string }{
@@ -87,14 +88,14 @@ func TestDecisionRoutesPreserveSystemOneOrder(t *testing.T) {
 
 			select {
 			case body := <-captured:
-				assert.Equal(t, state, gjson.GetBytes(body, "state").Raw)
+				assert.Equal(t, compactState, gjson.GetBytes(body, "state").Raw)
 				assert.Equal(t, nativeQuestions, gjson.GetBytes(body, "questions").Raw)
 			default:
 				t.Fatal("upstream did not receive the request")
 			}
 			if tc.name != "native" {
 				wire := gjson.GetBytes(ctx.Response.Body(), "extra_fields.raw_request")
-				assert.Equal(t, state, wire.Get("state").Raw)
+				assert.Equal(t, compactState, wire.Get("state").Raw)
 				assert.Equal(t, nativeQuestions, wire.Get("questions").Raw)
 			}
 		})
@@ -1186,5 +1187,21 @@ func TestPrepareResponsesRequestTypesAccessPrograms(t *testing.T) {
 	}
 	if !strings.Contains(string(body), `"access_programs":{"cyber":"daybreak_blue"}`) {
 		t.Errorf("access_programs did not reach the OpenAI body without the passthrough header: %s", body)
+	}
+}
+
+func TestDecisionMapFormStateRetainsOrderedCompactJSON(t *testing.T) {
+	const state = `{ "z": 9007199254740993, "a": [ 1, 2 ] }`
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetBodyString(`{"model":"openai/test","state":` + state +
+		`,"questions":{"q":{"kind":"noul","instructions":"Check state."}}}`)
+	req, err := prepareDecisionMapFormRequest(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := providerUtils.MarshalSorted(req.Input.Structured)
+	want := `{"z":9007199254740993,"a":[1,2]}`
+	if err != nil || string(wire) != want {
+		t.Fatalf("state = %s, err = %v, want %s", wire, err, want)
 	}
 }

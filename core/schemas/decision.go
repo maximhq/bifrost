@@ -192,11 +192,12 @@ func (in *DecisionInput) UnmarshalJSON(data []byte) error {
 	case '{':
 		// A structured decision input carries prompt order and JSON number
 		// precision through to the provider.
-		var structured json.RawMessage
-		if err := json.Unmarshal(trimmed, &structured); err != nil {
+		var structured bytes.Buffer
+		structured.Grow(len(trimmed))
+		if err := json.Compact(&structured, trimmed); err != nil {
 			return err
 		}
-		in.Structured = structured
+		in.Structured = json.RawMessage(structured.Bytes())
 		return nil
 	}
 	return fmt.Errorf("decision input must be a string, an array of messages, or an object")

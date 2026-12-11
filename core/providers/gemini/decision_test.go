@@ -566,3 +566,12 @@ func BenchmarkToGeminiDecisionRequest(b *testing.B) {
 		}
 	}
 }
+
+func TestGeminiDecisionPromptCompactsStructuredInput(t *testing.T) {
+	var input schemas.DecisionInput
+	require.NoError(t, input.UnmarshalJSON([]byte(`{ "z": 9007199254740993, "a": "two  spaces" }`)))
+	request, err := toGeminiDecisionInput(input)
+	require.NoError(t, err)
+	require.NotNil(t, request.Text)
+	require.Equal(t, `{"z":9007199254740993,"a":"two  spaces"}`, *request.Text)
+}

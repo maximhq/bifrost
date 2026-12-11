@@ -17,8 +17,9 @@ const openAIDecisionsPath = "/v1/decisions"
 
 // ToOpenAIDecisionRequest converts a normalized decision request into the
 // body of OpenAI's POST /v1/decisions. OpenAI takes text where the normalized
-// shape also carries Typesafe's structured values, so a structured input,
-// instruction, or description is sent as sorted JSON text, and a predicate's
+// shape also carries Typesafe's structured values, so a structured input is
+// sent as JSON text, preserving caller key order for raw objects. Structured
+// instructions and descriptions are sent as sorted JSON text, and a predicate's
 // criteria are folded into its instructions, as emulation renders them for a
 // chat model (as a final text part of instructions written as parts). Input
 // items (messages with their parts, tool calls, and tool outputs), instruction

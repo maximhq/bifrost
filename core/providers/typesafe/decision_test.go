@@ -2023,7 +2023,7 @@ func TestTypesafeAssetsRoundTrip(t *testing.T) {
 		t.Fatalf("input messages = %d, want 1", len(shared.Input.Messages))
 	}
 	parts := shared.Input.Messages[0].Content.Parts
-	if len(parts) != 4 || parts[0].Type != schemas.DecisionInputPartTypeText || !reflect.DeepEqual(parts[0].Text.Value(), json.RawMessage(`{"camera": "r-cam"}`)) {
+	if len(parts) != 4 || parts[0].Type != schemas.DecisionInputPartTypeText || !reflect.DeepEqual(parts[0].Text.Value(), json.RawMessage(`{"camera":"r-cam"}`)) {
 		t.Fatalf("state part = %+v", parts)
 	}
 	for i, want := range []string{"r-cam", "r-palm", "r-thumb"} {
@@ -2389,5 +2389,126 @@ func TestTypesafeMultipartBodyPartNames(t *testing.T) {
 		if err != nil || file.FormName() != name {
 			t.Errorf("part name = %q (%v), want %q", file.FormName(), err, name)
 		}
+	}
+}
+
+func TestDecisionStateDecodeRetainsOrderedCompactJSON(t *testing.T) {
+	const questions = `"questions":{"q":{"type":"noul","instructions":"Check state."}}`
+	for _, tc := range []struct {
+		name  string
+		state string
+		want  string
+	}{
+		{"object", `{ "z": 9007199254740993, "a": { "b": "a  b", "a": 2 } }`, `{"z":9007199254740993,"a":{"b":"a  b","a":2}}`},
+		{"array", `[ { "z": 1, "a": 2 }, 3 ]`, `[{"z":1,"a":2},3]`},
+		{"string", `"a  b"`, `"a  b"`},
+		{"null", "null", "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := []byte(`{"model":"typesafe/test","state":` + tc.state + "," + questions + "}")
+			var native TypesafeDecisionRequest
+			if err := sonic.Unmarshal(input, &native); err != nil {
+				t.Fatal(err)
+			}
+			// Retained state must remain valid after the caller releases the buffer.
+			clear(input)
+			req, err := native.ToBifrostDecisionRequest(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire, err := providerUtils.MarshalSorted(typesafeState(req.Input))
+			if err != nil || string(wire) != tc.want {
+				t.Fatalf("state = %s, err = %v, want %s", wire, err, tc.want)
+			}
+		})
+	}
+}
+
+func BenchmarkTypeSafeDecisionFullRequest(b *testing.B) {
+	largeState := "[" + strings.TrimSuffix(strings.Repeat(`{ "z": "customer event payload", "a": [ 1, 2, 3 ], "details": "The order and number precision travel with the request." },`, 9000), ",") + "]"
+	for _, tc := range []struct {
+		name      string
+		state     string
+		questions int
+		choices   int
+	}{
+		{"large-state", largeState, 1, 0},
+		{"20-choice-questions", `{ "z": 1, "a": 2 }`, 20, 10},
+		{"20-predicates", `{ "z": 1, "a": 2 }`, 20, 0},
+	} {
+		var body strings.Builder
+		fmt.Fprintf(&body, `{"model":"typesafe/test","state":%s,"questions":{`, tc.state)
+		for question := tc.questions; question > 0; question-- {
+			if question != tc.questions {
+				body.WriteByte(',')
+			}
+			if tc.choices == 0 {
+				fmt.Fprintf(&body, `"q%02d":{"type":"noul","instructions":"Check the state."}`, question)
+				continue
+			}
+			fmt.Fprintf(&body, `"q%02d":{"type":"choice","instructions":"Choose an answer.","criteria":{`, question)
+			for choice := tc.choices; choice > 0; choice-- {
+				if choice != tc.choices {
+					body.WriteByte(',')
+				}
+				fmt.Fprintf(&body, `"option%02d":"Description of this option"`, choice)
+			}
+			body.WriteString("}}")
+		}
+		body.WriteString("}}")
+		payload := []byte(body.String())
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := context.Background()
+			b.ReportAllocs()
+			b.SetBytes(int64(len(payload)))
+			for b.Loop() {
+				var native TypesafeDecisionRequest
+				if err := sonic.Unmarshal(payload, &native); err != nil {
+					b.Fatal(err)
+				}
+				request, err := native.ToBifrostDecisionRequest(nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, failure := providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*TypesafeDecisionRequest, error) {
+					return ToTypesafeDecisionRequest(request)
+				}); failure != nil {
+					b.Fatal(failure)
+				}
+			}
+		})
+	}
+}
+
+func TestTypeSafeDecisionUsesFinalStateAndCriteria(t *testing.T) {
+	const question = `"q":{"type":"choice","criteria":{"z":"old","a":"old"},"criteria":{"a":"first","z":"second"}}`
+	for _, tc := range []struct{ value, expected string }{
+		{`"final text"`, `"final text"`},
+		{`null`, `null`},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			var native TypesafeDecisionRequest
+			body := `{"state":{"z":1},"state":` + tc.value + `,"questions":{` + question + `}}`
+			if err := sonic.Unmarshal([]byte(body), &native); err != nil {
+				t.Fatal(err)
+			}
+			request, err := native.ToBifrostDecisionRequest(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire, failure := providerUtils.CheckContextAndGetRequestBody(context.Background(), request, func() (*TypesafeDecisionRequest, error) {
+				return ToTypesafeDecisionRequest(request)
+			})
+			if failure != nil {
+				t.Fatal(failure)
+			}
+			want := `"state":` + tc.expected
+			if !bytes.Contains(wire, []byte(want)) {
+				t.Fatalf("request = %s, want %s", wire, want)
+			}
+			if !bytes.Contains(wire, []byte(`"criteria":{"a":"first","z":"second"}`)) {
+				t.Fatalf("request = %s, want final criteria in caller order", wire)
+			}
+		})
 	}
 }
