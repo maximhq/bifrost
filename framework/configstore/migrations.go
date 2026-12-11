@@ -634,6 +634,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_agent_push_config_secret_storage_column"}, run: migrationAddAgentPushConfigSecretStorageColumn},
 	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
+	{IDs: []string{"add_target_tables_primary_key"}, run: migrationAddTargetTablesPrimaryKey},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18677,6 +18678,163 @@ func migrationAddMCPClientDescriptionColumn(ctx context.Context, db *gorm.DB, lo
 	}})
 	if err := m.Migrate(); err != nil {
 		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// surrogatePrimaryKeyTables are the tables created without a primary key, keyed
+// only by a unique index over nullable columns.
+var surrogatePrimaryKeyTables = []string{"routing_targets", "model_router_targets"}
+
+// migrationAddTargetTablesPrimaryKey gives routing_targets and
+// model_router_targets a surrogate id primary key. Without one PostgreSQL has
+// no replica identity for them, so once a publication publishes deletes (a
+// FOR ALL TABLES publication feeding CDC, for example) every DELETE fails with
+// SQLSTATE 55000, and routing rule and model router target writes with it.
+// Existing rows are kept. A table that already has a primary key, as on a
+// fresh database, is left alone.
+func migrationAddTargetTablesPrimaryKey(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_target_tables_primary_key"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, targetTablesPrimaryKeyMigration(ctx, logger, migrationName))
+}
+
+func targetTablesPrimaryKeyMigration(ctx context.Context, logger schemas.Logger, migrationName string) *migrator.Migration {
+	return &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, table := range surrogatePrimaryKeyTables {
+				if err := addSurrogatePrimaryKey(tx, logger, table); err != nil {
+					return fmt.Errorf("add primary key to %s: %w", table, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(*gorm.DB) error {
+			// The id column carries no config, and code from before it reads
+			// and writes the tables unchanged, since inserts that leave id out
+			// take its generated default. Dropping it would only bring back
+			// the SQLSTATE 55000 failures.
+			return fmt.Errorf("%s is non-rollbackable: removing the primary keys would make target writes fail again under publications that publish deletes", migrationName)
+		},
+	}
+}
+
+// addSurrogatePrimaryKey adds an auto-incrementing id primary key to table when
+// the table exists and has no primary key yet. Target inserts read the
+// generated id back, so a table an operator already keyed on another column
+// keeps that key and, on PostgreSQL, gains a generated id column beside it.
+// SQLite cannot add a generated column next to an existing primary key, so
+// there the migration stops with the steps to take.
+func addSurrogatePrimaryKey(tx *gorm.DB, logger schemas.Logger, table string) error {
+	if !tx.Migrator().HasTable(table) {
+		return nil
+	}
+	pkColumns, err := primaryKeyColumns(tx, table)
+	if err != nil {
+		return err
+	}
+	if len(pkColumns) == 1 && pkColumns[0] == "id" {
+		return nil
+	}
+	dialect := tx.Dialector.Name()
+	if len(pkColumns) > 0 {
+		hasID, err := hasColumn(tx, table, "id")
+		if err != nil {
+			return err
+		}
+		if hasID {
+			return nil
+		}
+		if dialect != "postgres" {
+			return fmt.Errorf("%s has a primary key on (%s) that Bifrost did not create; drop it, or add an auto-incrementing id column, and restart", table, strings.Join(pkColumns, ", "))
+		}
+		logger.Info("[configstore] %s is keyed on (%s); adding a generated id column beside that key", table, strings.Join(pkColumns, ", "))
+		return tx.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN id BIGSERIAL UNIQUE", tx.Statement.Quote(table))).Error
+	}
+	logger.Info("[configstore] adding id primary key to %s", table)
+	switch dialect {
+	case "postgres":
+		return tx.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN id BIGSERIAL PRIMARY KEY", tx.Statement.Quote(table))).Error
+	case "sqlite":
+		return sqliteAddSurrogatePrimaryKey(tx, table)
+	default:
+		return fmt.Errorf("unsupported dialect %q", dialect)
+	}
+}
+
+// primaryKeyColumns returns the columns of table's primary key, in the current
+// schema and in key order, or none when the table has no primary key.
+func primaryKeyColumns(tx *gorm.DB, table string) ([]string, error) {
+	var columns []string
+	switch tx.Dialector.Name() {
+	case "postgres":
+		if err := tx.Raw(`SELECT kcu.column_name FROM information_schema.table_constraints tc
+			JOIN information_schema.key_column_usage kcu
+				ON kcu.constraint_schema = tc.constraint_schema AND kcu.constraint_name = tc.constraint_name
+			WHERE tc.table_schema = CURRENT_SCHEMA() AND tc.table_name = ? AND tc.constraint_type = 'PRIMARY KEY'
+			ORDER BY kcu.ordinal_position`, table).Scan(&columns).Error; err != nil {
+			return nil, err
+		}
+	case "sqlite":
+		if err := tx.Raw(fmt.Sprintf("SELECT name FROM pragma_table_info(%s) WHERE pk > 0 ORDER BY pk", quoteSQLiteIdentifier(table))).Scan(&columns).Error; err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("unsupported dialect %q", tx.Dialector.Name())
+	}
+	return columns, nil
+}
+
+// sqliteAddSurrogatePrimaryKey rebuilds a SQLite table with a leading
+// `id INTEGER PRIMARY KEY AUTOINCREMENT` column, since SQLite cannot add a
+// primary key with ALTER TABLE. The rebuild reuses the table's own DDL, so its
+// columns, defaults and foreign keys are unchanged, copies every row in rowid
+// order, and recreates the table's indexes from their own DDL. GORM's
+// recreateTable is not used because it drops the indexes. No table references
+// the rebuilt ones, so dropping the original is safe with foreign keys on.
+func sqliteAddSurrogatePrimaryKey(tx *gorm.DB, table string) error {
+	var createSQL string
+	if err := tx.Raw("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&createSQL).Error; err != nil {
+		return fmt.Errorf("read table DDL: %w", err)
+	}
+	open := strings.Index(createSQL, "(")
+	if open < 0 {
+		return fmt.Errorf("unexpected table DDL %q", createSQL)
+	}
+	columns, err := sqliteTableColumns(tx, table)
+	if err != nil {
+		return fmt.Errorf("read columns: %w", err)
+	}
+	var indexSQL []string
+	if err := tx.Raw("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL ORDER BY name", table).Scan(&indexSQL).Error; err != nil {
+		return fmt.Errorf("read index DDL: %w", err)
+	}
+
+	quotedTable := quoteSQLiteIdentifier(table)
+	rebuilt := quoteSQLiteIdentifier(table + "__pk_rebuild")
+	quotedColumns := make([]string, len(columns))
+	for i, column := range columns {
+		quotedColumns[i] = quoteSQLiteIdentifier(column)
+	}
+	columnList := strings.Join(quotedColumns, ", ")
+
+	statements := []string{
+		"CREATE TABLE " + rebuilt + " (`id` integer PRIMARY KEY AUTOINCREMENT, " + createSQL[open+1:],
+		fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s ORDER BY rowid", rebuilt, columnList, columnList, quotedTable),
+		"DROP TABLE " + quotedTable,
+		fmt.Sprintf("ALTER TABLE %s RENAME TO %s", rebuilt, quotedTable),
+	}
+	statements = append(statements, indexSQL...)
+	for _, statement := range statements {
+		if err := tx.Exec(statement).Error; err != nil {
+			return fmt.Errorf("rebuild table: %w", err)
+		}
 	}
 	return nil
 }

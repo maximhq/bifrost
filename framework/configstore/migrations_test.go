@@ -6960,3 +6960,290 @@ func TestMigrationAddAgentPushConfigSecretStorageColumnBoundsLockWait(t *testing
 	require.Error(t, err)
 	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
 }
+
+// legacyRoutingTargetNoPK is routing_targets as created before it had a
+// primary key.
+type legacyRoutingTargetNoPK struct {
+	RuleID        string  `gorm:"type:varchar(255);not null;index;uniqueIndex:idx_routing_target_config"`
+	Provider      *string `gorm:"type:varchar(255);uniqueIndex:idx_routing_target_config"`
+	Model         *string `gorm:"type:varchar(255);uniqueIndex:idx_routing_target_config"`
+	KeyID         *string `gorm:"type:varchar(255);uniqueIndex:idx_routing_target_config"`
+	Weight        float64 `gorm:"not null;default:1"`
+	TTFTTimeoutMs *int    `gorm:"column:ttft_timeout_ms"`
+}
+
+func (legacyRoutingTargetNoPK) TableName() string { return "routing_targets" }
+
+// legacyModelRouterTargetNoPK is model_router_targets as created before it had
+// a primary key.
+type legacyModelRouterTargetNoPK struct {
+	RouterID  string  `gorm:"type:varchar(64);not null;index;uniqueIndex:idx_model_router_target_config"`
+	Tier      string  `gorm:"type:varchar(20);not null;uniqueIndex:idx_model_router_target_config"`
+	Provider  *string `gorm:"type:varchar(255);uniqueIndex:idx_model_router_target_config"`
+	Model     *string `gorm:"type:varchar(255);uniqueIndex:idx_model_router_target_config"`
+	KeyID     *string `gorm:"type:varchar(255);uniqueIndex:idx_model_router_target_config"`
+	Weight    float64 `gorm:"not null;default:1"`
+	Fallbacks *string `gorm:"type:text"`
+}
+
+func (legacyModelRouterTargetNoPK) TableName() string { return "model_router_targets" }
+
+// targetTablesIndexes are the indexes each target table carries before and
+// after it gains its primary key.
+var targetTablesIndexes = map[string][]string{
+	"routing_targets":      {"idx_routing_target_config", "idx_routing_targets_rule_id"},
+	"model_router_targets": {"idx_model_router_target_config", "idx_model_router_targets_router_id"},
+}
+
+// targetTablesMigrationDBs returns SQLite, and Postgres when available, each
+// holding routing_targets and model_router_targets in their keyless shape,
+// with the routing_targets foreign key and every index in place.
+func targetTablesMigrationDBs(t *testing.T) []namedDB {
+	t.Helper()
+	sqliteDB, err := gorm.Open(sqlite.Open("file:"+t.TempDir()+"/config.db?_foreign_keys=1"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	closeDBOnCleanup(t, sqliteDB)
+	dbs := []namedDB{{"sqlite", sqliteDB}}
+
+	const schema = "configstore_target_pk_test"
+	if pgDB, err := gorm.Open(postgres.Open(strings.Replace(postgresDSN, pgTestSchema, schema, 1)), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}); err == nil {
+		if sqlDB, err := pgDB.DB(); err == nil && sqlDB.Ping() == nil {
+			t.Cleanup(func() {
+				pgDB.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE")
+				_ = sqlDB.Close()
+			})
+			require.NoError(t, pgDB.Exec("DROP SCHEMA IF EXISTS "+schema+" CASCADE").Error)
+			require.NoError(t, pgDB.Exec("CREATE SCHEMA "+schema).Error)
+			dbs = append(dbs, namedDB{"postgres", pgDB})
+		}
+	}
+
+	for _, d := range dbs {
+		mg := d.db.Migrator()
+		require.NoError(t, mg.CreateTable(&tables.TableRoutingRule{}))
+		require.NoError(t, mg.CreateTable(&legacyRoutingTargetNoPK{}))
+		require.NoError(t, mg.CreateConstraint(&tables.TableRoutingRule{}, "Targets"))
+		require.NoError(t, mg.CreateTable(&legacyModelRouterTargetNoPK{}))
+		// SQLite's CreateConstraint rebuilds routing_targets and loses its indexes.
+		for model, names := range map[any][]string{
+			&legacyRoutingTargetNoPK{}:     targetTablesIndexes["routing_targets"],
+			&legacyModelRouterTargetNoPK{}: targetTablesIndexes["model_router_targets"],
+		} {
+			for _, name := range names {
+				if !mg.HasIndex(model, name) {
+					require.NoError(t, mg.CreateIndex(model, name))
+				}
+			}
+		}
+	}
+	return dbs
+}
+
+// closeDBOnCleanup closes db's pool when the test ends.
+func closeDBOnCleanup(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+}
+
+func newMigrationTestStore(db *gorm.DB) *RDBConfigStore {
+	store := &RDBConfigStore{logger: testMigrationLogger}
+	store.db.Store(db)
+	store.migrateOnFreshFn = func(ctx context.Context, fn func(context.Context, *gorm.DB) error) error {
+		return fn(ctx, store.DB())
+	}
+	store.refreshPoolFn = func(ctx context.Context) error { return nil }
+	return store
+}
+
+// TestMigrationAddTargetTablesPrimaryKey pins that routing_targets and
+// model_router_targets gain an id primary key on an existing database, keeping
+// their rows, indexes and foreign key, and that on Postgres the primary key
+// lets target writes succeed under a publication that publishes deletes.
+func TestMigrationAddTargetTablesPrimaryKey(t *testing.T) {
+	ctx := context.Background()
+	for _, d := range targetTablesMigrationDBs(t) {
+		t.Run(d.name, func(t *testing.T) {
+			db := d.db
+			store := newMigrationTestStore(db)
+			rule := &tables.TableRoutingRule{ID: "rule-a", Name: "rule a", Scope: "global", CelExpression: "true"}
+			require.NoError(t, db.Omit("Targets").Create(rule).Error)
+			require.NoError(t, db.Create(&[]legacyRoutingTargetNoPK{
+				{RuleID: "rule-a", Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 0.7, TTFTTimeoutMs: bifrost.Ptr(1500)},
+				{RuleID: "rule-a", Weight: 0.3},
+			}).Error)
+			require.NoError(t, db.Create(&[]legacyModelRouterTargetNoPK{
+				{RouterID: "router-a", Tier: tables.ModelRouterTierSimple, Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o-mini"), Weight: 1},
+				{RouterID: "router-a", Tier: tables.ModelRouterTierComplex, Provider: bifrost.Ptr("anthropic"), Model: bifrost.Ptr("claude-opus"), KeyID: bifrost.Ptr("key-1"), Weight: 1, Fallbacks: bifrost.Ptr(`["openai/gpt-4o"]`)},
+			}).Error)
+
+			if d.name == "postgres" {
+				const publication = "configstore_target_pk_test_pub"
+				require.NoError(t, db.Exec("DROP PUBLICATION IF EXISTS "+publication).Error)
+				require.NoError(t, db.Exec("CREATE PUBLICATION "+publication+" FOR TABLE routing_targets, model_router_targets").Error)
+				t.Cleanup(func() { db.Exec("DROP PUBLICATION IF EXISTS " + publication) })
+				for table := range targetTablesIndexes {
+					err := db.Exec("DELETE FROM " + table + " WHERE 1 = 0").Error
+					var pgErr *pgconn.PgError
+					require.ErrorAs(t, err, &pgErr, "keyless %s must reject deletes under the publication", table)
+					require.Equal(t, "55000", pgErr.Code, pgErr.Message)
+				}
+			}
+
+			require.NoError(t, migrationAddTargetTablesPrimaryKey(ctx, db, testMigrationLogger))
+
+			assertMigrated := func(t *testing.T) {
+				t.Helper()
+				mg := db.Migrator()
+				for table, indexes := range targetTablesIndexes {
+					pkColumns, err := primaryKeyColumns(db, table)
+					require.NoError(t, err)
+					require.Equal(t, []string{"id"}, pkColumns, "%s primary key", table)
+					for _, index := range indexes {
+						require.True(t, mg.HasIndex(table, index), "%s lost index %s", table, index)
+					}
+				}
+				require.True(t, mg.HasConstraint(&tables.TableRoutingRule{}, "Targets"), "routing_targets lost its foreign key")
+
+				var targets []tables.TableRoutingTarget
+				require.NoError(t, db.Order("id").Find(&targets).Error)
+				require.Equal(t, []tables.TableRoutingTarget{
+					{ID: 1, RuleID: "rule-a", Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 0.7, TTFTTimeoutMs: bifrost.Ptr(1500)},
+					{ID: 2, RuleID: "rule-a", Weight: 0.3},
+				}, targets)
+				var routerTargets []tables.TableModelRouterTarget
+				require.NoError(t, db.Order("id").Find(&routerTargets).Error)
+				require.Equal(t, []tables.TableModelRouterTarget{
+					{ID: 1, RouterID: "router-a", Tier: tables.ModelRouterTierSimple, Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o-mini"), Weight: 1},
+					{ID: 2, RouterID: "router-a", Tier: tables.ModelRouterTierComplex, Provider: bifrost.Ptr("anthropic"), Model: bifrost.Ptr("claude-opus"), KeyID: bifrost.Ptr("key-1"), Weight: 1, Fallbacks: bifrost.Ptr(`["openai/gpt-4o"]`)},
+				}, routerTargets)
+			}
+			assertMigrated(t)
+
+			err := targetTablesPrimaryKeyMigration(ctx, testMigrationLogger, "add_target_tables_primary_key").Rollback(db)
+			require.Error(t, err, "the migration must refuse to roll back")
+			require.Contains(t, err.Error(), "non-rollbackable")
+			assertMigrated(t)
+
+			require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_target_tables_primary_key").Error)
+			require.NoError(t, migrationAddTargetTablesPrimaryKey(ctx, db, testMigrationLogger), "re-running the migration must be a no-op")
+			assertMigrated(t)
+
+			// The write paths delete and re-insert targets; new rows take ids past the copied ones.
+			rule.Targets = []tables.TableRoutingTarget{{ID: 1, Provider: bifrost.Ptr("anthropic"), Model: bifrost.Ptr("claude-sonnet"), Weight: 1}}
+			require.NoError(t, store.UpdateRoutingRule(ctx, rule))
+			var targets []tables.TableRoutingTarget
+			require.NoError(t, db.Find(&targets).Error)
+			require.Len(t, targets, 1)
+			require.Equal(t, uint(3), targets[0].ID)
+			require.Equal(t, "claude-sonnet", *targets[0].Model)
+
+			require.NoError(t, writeModelRouterTargets(ctx, db, "router-a", []tables.TableModelRouterTarget{
+				{ID: 2, Tier: tables.ModelRouterTierMedium, Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1},
+			}))
+			var routerTargets []tables.TableModelRouterTarget
+			require.NoError(t, db.Find(&routerTargets).Error)
+			require.Len(t, routerTargets, 1)
+			require.Equal(t, uint(3), routerTargets[0].ID)
+
+			require.NoError(t, store.DeleteRoutingRule(ctx, rule.ID))
+			var left int64
+			require.NoError(t, db.Model(&tables.TableRoutingTarget{}).Count(&left).Error)
+			require.Zero(t, left)
+		})
+	}
+}
+
+// TestMigrationAddTargetTablesPrimaryKey_OperatorPrimaryKey pins the case of
+// an operator who already keyed the target tables on a column of their own to
+// unblock replication. Target inserts read a generated id back, so on Postgres
+// the migration keeps the operator's key and adds a generated id beside it;
+// SQLite cannot, so there it stops with the steps to take.
+func TestMigrationAddTargetTablesPrimaryKey_OperatorPrimaryKey(t *testing.T) {
+	ctx := context.Background()
+	for _, d := range targetTablesMigrationDBs(t) {
+		t.Run(d.name, func(t *testing.T) {
+			db := d.db
+			if d.name == "sqlite" {
+				require.NoError(t, db.Exec("DROP TABLE model_router_targets").Error)
+				require.NoError(t, db.Exec(`CREATE TABLE model_router_targets (cdc_id integer PRIMARY KEY AUTOINCREMENT, router_id varchar(64) NOT NULL,
+					tier varchar(20) NOT NULL, provider varchar(255), model varchar(255), key_id varchar(255), weight real NOT NULL DEFAULT 1, fallbacks text)`).Error)
+				err := migrationAddTargetTablesPrimaryKey(ctx, db, testMigrationLogger)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "model_router_targets has a primary key on (cdc_id) that Bifrost did not create")
+				return
+			}
+
+			for table := range targetTablesIndexes {
+				require.NoError(t, db.Exec("ALTER TABLE "+table+" ADD COLUMN cdc_id BIGSERIAL PRIMARY KEY").Error)
+			}
+			const publication = "configstore_target_pk_operator_test_pub"
+			require.NoError(t, db.Exec("DROP PUBLICATION IF EXISTS "+publication).Error)
+			require.NoError(t, db.Exec("CREATE PUBLICATION "+publication+" FOR TABLE routing_targets, model_router_targets").Error)
+			t.Cleanup(func() { db.Exec("DROP PUBLICATION IF EXISTS " + publication) })
+			rule := &tables.TableRoutingRule{ID: "rule-a", Name: "rule a", Scope: "global", CelExpression: "true"}
+			require.NoError(t, db.Omit("Targets").Create(rule).Error)
+			require.NoError(t, db.Create(&legacyRoutingTargetNoPK{RuleID: "rule-a", Weight: 1}).Error)
+
+			require.NoError(t, migrationAddTargetTablesPrimaryKey(ctx, db, testMigrationLogger))
+
+			for table := range targetTablesIndexes {
+				pkColumns, err := primaryKeyColumns(db, table)
+				require.NoError(t, err)
+				require.Equal(t, []string{"cdc_id"}, pkColumns, "%s keeps the operator's primary key", table)
+				require.True(t, db.Migrator().HasColumn(table, "id"), "%s gains a generated id", table)
+			}
+			rule.Targets = []tables.TableRoutingTarget{{Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1}}
+			require.NoError(t, newMigrationTestStore(db).UpdateRoutingRule(ctx, rule))
+			var targets []tables.TableRoutingTarget
+			require.NoError(t, db.Find(&targets).Error)
+			require.Len(t, targets, 1)
+			require.Equal(t, uint(2), targets[0].ID, "the existing row took id 1 when the column was added")
+			require.NoError(t, writeModelRouterTargets(ctx, db, "router-a", []tables.TableModelRouterTarget{
+				{Tier: tables.ModelRouterTierSimple, Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1},
+			}))
+		})
+	}
+}
+
+// TestTriggerMigrations_EveryTableHasPrimaryKey guards against keyless config
+// store tables. PostgreSQL refuses DELETE and UPDATE on a table without a
+// replica identity once a publication publishes them (SQLSTATE 55000), which
+// is the default for a FOR ALL TABLES publication feeding CDC. The full
+// migration chain must leave every table with a primary key.
+func TestTriggerMigrations_EveryTableHasPrimaryKey(t *testing.T) {
+	_, sqliteDB := setupFullMigrationDB(t)
+	closeDBOnCleanup(t, sqliteDB)
+	var sqliteKeyless []string
+	require.NoError(t, sqliteDB.Raw(`SELECT m.name FROM sqlite_master m
+		WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'
+		AND NOT EXISTS (SELECT 1 FROM pragma_table_info(m.name) p WHERE p.pk > 0)
+		ORDER BY m.name`).Scan(&sqliteKeyless).Error)
+	assert.Empty(t, sqliteKeyless, "sqlite tables without a primary key")
+
+	const schema = "configstore_pk_guard_test"
+	pgDB, err := gorm.Open(postgres.Open(strings.Replace(postgresDSN, pgTestSchema, schema, 1)), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Skipf("postgres not available: %v", err)
+	}
+	sqlDB, err := pgDB.DB()
+	require.NoError(t, err)
+	if err := sqlDB.Ping(); err != nil {
+		t.Skipf("postgres not available: %v", err)
+	}
+	t.Cleanup(func() {
+		pgDB.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE")
+		_ = sqlDB.Close()
+	})
+	require.NoError(t, pgDB.Exec("DROP SCHEMA IF EXISTS "+schema+" CASCADE").Error)
+	require.NoError(t, pgDB.Exec("CREATE SCHEMA "+schema).Error)
+	require.NoError(t, triggerMigrations(context.Background(), pgDB, testMigrationLogger))
+	var pgKeyless []string
+	require.NoError(t, pgDB.Raw(`SELECT t.table_name FROM information_schema.tables t
+		WHERE t.table_schema = CURRENT_SCHEMA() AND t.table_type = 'BASE TABLE'
+		AND NOT EXISTS (SELECT 1 FROM information_schema.table_constraints c
+			WHERE c.table_schema = t.table_schema AND c.table_name = t.table_name AND c.constraint_type = 'PRIMARY KEY')
+		ORDER BY t.table_name`).Scan(&pgKeyless).Error)
+	assert.Empty(t, pgKeyless, "postgres tables without a primary key")
+}
