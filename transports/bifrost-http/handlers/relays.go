@@ -777,6 +777,9 @@ func (h *RelaysHandler) logLatencyHistogram(ctx *fasthttp.RequestCtx) {
 // /api/logs/histogram, and an explicit size (bucket_size, or bucket_size_seconds as the relay
 // histogram first named it) is validated the same way.
 func relayHistogramBucket(ctx *fasthttp.RequestCtx, filters logstore.RelayLogFilters) (int64, error) {
+	if err := setHistogramTimezone(ctx); err != nil {
+		return 0, err
+	}
 	raw := string(ctx.QueryArgs().Peek("bucket_size"))
 	if raw == "" {
 		raw = string(ctx.QueryArgs().Peek("bucket_size_seconds"))
