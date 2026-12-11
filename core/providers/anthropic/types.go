@@ -2144,8 +2144,9 @@ type AnthropicTextResponse struct {
 
 // AnthropicUsage represents usage information in Anthropic format
 type AnthropicUsage struct {
-	Type  *string `json:"type,omitempty"`
-	Model *string `json:"model,omitempty"` // model that produced this (iteration) attempt; sent on usage.iterations[] for server-side fallback
+	Cost  *schemas.BifrostCost `json:"cost,omitempty"` // reported by OpenRouter Messages
+	Type  *string              `json:"type,omitempty"`
+	Model *string              `json:"model,omitempty"` // model that produced this (iteration) attempt; sent on usage.iterations[] for server-side fallback
 	// Unlike OpenAI models, Anthropic (claude) models separately track cache creation and cache read tokens, and its not included in the input_tokens field.
 	InputTokens              int                           `json:"input_tokens"`
 	CacheCreationInputTokens int                           `json:"cache_creation_input_tokens"`

@@ -5623,6 +5623,7 @@ func ConvertAnthropicUsageToBifrostUsage(anthropicUsage *AnthropicUsage) *schema
 		InputTokens:  billable.InputTokens,
 		OutputTokens: billable.OutputTokens,
 		TotalTokens:  billable.InputTokens + billable.OutputTokens,
+		Cost:         anthropicUsage.Cost,
 	}
 
 	// Handle cache read tokens
