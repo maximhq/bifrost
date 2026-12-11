@@ -845,9 +845,12 @@ test("Gnani folder and model take precedence over provider names in prompts", ()
   const templated = { name: "Templated Evon", request: { ...item.request, body: {
     mode: "raw", raw: '{"model":"\\u0067nani/evon-v3.5","max_tokens":{{budget}}}',
   } } };
-  const collection = { info: { name: "providers" }, item: [item, upload, openai, models, disabledQuery, templated, { name: "451. Gnani AI", item: [list] }] };
+  const braces = { name: "Literal braces", request: { ...item.request, body: { mode: "raw",
+    raw: '{"user":"{{","model":"gnani/evon-v3.5","stop":"}}"}',
+  } } };
+  const collection = { info: { name: "providers" }, item: [item, upload, openai, models, disabledQuery, templated, braces, { name: "451. Gnani AI", item: [list] }] };
   writeFileSync(source, JSON.stringify(collection));
-  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "List Evon", "Model list", "Prisma", "Templated Evon"]);
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "List Evon", "Literal braces", "Model list", "Prisma", "Templated Evon"]);
   assert.deepEqual(runFilter(["--provider", "openai"], { source }), [openai.name]);
   assert.deepEqual(runFilter(["--provider", "openrouter"], { source }), []);
 });
@@ -864,6 +867,7 @@ test("Gnani detection follows Newman raw JSON comments", () => {
   const headerOnly = request("Header JSON", "gnani/evon-v3.5");
   headerOnly.request.header = [{ key: "Content-Type", value: "application/vnd.test+json" }];
   writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item: [
+    { ...headerOnly, name: "Uppercase JSON", request: { ...headerOnly.request, header: [{ key: "Content-Type", value: "Application/JSON" }] } },
     headerOnly, request("Commented Evon", "gnani/evon-v3.5", "json"),
     request("Comment mentions Gnani", "openai/gpt-4o", "json"),
     request("Plain text", "gnani/evon-v3.5", "text"),
@@ -888,7 +892,7 @@ test("an explicit Gnani run requires a key or the configured-gateway override", 
   symlinkSync(join(dirname(MAKEFILE), "recipes"), join(WORK, "recipes"), "dir");
   const result = spawnSync("make", [
     "-f", MAKEFILE, "-o", "install-newman", "run-provider-harness-test", "PROVIDER=gnani",
-    "GNANI_API_KEY=", "GNANI_CONFIGURED=", "ENV_FILE=", "EXPOSE_ENV=:", "USE_NODE=:",
+    "HELP=", "COMPAT=off", "GNANI_API_KEY=", "GNANI_CONFIGURED=", "ENV_FILE=", "EXPOSE_ENV=:", "USE_NODE=:",
   ], { cwd: WORK, encoding: "utf8", timeout: 10000 });
   assert.strictEqual(result.status, 2, result.stderr);
   assert.match(result.stderr, /Gnani harness requires GNANI_API_KEY or GNANI_CONFIGURED=1/);

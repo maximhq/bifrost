@@ -1,11 +1,14 @@
 package gnani
 
 import (
+	"slices"
 	"strings"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
+
+var advertisedModels = []string{"evon-v3.5"}
 
 // Gnani has no models endpoint. Advertise the models supported by this adapter.
 func (provider *GnaniProvider) ListModels(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
@@ -18,21 +21,36 @@ func listModelsByKey(_ *schemas.BifrostContext, key schemas.Key, request *schema
 		Unfiltered: request.Unfiltered, ProviderKey: schemas.Gnani, MatchFns: providerUtils.DefaultMatchFns(),
 	}
 	response := &schemas.BifrostListModelsResponse{Data: []schemas.Model{}}
-	const advertisedModel = "evon-v3.5"
+	hasModel := func(target string) bool {
+		return slices.ContainsFunc(advertisedModels, func(id string) bool { return strings.EqualFold(id, target) })
+	}
 	included := make(map[string]bool)
-	for _, match := range pipeline.FilterModel(advertisedModel) {
-		model := schemas.Model{ID: string(schemas.Gnani) + "/" + match.ResolvedID}
-		if match.AliasValue != "" {
-			model.Alias = new(match.AliasValue)
+	addModel := func(name string, model schemas.Model) {
+		normalized := strings.ToLower(name)
+		if included[normalized] {
+			return
 		}
+		// Inference resolves aliases before sending the request, even when the alias is an upstream ID.
+		if alias := key.Aliases.ResolveConfig(name); alias != nil {
+			if !hasModel(alias.ModelID) {
+				return
+			}
+			model.Alias = new(alias.ModelID)
+		} else if !hasModel(name) {
+			return
+		}
+		included[normalized] = true
 		response.Data = append(response.Data, model)
-		included[strings.ToLower(match.ResolvedID)] = true
+	}
+	const prefix = string(schemas.Gnani) + "/"
+	for _, id := range advertisedModels {
+		for _, match := range pipeline.FilterModel(id) {
+			addModel(match.ResolvedID, schemas.Model{ID: prefix + match.ResolvedID})
+		}
 	}
 	// A pattern can only name a concrete alias when the key lists it explicitly.
 	for _, model := range pipeline.BackfillModels(included) {
-		if model.Alias != nil && strings.EqualFold(*model.Alias, advertisedModel) {
-			response.Data = append(response.Data, model)
-		}
+		addModel(strings.TrimPrefix(model.ID, prefix), model)
 	}
 	return response, nil
 }

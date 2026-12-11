@@ -1069,15 +1069,14 @@ CI runs it with `--binary` from `.github/workflows/scripts/test-api-integrations
 Requirements:
 
 - With `--binary`, a built `bifrost-http`. Without it, Bifrost running at
-  `$BIFROST_BASE_URL`, else `{{base_url}}` (default `http://localhost:8080`), ideally
-  against a clean config store so no pre-existing `catwiring-*` providers linger.
+  `$BIFROST_BASE_URL`, else `{{base_url}}` (default `http://localhost:8080`), with a disposable config store and no configured providers.
 - The server's environment needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and
   `GEMINI_API_KEY`: the collection's keys use `env.<NAME>` values, which Bifrost
   resolves from its own process environment, so the runner forwards no credentials.
 
 Notes:
 
-- Give each parallel run its own clean server. Gnani setup and cleanup both address the fixed provider name `gnani`.
+- Give every run its own clean server, including single runs. Gnani setup and cleanup both address the fixed provider name `gnani`.
   Set `GNANI_API_KEY` on its server and runner, or set `GNANI_CONFIGURED=1` on the runner when the server already has the environment variable.
 - The custom providers use run-scoped names, such as `catwiring-openai-<scenario>-<run-id>`.
 - The catalog's live-model cache is populated asynchronously by the key hooks, so

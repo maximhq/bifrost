@@ -2135,14 +2135,15 @@ func TestChatStreamToResponsesStreamCarriesServedTier(t *testing.T) {
 }
 
 func TestChatStreamToResponsesRepeatsSearchResultURLs(t *testing.T) {
-	first := SearchResult{URL: "https://example.org/first", Title: "first"}
+	first := SearchResult{URL: "https://example.org/first", Title: "first", Date: Ptr("2026-12-01")}
 	second := SearchResult{URL: "https://example.org/second", Title: "second"}
 	state := AcquireChatToResponsesStreamState()
 	defer ReleaseChatToResponsesStreamState(state)
-	(&BifrostChatResponse{SearchResults: []SearchResult{first}}).ToBifrostResponsesStreamResponse(state)
+	(&BifrostChatResponse{Citations: []string{first.URL, "standalone"}, SearchResults: []SearchResult{first}}).ToBifrostResponsesStreamResponse(state)
 	repeated := first
 	repeated.Snippet = Ptr("more text on a later chunk")
 	chunk := &BifrostChatResponse{
+		Citations:     []string{first.URL, second.URL},
 		SearchResults: []SearchResult{repeated, second},
 		Choices:       []BifrostResponseChoice{{FinishReason: Ptr(string(BifrostFinishReasonStop))}},
 	}
@@ -2151,8 +2152,15 @@ func TestChatStreamToResponsesRepeatsSearchResultURLs(t *testing.T) {
 	if len(events) == 0 || !reflect.DeepEqual(events[0].SearchResults, want) {
 		t.Fatalf("expected each search URL once on the first emitted event, got %v", events)
 	}
+	wantCitations := []string{first.URL, "standalone", second.URL}
+	if !reflect.DeepEqual(events[0].Citations, wantCitations) {
+		t.Fatalf("unexpected citations: %v", events[0].Citations)
+	}
+	events[0].Citations[0] = "edited"
+	events[0].SearchResults[0].Title = "edited"
+	*events[0].SearchResults[0].Date = "edited"
 	terminal := events[len(events)-1].Response
-	if terminal == nil || !reflect.DeepEqual(terminal.SearchResults, want) {
+	if terminal == nil || !reflect.DeepEqual(terminal.Citations, wantCitations) || *terminal.SearchResults[0].Date != "2026-12-01" || !reflect.DeepEqual(terminal.SearchResults, want) {
 		t.Fatalf("expected complete ordered search results on the terminal response, got %v", terminal)
 	}
 }

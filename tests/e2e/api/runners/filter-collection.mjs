@@ -334,16 +334,19 @@ function hasGnaniModel(request) {
   if (!raw.includes("gnani") && !raw.includes("\\u")) return false;
   try {
     // Newman can fill unquoted numeric or boolean variables after the collection has been filtered.
-    let json = raw.includes("{{") ? raw.replace(/\{\{[^{}]+\}\}/g, "null") : raw;
+    let json = raw;
     if (body.mode === "raw" && (json.includes("//") || json.includes("/*"))) {
       const language = body.options?.raw?.language;
       const contentType = Array.isArray(request.header)
         ? request.header.find((h) => !h.disabled && h.key?.toLowerCase() === "content-type")?.value
         : undefined;
-      if (language ? language === "json" : /^application\/(\S+\+)?json/i.test(contentType || "")) {
-        // Match complete JSON strings first so URLs and quoted comment markers remain literal.
-        json = json.replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*.*?(?:\*\/|$)/gs, (token) => token[0] === '"' ? token : "");
+      if (language ? language === "json" : /^application\/(\S+\+)?json/.test(contentType || "")) {
+        // Preserve quoted URLs and comment markers, and keep comments from joining adjacent tokens.
+        json = json.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, (token) => token[0] === '"' ? token : " ");
       }
+    }
+    if (json.includes("{{")) {
+      json = json.replace(/"(?:\\.|[^"\\])*"|\{\{[^{}"]+\}\}/g, (token) => token[0] === '"' ? token : "null");
     }
     const model = JSON.parse(json)?.model;
     return typeof model === "string" && model.startsWith("gnani/");

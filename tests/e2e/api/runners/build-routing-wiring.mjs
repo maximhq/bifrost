@@ -512,7 +512,7 @@ function expandScenario(sc) {
         }
         const name = uniq("add provider" + plabel);
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
-          events(null, mutationTest(name, [200, 201], cleanupTarget))));
+          events(null, mutationTest(name, [200, 201], prov.base === "gnani" ? null : cleanupTarget))));
         for (const k of step.keys || []) {
           const kname = uniq("add key " + k.id + plabel);
           items.push(item(nextId("add-key"), kname,
@@ -1511,6 +1511,7 @@ const collection = buildCollection({
   extraVariables: [{ key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
+  requireDisposableGateway: true,
 });
 
 writeCollection(resolveOutPath(DEFAULT_OUT), collection, SCENARIOS.map((s) => s.id));

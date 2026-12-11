@@ -1092,17 +1092,56 @@ test("routing-wiring: the alias-collision case checks each key's alias target on
   assert.deepStrictEqual([...pinned].sort(), ["k1-{{run_id}}", "k2-{{run_id}}"]);
 });
 
-test("routing-wiring: Gnani matches regex metacharacters in the seed literally", () => {
+const catalogWiring = JSON.parse(readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"));
+
+test("catalog-wiring: the native model list includes exactly the supported alias and its target", () => {
+  const folder = catalogWiring.item.find((item) => item.name.startsWith("Gnani lists concrete aliases"));
+  const row = folder.item.find((item) => item.name.includes("provider expands only the alias"));
+  const target = { id: "gnani/catalog-evon", alias: "evon-v3.5" };
+  for (const [data, valid] of [
+    [[target], true],
+    [[target, { id: "gnani/catalog-unknown", alias: "unknown-v3.5" }], false],
+    [[{ ...target, alias: "unknown-v3.5" }], false],
+  ]) {
+    const { pm, state } = sandbox({ responseBody: JSON.stringify({ data }) });
+    pm.response.to = { have: { status: (code) => assert.equal(pm.response.code, code) } };
+    pm.expect = (actual) => ({ to: { have: { deep: { members: (expected) => assert.deepEqual(actual.toSorted(), expected.toSorted()) } } } });
+    pm.execution.setNextRequest = (name) => { state.next = name; };
+    new Function("pm", listenScript(row, "test"))(pm);
+    assert.deepEqual(state.tests.map((test) => test.passed), [valid]);
+    assert.equal(state.next, valid ? undefined : folder.item.at(-1).item[0].name);
+  }
+});
+
+test("wiring stops when the native provider create fails and cleans up after a later failure", () => {
+  for (const [collection, title] of [[catalogWiring, "Gnani lists concrete aliases"], [routingWiring, "Gnani routes a concrete regex alias"]]) {
+    const folder = collection.item.find((item) => item.name.startsWith(title));
+    const cleanup = folder.item.at(-1).item[0].name;
+    for (const [row, responseCode, next] of [[0, 409, null], [0, 201, undefined], [1, 400, cleanup]]) {
+      const { pm, state } = sandbox({ responseCode });
+      pm.expect = (allowed) => ({ to: { include: (code) => assert.ok(allowed.includes(code)) } });
+      pm.execution.setNextRequest = (name) => { state.next = name; };
+      new Function("pm", listenScript(folder.item[row], "test"))(pm);
+      assert.equal(state.tests[0].passed, responseCode === 201);
+      assert.equal(state.next, next);
+    }
+  }
+});
+
+test("routing-wiring: a seed with quotes, backslashes and regex metacharacters produces a literal routable alias", () => {
   const folder = routingWiring.item.find((item) => item.name.startsWith("Gnani routes a concrete regex alias"));
-  const vars = { gnaniConfigured: "1", run_id: "qa+blue.($)^{}|[1]?*-nonce" };
-  const variables = { get: (key) => vars[key], set: (key, value) => { vars[key] = value; } };
-  new Function("pm", listenScript(folder, "prerequest"))({ variables });
+  const { pm, vars } = sandbox({ variables: { gnaniConfigured: "1", e2e_seed_prefix: 'qa+blue.\\x"y' } });
+  pm.request.url = { getPath: () => "/v1" };
+  pm.variables.set = pm.collectionVariables.set;
+  new Function("pm", listenScript(routingWiring, "prerequest"))(pm);
+  assert.match(vars.run_id, /^[a-zA-Z0-9._~-]+$/);
+  new Function("pm", listenScript(folder, "prerequest"))(pm);
   const row = folder.item.find((item) => item.name.includes("add key k1"));
   const body = JSON.parse(row.request.body.raw.replace(/{{(\w+)}}/g, (_, key) => vars[key]));
   const [pattern] = Object.keys(body.aliases);
   const alias = new RegExp(pattern.slice("regex:".length));
   assert.deepStrictEqual(alias.exec(body.models[0])?.slice(1), ["evon"]);
-  assert.strictEqual(alias.test(body.models[0].replace("qa+blue", "qaaablue")), false);
+  assert.strictEqual(alias.test(body.models[0].replace(".", "X")), false);
 });
 
 test("routing-wiring: a Gnani key refusal identifies the exact model and provider without a selected key", () => {

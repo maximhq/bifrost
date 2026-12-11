@@ -20,6 +20,7 @@ export function collectionPrerequest() {
   return [
     "if (!pm.collectionVariables.get('run_id')) {",
     "  var seed = pm.variables.get('e2e_seed_prefix') || pm.environment.get('e2e_seed_prefix') || 'local';",
+    "  seed = String(seed).replace(/[^a-zA-Z0-9._~-]/g, function (c) { return '_' + c.charCodeAt(0).toString(16) + '_'; });",
     "  var nonce = Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000000).toString(36);",
     "  pm.collectionVariables.set('run_id', seed + '-' + nonce);",
     "  console.log('run_id = ' + pm.collectionVariables.get('run_id'));",
@@ -183,13 +184,22 @@ export function cleanupTest(testname) {
 // Implemented as a two-request loop: "list" reads all provider names into a
 // queue and seeds the first target; "delete" removes the current target, then
 // re-points the queue's next entry at itself until the queue drains.
-export function clearProvidersFolder() {
+export function clearProvidersFolder(requireDisposableGateway) {
   const LIST = "setup: list providers to clear";
   const DEL = "setup: delete provider";
   const listTest = [
     "pm.test('setup: list providers', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
-    "if (pm.response.code !== 200) { return; }",
-    "var provs = ((pm.response.json() || {}).providers || []).map(function (p) { return p.name; }).filter(Boolean);",
+    "if (pm.response.code !== 200) { pm.execution.setNextRequest(null); return; }",
+    "var providers;",
+    "try { providers = pm.response.json().providers; } catch (e) { pm.execution.setNextRequest(null); throw e; }",
+    "if (!Array.isArray(providers)) { pm.execution.setNextRequest(null); throw new Error('expected a providers list'); }",
+    "var provs = providers.map(function (p) { return p.name; }).filter(Boolean);",
+    ...(requireDisposableGateway ? [
+      "if (provs.length && pm.environment.get('wiring_disposable_gateway') !== '1') {",
+      "  pm.test('external gateway must be empty', function () { throw new Error('Use a disposable gateway with no providers, or start the runner with --binary'); });",
+      "  pm.execution.setNextRequest(null); return;",
+      "}",
+    ] : []),
     "if (provs.length === 0) { pm.collectionVariables.set('__purge_target', ''); pm.collectionVariables.set('__purge_queue', ''); return; }",
     "pm.collectionVariables.set('__purge_target', provs[0]);",
     "pm.collectionVariables.set('__purge_queue', provs.slice(1).join(','));",
@@ -262,7 +272,7 @@ export function item(id, name, req, evts) {
 // setupToken opts a collection into sending the setup token on its /api calls: true uses the e2e
 // profile's token (tests/integrations/python/config.json), a string uses that token. Collections
 // that leave it unset are generated exactly as before.
-export function buildCollection({ id, name, description, expandedScenarios, extraVariables, setupToken }) {
+export function buildCollection({ id, name, description, expandedScenarios, extraVariables, setupToken, requireDisposableGateway = false }) {
   const tokenValue = setupToken === true ? "bifrost-e2e-setup-token" : setupToken;
   return {
     info: {
@@ -282,7 +292,7 @@ export function buildCollection({ id, name, description, expandedScenarios, extr
     event: events(tokenValue ? [...collectionPrerequest(), ...setupTokenPrerequest()] : collectionPrerequest(), null),
     // The clear-providers setup folder always runs first so every run starts
     // from a clean provider slate.
-    item: [clearProvidersFolder(), ...expandedScenarios],
+    item: [clearProvidersFolder(requireDisposableGateway), ...expandedScenarios],
   };
 }
 

@@ -158,6 +158,12 @@ func TestGnaniModelRestrictions(t *testing.T) {
 		ids = append(ids, m.ID)
 	}
 	require.ElementsMatch(t, []string{"gnani/evon-v3.5", "gnani/my-evon"}, ids)
+	key.Aliases = schemas.KeyAliases{"evon-v3.5": {ModelID: "unknown"}}
+	result, err = provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{})
+	require.Nil(t, err)
+	for _, m := range result.Data {
+		require.NotEqual(t, "gnani/evon-v3.5", m.ID)
+	}
 	key.Models = []string{"my-evon", "other", "ghost"}
 	key.Aliases = schemas.KeyAliases{"regex:^my-(.+)$": {ModelID: "$1-V3.5"}, "regex:^other$": {ModelID: "unknown"}}
 	result, err = provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{})
