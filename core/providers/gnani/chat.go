@@ -2,6 +2,7 @@ package gnani
 
 import (
 	"bytes"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -79,6 +80,8 @@ func decodeChatResponse(body []byte, response *schemas.BifrostChatResponse, requ
 
 type codeSpan struct{ start, end int }
 
+var listMarker = regexp.MustCompile(`^(?:[-+*]|[0-9]{1,9}[.)])( +)`)
+
 // Backtick fences end on a matching or longer fence, or at the end of the answer.
 // Inline spans can cross lines within a paragraph and require equal-length delimiters.
 func backtickCodeSpans(text string) []codeSpan {
@@ -86,13 +89,44 @@ func backtickCodeSpans(text string) []codeSpan {
 		return nil
 	}
 	var spans, ticks []codeSpan
-	var pos, fenceStart, fenceSize int
+	var pos, fenceStart, fenceSize, fenceIndent int
+	var listColumns []int
 	for line := range strings.SplitAfterSeq(text, "\n") {
 		end := pos + len(line)
 		trimmed := strings.TrimLeft(line, " ")
+		indent := len(line) - len(trimmed)
+		blank := strings.TrimSpace(trimmed) == ""
+		if fenceSize > 0 && !blank && indent < fenceIndent {
+			spans = append(spans, codeSpan{fenceStart, pos})
+			fenceSize = 0
+		}
+		if fenceSize == 0 && !blank {
+			for len(listColumns) > 0 && indent < listColumns[len(listColumns)-1] {
+				listColumns = listColumns[:len(listColumns)-1]
+			}
+			baseColumn := 0
+			if len(listColumns) > 0 {
+				baseColumn = listColumns[len(listColumns)-1]
+			}
+			if indent-baseColumn <= 3 {
+				if marker := listMarker.FindStringSubmatchIndex(trimmed); marker != nil {
+					width := marker[1]
+					if marker[3]-marker[2] > 4 {
+						width = marker[2] + 1
+					}
+					indent += width
+					trimmed = trimmed[width:]
+					listColumns = append(listColumns, indent)
+				}
+			}
+		}
+		column := 0
+		if len(listColumns) > 0 {
+			column = listColumns[len(listColumns)-1]
+		}
 		rest := strings.TrimLeft(trimmed, "`")
 		size := len(trimmed) - len(rest)
-		fence := len(line)-len(trimmed) <= 3 && size >= 3
+		fence := indent >= column && indent-column <= 3 && size >= 3
 		switch {
 		case fenceSize > 0:
 			if fence && size >= fenceSize && strings.Trim(rest, " \t\r\n") == "" {
@@ -102,8 +136,8 @@ func backtickCodeSpans(text string) []codeSpan {
 		case fence && !strings.Contains(rest, "`"):
 			spans = appendInlineCodeSpans(spans, text, ticks)
 			ticks = ticks[:0]
-			fenceStart, fenceSize = pos, size
-		case strings.Trim(line, " \t\r\n") == "":
+			fenceStart, fenceSize, fenceIndent = pos, size, column
+		case blank:
 			spans = appendInlineCodeSpans(spans, text, ticks)
 			ticks = ticks[:0]
 		default:

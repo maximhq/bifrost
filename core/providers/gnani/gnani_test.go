@@ -265,6 +265,8 @@ func TestEvonCitationOffsetsExcludeMarkdownCode(t *testing.T) {
 		{"nested literal backtick", "Use ``array `arr[1]` ``. ", ""},
 		{"backslash inside code", "`arr[1]\\`. ", ""},
 		{"longer closing fence", "\n```go\narr[1]\n````\n", ""},
+		{"fence inside unordered list", "\n- Example:\n\n    ```go\n    arr[1]\n\n    arr[1]\n    ```\n\n", ""},
+		{"fence inside ordered list", "\n12. Example:\n\n      ```go\n      arr[1]\n\n      arr[1]\n      ```\n\n", ""},
 		{"unclosed fence", "", "\n```go\narr[1]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

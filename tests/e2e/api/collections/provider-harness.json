@@ -392487,6 +392487,8 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "const chunks = pm.response.text().split(/\\r?\\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).filter(data => data && data !== '[DONE]').map(data => JSON.parse(data));",
+                  "pm.test('Assistant text is streamed', () => pm.expect(chunks.map(chunk => chunk.choices?.[0]?.delta?.content || '').join('').trim()).not.to.be.empty);",
                   "pm.test('Chat stream ends', () => pm.expect(pm.response.text()).to.include('data: [DONE]'));"
                 ]
               }
