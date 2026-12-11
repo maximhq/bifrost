@@ -37,16 +37,13 @@ type embeddingOptions struct {
 	dtypeRequested string  // dtype label of the vectors in the response: float, int8, uint8, binary, ubinary
 }
 
-// resolveEmbeddingModel looks the request's model up and checks it is served by the wanted endpoint.
-// A model of another endpoint, or of another provider, is a caller error and never reaches Voyage.
+// resolveEmbeddingModel looks the request's model up and checks it is an embedding model. A rerank
+// model is a caller error and never reaches Voyage; any other name is sent as given.
 func resolveEmbeddingModel(request *schemas.BifrostEmbeddingRequest) (string, voyageModel, error) {
 	if request == nil || strings.TrimSpace(request.Model) == "" {
 		return "", voyageModel{}, providerUtils.InvalidRequestErrorf("voyage embedding needs a model: there is no default model")
 	}
-	name, model, ok := lookupModel(request.Model)
-	if !ok {
-		return "", voyageModel{}, providerUtils.InvalidRequestErrorf("%q is not a Voyage model this provider serves", request.Model)
-	}
+	name, model := lookupModel(request.Model)
 	switch model.endpoint {
 	case endpointEmbeddings, endpointContextualized, endpointMultimodal:
 		return name, model, nil
@@ -122,7 +119,7 @@ func readEmbeddingOptions(name string, model voyageModel, params *schemas.Embedd
 		}
 	}
 	if dtype != "" {
-		if !model.quantized {
+		if model.known && !model.quantized {
 			return nil, providerUtils.InvalidRequestErrorf("%s returns float vectors only; output dtype %s is not supported", name, dtype)
 		}
 		opts.dtype = &dtype

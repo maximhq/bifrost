@@ -159,9 +159,9 @@ func TestEmbeddingRejectsInvalidRequestsBeforeSending(t *testing.T) {
 		want    string
 	}{
 		{"missing model", embeddingRequest("", textInput("a"), nil), "no default model"},
-		{"another provider's model", embeddingRequest("text-embedding-3-small", textInput("a"), nil), "not a Voyage model"},
-		{"unknown voyage model", embeddingRequest("voyage-9-ultra", textInput("a"), nil), "not a Voyage model"},
 		{"reranker as embedding model", embeddingRequest("rerank-3", textInput("a"), nil), "not an embedding model"},
+		{"unlisted reranker as embedding model", embeddingRequest("rerank-9", textInput("a"), nil), "not an embedding model"},
+		{"unlisted contextualized model without input_type", embeddingRequest("voyage-context-9", textInput("doc"), nil), "needs input_type"},
 		{"dimension outside the matryoshka set", embeddingRequest("voyage-4", textInput("a"), &schemas.EmbeddingParameters{Dimensions: schemas.Ptr(768)}), "does not support dimensions=768"},
 		{"dimension on the fixed-size multimodal model", embeddingRequest("voyage-multimodal-3", []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: schemas.Ptr("a banana")}}}}, &schemas.EmbeddingParameters{Dimensions: schemas.Ptr(512)}), "does not support dimensions=512"},
 		{"dimension on a fixed-size model", embeddingRequest("voyage-law-2", textInput("a"), &schemas.EmbeddingParameters{Dimensions: schemas.Ptr(512)}), "does not support dimensions=512"},
@@ -206,6 +206,36 @@ func TestEmbeddingRejectsInvalidRequestsBeforeSending(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A model outside the capability table is sent as given, to the endpoint its family prefix selects,
+// with no dimension or dtype check: Voyage accepts or rejects it.
+func TestUnlistedModelsAreSentToVoyage(t *testing.T) {
+	t.Parallel()
+	const textReply = `{"object":"list","data":[{"object":"embedding","embedding":[1],"index":0}],"model":"voyage-9","usage":{"total_tokens":1}}`
+	const contextReply = `{"object":"list","data":[{"object":"list","index":0,"data":[{"object":"embedding","embedding":[0.1],"index":0}]}],"model":"voyage-context-9","usage":{"total_tokens":1}}`
+
+	t.Run("text family keeps the caller's dimension and dtype", func(t *testing.T) {
+		t.Parallel()
+		s := newStub(t, http.StatusOK, textReply)
+		params := &schemas.EmbeddingParameters{Dimensions: schemas.Ptr(768), EncodingFormat: schemas.Ptr("int8")}
+		if _, bifrostErr := s.provider(t).Embedding(ctx(), testKey, embeddingRequest("voyage-9", textInput("a"), params)); bifrostErr != nil {
+			t.Fatalf("Embedding: %v", bifrostErr.Error.Message)
+		}
+		if s.Path() != "/v1/embeddings" || s.Body()["model"] != "voyage-9" || s.Body()["output_dimension"] != float64(768) || s.Body()["output_dtype"] != "int8" {
+			t.Errorf("path %q body %v, want the unlisted model sent to /v1/embeddings with its dimension and dtype", s.Path(), s.Body())
+		}
+	})
+	t.Run("context family goes to the contextualized endpoint", func(t *testing.T) {
+		t.Parallel()
+		s := newStub(t, http.StatusOK, contextReply)
+		if _, bifrostErr := s.provider(t).Embedding(ctx(), testKey, embeddingRequest("voyage-context-9", textInput("doc"), extra("input_type", "document"))); bifrostErr != nil {
+			t.Fatalf("Embedding: %v", bifrostErr.Error.Message)
+		}
+		if s.Path() != "/v1/contextualizedembeddings" {
+			t.Errorf("path = %q", s.Path())
+		}
+	})
 }
 
 // Cohere, GenAI and Bedrock embedding responses hold one flat vector per input, so a chunked document
@@ -505,11 +535,11 @@ func TestRerank(t *testing.T) {
 		mutate func(r *schemas.BifrostRerankRequest)
 		want   string
 	}{
-		"missing model":            {func(r *schemas.BifrostRerankRequest) { r.Model = "" }, "no default model"},
-		"another provider's model": {func(r *schemas.BifrostRerankRequest) { r.Model = "rerank-v3.5" }, "not a Voyage model"},
-		"embedding model":          {func(r *schemas.BifrostRerankRequest) { r.Model = "voyage-4" }, "not a rerank model"},
-		"empty query":              {func(r *schemas.BifrostRerankRequest) { r.Query = " " }, "needs a query"},
-		"no documents":             {func(r *schemas.BifrostRerankRequest) { r.Documents = nil }, "at least one document"},
+		"missing model":             {func(r *schemas.BifrostRerankRequest) { r.Model = "" }, "no default model"},
+		"embedding model":           {func(r *schemas.BifrostRerankRequest) { r.Model = "voyage-4" }, "not a rerank model"},
+		"unlisted multimodal model": {func(r *schemas.BifrostRerankRequest) { r.Model = "voyage-multimodal-9" }, "not a rerank model"},
+		"empty query":               {func(r *schemas.BifrostRerankRequest) { r.Query = " " }, "needs a query"},
+		"no documents":              {func(r *schemas.BifrostRerankRequest) { r.Documents = nil }, "at least one document"},
 		"structured-only document": {func(r *schemas.BifrostRerankRequest) {
 			r.Documents = []schemas.RerankDocument{{Data: map[string]any{"title": "x"}}}
 		}, "no text"},

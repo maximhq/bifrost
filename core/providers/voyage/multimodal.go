@@ -122,7 +122,7 @@ func toVoyageMultimodalPart(name string, model voyageModel, part schemas.Embeddi
 		}
 		return VoyageMultimodalPart{Type: "image_base64", ImageBase64: &url}, false, nil
 	case schemas.EmbeddingContentPartTypeVideo:
-		if !model.video {
+		if model.known && !model.video {
 			return VoyageMultimodalPart{}, false, providerUtils.InvalidRequestErrorf("%s does not accept video", name)
 		}
 		if part.VideoConfig != nil {
