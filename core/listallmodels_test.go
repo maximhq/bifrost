@@ -1007,74 +1007,85 @@ func (p *passProviderRouter) PostLLMHook(ctx *schemas.BifrostContext, resp *sche
 
 // When a hook routes the last-known pass to another provider, the pass answers from that
 // provider's catalog listing, the provider the request is admitted for, not from the listing of
-// the provider the timed-out poll named.
+// the provider the timed-out poll named, also when the catalog lists nothing for the polled
+// provider. The list_models_failed status still names the polled provider, whose poll failed.
 func TestListAllModelsLastKnownPassAnswersForTheProviderTheHooksSelect(t *testing.T) {
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-release
-	}))
-	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(release) })
-		hangingSrv.Close()
-	})
+	for name, groqCatalog := range map[string][]string{
+		"polled provider listed":   {"llama-3.3-70b-versatile"},
+		"polled provider unlisted": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				<-release
+			}))
+			t.Cleanup(func() {
+				releaseOnce.Do(func() { close(release) })
+				hangingSrv.Close()
+			})
 
-	healthySrv := httptest.NewServer(openAIStyleModelsHandler("gpt-4o"))
-	t.Cleanup(healthySrv.Close)
+			healthySrv := httptest.NewServer(openAIStyleModelsHandler("gpt-4o"))
+			t.Cleanup(healthySrv.Close)
 
-	account := NewMockAccount()
-	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, hangingSrv.URL)
-	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, healthySrv.URL)
-	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
-	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
-	tuneProviderForTest(t, account, schemas.Groq)
-	tuneProviderForTest(t, account, schemas.OpenAI)
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.Groq, 1, 10, hangingSrv.URL)
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, healthySrv.URL)
+			account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+			account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
+			tuneProviderForTest(t, account, schemas.Groq)
+			tuneProviderForTest(t, account, schemas.OpenAI)
 
-	oldTimeout := listAllModelsProviderTimeout
-	listAllModelsProviderTimeout = 400 * time.Millisecond
-	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+			oldTimeout := listAllModelsProviderTimeout
+			listAllModelsProviderTimeout = 400 * time.Millisecond
+			t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
 
-	client, initErr := Init(context.Background(), schemas.BifrostConfig{
-		Account: account,
-		Logger:  NewNoOpLogger(),
-		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{
-			schemas.Groq:   {"llama-3.3-70b-versatile"},
-			schemas.OpenAI: {"gpt-4o-catalog"},
-		}},
-		LLMPlugins: []schemas.LLMPlugin{&passProviderRouter{to: schemas.OpenAI}},
-	})
-	if initErr != nil {
-		t.Fatalf("Init failed: %v", initErr)
-	}
-	var shutdownOnce sync.Once
-	shutdown := func() {
-		shutdownOnce.Do(func() {
-			releaseOnce.Do(func() { close(release) })
-			client.Shutdown()
+			catalog := map[schemas.ModelProvider][]string{schemas.OpenAI: {"gpt-4o-catalog"}}
+			if groqCatalog != nil {
+				catalog[schemas.Groq] = groqCatalog
+			}
+			client, initErr := Init(context.Background(), schemas.BifrostConfig{
+				Account:      account,
+				Logger:       NewNoOpLogger(),
+				ModelCatalog: &staticListerCatalog{modelsByProvider: catalog},
+				LLMPlugins:   []schemas.LLMPlugin{&passProviderRouter{to: schemas.OpenAI}},
+			})
+			if initErr != nil {
+				t.Fatalf("Init failed: %v", initErr)
+			}
+			var shutdownOnce sync.Once
+			shutdown := func() {
+				shutdownOnce.Do(func() {
+					releaseOnce.Do(func() { close(release) })
+					client.Shutdown()
+				})
+			}
+			t.Cleanup(shutdown)
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+			if bfErr != nil {
+				t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+			}
+			if containsModelID(resp, "groq/llama-3.3-70b-versatile") {
+				t.Fatalf("the pass the hook routed to openai answered with groq's catalog listing; got %v", modelIDs(resp))
+			}
+			if !containsModelID(resp, "openai/gpt-4o-catalog") {
+				t.Fatalf("the pass the hook routed to openai is missing openai's catalog listing; got %v", modelIDs(resp))
+			}
+			var failedProviders []schemas.ModelProvider
+			for _, ks := range resp.KeyStatuses {
+				if ks.Status == schemas.KeyStatusListModelsFailed {
+					failedProviders = append(failedProviders, ks.Provider)
+				}
+			}
+			if len(failedProviders) != 1 || failedProviders[0] != schemas.Groq {
+				t.Fatalf("want one list_models_failed status naming groq, the provider whose poll failed; got %v (%+v)", failedProviders, resp.KeyStatuses)
+			}
+			shutdown()
 		})
 	}
-	t.Cleanup(shutdown)
-
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	defer ctx.Cancel()
-	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
-	if bfErr != nil {
-		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
-	}
-	if containsModelID(resp, "groq/llama-3.3-70b-versatile") {
-		t.Fatalf("the pass the hook routed to openai answered with groq's catalog listing; got %v", modelIDs(resp))
-	}
-	if !containsModelID(resp, "openai/gpt-4o-catalog") {
-		t.Fatalf("the pass the hook routed to openai is missing openai's catalog listing; got %v", modelIDs(resp))
-	}
-	failed := false
-	for _, ks := range resp.KeyStatuses {
-		failed = failed || ks.Status == schemas.KeyStatusListModelsFailed
-	}
-	if !failed {
-		t.Fatalf("the last-known listing lost the failed poll's status; got %+v", resp.KeyStatuses)
-	}
-	shutdown()
 }
 
 // errorRetainer keeps the error pointer its post-hook receives, the way the logging plugin keeps

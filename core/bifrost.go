@@ -635,11 +635,17 @@ type listModelsContextKey string
 // whose failed poll may be answered from the model catalog.
 const listAllModelsFallbackKey listModelsContextKey = "list-all-models-catalog-fallback"
 
-// listAllModelsLastKnownKey carries the failed poll's error for the last-known pass ListAllModels
-// runs for a provider whose first-page poll it gave up on before the worker could answer.
-// tryRequest answers that pass after the pre-hooks from the catalog listing of the provider the
-// hooks selected, so the post-hooks narrow it and no provider call is made.
+// listAllModelsLastKnownKey carries the failed poll (a *lastKnownPoll) for the last-known pass
+// ListAllModels runs for a provider whose first-page poll it gave up on before the worker could
+// answer. tryRequest answers that pass after the pre-hooks from the catalog listing of the
+// provider the hooks selected, so the post-hooks narrow it and no provider call is made.
 const listAllModelsLastKnownKey listModelsContextKey = "list-all-models-last-known"
+
+// lastKnownPoll is the failed first-page poll a last-known pass stands in for.
+type lastKnownPoll struct {
+	provider schemas.ModelProvider // the provider the poll named; its failure status names it
+	err      *schemas.BifrostError
+}
 
 // isExpectedListModelsError reports whether a per-provider list failure is one the aggregate
 // stays silent about: the provider has no keys, does not support listing, or is blocked.
@@ -728,17 +734,18 @@ func (bifrost *Bifrost) lastKnownListModelsShortCircuit(ctx *schemas.BifrostCont
 	if req.RequestType != schemas.ListModelsRequest || req.ListModelsRequest == nil {
 		return nil
 	}
-	pollErr, ok := ctx.Value(listAllModelsLastKnownKey).(*schemas.BifrostError)
-	if !ok || pollErr == nil {
+	poll, ok := ctx.Value(listAllModelsLastKnownKey).(*lastKnownPoll)
+	if !ok || poll == nil {
 		return nil
 	}
 	listReq := req.ListModelsRequest
 	models := bifrost.lastKnownModelsFromCatalog(listReq.Provider, listReq.Unfiltered)
 	if len(models) == 0 {
-		errCopy := *pollErr
+		errCopy := *poll.err
 		return &schemas.LLMPluginShortCircuit{Error: &errCopy}
 	}
-	return &schemas.LLMPluginShortCircuit{Response: &schemas.BifrostResponse{ListModelsResponse: lastKnownListModels(listReq.Provider, models, pollErr)}}
+	// The models are the selected provider's; the failure status stays the polled provider's.
+	return &schemas.LLMPluginShortCircuit{Response: &schemas.BifrostResponse{ListModelsResponse: lastKnownListModels(poll.provider, models, poll.err)}}
 }
 
 // stripClientRawFields removes the raw request/response bytes that were captured only for
@@ -791,16 +798,18 @@ func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, pollReq
 	// request they get, so the pass runs on its own copy, taken after the poll's pre-hooks routed it.
 	passReq := *req
 	req = &passReq
-	models := bifrost.lastKnownModelsFromCatalog(req.Provider, req.Unfiltered)
-	if len(models) == 0 {
+	// The catalog is read for the provider the pass's pre-hooks select, so only its presence is
+	// checked here: the short-circuit answers with the poll's error when that listing is empty.
+	if _, ok := bifrost.getModelCatalog().(providerModelLister); !ok {
 		return nil
 	}
+	pollProvider := req.Provider
 	passRequestID := uuid.New().String()
 	lastKnownCtx := schemas.NewBifrostContext(ctx, time.Now().Add(listAllModelsProviderTimeout))
 	defer lastKnownCtx.Cancel()
 	lastKnownCtx.SetValue(schemas.BifrostContextKeyRequestID, passRequestID)
 	lastKnownCtx.SetValue(schemas.BifrostContextKeyParentRequestID, pollRequestID)
-	lastKnownCtx.SetValue(listAllModelsLastKnownKey, pollErr)
+	lastKnownCtx.SetValue(listAllModelsLastKnownKey, &lastKnownPoll{provider: pollProvider, err: pollErr})
 	resp, err := bifrost.ListModelsRequest(lastKnownCtx, req)
 	if err != nil {
 		bifrost.logger.Warn("last-known pass %s for provider %s (poll %s) failed: %s", passRequestID, req.Provider, pollRequestID, err.GetErrorString())
