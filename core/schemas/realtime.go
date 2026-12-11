@@ -286,6 +286,9 @@ type RealtimeError struct {
 	Code        string                     `json:"code,omitempty"`
 	Message     string                     `json:"message,omitempty"`
 	Param       string                     `json:"param,omitempty"`
+	Provider    ModelProvider              `json:"provider,omitempty"`
+	Model       string                     `json:"model,omitempty"`
+	RequestType RequestType                `json:"request_type,omitempty"`
 	ExtraParams map[string]json.RawMessage `json:"extra_params,omitempty"`
 }
 

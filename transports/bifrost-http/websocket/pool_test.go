@@ -197,7 +197,13 @@ func TestPoolCancelsStalledUpgrade(t *testing.T) {
 		_, err := pool.GetContext(ctx, key, nil, nil)
 		done <- err
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("dial ended before the server received the upgrade: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("server did not receive the WebSocket upgrade")
+	}
 	cancel()
 	select {
 	case err := <-done:

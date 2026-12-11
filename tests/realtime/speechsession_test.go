@@ -3,6 +3,7 @@ package realtime
 import (
 	"encoding/base64"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -540,4 +541,31 @@ func TestSpeech_SonioxEndsAStreamThatGetsNoMoreText(t *testing.T) {
 	c.send(speechText("But the session speaks again."), speechEnd())
 	untilSegmentDone(t, c, 2)
 	c.until("speech.audio.done")
+}
+
+func TestGnaniTimbreSpeechSession(t *testing.T) {
+	requireGateway(t)
+	vk := os.Getenv("BIFROST_VIRTUAL_KEY")
+	if vk == "" {
+		t.Skip("configure a Gnani-enabled gateway and set its BIFROST_VIRTUAL_KEY")
+	}
+	for _, tt := range []struct{ model, voice string }{{"timbre-v2.5", "Nalini"}, {"timbre-v3.0", "Avinash"}} {
+		t.Run(tt.model, func(t *testing.T) {
+			c := connect(t, dial{route: speechRoute, token: vk})
+			c.send(speechConfig("gnani/"+tt.model, tt.voice, map[string]any{"language_code": "en-IN", "audio_config": map[string]any{"sample_rate": 16000}}))
+			created := c.until("speech.session.created")
+			require.Equal(t, "pcm", created[0].Get("session.response_format").String())
+			require.EqualValues(t, 16000, created[0].Get("session.sample_rate").Int())
+			c.send(speechText("This text is cancelled before synthesis."), speechCancel())
+			c.until("speech.cancelled")
+			c.send(speechText("Good morning."), speechFlush(), speechText("Welcome home."), speechEnd())
+			for segment := 2; segment <= 3; segment++ {
+				audioBytes := untilSegmentDone(t, c, segment)
+				require.Greater(t, audioBytes, 3200)
+				require.Zero(t, audioBytes%2)
+			}
+			done := c.until("speech.audio.done")
+			require.EqualValues(t, len("Good morning.Welcome home."), done[0].Get("usage.input_chars").Int())
+		})
+	}
 }

@@ -123,6 +123,13 @@ func (c *UpstreamConn) Age() time.Duration {
 	return time.Since(c.createdAt)
 }
 
+// SetReadLimit bounds a complete upstream message, including its continuation frames.
+func (c *UpstreamConn) SetReadLimit(limit int64) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	c.conn.SetReadLimit(limit)
+}
+
 // SetReadDeadline sets the read deadline on the underlying connection.
 func (c *UpstreamConn) SetReadDeadline(t time.Time) error {
 	return c.conn.SetReadDeadline(t)
