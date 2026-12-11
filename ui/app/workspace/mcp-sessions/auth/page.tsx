@@ -37,6 +37,7 @@ import {
 } from "@/lib/store";
 import { MCPFlowDetail } from "@/lib/types/mcpSessions";
 import { MCPHeadersFlowDetail } from "@/lib/types/mcpPerUserHeaders";
+import { missingHeaderKeys } from "@/lib/utils/mcpCredential";
 import { Link } from "@tanstack/react-router";
 import { CheckCircle2, ExternalLink, Fingerprint, KeyRound, Loader2, LogIn, ShieldCheck, TriangleAlert, UserRound } from "lucide-react";
 import { useQueryState } from "nuqs";
@@ -45,6 +46,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import i18n from "@/lib/i18n";
 import { getCurrentAppPath } from "@/lib/utils/basePath";
+import { isHttpUrl } from "@/lib/utils/httpUrl";
 import { buildLoginHref } from "@/lib/utils/loginGoto";
 import { ToolsPendingNotice } from "../views/toolsPendingNotice";
 
@@ -156,6 +158,15 @@ function OAuthAuthView() {
 	const handleAuthenticate = async () => {
 		try {
 			const res = await startFlow(flowId).unwrap();
+			// The browser is only sent to a web address; anything else is a bad provider configuration.
+			if (!isHttpUrl(res.authorize_url)) {
+				toast({
+					title: t("sessions.auth.startFailed"),
+					description: t("registry.authorizer.oauth.checkProvider"),
+					variant: "destructive",
+				});
+				return;
+			}
 			window.location.href = res.authorize_url;
 		} catch (err) {
 			toast({
@@ -345,6 +356,8 @@ function HeadersAuthView({ flowId }: { flowId: string }) {
 					requiredKeys={detail.required_header_keys}
 					adminHeaderKeys={detail.admin_header_keys}
 					previouslySubmittedKeys={detail.submitted_keys}
+					// Keys added after the stored credential was saved; a first submission marks none.
+					newKeys={detail.submitted_keys?.length ? missingHeaderKeys(detail.required_header_keys, detail.submitted_keys) : []}
 					onSubmit={handleSubmit}
 					busy={submitting}
 					submitLabel={isEdit ? tc("save") : t("sessions.auth.submit")}

@@ -6,7 +6,7 @@ icon: "scale-balanced"
 
 ## Overview
 
-Nace is a decision provider serving Drex models. Bifrost converts typed decision questions to Nace's System One API and normalizes the answers. See the [Drex documentation](https://console.nace.ai/docs) for the upstream API.
+Nace serves Drex Max v2 for decisions over text and images. Bifrost converts typed decision questions to Nace's System One API and normalizes the answers. See the [Drex documentation](https://console.nace.ai/docs) for the upstream API.
 
 ### Supported Operations
 
@@ -20,7 +20,7 @@ Nace is a decision provider serving Drex models. Bifrost converts typed decision
 | Embeddings | ❌ | ❌ | - |
 
 <Note>
-**Unsupported operations:** Every operation other than decisions and model listing returns `UnsupportedOperationError`. Image input to a decision is supported on the Drex Max models below; image generation is unsupported.
+**Unsupported operations:** Every operation other than decisions and model listing returns `UnsupportedOperationError`. Image input to a decision is supported on Drex Max v2; image generation is unsupported.
 
 **Model listing:** Bifrost calls Nace's live `GET /v1/models`. The listing is subject to the key's allowed and blocked models.
 </Note>
@@ -51,7 +51,7 @@ Use **Edit Provider Config** if you need to change the base URL.
         {
           "name": "nace-key",
           "value": "env.NACE_API_KEY",
-          "models": ["*"],
+          "models": ["drex-max-v2"],
           "weight": 1
         }
       ],
@@ -81,7 +81,7 @@ curl -X POST http://localhost:8080/api/providers/nace/keys \
   -d '{
     "name": "nace-key",
     "value": "env.NACE_API_KEY",
-    "models": ["*"],
+    "models": ["drex-max-v2"],
     "weight": 1
   }'
 ```
@@ -96,17 +96,17 @@ case schemas.Nace:
     return []schemas.Key{{
         Name:   "nace-key",
         Value:  *schemas.NewSecretVar("env.NACE_API_KEY"),
-        Models: []string{"*"},
+        Models: []string{"drex-max-v2"},
         Weight: 1,
     }}, nil
 ```
 
-Return `&schemas.ProviderConfig{}` from `GetConfigForProvider` for the default endpoint, or set `NetworkConfig.BaseURL` for an override. After [initializing the client](/quickstart/go-sdk/setting-up), call decisions with `Provider: schemas.Nace` and `Model: "drex-v2.0"`; see the [Go SDK decision example](/quickstart/go-sdk/decisions#basic-example).
+Return `&schemas.ProviderConfig{}` from `GetConfigForProvider` for the default endpoint, or set `NetworkConfig.BaseURL` for an override. After [initializing the client](/quickstart/go-sdk/setting-up), call decisions with `Provider: schemas.Nace` and `Model: "drex-max-v2"`; see the [Go SDK decision example](/quickstart/go-sdk/decisions#basic-example).
 
 </Tab>
 </Tabs>
 
-Bifrost sends `Authorization: Bearer <key>`, `X-Nace-Client: bifrost/<version>`, and `User-Agent: bifrost/<version>` on decision and model-list requests. The version is sanitized and the client identifier is capped at 64 bytes; a version that is empty after sanitization uses `dev`.
+Bifrost sends `Authorization: Bearer <key>`, `X-Nace-Client: bifrost/<version>`, and a default `User-Agent: bifrost/<version>` on decision and model-list requests. An operator can override the User-Agent. The version is sanitized and the client identifier is capped at 64 bytes; a version that is empty after sanitization uses `dev`.
 
 ## Decisions API
 
@@ -125,7 +125,7 @@ Decisions reach Nace's `POST /v1/systemone`; model listing calls its live `GET /
 curl -X POST http://localhost:8080/v1/decisions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "nace/drex-v2.0",
+    "model": "nace/drex-max-v2",
     "input": "The customer was charged twice and requests a refund.",
     "questions": [{
       "type": "predicate",
@@ -144,7 +144,7 @@ curl -X POST http://localhost:8080/v1/decisions \
 
 ## Images
 
-The active image-capable models are `drex-max-v1.1` and `drex-max-finance`. Retired IDs, including `drex-v1.5` and `drex-max`, forward to `drex-max-v1.1` and accept images. On `/v1/decisions` and `/openai/v1/decisions`, the pinned text-only ID `drex-v2.0` rejects `input_image` parts before an upstream request. Mutable aliases and retired IDs are sent unchanged to Nace, which resolves the current target and validates its image capability. The live catalog's `alias_for` determines the capabilities advertised for an alias.
+Drex Max v2 accepts text and images on both unified decision routes. For a native alias, Nace resolves the submitted ID and validates the serving model’s capabilities.
 
 On these two routes, send ordered inline `input_image` parts without an `id` in message `content` or tool-result `output`. Bifrost removes them from the message state and sends a top-level `images` array to Nace in encounter order, preserving tool results and their `call_id`. Images must be base64 data or PNG, JPEG, or WebP base64 data URLs. Bifrost rejects any other value that is not base64 or a supported data URL, such as an HTTP URL, and rejects image asset references. Bifrost accepts at most eight images, with a 16 MiB decoded limit per image.
 
@@ -164,35 +164,21 @@ Nace uses the [TypeSafe question and state conversion](/providers/supported-prov
 
 Upstream HTTP status codes are preserved. Nace's `error.message` maps to the Bifrost error message, and `error.type` maps to its type when present. Shared provider error handling retains `Retry-After` for retry scheduling.
 
-Invalid converted requests, including `input_image` parts on `drex-v2.0` and `box` questions, return HTTP 400 with `caller_invalid_request` before an upstream call. When raw responses are enabled, non-JSON upstream errors are retained as strings so the gateway error remains valid JSON.
+Invalid converted requests, including malformed inline images and `box` questions, return HTTP 400 with `caller_invalid_request` before an upstream call. When raw responses are enabled, non-JSON upstream errors are retained as strings so the gateway error remains valid JSON.
 
 ## Model Naming
 
-The provider recognizes these model IDs for metadata and image support. Other IDs and mutable aliases are forwarded to Nace for validation. Availability comes from the live model list. Explicitly allowed models omitted from that listing retain known metadata, including their configured aliases; unknown models do not receive inferred pricing.
+Use `nace/drex-max-v2` to pin Drex Max v2. To check what your key can access, query Nace directly:
 
-| Model | Input |
-|-------|-------|
-| `drex-v2.0` | Text |
-| `drex-max-v1.1` | Text and images |
-| `drex-max-finance` | Text and images |
+```bash
+curl -sS https://console.nace.ai/v1/models -H "Authorization: Bearer $NACE_API_KEY" |
+  jq '.models[] | {name, alias_for}'
+```
 
-| Alias or retired ID | Resolves to |
-|---------------------|-------------|
-| `drex-latest` | `drex-max-v1.1` |
-| `nacedm-latest` | `drex-max-v1.1` |
-| `drex-v1.0` | `drex-max-v1.1` |
-| `drex-v1.1` | `drex-max-v1.1` |
-| `drex-v1.5` | `drex-max-v1.1` |
-| `drex-max` | `drex-max-v1.1` |
-
-These are fallback metadata mappings when the catalog does not supply `alias_for`; the live mapping takes precedence. The requested ID is sent upstream unchanged after stripping the `nace/` routing prefix, so moving an alias does not require restarting Bifrost.
+A row with `alias_for` names a redirect. The live catalog currently points `drex-latest` to `drex-max-v2` and the retired `drex-v2.0` to `drex-max-v1.2`. The gateway preserves the requested native ID when forwarding a decision. Other models and previews depend on the key. For installations whose datasheet lacks Drex Max v2, the repository’s `examples/configs/withnacedecisions/config.json` includes its pricing and input limit.
 
 ## Complexity Router
 
-Use `nace/drex-v2.0` as the [Complexity Router decision model](/features/routers#choosing-the-decision-model) by setting `decision.provider` to `nace` and `decision.model` to `drex-v2.0`. The default remains `typesafe/jev-latest` when both are omitted.
+Use `nace/drex-max-v2` as the [Complexity Router decision model](/features/routers#choosing-the-decision-model) by setting `decision.provider` to `nace` and `decision.model` to `drex-max-v2`. The default remains `typesafe/jev-latest` when both are omitted.
 
 In **Models** > **Complexity Router**, open **Edit model configuration**, select **Nace**, then choose a Drex model from its live listing.
-
-<Frame>
-  <img src="/media/ui-complexity-router-nace-model.png" alt="Complexity Router model configuration with Nace selected and drex-v2.0 chosen from the Drex model list" />
-</Frame>

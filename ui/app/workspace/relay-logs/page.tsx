@@ -1,4 +1,5 @@
 import { LogsVolumeChart } from "@/app/workspace/logs/views/logsVolumeChart";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import { useTranslation } from "react-i18next";
 import { RelayFilterSidebar } from "@/components/filters/relayFilterSidebar";
 import FullPageLoader from "@/components/fullPageLoader";
@@ -12,7 +13,6 @@ import {
 	useGetRelayLogLatencyHistogramQuery,
 	useGetRelayLogsQuery,
 	useGetRelayLogStatsQuery,
-	useGetUserAgentMappingsQuery,
 	useLazyGetRelayLogsQuery,
 } from "@/lib/store";
 import type { RelayLog, RelayLogFilters, RelayLogPagination } from "@/lib/types/relays";
@@ -40,7 +40,7 @@ export default function RelayLogsPage() {
 	const [deleteLogs] = useDeleteRelayLogsMutation();
 	// Lazy query kept only for handleLogNavigate (fetches the adjacent page on demand).
 	const [triggerGetLogs] = useLazyGetRelayLogsQuery();
-	const { data: userAgentMappingsData } = useGetUserAgentMappingsQuery();
+	const customAppIcons = useCustomAppIcons();
 	const defaultTimeRange = useMemo(() => dateUtils.getDefaultTimeRange(), []);
 	const { search } = useLocation();
 	const hasExplicitTimeRange = (search as Record<string, unknown>)?.start_time && (search as Record<string, unknown>)?.end_time;
@@ -68,6 +68,7 @@ export default function RelayLogsPage() {
 			request_id: parseAsSafeString.withDefault(""),
 			session_id: parseAsSafeString.withDefault(""),
 			job_id: parseAsSafeString.withDefault(""),
+			unpriced: parseAsBoolean.withDefault(false),
 			parent_request_id: parseAsSafeString.withDefault(""),
 			agent_correlation_id: parseAsSafeString.withDefault(""),
 			search: parseAsSafeString.withDefault(""),
@@ -108,6 +109,7 @@ export default function RelayLogsPage() {
 			request_id: urlState.request_id || undefined,
 			session_id: urlState.session_id || undefined,
 			job_id: urlState.job_id || undefined,
+			unpriced: urlState.unpriced || undefined,
 			parent_request_id: urlState.parent_request_id || undefined,
 			agent_correlation_id: urlState.agent_correlation_id || undefined,
 			search: urlState.search || undefined,
@@ -221,6 +223,7 @@ export default function RelayLogsPage() {
 				request_id: next.request_id ?? "",
 				session_id: next.session_id ?? "",
 				job_id: next.job_id ?? "",
+				unpriced: next.unpriced ?? false,
 				parent_request_id: next.parent_request_id ?? "",
 				agent_correlation_id: next.agent_correlation_id ?? "",
 				search: next.search ?? "",
@@ -319,15 +322,6 @@ export default function RelayLogsPage() {
 	);
 
 	// Custom app icons from user-agent mappings, keyed by app name (as the LLM and MCP log tables).
-	const customAppIcons = useMemo(() => {
-		const icons: Record<string, string> = {};
-		for (const mapping of userAgentMappingsData?.mappings ?? []) {
-			if (mapping.app && mapping.logo && mapping.logo_mime) {
-				icons[mapping.app] = `data:${mapping.logo_mime};base64,${mapping.logo}`;
-			}
-		}
-		return icons;
-	}, [userAgentMappingsData?.mappings]);
 	const columns = useMemo(
 		() => createRelayColumns(handleDelete, hasDeleteAccess, customAppIcons, t, handleFilterBySessionId),
 		[customAppIcons, handleDelete, hasDeleteAccess, t, handleFilterBySessionId],

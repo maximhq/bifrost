@@ -473,21 +473,32 @@ func TestToResponsesMessages_ToolResultBlocksUseResponsesInputTypes(t *testing.T
 		Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{
 			{Type: ChatContentBlockTypeText, Text: Ptr("18C, light rain"), CacheControl: &CacheControl{Type: CacheControlTypeEphemeral}},
 			{Type: ChatContentBlockTypeImage, ImageURLStruct: &ChatInputImage{URL: "https://example.com/radar.png"}},
+			{Type: ChatContentBlockTypeFile, File: &ChatInputFile{FileURL: Ptr("s3://bucket/document.pdf"), Filename: Ptr("pack.pdf"), FileType: Ptr("application/pdf")}},
+			{Type: ChatContentBlockTypeFile, File: &ChatInputFile{FileContent: json.RawMessage(`[{"type":"text","text":"Budget."}]`), Filename: Ptr("pack")}, Citations: &Citations{Enabled: Ptr(true)}},
 		}},
 	}
-	want := []ResponsesMessageContentBlockType{ResponsesInputMessageContentBlockTypeText, ResponsesInputMessageContentBlockTypeImage}
+	want := []ResponsesMessageContentBlockType{ResponsesInputMessageContentBlockTypeText, ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockTypeFile, ResponsesInputMessageContentBlockTypeFile}
 
 	check := func(t *testing.T, name string, msg *ResponsesMessage) {
 		if msg == nil || msg.Type == nil || *msg.Type != ResponsesMessageTypeFunctionCallOutput {
 			t.Fatalf("%s: expected a function_call_output message, got %#v", name, msg)
 		}
 		out := msg.ResponsesToolMessage.Output
-		if out == nil || out.ResponsesFunctionToolCallOutputBlocks == nil || len(out.ResponsesFunctionToolCallOutputBlocks) != 2 {
-			t.Fatalf("%s: expected 2 output blocks, got %#v", name, out)
+		if out == nil || out.ResponsesFunctionToolCallOutputBlocks == nil || len(out.ResponsesFunctionToolCallOutputBlocks) != len(want) {
+			t.Fatalf("%s: expected 4 output blocks, got %#v", name, out)
 		}
 		for i, b := range out.ResponsesFunctionToolCallOutputBlocks {
 			if b.Type != want[i] {
 				t.Errorf("%s: output[%d].type = %q, want %q", name, i, b.Type, want[i])
+			}
+			if file := cm.Content.ContentBlocks[i].File; file != nil {
+				expected := &ResponsesInputMessageContentBlockFile{FileData: file.FileData, FileURL: file.FileURL, FileContent: file.FileContent, Filename: file.Filename, FileType: file.FileType}
+				if !reflect.DeepEqual(expected, b.ResponsesInputMessageContentBlockFile) {
+					t.Errorf("%s: output[%d] lost file data: %+v", name, i, b.ResponsesInputMessageContentBlockFile)
+				}
+				if !reflect.DeepEqual(cm.Content.ContentBlocks[i].Citations, b.Citations) {
+					t.Errorf("%s: output[%d] lost citation settings", name, i)
+				}
 			}
 		}
 		if out.ResponsesFunctionToolCallOutputBlocks[0].CacheControl == nil {
@@ -501,6 +512,19 @@ func TestToResponsesMessages_ToolResultBlocksUseResponsesInputTypes(t *testing.T
 		t.Fatalf("ToResponsesMessages: expected 1 message, got %d", len(msgs))
 	}
 	check(t, "ToResponsesMessages", &msgs[0])
+}
+
+func BenchmarkToResponsesMessagesToolFileURL(b *testing.B) {
+	message := ChatMessage{
+		Role: ChatMessageRoleTool, ChatToolMessage: &ChatToolMessage{ToolCallID: Ptr("call_document")},
+		Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{{
+			Type: ChatContentBlockTypeFile, File: &ChatInputFile{FileURL: Ptr("s3://bucket/document.pdf"), Filename: Ptr("pack.pdf")},
+		}}},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		message.ToResponsesMessages()
+	}
 }
 
 // TestToResponsesToolMessage_MarksAFailedToolResult pins that a tool result the chat surface marks
@@ -2349,6 +2373,25 @@ func TestReasoningModeSurvivesChatResponsesConversion(t *testing.T) {
 	if back.Params == nil || back.Params.Reasoning == nil || back.Params.Reasoning.Mode == nil ||
 		*back.Params.Reasoning.Mode != "pro" {
 		t.Fatalf("responses->chat dropped reasoning.mode: %+v", back.Params)
+	}
+}
+
+// reasoning.block_binding must survive the chat<->responses conversion, also when it is the
+// only reasoning field set.
+func TestReasoningBlockBindingSurvivesChatResponsesConversion(t *testing.T) {
+	chat := &BifrostChatRequest{
+		Model:  "claude-sonnet-5-5",
+		Params: &ChatParameters{Reasoning: &ChatReasoning{BlockBinding: &ReasoningBlockBinding{PrefixMismatchBehavior: Ptr("drop_block")}}},
+	}
+	responses := chat.ToResponsesRequest()
+	if responses.Params == nil || responses.Params.Reasoning == nil || responses.Params.Reasoning.BlockBinding == nil ||
+		responses.Params.Reasoning.BlockBinding.PrefixMismatchBehavior == nil || *responses.Params.Reasoning.BlockBinding.PrefixMismatchBehavior != "drop_block" {
+		t.Fatalf("chat->responses dropped reasoning.block_binding: %+v", responses.Params)
+	}
+	back := responses.ToChatRequest()
+	if back.Params == nil || back.Params.Reasoning == nil || back.Params.Reasoning.BlockBinding == nil ||
+		back.Params.Reasoning.BlockBinding.PrefixMismatchBehavior == nil || *back.Params.Reasoning.BlockBinding.PrefixMismatchBehavior != "drop_block" {
+		t.Fatalf("responses->chat dropped reasoning.block_binding: %+v", back.Params)
 	}
 }
 

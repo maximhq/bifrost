@@ -76,13 +76,8 @@ func (provider *NaceProvider) listModelsByKey(ctx *schemas.BifrostContext, key s
 	return response, nil
 }
 
-// ToBifrostModel attaches native catalog metadata, decision capability and known pricing.
+// ToBifrostModel preserves native catalog metadata. The gateway enriches limits and pricing from its datasheet.
 func ToBifrostModel(native NaceModel, provider schemas.ModelProvider) schemas.Model {
-	model := native.Name
-	if native.AliasFor != nil {
-		model = *native.AliasFor
-	}
-	model = resolveModelAlias(model)
 	entry := schemas.Model{ID: string(provider) + "/" + native.Name, Name: schemas.Ptr(native.Name), Description: schemas.Ptr(native.Description), OwnedBy: schemas.Ptr("nace"), SupportedMethods: []string{"decisions"}}
 	if date, err := time.Parse("2006-01-02", native.ReleaseDate); err == nil {
 		entry.Created = schemas.Ptr(date.Unix())
@@ -91,18 +86,5 @@ func ToBifrostModel(native NaceModel, provider schemas.ModelProvider) schemas.Mo
 	if extra, err := providerUtils.MarshalSorted(native); err == nil {
 		entry.ProviderExtra = extra
 	}
-	switch model {
-	case "drex-v2.0", "drex-max-v1.1", "drex-max-finance":
-		entry.MaxInputTokens = schemas.Ptr(262144)
-		entry.Pricing = &schemas.Pricing{Prompt: schemas.Ptr("0.00000003"), Completion: schemas.Ptr("0")}
-	}
-	if entry.MaxInputTokens != nil {
-		entry.ContextLength = schemas.Ptr(*entry.MaxInputTokens)
-	}
-	modalities := []string{"text"}
-	if readsImages(model) {
-		modalities = append(modalities, "image")
-	}
-	entry.Architecture = &schemas.Architecture{InputModalities: modalities, OutputModalities: []string{"text"}}
 	return entry
 }

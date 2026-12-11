@@ -17,6 +17,9 @@ const (
 	// ProviderJobKindInteraction is a stored run the provider reports on every read, such as a
 	// Gemini Interaction reached through passthrough.
 	ProviderJobKindInteraction = "interaction"
+	// ProviderJobKindResponse is a Responses API response created with background=true: the create
+	// answers before the model runs, and the usage appears on a later retrieve.
+	ProviderJobKindResponse = "response"
 )
 
 // Accounting lifecycle states for a TableProviderJob.
@@ -44,7 +47,7 @@ const (
 // can be re-claimed by another runner, and every advance/complete is fenced on
 // RunnerID so a former owner cannot stomp a re-claimed job.
 type TableProviderJob struct {
-	ID string `gorm:"primaryKey;type:varchar(512)" json:"id"`
+	ID string `gorm:"primaryKey;type:text" json:"id"` // holds the provider job id, which has no length cap
 	// Kind discriminates the job family. Rows written before the column existed
 	// default to batch, which is what every one of them was.
 	Kind     string `gorm:"type:varchar(50);not null;default:'batch';uniqueIndex:idx_batch_jobs_identity_v2,priority:2;index:idx_batch_jobs_sweeper_v2,priority:1;index:idx_batch_jobs_due,priority:1,where:next_check_at IS NOT NULL" json:"kind"`
@@ -52,9 +55,9 @@ type TableProviderJob struct {
 	// JobID is the provider-side identifier: a batch id, a video id. The column is
 	// still named batch_id — renaming it would break old pods mid-rolling-deploy
 	// for no gain.
-	JobID    string `gorm:"column:batch_id;type:varchar(255);uniqueIndex:idx_batch_jobs_identity_v2,priority:3;not null" json:"batch_id"`
+	JobID    string `gorm:"column:batch_id;type:text;uniqueIndex:idx_batch_jobs_identity_v2,priority:3;not null" json:"batch_id"`
 	Model    string `gorm:"type:varchar(255)" json:"model,omitempty"`
-	Endpoint string `gorm:"type:varchar(255)" json:"endpoint,omitempty"`
+	Endpoint string `gorm:"type:text" json:"endpoint,omitempty"` // a relay job's route glob, which has no length cap
 
 	// Params is the kind's JSON-encoded request dimensions, captured at submission.
 	// It is load-bearing for video: a provider's retrieve response usually reports
@@ -62,7 +65,7 @@ type TableProviderJob struct {
 	// on exist nowhere else by the time settlement runs.
 	Params *string `gorm:"type:text" json:"params,omitempty"`
 
-	ProviderStatus string  `gorm:"type:varchar(50)" json:"provider_status,omitempty"`
+	ProviderStatus string  `gorm:"type:text" json:"provider_status,omitempty"` // a relay job's status is any field the admin picks, so no length cap
 	InputFileID    string  `gorm:"type:varchar(255);index:idx_batch_jobs_input_file_id" json:"input_file_id,omitempty"`
 	OutputFileID   *string `gorm:"type:varchar(255);index:idx_batch_jobs_output_file_id" json:"output_file_id,omitempty"`
 	ErrorFileID    *string `gorm:"type:varchar(255);index:idx_batch_jobs_error_file_id" json:"error_file_id,omitempty"`

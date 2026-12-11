@@ -8,13 +8,14 @@ Use the Go SDK to get structured judgments - probabilities, choices, and rubric 
 
 Provider/model examples:
 - TypeSafe: `Provider: schemas.Typesafe`, `Model: "jev-1.13.0"` (aliases: `jev-latest`, `jev-preview`)
-- [Nace](/providers/supported-providers/nace): `Provider: schemas.Nace`, `Model: "drex-v2.0"` (images require a Drex Max model)
+- [Nace](/providers/supported-providers/nace): `Provider: schemas.Nace`, `Model: "drex-max-v2"` (text and inline images)
 - OpenAI: `Provider: schemas.OpenAI`, `Model: "gpt-6-luna"`
 - OpenRouter: `Provider: schemas.OpenRouter`, `Model: "~typesafe/jev-latest"`
 - Cloudflare: `Provider: schemas.Cloudflare`, `Model: "clef-flash"` (the key needs `CloudflareKeyConfig.AccountID`)
 - Perplexity: `Provider: schemas.Perplexity`, `Model: "pplx-decider-v1.1-27b"` or `"pplx-decider-v1-27b"`
 - Baseten: `Provider: schemas.Baseten`, `Model: "decision-models/baseten-joey-2b-latest"` (or `baseten-elephant-9b-latest`, `baseten-mammoth-27b-latest`)
 - Gemini: `Provider: schemas.Gemini`, `Model: "gemini-decision-1"`
+- Fireworks: `Provider: schemas.Fireworks`, `Model: "accounts/fireworks/models/rune"`
 - Ollama: `Provider: schemas.Ollama`, `Model: "nimble"` (any pulled System One model)
 - Azure: `Provider: schemas.Azure`, `Model: "Microsoft-Decision-1"` (a key alias maps it to your deployment)
 - Databricks: `Provider: schemas.Databricks`, `Model: "ai_decide"` or a System One model such as `"system.ai.openjev-qwen35-4b"` or `"system.ai.typesafeai-jev-1-14-0"` (the key needs `DatabricksKeyConfig.WorkspaceURL`)
@@ -46,6 +47,9 @@ func (a *MyAccount) GetKeysForProvider(ctx context.Context, provider schemas.Mod
 func (a *MyAccount) GetConfigForProvider(provider schemas.ModelProvider) (*schemas.ProviderConfig, error) {
 	return &schemas.ProviderConfig{}, nil
 }
+
+// An Account also serves its MCP clients: GetConfiguredMCPClients, GetConfigForMCPClient and
+// GetConfigForMCPClientByName, as in the setup guide (an app with none returns none).
 ```
 
 ```go

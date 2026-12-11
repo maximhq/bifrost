@@ -410,49 +410,105 @@ Deleting a config.json-declared client from the dashboard is temporary: the file
 
 ## Go SDK Setup
 
-Configure MCP in your Bifrost initialization:
+Your `Account` serves MCP clients the way it serves providers: `GetConfiguredMCPClients` lists their IDs, and `GetConfigForMCPClient` and `GetConfigForMCPClientByName` return a client's configuration. Each client needs an `ID`. Bifrost reads the configuration from the Account whenever it needs it, so the Account must keep serving a client for as long as it stays connected. Bifrost keeps the configuration your Account returns without copying it, so never edit a served configuration in place: serve a changed configuration as a new value, then call `UpdateMCPClient`. `bifrost.Init` connects nothing; call `ConnectConfiguredMCPClients` after registering your plugins, so their connection hooks see every client.
 
 ```go
 package main
 
 import (
     "context"
+    "fmt"
+    "sync"
+
     bifrost "github.com/maximhq/bifrost/core"
     "github.com/maximhq/bifrost/core/schemas"
 )
 
-func main() {
-    mcpConfig := &schemas.MCPConfig{
-        ClientConfigs: []*schemas.MCPClientConfig{
-            {
-                Name:             "filesystem",
-                ConnectionType:   schemas.MCPConnectionTypeSTDIO,
-                IsPingAvailable:  true,  // Use lightweight ping for health checks
-                StdioConfig: &schemas.MCPStdioConfig{
-                    Command: "npx",
-                    Args:    []string{"-y", "@anthropic/mcp-filesystem"},
-                    Envs:    []string{"HOME", "PATH"},
-                },
-                ToolsToExecute: []string{"*"},
-            },
-            {
-                Name:             "web_search",
-                ConnectionType:   schemas.MCPConnectionTypeHTTP,
-                ConnectionString: bifrost.Ptr("http://localhost:3001/mcp"),
-                IsPingAvailable:  false,  // Use listTools for health checks
-                ToolsToExecute:   []string{"search", "fetch_url"},
-            },
-        },
+type MyAccount struct {
+    // ... provider fields and methods as in the Go SDK setup guide ...
+    mu         sync.RWMutex                        // guards mcpClients, which can change while Bifrost runs
+    mcpClients map[string]*schemas.MCPClientConfig // by client ID
+}
+
+func (a *MyAccount) GetConfiguredMCPClients() ([]string, error) {
+    a.mu.RLock()
+    defer a.mu.RUnlock()
+    ids := make([]string, 0, len(a.mcpClients))
+    for id := range a.mcpClients {
+        ids = append(ids, id)
     }
+    return ids, nil
+}
+
+func (a *MyAccount) GetConfigForMCPClient(id string) (*schemas.MCPClientConfig, error) {
+    a.mu.RLock()
+    defer a.mu.RUnlock()
+    if config, ok := a.mcpClients[id]; ok {
+        return config, nil
+    }
+    return nil, fmt.Errorf("MCP client %s not configured", id)
+}
+
+func (a *MyAccount) GetConfigForMCPClientByName(name string) (*schemas.MCPClientConfig, error) {
+    a.mu.RLock()
+    defer a.mu.RUnlock()
+    for _, config := range a.mcpClients {
+        if config.Name == name {
+            return config, nil
+        }
+    }
+    return nil, fmt.Errorf("MCP client %s not configured", name)
+}
+
+// setMCPClient serves config for its client ID, replacing what was served before.
+// Pass a new value; never edit a configuration the Account already serves.
+func (a *MyAccount) setMCPClient(config *schemas.MCPClientConfig) {
+    a.mu.Lock()
+    defer a.mu.Unlock()
+    a.mcpClients[config.ID] = config
+}
+
+// deleteMCPClient stops serving the client with this ID.
+func (a *MyAccount) deleteMCPClient(id string) {
+    a.mu.Lock()
+    defer a.mu.Unlock()
+    delete(a.mcpClients, id)
+}
+
+func main() {
+    account := &MyAccount{mcpClients: map[string]*schemas.MCPClientConfig{
+        "filesystem": {
+            ID:              "filesystem",
+            Name:            "filesystem",
+            ConnectionType:  schemas.MCPConnectionTypeSTDIO,
+            IsPingAvailable: schemas.Ptr(true), // Use lightweight ping for health checks
+            StdioConfig: &schemas.MCPStdioConfig{
+                Command: "npx",
+                Args:    []string{"-y", "@anthropic/mcp-filesystem"},
+                Envs:    []string{"HOME", "PATH"},
+            },
+            ToolsToExecute: []string{"*"},
+        },
+        "web_search": {
+            ID:               "web_search",
+            Name:             "web_search",
+            ConnectionType:   schemas.MCPConnectionTypeHTTP,
+            ConnectionString: schemas.NewSecretVar("http://localhost:3001/mcp"),
+            IsPingAvailable:  schemas.Ptr(false), // Use listTools for health checks
+            ToolsToExecute:   []string{"search", "fetch_url"},
+        },
+    }}
 
     client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-        Account:   account,
-        MCPConfig: mcpConfig,
-        Logger:    bifrost.NewDefaultLogger(schemas.LogLevelInfo),
+        Account: account,
+        Logger:  bifrost.NewDefaultLogger(schemas.LogLevelInfo),
     })
     if err != nil {
         panic(err)
     }
+
+    // Dial the MCP clients the Account lists. It returns once each has been tried.
+    client.ConnectConfiguredMCPClients(context.Background(), nil)
 }
 ```
 
@@ -567,9 +623,7 @@ mcpConfig := &schemas.MCPConfig{
         CodeModeBindingLevel:  schemas.CodeModeBindingLevelServer,
         DisableAutoToolInject: true,
     },
-    ClientConfigs: []*schemas.MCPClientConfig{
-        { Name: "filesystem", ConnectionType: schemas.MCPConnectionTypeSTDIO, /* ... */ },
-    },
+    // MCP clients come from the Account, not from MCPConfig (see Go SDK Setup above).
 }
 ```
 
@@ -672,9 +726,11 @@ Omitting `mcp.max_protocol_version` keeps the stored value; it never clears it. 
 ```go
 mcpConfig := &schemas.MCPConfig{
     MaxProtocolVersion: "auto",
-    ClientConfigs: []*schemas.MCPClientConfig{
-        { Name: "legacy_tools", MaxProtocolVersion: "2025-06-18", /* ... */ },
-    },
+}
+
+// A per-server override goes on the client configuration your Account serves.
+legacyTools := &schemas.MCPClientConfig{
+    ID: "legacy_tools", Name: "legacy_tools", MaxProtocolVersion: "2025-06-18", /* ... */
 }
 ```
 
@@ -712,11 +768,24 @@ Environment variables are:
 
 ## Egress Proxies
 
-HTTP and SSE MCP connections honor the standard `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` variables from the Bifrost process environment, the same way every other outbound HTTP client in the process does. This is how a deployment with no direct internet route (a locked-down VPC, or a pod behind a corporate egress proxy) reaches a public MCP server. Set the variables on the container or task definition; a `NO_PROXY` entry keeps an internal MCP server on the direct path.
+HTTP and SSE MCP connections, and the OAuth discovery, registration and token requests Bifrost makes for an OAuth client, pick their proxy per request:
 
-The `network_config.proxy_config` block in `config.json` does not apply to MCP connections. Its `enable_for_*` flags cover inference, SCIM, and API clients only.
+- **The global proxy**, when the top-level `proxy_config` (the dashboard's Proxy page) is enabled with `enable_for_api: true`. Its `no_proxy` entries, `localhost`, loopback addresses and cloud metadata endpoints connect directly. OAuth requests sent through it, and the connections of clients created while dashboard authentication was off, trust its `ca_cert_pem` for their targets as well as the system roots, so a TLS-inspecting proxy works for them; a request that goes direct or through the environment proxy never trusts it. The connections of a client an authenticated admin created do not use the global CA: under TLS inspection, set the proxy's CA as that client's own `tls_config.ca_cert_pem`. The proxy can read the traffic it inspects, OAuth client secrets and tokens included. `skip_tls_verify` covers only the connection to the proxy itself, never a target.
+- **The environment proxy** otherwise: the standard `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` variables from the Bifrost process environment, verified against the system roots. Set them on the container or task definition; a `NO_PROXY` entry keeps an internal MCP server on the direct path.
 
-The link-local and cloud-metadata block still applies when a proxy is in use: a connection string whose host is a link-local or metadata IP literal is refused before the proxy is contacted. A hostname on the proxied path is handed to the proxy unresolved, so Bifrost itself does not need to resolve public DNS in a proxy-only deployment.
+This is how a deployment with no direct internet route (a locked-down VPC, or a pod behind a corporate egress proxy) reaches a public MCP server. A provider's own `network_config.proxy_config` applies to that provider's inference only, never to MCP.
+
+The destination checks still apply when a proxy is in use, both to the MCP connection and to the OAuth requests. Bifrost checks the destination before it contacts the proxy:
+
+- An IP literal is checked as is. A link-local or cloud metadata address is always refused.
+- A hostname is resolved with Bifrost's own DNS, and every address it resolves to must pass the same check as a direct connection. For OAuth requests, a private address must be listed in `mcp_oauth_private_allowlist`, so a token endpoint whose name resolves to an internal address is not forwarded through the proxy. Their lookup waits at most 3 seconds, so a local resolver that never answers delays each proxied OAuth request by that much. A lookup that times out or fails temporarily then counts as one Bifrost cannot resolve for a client an authenticated admin created; for a client created while dashboard authentication was off the request fails with an error to retry later, while a name that does not exist is refused.
+- A hostname Bifrost cannot resolve is handed to the proxy unresolved for a client an authenticated admin created, so a proxy-only deployment with no local DNS keeps working. A client created while dashboard authentication was off may only reach public destinations: there an unresolvable name is refused for the connection and for its OAuth requests alike, since nothing can show it is public.
+
+<Warning>
+Bifrost hands the proxy the hostname, not the address it checked, and the proxy resolves the name again. If the proxy's DNS answers differently from Bifrost's (a different resolver, a split-horizon zone, or a record that changes between the two lookups), the proxy may connect to an address Bifrost would have refused. For names the proxy resolves, the proxy is the boundary: configure its own destination policy to refuse private, loopback, link-local and metadata addresses.
+</Warning>
+
+The proxy itself may sit on a private or loopback address. Bifrost sends a proxied request only to the proxy chosen for it, and a request that goes direct is checked like any other direct connection: sharing an address with the proxy grants it no exception.
 
 ---
 
@@ -984,19 +1053,39 @@ for _, mcpClient := range clients {
 // Reconnect a disconnected client
 err = client.ReconnectMCPClient("filesystem")
 
-// Add new client at runtime
-err = client.AddMCPClient(schemas.MCPClientConfig{
-    Name:           "new_client",
-    ConnectionType: schemas.MCPConnectionTypeHTTP,
-    ConnectionString: bifrost.Ptr("http://localhost:3002/mcp"),
-    ToolsToExecute: []string{"*"},
+// Add a client at runtime: serve its configuration from your Account first
+// (setMCPClient from the Go SDK Setup sample), then connect it by ID.
+account.setMCPClient(&schemas.MCPClientConfig{
+    ID:               "new_client",
+    Name:             "new_client",
+    ConnectionType:   schemas.MCPConnectionTypeHTTP,
+    ConnectionString: schemas.NewSecretVar("http://localhost:3002/mcp"),
+    ToolsToExecute:   []string{"*"},
 })
+err = client.AddMCPClient(context.Background(), "new_client")
 
-// Remove a client
+// Change a client (its tools, or Disabled to switch it off or on): copy the configuration
+// the Account serves, change the copy, serve it, then apply the change by ID.
+current, err := account.GetConfigForMCPClient("filesystem")
+updated := *current
+updated.ToolsToExecute = []string{"read_file", "list_directory"}
+account.setMCPClient(&updated)
+err = client.UpdateMCPClient("filesystem")
+
+// Changed credentials (headers, OAuth) reconnect the client instead: serve a copy
+// holding the new credentials the same way, then reconnect it by ID.
+current, err = account.GetConfigForMCPClient("web_search")
+rotated := *current
+rotated.AuthType = schemas.MCPAuthTypeHeaders
+rotated.Headers = map[string]schemas.SecretVar{
+    "Authorization": *schemas.NewSecretVar("Bearer <new token>"),
+}
+account.setMCPClient(&rotated)
+err = client.UpdateMCPClientCredentials("web_search")
+
+// Remove a client, then stop serving it from the Account
 err = client.RemoveMCPClient("old_client")
-
-// Edit client tools
-err = client.EditMCPClientTools("filesystem", []string{"read_file", "list_directory"})
+account.deleteMCPClient("old_client")
 ```
 
 </Tab>
@@ -1065,13 +1154,13 @@ curl -X PUT http://localhost:8080/api/mcp/client/{id} \
 
 #### Via Go SDK
 
+Serve a copy of the client's configuration with `IsPingAvailable` changed, then apply it. `filesystem` is the configuration your Account serves for the client; copy it rather than editing it in place:
+
 ```go
-err := client.EditMCPClient(context.Background(), schemas.MCPClientConfig{
-    ID:               "filesystem",
-    Name:             "filesystem",
-    IsPingAvailable:  false,  // Use listTools instead of ping
-    ToolsToExecute:   []string{"*"},
-})
+updated := *filesystem
+updated.IsPingAvailable = schemas.Ptr(false) // Use listTools instead of ping
+account.setMCPClient(&updated)
+err := client.UpdateMCPClient("filesystem")
 ```
 
 ### Health Check Behavior

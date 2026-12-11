@@ -1,0 +1,41 @@
+{
+  "$schema": "https://www.getbifrost.ai/schema",
+  "providers": {
+    "nace": {
+      "keys": [
+        {
+          "name": "Nace",
+          "value": "env.NACE_API_KEY",
+          "weight": 1,
+          "models": ["drex-max-v1.2", "drex-max-finance"]
+        }
+      ]
+    }
+  },
+  "datasheet_overrides": [
+    {
+      "provider": "nace",
+      "model": "drex-max-v1.2",
+      "mode": "decisions",
+      "is_custom": true,
+      "pricing_patch": {
+        "max_input_tokens": 262144,
+        "input_cost_per_token": 0.00000004,
+        "output_cost_per_token": 0,
+        "architecture": { "input_modalities": ["text", "image"], "output_modalities": ["text"] }
+      }
+    },
+    {
+      "provider": "nace",
+      "model": "drex-max-finance",
+      "mode": "decisions",
+      "is_custom": true,
+      "pricing_patch": {
+        "max_input_tokens": 262144,
+        "input_cost_per_token": 0.00000003,
+        "output_cost_per_token": 0,
+        "architecture": { "input_modalities": ["text", "image"], "output_modalities": ["text"] }
+      }
+    }
+  ]
+}

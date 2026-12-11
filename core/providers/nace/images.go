@@ -10,15 +10,6 @@ import (
 
 const maxImageBytes = 16 * 1024 * 1024
 
-// readsImages describes known catalog targets; requests leave mutable aliases to Nace.
-func readsImages(model string) bool {
-	switch resolveModelAlias(model) {
-	case "drex-max", "drex-max-v1.1", "drex-max-finance":
-		return true
-	}
-	return false
-}
-
 // splitImages preserves encounter order and never mutates the caller's input.
 func splitImages(input schemas.DecisionInput) (schemas.DecisionInput, []string, error) {
 	if input.NonTextPartType() != schemas.DecisionInputPartTypeImage {

@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 
-	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -161,7 +160,7 @@ func (s *Store) LoadModelParamsFromURLIntoMemory(ctx context.Context) error {
 // datasheet at the configured URL.
 func (s *Store) loadModelParametersFromURL(ctx context.Context) (map[string]json.RawMessage, error) {
 	s.syncCfgMu.RLock()
-	rawURL := s.modelParametersURL
+	rawURL, publicOnly := s.modelParametersURL, s.paramsURLPublicOnly
 	s.syncCfgMu.RUnlock()
 
 	parsed, err := url.Parse(rawURL)
@@ -172,15 +171,18 @@ func (s *Store) loadModelParametersFromURL(ctx context.Context) (map[string]json
 	var data []byte
 
 	if parsed.Scheme == "file" {
+		if publicOnly {
+			return nil, fmt.Errorf("model parameters URL: %w", ErrFileURLNeedsConfigFile)
+		}
 		data, err = os.ReadFile(FilePathFromURL(parsed))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read model parameters file: %w", err)
 		}
 	} else {
-		if err := bifrost.ValidateExternalURL(rawURL, true); err != nil {
+		if err := CheckFeedURL(rawURL, publicOnly); err != nil {
 			return nil, fmt.Errorf("model parameters URL validation failed: %w", err)
 		}
-		client := NewHTTPClient(DefaultModelParametersTimeout)
+		client := FeedHTTPClient(DefaultModelParametersTimeout, publicOnly)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create HTTP request: %w", err)
@@ -224,7 +226,7 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 		// No rows to reload from: keep the upstream sheet so an override change
 		// can rebuild the indexes (refreshEntryOverrides).
 		s.mu.Lock()
-		s.paramsSheet = paramsData
+		s.paramsSheet.store(paramsData)
 		s.mu.Unlock()
 	}
 	paramsData, overrideOnly := s.withParamsEntryOverrides(paramsData)
@@ -270,7 +272,7 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 			if provider := gjson.GetBytes(rawData, "provider"); provider.Exists() {
 				key := makeKeyNormalized(model, normalizeProvider(provider.String()), normalizeRequestType(schemas.TextCompletionRequest))
 				s.mu.RLock()
-				_, ok := s.pricingData[key]
+				_, ok := s.pricingData.Get(key)
 				s.mu.RUnlock()
 				if ok {
 					outputs = append(outputs, "text_completion")
@@ -303,10 +305,10 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 	}
 
 	s.mu.Lock()
-	s.supportedResponseTypes = newResponseTypes
-	s.supportedParams = newParamsIndex
-	s.paramsOverrideOnly = overrideOnly
-	s.modelParameterKeys = newModelKeys
+	fillTable(s.supportedResponseTypes, newResponseTypes)
+	fillTable(s.supportedParams, newParamsIndex)
+	fillTable(s.paramsOverrideOnly, overrideOnly)
+	s.modelParameterKeys.store(newModelKeys)
 	s.mu.Unlock()
 
 	// Anything cached against the previous sheet — records and "no such model"
@@ -443,7 +445,7 @@ func (s *Store) customParamsRow(model string) *configstoreTables.TableModelParam
 	s.entryOverridesMu.RLock()
 	var match paramsPatch
 	found := false
-	for _, p := range s.paramsPatches {
+	for _, p := range s.paramsPatches.load() {
 		if p.model == model && (!found || p.provider < match.provider) {
 			match, found = p, true
 		}
@@ -491,7 +493,7 @@ func (s *Store) modelParameterCandidates(model string) []string {
 	s.mu.RLock()
 	// A usable capability record can have no accepted request parameters.
 	// Discover it by row identity rather than membership in the allowlist.
-	for _, key := range s.modelParameterKeys {
+	for _, key := range s.modelParameterKeys.load() {
 		if strings.HasSuffix(key, suffix) {
 			qualified = append(qualified, key)
 		}

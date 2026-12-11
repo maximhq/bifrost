@@ -21,11 +21,6 @@ func ToNaceDecisionRequest(request *schemas.BifrostDecisionRequest) (*NaceDecisi
 	if err != nil {
 		return nil, err
 	}
-	// Mutable aliases and retired IDs are resolved by Nace at execution time.
-	// Only the active, pinned text-only model is rejected locally.
-	if len(images) > 0 && request.Model == "drex-v2.0" {
-		return nil, providerUtils.InvalidRequestErrorf("images require a drex-max model; %q is text-only", request.Model)
-	}
 	textOnly := *request
 	textOnly.Input = input
 	native, err := typesafe.ToTypesafeDecisionRequest(&textOnly)
@@ -139,7 +134,7 @@ func (provider *NaceProvider) Decision(ctx *schemas.BifrostContext, key schemas.
 		needsNative = true
 	}
 	if !needsNative {
-		headers := map[string]string{"Authorization": "Bearer " + key.Value.GetValue(), "X-Nace-Client": provider.clientID, "User-Agent": provider.clientID}
+		headers := map[string]string{"Authorization": "Bearer " + key.Value.GetValue(), "X-Nace-Client": provider.clientID}
 		response, err = typesafe.HandleTypesafeDecisionRequest(ctx, provider.client, provider.buildRequestURL(ctx, "/v1/systemone", schemas.DecisionRequest), request, func(r *schemas.BifrostDecisionRequest) (*typesafe.TypesafeDecisionRequest, error) {
 			native, err := ToNaceDecisionRequest(r)
 			if err != nil {
