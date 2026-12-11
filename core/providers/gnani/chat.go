@@ -80,7 +80,19 @@ func decodeChatResponse(body []byte, response *schemas.BifrostChatResponse, requ
 
 type codeSpan struct{ start, end int }
 
-var listMarker = regexp.MustCompile(`^(?:[-+*]|[0-9]{1,9}[.)])( +)`)
+var listMarker = regexp.MustCompile(`^(?:[-+*]|[0-9]{1,9}[.)])([ \t]+)`)
+
+// Markdown tab stops are four columns apart. Keep byte offsets for slicing the original answer.
+func indentColumn(whitespace string, column int) int {
+	for _, ch := range whitespace {
+		if ch == '\t' {
+			column += 4 - column%4
+		} else {
+			column++
+		}
+	}
+	return column
+}
 
 // Backtick fences end on a matching or longer fence, or at the end of the answer.
 // Inline spans can cross lines within a paragraph and require equal-length delimiters.
@@ -93,8 +105,8 @@ func backtickCodeSpans(text string) []codeSpan {
 	var listColumns []int
 	for line := range strings.SplitAfterSeq(text, "\n") {
 		end := pos + len(line)
-		trimmed := strings.TrimLeft(line, " ")
-		indent := len(line) - len(trimmed)
+		trimmed := strings.TrimLeft(line, " \t")
+		indent := indentColumn(line[:len(line)-len(trimmed)], 0)
 		blank := strings.TrimSpace(trimmed) == ""
 		if fenceSize > 0 && !blank && indent < fenceIndent {
 			spans = append(spans, codeSpan{fenceStart, pos})
@@ -110,12 +122,14 @@ func backtickCodeSpans(text string) []codeSpan {
 			}
 			if indent-baseColumn <= 3 {
 				if marker := listMarker.FindStringSubmatchIndex(trimmed); marker != nil {
-					width := marker[1]
-					if marker[3]-marker[2] > 4 {
-						width = marker[2] + 1
+					markerEnd := indent + marker[2]
+					indent = indentColumn(trimmed[marker[2]:marker[3]], markerEnd)
+					contentStart := marker[1]
+					if indent-markerEnd > 4 {
+						indent = markerEnd + 1
+						contentStart = marker[2] + 1
 					}
-					indent += width
-					trimmed = trimmed[width:]
+					trimmed = trimmed[contentStart:]
 					listColumns = append(listColumns, indent)
 				}
 			}
