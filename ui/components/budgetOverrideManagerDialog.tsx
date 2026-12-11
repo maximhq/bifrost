@@ -5,8 +5,15 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { getErrorMessage } from "@/lib/store/apis/baseApi";
 import type { Budget, BudgetOverrideRequest } from "@/lib/types/governance";
+import { isNeverResetDuration } from "@/lib/constants/governance";
 import { budgetOverrideFormSchema } from "@/lib/types/schemas";
-import { formatCurrency, getBudgetOverrideValidUntil, getEffectiveBudgetLimit, hasActiveBudgetOverride } from "@/lib/utils/governance";
+import {
+	formatCurrency,
+	getBudgetOverrideValidUntil,
+	getEffectiveBudgetLimit,
+	hasActiveBudgetOverride,
+	offersCyclesOverride,
+} from "@/lib/utils/governance";
 import { Pencil, Plus } from "lucide-react";
 import { useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
@@ -66,11 +73,15 @@ export function BudgetOverrideManagerDialog({
 		const b = row.budget;
 		const active = hasActiveBudgetOverride(b);
 		setAmount(active ? String(b.override_amount) : "");
-		setMode(active && b.override_mode ? b.override_mode : "cycles");
+		// A never-resetting budget closes no cycles, so new overrides on it default to forever.
+		setMode(active && b.override_mode ? b.override_mode : isNeverResetDuration(b.reset_duration) ? "forever" : "cycles");
 		setCycles(active && b.override_mode === "cycles" ? String(b.override_cycles_remaining ?? 1) : "1");
 		setError(null);
 		setExpandedKey(row.key);
 	};
+
+	// A refresh can switch the budget to never while the form is open, and cycles then no longer applies.
+	const modeFor = (b: BudgetOverrideRow["budget"]) => (offersCyclesOverride(b) ? mode : "forever");
 
 	const closeForm = () => {
 		setExpandedKey(null);
@@ -80,10 +91,11 @@ export function BudgetOverrideManagerDialog({
 	const submit = async (row: BudgetOverrideRow) => {
 		const parsedAmount = Number(amount);
 		const parsedCycles = Number(cycles);
+		const rowMode = modeFor(row.budget);
 		const parsed = budgetOverrideFormSchema.safeParse({
 			amount: parsedAmount,
-			mode,
-			...(mode === "cycles" ? { cycles: parsedCycles } : {}),
+			mode: rowMode,
+			...(rowMode === "cycles" ? { cycles: parsedCycles } : {}),
 		});
 		if (!parsed.success) {
 			setError(parsed.error.issues[0]?.message ?? t("budgetOverride.invalidInput"));
@@ -93,7 +105,7 @@ export function BudgetOverrideManagerDialog({
 		setError(null);
 		try {
 			const wasActive = hasActiveBudgetOverride(row.budget);
-			await onSave(row.budget.id, { amount: parsedAmount, mode, ...(mode === "cycles" ? { cycles: parsedCycles } : {}) });
+			await onSave(row.budget.id, { amount: parsedAmount, mode: rowMode, ...(rowMode === "cycles" ? { cycles: parsedCycles } : {}) });
 			toast.success(wasActive ? t("budgetOverride.updated") : t("budgetOverride.added"));
 			setExpandedKey(null);
 		} catch (mutationError) {
@@ -126,7 +138,8 @@ export function BudgetOverrideManagerDialog({
 		const busy = busyKey === row.key;
 		// Lock every row while any mutation is in flight so two overrides can't race.
 		const locked = busyKey !== null;
-		const validUntil = mode === "cycles" ? getBudgetOverrideValidUntil(b, Number(cycles), row.calendarAligned) : null;
+		const rowMode = modeFor(b);
+		const validUntil = rowMode === "cycles" ? getBudgetOverrideValidUntil(b, Number(cycles), row.calendarAligned) : null;
 
 		return (
 			<div key={row.key} className="rounded-sm border px-3 py-2" data-testid={`budget-override-row-${b.id}`}>
@@ -217,19 +230,19 @@ export function BudgetOverrideManagerDialog({
 							</div>
 							<div className="space-y-1.5">
 								<Label className="text-xs">{t("budgetOverride.duration")}</Label>
-								<Select value={mode} onValueChange={(value) => setMode(value as "cycles" | "forever")} disabled={busy}>
+								<Select value={rowMode} onValueChange={(value) => setMode(value as "cycles" | "forever")} disabled={busy}>
 									<SelectTrigger className="w-full rounded-sm" data-testid="budget-override-mode">
 										<SelectValue />
 									</SelectTrigger>
 									<SelectContent className="rounded-sm">
-										<SelectItem value="cycles">{t("budgetOverride.modeCycles")}</SelectItem>
+										{offersCyclesOverride(b) ? <SelectItem value="cycles">{t("budgetOverride.modeCycles")}</SelectItem> : null}
 										<SelectItem value="forever">{t("budgetOverride.modeForever")}</SelectItem>
 									</SelectContent>
 								</Select>
 							</div>
 						</div>
 
-						{mode === "cycles" ? (
+						{rowMode === "cycles" ? (
 							<div className="space-y-1.5">
 								<Label className="text-xs" htmlFor={`override-cycles-${b.id}`}>
 									{t("budgetOverride.resetCycles")}

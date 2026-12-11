@@ -1178,7 +1178,8 @@
 			"1d": "Giornaliero",
 			"1w": "Settimanale",
 			"1M": "Mensile",
-			"1Q": "Trimestrale"
+			"1Q": "Trimestrale",
+			"never": "Mai"
 		},
 		"searchHintWithUser": "nome, utente, team, cliente o metadati",
 		"searchHintWithoutUser": "nome, team, cliente o metadati",
@@ -1227,6 +1228,8 @@
 		"budgetOverrides": "Override del budget",
 		"budgetOverridesHelp": "Aggiungi capacità temporanea senza modificare i budget di base configurati sopra.",
 		"resetsEvery": "si reimposta ogni {{period}}",
+		"neverResets": "non si reimposta mai",
+		"lifetimeWindow": "a vita",
 		"baseAmount": "Base {{amount}}",
 		"effectiveAmount": "effettivo {{amount}}",
 		"reassignTeamTitle": "Vuoi riassegnare a un team diverso?",

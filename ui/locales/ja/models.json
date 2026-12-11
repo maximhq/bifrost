@@ -1178,7 +1178,8 @@
 			"1d": "毎日",
 			"1w": "毎週",
 			"1M": "毎月",
-			"1Q": "四半期ごと"
+			"1Q": "四半期ごと",
+			"never": "リセットしない"
 		},
 		"searchHintWithUser": "名前、ユーザー、チーム、顧客、メタデータ",
 		"searchHintWithoutUser": "名前、チーム、顧客、メタデータ",
@@ -1227,6 +1228,8 @@
 		"budgetOverrides": "予算の上書き",
 		"budgetOverridesHelp": "上記で設定された基本予算を変更せずに、臨時の容量を追加してください。",
 		"resetsEvery": "{{period}}ごとにリセットされます",
+		"neverResets": "リセットされません",
+		"lifetimeWindow": "無期限",
 		"baseAmount": "ベース {{amount}}",
 		"effectiveAmount": "効果的な {{amount}}",
 		"reassignTeamTitle": "別のチームに再割り当てしますか？",

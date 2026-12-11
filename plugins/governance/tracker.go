@@ -385,6 +385,8 @@ func (t *UsageTracker) PerformStartupResets(ctx context.Context) error {
 	return nil
 }
 
+// validateStartupResetDurations reports rolling budgets and rate limits whose
+// reset duration is neither "never" nor a positive window.
 func (t *UsageTracker) validateStartupResetDurations(ctx context.Context) []error {
 	data := t.store.GetGovernanceData(ctx)
 	if data == nil {
@@ -396,7 +398,7 @@ func (t *UsageTracker) validateStartupResetDurations(ctx context.Context) []erro
 		if budget == nil || budget.ResetDuration == "" || budget.IsCalendarAligned {
 			continue
 		}
-		if _, err := configstoreTables.ParseDuration(budget.ResetDuration); err != nil {
+		if err := configstoreTables.ValidateResetDuration(budget.ResetDuration); err != nil {
 			errs = append(errs, fmt.Errorf("invalid budget reset duration for budget %s: %w", budget.ID, err))
 		}
 	}
@@ -406,12 +408,12 @@ func (t *UsageTracker) validateStartupResetDurations(ctx context.Context) []erro
 			continue
 		}
 		if rateLimit.TokenResetDuration != nil {
-			if _, err := configstoreTables.ParseDuration(*rateLimit.TokenResetDuration); err != nil {
+			if err := configstoreTables.ValidateResetDuration(*rateLimit.TokenResetDuration); err != nil {
 				errs = append(errs, fmt.Errorf("invalid token reset duration for rate limit %s: %w", rateLimit.ID, err))
 			}
 		}
 		if rateLimit.RequestResetDuration != nil {
-			if _, err := configstoreTables.ParseDuration(*rateLimit.RequestResetDuration); err != nil {
+			if err := configstoreTables.ValidateResetDuration(*rateLimit.RequestResetDuration); err != nil {
 				errs = append(errs, fmt.Errorf("invalid request reset duration for rate limit %s: %w", rateLimit.ID, err))
 			}
 		}

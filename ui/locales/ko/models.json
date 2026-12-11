@@ -1178,7 +1178,8 @@
 			"1d": "매일",
 			"1w": "주간",
 			"1M": "월간",
-			"1Q": "분기별"
+			"1Q": "분기별",
+			"never": "재설정 안 함"
 		},
 		"searchHintWithUser": "이름, 사용자, 팀, 고객 또는 메타데이터",
 		"searchHintWithoutUser": "이름, 팀, 고객 또는 메타데이터",
@@ -1227,6 +1228,8 @@
 		"budgetOverrides": "예산 재정의",
 		"budgetOverridesHelp": "위에 구성된 기본 예산을 변경하지 않고 임시 용량을 추가해요.",
 		"resetsEvery": "{{period}}마다 재설정돼요.",
+		"neverResets": "재설정되지 않아요",
+		"lifetimeWindow": "무기한",
 		"baseAmount": "베이스 {{amount}}",
 		"effectiveAmount": "효과적입니다 {{amount}}",
 		"reassignTeamTitle": "다른 팀에 재배정하시겠습니까?",

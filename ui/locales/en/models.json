@@ -1178,7 +1178,8 @@
 			"1d": "Daily",
 			"1w": "Weekly",
 			"1M": "Monthly",
-			"1Q": "Quarterly"
+			"1Q": "Quarterly",
+			"never": "Never"
 		},
 		"searchHintWithUser": "name, user, team, customer, or metadata",
 		"searchHintWithoutUser": "name, team, customer, or metadata",
@@ -1227,6 +1228,8 @@
 		"budgetOverrides": "Budget Overrides",
 		"budgetOverridesHelp": "Add temporary capacity without changing the configured base budgets above.",
 		"resetsEvery": "resets every {{period}}",
+		"neverResets": "never resets",
+		"lifetimeWindow": "lifetime",
 		"baseAmount": "Base {{amount}}",
 		"effectiveAmount": "effective {{amount}}",
 		"reassignTeamTitle": "Reassign to a different team?",
