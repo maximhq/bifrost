@@ -63,18 +63,13 @@ func keepModelPrefixInLargePayload(ctx *schemas.BifrostContext, want string) fun
 type AssetFeedProvider struct {
 	logger              schemas.Logger        // Logger for provider operations
 	client              *fasthttp.Client      // HTTP client for unary API requests (ReadTimeout bounds overall response)
-	streamingClient     *fasthttp.Client      // HTTP client for streaming API requests (no ReadTimeout; idle governed by NewIdleTimeoutReader)
 	networkConfig       schemas.NetworkConfig // Network configuration including extra headers
 	sendBackRawRequest  bool                  // Whether to include raw request in BifrostResponse
 	sendBackRawResponse bool                  // Whether to include raw response in BifrostResponse
 }
 
 // NewAssetFeedProvider creates a new AssetFeed provider instance.
-// It initializes the unary and streaming HTTP clients with the provided configuration.
-// The clients are configured with timeouts, concurrency limits, and optional proxy settings.
-//
-// No AssetFeed-specific network defaults: AssetFeed sends SSE keep-alive comments while a model
-// is silent, and every received byte resets the stream idle timer.
+// The HTTP client is configured with timeouts, concurrency limits, and optional proxy settings.
 func NewAssetFeedProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*AssetFeedProvider, error) {
 	config.CheckAndSetDefaults()
 
@@ -93,7 +88,6 @@ func NewAssetFeedProvider(config *schemas.ProviderConfig, logger schemas.Logger)
 	client = providerUtils.ConfigureProxy(client, config.ProxyConfig, logger)
 	client = providerUtils.ConfigureDialer(client, config.NetworkConfig.AllowPrivateNetwork)
 	client = providerUtils.ConfigureTLS(client, config.NetworkConfig, logger)
-	streamingClient := providerUtils.BuildStreamingClient(client)
 	// Set default BaseURL if not provided
 	if config.NetworkConfig.BaseURL == "" {
 		config.NetworkConfig.BaseURL = defaultBaseURL
@@ -103,7 +97,6 @@ func NewAssetFeedProvider(config *schemas.ProviderConfig, logger schemas.Logger)
 	return &AssetFeedProvider{
 		logger:              logger,
 		client:              client,
-		streamingClient:     streamingClient,
 		networkConfig:       config.NetworkConfig,
 		sendBackRawRequest:  config.SendBackRawRequest,
 		sendBackRawResponse: config.SendBackRawResponse,
@@ -146,7 +139,7 @@ func (provider *AssetFeedProvider) ChatCompletion(ctx *schemas.BifrostContext, k
 	defer keepModelPrefixInLargePayload(ctx, fullModelID(request.Model))()
 	upstream := *request
 	upstream.Model = fullModelID(request.Model)
-	return openai.HandleOpenAIChatCompletionRequest(
+	response, err := openai.HandleOpenAIChatCompletionRequest(
 		ctx,
 		provider.client,
 		provider.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/chat/completions"),
@@ -161,6 +154,10 @@ func (provider *AssetFeedProvider) ChatCompletion(ctx *schemas.BifrostContext, k
 		nil,
 		provider.logger,
 	)
+	if response != nil {
+		response.Model = request.Model
+	}
+	return response, err
 }
 
 // ChatCompletionStream is not supported by the AssetFeed provider. The OCR model does not stream.
@@ -184,7 +181,7 @@ func (provider *AssetFeedProvider) Embedding(ctx *schemas.BifrostContext, key sc
 	defer keepModelPrefixInLargePayload(ctx, fullModelID(request.Model))()
 	upstream := *request
 	upstream.Model = fullModelID(request.Model)
-	return openai.HandleOpenAIEmbeddingRequest(
+	response, err := openai.HandleOpenAIEmbeddingRequest(
 		ctx,
 		provider.client,
 		provider.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/embeddings"),
@@ -198,6 +195,10 @@ func (provider *AssetFeedProvider) Embedding(ctx *schemas.BifrostContext, key sc
 		nil,
 		provider.logger,
 	)
+	if response != nil {
+		response.Model = request.Model
+	}
+	return response, err
 }
 
 // Speech is not supported by the AssetFeed provider.

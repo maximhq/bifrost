@@ -6,7 +6,7 @@
 #
 image:
   repository: maximhq/bifrost
-  tag: latest
+  tag: v2.8.0
 
 ingress:
   enabled: true

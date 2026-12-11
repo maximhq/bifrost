@@ -116,6 +116,9 @@ func TestAssetFeedEmbedding(t *testing.T) {
 	if resp == nil || len(resp.Data) != 1 {
 		t.Fatalf("unexpected embedding response: %#v", resp)
 	}
+	if resp.Model != "assetfeed-embed-v1" {
+		t.Errorf("response model = %q, want the unprefixed request model", resp.Model)
+	}
 
 	reqs := captured()
 	if len(reqs) != 1 {
@@ -197,6 +200,9 @@ func TestAssetFeedOCRChat(t *testing.T) {
 	}
 	if len(resp.Choices) != 1 || resp.Choices[0].Message == nil || resp.Choices[0].Message.Content == nil || *resp.Choices[0].Message.Content.ContentStr != "TOTAL 42.00" {
 		t.Fatalf("unexpected chat response: %#v", resp)
+	}
+	if resp.Model != "assetfeed-ocr-v1" {
+		t.Errorf("response model = %q, want the unprefixed request model", resp.Model)
 	}
 
 	reqs := captured()

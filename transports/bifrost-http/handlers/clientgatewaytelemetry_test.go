@@ -13,7 +13,9 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -185,14 +187,16 @@ func newTelemetryCollector(t *testing.T, status int) *telemetryCollector {
 // collector with an env-backed authorization header.
 func enableTelemetry(t *testing.T, h *clientGatewayEndpoint, collector *telemetryCollector, drop ...string) {
 	t.Setenv("BIFROST_TEST_COLLECTOR_TOKEN", "Bearer collector-token")
-	h.store.ClientConfig.OAuth2ServerConfig.Gateways.ClaudeCode.Telemetry = &configtables.ClientGatewayTelemetryConfig{
-		Enabled: true,
-		Destinations: []configtables.ClientGatewayTelemetryDestination{{
-			Endpoint: schemas.NewSecretVar(collector.server.URL + "/"),
-			Headers:  map[string]*schemas.SecretVar{"Authorization": schemas.NewSecretVar("env.BIFROST_TEST_COLLECTOR_TOKEN")},
-		}},
-		DropAttributes: drop,
-	}
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) {
+		s.OAuth2ServerConfig.Gateways.ClaudeCode.Telemetry = &configtables.ClientGatewayTelemetryConfig{
+			Enabled: true,
+			Destinations: []configtables.ClientGatewayTelemetryDestination{{
+				Endpoint: schemas.NewSecretVar(collector.server.URL + "/"),
+				Headers:  map[string]*schemas.SecretVar{"Authorization": schemas.NewSecretVar("env.BIFROST_TEST_COLLECTOR_TOKEN")},
+			}},
+			DropAttributes: drop,
+		}
+	})
 }
 
 // signedInExport runs one export through the bearer check and the telemetry
@@ -221,7 +225,7 @@ func signedInExport(t *testing.T, h *clientGatewayEndpoint, vk *configtables.Tab
 func TestClientGateway_TelemetryForwarding(t *testing.T) {
 	h, _, _, cfg := newClaudeCodeGateway(t, true)
 	t.Cleanup(func() { h.Close(context.Background()) })
-	vk := seedGatewayVK(t, cfg.ConfigStore, "vk-telemetry", "sk-bf-telemetry")
+	vk := seedGatewayVK(t, cfg, "vk-telemetry", "sk-bf-telemetry")
 	collector := newTelemetryCollector(t, http.StatusOK)
 	enableTelemetry(t, h, collector, "prompt")
 
@@ -260,7 +264,7 @@ func TestClientGateway_TelemetryForwarding(t *testing.T) {
 func TestClientGateway_TelemetryOutcomes(t *testing.T) {
 	h, _, _, cfg := newClaudeCodeGateway(t, true)
 	t.Cleanup(func() { h.Close(context.Background()) })
-	vk := seedGatewayVK(t, cfg.ConfigStore, "vk-telemetry", "sk-bf-telemetry")
+	vk := seedGatewayVK(t, cfg, "vk-telemetry", "sk-bf-telemetry")
 	body, err := proto.Marshal(sampleMetricsExport())
 	require.NoError(t, err)
 	counter := func(outcome string) float64 {
@@ -292,7 +296,7 @@ func TestClientGateway_TelemetryOutcomes(t *testing.T) {
 func TestTelemetryForwarder_CollectorErrorsAreCounted(t *testing.T) {
 	h, _, _, cfg := newClaudeCodeGateway(t, true)
 	t.Cleanup(func() { h.Close(context.Background()) })
-	vk := seedGatewayVK(t, cfg.ConfigStore, "vk-telemetry", "sk-bf-telemetry")
+	vk := seedGatewayVK(t, cfg, "vk-telemetry", "sk-bf-telemetry")
 	collector := newTelemetryCollector(t, http.StatusServiceUnavailable)
 	enableTelemetry(t, h, collector)
 	body, err := proto.Marshal(sampleMetricsExport())
@@ -313,7 +317,7 @@ func TestTelemetryForwarder_CollectorErrorsAreCounted(t *testing.T) {
 // the exports already queued before it returns, and refuses new ones after.
 func TestTelemetryForwarder_CloseDrainsQueue(t *testing.T) {
 	h, _, _, cfg := newClaudeCodeGateway(t, true)
-	vk := seedGatewayVK(t, cfg.ConfigStore, "vk-telemetry", "sk-bf-telemetry")
+	vk := seedGatewayVK(t, cfg, "vk-telemetry", "sk-bf-telemetry")
 	collector := newTelemetryCollector(t, http.StatusOK)
 	enableTelemetry(t, h, collector)
 	body, err := proto.Marshal(sampleMetricsExport())
