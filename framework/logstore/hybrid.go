@@ -1444,6 +1444,7 @@ func prepareDBEntry(dbEntry *Log, excluded map[string]struct{}) {
 		return
 	}
 
+	restoreParsedInputs(dbEntry)
 	idx := findLastUserMessageIndex(dbEntry.InputHistoryParsed)
 
 	// Content summary: text of the last user message. When there is none, or it
@@ -1492,6 +1493,36 @@ func prepareDBEntry(dbEntry *Log, excluded map[string]struct{}) {
 	}
 	if _, hasResponsesInputHistoryExclusion := excluded["responses_input_history"]; !hasResponsesInputHistoryExclusion {
 		dbEntry.ResponsesInputHistory = sanitizeJSONForJSONB(lastUserResponsesMessage)
+	}
+}
+
+// restoreParsedInputs rebuilds, from their serialized columns, the parsed inputs prepareDBEntry
+// reads for the content summary and the last-user-message preview, when a row arrives with only its
+// columns. The logging writer serializes a row and drops its parsed payloads while it waits in the
+// write queue, so without this the row would be stored with an empty summary and no preview. l is
+// the store's own copy of the row, so the caller's row is left as it was. A column that does not
+// parse leaves its field empty, which is what an absent input gives.
+func restoreParsedInputs(l *Log) {
+	if l.InputHistoryParsed == nil && l.InputHistory != "" {
+		_ = sonic.UnmarshalString(l.InputHistory, &l.InputHistoryParsed)
+	}
+	if l.ResponsesInputHistoryParsed == nil && l.ResponsesInputHistory != "" {
+		_ = sonic.UnmarshalString(l.ResponsesInputHistory, &l.ResponsesInputHistoryParsed)
+	}
+	if l.SpeechInputParsed == nil && l.SpeechInput != "" {
+		_ = sonic.UnmarshalString(l.SpeechInput, &l.SpeechInputParsed)
+	}
+	if l.ImageGenerationInputParsed == nil && l.ImageGenerationInput != "" {
+		_ = sonic.UnmarshalString(l.ImageGenerationInput, &l.ImageGenerationInputParsed)
+	}
+	if l.ImageEditInputParsed == nil && l.ImageEditInput != "" {
+		_ = sonic.UnmarshalString(l.ImageEditInput, &l.ImageEditInputParsed)
+	}
+	if l.VideoGenerationInputParsed == nil && l.VideoGenerationInput != "" {
+		_ = sonic.UnmarshalString(l.VideoGenerationInput, &l.VideoGenerationInputParsed)
+	}
+	if l.VideoEditInputParsed == nil && l.VideoEditInput != "" {
+		_ = sonic.UnmarshalString(l.VideoEditInput, &l.VideoEditInputParsed)
 	}
 }
 
@@ -2491,7 +2522,7 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 			tagRow := *row
 			// Serialized columns are the only source on this copy: route matching
 			// prefers a parsed field, and an update can set just the column.
-			clearParsedPayload(&tagRow)
+			ClearParsedPayload(&tagRow)
 			upload = &pendingUpload{logID: row.ID, timestamp: row.Timestamp, payload: make(map[string]string), tagRow: &tagRow, source: h.rowStore(row.HasObject, row.ObjectStoreID)}
 			uploadsByID[entry.ID] = upload
 			uploadOrder = append(uploadOrder, entry.ID)
@@ -2522,7 +2553,7 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 		// key, routing rule and stream flag only arrive with the completion.
 		summary := upload.tagRow.ContentSummary
 		overlayNonZeroFields(upload.tagRow, entry)
-		clearParsedPayload(upload.tagRow)
+		ClearParsedPayload(upload.tagRow)
 		// Two columns do not follow "non-zero wins" in the database update.
 		// content_summary is left out of it, so the summary SerializeFields
 		// built from this entry alone is not the row's; only a realtime
@@ -2700,10 +2731,10 @@ func (s suppliedHistory) with(update *Log) suppliedHistory {
 
 // clearParsedForCopy clears every parsed field SerializeFields would write
 // over its column, so a row copy built for routes takes its serialized
-// columns as the only source. clearParsedPayload covers the payload fields;
+// columns as the only source. ClearParsedPayload covers the payload fields;
 // the rest are columns that stay in the row, which it leaves in place.
 func clearParsedForCopy(l *Log) {
-	clearParsedPayload(l)
+	ClearParsedPayload(l)
 	l.MetadataParsed = nil
 	l.AttemptTrailParsed = nil
 	l.OverheadBreakdownParsed = nil

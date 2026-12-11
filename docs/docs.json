@@ -438,7 +438,17 @@
                   "enterprise/alerting/alert-history"
                 ]
               },
-              "enterprise/audit-logs",
+              {
+                "group": "Audit Logs",
+                "icon": "scroll",
+                "pages": [
+                  "enterprise/audit-logs",
+                  "enterprise/audit-log-connectors/overview",
+                  "enterprise/audit-log-connectors/splunk",
+                  "enterprise/audit-log-connectors/sumo-logic",
+                  "enterprise/audit-log-connectors/security-lake"
+                ]
+              },
               "enterprise/secret-management",
               "enterprise/log-exports",
               "enterprise/clustering",
@@ -2131,6 +2141,7 @@
             "item": "Open Source",
             "icon": "rocket",
             "pages": [
+              "changelogs/v2.9.0",
               "changelogs/v2.8.0",
               {
                 "group": "November 2026",
@@ -2381,6 +2392,7 @@
             "item": "Enterprise",
             "icon": "building",
             "pages": [
+              "changelogs/ent-v2.9.0",
               "changelogs/ent-v2.8.0",
               {
                 "group": "November 2026",

@@ -8540,13 +8540,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// Determine if this is a multi-key batch/file/container operation
 				// BatchCreate, FileUpload and ContainerCreate pick one key; other batch/file/container ops, video listing, and calls addressing a stored response, container or video by id, get every key
 				isMultiKeyBatchOp := isBatchRequestType(req.RequestType) && req.RequestType != schemas.BatchCreateRequest
-				isMultiKeyFileOp := isFileRequestType(req.RequestType) && req.RequestType != schemas.FileUploadRequest
-				isMultiKeyContainerOp := isContainerRequestType(req.RequestType) && req.RequestType != schemas.ContainerCreateRequest && req.RequestType != schemas.ContainerFileCreateRequest
-				isMultiKeyCachedContentOp := isCachedContentRequestType(req.RequestType) && req.RequestType != schemas.CachedContentCreateRequest
 				isKeyScopedLookupOp := isKeyScopedLookupRequest(&req.BifrostRequest)
 				isMultiKeyVideoListOp := req.RequestType == schemas.VideoListRequest
 
-				if isMultiKeyBatchOp || isMultiKeyFileOp || isMultiKeyContainerOp || isMultiKeyCachedContentOp || isKeyScopedLookupOp || isMultiKeyVideoListOp {
+				if passesKeyListToProvider(req.RequestType) || isKeyScopedLookupOp || isMultiKeyVideoListOp {
 					var modelPtr *string
 					if model != "" {
 						modelPtr = &model
@@ -8648,6 +8645,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					}
 				}
 			}
+		} else if passesKeyListToProvider(req.RequestType) {
+			// A keyless provider builds no pool, but these operations loop over the key list and
+			// an empty one makes no call: give them the single zero key inference already runs with.
+			keys = []schemas.Key{{}}
 		}
 
 		originalModelRequested := model
@@ -10085,6 +10086,10 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 		fileContentResponse, bifrostError := provider.FileContent(req.Context, keys, req.BifrostRequest.FileContentRequest)
 		if bifrostError != nil {
 			return nil, bifrostError
+		}
+		if fileContentResponse == nil {
+			// Every caller reads the content of a successful response.
+			return nil, providerUtils.NewBifrostOperationError("provider returned no file content", nil)
 		}
 		response.FileContentResponse = fileContentResponse
 	case schemas.LiveContentRequest:
