@@ -87,6 +87,7 @@
   Behaviour change for Go SDK users passing a `nil` `*schemas.BifrostContext`: nil-context requests no longer inherit values from `bifrost.ctx` or the `Init` parent context (`BifrostContextKeyVirtualKey`, `BifrostContextKeyAPIKeyName`, `BifrostContextKeyAPIKeyID`, `BifrostContextKeyAvailableProviders`, or custom plugin keys). Pass an explicit `*schemas.BifrostContext` when sharing key selection, governance, or custom values across calls.
   </Warning>
 - fix: code mode - `readToolFile` and `getToolDocs` accept the callable form `server.tool`, a leading `/` or `./`, a `Servers/` prefix in any case, a `.py` extension and a trailing `()`; dotted MCP client names are never split, an unknown server returns the server names instead of every tool file, and `getToolDocs` returns not-found for a tool path into another server (thanks [@Xytronix](https://github.com/Xytronix)!)
+- fix: mcp - a failing tools/list in a connection health check is sent once per probe attempt instead of running the connect-time retry schedule inside every attempt, and a closed transport (e.g. an exited STDIO server) is no longer retried, so the checker reaches the reconnect without the extra delay (thanks [@Xytronix](https://github.com/Xytronix)!)
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
 - fix: Gemini chat completions forward seed to generationConfig.seed instead of dropping it
