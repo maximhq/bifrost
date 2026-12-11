@@ -392358,6 +392358,74 @@
           ]
         }
       ]
+    },
+    {
+      "name": "451. Anthropic stream carries tool arguments sent only on arguments.done (anthropic tool args on done) (#9296 / PR #9824)",
+      "description": "When an OpenAI-family upstream sends a function call's arguments only in response.function_call_arguments.done, with no response.function_call_arguments.delta, the Anthropic stream converter emitted the tool_use block with empty input (#9296). The fix emits the arguments as input_json_delta when no delta was sent for the block. The case sends the issue's request to /anthropic/v1/messages: streaming, three parallel Read calls. It asserts each tool_use block's joined input_json_delta parses as JSON with a file_path. It also passes on providers that stream deltas, so it pins the fix either way.",
+      "item": [
+        {
+          "name": "openai/gpt-6.1-sol /anthropic/v1/messages stream: parallel tool_use blocks carry their arguments - anthropic tool args on done - #9296",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('each tool_use block receives its arguments as input_json_delta', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.type === 'error' || e.error; });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var blocks = {};",
+                  "  events.forEach(function (e) {",
+                  "    if (e.type === 'content_block_start' && e.content_block && e.content_block.type === 'tool_use') {",
+                  "      blocks[e.index] = { name: e.content_block.name, args: '' };",
+                  "    }",
+                  "    if (e.type === 'content_block_delta' && e.delta && e.delta.type === 'input_json_delta' && blocks[e.index]) {",
+                  "      blocks[e.index].args += e.delta.partial_json || '';",
+                  "    }",
+                  "  });",
+                  "  var indexes = Object.keys(blocks);",
+                  "  pm.expect(indexes.length, 'want at least one tool_use block: ' + body.slice(0, 1500)).to.be.at.least(1);",
+                  "  indexes.forEach(function (i) {",
+                  "    var args;",
+                  "    pm.expect(function () { args = JSON.parse(blocks[i].args); }, 'tool_use block ' + i + ' joined input_json_delta is not JSON: ' + JSON.stringify(blocks[i].args)).to.not.throw();",
+                  "    pm.expect(args.file_path, 'tool_use block ' + i + ' file_path').to.be.a('string').and.not.empty;",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6.1-sol\",\n  \"max_tokens\": 400,\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"name\": \"Read\",\n      \"description\": \"Read a file\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"file_path\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"file_path\"\n        ]\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Read these three files in parallel with three Read calls in one turn: /etc/hostname, /etc/os-release, /etc/fstab. Do not write any text first.\"\n    }\n  ]\n}"
+            }
+          }
+        }
+      ]
     }
   ]
 }
