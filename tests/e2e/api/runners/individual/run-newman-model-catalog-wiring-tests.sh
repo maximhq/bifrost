@@ -216,6 +216,7 @@ if [ -n "$BIFROST_BINARY" ]; then
     # Only a server booted clean holds no other providers that could delay the
     # aggregate listing, so the list-models-timeout upper bound applies only here.
     cmd+=(--env-var "clean_server=true")
+    cmd+=(--env-var "wiring_disposable_gateway=1")
 fi
 cmd+=(--env-var "vllm_fixture_url=$VLLM_FIXTURE_URL")
 if [ -n "${BIFROST_BASE_URL:-}" ]; then

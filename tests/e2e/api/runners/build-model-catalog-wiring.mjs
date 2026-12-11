@@ -87,7 +87,7 @@ const jsProviderName = (sid) => `'catwiring-${sid}-' + pm.variables.get('run_id'
 // Assertion line builders
 // --------------------------------------------------------------------------- //
 
-function listModelsAssertLines(providerName, { subset = [], superset = [], absent = [], absentVars = [], empty = false, nonEmpty = false }) {
+function listModelsAssertLines(providerName, { subset = [], superset = [], absent = [], absentVars = [], empty = false, nonEmpty = false, exact = false }) {
   return [
     `var providerName = ${providerName};`,
     `var expectSubset = ${JSON.stringify(subset)};`,
@@ -100,9 +100,11 @@ function listModelsAssertLines(providerName, { subset = [], superset = [], absen
     "var body = pm.response.json();",
     "var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
     "  .map(function (m) { return m.name; });",
+    ...(exact ? ["if (names.length !== expectSubset.length) { throw new Error('unexpected catalog: ' + JSON.stringify(names)); }"] : []),
     "if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
     "if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
     "expectSubset.concat(expectSuperset).forEach(function (m) {",
+    ...(subset.some((m) => m.includes("{{")) ? ["  m = pm.variables.replaceIn(m);"] : []),
     "  if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
     "});",
     "expectAbsentVars.forEach(function (v) {",
@@ -158,11 +160,13 @@ function inferenceSuccessLines() {
   ];
 }
 
-function inferenceAssertLines(resolvedModel) {
+function inferenceAssertLines(resolvedModel, provider) {
   return [
     ...inferenceSuccessLines(),
     "var used = body.model || '';",
-    `if (used.indexOf(${JSON.stringify(resolvedModel)}) < 0) { throw new Error('expected resolved model ${resolvedModel} in response.model=' + used); }`,
+    provider.standardOnly
+      ? `if (used !== ${JSON.stringify(resolvedModel)} && used !== ${JSON.stringify(provider.type + "/" + resolvedModel)}) { throw new Error('unexpected resolved model ' + used); }`
+      : `if (used.indexOf(${JSON.stringify(resolvedModel)}) < 0) { throw new Error('expected resolved model ${resolvedModel} in response.model=' + used); }`,
   ];
 }
 
@@ -239,7 +243,7 @@ function expandScenario(sc) {
         if (step.requestTimeoutSeconds) body.network_config = { ...body.network_config, default_request_timeout_in_seconds: step.requestTimeoutSeconds };
         const name = uniq("add provider");
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
-          events(null, mutationTest(name, [200, 201], cleanupName))));
+          events(null, mutationTest(name, [200, 201], provider.standardOnly ? null : cleanupName))));
         for (const k of step.keys || []) items.push(addKey(k));
         break;
       }
@@ -329,7 +333,7 @@ function expandScenario(sc) {
         // Sent once: the catalog read before it already waited for the alias to be listed, and a
         // poll that re-sent the request would only prove the alias resolved once in several tries.
         items.push(item(nextId("assert-inference"), name, request("POST", url(["v1", "chat", "completions"]), body),
-          events(null, singleTest(name, inferenceAssertLines(step.expectResolved), cleanupName))));
+          events(null, singleTest(name, inferenceAssertLines(step.expectResolved, provider), cleanupName))));
         break;
       }
       case "cleanup":
@@ -438,7 +442,7 @@ function scenariosFor(provider) {
       description: "A key alias routes an inference request to the underlying wire model rather than being rejected.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [ALIAS, INFERENCE_MODEL], aliases: { [ALIAS]: INFERENCE_MODEL } })] },
-        { type: "assertModels", subset: [INFERENCE_MODEL], waitSeconds: 2, label: "aliased key model present" },
+        { type: "assertModels", subset: provider.standardOnly ? [ALIAS, INFERENCE_MODEL] : [INFERENCE_MODEL], waitSeconds: 2, label: "aliased key model present" },
         { type: "assertInference", requestModel: ALIAS, expectResolved: INFERENCE_MODEL, label: "alias resolves to underlying model" },
         { type: "cleanup" },
       ],
@@ -474,7 +478,7 @@ function scenariosFor(provider) {
       description: "/api/models/details lists only the models the provider's keys allow, like the plain list endpoint.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] })] },
-        { type: "assertModelDetails", subset: [MODEL_A], absent: [MODEL_B], waitSeconds: 2, label: "details list gated to key models" },
+        { type: "assertModelDetails", subset: [MODEL_A], absent: [MODEL_B], exact: provider.standardOnly, waitSeconds: 2, label: "details list gated to key models" },
         { type: "cleanup" },
       ],
     },
@@ -506,12 +510,12 @@ const GLOBAL_SCENARIOS = [
     provider: GNANI,
     steps: [
       { type: "addProvider", keys: [key({ id: "k1", models: ["catalog-evon", "catalog-unknown"], aliases: { "regex:^catalog-(.+)$": "$1-v3.5" } })] },
-      { type: "assertModels", subset: ["catalog-evon"], label: "management catalog includes the configured alias" },
-      { type: "assertModelDetails", subset: ["catalog-evon"], absent: ["evon-v3.5"], label: "model details expose the alias before the key update" },
+      { type: "assertModels", subset: ["catalog-evon", "catalog-unknown"], label: "management catalog includes the configured alias" },
+      { type: "assertModelDetails", subset: ["catalog-evon", "catalog-unknown"], absent: ["evon-v3.5"], label: "model details expose the alias before the key update" },
       { type: "assertProviderModels", expected: [["gnani/catalog-evon", "evon-v3.5"]], label: "provider expands only the alias with a supported target" },
       { type: "updateKey", key: key({ id: "k1", models: ["catalog-evon", "evon-v3.5"], blacklisted: ["catalog-evon"], aliases: { "regex:^catalog-(.+)$": "$1-v3.5" } }) },
-      { type: "assertModels", subset: ["evon-v3.5"], absent: ["catalog-evon"], label: "management catalog applies the changed key gate" },
-      { type: "assertModelDetails", subset: ["evon-v3.5"], absent: ["catalog-evon"], label: "model details expose Evon and remove the blacklisted alias" },
+      { type: "assertModels", subset: ["evon-v3.5"], absent: ["catalog-evon", "catalog-unknown"], label: "management catalog applies the changed key gate" },
+      { type: "assertModelDetails", subset: ["evon-v3.5"], absent: ["catalog-evon", "catalog-unknown"], label: "model details expose Evon and remove the blacklisted alias" },
       { type: "assertProviderModels", expected: [["gnani/evon-v3.5", null]], label: "provider excludes the blacklisted alias" },
       { type: "deleteProvider" },
       { type: "assertModels", empty: true, label: "removing the provider clears its catalog entries" },

@@ -2115,6 +2115,7 @@ type ChatToResponsesStreamState struct {
 	citations            []string
 	searchResults        []SearchResult
 	seenSearchURLs       map[string]struct{}
+	seenCitations        map[string]struct{}
 	emittedCitations     int
 	emittedSearchResults int
 }
@@ -2236,6 +2237,7 @@ func ReleaseChatToResponsesStreamState(state *ChatToResponsesStreamState) {
 		state.citations = nil
 		state.searchResults = nil
 		state.seenSearchURLs = nil
+		state.seenCitations = nil
 		state.emittedCitations = 0
 		state.emittedSearchResults = 0
 		chatToResponsesStreamStatePool.Put(state)
@@ -2263,7 +2265,16 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		state.InferenceGeo = cr.InferenceGeo
 	}
 
-	state.citations = append(state.citations, cr.Citations...)
+	for _, url := range cr.Citations {
+		if _, seen := state.seenCitations[url]; seen {
+			continue
+		}
+		if state.seenCitations == nil {
+			state.seenCitations = make(map[string]struct{}, len(cr.Citations))
+		}
+		state.seenCitations[url] = struct{}{}
+		state.citations = append(state.citations, url)
+	}
 	// Full-mode streams can repeat the same source with refreshed metadata.
 	// Preserve the first result for each URL, in order. URL-less entries have no shared identity.
 	for _, result := range cr.SearchResults {
@@ -2974,8 +2985,15 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 	// Emit each source once as it becomes available and keep the complete set on the terminal response.
 	if len(responses) > 0 {
 		first := responses[0]
-		first.Citations = state.citations[state.emittedCitations:]
-		first.SearchResults = state.searchResults[state.emittedSearchResults:]
+		first.Citations = slices.Clone(state.citations[state.emittedCitations:])
+		first.SearchResults = slices.Clone(state.searchResults[state.emittedSearchResults:])
+		for i := range first.SearchResults {
+			r := &first.SearchResults[i]
+			r.Date = clonePtr(r.Date)
+			r.LastUpdated = clonePtr(r.LastUpdated)
+			r.Snippet = clonePtr(r.Snippet)
+			r.Source = clonePtr(r.Source)
+		}
 		state.emittedCitations = len(state.citations)
 		state.emittedSearchResults = len(state.searchResults)
 	}
