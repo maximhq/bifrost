@@ -23,6 +23,7 @@ import (
 	"github.com/maximhq/bifrost/core/keyselectors"
 	"github.com/maximhq/bifrost/core/mcp"
 	mistralprovider "github.com/maximhq/bifrost/core/providers/mistral"
+	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/core/streamusage"
@@ -11985,4 +11986,284 @@ func TestNilContextLiveSessionContentDownloadCompletesAndCloses(t *testing.T) {
 		t.Fatal("early Body.Close blocked waiting on stalled upstream stream")
 	}
 	assert.Error(t, secondRootCtx.Err(), "early Body.Close must cancel owned nil-ctx watcher")
+}
+
+// regionalProvider reports a fixed processing region, as an OpenAI provider pointed
+// at a data residency endpoint does, while serving through the wrapped provider.
+type regionalProvider struct {
+	schemas.Provider
+	region schemas.ProcessingRegion
+}
+
+func (p *regionalProvider) ProcessingRegion() schemas.ProcessingRegion { return p.region }
+
+// routingInfoRecorder records the routing info post-hooks see, where pricing runs.
+type routingInfoRecorder struct {
+	mu   sync.Mutex
+	seen []schemas.RoutingInfo
+}
+
+func (p *routingInfoRecorder) GetName() string { return "routing-info-recorder" }
+func (p *routingInfoRecorder) Cleanup() error  { return nil }
+func (p *routingInfoRecorder) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *routingInfoRecorder) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *routingInfoRecorder) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if resp != nil {
+		p.seen = append(p.seen, resp.GetExtraFields().RoutingInfo)
+	}
+	if bifrostErr != nil {
+		p.seen = append(p.seen, bifrostErr.ExtraFields.RoutingInfo)
+	}
+	return resp, bifrostErr, nil
+}
+
+// TestRequestWorkerStampsProviderProcessingRegion pins that every attempt's routing info
+// carries the processing region its provider's configuration sends to, so pricing in
+// post-hooks applies the regional uplift, and that a provider reporting no region
+// leaves it empty.
+func TestRequestWorkerStampsProviderProcessingRegion(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o-mini",`+
+			`"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],`+
+			`"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	for _, tc := range []struct {
+		name   string
+		region schemas.ProcessingRegion
+	}{
+		{"regional endpoint", schemas.ProcessingRegionUS},
+		{"global endpoint", schemas.ProcessingRegionNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &routingInfoRecorder{}
+			tracer := newDeferredStreamTracer()
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, server.URL)
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{
+				ID: "k", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100,
+			}})
+			client, err := Init(context.Background(), schemas.BifrostConfig{
+				Account: account, Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{recorder}, Tracer: tracer,
+			})
+			if err != nil {
+				t.Fatalf("Init failed: %v", err)
+			}
+			t.Cleanup(client.Shutdown)
+			cfg, _ := account.GetConfigForProvider(schemas.OpenAI)
+			cfg.NetworkConfig.MaxRetries = 0
+			realPq, err := client.getProviderQueue(schemas.OpenAI)
+			if err != nil {
+				t.Fatalf("getProviderQueue: %v", err)
+			}
+			pq := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
+			client.requestQueues.Store(schemas.OpenAI, pq)
+			t.Cleanup(func() { client.requestQueues.Store(schemas.OpenAI, realPq) })
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go client.requestWorker(&regionalProvider{Provider: openai.NewOpenAIProvider(cfg, NewNoOpLogger()), region: tc.region}, cfg, pq, &wg)
+
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+			defer ctx.Cancel()
+			ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-region")
+			resp, bifrostErr := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini",
+				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}})
+			pq.signalClosing()
+			wg.Wait()
+			require.Nil(t, bifrostErr)
+			require.NotNil(t, resp)
+
+			assert.Equal(t, tc.region, resp.ExtraFields.RoutingInfo.ProcessingRegion, "final response routing info")
+			// The llm.call span is priced from the response it is populated with, before the
+			// worker stamps the final routing info, so it needs the region too.
+			spans := tracer.llmSpans()
+			require.Len(t, spans, 1)
+			require.NotNil(t, spans[0].populated, "llm.call span was not populated with the response")
+			assert.Equal(t, tc.region, spans[0].populated.GetExtraFields().RoutingInfo.ProcessingRegion, "routing info the llm.call span is priced from")
+			recorder.mu.Lock()
+			defer recorder.mu.Unlock()
+			require.Len(t, recorder.seen, 1)
+			assert.Equal(t, tc.region, recorder.seen[0].ProcessingRegion, "routing info seen by post-hooks")
+		})
+	}
+}
+
+// idleTimeoutStreamProvider streams one chunk and then fails with a stream idle timeout, leaving
+// the usage it had accumulated on the context for the estimator to bill.
+type idleTimeoutStreamProvider struct {
+	schemas.Provider
+}
+
+func (p *idleTimeoutStreamProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), _ schemas.Key, _ *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	stream := make(chan *schemas.BifrostStreamChunk, 2)
+	go func() {
+		defer postHookSpanFinalizer(ctx)
+		defer close(stream)
+		chunk, _ := postHookRunner(ctx, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{Object: "chat.completion.chunk",
+			Choices: []schemas.BifrostResponseChoice{{ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{Content: new("hi")}}}}}}, nil)
+		stream <- &schemas.BifrostStreamChunk{BifrostChatResponse: chunk.ChatResponse}
+		ctx.SetValue(schemas.BifrostContextKeyStreamAccumulatedUsage, &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 3, TotalTokens: 13})
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		_, bifrostErr := postHookRunner(ctx, nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "stream idle", Error: providerUtils.ErrStreamIdleTimeout}})
+		stream <- &schemas.BifrostStreamChunk{BifrostError: bifrostErr}
+	}()
+	return stream, nil
+}
+
+// billedGeoRecorder records the inference geo on the billed usage of every error post-hooks see.
+type billedGeoRecorder struct {
+	routingInfoRecorder
+	geos []*string
+}
+
+func (p *billedGeoRecorder) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil {
+		p.geos = append(p.geos, bifrostErr.ExtraFields.BilledUsage.InferenceGeo)
+	}
+	return resp, bifrostErr, nil
+}
+
+// TestStreamEstimatedUsageCarriesProcessingRegion pins that usage estimated for a stream that
+// ends in a cancellation or timeout carries the attempt's processing region. The estimate is made
+// after the routing info is stamped, and failed requests are priced from their usage alone, so
+// without the region a regional stream that times out is billed at the base rate.
+func TestStreamEstimatedUsageCarriesProcessingRegion(t *testing.T) {
+	recorder := &billedGeoRecorder{}
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 1)
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{
+		ID: "k", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100,
+	}})
+	client, err := Init(context.Background(), schemas.BifrostConfig{
+		Account: account, Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{recorder},
+	})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	t.Cleanup(client.Shutdown)
+	cfg, _ := account.GetConfigForProvider(schemas.OpenAI)
+	cfg.NetworkConfig.MaxRetries = 0
+	realPq, err := client.getProviderQueue(schemas.OpenAI)
+	if err != nil {
+		t.Fatalf("getProviderQueue: %v", err)
+	}
+	pq := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
+	client.requestQueues.Store(schemas.OpenAI, pq)
+	t.Cleanup(func() { client.requestQueues.Store(schemas.OpenAI, realPq) })
+	var wg sync.WaitGroup
+	wg.Add(1)
+	upstream := &regionalProvider{Provider: &idleTimeoutStreamProvider{Provider: openai.NewOpenAIProvider(cfg, NewNoOpLogger())}, region: schemas.ProcessingRegionUS}
+	go client.requestWorker(upstream, cfg, pq, &wg)
+
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+	defer ctx.Cancel()
+	stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}})
+	if bifrostErr != nil {
+		t.Fatalf("stream request failed: %s", bifrostErr.Error.Message)
+	}
+	for range stream {
+	}
+	pq.signalClosing()
+	wg.Wait()
+
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	require.Len(t, recorder.geos, 1, "post-hooks must see the timed-out stream's billed usage")
+	require.NotNil(t, recorder.geos[0], "estimated usage has no inference geo, so it is priced at the base rate")
+	assert.Equal(t, schemas.InferenceGeoUS, *recorder.geos[0])
+}
+
+// TestTurnHooksUseTheConnectionsProcessingRegion pins that WebSocket and realtime turns are priced
+// with the region of the upstream connection serving them, as its transport recorded it when it
+// dialed, and fall back to the provider's current configuration only when nothing was recorded.
+// The provider here is configured for the US endpoint; a connection dialed to another endpoint (an
+// earlier configuration, or chatgpt.com for a Codex turn) records its own region.
+func TestTurnHooksUseTheConnectionsProcessingRegion(t *testing.T) {
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, "https://us.api.openai.com")
+	recorder := &routingInfoRecorder{}
+	client, err := Init(context.Background(), schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{recorder},
+	})
+	if err != nil {
+		t.Fatalf("Error initializing Bifrost: %v", err)
+	}
+	defer client.Shutdown()
+
+	type runHooks func(ctx *schemas.BifrostContext) (func(*schemas.BifrostContext, *schemas.BifrostResponse, *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError), func(), *schemas.BifrostError)
+	entryPoints := map[string]runHooks{
+		"websocket responses": func(ctx *schemas.BifrostContext) (func(*schemas.BifrostContext, *schemas.BifrostResponse, *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError), func(), *schemas.BifrostError) {
+			hooks, bifrostErr := client.RunStreamPreHooks(ctx, &schemas.BifrostRequest{
+				RequestType:      schemas.WebSocketResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-5.4"},
+			})
+			if bifrostErr != nil {
+				return nil, nil, bifrostErr
+			}
+			return hooks.PostHookRunner, hooks.Cleanup, nil
+		},
+		"realtime turn": func(ctx *schemas.BifrostContext) (func(*schemas.BifrostContext, *schemas.BifrostResponse, *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError), func(), *schemas.BifrostError) {
+			hooks, bifrostErr := client.RunRealtimeTurnPreHooks(ctx, &schemas.BifrostRequest{
+				RequestType:      schemas.RealtimeRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-realtime-2.1"},
+			})
+			if bifrostErr != nil {
+				return nil, nil, bifrostErr
+			}
+			return hooks.PostHookRunner, hooks.Cleanup, nil
+		},
+	}
+	cases := []struct {
+		name     string
+		recorded *schemas.ProcessingRegion
+		want     schemas.ProcessingRegion
+	}{
+		{"nothing recorded uses the provider's configuration", nil, schemas.ProcessingRegionUS},
+		{"recorded region wins", schemas.Ptr(schemas.ProcessingRegionEU), schemas.ProcessingRegionEU},
+		{"recorded no region wins", schemas.Ptr(schemas.ProcessingRegionNone), schemas.ProcessingRegionNone},
+	}
+	for name, run := range entryPoints {
+		for _, tc := range cases {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				if tc.recorded != nil {
+					ctx.SetValue(schemas.BifrostContextKeyProcessingRegion, *tc.recorded)
+				}
+				postHookRunner, cleanup, bifrostErr := run(ctx)
+				if bifrostErr != nil {
+					t.Fatalf("pre-hooks returned error: %v", bifrostErr)
+				}
+				defer cleanup()
+
+				recorder.mu.Lock()
+				recorder.seen = nil
+				recorder.mu.Unlock()
+				resp, _ := postHookRunner(ctx, &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{}}, nil)
+				_, bifrostErr = postHookRunner(ctx, nil, &schemas.BifrostError{ExtraFields: schemas.BifrostErrorExtraFields{BilledUsage: &schemas.BifrostLLMUsage{PromptTokens: 1}}})
+
+				if got := resp.GetExtraFields().RoutingInfo.ProcessingRegion; got != tc.want {
+					t.Fatalf("response region = %d, want %d", got, tc.want)
+				}
+				if got := bifrostErr.ExtraFields.RoutingInfo.ProcessingRegion; got != tc.want {
+					t.Fatalf("error region = %d, want %d", got, tc.want)
+				}
+				if geo := bifrostErr.ExtraFields.BilledUsage.InferenceGeo; tc.want.InferenceGeo() == "" && geo != nil || tc.want.InferenceGeo() != "" && (geo == nil || *geo != tc.want.InferenceGeo()) {
+					t.Fatalf("billed usage region = %v, want %q", geo, tc.want.InferenceGeo())
+				}
+			})
+		}
+	}
 }
