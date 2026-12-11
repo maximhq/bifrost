@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // Generate the model-catalog wiring Postman collection.
 //
-// Each scenario stands up an isolated, run-namespaced custom provider backed by
-// a real upstream (OpenAI, Anthropic, or Gemini), drives provider/key mutations
+// Each scenario creates a provider on a clean gateway, drives provider/key mutations
 // through the management API, and asserts the catalog read endpoints reflect
 // each mutation. The live-model cache is populated asynchronously by the key
 // hooks, so every post-mutation catalog read polls with exponential backoff; an
@@ -81,9 +80,9 @@ const jsProviderName = (sid) => `'catwiring-${sid}-' + pm.variables.get('run_id'
 // Assertion line builders
 // --------------------------------------------------------------------------- //
 
-function listModelsAssertLines(sid, { subset = [], superset = [], absent = [], absentVars = [], empty = false, nonEmpty = false }) {
+function listModelsAssertLines(providerName, { subset = [], superset = [], absent = [], absentVars = [], empty = false, nonEmpty = false }) {
   return [
-    `var providerName = ${jsProviderName(sid)};`,
+    `var providerName = ${providerName};`,
     `var expectSubset = ${JSON.stringify(subset)};`,
     `var expectSuperset = ${JSON.stringify(superset)};`,
     `var expectAbsent = ${JSON.stringify(absent)};`,
@@ -111,9 +110,9 @@ function listModelsAssertLines(sid, { subset = [], superset = [], absent = [], a
 }
 
 // Use a discovered model so the blacklist check survives upstream model retirements.
-function captureModelAssertLines(sid, varName) {
+function captureModelAssertLines(providerName, varName) {
   return [
-    `var providerName = ${jsProviderName(sid)};`,
+    `var providerName = ${providerName};`,
     "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
     "var body = pm.response.json();",
     "var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
@@ -124,9 +123,9 @@ function captureModelAssertLines(sid, varName) {
   ];
 }
 
-function providersAssertLines(sid) {
+function providersAssertLines(providerName) {
   return [
-    `var providerName = ${jsProviderName(sid)};`,
+    `var providerName = ${providerName};`,
     "if (pm.response.code !== 200) { throw new Error('list providers status ' + pm.response.code); }",
     "var body = pm.response.json();",
     "var names = (body.providers || []).map(function (p) { return p.name; });",
@@ -161,7 +160,8 @@ function inferenceAssertLines(resolvedModel) {
 function expandScenario(sc) {
   const sid = sc.id;
   const provider = sc.provider;
-  const seg = providerSeg(sid);
+  const seg = provider.standardOnly ? provider.type : providerSeg(sid);
+  const jsName = provider.standardOnly ? JSON.stringify(seg) : jsProviderName(sid);
   const cleanupName = `cleanup: delete provider [${sid}]`;
   const items = [];
   let counter = 0;
@@ -182,9 +182,11 @@ function expandScenario(sc) {
   for (const step of sc.steps) {
     switch (step.type) {
       case "addProvider": {
-        const customProviderConfig = { base_provider_type: provider.type, is_key_less: !!step.keyless };
-        if (step.allowedRequests) customProviderConfig.allowed_requests = step.allowedRequests;
-        const body = { provider: seg, custom_provider_config: customProviderConfig };
+        const body = { provider: seg };
+        if (!provider.standardOnly) {
+          body.custom_provider_config = { base_provider_type: provider.type, is_key_less: !!step.keyless };
+          if (step.allowedRequests) body.custom_provider_config.allowed_requests = step.allowedRequests;
+        }
         if (step.baseUrl) body.network_config = { base_url: step.baseUrl };
         const name = uniq("add provider");
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
@@ -220,27 +222,39 @@ function expandScenario(sc) {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "1000" }];
         items.push(item(nextId("assert-models"), name, request("GET", url(["api", "models"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(sid, step), cleanupName))));
+          events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(jsName, step), cleanupName))));
+        break;
+      }
+      case "assertProviderModels": {
+        const name = uniq(step.label);
+        const lines = [
+          "pm.response.to.have.status(200);",
+          "var models = pm.response.json().data.map(function (m) { return [m.id, m.alias || null]; });",
+          `pm.expect(models).to.have.deep.members(${JSON.stringify(step.expected)});`,
+        ];
+        items.push(item(nextId("assert-provider-models"), name,
+          request("GET", url(["v1", "models"], [{ key: "provider", value: seg }]), null),
+          events(null, singleTest(name, lines, cleanupName))));
         break;
       }
       case "captureModel": {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "2000" }];
         items.push(item(nextId("capture-model"), name, request("GET", url(["api", "models"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, captureModelAssertLines(sid, step.varName), cleanupName))));
+          events(pollPrerequest(step.waitSeconds), pollTest(name, captureModelAssertLines(jsName, step.varName), cleanupName))));
         break;
       }
       case "assertModelDetails": {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "1000" }];
         items.push(item(nextId("assert-model-details"), name, request("GET", url(["api", "models", "details"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(sid, step), cleanupName))));
+          events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(jsName, step), cleanupName))));
         break;
       }
       case "assertProviders": {
         const name = uniq(step.label);
         items.push(item(nextId("assert-providers"), name, request("GET", url(["api", "providers"]), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, providersAssertLines(sid), cleanupName))));
+          events(pollPrerequest(step.waitSeconds), pollTest(name, providersAssertLines(jsName), cleanupName))));
         break;
       }
       case "assertBaseModels": {
@@ -281,7 +295,7 @@ function expandScenario(sc) {
     name: sc.title,
     description: sc.description,
     item: [...items, { name: "Cleanup", item: [cleanupItem] }],
-    event: events(folderPrerequest([]), null),
+    event: events(folderPrerequest(sc.requiredVars || []), null),
   };
 }
 
@@ -425,8 +439,26 @@ function scenariosFor(provider) {
 }
 
 // Scenarios whose wiring is base-type independent run once instead of per
-// provider; they all use the first provider entry as an arbitrary base type.
+// provider. Gnani exercises the model list supplied by its native adapter.
 const GLOBAL_SCENARIOS = [
+  {
+    id: "gnani-pattern-alias",
+    title: "Gnani lists concrete aliases for supported models",
+    description: "Create the native provider with a restricted key. Only the alias targeting Evon appears in its model list. Updating the key replaces the alias with the model itself.",
+    provider: { type: "gnani", keyEnv: "GNANI_API_KEY", standardOnly: true },
+    requiredVars: ["gnaniConfigured"],
+    steps: [
+      { type: "addProvider", keys: [key({ id: "k1", models: ["catalog-evon", "catalog-unknown"], aliases: { "regex:^catalog-(.+)$": "$1-v3.5" } })] },
+      { type: "assertModels", subset: ["catalog-evon"], label: "management catalog includes the configured alias" },
+      { type: "assertProviderModels", expected: [["gnani/catalog-evon", "evon-v3.5"]], label: "provider expands only the alias with a supported target" },
+      { type: "updateKey", key: key({ id: "k1", models: ["catalog-evon", "evon-v3.5"], blacklisted: ["catalog-evon"], aliases: { "regex:^catalog-(.+)$": "$1-v3.5" } }) },
+      { type: "assertModels", subset: ["evon-v3.5"], absent: ["catalog-evon"], label: "management catalog applies the changed key gate" },
+      { type: "assertProviderModels", expected: [["gnani/evon-v3.5", null]], label: "provider excludes the blacklisted alias" },
+      { type: "deleteProvider" },
+      { type: "assertModels", empty: true, label: "removing the provider clears its catalog entries" },
+      { type: "cleanup" },
+    ],
+  },
   // A keyless custom provider is gate-unrestricted at request time but
   // contributes no rows to the catalog read: there is no live discovery
   // without keys, and datasheet rows are keyed by standard provider names only.
@@ -494,7 +526,7 @@ const collection = buildCollection({
   name: "Bifrost Model Catalog Wiring",
   description:
     "End-to-end wiring tests between the management API and the model catalog. Each scenario stands up " +
-    "an isolated, run-namespaced custom provider backed by a real upstream (OpenAI, Anthropic, or Gemini), " +
+    "a provider on a clean gateway, " +
     "mutates its providers/keys, and asserts the catalog read endpoints reflect each mutation. Reads that " +
     "depend on the asynchronously populated live-model cache poll with exponential backoff. " +
     "Machine-generated by runners/build-model-catalog-wiring.mjs — do not hand-edit.",

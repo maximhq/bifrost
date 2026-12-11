@@ -68,6 +68,7 @@ const BEDROCK_S3_UNLISTED_BUCKET = `${BEDROCK_S3_MEDIA_BUCKET}-unlisted`;
 const s3Image = (url) => [{ type: "text", text: "describe" }, { type: "image_url", image_url: { url } }];
 
 const PROVIDERS = {
+  gnani: { base: "gnani", env: "GNANI_API_KEY", model: "evon-v3.5", standardOnly: true },
   openai: { base: "openai", env: "OPENAI_API_KEY", model: "gpt-4o-mini", altModel: "gpt-4o" },
   anthropic: { base: "anthropic", env: "ANTHROPIC_API_KEY", model: "claude-haiku-4-5", altModel: "claude-sonnet-4-5" },
   gemini: { base: "gemini", env: "GEMINI_API_KEY", model: "gemini-2.5-flash", altModel: "gemini-2.5-flash-lite" },
@@ -823,7 +824,7 @@ function expandScenario(sc) {
     name: sc.title,
     description: sc.description,
     item: [...items, { name: "Cleanup", item: cleanupItems }],
-    event: events(folderPrerequest([]), null),
+    event: events(folderPrerequest(sc.requiredVars || []), null),
   };
 }
 
@@ -911,6 +912,20 @@ const SCENARIOS = [
       { type: "addProvider", keys: [key({ id: "k1", models: ["catwiring-alias-{{run_id}}"], aliases: { "catwiring-alias-{{run_id}}": MODEL_B } })] },
       { type: "route", model: "catwiring-alias-{{run_id}}", useVk: false, expectStatus: 200, expectResolvedModelId: MODEL_B, label: "alias routes (resolves to the model id)" },
       { type: "route", model: MODEL_B, useVk: false, expectStatus: 400, expectErrorSubstr: "no keys found that support model", label: "resolved id routed directly → 400 (not in Models)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "gnani-pattern-alias-route",
+    title: "Gnani routes a concrete regex alias to Evon",
+    description: "A key allows one concrete alias. Its regex capture resolves to Evon, and the same key refuses a direct request for the target.",
+    requiredVars: ["gnaniConfigured"],
+    steps: [
+      { type: "addProvider", providerType: "gnani", keys: [
+        key({ id: "k1", models: ["catwiring-{{run_id}}-evon"], aliases: { "regex:^catwiring-{{run_id}}-(.+)$": "$1-v3.5" } }),
+      ] },
+      { type: "route", model: "catwiring-{{run_id}}-evon", useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "key serves the expanded alias" },
+      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 400, expectErrorSubstr: "no keys found that support model", label: "key rejects a direct request for the target" },
       { type: "cleanup" },
     ],
   },

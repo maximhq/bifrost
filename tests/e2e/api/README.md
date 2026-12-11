@@ -1049,6 +1049,7 @@ What it covers, one scenario per contract, each run once for OpenAI, Anthropic a
 
 And once, on one base type:
 
+- **Native Gnani provider**: a regex alias lists only its supported Evon target, and changing the key or deleting the provider updates the catalog.
 - **Keyless provider**: the provider is listed but contributes no catalog rows.
 - **Unreachable list-models upstream**: discovery failing keeps the keys' allow-listed models.
 - **Disallowed list-models**: with `list_models` not allowed, discovery never runs and only explicit allow-lists surface.
@@ -1073,7 +1074,9 @@ Requirements:
 
 Notes:
 
-- Every resource is named `catwiring-openai-<scenario>-<run-id>`, where the
+- The Gnani case uses the standard provider name and requires a clean instance.
+  Set `GNANI_API_KEY` on its process and the runner, or `GNANI_CONFIGURED=1` on the runner when the server already has the environment variable.
+- Custom resources are named `catwiring-openai-<scenario>-<run-id>`, where the
   run-id is built once per run from `e2e_seed_prefix` plus a timestamp nonce, so
   parallel runs never collide and a failed run leaves no blocking state.
 - The catalog's live-model cache is populated asynchronously by the key hooks, so
@@ -1108,7 +1111,7 @@ asserts nothing about routing; each routing request after it is sent once and
 judged once, so a route that only shows up on a retry fails.
 
 Some scenarios create the global standard providers (openai, anthropic, gemini,
-azure, bedrock, vertex), so run it against a server nothing else has configured. `--binary` boots
+azure, bedrock, vertex, gnani), so run it against a server nothing else has configured. `--binary` boots
 one (no providers, sqlite stores in a throwaway app dir) and stops it afterwards;
 CI runs it this way from `.github/workflows/scripts/test-api-integrations.sh`.
 
@@ -1120,7 +1123,8 @@ node runners/build-routing-wiring.mjs                                           
 It calls real providers through `env.<NAME>` keys, so the server's environment
 needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AZURE_API_KEY` and
 `AZURE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`,
-and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`. Both wiring collections send the
+and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`.
+The Gnani alias case runs when the runner has `GNANI_API_KEY` or `GNANI_CONFIGURED=1` and reads `env.GNANI_API_KEY` on the server. Both wiring collections send the
 setup token on `/api` calls (`BIFROST_SETUP_TOKEN`, default
 `bifrost-e2e-setup-token`), which a server with a setup token and no admin requires.
 
