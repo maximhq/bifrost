@@ -60,10 +60,7 @@ func TestToOpenAIChatRequest_CustomProviderCanKeepStructuredToolOutputMedia(t *t
 	data := schemas.Ptr("data:image/png;base64,iVBORw0KGgo=")
 	request := structuredToolOutputChatRequest(data)
 	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
-	provider := &OpenAIProvider{customProviderConfig: &schemas.CustomProviderConfig{
-		SupportsStructuredToolOutputs: true,
-	}}
-	provider.setStructuredToolOutputsContext(ctx)
+	ctx.SetValue(schemas.BifrostContextKeySupportsStructuredToolOutputs, true)
 	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
 
 	converted := ToOpenAIChatRequest(ctx, request)
@@ -92,8 +89,7 @@ func TestToOpenAIChatRequest_StructuredToolOutputKeepsRefusalAsText(t *testing.T
 	refusal := schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeRefusal, Refusal: schemas.Ptr("not available")}
 	request.Input[0].Content.ContentBlocks = append([]schemas.ChatContentBlock{refusal}, request.Input[0].Content.ContentBlocks...)
 	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
-	provider := &OpenAIProvider{customProviderConfig: &schemas.CustomProviderConfig{SupportsStructuredToolOutputs: true}}
-	provider.setStructuredToolOutputsContext(ctx)
+	ctx.SetValue(schemas.BifrostContextKeySupportsStructuredToolOutputs, true)
 	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
 
 	converted := ToOpenAIChatRequest(ctx, request)
@@ -159,9 +155,6 @@ func TestToOpenAIChatRequest_CustomProviderDefaultsToFlattenedToolOutputMedia(t 
 	data := schemas.Ptr("data:image/png;base64,iVBORw0KGgo=")
 	request := structuredToolOutputChatRequest(data)
 	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeySupportsStructuredToolOutputs, true)
-	provider := &OpenAIProvider{customProviderConfig: &schemas.CustomProviderConfig{}}
-	provider.setStructuredToolOutputsContext(ctx)
 
 	converted := ToOpenAIChatRequest(ctx, request)
 	if converted.Messages[0].Content == nil || converted.Messages[0].Content.ContentStr == nil {
@@ -197,11 +190,12 @@ func BenchmarkToOpenAIChatRequest_StructuredToolOutput(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
-			provider := &OpenAIProvider{customProviderConfig: &schemas.CustomProviderConfig{SupportsStructuredToolOutputs: enabled}}
+			if enabled {
+				ctx.SetValue(schemas.BifrostContextKeySupportsStructuredToolOutputs, true)
+			}
 			request := structuredToolOutputChatRequest(schemas.Ptr("data:image/png;base64,iVBORw0KGgo="))
 			b.ReportAllocs()
 			for b.Loop() {
-				provider.setStructuredToolOutputsContext(ctx)
 				if converted := ToOpenAIChatRequest(ctx, request); converted == nil {
 					b.Fatal("nil OpenAI request")
 				}

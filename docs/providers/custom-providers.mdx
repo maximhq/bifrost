@@ -422,6 +422,21 @@ Add `wait_for_usage` when your upstream ends on `finish_reason` but still sends 
 
 With `wait_for_usage` the stream ends on whichever comes first: the usage chunk, two consecutive heartbeat comments, the upstream closing the connection, or `stream_idle_timeout_in_seconds`. If your upstream may go silent without ever sending usage, set `network_config.stream_idle_timeout_in_seconds` low (`5`, say) on that provider so the last case does not hold the request for the default 120 seconds.
 
+### Structured Tool Result Images
+
+Set `supports_structured_tool_outputs` for a custom OpenAI-compatible provider that accepts image blocks with nonempty URLs directly in chat tool results:
+
+```json
+{
+    "custom_provider_config": {
+        "base_provider_type": "openai",
+        "supports_structured_tool_outputs": true
+    }
+}
+```
+
+This also applies when a Responses request falls back to chat completions. Audio and file blocks remain text placeholders. Without the setting, Bifrost places eligible tool images in a following user message for vision models, or uses text placeholders for text-only models.
+
 
 ### Request Path Overrides
 
