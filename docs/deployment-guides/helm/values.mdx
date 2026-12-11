@@ -210,7 +210,7 @@ httpRoute:
         request: "0s"   # no total timeout, for streamed responses and /ws
 ```
 
-Use `matches` to expose only some paths (for example the UI and management API, not inference or `/metrics`), as `ingress.hosts[].paths` does for the Ingress. Other rule keys, such as `backendRefs`, are refused by the chart's schema: the backend is always the Bifrost service.
+Use `matches` to expose only some paths (for example the UI and management API, not inference or `/metrics`), as `ingress.hosts[].paths` does for the Ingress. `timeouts` needs the Gateway API CRDs at v1.2 or later (standard channel; earlier versions have it only in the experimental channel) and a controller that supports the extended HTTPRoute timeouts feature: otherwise the route can be refused, or streamed responses stay subject to the controller's own timeout. Other rule keys, such as `backendRefs`, are refused by the chart's schema: the backend is always the Bifrost service.
 
 ### Probes
 

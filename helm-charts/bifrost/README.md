@@ -1342,6 +1342,9 @@ listener. Every rule is sent to the Bifrost service, except a rule with a
 `RequestRedirect` filter, which redirects and has no backend; with no `rules`, the
 route matches every path. Use `matches` to expose only some paths (for example the UI and
 management API, not inference or `/metrics`), and `timeouts` for streamed responses.
+`timeouts` needs the Gateway API CRDs at v1.2 or later (standard channel) and a
+controller that supports the extended HTTPRoute timeouts feature; otherwise the
+route can be refused, or streamed responses stay subject to the controller's timeout.
 
 ```yaml
 httpRoute:
