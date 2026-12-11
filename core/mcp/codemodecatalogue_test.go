@@ -224,6 +224,54 @@ func TestCodeModePointer(t *testing.T) {
 		assert.True(t, strings.HasSuffix(got, "\n\n"+ptr), got)
 	})
 
+	t.Run("a later turn refreshes the catalogue Bifrost added, and leaves the caller's own listToolFiles", func(t *testing.T) {
+		listFiles := func(chat *schemas.BifrostRequest, responses *schemas.BifrostRequest) (string, string) {
+			t.Helper()
+			var chatDesc, responsesDesc string
+			for _, tool := range chat.ChatRequest.Params.Tools {
+				if tool.Function != nil && tool.Function.Name == ToolTypeListToolFiles {
+					chatDesc = *tool.Function.Description
+				}
+			}
+			for _, tool := range responses.ResponsesRequest.Params.Tools {
+				if tool.Name != nil && *tool.Name == ToolTypeListToolFiles {
+					responsesDesc = *tool.Description
+				}
+			}
+			return chatDesc, responsesDesc
+		}
+		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+		addCodeModeClient(t, m, "codey")
+		m.toolsManager.SetCodeMode(newCatalogueCodeMode())
+		// The agent loop re-enters the injection every turn against the same context.
+		chatCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		responsesCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		chat := m.toolsManager.ParseAndAddToolsToRequest(chatCtx, newChatRequest())
+		responses := m.toolsManager.ParseAndAddToolsToRequest(responsesCtx, &schemas.BifrostRequest{
+			RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{},
+		})
+		chatDesc, responsesDesc := listFiles(chat, responses)
+		require.NotContains(t, chatDesc, "scripty")
+		require.NotContains(t, responsesDesc, "scripty")
+
+		// A code mode server connected during the request reaches the next turn's catalogue.
+		addCodeModeClient(t, m, "scripty")
+		chat = m.toolsManager.ParseAndAddToolsToRequest(chatCtx, chat)
+		responses = m.toolsManager.ParseAndAddToolsToRequest(responsesCtx, responses)
+		chatDesc, responsesDesc = listFiles(chat, responses)
+		assert.Contains(t, chatDesc, "- scripty", "chat")
+		assert.Contains(t, responsesDesc, "- scripty", "responses")
+		assert.Equal(t, 1, strings.Count(chatDesc, "Servers available through code mode:"))
+
+		// A listToolFiles the caller defined is the caller's, on every turn.
+		own := newChatRequest()
+		own.ChatRequest.Params = &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: "function", Function: &schemas.ChatToolFunction{Name: ToolTypeListToolFiles, Description: schemas.Ptr("mine")}}}}
+		ownCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		own = m.toolsManager.ParseAndAddToolsToRequest(ownCtx, own)
+		own = m.toolsManager.ParseAndAddToolsToRequest(ownCtx, own)
+		assert.Equal(t, "mine", *own.ChatRequest.Params.Tools[0].Function.Description)
+	})
+
 	t.Run("injected once into chat and responses requests", func(t *testing.T) {
 		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 		addCodeModeClient(t, m, "codey")

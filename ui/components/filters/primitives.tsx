@@ -3,6 +3,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TruncatedLabel } from "@/components/ui/truncatedLabel";
+import { UNASSIGNED_FILTER_ID } from "@/lib/constants/logs";
 import { cn } from "@/lib/utils";
 import { ChevronDown, LoaderCircle, Plus, Search } from "lucide-react";
 import { Ref, useEffect, useMemo, useRef, useState } from "react";
@@ -261,6 +262,8 @@ interface EntityFilterProps<F extends object> {
 	testIdPrefix: string;
 	/** Lets the user add an id that is not in the list (the LLM sidebar's "Search or add ..."). */
 	allowCustom?: boolean;
+	/** Lists an "Unassigned" option first, which matches entries with no owner on this dimension. */
+	includeUnassigned?: boolean;
 }
 
 export function EntityFilter<F extends object>({
@@ -274,7 +277,9 @@ export function EntityFilter<F extends object>({
 	placeholder,
 	testIdPrefix,
 	allowCustom,
+	includeUnassigned,
 }: EntityFilterProps<F>) {
+	const { t } = useTranslation("governance");
 	const selectedValues = filters[filterKey] as string[] | undefined;
 	const selected = useMemo(() => selectedValues ?? [], [selectedValues]);
 	const hasActive = selected.length > 0;
@@ -292,11 +297,18 @@ export function EntityFilter<F extends object>({
 		() => (filterData as Partial<Record<string, FilterEntity[]>> | undefined)?.[dimension] ?? [],
 		[filterData, dimension],
 	);
+	const unassignedLabel = t("filters.unassigned");
 	const items = useMemo(() => {
 		const seen = new Set(available.map((e) => e.id));
+		const unassigned = includeUnassigned ? [{ key: UNASSIGNED_FILTER_ID, label: unassignedLabel }] : [];
+		if (includeUnassigned) seen.add(UNASSIGNED_FILTER_ID);
 		const extras = selected.filter((id) => !seen.has(id));
-		return [...available.map((e) => ({ key: e.id, label: e.name || e.id })), ...extras.map((id) => ({ key: id, label: id }))];
-	}, [available, selected]);
+		return [
+			...unassigned,
+			...available.map((e) => ({ key: e.id, label: e.name || e.id })),
+			...extras.map((id) => ({ key: id, label: id })),
+		];
+	}, [available, selected, includeUnassigned, unassignedLabel]);
 
 	if (!isUninitialized && !isLoading && available.length === 0 && !hasActive && !opened && !searchQuery) return null;
 
