@@ -523,16 +523,16 @@ func (mc *ModelCatalog) startSyncWorker(ctx context.Context) {
 	// and the actual frequency = max(syncWorkerTickerPeriod, SyncInterval).
 	// Setting SyncInterval below the ticker period has no effect — the hourly
 	// ticker is the hard lower bound on check granularity.
-	mc.syncTicker = time.NewTicker(syncWorkerTickerPeriod)
+	ticker := time.NewTicker(syncWorkerTickerPeriod)
+	mc.syncTicker = ticker
 	mc.wg.Add(1)
-	go mc.syncWorker(ctx)
+	go mc.syncWorker(ctx, ticker)
 }
 
-func (mc *ModelCatalog) syncWorker(ctx context.Context) {
-	// Capture the ticker once so the select loop doesn't race with
-	// UpdateSyncConfig overwriting mc.syncTicker while this goroutine
-	// is still draining after mc.syncCancel().
-	ticker := mc.syncTicker
+// syncWorker receives its ticker from the caller rather than reading
+// mc.syncTicker, which UpdateSyncConfig overwrites while an earlier worker
+// may still be starting or draining after mc.syncCancel().
+func (mc *ModelCatalog) syncWorker(ctx context.Context, ticker *time.Ticker) {
 	defer mc.wg.Done()
 	defer ticker.Stop()
 	for {

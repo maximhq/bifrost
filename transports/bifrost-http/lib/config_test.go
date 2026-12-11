@@ -4483,6 +4483,31 @@ func TestLoadMCPConfig_OmittedAuthTypeLoadsAsHeaders(t *testing.T) {
 	assert.Equal(t, schemas.MCPAuthTypeHeaders, store.mcpConfigsCreated[0].AuthType, "the store")
 }
 
+// TestLoadMCPConfig_NormalizesDescription pins that config.json gets the create API's answer on
+// description: surrounding whitespace is trimmed, and a client whose description breaks the rule
+// (here, spanning several lines) is skipped and not stored, while the client beside it loads.
+func TestLoadMCPConfig_NormalizesDescription(t *testing.T) {
+	initTestLogger()
+	store := NewMockConfigStore()
+	store.mcpConfig = &schemas.MCPConfig{}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+	client := func(name, description string) *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{Name: name, Description: description, ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://127.0.0.1:9/mcp"), AuthType: schemas.MCPAuthTypeNone}
+	}
+	configData := &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
+		client("multi_line", "Dashboards\nalerts"),
+		client("grafana", "  Dashboards and alerts  "),
+	}}}
+
+	loadMCPConfig(context.Background(), cfg, configData)
+
+	require.NotNil(t, cfg.MCPConfig)
+	assert.Equal(t, []string{"grafana"}, mcpClientNames(cfg.boot.mcpClients), "the runtime")
+	assert.Equal(t, "Dashboards and alerts", cfg.boot.mcpClients[0].Description, "the runtime keeps the trimmed description")
+	require.Len(t, store.mcpConfigsCreated, 1)
+	assert.Equal(t, "Dashboards and alerts", store.mcpConfigsCreated[0].Description, "the store keeps the trimmed description")
+}
+
 // TestSourceOfTruthConfigJSON_RefusedAuthTypeKeepsStoredClient: a stored client whose
 // config.json declaration is now refused for its auth_type is kept with its stored
 // configuration, the way an unparsable OpenAPI declaration keeps it, instead of being
@@ -25478,7 +25503,7 @@ func TestMergeMCPConfig_PreCodeModeHashKeepsDBEdits(t *testing.T) {
 
 	currentRow, err := mcpClientConfigToTable(declared(true))
 	require.NoError(t, err)
-	currentHash, err := configstore.GenerateMCPClientHash(currentRow)
+	currentHash, err := configstore.GenerateMCPClientCheckpointHash(currentRow)
 	require.NoError(t, err)
 	require.Len(t, cfg.boot.mcpClients, 1)
 	assert.Equal(t, schemas.WhiteList{"echo"}, cfg.boot.mcpClients[0].ToolsToExecute, "the dashboard edit survives the upgrade")
@@ -25554,7 +25579,7 @@ func TestMergeMCPConfig_PreTLSHashKeepsDBEdits(t *testing.T) {
 
 	currentRow, err := mcpClientConfigToTable(declared(tlsA))
 	require.NoError(t, err)
-	currentHash, err := configstore.GenerateMCPClientHash(currentRow)
+	currentHash, err := configstore.GenerateMCPClientCheckpointHash(currentRow)
 	require.NoError(t, err)
 	require.NotEqual(t, legacyHash, currentHash)
 
@@ -28769,6 +28794,37 @@ func TestUpdateMCPClient_RequirePublicTargetOnlyTightens(t *testing.T) {
 	assert.True(t, got.Config.RequirePublicTarget)
 }
 
+// TestUpdateMCPClient_KeepsTheDescription: an update carries the description into the live store
+// and the runtime, and a later update of another field that sends the same description (as the
+// handler does when the request omits it) keeps it in both.
+func TestUpdateMCPClient_KeepsTheDescription(t *testing.T) {
+	cfg, stored := newOpenAPIUpdateTestConfig(t, false)
+	runtimeDescription := func() string {
+		clients, err := cfg.client.GetMCPClients()
+		require.NoError(t, err)
+		require.Len(t, clients, 1)
+		return clients[0].Config.Description
+	}
+	liveDescription := func() string {
+		got, ok := cfg.liveMCPClient(stored.ID)
+		require.True(t, ok)
+		return got.Config.Description
+	}
+
+	update := *stored
+	update.Description = "Pets: list, adopt and return"
+	storeMCPClientEdit(t, cfg, &update)
+	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	assert.Equal(t, "Pets: list, adopt and return", liveDescription(), "the live store")
+	assert.Equal(t, "Pets: list, adopt and return", runtimeDescription(), "the runtime")
+
+	update.ToolsToExecute = schemas.WhiteList{"listPets"}
+	storeMCPClientEdit(t, cfg, &update)
+	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	assert.Equal(t, "Pets: list, adopt and return", liveDescription(), "the live store keeps it")
+	assert.Equal(t, "Pets: list, adopt and return", runtimeDescription(), "the runtime keeps it")
+}
+
 // TestRemoveMCPClient_DropsItsCatalogPricing: the pricing catalog is keyed by
 // client name, so a deleted client's prices must leave it with the client.
 // Left behind, they priced the next client registered under the same name.
@@ -28934,7 +28990,7 @@ func TestLoadMCPConfig_UpgradeFillsFileToolPricing(t *testing.T) {
 				assert.Equal(t, 4096, row.MaxInstructionsLength, "a dashboard max_instructions_length survives")
 				assert.Equal(t, &schemas.MCPTLSConfig{InsecureSkipVerify: true}, row.TLSConfig, "a dashboard TLS config survives")
 			}
-			assert.Equal(t, hashOf(billingToolsFileClient(tc.fileCodeMode, filePrices)), row.ConfigHash, "the stored hash moves to the current form")
+			assert.Equal(t, "mcp-tls-v1:"+hashOf(billingToolsFileClient(tc.fileCodeMode, filePrices)), row.ConfigHash, "the stored hash moves to the current form")
 			for tool, price := range tc.wantPrices {
 				assert.Equal(t, price, toolPrice(t, catalog, "billing_tools", tool), "catalog price of %s", tool)
 			}
@@ -29003,7 +29059,7 @@ func TestLoadMCPConfig_UpgradeFillKeepsEveryStoredField(t *testing.T) {
 	after, err := store.GetMCPClientByName(ctx, "billing_tools")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"search": 0.9, "fetch": 0.1}, after.ToolPricing, "the missing price is added and the stored one wins")
-	assert.Equal(t, mcpFileClientHash(t, billingToolsFileClient(false, filePrices)), after.ConfigHash, "the hash moves to the current form")
+	assert.Equal(t, "mcp-tls-v1:"+mcpFileClientHash(t, billingToolsFileClient(false, filePrices)), after.ConfigHash, "the hash moves to the current form")
 	want := *before
 	want.ToolPricing, want.ToolPricingJSON = after.ToolPricing, after.ToolPricingJSON
 	want.ConfigHash, want.UpdatedAt = after.ConfigHash, after.UpdatedAt

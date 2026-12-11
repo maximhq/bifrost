@@ -2574,6 +2574,11 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	if m.MaxProtocolVersion != "" {
 		hash.Write([]byte("max_protocol_version:" + m.MaxProtocolVersion))
 	}
+	// Only a set value contributes, so existing hashes are unchanged. The length frames the text, so a
+	// description cannot end in what a later flag writes and hash like that flag being on.
+	if m.Description != "" {
+		hash.Write([]byte("description:" + strconv.Itoa(len(m.Description)) + ":" + m.Description))
+	}
 	// Only true contributes, so a file edit of this flag syncs while clients without code mode keep their hash.
 	if m.IsCodeModeClient {
 		hash.Write([]byte("is_code_mode_client:true"))
@@ -2753,6 +2758,17 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
+// GenerateMCPClientCheckpointHash versions the file checkpoint independently of the
+// content digest. Even a file without TLS records that TLS participated in hashing,
+// so adding it on a later boot cannot be mistaken for an older hash formula.
+func GenerateMCPClientCheckpointHash(m tables.TableMCPClient) (string, error) {
+	digest, err := GenerateMCPClientHash(m)
+	if err != nil {
+		return "", err
+	}
+	return "mcp-tls-v1:" + digest, nil
+}
+
 // MCPClientHashMatchesLegacy reports whether storedHash is this client's hash under the formula of an older
 // build. Builds before mcpClientConfigToTable forwarded tls_config left out TLSConfig when hashing file
 // clients, builds before tool_pricing was hashed left out the prices as well, and builds before
@@ -2765,6 +2781,9 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 // storedCodeMode: without them both formulas agree, so a stored client without one that now declares it is a
 // file edit, not an old hash.
 func MCPClientHashMatchesLegacy(m tables.TableMCPClient, storedHash string, storedCodeMode bool, storedHasTLS bool) (bool, error) {
+	if strings.HasPrefix(storedHash, "mcp-tls-v1:") {
+		return false, nil
+	}
 	if storedHash == "" {
 		return false, nil
 	}

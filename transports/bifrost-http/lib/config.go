@@ -2732,6 +2732,24 @@ func ResolveMCPClientAuthType(authType schemas.MCPAuthType, connectionType schem
 	}
 }
 
+// NormalizeMCPClientDescription returns an MCP client description trimmed of surrounding
+// whitespace, or why it cannot be stored. Models read the description in the code mode
+// catalogue, so it must stay one short line: at most schemas.MaxMCPClientDescriptionLength
+// characters (the unit config.schema.json's maxLength counts) and no control or line-separator characters (newline, carriage return and tab
+// included). The API create and update and the config.json load all apply it.
+func NormalizeMCPClientDescription(description string) (string, error) {
+	description = strings.TrimSpace(description)
+	if length := utf8.RuneCountInString(description); length > schemas.MaxMCPClientDescriptionLength {
+		return "", fmt.Errorf("description must be at most %d characters, got %d", schemas.MaxMCPClientDescriptionLength, length)
+	}
+	if strings.ContainsFunc(description, func(r rune) bool {
+		return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+	}) {
+		return "", fmt.Errorf("description must be a single line without control characters")
+	}
+	return description, nil
+}
+
 // mcpClientCredentialsLoadTimeout bounds discovering a client_credentials token
 // endpoint while loading config.json, so an unreachable upstream delays startup
 // by at most this long.
@@ -2782,6 +2800,13 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 				continue
 			}
 			c.AuthType = authType
+			description, err := NormalizeMCPClientDescription(c.Description)
+			if err != nil {
+				logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, err)
+				configData.rejectMCPClient(c)
+				continue
+			}
+			c.Description = description
 			// Lowercased here so the runtime and the store hold the keys the API would save.
 			c.PerUserHeaderKeys = mcputils.CanonicalizeHeaderKeys(c.PerUserHeaderKeys)
 			// The token endpoint is discovered and stored the same way the API does
@@ -3432,7 +3457,7 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 			logger.Warn("invalid MCP client config for %q: %v", newClientConfig.Name, err)
 			continue
 		}
-		fileHash, err := configstore.GenerateMCPClientHash(fileClientRow)
+		fileHash, err := configstore.GenerateMCPClientCheckpointHash(fileClientRow)
 		if err != nil {
 			logger.Warn("failed to generate MCP client hash for %q: %v", newClientConfig.Name, err)
 			continue
@@ -3448,7 +3473,7 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 			if newClientConfig.Name != "" && existingClientConfig.Name == newClientConfig.Name {
 				found = true
 				if existingClientConfig.ConfigHash != fileHash {
-					if legacy, err := configstore.MCPClientHashMatchesLegacy(fileClientRow, existingClientConfig.ConfigHash, existingClientConfig.IsCodeModeClient, existingClientConfig.TLSConfig != nil); err == nil && legacy {
+					if legacy, err := configstore.MCPClientHashMatchesLegacy(fileClientRow, existingClientConfig.ConfigHash, existingClientConfig.IsCodeModeClient, existingClientConfig.TLSConfig != nil); err == nil && (legacy || existingClientConfig.ConfigHash == strings.TrimPrefix(fileHash, "mcp-tls-v1:")) {
 						// Same file client, hashed by an older build: keep the stored edits and move the stored
 						// hash to the current form so this runs once. That build never stored the file's prices,
 						// so when the file prices a tool the stored row does not, the stored row with those
@@ -3760,6 +3785,7 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 	return configstoreTables.TableMCPClient{
 		ClientID:               clientConfig.ID,
 		Name:                   clientConfig.Name,
+		Description:            clientConfig.Description,
 		EndpointSlug:           clientConfig.EndpointSlug,
 		IsCodeModeClient:       clientConfig.IsCodeModeClient,
 		ServerTypeOnSlug:       clientConfig.ServerTypeOnSlug,
@@ -3891,7 +3917,7 @@ func syncMCPConfigFromFile(ctx context.Context, config *Config, configData *Conf
 			}
 			continue
 		}
-		fileHash, err := configstore.GenerateMCPClientHash(fileRow)
+		fileHash, err := configstore.GenerateMCPClientCheckpointHash(fileRow)
 		if err != nil {
 			logger.Warn("failed to generate MCP client hash for %q: %v", fileClient.Name, err)
 			if existing != nil {
@@ -9262,7 +9288,8 @@ func (c *Config) SetHeaderMatcher(m *HeaderMatcher) {
 }
 
 // GetMCPHeaderCombinedAllowlist returns the combined allowlist for MCP headers across all MCP
-// clients: the view rebuilt whenever a client changes, so a request reads one pointer. The list is
+// clients: every entry a client lists, and "*" once, last, when any client allows every header. It
+// is the view rebuilt whenever a client changes, so a request reads one pointer. The list is
 // shared; callers must not change it.
 func (c *Config) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 	if allowlist := c.mcpHeaderAllowlist.Load(); allowlist != nil {
@@ -9272,20 +9299,21 @@ func (c *Config) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 }
 
 // rebuildMCPHeaderAllowlist recomputes the MCP header allowlist view from the live store's MCP
-// clients: a client allowing every header allows every header, otherwise the clients' lists join.
+// clients: the clients' lists join, and a client allowing every header adds "*" once, last, so the
+// headers other clients name explicitly stay visible.
 func (c *Config) rebuildMCPHeaderAllowlist() {
 	allowlist := schemas.WhiteList{}
 	unrestricted := false
 	c.LiveStore.Collections.MCPClients.Range(func(client *registry.MCPClient) bool {
 		if client.Config.AllowedExtraHeaders.IsUnrestricted() {
 			unrestricted = true
-			return false
+			return true
 		}
 		allowlist = append(allowlist, client.Config.AllowedExtraHeaders...)
 		return true
 	})
 	if unrestricted {
-		allowlist = schemas.WhiteList{"*"}
+		allowlist = append(allowlist, "*")
 	}
 	c.mcpHeaderAllowlist.Store(&allowlist)
 }

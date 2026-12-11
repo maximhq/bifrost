@@ -842,8 +842,8 @@ func TestRemoveMCPClientDropsItsRecordWhenTheRuntimeCannotStopIt(t *testing.T) {
 }
 
 // TestMCPHeaderAllowlistFollowsTheClients checks the MCP header allowlist view: it combines every
-// client's allowed extra headers, follows a client's row as it is written and refreshed, and becomes
-// unrestricted while any client allows every header.
+// client's allowed extra headers, follows a client's row as it is written and refreshed, and adds "*"
+// once, last, while any client allows every header, keeping the headers other clients name.
 func TestMCPHeaderAllowlistFollowsTheClients(t *testing.T) {
 	ctx := context.Background()
 	c := providerStore(t, nil, nil)
@@ -863,7 +863,13 @@ func TestMCPHeaderAllowlistFollowsTheClients(t *testing.T) {
 
 	storeMCPClientEdit(t, c, client("docs", "*"))
 	require.NoError(t, c.refreshMCPClient(ctx, "docs"))
-	require.Equal(t, schemas.WhiteList{"*"}, c.GetMCPHeaderCombinedAllowlist(), "one client allowing every header allows every header")
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client("wiki", "*"), nil))
+	require.NoError(t, c.refreshMCPClient(ctx, "wiki"))
+	combined := c.GetMCPHeaderCombinedAllowlist()
+	require.ElementsMatch(t, schemas.WhiteList{"x-search", "*"}, combined, "a client allowing every header keeps the headers other clients name, with \"*\" once")
+	require.Equal(t, "*", combined[len(combined)-1], "\"*\" comes last")
+	require.NoError(t, c.ConfigStore.DeleteMCPClientConfig(ctx, "wiki"))
+	require.NoError(t, c.refreshMCPClient(ctx, "wiki"))
 
 	require.NoError(t, c.ConfigStore.DeleteMCPClientConfig(ctx, "docs"))
 	require.NoError(t, c.refreshMCPClient(ctx, "docs"))
