@@ -1029,8 +1029,8 @@ func TestToGeminiInteractionsToolsBoundRecursiveParameters(t *testing.T) {
 	}
 }
 
-// A rewrite decodes numbers as float64, so a raw schema with a number that would not
-// read the same afterwards is sent as the caller wrote it rather than with a changed value.
+// The rewrite keeps every number exactly as written, so a raw schema with a number past
+// float64 precision is still bounded for Gemini, and the number reaches it unchanged.
 func TestToGeminiInteractionsToolsKeepRawNumbers(t *testing.T) {
 	const recursive = `{"type":"object","properties":{"id":{"const":9007199254740993.0},"filter":{"$ref":"#/$defs/Filter"}},"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter"}}]}}}`
 	raw, err := schemas.NewRawToolFunctionParameters([]byte(recursive))
@@ -1042,7 +1042,8 @@ func TestToGeminiInteractionsToolsKeepRawNumbers(t *testing.T) {
 	require.NoError(t, err)
 	wire, err := providerUtils.MarshalSorted(tools[0].Parameters)
 	require.NoError(t, err)
-	assert.Equal(t, recursive, string(wire))
+	assert.NotContains(t, string(wire), `"$ref"`, "the recursive map must be bounded: %s", wire)
+	assert.Equal(t, `9007199254740993.0`, gjson.GetBytes(wire, "properties.id.const").Raw, "the number must reach Gemini as written: %s", wire)
 }
 
 func TestToGeminiInteractionsToolsComputerUse(t *testing.T) {

@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/url"
 	"reflect"
-	"strconv"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -15,6 +13,10 @@ import (
 
 // ErrToolSchemaTooComplex reports a root composition FlattenRootComposition will not expand.
 var ErrToolSchemaTooComplex = errors.New("tool input schema is too complex")
+
+// ErrToolSchemaNeverMatches is returned for a schema no value can satisfy, such as one
+// whose root allOf has a false member; no object schema can carry that meaning.
+var ErrToolSchemaNeverMatches = errors.New("tool input schema never matches")
 
 const (
 	// Keep composition flattening bounded. A compact schema can otherwise
@@ -121,10 +123,17 @@ func FlattenRootComposition(input *ToolFunctionParameters) (*ToolFunctionParamet
 
 	// Every allOf member applies, so combine each member with the accumulated
 	// alternatives rather than treating the members as alternatives themselves.
+	// A member that never matches, such as false, makes the whole schema never match.
 	for i := range out.AllOf {
+		if neverMatches(&out.AllOf[i]) {
+			return nil, fmt.Errorf("%w: allOf member %d is false", ErrToolSchemaNeverMatches, i)
+		}
 		expanded, err := expandCompositionBranch(&out.AllOf[i], out.Defs, out.Definitions, nil, 1, &steps)
 		if err != nil {
 			return nil, err
+		}
+		if len(expanded) == 0 {
+			return nil, fmt.Errorf("%w: allOf member %d never matches", ErrToolSchemaNeverMatches, i)
 		}
 		branches, err = combineCompositionBranches(branches, expanded)
 		if err != nil {
@@ -154,7 +163,9 @@ func FlattenRootComposition(input *ToolFunctionParameters) (*ToolFunctionParamet
 }
 
 // expandCompositionBranch resolves local root references and recursively
-// expands root-level compositions into object-shaped alternatives.
+// expands root-level compositions into object-shaped alternatives. It returns no
+// alternatives for a schema that never matches, an allOf with a false member, so
+// an enclosing oneOf or anyOf drops it like a false alternative.
 func expandCompositionBranch(schema *OrderedMap, defs, definitions *OrderedMap, seen map[string]bool, depth int, steps *int) ([]compositionBranch, error) {
 	if depth > maxCompositionExpansionDepth {
 		return nil, compositionComplexityError("composition depth exceeds %d", maxCompositionExpansionDepth)
@@ -236,9 +247,15 @@ func expandCompositionBranch(schema *OrderedMap, defs, definitions *OrderedMap, 
 	}
 	if value, ok := resolved.Get("allOf"); ok {
 		for _, member := range compositionOrderedMapSlice(value) {
+			if neverMatches(member) {
+				return nil, nil
+			}
 			memberBranches, err := expandCompositionBranch(member, defs, definitions, cloneCompositionSeenRefs(seen), depth+1, steps)
 			if err != nil {
 				return nil, err
+			}
+			if len(memberBranches) == 0 {
+				return nil, nil
 			}
 			branches, err = combineCompositionBranches(branches, memberBranches)
 			if err != nil {
@@ -603,22 +620,26 @@ func BoundRecursiveToolSchemaMaps(raw []byte) []byte {
 	if !bytes.Contains(raw, []byte(`"$ref"`)) {
 		return raw
 	}
-	var root OrderedMap
-	if err := Unmarshal(raw, &root); err != nil {
+	// Numbers stay json.Number, so the rewrite writes every number back exactly as written.
+	if !gjson.ValidBytes(raw) {
+		return raw
+	}
+	root, ok := DecodeOrderedMapExact(raw)
+	if !ok {
 		return raw
 	}
 	walk := recursiveMapSchemaWalk{
-		root:        &root,
+		root:        root,
 		path:        make(map[*OrderedMap]recursiveMapSchemaRef),
 		sizes:       make(map[*OrderedMap]int),
 		remaining:   maxRecursiveToolSchemaSteps,
 		bytesLeft:   maxRecursiveToolSchemaBytes,
-		defs:        rootOrderedMap(&root, "$defs"),
-		definitions: rootOrderedMap(&root, "definitions"),
+		defs:        rootOrderedMap(root, "$defs"),
+		definitions: rootOrderedMap(root, "definitions"),
 	}
 	// If a finite rewrite would exceed the budget, lose a required branch or leave a
 	// dangling $ref, let the provider validate the original.
-	expanded := walk.expand(&root, 0, recursiveSchemaEdges{})
+	expanded := walk.expand(root, 0, recursiveSchemaEdges{})
 	if !walk.bounded || walk.exhausted || expanded == nil || !toolSchemaRewritable(gjson.ParseBytes(raw)) {
 		return raw
 	}
@@ -806,42 +827,19 @@ func withRefAnnotations(expanded any, ref *OrderedMap) any {
 }
 
 // toolSchemaRewritable rejects documents a rewrite would alter beyond its references: a $ref that is
-// not a string, or a number that a float64 decode would change.
+// not a string. Numbers need no check, since DecodeOrderedMapExact keeps them as written.
 func toolSchemaRewritable(n gjson.Result) bool {
 	ok := true
 	n.ForEach(func(key, value gjson.Result) bool {
 		switch {
 		case key.Str == "$ref" && value.Type != gjson.String:
 			ok = false
-		case value.Type == gjson.Number:
-			ok = numberSurvivesFloat64(value.Raw)
 		case value.IsObject() || value.IsArray():
 			ok = toolSchemaRewritable(value)
 		}
 		return ok
 	})
 	return ok
-}
-
-// numberSurvivesFloat64 reports whether a JSON number keeps its value through the float64
-// decode and the marshal of a rewrite. 0.1 and 1.50 do, since the marshal writes the shortest
-// form that reads back as the same float64; 9007199254740993, 9007199254740993.0 and
-// 9.007199254740993e15 would all come back as 9007199254740992.
-func numberSurvivesFloat64(literal string) bool {
-	if !strings.ContainsAny(literal, ".eE") {
-		i, err := strconv.ParseInt(literal, 10, 64)
-		return err == nil && i <= 1<<53 && i >= -(1<<53)
-	}
-	f, err := strconv.ParseFloat(literal, 64)
-	if err != nil {
-		return false
-	}
-	exact, ok := new(big.Rat).SetString(literal)
-	if !ok {
-		return false
-	}
-	written, ok := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 64))
-	return ok && exact.Cmp(written) == 0
 }
 
 func (w *recursiveMapSchemaWalk) resolve(ref string) *OrderedMap {

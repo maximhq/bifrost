@@ -4300,6 +4300,50 @@ func TestApplyToolSchemaPolicy_RawSchemas(t *testing.T) {
 		}
 	})
 
+	// Legacy dependencies is keyed by property names, so a dependency named "default" is a
+	// schema to walk, not instance data; an array of property names is kept as is.
+	t.Run("legacy dependencies are keyed by property names", func(t *testing.T) {
+		params := raw(t, `{"type":"object","dependencies":{"default":{"properties":{"blob":{"type":"string","format":"byte"}}},"other":["default"]}}`)
+		got := rewritten(t, params, ToolSchemaPolicy{StringFormats: kimiSchemaFormats})
+		want := `{"type":"object","dependencies":{"default":{"properties":{"blob":{"type":"string"}}},"other":["default"]}}`
+		if got != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	})
+
+	// Materialize keeps patternProperties as written, beside the typed fields, so the policy
+	// must reach those kept members too: the same schema loses the format either way.
+	t.Run("kept members of a materialized schema are rewritten too", func(t *testing.T) {
+		const schema = `{"type":"object","patternProperties":{"^x-":{"type":"string","format":"byte"}}}`
+		policy := ToolSchemaPolicy{StringFormats: kimiSchemaFormats}
+		if got := rewritten(t, raw(t, schema), policy); strings.Contains(got, "byte") {
+			t.Fatalf("raw: format survived: %s", got)
+		}
+
+		materialized, err := raw(t, schema).Materialize()
+		if err != nil {
+			t.Fatalf("materialize: %v", err)
+		}
+		before, _ := json.Marshal(materialized)
+		updated, changed := ApplyToolSchemaPolicy(materialized, policy)
+		if !changed || updated == materialized {
+			t.Fatal("expected the materialized schema to be rewritten")
+		}
+		out, err := json.Marshal(updated)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if strings.Contains(string(out), "byte") || gjson.GetBytes(out, `patternProperties.^x-.type`).String() != "string" {
+			t.Fatalf("materialized: format survived or the member was lost: %s", out)
+		}
+		if after, _ := json.Marshal(materialized); string(after) != string(before) {
+			t.Fatalf("caller's schema was mutated in place: %s", after)
+		}
+		if again, changed := ApplyToolSchemaPolicy(updated, policy); changed || again != updated {
+			t.Fatal("a rewritten schema must have nothing left to change")
+		}
+	})
+
 	t.Run("a schema with nothing to change is returned as is", func(t *testing.T) {
 		for name, tc := range map[string]struct {
 			schema string

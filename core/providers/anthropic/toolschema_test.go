@@ -2,11 +2,33 @@ package anthropic
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
+
+// A root allOf with a member that never matches has no flattened object form, so the
+// chat and Responses converters, which both normalize here, answer the caller with a 400.
+func TestNormalizeAnthropicToolInputSchemaRejectsFalseAllOfMember(t *testing.T) {
+	var params schemas.ToolFunctionParameters
+	if err := schemas.Unmarshal([]byte(`{"type":"object","allOf":[{"not":{}},{"properties":{"q":{"type":"string"}},"required":["q"]}]}`), &params); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	_, err := NormalizeAnthropicToolInputSchema(&params)
+	if err == nil {
+		t.Fatal("expected the schema to be rejected")
+	}
+	bifrostErr, ok := providerUtils.AsBifrostBadRequestError(err)
+	if !ok || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected a 400, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "never matches") {
+		t.Fatalf("error does not say the schema never matches: %v", err)
+	}
+}
 
 // codexUnionToolSchema returns a reduced version of Codex's automation_update
 // schema: its root alternatives are references, while nullable fields retain a
@@ -123,6 +145,12 @@ func TestNormalizeAnthropicToolInputSchemaRawRootCompositions(t *testing.T) {
 			raw:          `{"type":"object","allOf":[{"type":"object","properties":{"left":{"type":"string"}},"required":["left"]},{"type":"object","properties":{"right":{"type":"string"}},"required":["right"]}]}`,
 			wantRequired: []string{"left", "right"},
 		},
+		{
+			// A list of types is valid JSON Schema; the flattened root is an object either way.
+			name:         "anyOf under a list of types",
+			raw:          `{"type":["object"],"anyOf":[{"type":"object","properties":{"mode":{"type":"string"},"left":{"type":"string"}},"required":["mode","left"]},{"type":"object","properties":{"mode":{"type":"string"},"right":{"type":"string"}},"required":["mode","right"]}]}`,
+			wantRequired: []string{"mode"},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			params, err := schemas.NewRawToolFunctionParameters([]byte(test.raw))
@@ -148,6 +176,9 @@ func TestNormalizeAnthropicToolInputSchemaRawRootCompositions(t *testing.T) {
 			}
 			if !equalStringSlices(normalized.Required, test.wantRequired) {
 				t.Fatalf("required = %v, want %v", normalized.Required, test.wantRequired)
+			}
+			if root["type"] != "object" {
+				t.Fatalf("root type = %v, want \"object\": %s", root["type"], marshaled)
 			}
 		})
 	}
