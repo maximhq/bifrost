@@ -44,12 +44,15 @@ type ElevenlabsAlignment struct {
 	Characters                 []string  `json:"characters"`
 }
 
+// ElevenlabsVoiceSettings mirrors the voice_settings object. The fields are pointers so a setting
+// the caller omitted stays omitted and ElevenLabs keeps its own default, while an explicit 0 or
+// false is still sent.
 type ElevenlabsVoiceSettings struct {
-	Stability       float64 `json:"stability"`         // 0-1, default 0.5
-	UseSpeakerBoost bool    `json:"use_speaker_boost"` // default true
-	SimilarityBoost float64 `json:"similarity_boost"`  // 0-1, default 0.75
-	Style           float64 `json:"style"`             // default 0
-	Speed           float64 `json:"speed"`             // default 1
+	Stability       *float64 `json:"stability,omitempty"`         // 0-1, default 0.5
+	UseSpeakerBoost *bool    `json:"use_speaker_boost,omitempty"` // default true
+	SimilarityBoost *float64 `json:"similarity_boost,omitempty"`  // 0-1, default 0.75
+	Style           *float64 `json:"style,omitempty"`             // default 0
+	Speed           *float64 `json:"speed,omitempty"`             // default 1
 }
 
 type ElevenlabsPronunciationDictionaryLocator struct {

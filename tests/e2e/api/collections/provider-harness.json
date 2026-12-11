@@ -376335,6 +376335,135 @@
           ]
         }
       ]
+    },
+    {
+      "name": "439. ElevenLabs speech nested voice_settings (#11052 / PR #11111)",
+      "description": "A client that shapes voice settings the way ElevenLabs documents them, as a nested voice_settings object on POST /v1/audio/speech, was silently ignored on the unified route: speechParamsKnownFields does not list voice_settings, so it landed in ExtraParams and ToElevenlabsSpeechRequest never read it, and the request reached ElevenLabs without the asked settings. PR #11111 maps the nested keys under the top-level fields and publishes only the keys the client sent. Each case reads the upstream body from GET /api/logs/{id} (the harness elevenlabs provider runs with store_raw_request_response). 439.1 pins a partial nested object: the provided keys arrive and the omitted ones stay absent instead of being zero-filled over the ElevenLabs defaults. 439.2 pins precedence: a top-level speed still beats voice_settings.speed. Both are red on the pre-fix converter (speed 0 and use_speaker_boost false are emitted, and the nested speed used to win) and green after it. Requires an ElevenLabs provider configured with a valid credential. Run with FEATURE=voice_settings.",
+      "item": [
+        {
+          "name": "elevenlabs/eleven_multilingual_v2 /v1/audio/speech sends only the provided nested voice_settings keys - #11052",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('elevenlabs nested voice settings: upstream accepted the request', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test('elevenlabs nested voice settings: x-bifrost-request-id echoed', function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var j = (!err && res.code === 200) ? res.json() : null;",
+                  "    var rr = j && j.raw_request;",
+                  "    if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "    var vs = rr && rr.voice_settings;",
+                  "    if (vs) {",
+                  "      pm.test('elevenlabs nested voice settings: provided keys reach ElevenLabs', function () {",
+                  "        pm.expect(vs.stability, JSON.stringify(rr)).to.eql(0.5);",
+                  "        pm.expect(vs.similarity_boost, JSON.stringify(rr)).to.eql(0.75);",
+                  "      });",
+                  "      pm.test('elevenlabs nested voice settings: omitted keys stay omitted so ElevenLabs keeps its defaults', function () {",
+                  "        pm.expect(vs.speed, 'speed was zero-filled: ' + JSON.stringify(rr)).to.be.undefined;",
+                  "        pm.expect(vs.use_speaker_boost, 'use_speaker_boost was zero-filled: ' + JSON.stringify(rr)).to.be.undefined;",
+                  "        pm.expect(vs.style, 'style was zero-filled: ' + JSON.stringify(rr)).to.be.undefined;",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('elevenlabs nested voice settings: raw_request.voice_settings is stored', function () { pm.expect.fail('log ' + reqId + ' has no raw_request.voice_settings after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text()))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"elevenlabs/eleven_multilingual_v2\",\n  \"input\": \"Nested voice settings.\",\n  \"voice\": \"21m00Tcm4TlvDq8ikWAM\",\n  \"response_format\": \"mp3\",\n  \"voice_settings\": {\n    \"stability\": 0.5,\n    \"similarity_boost\": 0.75\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          }
+        },
+        {
+          "name": "elevenlabs/eleven_multilingual_v2 /v1/audio/speech keeps the top-level speed over nested voice_settings.speed - #11052",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('elevenlabs speed precedence: upstream accepted the request', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test('elevenlabs speed precedence: x-bifrost-request-id echoed', function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var j = (!err && res.code === 200) ? res.json() : null;",
+                  "    var rr = j && j.raw_request;",
+                  "    if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "    var vs = rr && rr.voice_settings;",
+                  "    if (vs) {",
+                  "      pm.test('elevenlabs speed precedence: the top-level speed wins', function () {",
+                  "        pm.expect(vs.speed, 'nested speed overwrote the top-level one: ' + JSON.stringify(rr)).to.eql(1.2);",
+                  "      });",
+                  "      pm.test('elevenlabs speed precedence: the nested stability still applies', function () {",
+                  "        pm.expect(vs.stability, JSON.stringify(rr)).to.eql(0.5);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('elevenlabs speed precedence: raw_request.voice_settings is stored', function () { pm.expect.fail('log ' + reqId + ' has no raw_request.voice_settings after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text()))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"elevenlabs/eleven_multilingual_v2\",\n  \"input\": \"Speed precedence.\",\n  \"voice\": \"21m00Tcm4TlvDq8ikWAM\",\n  \"response_format\": \"mp3\",\n  \"speed\": 1.2,\n  \"voice_settings\": {\n    \"stability\": 0.5,\n    \"speed\": 0.9\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
