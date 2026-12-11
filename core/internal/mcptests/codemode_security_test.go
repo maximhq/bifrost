@@ -94,8 +94,8 @@ func TestReadToolFile_PathTraversalAttacks(t *testing.T) {
 				// Should either return error or error message in result
 				if bifrostErr != nil {
 					assert.Contains(t, bifrostErr.Error.Message, tc.errorMessage)
-				} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-					assert.Contains(t, *result.Content.ContentStr, tc.errorMessage)
+				} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+					assert.Contains(t, *result.ChatMessage.Content.ContentStr, tc.errorMessage)
 				} else {
 					t.Errorf("Expected error but got success")
 				}
@@ -150,9 +150,9 @@ func TestReadToolFile_InvalidToolNames(t *testing.T) {
 			result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
 
 			// Should return error or error message
-			if bifrostErr == nil && result != nil && result.Content != nil && result.Content.ContentStr != nil {
+			if bifrostErr == nil && result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 				// Verify error message indicates tool not found
-				assert.Contains(t, *result.Content.ContentStr, "No server found matching")
+				assert.Contains(t, *result.ChatMessage.Content.ContentStr, "No server found matching")
 			}
 		})
 	}
@@ -237,8 +237,8 @@ func TestExecuteToolCode_CodeInjectionAttempts(t *testing.T) {
 				if bifrostErr != nil {
 					executionFailed = true
 					failureReason = fmt.Sprintf("bifrostErr: %v", bifrostErr)
-				} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-					returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+				} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+					returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 					if hasError {
 						executionFailed = true
 						failureReason = fmt.Sprintf("ParseCodeModeResponse error: %s", errorMsg)
@@ -263,11 +263,11 @@ func TestExecuteToolCode_CodeInjectionAttempts(t *testing.T) {
 					t.Errorf("%s (%s): unexpected bifrostErr: %v", tc.name, tc.description, bifrostErr)
 					return
 				}
-				if result == nil || result.Content == nil || result.Content.ContentStr == nil {
+				if result == nil || result.ChatMessage.Content == nil || result.ChatMessage.Content.ContentStr == nil {
 					t.Errorf("%s (%s): expected result with content but got nil", tc.name, tc.description)
 					return
 				}
-				_, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+				_, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 				if hasError {
 					t.Errorf("%s (%s): unexpected error in response: %s", tc.name, tc.description, errorMsg)
 					return
@@ -353,8 +353,8 @@ func TestReadToolFile_EmptyFileName(t *testing.T) {
 			// Should return error or error message
 			if bifrostErr == nil && result != nil {
 				// Check if error is in result content
-				if result.Content != nil && result.Content.ContentStr != nil {
-					content := *result.Content.ContentStr
+				if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+					content := *result.ChatMessage.Content.ContentStr
 					// Should contain some error indication
 					assert.True(t, strings.Contains(content, "error") ||
 						strings.Contains(content, "required") ||
@@ -407,8 +407,8 @@ func TestExecuteToolCode_EmptyCodeSecurity(t *testing.T) {
 			result, bifrostErr := bifrost.ExecuteChatMCPTool(ctx, &toolCall)
 
 			// Should return error
-			if bifrostErr == nil && result != nil && result.Content != nil && result.Content.ContentStr != nil {
-				returnValue, hasError, _ := ParseCodeModeResponse(t, *result.Content.ContentStr)
+			if bifrostErr == nil && result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+				returnValue, hasError, _ := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 				if !hasError {
 					// Check if result is empty or null
 					assert.True(t, returnValue == nil || returnValue == "",
@@ -454,8 +454,8 @@ func TestExecuteToolCode_UnicodeInCode(t *testing.T) {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	if result.Content != nil && result.Content.ContentStr != nil {
-		returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+		returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 		require.False(t, hasError, "should not have execution error: %s", errorMsg)
 		// Should handle unicode correctly
 		resultStr := fmt.Sprintf("%v", returnValue)
@@ -510,9 +510,9 @@ func TestExecuteToolCode_MalformedJSON(t *testing.T) {
 			// Should return error
 			if bifrostErr != nil {
 				assert.NotEmpty(t, bifrostErr.Error.Message)
-			} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
+			} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 				// Error might be in result content
-				content := *result.Content.ContentStr
+				content := *result.ChatMessage.Content.ContentStr
 				// Should indicate some kind of error
 				assert.True(t, strings.Contains(content, "error") ||
 					strings.Contains(content, "invalid") ||
@@ -553,12 +553,12 @@ func TestReadToolFile_LineNumberBoundaries(t *testing.T) {
 	}
 
 	listResult, _ := bifrost.ExecuteChatMCPTool(ctx, &listCall)
-	if listResult == nil || listResult.Content == nil || listResult.Content.ContentStr == nil {
+	if listResult == nil || listResult.ChatMessage.Content == nil || listResult.ChatMessage.Content.ContentStr == nil {
 		t.Skip("No code mode servers available")
 	}
 
 	// Parse the list result to get a real file name
-	content := *listResult.Content.ContentStr
+	content := *listResult.ChatMessage.Content.ContentStr
 	if !strings.Contains(content, ".pyi") {
 		t.Skip("No .pyi files found")
 	}
@@ -647,10 +647,10 @@ func TestReadToolFile_LineNumberBoundaries(t *testing.T) {
 				t.Logf("%s: Got bifrost error (acceptable): %v", tc.description, bifrostErr)
 			} else {
 				require.NotNil(t, result, "%s: result should not be nil", tc.description)
-				require.NotNil(t, result.Content, "%s: result.Content should not be nil", tc.description)
-				require.NotNil(t, result.Content.ContentStr, "%s: result.Content.ContentStr should not be nil", tc.description)
+				require.NotNil(t, result.ChatMessage.Content, "%s: result.Content should not be nil", tc.description)
+				require.NotNil(t, result.ChatMessage.Content.ContentStr, "%s: result.Content.ContentStr should not be nil", tc.description)
 				// Just verify we got some content back (tool handles gracefully)
-				t.Logf("%s: Got response with %d characters", tc.description, len(*result.Content.ContentStr))
+				t.Logf("%s: Got response with %d characters", tc.description, len(*result.ChatMessage.Content.ContentStr))
 			}
 		})
 	}
@@ -767,11 +767,11 @@ func TestExecuteToolCode_GuardrailedResultNeverReachesModel(t *testing.T) {
 			msg, bifrostErr := b.ExecuteChatMCPTool(createTestContext(), &call)
 			require.Nil(t, bifrostErr)
 			require.NotNil(t, msg)
-			require.NotNil(t, msg.Content)
-			require.NotNil(t, msg.Content.ContentStr)
+			require.NotNil(t, msg.ChatMessage.Content)
+			require.NotNil(t, msg.ChatMessage.Content.ContentStr)
 
 			require.NotEmpty(t, guard.inspected, "guardrail must see the tool result before the model does")
-			assert.NotContains(t, *msg.Content.ContentStr, secret,
+			assert.NotContains(t, *msg.ChatMessage.Content.ContentStr, secret,
 				"guarded content reached the model through the code-mode execution log")
 			if tc.redact {
 				// Redaction rewrites the result rather than withholding it, so the surviving
@@ -782,13 +782,13 @@ func TestExecuteToolCode_GuardrailedResultNeverReachesModel(t *testing.T) {
 				if strings.HasPrefix(tc.text, "Error: ") {
 					want = "[REDACTED]"
 				}
-				assert.Contains(t, *msg.Content.ContentStr, want,
+				assert.Contains(t, *msg.ChatMessage.Content.ContentStr, want,
 					"the post-hook text, not the wire result, must be what the script or model sees")
-				assert.Less(t, len(*msg.Content.ContentStr), 4096,
+				assert.Less(t, len(*msg.ChatMessage.Content.ContentStr), 4096,
 					"approved tool text must stay bounded before it reaches the model")
 				return
 			}
-			assert.NotContains(t, *msg.Content.ContentStr, "CONFIDENTIAL-BODY",
+			assert.NotContains(t, *msg.ChatMessage.Content.ContentStr, "CONFIDENTIAL-BODY",
 				"guarded content reached the model through the code-mode execution log")
 		})
 	}

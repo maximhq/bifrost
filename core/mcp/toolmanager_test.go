@@ -1625,9 +1625,13 @@ func TestExecuteTool_PassesInputRequestsToGatewayCaller(t *testing.T) {
 			bfCtx.SetValue(schemas.BifrostContextKeyMCPInputResumption, resume)
 		}
 		name := "upstream-" + tool
-		return m.ExecuteChatTool(bfCtx, &schemas.ChatAssistantMessageToolCall{
+		resp, bErr := m.ExecuteChatTool(bfCtx, &schemas.ChatAssistantMessageToolCall{
 			Function: schemas.ChatAssistantMessageToolCallFunction{Name: &name, Arguments: "{}"},
 		})
+		if bErr != nil {
+			return nil, bErr
+		}
+		return resp.ChatMessage, nil
 	}
 	elicitingCaller := &mcpgo.ClientCapabilities{Elicitation: &mcpgo.ElicitationCapability{}}
 

@@ -48,11 +48,11 @@ func TestToolCallID_PreservationThroughExecution_ChatFormat(t *testing.T) {
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.ChatToolMessage, "should have chat tool message")
-			require.NotNil(t, result.ChatToolMessage.ToolCallID, "should have tool call ID")
+			require.NotNil(t, result.ChatMessage.ChatToolMessage, "should have chat tool message")
+			require.NotNil(t, result.ChatMessage.ChatToolMessage.ToolCallID, "should have tool call ID")
 
 			// Verify ID is preserved exactly
-			assert.Equal(t, tc.callID, *result.ChatToolMessage.ToolCallID,
+			assert.Equal(t, tc.callID, *result.ChatMessage.ChatToolMessage.ToolCallID,
 				"tool call ID should be preserved exactly")
 
 			t.Logf("✅ ID preserved: %s", tc.callID)
@@ -90,11 +90,11 @@ func TestToolCallID_PreservationThroughExecution_ResponsesFormat(t *testing.T) {
 
 			require.Nil(t, bifrostErr, "execution should succeed")
 			require.NotNil(t, result)
-			require.NotNil(t, result.ResponsesToolMessage, "should have responses tool message")
-			require.NotNil(t, result.ResponsesToolMessage.CallID, "should have call ID")
+			require.NotNil(t, result.ResponsesMessage.ResponsesToolMessage, "should have responses tool message")
+			require.NotNil(t, result.ResponsesMessage.ResponsesToolMessage.CallID, "should have call ID")
 
 			// Verify ID is preserved exactly
-			assert.Equal(t, tc.callID, *result.ResponsesToolMessage.CallID,
+			assert.Equal(t, tc.callID, *result.ResponsesMessage.ResponsesToolMessage.CallID,
 				"call ID should be preserved exactly")
 
 			t.Logf("✅ ID preserved: %s", tc.callID)
@@ -209,8 +209,8 @@ func TestToolCallID_MissingOrNilIDs(t *testing.T) {
 			t.Logf("Empty ID handled with error: %v", bifrostErr.Error)
 		} else if result != nil {
 			t.Logf("Empty ID handled with result")
-			if result.ChatToolMessage != nil && result.ChatToolMessage.ToolCallID != nil {
-				t.Logf("Result ID: '%s'", *result.ChatToolMessage.ToolCallID)
+			if result.ChatMessage.ChatToolMessage != nil && result.ChatMessage.ChatToolMessage.ToolCallID != nil {
+				t.Logf("Result ID: '%s'", *result.ChatMessage.ChatToolMessage.ToolCallID)
 			}
 		}
 	})
@@ -240,10 +240,10 @@ func TestToolCallID_PreservationThroughFormatConversion(t *testing.T) {
 
 		require.Nil(t, chatErr)
 		require.NotNil(t, chatResult)
-		require.NotNil(t, chatResult.ChatToolMessage)
-		require.NotNil(t, chatResult.ChatToolMessage.ToolCallID)
+		require.NotNil(t, chatResult.ChatMessage.ChatToolMessage)
+		require.NotNil(t, chatResult.ChatMessage.ChatToolMessage.ToolCallID)
 
-		originalID := *chatResult.ChatToolMessage.ToolCallID
+		originalID := *chatResult.ChatMessage.ChatToolMessage.ToolCallID
 
 		// If the system converts internally, verify ID is preserved
 		// Note: This tests the conversion logic in agentadaptors.go
@@ -260,10 +260,10 @@ func TestToolCallID_PreservationThroughFormatConversion(t *testing.T) {
 
 		require.Nil(t, responsesErr)
 		require.NotNil(t, responsesResult)
-		require.NotNil(t, responsesResult.ResponsesToolMessage)
-		require.NotNil(t, responsesResult.ResponsesToolMessage.CallID)
+		require.NotNil(t, responsesResult.ResponsesMessage.ResponsesToolMessage)
+		require.NotNil(t, responsesResult.ResponsesMessage.ResponsesToolMessage.CallID)
 
-		originalID := *responsesResult.ResponsesToolMessage.CallID
+		originalID := *responsesResult.ResponsesMessage.ResponsesToolMessage.CallID
 
 		assert.Equal(t, testID, originalID, "ID should match original")
 
@@ -366,8 +366,8 @@ func TestToolCallID_SpecialCharactersInID(t *testing.T) {
 
 			if bifrostErr != nil {
 				t.Logf("Special char ID '%s' resulted in error: %v", tc.callID, bifrostErr.Error)
-			} else if result != nil && result.ChatToolMessage != nil && result.ChatToolMessage.ToolCallID != nil {
-				returnedID := *result.ChatToolMessage.ToolCallID
+			} else if result != nil && result.ChatMessage.ChatToolMessage != nil && result.ChatMessage.ChatToolMessage.ToolCallID != nil {
+				returnedID := *result.ChatMessage.ChatToolMessage.ToolCallID
 				assert.Equal(t, tc.callID, returnedID, "ID should be preserved exactly")
 				t.Logf("✅ Special char ID preserved: %s", tc.callID)
 			}
@@ -412,10 +412,10 @@ func TestToolCallID_LongIDs(t *testing.T) {
 
 			require.Nil(t, bifrostErr, "should handle long IDs")
 			require.NotNil(t, result)
-			require.NotNil(t, result.ChatToolMessage)
-			require.NotNil(t, result.ChatToolMessage.ToolCallID)
+			require.NotNil(t, result.ChatMessage.ChatToolMessage)
+			require.NotNil(t, result.ChatMessage.ChatToolMessage.ToolCallID)
 
-			returnedID := *result.ChatToolMessage.ToolCallID
+			returnedID := *result.ChatMessage.ChatToolMessage.ToolCallID
 			assert.Equal(t, longID, returnedID, "long ID should be preserved")
 			assert.Equal(t, tc.idLength, len(returnedID), "ID length should match")
 
@@ -458,8 +458,8 @@ func TestToolCallID_PreservationWithError(t *testing.T) {
 		t.Logf("Error occurred (expected): %v", bifrostErr.Error)
 	}
 
-	if result != nil && result.ChatToolMessage != nil && result.ChatToolMessage.ToolCallID != nil {
-		assert.Equal(t, testID, *result.ChatToolMessage.ToolCallID,
+	if result != nil && result.ChatMessage.ChatToolMessage != nil && result.ChatMessage.ChatToolMessage.ToolCallID != nil {
+		assert.Equal(t, testID, *result.ChatMessage.ChatToolMessage.ToolCallID,
 			"ID should be preserved even with error")
 		t.Logf("✅ ID preserved in error result: %s", testID)
 	}
@@ -488,10 +488,10 @@ func TestToolCallID_ConsistencyAcrossRetries(t *testing.T) {
 
 		require.Nil(t, bifrostErr, "retry %d should succeed", i)
 		require.NotNil(t, result)
-		require.NotNil(t, result.ChatToolMessage)
-		require.NotNil(t, result.ChatToolMessage.ToolCallID)
+		require.NotNil(t, result.ChatMessage.ChatToolMessage)
+		require.NotNil(t, result.ChatMessage.ChatToolMessage.ToolCallID)
 
-		returnedID := *result.ChatToolMessage.ToolCallID
+		returnedID := *result.ChatMessage.ChatToolMessage.ToolCallID
 		assert.Equal(t, testID, returnedID, "ID should be consistent across retries")
 
 		t.Logf("Retry %d: ID preserved as %s", i, returnedID)

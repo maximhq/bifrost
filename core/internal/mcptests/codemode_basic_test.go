@@ -102,7 +102,7 @@ result = {
 	require.NotNil(t, result, "should return result")
 
 	// Parse the code mode response
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 	require.NotNil(t, returnValue, "should have return value")
 
@@ -144,7 +144,7 @@ func TestCodeMode_NestedToolWaitCountsAsUpstream(t *testing.T) {
 	result, bifrostErr := client.ExecuteChatMCPTool(ctx, &toolCall)
 	require.Nil(t, bifrostErr, "code mode execution failed")
 	require.NotNil(t, result)
-	_, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	_, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "code mode script failed: %s", errorMsg)
 
 	upstream, ok := schemas.GetUpstreamLatency(ctx)
@@ -212,7 +212,7 @@ result = {
 	require.NotNil(t, result)
 
 	// Parse the code mode response
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 	require.NotNil(t, returnValue, "should have return value")
 
@@ -292,7 +292,7 @@ result = {
 	require.NotNil(t, result)
 
 	// Parse result
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	returnObj, ok := returnValue.(map[string]interface{})
@@ -380,7 +380,7 @@ result = main()
 	require.NotNil(t, result)
 
 	// Parse result
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	returnObj, ok := returnValue.(map[string]interface{})
@@ -489,7 +489,7 @@ result = main()
 	require.NotNil(t, result)
 
 	// Parse result
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	returnObj, ok := returnValue.(map[string]interface{})
@@ -594,7 +594,7 @@ result = main()
 	require.NotNil(t, result)
 
 	// Parse result
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	returnObj, ok := returnValue.(map[string]interface{})
@@ -654,9 +654,9 @@ func TestCodeMode_LimitsFromConfig(t *testing.T) {
 		msg, bifrostErr := b.ExecuteChatMCPTool(createTestContext(), &call)
 		require.Nil(t, bifrostErr)
 		require.NotNil(t, msg)
-		require.NotNil(t, msg.Content)
-		require.NotNil(t, msg.Content.ContentStr)
-		return *msg.Content.ContentStr
+		require.NotNil(t, msg.ChatMessage.Content)
+		require.NotNil(t, msg.ChatMessage.Content.ContentStr)
+		return *msg.ChatMessage.Content.ContentStr
 	}
 
 	assert.Contains(t, execute(), "source limit", "startup limits must apply")

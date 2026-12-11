@@ -76,12 +76,16 @@ func executeEchoTool(m *MCPManager, toolName string) (*schemas.ChatMessage, *sch
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	bfCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
-	return m.ExecuteChatTool(bfCtx, &schemas.ChatAssistantMessageToolCall{
+	resp, bErr := m.ExecuteChatTool(bfCtx, &schemas.ChatAssistantMessageToolCall{
 		Function: schemas.ChatAssistantMessageToolCallFunction{
 			Name:      &toolName,
 			Arguments: "{}",
 		},
 	})
+	if bErr != nil {
+		return nil, bErr
+	}
+	return resp.ChatMessage, nil
 }
 
 // TestExecuteTool_DeadSession_SalvagesTheCallForARetryableTool pins the

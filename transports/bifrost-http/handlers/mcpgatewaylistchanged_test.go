@@ -36,12 +36,12 @@ func (m coreToolManager) GetMCPServerInstructions(ctx context.Context) string {
 }
 
 // ExecuteChatMCPTool runs a tool call through the core.
-func (m coreToolManager) ExecuteChatMCPTool(ctx context.Context, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+func (m coreToolManager) ExecuteChatMCPTool(ctx context.Context, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	return m.b.ExecuteChatMCPTool(schemas.NewBifrostContext(ctx, schemas.NoDeadline), toolCall)
 }
 
 // ExecuteResponsesMCPTool runs a Responses-format tool call through the core.
-func (m coreToolManager) ExecuteResponsesMCPTool(ctx context.Context, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
+func (m coreToolManager) ExecuteResponsesMCPTool(ctx context.Context, toolCall *schemas.ResponsesToolMessage) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	return m.b.ExecuteResponsesMCPTool(schemas.NewBifrostContext(ctx, schemas.NoDeadline), toolCall)
 }
 

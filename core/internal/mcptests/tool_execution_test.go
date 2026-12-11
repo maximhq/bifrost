@@ -45,10 +45,10 @@ func TestDirectToolExecution_ChatFormat(t *testing.T) {
 	require.NotNil(t, result, "should have result")
 
 	// Verify response format
-	assert.Equal(t, schemas.ChatMessageRoleTool, result.Role)
-	assert.NotNil(t, result.Content)
-	if result.Content.ContentStr != nil {
-		assert.Contains(t, *result.Content.ContentStr, "Hello, World!")
+	assert.Equal(t, schemas.ChatMessageRoleTool, result.ChatMessage.Role)
+	assert.NotNil(t, result.ChatMessage.Content)
+	if result.ChatMessage.Content.ContentStr != nil {
+		assert.Contains(t, *result.ChatMessage.Content.ContentStr, "Hello, World!")
 	}
 }
 
@@ -75,10 +75,10 @@ func TestDirectToolExecution_ResponsesFormat(t *testing.T) {
 	require.NotNil(t, result, "should have result")
 
 	// Verify response format
-	assert.Equal(t, schemas.ResponsesMessageTypeFunctionCallOutput, *result.Type)
-	assert.NotNil(t, result.ResponsesToolMessage)
-	if result.ResponsesToolMessage.Output != nil && result.ResponsesToolMessage.Output.ResponsesToolCallOutputStr != nil {
-		assert.Contains(t, *result.ResponsesToolMessage.Output.ResponsesToolCallOutputStr, "Hello, Responses!")
+	assert.Equal(t, schemas.ResponsesMessageTypeFunctionCallOutput, *result.ResponsesMessage.Type)
+	assert.NotNil(t, result.ResponsesMessage.ResponsesToolMessage)
+	if result.ResponsesMessage.ResponsesToolMessage.Output != nil && result.ResponsesMessage.ResponsesToolMessage.Output.ResponsesToolCallOutputStr != nil {
+		assert.Contains(t, *result.ResponsesMessage.ResponsesToolMessage.Output.ResponsesToolCallOutputStr, "Hello, Responses!")
 	}
 }
 
@@ -118,8 +118,8 @@ func TestToolExecutionWithArguments(t *testing.T) {
 			require.Nil(t, bifrostErr, "calculator execution should succeed")
 			require.NotNil(t, result, "should have result")
 
-			if result.Content != nil && result.Content.ContentStr != nil {
-				assert.Contains(t, *result.Content.ContentStr, tc.expected)
+			if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+				assert.Contains(t, *result.ChatMessage.Content.ContentStr, tc.expected)
 			}
 		})
 	}
@@ -288,9 +288,9 @@ func TestToolExecutionReturnsError(t *testing.T) {
 	if bifrostErr != nil && bifrostErr.Error != nil {
 		assert.Contains(t, bifrostErr.Error.Message, errorMessage)
 		t.Logf("✅ Error properly propagated: %v", bifrostErr.Error.Message)
-	} else if result != nil && result.Content != nil && result.Content.ContentStr != nil {
+	} else if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
 		// Error might be in result content
-		assert.Contains(t, *result.Content.ContentStr, errorMessage)
+		assert.Contains(t, *result.ChatMessage.Content.ContentStr, errorMessage)
 		t.Logf("✅ Error in result content")
 	}
 }
@@ -494,8 +494,8 @@ func TestToolExecutionPreservesCallID(t *testing.T) {
 	chatResult, chatErr := bifrost.ExecuteChatMCPTool(ctx, &chatToolCall)
 
 	require.Nil(t, chatErr, "Chat tool execution should succeed")
-	if chatResult.ChatToolMessage != nil && chatResult.ChatToolMessage.ToolCallID != nil {
-		assert.Equal(t, expectedCallID, *chatResult.ChatToolMessage.ToolCallID)
+	if chatResult.ChatMessage.ChatToolMessage != nil && chatResult.ChatMessage.ChatToolMessage.ToolCallID != nil {
+		assert.Equal(t, expectedCallID, *chatResult.ChatMessage.ChatToolMessage.ToolCallID)
 	}
 
 	// Test Responses format
@@ -504,8 +504,8 @@ func TestToolExecutionPreservesCallID(t *testing.T) {
 	responsesResult, responsesErr := bifrost.ExecuteResponsesMCPTool(ctx, &responsesToolCall)
 
 	require.Nil(t, responsesErr, "Responses tool execution should succeed")
-	if responsesResult.ResponsesToolMessage != nil && responsesResult.ResponsesToolMessage.CallID != nil {
-		assert.Equal(t, expectedCallID, *responsesResult.ResponsesToolMessage.CallID)
+	if responsesResult.ResponsesMessage.ResponsesToolMessage != nil && responsesResult.ResponsesMessage.ResponsesToolMessage.CallID != nil {
+		assert.Equal(t, expectedCallID, *responsesResult.ResponsesMessage.ResponsesToolMessage.CallID)
 	}
 }
 
@@ -1688,9 +1688,13 @@ func TestToolExecution_InputRequiredUpstream(t *testing.T) {
 					ctx.SetValue(schemas.BifrostContextKeyMCPInputResumption, resume)
 				}
 				name := "inputs-" + tool
-				return manager.ExecuteChatTool(ctx, &schemas.ChatAssistantMessageToolCall{
+				resp, bErr := manager.ExecuteChatTool(ctx, &schemas.ChatAssistantMessageToolCall{
 					Function: schemas.ChatAssistantMessageToolCallFunction{Name: &name, Arguments: "{}"},
 				})
+				if bErr != nil {
+					return nil, bErr
+				}
+				return resp.ChatMessage, nil
 			}
 			text := func(t *testing.T, msg *schemas.ChatMessage) string {
 				t.Helper()

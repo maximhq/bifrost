@@ -51,7 +51,7 @@ func getActualToolsFromGoTestServer(t *testing.T) (tool1, tool2 string) {
 // test setup wires a no-op plugin pipeline so this is functionally
 // equivalent to a direct execution for filtering assertions.
 func executeToolViaManager(t *testing.T, manager interface {
-	ExecuteChatTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError)
+	ExecuteChatTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError)
 }, toolName string) error {
 	t.Helper()
 

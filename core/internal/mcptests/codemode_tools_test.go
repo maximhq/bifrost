@@ -60,7 +60,7 @@ result = main()`
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	// Note: hasError might be false if error is in return value
 	resultStr := fmt.Sprintf("%v", returnValue)
 	if hasError {
@@ -116,7 +116,7 @@ result = type(r)`
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	// Should succeed and return the type of the result
@@ -177,7 +177,7 @@ result = {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	// Verify tool was called and result returned
@@ -235,7 +235,7 @@ result = {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	// Verify both calls worked
@@ -292,7 +292,7 @@ result = main()`
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	if hasError {
 		t.Logf("Error: %s", errorMsg)
 	} else {
@@ -359,7 +359,7 @@ result = {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	// Verify nested execution worked correctly
@@ -423,7 +423,7 @@ result = main()`
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	// Should fail with appropriate error
@@ -478,7 +478,7 @@ func TestCodeMode_NonAllowedToolExecution(t *testing.T) {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	_, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	_, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 
 	// Verify we get an error because bifrostInternal is not defined
 	// When ToolsToExecute = [], the server is not bound in the Starlark environment
@@ -538,7 +538,7 @@ else:
 	t.Logf("Execution took: %v", duration)
 
 	if bifrostErr == nil && result != nil {
-		returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+		returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 		if hasError {
 			t.Logf("Error: %s", errorMsg)
 		} else {
@@ -592,7 +592,7 @@ func TestCodeMode_ToolCallWithAwait(t *testing.T) {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	// Verify Starlark syntax works
@@ -641,7 +641,7 @@ func TestCodeMode_ToolCallWithoutAwait(t *testing.T) {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	// Verify synchronous execution works
@@ -695,7 +695,7 @@ result = results`
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	// Verify all execute in order
@@ -757,7 +757,7 @@ result = {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	// Verify sequential execution works
@@ -805,7 +805,7 @@ func TestCodeMode_ToolReturnsError(t *testing.T) {
 		result, bifrostErr := bifrost.ExecuteChatMCPTool(createTestContext(), &toolCall)
 		require.Nil(t, bifrostErr)
 		require.NotNil(t, result)
-		return result
+		return result.ChatMessage
 	}
 
 	// An in-process tool error arrives as isError with "Error: " text. Like any failed call it
@@ -879,7 +879,7 @@ func TestCodeMode_ToolNotFound(t *testing.T) {
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	_, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	_, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 
 	// Verify we get an error because bifrostInternal is not defined
 	// When ToolsToExecute = [], the server is not bound in the Starlark environment
@@ -934,7 +934,7 @@ result = {"result": r, "format": "chat"}`
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ChatMessage.Content.ContentStr)
 	require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 	resultObj, ok := returnValue.(map[string]interface{})
@@ -980,8 +980,8 @@ result = {"result": r, "format": "responses"}`
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
 
-	if result.Content != nil && result.Content.ContentStr != nil {
-		returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.Content.ContentStr)
+	if result.ResponsesMessage.Content != nil && result.ResponsesMessage.Content.ContentStr != nil {
+		returnValue, hasError, errorMsg := ParseCodeModeResponse(t, *result.ResponsesMessage.Content.ContentStr)
 		require.False(t, hasError, "should not have execution error: %s", errorMsg)
 
 		resultObj, ok := returnValue.(map[string]interface{})
@@ -1063,9 +1063,9 @@ func runResultShapesCall(t *testing.T, code string) *schemas.ChatMessage {
 	})
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
-	require.NotNil(t, result.Content)
-	require.NotNil(t, result.Content.ContentStr)
-	return result
+	require.NotNil(t, result.ChatMessage.Content)
+	require.NotNil(t, result.ChatMessage.Content.ContentStr)
+	return result.ChatMessage
 }
 
 // runFailed reports whether executeToolCode marked the run as failed.
@@ -1256,7 +1256,7 @@ func TestCodeMode_UpstreamNeedsUserInput_ExplainsWhy(t *testing.T) {
 	})
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
-	reply := *result.Content.ContentStr
+	reply := *result.ChatMessage.Content.ContentStr
 	assert.Contains(t, reply, `MCP server "needsInput" asked for input from the user (elicitation), which Bifrost cannot provide`)
 	assert.NotContains(t, reply, "handler configured", "mcp-go's internal wording must not leak")
 }

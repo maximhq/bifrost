@@ -110,8 +110,8 @@ func TestConcurrent_SameTool(t *testing.T) {
 				return
 			}
 
-			if result != nil && result.Content != nil && result.Content.ContentStr != nil {
-				results[id] = *result.Content.ContentStr
+			if result != nil && result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+				results[id] = *result.ChatMessage.Content.ContentStr
 			} else {
 				errors <- fmt.Errorf("execution %d returned invalid result", id)
 			}
@@ -162,7 +162,7 @@ func TestConcurrent_DifferentTools(t *testing.T) {
 		go func(id, tType int) {
 			defer wg.Done()
 
-			var result *schemas.ChatMessage
+			var result *schemas.BifrostMCPResponse
 			var bifrostErr *schemas.BifrostError
 
 			switch tType {
@@ -826,7 +826,7 @@ func TestConcurrent_PluginHooks(t *testing.T) {
 		go func(id, tType int) {
 			defer wg.Done()
 
-			var result *schemas.ChatMessage
+			var result *schemas.BifrostMCPResponse
 			var bifrostErr *schemas.BifrostError
 
 			switch tType {
@@ -929,7 +929,7 @@ func TestConcurrent_MultiplePlugins(t *testing.T) {
 		go func(id, tType int) {
 			defer wg.Done()
 
-			var result *schemas.ChatMessage
+			var result *schemas.BifrostMCPResponse
 			var bifrostErr *schemas.BifrostError
 
 			switch tType {
@@ -1168,7 +1168,7 @@ func TestConcurrent_StressTest(t *testing.T) {
 		go func(id, tType int) {
 			defer wg.Done()
 
-			var result *schemas.ChatMessage
+			var result *schemas.BifrostMCPResponse
 			var bifrostErr *schemas.BifrostError
 
 			switch tType {

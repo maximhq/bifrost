@@ -320,10 +320,10 @@ func (m *MCPManager) executeToolForAgent(ctx *schemas.BifrostContext, request *s
 // PUBLIC EXECUTE-TOOL ENTRY POINTS
 // ============================================================================
 
-// ExecuteChatTool executes an MCP tool call and returns the result as a chat message.
-// This is the canonical entry point for manual MCP tool execution in Chat format.
-// Bifrost.ExecuteChatMCPTool delegates here.
-func (m *MCPManager) ExecuteChatTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+// ExecuteChatTool executes an MCP tool call and returns the gate's response, whose
+// ChatMessage is the result as a chat message. This is the canonical entry point for
+// manual MCP tool execution in Chat format. Bifrost.ExecuteChatMCPTool delegates here.
+func (m *MCPManager) ExecuteChatTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	if toolCall == nil {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
@@ -348,12 +348,13 @@ func (m *MCPManager) ExecuteChatTool(ctx *schemas.BifrostContext, toolCall *sche
 			ExtraFields:    schemas.BifrostErrorExtraFields{RequestType: schemas.ChatCompletionRequest},
 		}
 	}
-	return result.ChatMessage, nil
+	return result, nil
 }
 
-// ExecuteResponsesTool executes an MCP tool call and returns the result as a responses
-// message. Bifrost.ExecuteResponsesMCPTool delegates here.
-func (m *MCPManager) ExecuteResponsesTool(ctx *schemas.BifrostContext, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
+// ExecuteResponsesTool executes an MCP tool call and returns the gate's response, whose
+// ResponsesMessage is the result as a responses message. Bifrost.ExecuteResponsesMCPTool
+// delegates here.
+func (m *MCPManager) ExecuteResponsesTool(ctx *schemas.BifrostContext, toolCall *schemas.ResponsesToolMessage) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	if toolCall == nil {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
@@ -378,5 +379,5 @@ func (m *MCPManager) ExecuteResponsesTool(ctx *schemas.BifrostContext, toolCall 
 			ExtraFields:    schemas.BifrostErrorExtraFields{RequestType: schemas.ResponsesRequest},
 		}
 	}
-	return result.ResponsesMessage, nil
+	return result, nil
 }

@@ -69,7 +69,7 @@ func TestToolResult_ComplexNestedStructures(t *testing.T) {
 
 	require.Nil(t, bifrostErr, "should handle nested structures")
 	require.NotNil(t, result)
-	require.NotNil(t, result.Content)
+	require.NotNil(t, result.ChatMessage.Content)
 
 	t.Logf("✅ Deeply nested structure (5 levels) handled successfully")
 }
@@ -121,8 +121,8 @@ func TestToolResult_MultiPartContent(t *testing.T) {
 	require.NotNil(t, result)
 
 	// Verify all parts are present in content
-	if result.Content != nil && result.Content.ContentStr != nil {
-		content := *result.Content.ContentStr
+	if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+		content := *result.ChatMessage.Content.ContentStr
 		assert.Contains(t, content, "text_part")
 		assert.Contains(t, content, "data_part")
 		assert.Contains(t, content, "metadata_part")
@@ -192,8 +192,8 @@ func TestToolResult_LargePayload(t *testing.T) {
 				require.NotNil(t, result)
 
 				// Verify payload size
-				if result.Content != nil && result.Content.ContentStr != nil {
-					contentSize := len(*result.Content.ContentStr)
+				if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+					contentSize := len(*result.ChatMessage.Content.ContentStr)
 					t.Logf("✅ Large payload (%dKB) handled: actual size %d bytes", targetSize, contentSize)
 				}
 			} else {
@@ -418,8 +418,8 @@ func TestToolResult_MixedDataTypes(t *testing.T) {
 	require.NotNil(t, result)
 
 	// Verify all data types are preserved
-	if result.Content != nil && result.Content.ContentStr != nil {
-		content := *result.Content.ContentStr
+	if result.ChatMessage.Content != nil && result.ChatMessage.Content.ContentStr != nil {
+		content := *result.ChatMessage.Content.ContentStr
 		assert.Contains(t, content, "string")
 		assert.Contains(t, content, "integer")
 		assert.Contains(t, content, "float")

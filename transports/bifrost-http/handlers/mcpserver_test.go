@@ -125,11 +125,11 @@ func (f *fakeInstructionsToolManager) GetMCPServerInstructions(ctx context.Conte
 	return f.instructions
 }
 
-func (f *fakeInstructionsToolManager) ExecuteChatMCPTool(context.Context, *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+func (f *fakeInstructionsToolManager) ExecuteChatMCPTool(context.Context, *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	return nil, nil
 }
 
-func (f *fakeInstructionsToolManager) ExecuteResponsesMCPTool(context.Context, *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
+func (f *fakeInstructionsToolManager) ExecuteResponsesMCPTool(context.Context, *schemas.ResponsesToolMessage) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	return nil, nil
 }
 
@@ -140,8 +140,8 @@ type fakeResultToolManager struct {
 }
 
 // ExecuteChatMCPTool returns the configured tool result.
-func (f *fakeResultToolManager) ExecuteChatMCPTool(context.Context, *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
-	return f.result, nil
+func (f *fakeResultToolManager) ExecuteChatMCPTool(context.Context, *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+	return &schemas.BifrostMCPResponse{ChatMessage: f.result}, nil
 }
 
 // callToolResult drives a real tools/call for alpha-echo through a server built with that one
@@ -397,12 +397,12 @@ func (e *echoToolManager) GetAvailableMCPTools(ctx context.Context) []schemas.Ch
 	return []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "gw-echo"}}}
 }
 
-func (e *echoToolManager) ExecuteChatMCPTool(_ context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+func (e *echoToolManager) ExecuteChatMCPTool(_ context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	var args struct {
 		Text string `json:"text"`
 	}
 	_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
-	return &schemas.ChatMessage{Content: &schemas.ChatMessageContent{ContentStr: &args.Text}}, nil
+	return &schemas.BifrostMCPResponse{ChatMessage: &schemas.ChatMessage{Content: &schemas.ChatMessageContent{ContentStr: &args.Text}}}, nil
 }
 
 // startGateway serves h's routes on a loopback listener and returns its base URL.
@@ -838,7 +838,7 @@ type refusingToolManager struct {
 	calls atomic.Int32
 }
 
-func (r *refusingToolManager) ExecuteChatMCPTool(ctx context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+func (r *refusingToolManager) ExecuteChatMCPTool(ctx context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	r.calls.Add(1)
 	if len(r.GetAvailableMCPTools(ctx)) == 0 {
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "tool 'gw-echo' is not permitted (filtered by request context)"}}
@@ -1005,7 +1005,7 @@ func (r *capabilityRecordingToolManager) record(ctx context.Context, method stri
 	r.seen[method] = caps
 }
 
-func (r *capabilityRecordingToolManager) ExecuteChatMCPTool(ctx context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+func (r *capabilityRecordingToolManager) ExecuteChatMCPTool(ctx context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	r.record(ctx, string(mcp.MethodToolsCall))
 	return r.servingToolManager.ExecuteChatMCPTool(ctx, call)
 }
@@ -1092,14 +1092,14 @@ type inputRequiringToolManager struct {
 	carried atomic.Pointer[string]
 }
 
-func (m *inputRequiringToolManager) ExecuteChatMCPTool(ctx context.Context, _ *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+func (m *inputRequiringToolManager) ExecuteChatMCPTool(ctx context.Context, _ *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	carried, _ := ctx.Value(schemas.BifrostContextKeyMCPRoundTripID).(string)
 	m.carried.Store(&carried)
 	if resume, _ := ctx.Value(schemas.BifrostContextKeyMCPInputResumption).(*mcp.MultiRoundTripParams); resume != nil {
 		m.resumed.Store(resume)
 		if len(resume.InputResponses) > 0 {
 			done := "deployed to staging"
-			return &schemas.ChatMessage{Content: &schemas.ChatMessageContent{ContentStr: &done}}, nil
+			return &schemas.BifrostMCPResponse{ChatMessage: &schemas.ChatMessage{Content: &schemas.ChatMessageContent{ContentStr: &done}}}, nil
 		}
 	}
 	result := &mcp.CallToolResult{
@@ -1110,7 +1110,7 @@ func (m *inputRequiringToolManager) ExecuteChatMCPTool(ctx context.Context, _ *s
 	content := &schemas.ChatMessageContent{ContentStr: &empty}
 	message := &schemas.ChatMessage{Content: content, ChatToolMessage: &schemas.ChatToolMessage{}}
 	message.ChatToolMessage.SetMCPResult(result, content)
-	return message, nil
+	return &schemas.BifrostMCPResponse{ChatMessage: message}, nil
 }
 
 // A 2026-07-28 caller gets an upstream's input_required with the upstream's requestState wrapped in the
@@ -1391,7 +1391,7 @@ func (c *chartToolManager) GetAvailableMCPTools(context.Context) []schemas.ChatT
 	}}
 }
 
-func (c *chartToolManager) ExecuteChatMCPTool(_ context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+func (c *chartToolManager) ExecuteChatMCPTool(_ context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	upstream := &mcp.CallToolResult{
 		Content:           []mcp.Content{mcp.NewTextContent("3 points"), mcp.NewImageContent("iVBORw0KGgo=", "image/png")},
 		StructuredContent: map[string]any{"points": 3},
@@ -1408,7 +1408,7 @@ func (c *chartToolManager) ExecuteChatMCPTool(_ context.Context, call *schemas.C
 		content.ContentBlocks[0].Text = &redacted
 		toolMessage.IsError = schemas.Ptr(true)
 	}
-	return &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: content, ChatToolMessage: toolMessage}, nil
+	return &schemas.BifrostMCPResponse{ChatMessage: &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: content, ChatToolMessage: toolMessage}}, nil
 }
 
 // The gateway lists a tool's title, icons and output schema, and answers with the upstream's own result
@@ -1699,12 +1699,12 @@ func (p *perCallerToolManager) GetAvailableMCPTools(ctx context.Context) []schem
 	return tools
 }
 
-func (p *perCallerToolManager) ExecuteChatMCPTool(ctx context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+func (p *perCallerToolManager) ExecuteChatMCPTool(ctx context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	p.mu.Lock()
 	p.calls = append(p.calls, *call.Function.Name+" as "+callerOf(ctx))
 	p.mu.Unlock()
 	text := fmt.Sprintf(`{"ran":%q,"as":%q}`, *call.Function.Name, callerOf(ctx))
-	return &schemas.ChatMessage{Content: &schemas.ChatMessageContent{ContentStr: &text}}, nil
+	return &schemas.BifrostMCPResponse{ChatMessage: &schemas.ChatMessage{Content: &schemas.ChatMessageContent{ContentStr: &text}}}, nil
 }
 
 func (p *perCallerToolManager) reachedBifrost() []string {
@@ -2220,10 +2220,10 @@ func (c coreGatewayManager) GetAvailableMCPTools(ctx context.Context) []schemas.
 func (c coreGatewayManager) GetMCPServerInstructions(ctx context.Context) string {
 	return c.m.GetAggregatedServerInstructions(ctx)
 }
-func (c coreGatewayManager) ExecuteChatMCPTool(ctx context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+func (c coreGatewayManager) ExecuteChatMCPTool(ctx context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	return c.m.ExecuteChatTool(bctx(ctx), call)
 }
-func (c coreGatewayManager) ExecuteResponsesMCPTool(context.Context, *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
+func (c coreGatewayManager) ExecuteResponsesMCPTool(context.Context, *schemas.ResponsesToolMessage) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "not used"}}
 }
 func (c coreGatewayManager) GetAvailableMCPPrompts(ctx context.Context) []mcp.Prompt {
@@ -2661,7 +2661,7 @@ type recordingGatewayManager struct {
 	requested []string
 }
 
-func (r *recordingGatewayManager) ExecuteChatMCPTool(ctx context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+func (r *recordingGatewayManager) ExecuteChatMCPTool(ctx context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	requested, _ := ctx.Value(schemas.BifrostContextKeyMCPRequestedToolName).(string)
 	r.mu.Lock()
 	r.names = append(r.names, *call.Function.Name)

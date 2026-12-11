@@ -38,14 +38,15 @@ var sseHeartbeatInterval = 15 * time.Second
 // every caller, so it carries no caller's name.
 const mcpServerName = "bifrost"
 
-// MCPToolExecutor runs MCP tools for the MCP server endpoint.
+// MCPToolExecutor runs MCP tools for the MCP server endpoint. The execute methods return
+// a non-nil response, carrying the tool message, whenever they return no error.
 type MCPToolExecutor interface {
 	GetAvailableMCPTools(ctx context.Context) []schemas.ChatTool
 	// GetMCPServerInstructions returns the upstream instructions this request may see,
 	// already aggregated and size-bounded. Scoped by the same context the tool filter reads.
 	GetMCPServerInstructions(ctx context.Context) string
-	ExecuteChatMCPTool(ctx context.Context, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError)
-	ExecuteResponsesMCPTool(ctx context.Context, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError)
+	ExecuteChatMCPTool(ctx context.Context, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError)
+	ExecuteResponsesMCPTool(ctx context.Context, toolCall *schemas.ResponsesToolMessage) (*schemas.BifrostMCPResponse, *schemas.BifrostError)
 }
 
 // MCPGatewayAdmitter decides whether a /mcp request may be served, and what it may reach. It runs
@@ -501,7 +502,7 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 	// Execute the tool via tool executor
 	ctx = withInputResumption(withCallerCapabilities(ctx), request.Params.MultiRoundTripParams)
 	ctx = withProgressRelay(ctx, request.Params.Meta)
-	toolMessage, err := h.toolExecutor.ExecuteChatMCPTool(ctx, &toolCall)
+	resp, err := h.toolExecutor.ExecuteChatMCPTool(ctx, &toolCall)
 	if err != nil {
 		logger.Debug("[mcp-server] tool handler error tool=%q error=%s", toolName, bifrost.GetErrorMessage(err))
 		if authReq := err.ExtraFields.MCPAuthRequired; authReq != nil {
@@ -511,7 +512,7 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 	}
 	logger.Debug("[mcp-server] tool handler success tool=%q", toolName)
 
-	result := gatewayToolResult(toolMessage, declaresOutputSchema)
+	result := gatewayToolResult(resp.ChatMessage, declaresOutputSchema)
 	if result.NeedsInput() {
 		// The caller's retry names this call, so its rounds share one id in the MCP logs.
 		result.RequestState = coremcp.WrapRoundTripState(coremcp.CallRoundTripID(ctx), result.RequestState)

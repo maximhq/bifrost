@@ -2185,6 +2185,9 @@ func setCoreExtraFields(ef *BifrostResponseExtraFields, requestType RequestType,
 // applies to all envelope variants. For execute-tool requests in the back-compat
 // window, the direct ChatMessage / ResponsesMessage fields are populated instead of
 // any embedded sub-response.
+//
+// Bifrost.ExecuteChatMCPTool / ExecuteResponsesMCPTool return this response, so SDK
+// callers read ChatMessage / ResponsesMessage and ExtraFields directly.
 type BifrostMCPResponse struct {
 	*BifrostMCPPingResponse
 	*BifrostMCPListToolsResponse

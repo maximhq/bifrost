@@ -3285,11 +3285,13 @@ func ensureMCPTracerContext(ctx *schemas.BifrostContext, tracer schemas.Tracer) 
 	ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
 }
 
-// ExecuteChatMCPTool executes an MCP tool call and returns the result as a chat message.
-// This is the main public API for manual MCP tool execution in Chat format. All the
-// real work — request pooling, plugin gate (PreMCPHook / PostMCPHook), short-circuit
-// handling, error enrichment — lives on MCPManager.ExecuteChatTool.
-func (bifrost *Bifrost) ExecuteChatMCPTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+// ExecuteChatMCPTool executes an MCP tool call and returns the response the plugin gate
+// produced: the tool result as a chat message in ChatMessage, and the client, tool and
+// latency in ExtraFields. This is the main public API for manual MCP tool execution in
+// Chat format. All the real work — request pooling, plugin gate (PreMCPHook /
+// PostMCPHook), short-circuit handling, error enrichment — lives on
+// MCPManager.ExecuteChatTool.
+func (bifrost *Bifrost) ExecuteChatMCPTool(ctx *schemas.BifrostContext, toolCall *schemas.ChatAssistantMessageToolCall) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	ctx, cancelCtx := bifrost.newRequestContext(ctx)
 	if cancelCtx != nil {
 		defer cancelCtx()
@@ -3307,9 +3309,10 @@ func (bifrost *Bifrost) ExecuteChatMCPTool(ctx *schemas.BifrostContext, toolCall
 	return bifrost.MCPManager.ExecuteChatTool(ctx, toolCall)
 }
 
-// ExecuteResponsesMCPTool executes an MCP tool call and returns the result as a responses
-// message. Thin delegator — see ExecuteChatMCPTool for the rationale.
-func (bifrost *Bifrost) ExecuteResponsesMCPTool(ctx *schemas.BifrostContext, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
+// ExecuteResponsesMCPTool executes an MCP tool call and returns the response the plugin
+// gate produced, with the tool result as a responses message in ResponsesMessage. Thin
+// delegator — see ExecuteChatMCPTool for the rationale.
+func (bifrost *Bifrost) ExecuteResponsesMCPTool(ctx *schemas.BifrostContext, toolCall *schemas.ResponsesToolMessage) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
 	ctx, cancelCtx := bifrost.newRequestContext(ctx)
 	if cancelCtx != nil {
 		defer cancelCtx()

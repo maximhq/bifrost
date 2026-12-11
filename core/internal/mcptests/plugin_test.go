@@ -134,11 +134,11 @@ func TestPlugin_ShortCircuit(t *testing.T) {
 	require.NotNil(t, result)
 
 	// Verify short-circuit response was returned
-	require.NotNil(t, result.Content)
-	require.NotNil(t, result.Content.ContentStr)
-	assert.Contains(t, *result.Content.ContentStr, "blocked", "response should indicate tool was blocked")
+	require.NotNil(t, result.ChatMessage.Content)
+	require.NotNil(t, result.ChatMessage.Content.ContentStr)
+	assert.Contains(t, *result.ChatMessage.Content.ContentStr, "blocked", "response should indicate tool was blocked")
 	// Tool name might be "echo" or "bifrostInternal-echo" in the response
-	hasToolName := strings.Contains(*result.Content.ContentStr, "echo") || strings.Contains(*result.Content.ContentStr, "bifrostInternal-echo")
+	hasToolName := strings.Contains(*result.ChatMessage.Content.ContentStr, "echo") || strings.Contains(*result.ChatMessage.Content.ContentStr, "bifrostInternal-echo")
 	assert.True(t, hasToolName, "response should mention tool name")
 
 	t.Logf("✅ Short-circuit test completed successfully")
@@ -175,10 +175,10 @@ func TestPlugin_ShortCircuit_CustomMessage(t *testing.T) {
 	require.NotNil(t, result)
 
 	// Verify custom message appears in response
-	require.NotNil(t, result.Content)
-	require.NotNil(t, result.Content.ContentStr)
+	require.NotNil(t, result.ChatMessage.Content)
+	require.NotNil(t, result.ChatMessage.Content.ContentStr)
 	// Tool name might be "calculator" or "bifrostInternal-calculator" in the response
-	hasToolName := strings.Contains(*result.Content.ContentStr, "calculator") || strings.Contains(*result.Content.ContentStr, "bifrostInternal-calculator")
+	hasToolName := strings.Contains(*result.ChatMessage.Content.ContentStr, "calculator") || strings.Contains(*result.ChatMessage.Content.ContentStr, "bifrostInternal-calculator")
 	assert.True(t, hasToolName, "should mention blocked tool")
 
 	t.Logf("✅ Custom message short-circuit test completed successfully")
@@ -220,10 +220,10 @@ func TestPlugin_RequestModification(t *testing.T) {
 	require.NotNil(t, result)
 
 	// Verify response contains modified message
-	require.NotNil(t, result.Content)
-	require.NotNil(t, result.Content.ContentStr)
-	assert.Contains(t, *result.Content.ContentStr, "[MODIFIED]", "tool should receive modified arguments")
-	assert.Contains(t, *result.Content.ContentStr, "original", "should still contain original text")
+	require.NotNil(t, result.ChatMessage.Content)
+	require.NotNil(t, result.ChatMessage.Content.ContentStr)
+	assert.Contains(t, *result.ChatMessage.Content.ContentStr, "[MODIFIED]", "tool should receive modified arguments")
+	assert.Contains(t, *result.ChatMessage.Content.ContentStr, "original", "should still contain original text")
 
 	t.Logf("✅ Request modification test completed successfully")
 }
@@ -259,10 +259,10 @@ func TestPlugin_ResponseModification(t *testing.T) {
 	require.NotNil(t, result)
 
 	// Verify response was modified
-	require.NotNil(t, result.Content)
-	require.NotNil(t, result.Content.ContentStr)
-	assert.Contains(t, *result.Content.ContentStr, "test message", "should contain original response")
-	assert.Contains(t, *result.Content.ContentStr, "[RESPONSE MODIFIED BY PLUGIN]", "should contain modification marker")
+	require.NotNil(t, result.ChatMessage.Content)
+	require.NotNil(t, result.ChatMessage.Content.ContentStr)
+	assert.Contains(t, *result.ChatMessage.Content.ContentStr, "test message", "should contain original response")
+	assert.Contains(t, *result.ChatMessage.Content.ContentStr, "[RESPONSE MODIFIED BY PLUGIN]", "should contain modification marker")
 
 	t.Logf("✅ Response modification test completed successfully")
 }
@@ -311,9 +311,9 @@ func TestPlugin_MultiplePlugins(t *testing.T) {
 	assert.Equal(t, 1, loggingPlugin.GetPostHookCallCount(), "logging plugin should capture PostHook")
 
 	// Verify modify plugin modified the response
-	require.NotNil(t, result.Content)
-	require.NotNil(t, result.Content.ContentStr)
-	assert.Contains(t, *result.Content.ContentStr, "[MODIFIED]", "modify plugin should modify response")
+	require.NotNil(t, result.ChatMessage.Content)
+	require.NotNil(t, result.ChatMessage.Content.ContentStr)
+	assert.Contains(t, *result.ChatMessage.Content.ContentStr, "[MODIFIED]", "modify plugin should modify response")
 
 	// Verify logging plugin captured the final modified response
 	postHookCalls := loggingPlugin.GetPostHookCalls()
@@ -517,7 +517,7 @@ func TestPlugin_ChatFormat(t *testing.T) {
 	// Verify tool executed successfully
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
-	assert.Equal(t, schemas.ChatMessageRoleTool, result.Role)
+	assert.Equal(t, schemas.ChatMessageRoleTool, result.ChatMessage.Role)
 
 	// Verify plugin captured request and response
 	preHookCalls := loggingPlugin.GetPreHookCalls()
@@ -558,7 +558,7 @@ func TestPlugin_ResponsesFormat(t *testing.T) {
 	// Verify tool executed successfully
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
-	assert.Equal(t, schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput), result.Type)
+	assert.Equal(t, schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput), result.ResponsesMessage.Type)
 
 	// Verify plugin captured request and response
 	preHookCalls := loggingPlugin.GetPreHookCalls()
@@ -680,7 +680,7 @@ func TestPlugin_GovernancePlugin(t *testing.T) {
 	require.Nil(t, echoErr)
 	require.NotNil(t, echoResult)
 	// Echo should execute normally
-	assert.Contains(t, *echoResult.Content.ContentStr, "test message")
+	assert.Contains(t, *echoResult.ChatMessage.Content.ContentStr, "test message")
 
 	// Execute blocked tool (calculator)
 	calcCall := GetSampleCalculatorToolCall("gov-test-blocked", "add", 1.0, 2.0)
@@ -688,7 +688,7 @@ func TestPlugin_GovernancePlugin(t *testing.T) {
 	require.Nil(t, calcErr)
 	require.NotNil(t, calcResult)
 	// Calculator should be blocked by governance
-	assert.Contains(t, *calcResult.Content.ContentStr, "blocked", "calculator should be blocked by governance")
+	assert.Contains(t, *calcResult.ChatMessage.Content.ContentStr, "blocked", "calculator should be blocked by governance")
 
 	t.Logf("✅ Governance plugin behavior test completed successfully")
 }
@@ -721,7 +721,7 @@ func TestPlugin_CustomTestPlugin(t *testing.T) {
 	// Verify short-circuit response
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
-	assert.Contains(t, *result.Content.ContentStr, "Custom short-circuit response", "should contain custom message")
+	assert.Contains(t, *result.ChatMessage.Content.ContentStr, "Custom short-circuit response", "should contain custom message")
 
 	t.Logf("✅ Custom test plugin test completed successfully")
 }
@@ -748,7 +748,7 @@ func TestPlugin_PreMCPHookShortCircuitsBeforeToolResolution(t *testing.T) {
 
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, result)
-	require.NotNil(t, result.Content)
-	require.NotNil(t, result.Content.ContentStr)
-	assert.Contains(t, *result.Content.ContentStr, "Blocked before tool resolution")
+	require.NotNil(t, result.ChatMessage.Content)
+	require.NotNil(t, result.ChatMessage.Content.ContentStr)
+	assert.Contains(t, *result.ChatMessage.Content.ContentStr, "Blocked before tool resolution")
 }

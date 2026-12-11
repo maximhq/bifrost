@@ -202,17 +202,17 @@ func TestExecuteTool_MultiModalResultAndToolMetadata(t *testing.T) {
 	call.Function.Arguments = "{}"
 	message, bErr := m.ExecuteChatTool(ctx, &call)
 	require.Nil(t, bErr)
-	require.Len(t, message.Content.ContentBlocks, 2)
-	assert.Equal(t, "3 points", *message.Content.ContentBlocks[0].Text)
-	assert.Equal(t, "data:image/png;base64,iVBORw0KGgo=", message.Content.ContentBlocks[1].ImageURLStruct.URL)
-	upstreamResult := message.ChatToolMessage.MCPResult(message.Content)
+	require.Len(t, message.ChatMessage.Content.ContentBlocks, 2)
+	assert.Equal(t, "3 points", *message.ChatMessage.Content.ContentBlocks[0].Text)
+	assert.Equal(t, "data:image/png;base64,iVBORw0KGgo=", message.ChatMessage.Content.ContentBlocks[1].ImageURLStruct.URL)
+	upstreamResult := message.ChatMessage.ChatToolMessage.MCPResult(message.ChatMessage.Content)
 	require.NotNil(t, upstreamResult, "the gateway can pass the upstream's result through")
 	assert.NotNil(t, upstreamResult.StructuredContent)
 
 	responses, bErr := m.ExecuteResponsesTool(ctx, &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_2"), Name: schemas.Ptr("plots-chart"), Arguments: schemas.Ptr("{}")})
 	require.Nil(t, bErr)
-	require.NotNil(t, responses.ResponsesToolMessage.Output)
-	blocks := responses.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks
+	require.NotNil(t, responses.ResponsesMessage.ResponsesToolMessage.Output)
+	blocks := responses.ResponsesMessage.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks
 	require.Len(t, blocks, 2, "the Responses function output carries the image too")
 	require.NotNil(t, blocks[1].ResponsesInputMessageContentBlockImage)
 }
