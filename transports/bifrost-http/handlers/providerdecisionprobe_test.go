@@ -616,6 +616,29 @@ func TestDecisionProbeErrorFrom_MasksURLsBeforeShortCredentials(t *testing.T) {
 	}
 }
 
+// TestDecisionProbeErrorFrom_MasksURLFragments pins that a token carried in a
+// URL fragment, as an OAuth redirect's #access_token=..., is removed even when it
+// is not one of the provider's configured secrets, while the URL keeps its host
+// and path.
+func TestDecisionProbeErrorFrom_MasksURLFragments(t *testing.T) {
+	text := "redirected to https://login.example.invalid/callback#access_token=minted-fragment-token&state=s1 by the provider"
+	got := decisionProbeErrorFrom(&schemas.BifrostError{
+		StatusCode: schemas.Ptr(fasthttp.StatusUnauthorized),
+		Error:      &schemas.ErrorField{Message: text, Type: schemas.Ptr(text), Code: schemas.Ptr(text)},
+	}, nil)
+	if got.Type == nil || got.Code == nil {
+		t.Fatalf("type %v, code %v; want both set", got.Type, got.Code)
+	}
+	for field, value := range map[string]string{"message": got.Message, "type": *got.Type, "code": *got.Code} {
+		if strings.Contains(value, "minted-fragment-token") {
+			t.Fatalf("%s leaks the fragment token: %q", field, value)
+		}
+		if !strings.Contains(value, "https://login.example.invalid/callback#redacted by the provider") {
+			t.Fatalf("%s lost the host and path or did not mask the fragment: %q", field, value)
+		}
+	}
+}
+
 // TestDecisionProbeErrorFrom_RedactsAdjacentURLs pins that two URLs joined
 // without whitespace, which the URL pattern finds as one match, do not leak the
 // second URL's userinfo or query: url.Parse reads them as the first URL's path,

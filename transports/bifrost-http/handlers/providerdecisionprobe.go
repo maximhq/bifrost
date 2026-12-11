@@ -35,8 +35,8 @@ const (
 // where it stood.
 const decisionProbeMinSecretLength = 8
 
-// decisionProbeURLPattern finds URLs in an error message so their userinfo and
-// query values can be masked. A URL runs to whitespace, a double quote, or an
+// decisionProbeURLPattern finds URLs in an error message so their userinfo,
+// query values and fragment can be masked. A URL runs to whitespace, a double quote, or an
 // angle bracket; an apostrophe is a valid URL character (RFC 3986 sub-delims),
 // so it does not end the match and leave the rest of the query unmasked.
 var decisionProbeURLPattern = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"<>]+`)
@@ -244,8 +244,8 @@ func probedRoute(provider schemas.ModelProvider, model string, routing schemas.R
 // decisionProbeErrorFrom renders a failed probe for the caller. It applies the
 // client sanitizer every error response gets, then, in every returned string
 // (type, code, and message), removes the provider's credentials by value and
-// masks userinfo and query values in any URL, since an upstream error can echo
-// the key or the URL it was sent to. URLs are masked first: a short credential
+// masks userinfo, query values and fragment in any URL, since an upstream error
+// can echo the key or the URL it was sent to. URLs are masked first: a short credential
 // replaced inside a URL's scheme (a header value "http" inside "https") would
 // otherwise stop the URL from matching and leave its userinfo and query in the
 // text. Credentials are removed longest first: a shorter one that overlaps a
@@ -358,8 +358,8 @@ func collectMaskedValues(original, redacted reflect.Value, add func(string)) {
 	}
 }
 
-// redactDecisionProbeURL masks the userinfo and query values of a URL found in
-// a probe error. A URL that parses is masked by lib.RedactURLCredentials. One
+// redactDecisionProbeURL masks the userinfo, query values and fragment of a URL
+// found in a probe error. A URL that parses is masked by lib.RedactURLCredentials. One
 // that does not, which that helper returns unchanged, keeps only its scheme:
 // a malformed URL has no reliable boundary between userinfo, host, and path (a
 // password can hold '@' and '/', and so can a path), so everything after the
@@ -374,7 +374,15 @@ func redactDecisionProbeURL(raw string) string {
 	}
 	if !strings.Contains(rest, "://") {
 		if _, err := url.Parse(raw); err == nil {
-			return lib.RedactURLCredentials(raw)
+			// A fragment can carry a token (an OAuth redirect's #access_token=...),
+			// which lib.RedactURLCredentials keeps, so it is masked whole. url.Parse
+			// also splits the fragment off at the first '#'.
+			base, _, hasFragment := strings.Cut(raw, "#")
+			masked := lib.RedactURLCredentials(base)
+			if hasFragment {
+				masked += "#redacted"
+			}
+			return masked
 		}
 	}
 	return scheme + "://redacted"

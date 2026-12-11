@@ -1077,7 +1077,7 @@ DecisionProbeResponse:
   properties:
     ok:
       type: boolean
-      description: Whether the route returned a usable answer, one predicate answer with a probability from 0 to 1. A refusal or a missing or out-of-range probability is false.
+      description: Whether the route returned a usable answer, one predicate answer with a probability from 0 to 1; a `probabilities` distribution, when present, must have every entry from 0 to 1 and sum to 1 within 0.05. A refusal, a missing or out-of-range probability, or a distribution outside those bounds is false.
     provider:
       type: string
       description: Provider that answered, or that was attempted when the probe failed
