@@ -31,7 +31,11 @@ func TestGnaniPrismaRealtime(t *testing.T) {
 	}
 	for _, model := range []string{"prisma-v2.5", "prisma-v3.0"} {
 		t.Run(model, func(t *testing.T) {
-			c := connect(t, dial{query: "intent=transcription", token: vk})
+			d := dial{query: "intent=transcription", token: vk}
+			if vk == "" {
+				d.vk = createVirtualKey(t, keySpec{provider: "gnani", allowedModels: []string{model}})
+			}
+			c := connect(t, d)
 			c.send(sessionUpdate(map[string]any{"type": "transcription", "audio": map[string]any{"input": map[string]any{"format": map[string]any{"type": "audio/pcm", "rate": 48000}, "transcription": map[string]any{"model": "gnani/" + model, "language": "en"}}}}))
 			opened := c.until("session.updated")
 			require.Equal(t, "session.created", opened[0].Get("type").String())

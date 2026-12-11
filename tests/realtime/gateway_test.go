@@ -21,6 +21,7 @@ import (
 
 // keySpec is what a test needs of a virtual key of its own.
 type keySpec struct {
+	provider      string   // restrict the key to one configured provider when set
 	allowedModels []string // OpenAI models the key may use; every catalog model when empty
 	liveModels    []string // Gemini and Vertex Live models the key may use; both Live models when empty
 	elevenModels  []string // ElevenLabs models the key may use; the Scribe and speech models when empty
@@ -84,6 +85,9 @@ func postVirtualKey(name string, spec keySpec) (virtualKey, error) {
 		// Vertex has no fake, so only the real profile configures it.
 		vertex := map[string]any{"provider": "vertex", "weight": 1.0, "allowed_models": live, "key_ids": []string{"*"}}
 		body["provider_configs"] = append(append(realProviderConfigs(allowed), vertex), liveConfigs...)
+	}
+	if spec.provider != "" {
+		body["provider_configs"] = []any{map[string]any{"provider": spec.provider, "weight": 1.0, "allowed_models": allowed, "key_ids": []string{"*"}}}
 	}
 	if spec.budgetUSD > 0 {
 		body["budgets"] = []any{map[string]any{"max_limit": spec.budgetUSD, "reset_duration": "1h"}}
