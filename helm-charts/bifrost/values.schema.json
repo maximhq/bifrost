@@ -6700,6 +6700,12 @@
                 "deferredUsageConcurrency": {
                   "type": "integer",
                   "minimum": 1
+                },
+                "writeQueueMaxBytes": {
+                  "type": "integer",
+                  "minimum": 1048576,
+                  "maximum": 68719476736,
+                  "description": "Limit on the charged bytes of the log rows the writer holds on each pod, queued, parked for guardrail verdicts or being written (default: 268435456). A row is charged about twice its payload. Maps to logs_store.writer.write_queue_max_bytes."
                 }
               },
               "additionalProperties": false

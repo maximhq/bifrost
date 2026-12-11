@@ -160,13 +160,12 @@ const (
 // queries or no free connection, a socket timed out, the network failed, the
 // table is read only (a replica lost its Keeper session), the server ran out
 // of the memory a query may use, or a partition has too many parts waiting
-// for merges. Retrying the
-// statement whole can succeed once the server recovers; splitting it into one
-// statement per row cannot, and for too many parts each small insert adds
-// another part. Data errors (cannot parse, type mismatch) and 319
-// (the insert may have landed, so a whole retry could duplicate it) are not
-// transient. The check uses the driver's typed exception only, never the error
-// text.
+// for merges. Retrying the statement whole can succeed once the server
+// recovers; splitting it into one statement per row cannot, and for too many
+// parts each small insert adds another part. Data errors (cannot parse, type
+// mismatch) and 319 (the insert may have landed, so a whole retry could
+// duplicate it) are not transient. The check uses the driver's typed
+// exception only, never the error text.
 func isClickHouseTransientError(err error) bool {
 	var exc *clickhouse.Exception
 	if !errors.As(err, &exc) {
