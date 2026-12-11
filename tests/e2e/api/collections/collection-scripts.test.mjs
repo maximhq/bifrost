@@ -1277,7 +1277,7 @@ test("routing-wiring: the retry-cap timeout case accepts the deadline in flight 
   assert.throws(() => run("request timed out after something else"), /expected to contain one of/);
 });
 
-// Folder 489's streamed row in provider-harness.json, run against a stream body; returns the names
+// Folder 588's streamed row in provider-harness.json, run against a stream body; returns the names
 // of the pm.test blocks that failed.
 function requestTimeoutStreamRow(body, contentType = "text/event-stream") {
   const folder = JSON.parse(readFileSync(join(here, "provider-harness.json"), "utf8")).item.find((item) => item.name.includes("(PR #10267)"));
