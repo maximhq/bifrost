@@ -304,8 +304,16 @@ func recordBedrockReasoningSignature(state *BedrockResponsesStreamState, outputI
 	if delta.Signature != nil && *delta.Signature != "" {
 		state.ReasoningSignatures[outputIndex] = *delta.Signature
 	} else if delta.RedactedContent != nil && *delta.RedactedContent != "" {
-		state.ReasoningSignatures[outputIndex] = *delta.RedactedContent
+		state.ReasoningSignatures[outputIndex] = converseStreamRedactedThinkingToken(state, *delta.RedactedContent)
 	}
+}
+
+// converseStreamRedactedThinkingToken is converseRedactedThinkingToken for the stream's model.
+func converseStreamRedactedThinkingToken(state *BedrockResponsesStreamState, blob string) string {
+	if state == nil || state.Model == nil {
+		return blob
+	}
+	return converseRedactedThinkingToken(*state.Model, blob)
 }
 
 // sortedReasoningContentIndices appends the stream's reasoning content indices to dst in the order
@@ -1148,7 +1156,7 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 				if reasoningDelta.Signature != nil {
 					item.ResponsesReasoning.EncryptedContent = reasoningDelta.Signature
 				} else if reasoningDelta.RedactedContent != nil {
-					item.ResponsesReasoning.EncryptedContent = reasoningDelta.RedactedContent
+					item.ResponsesReasoning.EncryptedContent = new(converseStreamRedactedThinkingToken(state, *reasoningDelta.RedactedContent))
 				}
 				recordBedrockReasoningSignature(state, outputIndex, reasoningDelta)
 
@@ -1829,6 +1837,16 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 			} else {
 				return nil, nil
 			}
+		} else if blob, ok := converseRedactedThinkingItemBlob(bifrostResp.Item); ok {
+			// Redacted thinking has no deltas: the whole blob is its block, as Converse streams it.
+			contentBlockIndex := 0
+			if bifrostResp.ContentIndex != nil {
+				contentBlockIndex = *bifrostResp.ContentIndex
+			}
+			event.ContentBlockIndex = &contentBlockIndex
+			event.Delta = &BedrockContentBlockDelta{
+				ReasoningContent: &BedrockReasoningContentText{RedactedContent: new(blob)},
+			}
 		} else if bifrostResp.Item != nil {
 			// Text item added - Bedrock doesn't have an explicit text start event, so we skip it
 			if bifrostResp.Item.Content != nil || (bifrostResp.Item.Type != nil && *bifrostResp.Item.Type == schemas.ResponsesMessageTypeMessage) {
@@ -2182,7 +2200,7 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 	if err := validateBedrockToolResultContent(request.Messages); err != nil {
 		return nil, err
 	}
-	convertedMessages := ConvertBedrockMessagesToBifrostMessages(ctx, request.Messages, request.System, false)
+	convertedMessages := ConvertBedrockMessagesToBifrostMessages(ctx, model, request.Messages, request.System, false)
 	bifrostReq.Input = convertedMessages
 
 	// Convert inference config to parameters
@@ -3149,7 +3167,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 }
 
 // ToBifrostResponsesResponse converts BedrockConverseResponse to BifrostResponsesResponse
-func (response *BedrockConverseResponse) ToBifrostResponsesResponse(ctx *schemas.BifrostContext) (*schemas.BifrostResponsesResponse, error) {
+func (response *BedrockConverseResponse) ToBifrostResponsesResponse(ctx *schemas.BifrostContext, model string) (*schemas.BifrostResponsesResponse, error) {
 	if response == nil {
 		return nil, fmt.Errorf("bedrock response is nil")
 	}
@@ -3161,7 +3179,7 @@ func (response *BedrockConverseResponse) ToBifrostResponsesResponse(ctx *schemas
 
 	// Convert output message to Responses format using the new conversion method
 	if response.Output != nil && response.Output.Message != nil {
-		outputMessages := ConvertBedrockMessagesToBifrostMessages(ctx, []BedrockMessage{*response.Output.Message}, []BedrockSystemMessage{}, true)
+		outputMessages := ConvertBedrockMessagesToBifrostMessages(ctx, model, []BedrockMessage{*response.Output.Message}, []BedrockSystemMessage{}, true)
 		bifrostResp.Output = outputMessages
 	}
 
@@ -4620,8 +4638,10 @@ func validateBedrockToolResultContent(messages []BedrockMessage) error {
 }
 
 // ConvertBedrockMessagesToBifrostMessages converts an array of Bedrock messages to Bifrost ResponsesMessage format
-// This is the main conversion method from Bedrock to Bifrost - handles all message types and content blocks
-func ConvertBedrockMessagesToBifrostMessages(ctx *schemas.BifrostContext, bedrockMessages []BedrockMessage, systemMessages []BedrockSystemMessage, isOutputMessage bool) []schemas.ResponsesMessage {
+// This is the main conversion method from Bedrock to Bifrost - handles all message types and content blocks.
+// model is the Bedrock model the messages belong to; it decides how a redactedContent block is carried
+// (see converseTagsRedactedThinking).
+func ConvertBedrockMessagesToBifrostMessages(ctx *schemas.BifrostContext, model string, bedrockMessages []BedrockMessage, systemMessages []BedrockSystemMessage, isOutputMessage bool) []schemas.ResponsesMessage {
 	var bifrostMessages []schemas.ResponsesMessage
 
 	// Convert system messages first
@@ -4632,7 +4652,7 @@ func ConvertBedrockMessagesToBifrostMessages(ctx *schemas.BifrostContext, bedroc
 
 	// Convert regular messages
 	for _, msg := range bedrockMessages {
-		convertedMessages := convertSingleBedrockMessageToBifrostMessages(ctx, &msg, isOutputMessage)
+		convertedMessages := convertSingleBedrockMessageToBifrostMessages(ctx, model, &msg, isOutputMessage)
 		bifrostMessages = append(bifrostMessages, convertedMessages...)
 	}
 
@@ -4898,6 +4918,7 @@ type converseReasoningItem struct {
 	blocks         []schemas.ResponsesMessageContentBlock
 	redacted       *string // decoded redactedContent token
 	signatureToken *string // token recovered from a marked signature
+	closed         bool    // a tagged redacted-thinking item: the next block opens a new item
 }
 
 // converseReasoningItemFor returns items with the one a block recovering id
@@ -4909,7 +4930,7 @@ type converseReasoningItem struct {
 // block) stays with the current item, and the current item adopts the first id it
 // sees, since its text blocks precede its redactedContent blob.
 func converseReasoningItemFor(items []converseReasoningItem, id *string) []converseReasoningItem {
-	if len(items) == 0 {
+	if len(items) == 0 || items[len(items)-1].closed {
 		return append(items, converseReasoningItem{id: id})
 	}
 	current := &items[len(items)-1]
@@ -4924,7 +4945,7 @@ func converseReasoningItemFor(items []converseReasoningItem, id *string) []conve
 }
 
 // convertSingleBedrockMessageToBifrostMessages converts a single Bedrock message to Bifrost messages
-func convertSingleBedrockMessageToBifrostMessages(ctx *schemas.BifrostContext, msg *BedrockMessage, isOutputMessage bool) []schemas.ResponsesMessage {
+func convertSingleBedrockMessageToBifrostMessages(ctx *schemas.BifrostContext, model string, msg *BedrockMessage, isOutputMessage bool) []schemas.ResponsesMessage {
 	var outputMessages []schemas.ResponsesMessage
 	var reasoningItems []converseReasoningItem
 
@@ -5137,9 +5158,18 @@ func convertSingleBedrockMessageToBifrostMessages(ctx *schemas.BifrostContext, m
 				// Bifrost wrapped for a Converse client unwraps to the upstream's
 				// own token and the item id it was bound to; native Bedrock blobs
 				// pass through.
-				id, token := decodeRedactedContentFromConverse(*block.ReasoningContent.RedactedContent)
-				reasoningItems = converseReasoningItemFor(reasoningItems, id)
-				reasoningItems[len(reasoningItems)-1].redacted = &token
+				blob := *block.ReasoningContent.RedactedContent
+				id, token := decodeRedactedContentFromConverse(blob)
+				if id == nil && token == blob && converseTagsRedactedThinking(model) {
+					// Claude's redacted thinking is a block of its own, which Claude
+					// accepts back only in its own place among the turn's thinking
+					// blocks: one item per block, typed by the tag.
+					tagged := providerUtils.TagConverseRedactedThinking(blob)
+					reasoningItems = append(reasoningItems, converseReasoningItem{redacted: &tagged, closed: true})
+				} else {
+					reasoningItems = converseReasoningItemFor(reasoningItems, id)
+					reasoningItems[len(reasoningItems)-1].redacted = &token
+				}
 			}
 		} else if block.ToolUse != nil {
 			// Tool use content
@@ -5489,12 +5519,19 @@ func convertSingleBedrockMessageToBifrostMessages(ctx *schemas.BifrostContext, m
 	// Handle reasoning blocks - prepend the reasoning messages, in order, if we collected any
 	if len(reasoningItems) > 0 {
 		reasoningMessages := make([]schemas.ResponsesMessage, 0, len(reasoningItems)+len(outputMessages))
-		for _, item := range reasoningItems {
+		mintedAt := time.Now().UnixNano()
+		for i, item := range reasoningItems {
 			// The upstream binds encrypted content to the id it issued, so a recovered
-			// id must win over a fresh one (#7729).
+			// id must win over a fresh one (#7729). Minted ids share one timestamp and
+			// count past the first: a Claude turn's redacted blocks are an item each,
+			// more of them than the clock ticks.
 			id := item.id
 			if id == nil {
-				id = new("rs_" + fmt.Sprintf("%d", time.Now().UnixNano()))
+				if i == 0 {
+					id = new("rs_" + fmt.Sprintf("%d", mintedAt))
+				} else {
+					id = new(fmt.Sprintf("rs_%d_%d", mintedAt, i))
+				}
 			}
 			// A redactedContent blob is the item's encrypted content proper; a token
 			// recovered from a marked signature fills in when there is none.
@@ -5716,6 +5753,9 @@ func convertBifrostReasoningToBedrockReasoning(msg *schemas.ResponsesMessage, sh
 		var encrypted *string
 		if msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil && *msg.ResponsesReasoning.EncryptedContent != "" {
 			encrypted = msg.ResponsesReasoning.EncryptedContent
+			if blob, ok := providerUtils.ConverseRedactedThinkingBlob(*encrypted); ok {
+				encrypted = new(blob)
+			}
 		}
 		isBlob := encrypted != nil && isConverseBlob(*encrypted)
 		var reasoningBlocks []BedrockContentBlock
@@ -5773,6 +5813,16 @@ func convertBifrostReasoningToBedrockReasoning(msg *schemas.ResponsesMessage, sh
 			}
 		}
 	}
+	// A tagged token is redacted thinking, never a signature: it goes back as the
+	// redactedContent block it arrived as, after any text blocks of the same item.
+	if msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil {
+		if blob, ok := providerUtils.ConverseRedactedThinkingBlob(*msg.ResponsesReasoning.EncryptedContent); ok {
+			return append(reasoningBlocks, BedrockContentBlock{
+				ReasoningContent: &BedrockReasoningContent{RedactedContent: new(blob)},
+			})
+		}
+	}
+
 	if emittedFromContentBlocks || msg.ResponsesReasoning == nil {
 		return reasoningBlocks
 	}

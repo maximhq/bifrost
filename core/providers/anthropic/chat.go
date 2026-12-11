@@ -1120,9 +1120,13 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 					// can decrypt it. Encrypted details without data (e.g. gemini
 					// thought signatures) keep the thinking-block mapping below.
 					if reasoningDetail.Type == schemas.BifrostReasoningDetailsTypeEncrypted && reasoningDetail.Data != nil && *reasoningDetail.Data != "" {
+						data := reasoningDetail.Data
+						if decoded, ok := providerUtils.AnthropicRedactedThinkingData(*data); ok {
+							data = new(decoded) // Converse redacted thinking, in the form Anthropic takes
+						}
 						content = append(content, AnthropicContentBlock{
 							Type: AnthropicContentBlockTypeRedactedThinking,
-							Data: reasoningDetail.Data,
+							Data: data,
 						})
 						continue
 					}

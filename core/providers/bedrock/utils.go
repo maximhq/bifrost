@@ -2347,6 +2347,16 @@ func convertMessage(ctx context.Context, model string, msg schemas.ChatMessage, 
 	if msg.ChatAssistantMessage != nil && len(msg.ChatAssistantMessage.ReasoningDetails) > 0 {
 		shape := converseReasoningShape(model)
 		for _, detail := range msg.ChatAssistantMessage.ReasoningDetails {
+			// A tagged detail is Converse redacted thinking: it goes back as the
+			// redactedContent block it arrived as, whatever the model's shape (#10177).
+			if detail.Type == schemas.BifrostReasoningDetailsTypeEncrypted && detail.Data != nil {
+				if blob, ok := providerUtils.ConverseRedactedThinkingBlob(*detail.Data); ok {
+					contentBlocks = append(contentBlocks, BedrockContentBlock{
+						ReasoningContent: &BedrockReasoningContent{RedactedContent: new(blob)},
+					})
+					continue
+				}
+			}
 			if shape == schemas.BedrockReasoningShapeRedacted {
 				// The encrypted blob replays as redactedContent. A model that also
 				// verifies signatures (Grok) answers with signed reasoningText too, which
@@ -3654,6 +3664,34 @@ func converseReasoningShape(model string) schemas.BedrockReasoningShape {
 		fallback = schemas.BedrockReasoningShapeRedacted
 	}
 	return schemas.ResolveModelCaps(schemas.Bedrock, model).BedrockReasoningShape(fallback)
+}
+
+// converseTagsRedactedThinking reports whether model's redactedContent blocks are
+// tagged with providerUtils.ConverseRedactedThinkingTag when Bifrost carries them in a
+// field with no block type. Only the reasoningText models (Claude) need it: their
+// replay reads an untyped token as a signature. The redactedContent models (OpenAI,
+// xAI) replay that field as redactedContent already, so their tokens stay untouched.
+func converseTagsRedactedThinking(model string) bool {
+	return model != "" && converseReasoningShape(model) == schemas.BedrockReasoningShapeText
+}
+
+// converseRedactedThinkingItemBlob returns the Converse blob of a reasoning item that
+// carries tagged redacted thinking.
+func converseRedactedThinkingItemBlob(item *schemas.ResponsesMessage) (string, bool) {
+	if item == nil || item.Type == nil || *item.Type != schemas.ResponsesMessageTypeReasoning ||
+		item.ResponsesReasoning == nil || item.ResponsesReasoning.EncryptedContent == nil {
+		return "", false
+	}
+	return providerUtils.ConverseRedactedThinkingBlob(*item.ResponsesReasoning.EncryptedContent)
+}
+
+// converseRedactedThinkingToken returns the token a redactedContent blob from model is
+// carried as: tagged when converseTagsRedactedThinking says so, the blob otherwise.
+func converseRedactedThinkingToken(model string, blob string) string {
+	if converseTagsRedactedThinking(model) {
+		return providerUtils.TagConverseRedactedThinking(blob)
+	}
+	return blob
 }
 
 // converseRequiresSignedReasoning reports whether the model verifies reasoning

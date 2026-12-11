@@ -6477,6 +6477,9 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 
 			// Handle reasoning as thinking content
 			reasoningBlocks := convertBifrostReasoningToAnthropicThinking(ctx, &msg, caps.Provider(), caps.Model(), bridgedFromChat)
+			if isRequestMessage {
+				decodeConverseRedactedThinking(reasoningBlocks)
+			}
 			pendingReasoningContentBlocks = append(pendingReasoningContentBlocks, reasoningBlocks...)
 
 		case schemas.ResponsesMessageTypeFunctionCall:
@@ -8834,6 +8837,21 @@ func convertBifrostReasoningToAnthropicThinking(ctx *schemas.BifrostContext, msg
 	}
 
 	return thinkingBlocks
+}
+
+// decodeConverseRedactedThinking turns each redacted_thinking block whose data carries
+// Converse redacted thinking (providerUtils.ConverseRedactedThinkingTag) into the data
+// Anthropic's API and InvokeModel take. Only upstream requests decode: a response keeps
+// the tag, so the block can come back through any route and still replay on Converse.
+func decodeConverseRedactedThinking(blocks []AnthropicContentBlock) {
+	for i := range blocks {
+		if blocks[i].Type != AnthropicContentBlockTypeRedactedThinking || blocks[i].Data == nil {
+			continue
+		}
+		if data, ok := providerUtils.AnthropicRedactedThinkingData(*blocks[i].Data); ok {
+			blocks[i].Data = new(data)
+		}
+	}
 }
 
 // convertBifrostFunctionCallToAnthropicToolUse converts a Bifrost function call to Anthropic tool use
