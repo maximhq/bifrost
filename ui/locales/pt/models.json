@@ -1631,6 +1631,8 @@
 			"input_cost_per_query": "Rerank / consulta",
 			"code_interpreter_cost_per_session": "Interpretador de código / sessão",
 			"inference_geo_us_multiplier": "Multiplicador de inferência geo EUA",
+			"regional_processing_uplift_multiplier_us": "Multiplicador de processamento regional EUA",
+			"regional_processing_uplift_multiplier_eu": "Multiplicador de processamento regional UE",
 			"cost_per_request": "Taxa fixa / pedido",
 			"off_peak_cost_multiplier": "Multiplicador fora de pico",
 			"input_cost_per_character": "Entrada / carácter",

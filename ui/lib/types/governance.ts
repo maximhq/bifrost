@@ -709,6 +709,8 @@ export interface PricingOverridePatch {
 	input_cost_per_query?: number;
 	code_interpreter_cost_per_session?: number;
 	inference_geo_us_multiplier?: number;
+	regional_processing_uplift_multiplier_us?: number;
+	regional_processing_uplift_multiplier_eu?: number;
 	cost_per_request?: number;
 	// OCR
 	ocr_cost_per_page?: number;

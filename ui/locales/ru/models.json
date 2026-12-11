@@ -1661,6 +1661,8 @@
 			"input_cost_per_query": "Переранжирование / запрос",
 			"code_interpreter_cost_per_session": "Интерпретатор кода / сеанс",
 			"inference_geo_us_multiplier": "Множитель инференса в регионе US",
+			"regional_processing_uplift_multiplier_us": "Множитель региональной обработки (US)",
+			"regional_processing_uplift_multiplier_eu": "Множитель региональной обработки (EU)",
 			"cost_per_request": "Фиксированная плата / запрос",
 			"off_peak_cost_multiplier": "Множитель вне пиковых часов",
 			"input_cost_per_character": "Ввод / символ",
