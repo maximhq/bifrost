@@ -514,7 +514,7 @@ func TestConfigureDialer_SSRFMultiIPAllFail(t *testing.T) {
 		return nil, dialErrors[len(attemptedAddrs)-1]
 	}
 	client := &fasthttp.Client{ReadTimeout: time.Second}
-	configureDialer(client, false, lookupIP, dial)
+	configureDialer(client, false, 0, lookupIP, dial)
 
 	conn, err := client.Dial("provider.example:9")
 	if conn != nil {
