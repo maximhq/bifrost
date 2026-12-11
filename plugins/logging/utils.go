@@ -833,13 +833,6 @@ func redactEmbeddingMediaData(items []schemas.EmbeddingInputItem) []schemas.Embe
 	return stripped
 }
 
-// decisionInputLog renders a decision input as chat messages for the log.
-// Text and a structured input (as JSON, the way a state was always logged)
-// are one user message; messages are logged the way chat requests are, so the
-// logs UI shows their text and inline images the same way. A tool call or
-// output is logged as its JSON (see decisionToolItemLog). A part of a type the
-// schema does not model is kept as its type name, and a message without a
-// role is the user's.
 // extractionLogParams is what an extraction row logs as its params: the field
 // specs and the request settings, such as the reference date that anchors
 // dates written without a year, so two rows with the same input can be told
@@ -865,9 +858,11 @@ func extractionInputLog(request *schemas.BifrostExtractionRequest) []schemas.Cha
 		blocks = append(blocks, schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeText, Text: &input})
 	}
 	for _, image := range request.Images {
-		url := "data:" + image.ContentType + ";base64," + image.Base64
+		var url string
 		if image.URL != nil {
 			url = *image.URL
+		} else {
+			url = "data:" + image.ContentType + ";base64," + image.Base64
 		}
 		blocks = append(blocks, schemas.ChatContentBlock{
 			Type:           schemas.ChatContentBlockTypeImage,
@@ -880,6 +875,13 @@ func extractionInputLog(request *schemas.BifrostExtractionRequest) []schemas.Cha
 	}}
 }
 
+// decisionInputLog renders a decision input as chat messages for the log.
+// Text and a structured input (as JSON, the way a state was always logged)
+// are one user message; messages are logged the way chat requests are, so the
+// logs UI shows their text and inline images the same way. A tool call or
+// output is logged as its JSON (see decisionToolItemLog). A part of a type the
+// schema does not model is kept as its type name, and a message without a
+// role is the user's.
 func decisionInputLog(input schemas.DecisionInput) []schemas.ChatMessage {
 	if input.Messages == nil {
 		var text string

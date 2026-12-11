@@ -519,7 +519,7 @@ func normalizeProvider(p string) string {
 // pricingLookupModes are the modes normalizeRequestType maps requests to, the
 // only modes a pricing lookup ever asks for.
 var pricingLookupModes = map[string]struct{}{
-	"completion": {}, "chat": {}, "responses": {}, "embedding": {}, "rerank": {}, "decisions": {},
+	"completion": {}, "chat": {}, "responses": {}, "embedding": {}, "rerank": {}, "decisions": {}, "extraction": {},
 	"audio_speech": {}, "audio_transcription": {}, "image_generation": {}, "image_edit": {},
 	"video_generation": {}, "ocr": {}, "container_create": {}, "live": {},
 }

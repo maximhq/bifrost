@@ -6982,7 +6982,7 @@ func makeExtractionResponse(provider schemas.ModelProvider, model string, usage 
 // Clairic bills input tokens only, at $0.10 per million, on an extraction row. Pins the
 // dispatch arm and the mode: an unhandled request type would price every extraction at zero.
 func TestCalculateCost_ExtractionTokenBilling(t *testing.T) {
-	s := testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
 		makeKey("clairic", "cloudflare", "extraction"): {
 			Model: "clairic", Provider: "cloudflare", Mode: "extraction",
 			InputCostPerToken:  bifrost.Ptr(0.0000001),
@@ -7000,7 +7000,7 @@ func TestCalculateCost_ExtractionTokenBilling(t *testing.T) {
 
 // A model priced only on a chat row is still billed for an extraction.
 func TestCalculateCost_ExtractionFallsBackToChatRow(t *testing.T) {
-	s := testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
 		makeKey("@cf/cloudflare/clairic", "cloudflare", "chat"): chatPricing(0.0000001, 0),
 	})
 

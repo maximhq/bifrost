@@ -2933,7 +2933,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 	}
 
 	// An image model called over chat/responses (e.g. Gemini generateContent with no IMAGE modality) has only an image_generation row
-	if hasFallbackMode && requestType != schemas.DecisionRequest {
+	if hasFallbackMode && requestType != schemas.DecisionRequest && requestType != schemas.ExtractionRequest {
 		imageMode := normalizeRequestType(schemas.ImageGenerationRequest)
 		s.logger.Debug("primary lookup failed, trying image generation mode for the same model")
 		if pricing, ok = s.pricingData.Get(makeKeyNormalized(model, provider, imageMode)); ok {

@@ -380,7 +380,7 @@ func (provider *CloudflareProvider) Extraction(ctx *schemas.BifrostContext, key 
 	jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
 		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
+		func() (*CloudflareExtractionRequest, error) {
 			return ToCloudflareExtractionRequest(request), nil
 		})
 	if bifrostErr != nil {
