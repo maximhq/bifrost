@@ -70,7 +70,7 @@ type markWorkerOptions struct {
 	backoffMax   time.Duration    // longest pause of a table
 	closeBudget  time.Duration    // longest Close spends on the final pass
 	now          func() time.Time // clock of the backoff
-	tick         <-chan time.Time // wakes the worker; nil means a ticker at interval
+	tick         <-chan time.Time // wakes the worker; nil means a ticker at markWakePeriod(interval)
 	afterPass    func()           // called after each worker pass and its tick drain; nil in production
 }
 
@@ -101,6 +101,8 @@ type markBuffer struct {
 	closed  bool
 	backoff [len(markTables)]time.Duration // current pause after the last failure; 0 after a success
 	retryAt [len(markTables)]time.Time     // the table gets no statement before this
+	started [len(markTables)]time.Time     // start of the table's last statement
+	refused int                            // marks refused at admission since the last pass
 }
 
 type uploadKind uint8
@@ -268,7 +270,7 @@ func newHybridLogStoreWith(inner LogStore, objects objectstore.ObjectStore, pref
 		tick := opts.tick
 		var ticker *time.Ticker
 		if tick == nil {
-			ticker = time.NewTicker(opts.interval)
+			ticker = newMarkTicker(markWakePeriod(opts.interval))
 			tick = ticker.C
 		}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -588,6 +590,8 @@ func (h *HybridLogStore) enqueueMark(m hasObjectMark) bool {
 	if ok {
 		b.pending[i] = append(b.pending[i], m)
 		b.held, b.heldBy[i] = b.held+1, b.heldBy[i]+1
+	} else {
+		b.refused++
 	}
 	b.mu.Unlock()
 	if !ok {
@@ -610,9 +614,21 @@ func (h *HybridLogStore) dropMarks(n int) {
 	h.droppedUploads.Add(int64(n))
 }
 
+// newMarkTicker builds the mark worker's ticker; a test replaces it to see the
+// period asked for.
+var newMarkTicker = time.NewTicker
+
+// markWakePeriod is how often the mark worker wakes: a tenth of the interval,
+// between 100ms and 1s. The worker wakes more often than the interval so a
+// table starts again close to one interval after its own last start; the
+// per-table check in takeMarkBatch does the pacing.
+func markWakePeriod(interval time.Duration) time.Duration {
+	return min(max(interval/10, 100*time.Millisecond), time.Second)
+}
+
 // markWorker runs one markPass per tick until Close stops it. A tick that
-// arrives while a pass runs is discarded, so a slow statement is never followed
-// by a catch-up pass: each table gets at most one statement per interval.
+// arrives while a pass runs is discarded. A table never starts twice within an
+// interval, whatever the ticks: takeMarkBatch refuses it.
 func (h *HybridLogStore) markWorker(ctx context.Context, tick <-chan time.Time, ticker *time.Ticker) {
 	defer h.markWG.Done()
 	if ticker != nil {
@@ -635,33 +651,56 @@ func (h *HybridLogStore) markWorker(ctx context.Context, tick <-chan time.Time, 
 	}
 }
 
-// markPass sends at most one statement per table that has pending flips and is
-// not backing off, one table after another. A statement takes the oldest
-// flips, up to opts.statementCap of them and opts.maxBytes of estimated SQL
-// (at least one); the rest wait for a later pass. It stops early once ctx is
-// done. O(flips sent).
+// markPass sends at most one statement per table that has pending flips, is
+// not backing off, and started no statement in the last opts.interval, one
+// table after another. The cadence is measured from each table's own last
+// start, so a slow statement on one table cannot let the next table start
+// twice within an interval; a statement that took longer than the interval
+// paces the table's next one from its end instead (sendMarks). A statement takes the oldest flips, up to
+// opts.statementCap of them and opts.maxBytes of estimated SQL (at least one);
+// the rest wait for a later pass. It stops early once ctx is done.
+// O(flips sent).
 func (h *HybridLogStore) markPass(ctx context.Context) {
+	h.runMarkPass(ctx, false)
+}
+
+// runMarkPass is markPass. The final pass at Close sets final, which ignores
+// the cadence (backoff still applies): it is the last chance to send the
+// flips left. Each pass first logs, once, how many marks admission refused
+// since the previous pass.
+func (h *HybridLogStore) runMarkPass(ctx context.Context, final bool) {
+	h.marks.mu.Lock()
+	refused := h.marks.refused
+	h.marks.refused = 0
+	h.marks.mu.Unlock()
+	if refused > 0 {
+		h.logger.Warn("objectstore: the has_object buffer was full; %d marks were dropped since the last pass and their rows keep has_object false", refused)
+	}
 	for i := range markTables {
 		if ctx.Err() != nil {
 			return
 		}
-		if batch := h.takeMarkBatch(i); len(batch) > 0 {
+		if batch := h.takeMarkBatch(i, final); len(batch) > 0 {
 			h.sendMarks(ctx, i, batch)
 		}
 	}
 }
 
 // takeMarkBatch removes the next statement's flips for table i from the
-// buffer, or returns nil when the table has none or is backing off. The flips
-// stay counted in held until sendMarks releases them.
-func (h *HybridLogStore) takeMarkBatch(i int) []hasObjectMark {
+// buffer and records the statement's start, or returns nil when the table has
+// none, is backing off, or (unless final) started a statement less than
+// opts.interval ago. The flips stay counted in held until sendMarks releases
+// them.
+func (h *HybridLogStore) takeMarkBatch(i int, final bool) []hasObjectMark {
 	b := &h.marks
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	pending := b.pending[i]
-	if len(pending) == 0 || h.markOpts.now().Before(b.retryAt[i]) {
+	now := h.markOpts.now()
+	if len(pending) == 0 || now.Before(b.retryAt[i]) || (!final && now.Before(b.started[i].Add(h.markOpts.interval))) {
 		return nil
 	}
+	b.started[i] = now
 	n, size := 0, 0
 	for n < len(pending) && n < h.markOpts.statementCap {
 		next := markSQLBytes(pending[n])
@@ -691,6 +730,9 @@ func (h *HybridLogStore) takeMarkBatch(i int) []hasObjectMark {
 // submitted, not how many the server has still to finish. A flip the store reports as missing or superseded
 // leaves its object in place: a lagging replica can report a row that exists
 // as missing, and an orphaned object is left to the bucket's lifecycle rule.
+// A statement that returns more than opts.interval after it started moves the
+// table's last start to its return, so the next one starts one interval after
+// the slow one finished.
 func (h *HybridLogStore) sendMarks(ctx context.Context, i int, batch []hasObjectMark) {
 	rows := make([]HasObjectMark, len(batch))
 	for j, m := range batch {
@@ -702,6 +744,9 @@ func (h *HybridLogStore) sendMarks(ctx context.Context, i int, batch []hasObject
 	b := &h.marks
 	b.mu.Lock()
 	b.held, b.heldBy[i] = b.held-len(batch), b.heldBy[i]-len(batch)
+	if now := h.markOpts.now(); now.Sub(b.started[i]) > h.markOpts.interval {
+		b.started[i] = now // a statement slower than the interval paces the next one from its end
+	}
 	if err != nil {
 		b.backoff[i] = min(max(2*b.backoff[i], h.markOpts.backoffMin), h.markOpts.backoffMax)
 		b.retryAt[i] = h.markOpts.now().Add(b.backoff[i])
@@ -743,7 +788,7 @@ func (h *HybridLogStore) closeMarks(ctx context.Context) {
 		<-done
 	}
 	h.markCancel()
-	h.markPass(budget)
+	h.runMarkPass(budget, true)
 	b := &h.marks
 	b.mu.Lock()
 	left := 0

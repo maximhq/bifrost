@@ -6834,9 +6834,244 @@ func TestHybridMarkWorkerSkipsTicksMissedDuringAPass(t *testing.T) {
 		t.Fatal("the first pass did not complete")
 	}
 	assert.Len(t, marker.snapshot(), 1, "a tick missed during a slow statement starts no catch-up pass")
+	clock.advance(5 * time.Second) // a fresh tick comes one interval later
 	tick <- clock.now()
 	require.Eventually(t, func() bool { return len(marker.snapshot()) == 2 }, 5*time.Second, time.Millisecond,
 		"the next fresh tick sends the next statement")
+}
+
+// TestHybridMarkCadenceIsPerTable pins the cadence of each table to the start
+// of its own last statement: when the first table's statement takes 4.9s, the
+// second table starts at 4.9s, and the pass at 5s may start the first table
+// again but not the second, which waits until 9.9s. The final pass at Close
+// ignores the cadence.
+func TestHybridMarkCadenceIsPerTable(t *testing.T) {
+	marker := &cadenceMarker{block: make(chan struct{})}
+	clock := &fakeMarkClock{t: time.Now()}
+	hybrid := newCadenceHybrid(t, marker, clock, nil)
+	ctx := context.Background()
+	require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, "per-table-log-1")))
+	require.True(t, hybrid.enqueueMark(testMark(uploadKindAgent, "per-table-agent-1")))
+
+	done := make(chan struct{})
+	go func() { defer close(done); hybrid.markPass(ctx) }()
+	require.Eventually(t, func() bool { return marker.callsFor("logs") == 1 }, 5*time.Second, time.Millisecond, "the logs statement starts")
+	clock.advance(4900 * time.Millisecond) // the logs statement runs 4.9s
+	close(marker.block)
+	<-done
+	require.Equal(t, 1, marker.callsFor("agent_logs"), "agent_logs starts after the slow logs statement, at 4.9s")
+
+	clock.advance(100 * time.Millisecond) // 5s: the next tick
+	require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, "per-table-log-2")))
+	require.True(t, hybrid.enqueueMark(testMark(uploadKindAgent, "per-table-agent-2")))
+	hybrid.markPass(ctx)
+	assert.Equal(t, 2, marker.callsFor("logs"), "logs last started at 0s, so it may start at 5s")
+	assert.Equal(t, 1, marker.callsFor("agent_logs"), "agent_logs last started at 4.9s, so it must not start again at 5s")
+
+	clock.advance(4899 * time.Millisecond) // 9.899s
+	hybrid.markPass(ctx)
+	assert.Equal(t, 1, marker.callsFor("agent_logs"), "still within 5s of agent_logs' last start")
+	clock.advance(time.Millisecond) // 9.9s
+	hybrid.markPass(ctx)
+	assert.Equal(t, 2, marker.callsFor("agent_logs"), "5s after its last start, agent_logs may start again")
+
+	require.True(t, hybrid.enqueueMark(testMark(uploadKindAgent, "per-table-agent-3")))
+	require.NoError(t, hybrid.Close(ctx))
+	assert.Equal(t, 3, marker.callsFor("agent_logs"), "the final pass at Close ignores the cadence")
+	assert.Zero(t, hybrid.DroppedUploads())
+}
+
+// clockMarker is a batching inner store that records the fake-clock time at
+// which each statement starts and advances the clock by the duration listed
+// for that table's next statement, as if the statement took that long.
+type clockMarker struct {
+	LogStore
+	clock     *fakeMarkClock
+	mu        sync.Mutex
+	durations map[string][]time.Duration
+	starts    map[string][]time.Time
+}
+
+// MarkHasObject records the start and takes the table's next duration.
+func (m *clockMarker) MarkHasObject(_ context.Context, table string, _ []HasObjectMark) (HasObjectMarkResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.starts[table] = append(m.starts[table], m.clock.now())
+	if d := m.durations[table]; len(d) > 0 {
+		m.clock.advance(d[0])
+		m.durations[table] = d[1:]
+	}
+	return HasObjectMarkResult{}, nil
+}
+
+// startsOf returns the recorded starts of table.
+func (m *clockMarker) startsOf(table string) []time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]time.Time(nil), m.starts[table]...)
+}
+
+// TestHybridMarkWakePeriod pins how often the worker wakes: a tenth of the
+// interval, between 100ms and 1s.
+func TestHybridMarkWakePeriod(t *testing.T) {
+	assert.Equal(t, time.Second, markWakePeriod(15*time.Second))
+	assert.Equal(t, 500*time.Millisecond, markWakePeriod(5*time.Second))
+	assert.Equal(t, 100*time.Millisecond, markWakePeriod(500*time.Millisecond))
+}
+
+// TestHybridMarkTableStartsOneIntervalAfterItsLastStart pins that a table
+// starts again one interval after its own last start, not two, when the worker
+// wakes at markWakePeriod: logs takes 7s in the first pass and 1s in the
+// second, so agent_logs starts at 7s, is refused at the 15s pass, and starts
+// again at the first wake at or after 22s. It never starts twice within an
+// interval.
+func TestHybridMarkTableStartsOneIntervalAfterItsLastStart(t *testing.T) {
+	const interval = 15 * time.Second
+	clock := &fakeMarkClock{t: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
+	inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	marker := &clockMarker{LogStore: inner, clock: clock,
+		durations: map[string][]time.Duration{"logs": {7 * time.Second, time.Second}},
+		starts:    map[string][]time.Time{}}
+	opts := defaultMarkWorkerOptions()
+	opts.now, opts.tick, opts.interval = clock.now, make(chan time.Time), interval
+	hybrid := newHybridLogStoreWithMarkOptions(marker, objectstore.NewInMemoryObjectStore(), "test", hybridTestLogger{}, opts)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	start := clock.now()
+	seq := 0
+	enqueueBoth := func() {
+		seq++
+		hybrid.enqueueMark(testMark(uploadKindLog, fmt.Sprintf("wake-log-%d", seq)))
+		hybrid.enqueueMark(testMark(uploadKindAgent, fmt.Sprintf("wake-agent-%d", seq)))
+	}
+
+	// The worker's passes: one at each wake, from 0s to 40s, with marks waiting
+	// for both tables at every pass.
+	wake := markWakePeriod(interval)
+	for next := start; !next.After(start.Add(40 * time.Second)); next = next.Add(wake) {
+		if now := clock.now(); now.Before(next) {
+			clock.advance(next.Sub(now))
+		}
+		enqueueBoth()
+		hybrid.markPass(context.Background())
+	}
+	agent := marker.startsOf("agent_logs")
+	require.GreaterOrEqual(t, len(agent), 2)
+	assert.Equal(t, 7*time.Second, agent[0].Sub(start), "agent_logs starts after the slow logs statement")
+	gap := agent[1].Sub(agent[0])
+	assert.GreaterOrEqual(t, gap, interval, "never twice within an interval")
+	assert.LessOrEqual(t, gap, interval+time.Second, "agent_logs starts again one interval after its last start (within one 1s wake), not two")
+	for _, table := range []string{"logs", "agent_logs"} {
+		starts := marker.startsOf(table)
+		for i := 1; i < len(starts); i++ {
+			assert.GreaterOrEqual(t, starts[i].Sub(starts[i-1]), interval, "%s started twice within an interval", table)
+		}
+	}
+}
+
+// TestHybridMarkTickerWakesAtTheWakePeriod pins the period the worker's
+// ticker is built with: the wake period, not the interval.
+func TestHybridMarkTickerWakesAtTheWakePeriod(t *testing.T) {
+	var asked []time.Duration
+	orig := newMarkTicker
+	newMarkTicker = func(d time.Duration) *time.Ticker {
+		asked = append(asked, d)
+		return orig(d)
+	}
+	t.Cleanup(func() { newMarkTicker = orig })
+	inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	opts := defaultMarkWorkerOptions()
+	opts.interval = 5 * time.Second
+	hybrid := newHybridLogStoreWithMarkOptions(&cadenceMarker{LogStore: inner}, objectstore.NewInMemoryObjectStore(), "test", hybridTestLogger{}, opts)
+	require.NoError(t, hybrid.Close(context.Background()))
+	assert.Equal(t, []time.Duration{500 * time.Millisecond}, asked, "the worker wakes every tenth of the interval")
+}
+
+// TestHybridMarkSlowStatementPacesFromItsEnd pins the cadence after a
+// statement slower than the interval: with a 5s interval, a 7s statement
+// started at 0s is followed by the table's next statement at 12s, one interval
+// after it finished, and a 1s statement started then is followed 5s after its
+// start.
+func TestHybridMarkSlowStatementPacesFromItsEnd(t *testing.T) {
+	const interval = 5 * time.Second
+	clock := &fakeMarkClock{t: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
+	inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	marker := &clockMarker{LogStore: inner, clock: clock,
+		durations: map[string][]time.Duration{"logs": {7 * time.Second, time.Second}},
+		starts:    map[string][]time.Time{}}
+	opts := defaultMarkWorkerOptions()
+	opts.now, opts.tick, opts.interval = clock.now, make(chan time.Time), interval
+	hybrid := newHybridLogStoreWithMarkOptions(marker, objectstore.NewInMemoryObjectStore(), "test", hybridTestLogger{}, opts)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	start := clock.now()
+	seq := 0
+	wake := markWakePeriod(interval)
+	for next := start; !next.After(start.Add(20 * time.Second)); next = next.Add(wake) {
+		if now := clock.now(); now.Before(next) {
+			clock.advance(next.Sub(now))
+		}
+		seq++
+		hybrid.enqueueMark(testMark(uploadKindLog, fmt.Sprintf("slow-end-%d", seq)))
+		hybrid.markPass(context.Background())
+	}
+	starts := marker.startsOf("logs")
+	require.GreaterOrEqual(t, len(starts), 3)
+	assert.Equal(t, 12*time.Second, starts[1].Sub(start), "after a 7s statement the next starts one interval after it finished, not at 7.5s")
+	assert.Equal(t, 17*time.Second, starts[2].Sub(start), "after a 1s statement the next starts one interval after its start")
+}
+
+// TestHybridMarkLogsRefusedMarksOncePerPass pins that marks refused at
+// admission are reported by the next pass in one warning with their count,
+// and that a pass with no refusals since the last one logs nothing.
+func TestHybridMarkLogsRefusedMarksOncePerPass(t *testing.T) {
+	marker := &cadenceMarker{}
+	clock := &fakeMarkClock{t: time.Now()}
+	logger := &refusalRecordingLogger{}
+	inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	marker.LogStore = inner
+	opts := defaultMarkWorkerOptions()
+	opts.now, opts.tick, opts.bufferCap = clock.now, make(chan time.Time), 1
+	hybrid := newHybridLogStoreWithMarkOptions(marker, objectstore.NewInMemoryObjectStore(), "test", logger, opts)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+
+	for i := range 3 {
+		hybrid.enqueueMark(testMark(uploadKindLog, fmt.Sprintf("refused-%d", i)))
+	}
+	assert.Empty(t, logger.lines(), "nothing is logged on the upload path")
+	hybrid.markPass(context.Background())
+	require.Len(t, logger.lines(), 1, "one warning for the pass")
+	assert.Contains(t, logger.lines()[0], "2 marks were dropped")
+	clock.advance(5 * time.Second)
+	hybrid.markPass(context.Background())
+	assert.Len(t, logger.lines(), 1, "no refusal since the last pass, no new warning")
+}
+
+// refusalRecordingLogger records the warnings about refused marks.
+type refusalRecordingLogger struct {
+	hybridTestLogger
+	mu    sync.Mutex
+	warns []string
+}
+
+// Warn records a warning about the full mark buffer.
+func (l *refusalRecordingLogger) Warn(msg string, args ...any) {
+	line := fmt.Sprintf(msg, args...)
+	if !strings.Contains(line, "buffer was full") {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warns = append(l.warns, line)
+}
+
+// lines returns the recorded warnings.
+func (l *refusalRecordingLogger) lines() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.warns...)
 }
 
 // TestHybridMarkBackoffPerTable pins the per-table backoff after a failed
