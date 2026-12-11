@@ -650,6 +650,13 @@ const (
 	// and the same caveat as BifrostContextKeyGovernanceCustomerIDs.
 	BifrostContextKeyGovernanceCustomerNames BifrostContextKey = "bifrost-governance-customer-names"
 
+	// []EntityRef (every organization entity the request is attributed to, of every entity type, each
+	// with its Type set; set by governance - DO NOT SET THIS MANUALLY)
+	//
+	// The team, customer and business unit keys above keep being set for the types they name. This
+	// key also carries entity types a deployment defines.
+	BifrostContextKeyGovernanceEntities BifrostContextKey = "bifrost-governance-entities"
+
 	// string (the project a request is scoped to, once resolved and checked; every consumer reads the resolved value rather than the caller's header - DO NOT SET THIS MANUALLY)
 	//
 	// Deprecated: use ctx.Grant().Identity().Project().ID instead, checking Grant(), Identity() and
