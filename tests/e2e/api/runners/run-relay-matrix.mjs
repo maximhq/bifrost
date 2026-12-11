@@ -132,8 +132,8 @@ async function cleanup() {
 		if (!res.ok && res.status !== 404) errors.push(`delete ${what}: ${res.status} ${res.text.slice(0, 200)}`);
 	};
 	await mapLimit(created.keys, 8, (id) => del(`virtual key ${id}`, `/api/governance/virtual-keys/${encodeURIComponent(id)}`));
-	await mapLimit(created.teams, 8, (id) => del(`team ${id}`, `/api/governance/teams/${encodeURIComponent(id)}`));
-	await mapLimit(created.customers, 8, (id) => del(`customer ${id}`, `/api/governance/customers/${encodeURIComponent(id)}`));
+	await mapLimit(created.teams, 8, (id) => del(`team ${id}`, `/api/governance/entities/team/${encodeURIComponent(id)}`));
+	await mapLimit(created.customers, 8, (id) => del(`customer ${id}`, `/api/governance/entities/customer/${encodeURIComponent(id)}`));
 	await mapLimit(created.relays, 8, (name) => del(`relay ${name}`, `/api/relays/${encodeURIComponent(name)}`));
 	await mapLimit(created.providers, 4, (name) => del(`provider ${name}`, `/api/providers/${encodeURIComponent(name)}`));
 	return errors;
@@ -151,16 +151,20 @@ function entityOf(json, key) {
 }
 
 async function createCustomer(body) {
-	const res = await api.mustRequest("POST", "/api/governance/customers", { ...body, name: `${runTag}-${body.name}` });
-	const c = entityOf(res.json, "customer");
+	const res = await api.mustRequest("POST", "/api/governance/entities/customer", { ...body, name: `${runTag}-${body.name}` });
+	const c = entityOf(res.json, "entity");
 	created.customers.push(c.id);
 	return c;
 }
 
-async function createTeam(body) {
-	const res = await api.mustRequest("POST", "/api/governance/teams", { ...body, name: `${runTag}-${body.name}` });
-	const t = entityOf(res.json, "team");
+// A team's customer is its primary link, so customer_id becomes a link after the create.
+async function createTeam({ customer_id: customerID, ...body }) {
+	const res = await api.mustRequest("POST", "/api/governance/entities/team", { ...body, name: `${runTag}-${body.name}` });
+	const t = entityOf(res.json, "entity");
 	created.teams.push(t.id);
+	if (customerID) {
+		await api.mustRequest("PUT", `/api/governance/entities/team/${encodeURIComponent(t.id)}/links`, { parent_type: "customer", parent_id: customerID, is_primary: true });
+	}
 	return t;
 }
 
@@ -625,8 +629,8 @@ async function suiteGovernance(ctx) {
 	const team = await createTeam({ name: "team", customer_id: customer.id });
 	const keys = {
 		plain: await createKey(pairKeyBody(echo, { name: "plain" })),
-		team: await createKey(pairKeyBody(echo, { name: "team", team_id: team.id })),
-		customer: await createKey(pairKeyBody(echo, { name: "customer", customer_id: customer.id })),
+		team: await createKey(pairKeyBody(echo, { name: "team", owner: { type: "team", id: team.id } })),
+		customer: await createKey(pairKeyBody(echo, { name: "customer", owner: { type: "customer", id: customer.id } })),
 	};
 	const attributionFields = ["virtual_key_id", "virtual_key_name", "team_id", "team_name", "customer_id", "customer_name", "team_ids", "customer_ids", "budget_ids", "rate_limit_ids"];
 	for (const [label, vk] of Object.entries(keys)) {
@@ -692,8 +696,8 @@ async function suiteGovernance(ctx) {
 	const budgetTeam = await createTeam({ name: "budget-team", budgets: [{ max_limit: 0.0015, reset_duration: "1h" }] });
 	const budgetCases = [
 		{ id: "budget-key", vk: await createKey(pairKeyBody(echo, { name: "budget-key", budgets: [{ max_limit: 0.0025, reset_duration: "1h" }] })), want: [200, 200, 200, 402] },
-		{ id: "budget-team", vk: await createKey(pairKeyBody(echo, { name: "budget-team-key", team_id: budgetTeam.id })), want: [200, 200, 402] },
-		{ id: "budget-customer", vk: await createKey(pairKeyBody(echo, { name: "budget-cust-key", customer_id: budgetCustomer.id })), want: [200, 200, 402] },
+		{ id: "budget-team", vk: await createKey(pairKeyBody(echo, { name: "budget-team-key", owner: { type: "team", id: budgetTeam.id } })), want: [200, 200, 402] },
+		{ id: "budget-customer", vk: await createKey(pairKeyBody(echo, { name: "budget-cust-key", owner: { type: "customer", id: budgetCustomer.id } })), want: [200, 200, 402] },
 	];
 	for (const bc of budgetCases) {
 		const got = [];
@@ -719,8 +723,8 @@ async function suiteGovernance(ctx) {
 	const rl = (extra) => ({ rate_limit: { request_max_limit: 2, request_reset_duration: "1h" }, ...extra });
 	const limitCases = [
 		{ id: "limit-key", vk: await createKey(pairKeyBody(echo, rl({ name: "rl-key" }))), seq: ["relay", "relay", "relay"], want: [200, 200, 429] },
-		{ id: "limit-team", vk: await createKey(pairKeyBody(echo, { name: "rl-team-key", team_id: rlTeam.id })), seq: ["relay", "relay", "relay"], want: [200, 200, 429] },
-		{ id: "limit-customer", vk: await createKey(pairKeyBody(echo, { name: "rl-cust-key", customer_id: rlCustomer.id })), seq: ["relay", "relay", "relay"], want: [200, 200, 429] },
+		{ id: "limit-team", vk: await createKey(pairKeyBody(echo, { name: "rl-team-key", owner: { type: "team", id: rlTeam.id } })), seq: ["relay", "relay", "relay"], want: [200, 200, 429] },
+		{ id: "limit-customer", vk: await createKey(pairKeyBody(echo, { name: "rl-cust-key", owner: { type: "customer", id: rlCustomer.id } })), seq: ["relay", "relay", "relay"], want: [200, 200, 429] },
 		{ id: "limit-shared-llm-relay", vk: await createKey(pairKeyBody(echo, rl({ name: "rl-shared" }))), seq: ["llm", "relay", "llm", "relay"], want: [200, 200, 429, 429] },
 	];
 	for (const lc of limitCases) {
@@ -1006,8 +1010,8 @@ async function suiteLogsAPI(ctx) {
 	const echo = await ensureEchoPair(ctx, "api");
 	const customer = await createCustomer({ name: "api-cust" });
 	const team = await createTeam({ name: "api-team" });
-	const v1 = await createKey(pairKeyBody(echo, { name: "api-v1", team_id: team.id }));
-	const v2 = await createKey(pairKeyBody(echo, { name: "api-v2", customer_id: customer.id }));
+	const v1 = await createKey(pairKeyBody(echo, { name: "api-v1", owner: { type: "team", id: team.id } }));
+	const v2 = await createKey(pairKeyBody(echo, { name: "api-v2", owner: { type: "customer", id: customer.id } }));
 	const failID = scenario(`${runTag}api-fail`, (view, res) => sendJSON(res, 500, { error: "boom" }));
 	const failRelay = `${runTag}-api-fail`;
 	await createRelay({ name: failRelay, base_url: `${ctx.upstreamURL}/${failID}`, auth: { type: "none" }, routes: [{ method: "POST", path: "/**" }] });

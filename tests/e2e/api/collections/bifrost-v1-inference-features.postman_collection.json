@@ -163,8 +163,8 @@
                   "pm.test('Create Customer returns 2xx', function() { pm.expect(code).to.be.within(200, 299); });",
                   "if (code >= 200 && code <= 299) {",
                   "  var json = pm.response.json();",
-                  "  pm.test('Response contains customer object', function() { pm.expect(json.customer || json).to.be.an('object'); });",
-                  "  var c = json.customer || json;",
+                  "  pm.test('Response contains customer object', function() { pm.expect(json.entity || json).to.be.an('object'); });",
+                  "  var c = json.entity || json;",
                   "  pm.test('Customer has non-empty id', function() { pm.expect(c.id).to.be.a('string').and.not.be.empty; });",
                   "  if (c.id) pm.collectionVariables.set('customer_id', c.id);",
                   "}"
@@ -185,14 +185,15 @@
               "raw": "{}"
             },
             "url": {
-              "raw": "{{base_url}}/api/governance/customers",
+              "raw": "{{base_url}}/api/governance/entities/customer",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "customers"
+                "entities",
+                "customer"
               ]
             }
           }
@@ -205,9 +206,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cid = pm.collectionVariables.get('customer_id');",
                   "var body = { name: 'Mgmt Flow Team ' + Date.now() };",
-                  "if (cid) body.customer_id = cid;",
                   "pm.request.body.raw = JSON.stringify(body);"
                 ]
               }
@@ -221,8 +220,8 @@
                   "pm.test('Create Team returns 2xx', function() { pm.expect(code).to.be.within(200, 299); });",
                   "if (code >= 200 && code <= 299) {",
                   "  var json = pm.response.json();",
-                  "  pm.test('Response contains team object', function() { pm.expect(json.team || json).to.be.an('object'); });",
-                  "  var t = json.team || json;",
+                  "  pm.test('Response contains team object', function() { pm.expect(json.entity || json).to.be.an('object'); });",
+                  "  var t = json.entity || json;",
                   "  pm.test('Team has non-empty id', function() { pm.expect(t.id).to.be.a('string').and.not.be.empty; });",
                   "  if (t.id) pm.collectionVariables.set('team_id', t.id);",
                   "}"
@@ -243,14 +242,56 @@
               "raw": "{}"
             },
             "url": {
-              "raw": "{{base_url}}/api/governance/teams",
+              "raw": "{{base_url}}/api/governance/entities/team",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "teams"
+                "entities",
+                "team"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Flow B - Link Team into Customer",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Link team into customer returns 2xx', function() { pm.expect(pm.response.code).to.be.within(200, 299); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"parent_type\": \"customer\", \"parent_id\": \"{{customer_id}}\", \"is_primary\": true}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/governance/entities/team/{{team_id}}/links",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "entities",
+                "team",
+                "{{team_id}}",
+                "links"
               ]
             }
           }
@@ -265,7 +306,7 @@
                 "exec": [
                   "var tid = pm.collectionVariables.get('team_id');",
                   "var body = { name: 'Mgmt Flow VK ' + Date.now() };",
-                  "if (tid) body.team_id = tid;",
+                  "if (tid) body.owner = { type: 'team', id: tid };",
                   "pm.request.body.raw = JSON.stringify(body);"
                 ]
               }
@@ -283,6 +324,8 @@
                   "  pm.test('Response contains VK object', function() { pm.expect(vk).to.be.an('object'); });",
                   "  pm.test('VK has non-empty id', function() { pm.expect(vk.id).to.be.a('string').and.not.be.empty; });",
                   "  pm.test('VK value has sk-bf- prefix', function() { pm.expect(vk.value).to.match(/^sk-bf-/); });",
+                  "  var ownerTeam = pm.collectionVariables.get('team_id');",
+                  "  if (ownerTeam) pm.test('VK is owned by the team', function() { pm.expect(vk).to.include({ owner_type: 'team', owner_id: ownerTeam }); });",
                   "  if (vk.id) pm.collectionVariables.set('vk_id', vk.id);",
                   "  if (vk.value) pm.collectionVariables.set('vk_value', vk.value);",
                   "}"
@@ -362,14 +405,15 @@
             "method": "DELETE",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/governance/teams/{{team_id}}",
+              "raw": "{{base_url}}/api/governance/entities/team/{{team_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "teams",
+                "entities",
+                "team",
                 "{{team_id}}"
               ]
             }
@@ -392,14 +436,15 @@
             "method": "DELETE",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/governance/customers/{{customer_id}}",
+              "raw": "{{base_url}}/api/governance/entities/customer/{{customer_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "customers",
+                "entities",
+                "customer",
                 "{{customer_id}}"
               ]
             }

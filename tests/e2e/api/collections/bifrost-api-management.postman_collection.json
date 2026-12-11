@@ -488,8 +488,8 @@
           "  \"List Customers\": {",
           "    \"type\": \"object\",",
           "    \"keys\": [",
-          "      \"customers\",",
-          "      \"count\"",
+          "      \"entities\",",
+          "      \"total_count\"",
           "    ],",
           "    \"required\": [],",
           "    \"nullable\": {}",
@@ -497,7 +497,7 @@
           "  \"Get Customer (Before Create)\": {",
           "    \"type\": \"object\",",
           "    \"keys\": [",
-          "      \"customer\"",
+          "      \"entity\"",
           "    ],",
           "    \"required\": [],",
           "    \"nullable\": {}",
@@ -506,7 +506,7 @@
           "    \"type\": \"object\",",
           "    \"keys\": [",
           "      \"message\",",
-          "      \"customer\"",
+          "      \"entity\"",
           "    ],",
           "    \"required\": [],",
           "    \"nullable\": {}",
@@ -514,7 +514,7 @@
           "  \"Get Customer (After Create)\": {",
           "    \"type\": \"object\",",
           "    \"keys\": [",
-          "      \"customer\"",
+          "      \"entity\"",
           "    ],",
           "    \"required\": [],",
           "    \"nullable\": {}",
@@ -523,7 +523,7 @@
           "    \"type\": \"object\",",
           "    \"keys\": [",
           "      \"message\",",
-          "      \"customer\"",
+          "      \"entity\"",
           "    ],",
           "    \"required\": [],",
           "    \"nullable\": {}",
@@ -539,8 +539,8 @@
           "  \"List Teams\": {",
           "    \"type\": \"object\",",
           "    \"keys\": [",
-          "      \"teams\",",
-          "      \"count\"",
+          "      \"entities\",",
+          "      \"total_count\"",
           "    ],",
           "    \"required\": [],",
           "    \"nullable\": {}",
@@ -548,7 +548,7 @@
           "  \"Get Team (Before Create)\": {",
           "    \"type\": \"object\",",
           "    \"keys\": [",
-          "      \"team\"",
+          "      \"entity\"",
           "    ],",
           "    \"required\": [],",
           "    \"nullable\": {}",
@@ -557,7 +557,7 @@
           "    \"type\": \"object\",",
           "    \"keys\": [",
           "      \"message\",",
-          "      \"team\"",
+          "      \"entity\"",
           "    ],",
           "    \"required\": [],",
           "    \"nullable\": {}",
@@ -565,7 +565,7 @@
           "  \"Get Team (After Create)\": {",
           "    \"type\": \"object\",",
           "    \"keys\": [",
-          "      \"team\"",
+          "      \"entity\"",
           "    ],",
           "    \"required\": [],",
           "    \"nullable\": {}",
@@ -574,7 +574,7 @@
           "    \"type\": \"object\",",
           "    \"keys\": [",
           "      \"message\",",
-          "      \"team\"",
+          "      \"entity\"",
           "    ],",
           "    \"required\": [],",
           "    \"nullable\": {}",
@@ -1559,15 +1559,15 @@
           "  'Get Dropped Requests': ['dropped_requests'],",
           "  'Recalculate Log Costs': ['id', 'status', 'total', 'processed', 'updated', 'skipped', 'updated_at'],",
           "  'Delete Logs': ['message'],",
-          "  'List Customers': ['customers', 'count', 'limit', 'offset', 'total_count'],",
-          "  'Create Customer': ['customer', 'message'],",
-          "  'Get Customer (After Create)': ['customer'],",
-          "  'Update Customer': ['customer', 'message'],",
+          "  'List Customers': ['entities', 'limit', 'offset', 'total_count'],",
+          "  'Create Customer': ['entity', 'message'],",
+          "  'Get Customer (After Create)': ['entity'],",
+          "  'Update Customer': ['entity', 'message'],",
           "  'Delete Customer': ['message'],",
-          "  'List Teams': ['teams', 'count', 'limit', 'offset', 'total_count'],",
-          "  'Create Team': ['team', 'message'],",
-          "  'Get Team (After Create)': ['team'],",
-          "  'Update Team': ['team', 'message'],",
+          "  'List Teams': ['entities', 'limit', 'offset', 'total_count'],",
+          "  'Create Team': ['entity', 'message'],",
+          "  'Get Team (After Create)': ['entity'],",
+          "  'Update Team': ['entity', 'message'],",
           "  'Delete Team': ['message'],",
           "  'List Virtual Keys': ['virtual_keys', 'count', 'limit', 'offset', 'total_count'],",
           "  'Create Virtual Key': ['virtual_key', 'message'],",
@@ -1718,15 +1718,15 @@
           "  pm.expect(body.provider_status).to.be.a('string').and.not.empty;",
           "}",
           "function assertCustomer(body, expectedName, expectedEmail) {",
-          "  pm.expect(body.customer).to.be.an('object');",
-          "  assertNonEmptyString(body.customer.id, 'customer.id');",
-          "  pm.expect(body.customer.name).to.equal(expectedName);",
+          "  pm.expect(body.entity).to.be.an('object');",
+          "  assertNonEmptyString(body.entity.id, 'entity.id');",
+          "  pm.expect(body.entity.name).to.equal(expectedName);",
           "  // Customer handler does not include email in every response shape; name/id are the stable returned values.",
           "}",
           "function assertTeam(body, expectedName) {",
-          "  pm.expect(body.team).to.be.an('object');",
-          "  assertNonEmptyString(body.team.id, 'team.id');",
-          "  pm.expect(body.team.name).to.equal(expectedName);",
+          "  pm.expect(body.entity).to.be.an('object');",
+          "  assertNonEmptyString(body.entity.id, 'entity.id');",
+          "  pm.expect(body.entity.name).to.equal(expectedName);",
           "}",
           "function assertRoutingRule(body, expectedName) {",
           "  pm.expect(body.rule).to.be.an('object');",
@@ -3150,14 +3150,15 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/governance/customers",
+              "raw": "{{base_url}}/api/governance/entities/customer",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "customers"
+                "entities",
+                "customer"
               ]
             }
           }
@@ -3168,14 +3169,15 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/governance/customers/{{customer_id}}",
+              "raw": "{{base_url}}/api/governance/entities/customer/{{customer_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "customers",
+                "entities",
+                "customer",
                 "{{customer_id}}"
               ]
             }
@@ -3191,8 +3193,8 @@
                   "var code = pm.response.code;",
                   "if (code === 200 || code === 201) {",
                   "  var jsonData = pm.response.json();",
-                  "  if (jsonData && jsonData.customer && jsonData.customer.id) {",
-                  "    pm.collectionVariables.set('customer_id', jsonData.customer.id);",
+                  "  if (jsonData && jsonData.entity && jsonData.entity.id) {",
+                  "    pm.collectionVariables.set('customer_id', jsonData.entity.id);",
                   "  }",
                   "}"
                 ],
@@ -3225,14 +3227,15 @@
               "raw": "{\"name\": \"Test Customer\", \"email\": \"test@example.com\"}"
             },
             "url": {
-              "raw": "{{base_url}}/api/governance/customers",
+              "raw": "{{base_url}}/api/governance/entities/customer",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "customers"
+                "entities",
+                "customer"
               ]
             }
           }
@@ -3243,14 +3246,15 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/governance/customers/{{customer_id}}",
+              "raw": "{{base_url}}/api/governance/entities/customer/{{customer_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "customers",
+                "entities",
+                "customer",
                 "{{customer_id}}"
               ]
             }
@@ -3271,14 +3275,15 @@
               "raw": "{\"name\": \"Updated Customer\"}"
             },
             "url": {
-              "raw": "{{base_url}}/api/governance/customers/{{customer_id}}",
+              "raw": "{{base_url}}/api/governance/entities/customer/{{customer_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "customers",
+                "entities",
+                "customer",
                 "{{customer_id}}"
               ]
             }
@@ -3290,14 +3295,15 @@
             "method": "DELETE",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/governance/customers/{{customer_id}}",
+              "raw": "{{base_url}}/api/governance/entities/customer/{{customer_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "customers",
+                "entities",
+                "customer",
                 "{{customer_id}}"
               ]
             }
@@ -3314,14 +3320,15 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/governance/teams",
+              "raw": "{{base_url}}/api/governance/entities/team",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "teams"
+                "entities",
+                "team"
               ]
             }
           }
@@ -3332,14 +3339,15 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/governance/teams/{{team_id}}",
+              "raw": "{{base_url}}/api/governance/entities/team/{{team_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "teams",
+                "entities",
+                "team",
                 "{{team_id}}"
               ]
             }
@@ -3355,8 +3363,8 @@
                   "var code = pm.response.code;",
                   "if (code === 200 || code === 201) {",
                   "  var jsonData = pm.response.json();",
-                  "  if (jsonData && jsonData.team && jsonData.team.id) {",
-                  "    pm.collectionVariables.set('team_id', jsonData.team.id);",
+                  "  if (jsonData && jsonData.entity && jsonData.entity.id) {",
+                  "    pm.collectionVariables.set('team_id', jsonData.entity.id);",
                   "  }",
                   "}"
                 ],
@@ -3389,14 +3397,15 @@
               "raw": "{\"name\": \"Test Team\"}"
             },
             "url": {
-              "raw": "{{base_url}}/api/governance/teams",
+              "raw": "{{base_url}}/api/governance/entities/team",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "teams"
+                "entities",
+                "team"
               ]
             }
           }
@@ -3407,14 +3416,15 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/governance/teams/{{team_id}}",
+              "raw": "{{base_url}}/api/governance/entities/team/{{team_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "teams",
+                "entities",
+                "team",
                 "{{team_id}}"
               ]
             }
@@ -3435,14 +3445,15 @@
               "raw": "{\"name\": \"Updated Team\"}"
             },
             "url": {
-              "raw": "{{base_url}}/api/governance/teams/{{team_id}}",
+              "raw": "{{base_url}}/api/governance/entities/team/{{team_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "teams",
+                "entities",
+                "team",
                 "{{team_id}}"
               ]
             }
@@ -3454,14 +3465,15 @@
             "method": "DELETE",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/governance/teams/{{team_id}}",
+              "raw": "{{base_url}}/api/governance/entities/team/{{team_id}}",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "governance",
-                "teams",
+                "entities",
+                "team",
                 "{{team_id}}"
               ]
             }

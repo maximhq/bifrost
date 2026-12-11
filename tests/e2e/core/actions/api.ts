@@ -219,64 +219,66 @@ export const coreConfigApi = {
 }
 
 /**
- * Teams API helpers
+ * Entity record helpers. Teams, customers and custom types are all records under
+ * /governance/entities/{type}; creates answer { entity }.
  */
-export const teamsApi = {
-  /**
-   * Get all teams
-   */
-  async getAll(request: APIRequestContext) {
-    const response = await request.get(`${API_BASE}/governance/teams`)
-    return handleResponse(response, 'Get all teams')
+export const entitiesApi = {
+  async list(request: APIRequestContext, entityType: string, params: Record<string, string> = {}) {
+    const query = new URLSearchParams(params).toString()
+    const response = await request.get(`${API_BASE}/governance/entities/${entityType}${query ? `?${query}` : ''}`)
+    return handleResponse<{ entities: { id: string; name: string }[]; total_count: number }>(response, `List ${entityType} records`)
   },
 
-  /**
-   * Create a team
-   */
-  async create(request: APIRequestContext, data: unknown) {
-    const response = await request.post(`${API_BASE}/governance/teams`, {
-      data,
-    })
-    return handleResponse(response, 'Create team')
+  async create(request: APIRequestContext, entityType: string, data: unknown) {
+    const response = await request.post(`${API_BASE}/governance/entities/${entityType}`, { data })
+    return handleResponse<{ entity: { id: string; name: string } }>(response, `Create ${entityType}`)
   },
 
-  /**
-   * Delete a team
-   */
-  async delete(request: APIRequestContext, id: string) {
-    const response = await request.delete(`${API_BASE}/governance/teams/${id}`)
+  async delete(request: APIRequestContext, entityType: string, id: string) {
+    const response = await request.delete(`${API_BASE}/governance/entities/${entityType}/${encodeURIComponent(id)}`)
     return response.ok()
+  },
+
+  /** Links a record into a parent record, for example a team into a customer. */
+  async link(request: APIRequestContext, entityType: string, id: string, parentType: string, parentId: string, isPrimary = true) {
+    const response = await request.put(`${API_BASE}/governance/entities/${entityType}/${encodeURIComponent(id)}/links`, {
+      data: { parent_type: parentType, parent_id: parentId, is_primary: isPrimary },
+    })
+    return handleResponse(response, `Link ${entityType} ${id} into ${parentType} ${parentId}`)
   },
 }
 
 /**
- * Customers API helpers
+ * Teams API helpers (team records)
+ */
+export const teamsApi = {
+  async getAll(request: APIRequestContext) {
+    return entitiesApi.list(request, 'team')
+  },
+
+  async create(request: APIRequestContext, data: unknown) {
+    return entitiesApi.create(request, 'team', data)
+  },
+
+  async delete(request: APIRequestContext, id: string) {
+    return entitiesApi.delete(request, 'team', id)
+  },
+}
+
+/**
+ * Customers API helpers (customer records)
  */
 export const customersApi = {
-  /**
-   * Get all customers
-   */
   async getAll(request: APIRequestContext) {
-    const response = await request.get(`${API_BASE}/governance/customers`)
-    return handleResponse(response, 'Get all customers')
+    return entitiesApi.list(request, 'customer')
   },
 
-  /**
-   * Create a customer
-   */
   async create(request: APIRequestContext, data: unknown) {
-    const response = await request.post(`${API_BASE}/governance/customers`, {
-      data,
-    })
-    return handleResponse(response, 'Create customer')
+    return entitiesApi.create(request, 'customer', data)
   },
 
-  /**
-   * Delete a customer
-   */
   async delete(request: APIRequestContext, id: string) {
-    const response = await request.delete(`${API_BASE}/governance/customers/${id}`)
-    return response.ok()
+    return entitiesApi.delete(request, 'customer', id)
   },
 }
 

@@ -14526,10 +14526,10 @@ const WMG02 = folder("WMG-02 Which management tools the model can be offered", `
 const WMG03 = folder("WMG-03 No offered read hands the model a virtual key's value", `Setup: ${BMC_TEXT}; ${WARP_TEXT}; a team wmg03-team and a customer wmg03-customer, each holding a virtual key. The model reads the teams and the customers.`, [
   bmcReady("WMG-03"),
   ...warpOn("WMG-03"),
-  request("WMG-03", "setup: create team wmg03-team", "POST", "/api/governance/teams", { body: { name: "wmg03-team" }, asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('wmg03_team_id', pm.response.json().team.id);"] }),
-  request("WMG-03", "setup: create customer wmg03-customer", "POST", "/api/governance/customers", { body: { name: "wmg03-customer" }, asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('wmg03_customer_id', pm.response.json().customer.id);"] }),
-  request("WMG-03", "setup: a virtual key on the team", "POST", "/api/governance/virtual-keys", { raw: JSON.stringify({ name: "wmg03-team-key", team_id: "{{wmg03_team_id}}" }), asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('wmg03_tk_id', pm.response.json().virtual_key.id);", "pm.collectionVariables.set('wmg03_tk', pm.response.json().virtual_key.value);"] }),
-  request("WMG-03", "setup: a virtual key on the customer", "POST", "/api/governance/virtual-keys", { raw: JSON.stringify({ name: "wmg03-customer-key", customer_id: "{{wmg03_customer_id}}" }), asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('wmg03_ck_id', pm.response.json().virtual_key.id);", "pm.collectionVariables.set('wmg03_ck', pm.response.json().virtual_key.value);"] }),
+  request("WMG-03", "setup: create team wmg03-team", "POST", "/api/governance/entities/team", { body: { name: "wmg03-team" }, asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('wmg03_team_id', pm.response.json().entity.id);"] }),
+  request("WMG-03", "setup: create customer wmg03-customer", "POST", "/api/governance/entities/customer", { body: { name: "wmg03-customer" }, asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('wmg03_customer_id', pm.response.json().entity.id);"] }),
+  request("WMG-03", "setup: a virtual key on the team", "POST", "/api/governance/virtual-keys", { raw: JSON.stringify({ name: "wmg03-team-key", owner: { type: "team", id: "{{wmg03_team_id}}" } }), asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('wmg03_tk_id', pm.response.json().virtual_key.id);", "pm.collectionVariables.set('wmg03_tk', pm.response.json().virtual_key.value);"] }),
+  request("WMG-03", "setup: a virtual key on the customer", "POST", "/api/governance/virtual-keys", { raw: JSON.stringify({ name: "wmg03-customer-key", owner: { type: "customer", id: "{{wmg03_customer_id}}" } }), asserts: [A.status(200)], extraTests: ["pm.collectionVariables.set('wmg03_ck_id', pm.response.json().virtual_key.id);", "pm.collectionVariables.set('wmg03_ck', pm.response.json().virtual_key.value);"] }),
   llmScript("WMG-03", "wmg03", { turns: [{ tool_calls: [modelCall("w1", "listTeams"), modelCall("w2", "listCustomers")] }, { text: "done" }], then: { text: "ok" } }),
   warpAsk("WMG-03", "ask about the teams and customers", "wmg03", "What teams and customers are there?", [turnOK()]),
   llmCaptured("WMG-03", "the reads reached the model without either key's value", "wmg03", [
@@ -14540,8 +14540,8 @@ const WMG03 = folder("WMG-03 No offered read hands the model a virtual key's val
   ]),
   request("WMG-03", "teardown: delete the team's key", "DELETE", "/api/governance/virtual-keys/{{wmg03_tk_id}}", { asserts: [A.status(200)] }),
   request("WMG-03", "teardown: delete the customer's key", "DELETE", "/api/governance/virtual-keys/{{wmg03_ck_id}}", { asserts: [A.status(200)] }),
-  request("WMG-03", "teardown: delete the team", "DELETE", "/api/governance/teams/{{wmg03_team_id}}", { asserts: [A.status(200)] }),
-  request("WMG-03", "teardown: delete the customer", "DELETE", "/api/governance/customers/{{wmg03_customer_id}}", { asserts: [A.status(200)] }),
+  request("WMG-03", "teardown: delete the team", "DELETE", "/api/governance/entities/team/{{wmg03_team_id}}", { asserts: [A.status(200)] }),
+  request("WMG-03", "teardown: delete the customer", "DELETE", "/api/governance/entities/customer/{{wmg03_customer_id}}", { asserts: [A.status(200)] }),
   warpRestore("WMG-03"),
 ]);
 
