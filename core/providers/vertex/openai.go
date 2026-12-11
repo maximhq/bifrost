@@ -110,9 +110,27 @@ func isOpenAIPublisherModel(ctx *schemas.BifrostContext, model string) bool {
 		!strings.Contains(strings.ToLower(schemas.ResolveCanonicalModel(ctx, model)), "gpt-oss")
 }
 
-// openAIPublisherURL is path under the openai publisher's OpenAI-compatible API, which
-// serves /responses, /responses/{id} and /responses/compact.
-func openAIPublisherURL(ctx *schemas.BifrostContext, key schemas.Key, path string) (string, *schemas.BifrostError) {
+// isMetaMuseModel reports whether model is a Meta Muse model, served by the meta publisher's Responses API.
+func isMetaMuseModel(ctx *schemas.BifrostContext, model string) bool {
+	name := strings.ToLower(schemas.ResolveCanonicalModel(ctx, model))
+	return strings.HasPrefix(name[strings.LastIndexByte(name, '/')+1:], "muse-")
+}
+
+// responsesPublisher names the publisher whose OpenAI-compatible API serves model's Responses
+// traffic, or "" when the model has none.
+func responsesPublisher(ctx *schemas.BifrostContext, model string) string {
+	switch {
+	case isOpenAIPublisherModel(ctx, model):
+		return "openai"
+	case isMetaMuseModel(ctx, model):
+		return "meta"
+	}
+	return ""
+}
+
+// openAIPublisherURL is path under publisher's OpenAI-compatible API, which serves /responses
+// (and, for openai, /responses/{id} and /responses/compact).
+func openAIPublisherURL(ctx *schemas.BifrostContext, key schemas.Key, publisher, path string) (string, *schemas.BifrostError) {
 	projectID := resolveVertexProjectID(ctx, key)
 	if projectID == "" {
 		return "", providerUtils.NewConfigurationError("project ID is not set")
@@ -122,11 +140,11 @@ func openAIPublisherURL(ctx *schemas.BifrostContext, key schemas.Key, path strin
 	if region == "" {
 		region = "global"
 	}
-	return getVertexProjectLocationURL(region, "v1", projectID) + "/publishers/openai/v1" + path, nil
+	return getVertexProjectLocationURL(region, "v1", projectID) + "/publishers/" + publisher + "/v1" + path, nil
 }
 
-func (provider *VertexProvider) openAIPublisherResponses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	url, err := openAIPublisherURL(ctx, key, "/responses")
+func (provider *VertexProvider) openAIPublisherResponses(ctx *schemas.BifrostContext, key schemas.Key, publisher string, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	url, err := openAIPublisherURL(ctx, key, publisher, "/responses")
 	if err != nil {
 		return nil, err
 	}
@@ -149,8 +167,8 @@ func (provider *VertexProvider) openAIPublisherResponses(ctx *schemas.BifrostCon
 	return response, bifrostErr
 }
 
-func (provider *VertexProvider) openAIPublisherResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	url, err := openAIPublisherURL(ctx, key, "/responses")
+func (provider *VertexProvider) openAIPublisherResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, publisher string, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	url, err := openAIPublisherURL(ctx, key, publisher, "/responses")
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +189,7 @@ func (provider *VertexProvider) openAIPublisherResponsesStream(ctx *schemas.Bifr
 // openAIPublisherCompaction compacts a conversation on the openai publisher's
 // /responses/compact endpoint.
 func (provider *VertexProvider) openAIPublisherCompaction(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostCompactionRequest) (*schemas.BifrostCompactionResponse, *schemas.BifrostError) {
-	url, err := openAIPublisherURL(ctx, key, "/responses/compact")
+	url, err := openAIPublisherURL(ctx, key, "openai", "/responses/compact")
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +218,7 @@ func openAIPublisherResponseURL(ctx *schemas.BifrostContext, key schemas.Key, re
 	if err != nil {
 		return "", err
 	}
-	return openAIPublisherURL(ctx, key, "/responses/"+escaped)
+	return openAIPublisherURL(ctx, key, "openai", "/responses/"+escaped)
 }
 
 // vertexOpenAIPublisherLocations are the locations Google serves the openai publisher in.
