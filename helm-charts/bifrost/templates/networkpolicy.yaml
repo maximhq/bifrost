@@ -40,12 +40,13 @@
 {{- $w := $vs.weaviate.external }}
 {{- $external = append $external (regexFind ":[0-9]+$" (toString $w.host) | trimPrefix ":" | default (ternary 443 80 (eq $w.scheme "https"))) }}
 {{- /* The Weaviate client adds :443 (grpcSecured) or :80 to a gRPC host without a colon and passes any other
-       host unchanged; grpc-go dials a bare or bracketed IPv6 address without a port on 443. */}}
+       host unchanged to grpc-go, which reads a target such as dns:///host:port and dials an endpoint without
+       a port (a bare or bracketed IPv6 address, or a target's host) on 443. */}}
 {{- with $w.grpcHost }}
-{{- $g := toString . }}
+{{- $g := regexReplaceAll "^[a-zA-Z][a-zA-Z0-9+.-]*://[^/]*/" (toString .) "" }}
 {{- if regexMatch "^([^:]+|\\[[^]]+\\]):[0-9]+$" $g }}
 {{- $external = append $external (regexFind "[0-9]+$" $g) }}
-{{- else if contains ":" $g }}
+{{- else if contains ":" (toString .) }}
 {{- $external = append $external 443 }}
 {{- else }}
 {{- $external = append $external (ternary 443 80 (dig "grpcSecured" false $w)) }}
