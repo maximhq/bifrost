@@ -7,11 +7,17 @@ import (
 	"testing"
 
 	"github.com/fasthttp/router"
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/featureflags"
+	"github.com/maximhq/bifrost/framework/mcp_headers"
+	"github.com/maximhq/bifrost/framework/mcpdiscovery"
+	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/valyala/fasthttp"
 )
 
@@ -76,13 +82,28 @@ func TestFileOnlyModeRefusesConfigurationRoutes(t *testing.T) {
 	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{}}
-	if err := config.AttachLiveStore(liveStoreForTest(t)); err != nil {
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})
+	live := config.LiveStore
+	// The feature flags, the OAuth provider, the per-user headers provider and the per-user
+	// discovery store are built by config loading in every mode, and the client by boot; the
+	// handlers that need them are not built without them.
+	flags, err := featureflags.New(live, featureflags.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.FeatureFlags = flags
+	if config.OAuthProvider, err = oauth2.NewOAuth2Provider(nil, live, noopTestLogger{}); err != nil {
+		t.Fatal(err)
+	}
+	if config.MCPHeadersProvider, err = mcp_headers.NewProvider(nil, live, noopTestLogger{}); err != nil {
+		t.Fatal(err)
+	}
+	if config.MCPPerUserDiscoveryStore, err = mcpdiscovery.NewPerUserStore(nil, live, noopTestLogger{}); err != nil {
 		t.Fatal(err)
 	}
 	plugins := []schemas.BasePlugin{namedPlugin{name: governance.PluginName}}
 	config.BasePlugins.Store(&plugins)
-	s := &BifrostHTTPServer{Ctx: ctx, Config: config, Router: router.New()}
+	s := &BifrostHTTPServer{Ctx: ctx, Config: config, Router: router.New(), Client: &bifrost.Bifrost{}}
 	if err := s.RegisterAPIRoutes(ctx, s); err != nil {
 		t.Fatalf("RegisterAPIRoutes with the config store disabled: %v", err)
 	}
@@ -130,6 +151,20 @@ func TestFileOnlyModeRefusesConfigurationRoutes(t *testing.T) {
 		if !refusedPaths[route] {
 			t.Errorf("%s is not registered behind the config store guard", route)
 		}
+	}
+}
+
+// TestCreateHandlerReportsWhetherTheHandlerCanBeUsed pins how the server builds a handler: a
+// constructor error is logged and reported as not usable, and a successful constructor's handler is
+// returned as usable.
+func TestCreateHandlerReportsWhetherTheHandlerCanBeUsed(t *testing.T) {
+	SetLogger(noopTestLogger{})
+	if _, ok := CreateHandler(handlers.NewCacheHandler(nil)); ok {
+		t.Fatal("a handler whose constructor failed must not be usable")
+	}
+	h, ok := CreateHandler(handlers.NewCacheHandler(func() handlers.CacheClearer { return nil }))
+	if !ok || h == nil {
+		t.Fatalf("CreateHandler(built handler) = %v, %v; want the handler and true", h, ok)
 	}
 }
 

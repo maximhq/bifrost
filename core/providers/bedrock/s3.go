@@ -2,82 +2,17 @@ package bedrock
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// uploadToS3 uploads content to an S3 bucket using the provided credentials.
-func uploadToS3(
-	ctx context.Context,
-	accessKey, secretKey string,
-	sessionToken *string,
-	region string,
-	bucket, key string,
-	content []byte,
-) *schemas.BifrostError {
-	// Create AWS config with credentials
-	var cfg aws.Config
-	var err error
-
-	if accessKey != "" && secretKey != "" {
-		// Use provided credentials
-		var creds aws.CredentialsProvider
-		if sessionToken != nil && *sessionToken != "" {
-			creds = credentials.NewStaticCredentialsProvider(accessKey, secretKey, *sessionToken)
-		} else {
-			creds = credentials.NewStaticCredentialsProvider(accessKey, secretKey, "")
-		}
-
-		cfg, err = config.LoadDefaultConfig(ctx,
-			config.WithRegion(region),
-			config.WithCredentialsProvider(creds),
-		)
-	} else {
-		// Use default credentials chain (IAM role, env vars, etc.)
-		cfg, err = config.LoadDefaultConfig(ctx, config.WithRegion(region))
-	}
-
-	if err != nil {
-		return providerUtils.NewBifrostOperationError("failed to load aws config for s3", err)
-	}
-
-	// Create S3 client
-	client := s3.NewFromConfig(cfg)
-
-	// Upload the content
-	_, err = client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(bucket),
-		Key:         aws.String(key),
-		Body:        bytes.NewReader(content),
-		ContentType: aws.String("application/jsonl"),
-	})
-
-	if err != nil {
-		return providerUtils.NewBifrostOperationError(fmt.Sprintf("failed to upload to s3: %s/%s", bucket, key), err)
-	}
-
-	return nil
-}
-
 // generateBatchInputS3Key generates a unique S3 key for batch input files.
 func generateBatchInputS3Key(jobName string) string {
 	timestamp := time.Now().UnixNano()
-	return fmt.Sprintf("bifrost-batch-input/%s-%d.jsonl", jobName, timestamp)
-}
-
-// deriveInputS3URIFromOutput derives an input S3 URI from the output S3 URI.
-// It uses the same bucket but with a different path for input files.
-func deriveInputS3URIFromOutput(outputS3URI, inputKey string) string {
-	bucket, _ := parseS3URI(outputS3URI)
-	return fmt.Sprintf("s3://%s/%s", bucket, inputKey)
+	return fmt.Sprintf("%s%s-%d.jsonl", batchInputFolder, jobName, timestamp)
 }
 
 // ConvertBedrockRequestsToJSONL converts batch request items to JSONL format for Bedrock.

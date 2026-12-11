@@ -29,9 +29,15 @@ type WebRTCLiveHandler struct {
 	gateway *liveGateway
 }
 
-// NewWebRTCLiveHandler creates a new GPT Live WebRTC handler.
-func NewWebRTCLiveHandler(client *bifrost.Bifrost, config *lib.Config) *WebRTCLiveHandler {
-	return &WebRTCLiveHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}}
+// NewWebRTCLiveHandler creates a new GPT Live WebRTC handler. client and config are required.
+func NewWebRTCLiveHandler(client *bifrost.Bifrost, config *lib.Config) (*WebRTCLiveHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("webrtc live", "client")
+	}
+	if config == nil {
+		return nil, MissingDependency("webrtc live", "config")
+	}
+	return &WebRTCLiveHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}}, nil
 }
 
 // RegisterRoutes registers session create at the base path and the OpenAI integration paths. The

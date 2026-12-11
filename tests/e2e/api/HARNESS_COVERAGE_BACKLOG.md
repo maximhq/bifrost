@@ -379,7 +379,7 @@ Sources:
 - [x] **Responses on Azure** (`POST /openai/deployments/{deployment}/responses?api-version=2025-04-01-preview`) — built: folder 148.5
 - [x] **Web search on Azure Responses** (`web_search_preview`) — gated: folder 150.4 [PREVIEW] (needs an Azure web-search deployment)
 - [x] **Code interpreter on Azure Responses** — audited: covered (weak: status/shape assertions only)
-- [x] **`openai_config.disable_store` on Azure Responses** (`store: false` forced on unary and streamed requests, including chat completions Bifrost converts to Responses, except for models Bifrost serves through chat completions; requests sent directly to Azure's chat completions endpoint are unchanged) — built: folder 394 against the local provider-error fixture (red before the fix, green after)
+- [x] **`openai_config.disable_store` on Azure Responses** (`store: false` forced on unary and streamed requests, including chat completions Bifrost converts to Responses, except for models Bifrost serves through chat completions; requests sent directly to Azure's chat completions endpoint are unchanged) — built: folder 495 against the local provider-error fixture (red before the fix, green after)
 
 ### Other Azure endpoints
 
@@ -448,6 +448,25 @@ should be re-tested through passthrough since the translation layer is bypassed.
 - [x] **Streaming through any passthrough route** — audited: covered (weak: status/shape assertions only)
 - [x] **Vision through any passthrough route** — audited: covered
 - [x] **All passthrough routes with disallowed auth headers** (verify they're stripped, not forwarded) — built: folder 148.7-148.10 (openai, anthropic, azure, genai)
+
+---
+
+## Stream lifecycle
+
+- [x] **Consumer processing must not trigger provider idle timeout (#10165)** — folder **428 [PREVIEW]** has a loopback fixture that exercises the real OpenAI provider read loop and gateway SSE writer. The test runs these collection assertions using Node and a controlled HTTP upstream.
+
+  - **428.1** pauses the synchronous provider post-hook after reading the first chat chunk. The upstream sends the remaining chunks while the hook is held for three idle windows. The hook records the measured pause and the second write's completion in the first SSE data event. The assertion requires both chunks and a complete `[DONE]` frame.
+  - **428.2** sends an SSE error on a streamed Responses retrieval and keeps the upstream body open. The fixture checks that the upstream stays connected during the error post-hook, that the response ends with the structured error, and that the upstream disconnects after the hook returns.
+
+  Run from the repository root with Go 1.27.4, Node, and a local Go workspace:
+
+  ```sh
+  BIFROST_TEST_STREAM_IDLE_HARNESS=1 go test ./transports/bifrost-http/handlers -run '^TestStreamIdleHarnessFixture$' -count=1 -v
+  ```
+
+  The Go test starts both listeners on ephemeral loopback ports and passes the gateway URL to the Node runner in `BIFROST_STREAM_IDLE_FIXTURE_URL`. The runner sends the requests and evaluates the collection assertions directly.
+
+  The general provider harness skips these preview cases by default. For a Newman run against a separately started equivalent fixture, point `baseUrl` at its gateway. Once both listeners are ready, the fixture launcher passes `--env-var include_preview=1 --env-var streamIdlePauseFixtureReady=v1` to Newman.
 
 ---
 

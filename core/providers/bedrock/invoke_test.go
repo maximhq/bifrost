@@ -3403,6 +3403,36 @@ func TestInvokeResponseCarriesGuardrailTraceAndAction(t *testing.T) {
 	})
 }
 
+// TestInvokeConverseGuardrailBlockReportsEndTurn: AWS InvokeModel reports a guardrail block,
+// on input or output, as stop_reason end_turn with the blocked messaging as content, flagged
+// only by amazon-bedrock-guardrailAction. A Converse guardrail_intervened must render the same;
+// content_filtered is the model refusing.
+func TestInvokeConverseGuardrailBlockReportsEndTurn(t *testing.T) {
+	blocked := "Sorry, the model cannot answer this question."
+	for _, tt := range []struct{ converseStop, wantStop, wantAction string }{
+		{"guardrail_intervened", "end_turn", "INTERVENED"},
+		{"content_filtered", "refusal", ""},
+	} {
+		t.Run(tt.converseStop, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			converse := &BedrockConverseResponse{
+				Output:     &BedrockConverseOutput{Message: &BedrockMessage{Role: BedrockMessageRoleAssistant, Content: []BedrockContentBlock{{Text: &blocked}}}},
+				StopReason: tt.converseStop,
+				Usage:      &BedrockTokenUsage{InputTokens: 1, OutputTokens: 1},
+			}
+			resp, err := converse.ToBifrostResponsesResponse(ctx)
+			require.NoError(t, err)
+			out, err := ToBedrockInvokeMessagesResponse(ctx, resp)
+			require.NoError(t, err)
+			body, err := providerUtils.MarshalSorted(out)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantStop, gjson.GetBytes(body, "stop_reason").String(), "%s", body)
+			assert.Equal(t, blocked, gjson.GetBytes(body, "content.0.text").String(), "%s", body)
+			assert.Equal(t, tt.wantAction, gjson.GetBytes(body, "amazon-bedrock-guardrailAction").String(), "%s", body)
+		})
+	}
+}
+
 // TestGuardTagSuffixValidation_IsCallerInput: the validator's error is the caller-input
 // class, so every path reports a 400 rather than an internal marshal failure.
 func TestGuardTagSuffixValidation_IsCallerInput(t *testing.T) {
@@ -3742,6 +3772,7 @@ func TestToAnthropicInvokeStreamBytes_MessageDeltaStopReason(t *testing.T) {
 		{name: "end_turn", events: textTurn("end_turn"), expected: "end_turn"},
 		{name: "max_tokens", events: textTurn("max_tokens"), expected: "max_tokens"},
 		{name: "guardrail_intervened", events: textTurn("guardrail_intervened"), expected: "end_turn"},
+		{name: "content_filtered", events: textTurn("content_filtered"), expected: "refusal"},
 		{name: "model_context_window_exceeded", events: textTurn("model_context_window_exceeded"), expected: "model_context_window_exceeded"},
 	}
 
@@ -4033,6 +4064,177 @@ func BenchmarkToBedrockInvokeAnthropicResponse_StopReason(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = toBedrockInvokeAnthropicResponse(resp, "claude-sonnet-4-6")
 	}
+}
+
+// invokeSafeguardsBody is the request shape Claude Code sends in Bedrock mode
+// (CLAUDE_CODE_USE_BEDROCK=1) to /bedrock/model/{id}/invoke[-with-response-stream].
+const invokeSafeguardsBody = `{"anthropic_version":"bedrock-2023-05-31","max_tokens":256,` +
+	`"anthropic_beta":["dangerous-tool-use-2026-09-03"],` +
+	`"safeguards":[{"type":"dangerous_tool_use","classifier_context":{}}],` +
+	`"messages":[{"role":"user","content":"Say hi."}]}`
+
+const invokeSafeguardResults = `[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"toolu_bdrk_01":{"type":"evaluated","outcome":"not_flagged"}}}}]`
+
+// A top-level safeguards array on the invoke body survives the ingress and reaches
+// the InvokeModel body for a model that supports it.
+func TestInvokeIngress_SafeguardsReachInvokeModelBody(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	var invokeReq BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(invokeSafeguardsBody), &invokeReq))
+	invokeReq.ModelID = "global.anthropic.claude-sonnet-5-5"
+
+	bifrostReq, err := invokeReq.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	bifrostReq.Provider = schemas.Bedrock
+
+	require.NotNil(t, bifrostReq.Params)
+	require.Contains(t, bifrostReq.Params.ExtraParams, "safeguards", "safeguards must survive the invoke ingress")
+	require.True(t, responsesUsesAnthropicInvokePath(ctx, bifrostReq), "a supported safeguards request must use InvokeModel")
+
+	provider := &BedrockProvider{}
+	body, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, bifrostReq, provider.invokeBuildConfig(bifrostReq.Model, false, true, nil))
+	require.Nil(t, bifrostErr)
+	assert.JSONEq(t, `[{"type":"dangerous_tool_use","classifier_context":{}}]`, gjson.GetBytes(body, "safeguards").Raw, "body=%s", body)
+}
+
+// Non-streaming /invoke: Bedrock reports top-level safeguard_results, which the
+// provider stores on BifrostResponsesResponse.SafeguardResults.
+func TestToBedrockInvokeAnthropicResponse_CarriesSafeguardResults(t *testing.T) {
+	model := "global.anthropic.claude-sonnet-5-5"
+	resp := &schemas.BifrostResponsesResponse{
+		Model:            model,
+		SafeguardResults: json.RawMessage(invokeSafeguardResults),
+	}
+
+	out, err := ToBedrockInvokeMessagesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), resp)
+	require.NoError(t, err)
+	body, err := sonic.Marshal(out)
+	require.NoError(t, err)
+	got := gjson.GetBytes(body, "safeguard_results")
+	require.True(t, got.Exists(), "safeguard_results missing from /invoke response: %s", body)
+	assert.JSONEq(t, invokeSafeguardResults, got.Raw)
+}
+
+// Streaming: verdicts nested in message_start.message must be re-emitted there.
+func TestToAnthropicInvokeStreamBytes_MessageStartCarriesSafeguardResults(t *testing.T) {
+	resp := &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeCreated,
+		Response: &schemas.BifrostResponsesResponse{
+			ID:               schemas.Ptr("msg_bdrk_sg_start"),
+			SafeguardResults: json.RawMessage(invokeSafeguardResults),
+		},
+	}
+
+	frames, err := toAnthropicInvokeStreamBytes(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), resp)
+	require.NoError(t, err)
+	require.Len(t, frames, 1)
+	got := gjson.GetBytes(frames[0], "message.safeguard_results")
+	require.True(t, got.Exists(), "message_start.message.safeguard_results missing: %s", frames[0])
+	assert.JSONEq(t, invokeSafeguardResults, got.Raw)
+}
+
+// Streaming: Bedrock puts the final verdicts on message_delta.delta, the same
+// slot the /anthropic egress restores them to.
+func TestToAnthropicInvokeStreamBytes_MessageDeltaCarriesSafeguardResults(t *testing.T) {
+	resp := &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeCompleted,
+		Response: &schemas.BifrostResponsesResponse{
+			SafeguardResults: json.RawMessage(invokeSafeguardResults),
+		},
+	}
+
+	frames, err := toAnthropicInvokeStreamBytes(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), resp)
+	require.NoError(t, err)
+	require.Len(t, frames, 2, "expected message_delta + message_stop")
+	got := gjson.GetBytes(frames[0], "delta.safeguard_results")
+	require.True(t, got.Exists(), "message_delta.delta.safeguard_results missing: %s", frames[0])
+	assert.JSONEq(t, invokeSafeguardResults, got.Raw)
+}
+
+// Streaming: an intermediate safeguards_update event is forwarded as itself
+// rather than swallowed by the default branch.
+func TestToAnthropicInvokeStreamBytes_SafeguardsUpdateForwarded(t *testing.T) {
+	resp := &schemas.BifrostResponsesStreamResponse{
+		Type:             schemas.ResponsesStreamResponseTypeSafeguardsUpdate,
+		SafeguardResults: json.RawMessage(invokeSafeguardResults),
+	}
+
+	frames, err := toAnthropicInvokeStreamBytes(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), resp)
+	require.NoError(t, err)
+	require.Len(t, frames, 1, "safeguards_update must be emitted, not dropped")
+	assert.Equal(t, "safeguards_update", gjson.GetBytes(frames[0], "type").String(), "frame=%s", frames[0])
+	assert.JSONEq(t, invokeSafeguardResults, gjson.GetBytes(frames[0], "safeguard_results").Raw)
+}
+
+// A model outside the auto-mode set stays on Converse, which has no safeguards
+// slot. The field must not reach the Converse body through passthrough extra
+// params (Bedrock would 400), and the caller's map must keep it so a fallback to
+// a supporting provider still sends it.
+func TestInvokeIngress_UnsupportedModelDropsSafeguardsOnConverse(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	var invokeReq BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(invokeSafeguardsBody), &invokeReq))
+	invokeReq.ModelID = "global.anthropic.claude-haiku-4-5-20251001-v1:0"
+
+	bifrostReq, err := invokeReq.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	bifrostReq.Provider = schemas.Bedrock
+	require.Contains(t, bifrostReq.Params.ExtraParams, "safeguards")
+	require.False(t, responsesUsesAnthropicInvokePath(ctx, bifrostReq), "haiku is outside the auto-mode set and stays on Converse")
+
+	converseReq, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+	require.NoError(t, err)
+	assert.NotContains(t, converseReq.ExtraParams, "safeguards", "safeguards must not leak into the Converse body")
+	assert.Contains(t, bifrostReq.Params.ExtraParams, "safeguards", "the caller's params must keep safeguards for fallbacks")
+}
+
+// The chat Converse builder drops safeguards the same way: a chat request for a model
+// gated off InvokeModel must not send the field to Converse through passthrough extra
+// params, and the caller's map keeps it for a fallback.
+func TestChatConverse_UnsupportedModelDropsSafeguards(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	text := "Say hi."
+	req := &schemas.BifrostChatRequest{
+		Provider: schemas.Bedrock,
+		Model:    "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: &text},
+		}},
+		Params: &schemas.ChatParameters{ExtraParams: map[string]interface{}{
+			"safeguards":    json.RawMessage(`[{"type":"dangerous_tool_use","classifier_context":{}}]`),
+			"cache_control": map[string]interface{}{"type": "ephemeral"},
+		}},
+	}
+	require.False(t, chatUsesAnthropicInvokePath(ctx, req), "haiku is outside the auto-mode set and stays on Converse")
+
+	converseReq, err := ToBedrockChatCompletionRequest(ctx, req)
+	require.NoError(t, err)
+	assert.NotContains(t, converseReq.ExtraParams, "safeguards", "safeguards must not leak into the chat Converse body")
+	assert.NotContains(t, converseReq.ExtraParams, "cache_control")
+	assert.Contains(t, req.Params.ExtraParams, "safeguards", "the caller's params must keep safeguards for fallbacks")
+	assert.Contains(t, req.Params.ExtraParams, "cache_control", "the caller's params must keep cache_control for fallbacks")
+}
+
+// A JSON null safeguards is absent: it neither rides the ingress nor moves a request
+// onto InvokeModel.
+func TestInvokeIngress_NullSafeguardsIsAbsent(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	var invokeReq BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(`{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"safeguards":null,"messages":[{"role":"user","content":"hi"}]}`), &invokeReq))
+	invokeReq.ModelID = "global.anthropic.claude-sonnet-5-5"
+
+	bifrostReq, err := invokeReq.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	bifrostReq.Provider = schemas.Bedrock
+	if bifrostReq.Params != nil {
+		assert.NotContains(t, bifrostReq.Params.ExtraParams, "safeguards")
+	}
+	assert.False(t, responsesUsesAnthropicInvokePath(ctx, bifrostReq), "a null safeguards must not route to InvokeModel")
+	assert.False(t, extraParamsHasSafeguards(map[string]interface{}{"safeguards": json.RawMessage("null")}))
+	assert.False(t, extraParamsHasSafeguards(map[string]interface{}{"safeguards": []byte(" null ")}))
 }
 
 func invokeDocumentConverseBody(t *testing.T, body string) []byte {
@@ -4380,5 +4582,241 @@ func BenchmarkInvokeIngressDocuments(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// Claude Code in Bedrock mode sends its auto-mode classifier request to
+// /bedrock/model/{id}/invoke[-with-response-stream] as a top-level "safeguards"
+// field. Anthropic only runs the free server-side check when the field, the
+// dangerous-tool-use beta, safeguard_results and the tool_use ids all pass
+// unchanged; otherwise Claude Code falls back to paid local classifier calls.
+const (
+	claudeCodeSafeguards           = `[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]`
+	claudeCodeSafeguardsInvokeBody = `{"anthropic_version":"bedrock-2023-05-31","anthropic_beta":["dangerous-tool-use-2026-09-03"],"max_tokens":1024,` +
+		`"tools":[{"name":"Bash","description":"Run a shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],` +
+		`"messages":[{"role":"user","content":"Use the Bash tool to run: ls -la"}],` +
+		`"safeguards":` + claudeCodeSafeguards + `}`
+	testSafeguardResults = `[{"type":"dangerous_tool_use","tool_use_id":"toolu_bdrk_01","decision":"allow"}]`
+	testRefusalDetails   = `{"type":"refusal","category":"cyber","explanation":"Requested a destructive command."}`
+)
+
+// invokeIngressRequest converts a /bedrock/model/{id}/invoke body the way the
+// integration route does.
+func invokeIngressRequest(t *testing.T, modelID, body string) (*schemas.BifrostContext, *schemas.BifrostResponsesRequest) {
+	t.Helper()
+	var inv BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(body), &inv))
+	inv.ModelID = "bedrock/" + modelID
+	ctx := testBedrockCtx()
+	req, err := inv.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	ctx.SetValue(BedrockContextKeyAnthropicInvokeIngress, true)
+	return ctx, req
+}
+
+type invokeCall struct {
+	path string
+	body []byte
+}
+
+// newCapturingInvokeServer answers every InvokeModel call with respond and hands
+// back the request Bedrock would have received.
+func newCapturingInvokeServer(t *testing.T, respond func(w http.ResponseWriter)) (*BedrockProvider, <-chan invokeCall) {
+	t.Helper()
+	calls := make(chan invokeCall, 1)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		calls <- invokeCall{path: r.URL.Path, body: body}
+		respond(w)
+	}))
+	t.Cleanup(ts.Close)
+	provider := newTestProviderWithServer(t, ts)
+	addr := strings.TrimPrefix(ts.URL, "https://")
+	newClient := func() *fasthttp.Client {
+		return &fasthttp.Client{
+			Dial:                   func(string) (net.Conn, error) { return net.Dial("tcp", addr) },
+			TLSConfig:              &tls.Config{InsecureSkipVerify: true},
+			DisablePathNormalizing: true,
+			ReadTimeout:            5 * time.Second,
+			WriteTimeout:           5 * time.Second,
+		}
+	}
+	provider.mantleClient = newClient()
+	provider.mantleStreamingClient = newClient()
+	return provider, calls
+}
+
+// assertSafeguardsSentUnchanged checks the InvokeModel body carries the caller's
+// safeguards byte for byte, with the beta that makes Bedrock accept it.
+func assertSafeguardsSentUnchanged(t *testing.T, call invokeCall, pathSuffix string) {
+	t.Helper()
+	assert.True(t, strings.HasSuffix(call.path, pathSuffix), "expected InvokeModel %s, got %s", pathSuffix, call.path)
+	assert.Equal(t, claudeCodeSafeguards, gjson.GetBytes(call.body, "safeguards").Raw, "body=%s", call.body)
+	var betas []string
+	for _, beta := range gjson.GetBytes(call.body, "anthropic_beta").Array() {
+		betas = append(betas, beta.String())
+	}
+	assert.Contains(t, betas, "dangerous-tool-use-2026-09-03", "body=%s", call.body)
+}
+
+func TestInvokeIngressSafeguards_RoutesToInvokeModel(t *testing.T) {
+	t.Run("auto-mode model leaves Converse", func(t *testing.T) {
+		ctx, req := invokeIngressRequest(t, "global.anthropic.claude-sonnet-5-5", claudeCodeSafeguardsInvokeBody)
+		assert.Equal(t, json.RawMessage(claudeCodeSafeguards), req.Params.ExtraParams["safeguards"])
+		assert.True(t, responsesUsesAnthropicInvokePath(ctx, req), "safeguards is InvokeModel-only on Bedrock")
+	})
+	t.Run("model outside the auto-mode set stays on Converse without the field", func(t *testing.T) {
+		ctx, req := invokeIngressRequest(t, "global.anthropic.claude-haiku-4-5-20251001-v1:0", claudeCodeSafeguardsInvokeBody)
+		require.False(t, responsesUsesAnthropicInvokePath(ctx, req))
+		converseReq, err := ToBedrockResponsesRequest(ctx, req)
+		require.NoError(t, err)
+		body, err := providerUtils.MarshalProviderRequest(converseReq)
+		require.NoError(t, err)
+		assert.False(t, gjson.GetBytes(body, "safeguards").Exists(), "Converse refuses the field: %s", body)
+	})
+}
+
+func TestInvokeIngressSafeguards_UnaryRoundTrip(t *testing.T) {
+	tests := []struct {
+		name     string
+		upstream string
+		check    func(t *testing.T, client gjson.Result)
+	}{
+		{
+			name: "tool call keeps safeguard_results and the tool_use id",
+			upstream: `{"id":"msg_bdrk_01","type":"message","role":"assistant","model":"claude-sonnet-5-5",` +
+				`"content":[{"type":"tool_use","id":"toolu_bdrk_01","name":"Bash","input":{"command":"ls -la"}}],` +
+				`"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":12,"output_tokens":8},"safeguard_results":` + testSafeguardResults + `}`,
+			check: func(t *testing.T, client gjson.Result) {
+				assert.Equal(t, testSafeguardResults, client.Get("safeguard_results").Raw, "client=%s", client.Raw)
+				assert.Equal(t, "toolu_bdrk_01", client.Get("content.0.id").String(), "client=%s", client.Raw)
+				assert.Equal(t, "tool_use", client.Get("stop_reason").String(), "client=%s", client.Raw)
+				assert.False(t, client.Get("stop_details").Exists(), "client=%s", client.Raw)
+			},
+		},
+		{
+			name: "refusal keeps stop_reason and stop_details",
+			upstream: `{"id":"msg_bdrk_02","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],` +
+				`"stop_reason":"refusal","stop_sequence":null,"stop_details":` + testRefusalDetails + `,"usage":{"input_tokens":12,"output_tokens":0}}`,
+			check: func(t *testing.T, client gjson.Result) {
+				assert.Equal(t, "refusal", client.Get("stop_reason").String(), "client=%s", client.Raw)
+				assert.JSONEq(t, testRefusalDetails, client.Get("stop_details").Raw, "client=%s", client.Raw)
+				assert.False(t, client.Get("safeguard_results").Exists(), "client=%s", client.Raw)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider, calls := newCapturingInvokeServer(t, func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tt.upstream))
+			})
+			ctx, req := invokeIngressRequest(t, "global.anthropic.claude-sonnet-5-5", claudeCodeSafeguardsInvokeBody)
+			resp, bifrostErr := provider.Responses(ctx, testBedrockKey(), req)
+			require.Nil(t, bifrostErr)
+			assertSafeguardsSentUnchanged(t, <-calls, "/invoke")
+
+			out, err := ToBedrockInvokeMessagesResponse(ctx, resp)
+			require.NoError(t, err)
+			data, err := providerUtils.MarshalSorted(out)
+			require.NoError(t, err)
+			tt.check(t, gjson.ParseBytes(data))
+		})
+	}
+}
+
+func TestInvokeIngressSafeguards_StreamRoundTrip(t *testing.T) {
+	messageStart := `{"type":"message_start","message":{"id":"msg_bdrk_03","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":12,"output_tokens":1}}}`
+	tests := []struct {
+		name   string
+		events []string
+		check  func(t *testing.T, events map[string]gjson.Result)
+	}{
+		{
+			name: "tool call keeps safeguard_results and the tool_use id",
+			events: []string{
+				messageStart,
+				`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_bdrk_03","name":"Bash","input":{}}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls -la\"}"}}`,
+				`{"type":"content_block_stop","index":0}`,
+				`{"type":"safeguards_update","safeguard_results":` + testSafeguardResults + `}`,
+				`{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"safeguard_results":` + testSafeguardResults + `},"usage":{"output_tokens":8}}`,
+				`{"type":"message_stop"}`,
+			},
+			check: func(t *testing.T, events map[string]gjson.Result) {
+				assert.Equal(t, "toolu_bdrk_03", events["content_block_start"].Get("content_block.id").String())
+				assert.Equal(t, testSafeguardResults, events["safeguards_update"].Get("safeguard_results").Raw, "safeguards_update must reach the client")
+				delta := events["message_delta"]
+				assert.Equal(t, "tool_use", delta.Get("delta.stop_reason").String(), "message_delta=%s", delta.Raw)
+				assert.Equal(t, testSafeguardResults, delta.Get("delta.safeguard_results").Raw, "message_delta=%s", delta.Raw)
+			},
+		},
+		{
+			name: "refusal keeps stop_details on message_delta",
+			events: []string{
+				messageStart,
+				`{"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":` + testRefusalDetails + `},"usage":{"output_tokens":0}}`,
+				`{"type":"message_stop"}`,
+			},
+			check: func(t *testing.T, events map[string]gjson.Result) {
+				delta := events["message_delta"]
+				assert.Equal(t, "refusal", delta.Get("delta.stop_reason").String(), "message_delta=%s", delta.Raw)
+				assert.JSONEq(t, testRefusalDetails, delta.Get("delta.stop_details").Raw, "message_delta=%s", delta.Raw)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider, calls := newCapturingInvokeServer(t, func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+				w.WriteHeader(http.StatusOK)
+				for _, event := range tt.events {
+					writeInvokeChunk(t, w, event)
+				}
+			})
+			ctx, req := invokeIngressRequest(t, "global.anthropic.claude-sonnet-5-5", claudeCodeSafeguardsInvokeBody)
+			stream, bifrostErr := provider.ResponsesStream(ctx, noopPostHookRunner, nil, testBedrockKey(), req)
+			require.Nil(t, bifrostErr)
+
+			egressCtx := testBedrockCtx()
+			events := map[string]gjson.Result{}
+			for chunk := range stream {
+				require.Nil(t, chunk.BifrostError)
+				if chunk.BifrostResponsesStreamResponse == nil {
+					continue
+				}
+				_, out, err := ToBedrockInvokeMessagesStreamResponse(egressCtx, chunk.BifrostResponsesStreamResponse)
+				require.NoError(t, err)
+				if event, ok := out.(*BedrockStreamEvent); ok && event != nil {
+					for _, raw := range event.InvokeModelRawChunks {
+						parsed := gjson.ParseBytes(raw)
+						events[parsed.Get("type").String()] = parsed
+					}
+				}
+			}
+			assertSafeguardsSentUnchanged(t, <-calls, "/invoke-with-response-stream")
+			tt.check(t, events)
+		})
+	}
+}
+
+// BenchmarkToBedrockInvokeAnthropicResponse measures the /invoke response builder on a
+// tool-call turn, which runs once per non-streamed request.
+func BenchmarkToBedrockInvokeAnthropicResponse(b *testing.B) {
+	model := "global.anthropic.claude-sonnet-5-5"
+	resp := &schemas.BifrostResponsesResponse{
+		Model: model,
+		Output: []schemas.ResponsesMessage{{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("toolu_bdrk_01"), Name: schemas.Ptr("Bash"), Arguments: schemas.Ptr(`{"command":"ls -la"}`),
+			},
+		}},
+		Usage: &schemas.ResponsesResponseUsage{InputTokens: 12, OutputTokens: 8, TotalTokens: 20},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = toBedrockInvokeAnthropicResponse(resp, model)
 	}
 }

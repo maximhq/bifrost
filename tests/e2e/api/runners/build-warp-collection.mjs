@@ -26,7 +26,8 @@
 //
 // Answers come from a live model, so checks are structural (no error, the right
 // tools ran, the right filter was applied) plus keyword checks against seeded
-// facts, and each question case is retried once before it fails. The retry and
+// facts, and each question case is retried once before it fails (a provider's
+// upstream_error is re-sent on a separate budget first). The retry and
 // ask_user handling live in lib/warp-case.mjs, which this script embeds in the
 // collection as source text.
 //

@@ -312,6 +312,17 @@ func recordBedrockReasoningSignature(state *BedrockResponsesStreamState, outputI
 	}
 }
 
+// sortedReasoningContentIndices appends the stream's reasoning content indices to dst in the order
+// the blocks arrived, so blocks still open close in that order; ranging over the map closed two
+// of them in random order. Callers pass a small stack buffer, so a turn allocates nothing here.
+func sortedReasoningContentIndices(dst []int, indices map[int]bool) []int {
+	for idx := range indices {
+		dst = append(dst, idx)
+	}
+	slices.Sort(dst)
+	return dst
+}
+
 // takeBedrockReasoningSummary builds the completed reasoning item's summary and replay
 // token from what the block accumulated, clearing both.
 //
@@ -475,7 +486,7 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 			var responses []*schemas.BifrostResponsesStreamResponse
 
 			// Close any open reasoning blocks first (Anthropic sends content_block_stop before starting new blocks)
-			for prevContentIndex := range state.ReasoningContentIndices {
+			for _, prevContentIndex := range sortedReasoningContentIndices(make([]int, 0, 8), state.ReasoningContentIndices) {
 				prevOutputIndex, prevExists := state.ContentIndexToOutputIndex[prevContentIndex]
 				if !prevExists {
 					continue
@@ -799,7 +810,7 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 
 			// If this is a text delta with a new content block index, close any open reasoning blocks
 			if isTextBlock && contentBlockIndex > 0 {
-				for prevContentIndex := range state.ReasoningContentIndices {
+				for _, prevContentIndex := range sortedReasoningContentIndices(make([]int, 0, 8), state.ReasoningContentIndices) {
 					if prevContentIndex < contentBlockIndex {
 						prevOutputIndex, prevExists := state.ContentIndexToOutputIndex[prevContentIndex]
 						if !prevExists {
@@ -1486,7 +1497,7 @@ func FinalizeBedrockStream(state *BedrockResponsesStreamState, sequenceNumber in
 	}
 
 	// Close any open reasoning items
-	for contentIndex := range state.ReasoningContentIndices {
+	for _, contentIndex := range sortedReasoningContentIndices(make([]int, 0, 8), state.ReasoningContentIndices) {
 		outputIndex, exists := state.ContentIndexToOutputIndex[contentIndex]
 		if !exists {
 			continue
@@ -1949,6 +1960,8 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		if bifrostResp.Response != nil {
 			event.Usage = buildBedrockTokenUsage(bifrostResp.Response.Usage)
 		}
+		// metrics is required on the Converse metadata event; final chunk latency is the stream total.
+		event.Metrics = &BedrockConverseMetrics{LatencyMs: bifrostResp.ExtraFields.Latency}
 
 		// Restore guardrail trace from provider extra fields
 		if bifrostResp.Response != nil && bifrostResp.Response.ProviderExtraFields != nil {
@@ -2320,6 +2333,7 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 								Summary: summary,
 							}
 						}
+						bifrostReq.Params.Reasoning.BlockBinding = converseThinkingBlockBinding(reasoningConfigMap["block_binding"])
 					} else if typeStr == "between_tools" {
 						bifrostReq.Params.Reasoning = &schemas.ResponsesParametersReasoning{
 							Type: schemas.Ptr("between_tools"),
@@ -2463,6 +2477,17 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 			bifrostReq.Params.ExtraParams = make(map[string]interface{})
 		}
 		bifrostReq.Params.ExtraParams["cache_control"] = cc
+	}
+
+	// Claude Code's auto-mode classifier request (safeguards) has no Converse field either.
+	// Carried opaque, it lets responsesUsesAnthropicInvokePath route a supported model to
+	// InvokeModel, where the Anthropic builder restores it with the dangerous-tool-use beta.
+	if extraParamsHasSafeguards(request.ExtraParams) {
+		sg := request.ExtraParams["safeguards"]
+		if bifrostReq.Params.ExtraParams == nil {
+			bifrostReq.Params.ExtraParams = make(map[string]interface{})
+		}
+		bifrostReq.Params.ExtraParams["safeguards"] = sg
 	}
 
 	// Convert additional model request fields to extra params
@@ -2688,15 +2713,21 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 					}
 
 					bedrockReq.AdditionalModelRequestFields.Set("reasoningConfig", config)
-				} else if levels, ok := converseReasoningEffortLevels(ctx, caps); ok {
-					// Converse exposes no token budget for these models, so express the
-					// budget as the effort it corresponds to.
-					defaultMaxTokens := providerUtils.GetMaxOutputTokensOrDefault(bifrostReq.Provider, bifrostReq.Model, DefaultCompletionMaxTokens)
-					if inferenceConfig.MaxTokens != nil {
-						defaultMaxTokens = *inferenceConfig.MaxTokens
+				} else if config := resolveConverseReasoningEffort(ctx, caps); config.field != "" {
+					effort := bifrostReq.Params.Reasoning.Effort
+					if config.field == schemas.FieldReasoningEffort && effort != nil && *effort == schemas.ReasoningEffortNone {
+						// An explicit "none" must not be replaced by a budget-derived effort.
+						config.set(bedrockReq.AdditionalModelRequestFields, caps, effort)
+					} else {
+						// Converse exposes no token budget for these models, so express the
+						// budget as the effort it corresponds to.
+						defaultMaxTokens := providerUtils.GetMaxOutputTokensOrDefault(bifrostReq.Provider, bifrostReq.Model, DefaultCompletionMaxTokens)
+						if inferenceConfig.MaxTokens != nil {
+							defaultMaxTokens = *inferenceConfig.MaxTokens
+						}
+						effort := providerUtils.GetReasoningEffortFromBudgetTokens(tokenBudget, MinimumReasoningMaxTokens, defaultMaxTokens)
+						config.set(bedrockReq.AdditionalModelRequestFields, caps, &effort)
 					}
-					effort := providerUtils.GetReasoningEffortFromBudgetTokens(tokenBudget, MinimumReasoningMaxTokens, defaultMaxTokens)
-					setConverseReasoningEffort(bedrockReq.AdditionalModelRequestFields, caps, levels, effort)
 				}
 			} else {
 				if bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none" {
@@ -2764,8 +2795,8 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 								"budget_tokens": budgetTokens,
 							})
 						}
-					} else if levels, ok := converseReasoningEffortLevels(ctx, caps); ok {
-						setConverseReasoningEffort(bedrockReq.AdditionalModelRequestFields, caps, levels, *bifrostReq.Params.Reasoning.Effort)
+					} else if config := resolveConverseReasoningEffort(ctx, caps); config.field != "" {
+						config.set(bedrockReq.AdditionalModelRequestFields, caps, bifrostReq.Params.Reasoning.Effort)
 					}
 				} else {
 					if schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
@@ -2780,8 +2811,8 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						bedrockReq.AdditionalModelRequestFields.Set("reasoningConfig", map[string]any{
 							"type": "disabled",
 						})
-					} else if levels, ok := converseReasoningEffortLevels(ctx, caps); ok {
-						setConverseReasoningEffort(bedrockReq.AdditionalModelRequestFields, caps, levels, "none")
+					} else if config := resolveConverseReasoningEffort(ctx, caps); config.field != "" {
+						config.set(bedrockReq.AdditionalModelRequestFields, caps, bifrostReq.Params.Reasoning.Effort)
 					}
 				}
 			}
@@ -2802,7 +2833,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 			}
 		}
 		if bifrostReq.Params.ExtraParams != nil {
-			bedrockReq.ExtraParams = withoutTopLevelCacheControl(bifrostReq.Params.ExtraParams)
+			bedrockReq.ExtraParams = withoutConverseOnlyParams(bifrostReq.Params.ExtraParams)
 			if stop, ok := schemas.SafeExtractStringSlice(bifrostReq.Params.ExtraParams["stop"]); ok {
 				delete(bedrockReq.ExtraParams, "stop")
 				if !caps.FieldUnsupported(schemas.FieldStop, !converseAcceptsStopSequences(capModel)) {
@@ -2816,6 +2847,15 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				bedrockReq.ExtraParams = nil
 			}
 		}
+		// After the merge above, which replaces thinking whole when the caller sends one.
+		var blockBinding *schemas.ReasoningBlockBinding
+		if bifrostReq.Params.Reasoning != nil {
+			blockBinding = bifrostReq.Params.Reasoning.BlockBinding
+		}
+		if blockBinding == nil {
+			blockBinding = (*schemas.ReasoningBlockBinding)(anthropic.NativeThinkingBlockBinding(ctx))
+		}
+		applyBedrockThinkingBlockBinding(bedrockReq.AdditionalModelRequestFields, blockBinding)
 		if bedrockReq.OutputConfig != nil {
 			setNativeStructuredOutputStrict(ctx, bifrostReq.Model, bedrockReq)
 		}
@@ -3047,6 +3087,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 		// converter branch has contributed its markers.
 		clampBedrockCachePoints(bedrockReq)
 	}
+	applyBedrockDropBlockRetry(ctx, bedrockReq, bifrostReq.Model)
 
 	return bedrockReq, nil
 }
@@ -4790,7 +4831,16 @@ func createTextMessage(
 // bedrockDocumentContentJSON renders custom document content as the neutral file_content array,
 // [{"text":...,"type":"text"}] with sorted keys, without a fallible marshal step that could drop it.
 func bedrockDocumentContentJSON(parts []BedrockDocumentContentBlock) json.RawMessage {
-	out := append(make([]byte, 0, 32*len(parts)+2), '[')
+	// Each part takes {"text":,"type":"text"} (23 bytes) besides its quoted text; sizing the buffer from
+	// the texts keeps the common case to one allocation.
+	size := 2
+	for _, part := range parts {
+		size += 26
+		if part.Text != nil {
+			size += len(*part.Text)
+		}
+	}
+	out := append(make([]byte, 0, size), '[')
 	for i, part := range parts {
 		if i > 0 {
 			out = append(out, ',')
@@ -6125,7 +6175,21 @@ func bedrockDocumentToFileBlock(doc *BedrockDocumentSource) schemas.ResponsesMes
 				fileDataURL = fmt.Sprintf("data:%s;base64,%s", fileType, fileDataURL)
 			}
 			fileBlock.ResponsesInputMessageContentBlockFile.FileData = &fileDataURL
+		} else if doc.Source.S3Location != nil {
+			fileBlock.ResponsesInputMessageContentBlockFile.FileURL = &doc.Source.S3Location.URI
+		} else if doc.Source.Content != nil {
+			// Custom content: the document given as text blocks.
+			fileBlock.ResponsesInputMessageContentBlockFile.FileContent = bedrockDocumentContentJSON(doc.Source.Content)
 		}
+	}
+	if doc.Citations != nil {
+		// One allocation for the struct and the flag it points to.
+		citations := &struct {
+			schemas.Citations
+			enabled bool
+		}{enabled: doc.Citations.Enabled}
+		citations.Enabled = &citations.enabled
+		fileBlock.Citations = &citations.Citations
 	}
 	return fileBlock
 }

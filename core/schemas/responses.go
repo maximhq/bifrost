@@ -42,18 +42,22 @@ import (
 // =============================================================================
 
 type BifrostResponsesRequest struct {
-	Provider       ModelProvider        `json:"provider"`
-	Model          string               `json:"model"`
-	Input          []ResponsesMessage   `json:"input,omitempty"`
-	Params         *ResponsesParameters `json:"params,omitempty"`
-	Fallbacks      []Fallback           `json:"fallbacks,omitempty"`
-	RawRequestBody []byte               `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
+	GatewaySafeguardLog    func(func(map[string]string)) `json:"-"` // Transport completion callback for the generation log.
+	GatewaySafeguardReview bool                          `json:"-"` // Strip native fields only on unsupported attempts when gateway review is configured.
+	Provider               ModelProvider                 `json:"provider"`
+	Model                  string                        `json:"model"`
+	Input                  []ResponsesMessage            `json:"input,omitempty"`
+	Params                 *ResponsesParameters          `json:"params,omitempty"`
+	Fallbacks              []Fallback                    `json:"fallbacks,omitempty"`
+	RawRequestBody         []byte                        `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
 
 	// NamespaceToolAliases maps each flattened tool name back to the namespace and
 	// function the caller sent. Core dispatch sets it on the prepared copy when the
 	// target wire does not support namespace tools, and the response path reads it to
 	// restore function_call items. Never serialized; the shared request never has it.
 	NamespaceToolAliases map[string]NamespaceToolAlias `json:"-"`
+	// PlaintextToolArgs is set with NamespaceToolAliases when the wire cannot encrypt tool arguments.
+	PlaintextToolArgs bool `json:"-"`
 
 	// CustomToolNames holds custom tools sent as function tools, for restoring their calls.
 	CustomToolNames map[string]struct{} `json:"-"`
@@ -282,6 +286,7 @@ type BifrostResponsesResponse struct {
 	ToolUsage            *ToolUsage                          `json:"tool_usage,omitempty"` // Top-level like OpenAI; Usage.ToolUsage mirrors it for pricing and logging
 	ExtraFields          BifrostResponseExtraFields          `json:"extra_fields,omitzero"`
 	ProviderExtraFields  map[string]interface{}              `json:"provider_extra_fields,omitempty"`
+	InputTransformations *[]InputTransformation              `json:"input_transformations,omitempty"`
 	ProviderJob          *BifrostPassthroughJob              `json:"-"` // a stored run (Gemini Interaction) this response reports on, settled once by job accounting
 
 	// Perplexity-specific fields
@@ -296,6 +301,17 @@ type BifrostResponsesResponse struct {
 // divergence point. A nil *CacheDiagnostics means no divergence / not requested.
 type CacheDiagnostics struct {
 	CacheMissReason *CacheMissReason `json:"cache_miss_reason"`
+}
+
+// InputTransformation is one entry of Anthropic's input_transformations
+// (thinking-binding-controls-2026-08-01): a thinking block the API dropped, or let
+// through, instead of rejecting the request. Path is the block's place as sent.
+// BifrostResponsesResponse carries it for the Anthropic egress only: WithDefaults
+// does not copy it, so OpenAI-shaped surfaces never see it.
+type InputTransformation struct {
+	Type   string `json:"type"`
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 // CacheMissReason identifies the first cache-prefix divergence point. The
@@ -1356,6 +1372,15 @@ type ResponsesParametersReasoning struct {
 	Summary         *string `json:"summary"`                    // "auto" | "concise" | "detailed"
 	MaxTokens       *int    `json:"max_tokens,omitempty"`       // Maximum number of tokens to generate for the reasoning output (required for anthropic)
 	Type            *string `json:"type,omitempty"`             // Anthropic thinking.type: "between_tools" (no up-front thinking); independent of effort
+
+	BlockBinding *ReasoningBlockBinding `json:"block_binding,omitempty"` // Anthropic thinking.block_binding; sent only to hosts that take it
+}
+
+// ReasoningBlockBinding is Anthropic's thinking.block_binding: what the host does with a replayed
+// thinking block bound to a different conversation. Anthropic-family hosts with the
+// thinking-binding-controls beta receive it with thinking on; every other provider ignores it.
+type ReasoningBlockBinding struct {
+	PrefixMismatchBehavior *string `json:"prefix_mismatch_behavior,omitempty"` // "error" | "drop_block"
 }
 
 type ResponsesResponseConversationStruct struct {
@@ -1408,6 +1433,29 @@ type ResponsesStopDetails struct {
 	FallbackHasPrefillClaim *bool `json:"fallback_has_prefill_claim,omitempty"`
 }
 
+// AvatarUsage is billable time a realtime avatar ran, at one price tier.
+type AvatarUsage struct {
+	Seconds float64    `json:"seconds"`
+	Tier    AvatarTier `json:"tier,omitempty"` // Standard when empty
+}
+
+// DeepCopy returns a separate AvatarUsage with the same values, or nil for a nil receiver.
+func (a *AvatarUsage) DeepCopy() *AvatarUsage {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	return &c
+}
+
+// AvatarTier names the rate an avatar's time bills at.
+type AvatarTier string
+
+const (
+	AvatarTierStandard AvatarTier = "standard"
+	AvatarTierCustom   AvatarTier = "custom"
+)
+
 type ResponsesResponseUsage struct {
 	Estimation          *TokenUsageEstimation          `json:"estimation,omitempty"`
 	Type                *string                        `json:"type,omitempty"`          // type field is sent by anthropic
@@ -1421,6 +1469,8 @@ type ResponsesResponseUsage struct {
 	Cost                *BifrostCost                   `json:"cost,omitempty"`          // Only for the providers which support cost calculation
 	Iterations          []ResponsesResponseUsage       `json:"iterations,omitempty"`    // iterations field is sent by anthropic
 	ToolUsage           *ToolUsage                     `json:"tool_usage,omitempty"`    // Server-side tool call counts; moved to the response's top-level tool_usage on the wire
+
+	Avatar *AvatarUsage `json:"avatar,omitempty"` // Billable realtime avatar time
 
 	// xAI-specific usage fields
 	NumSourcesUsed             *int                                 `json:"num_sources_used,omitempty"`
@@ -1631,6 +1681,7 @@ const (
 	ResponsesMessageTypeAdditionalTools      ResponsesMessageType = "additional_tools"
 	ResponsesMessageTypeAdvisorCall          ResponsesMessageType = "advisor_call"         // Anthropic advisor server tool (server_tool_use + advisor_tool_result)
 	ResponsesMessageTypeConfigurationUpdate  ResponsesMessageType = "configuration_update" // OpenAI mid-conversation reasoning effort change
+	ResponsesMessageTypeAgentMessage         ResponsesMessageType = "agent_message"        // Codex multi-agent message between agents: author and recipient, no role
 )
 
 // ResponsesMessage is a union type that can contain different types of input items
@@ -2174,6 +2225,9 @@ type ResponsesMessageContentBlock struct {
 	// simply never read it, so it drops itself on a cross-provider fallback.
 	MediaResolution *MediaResolution `json:"media_resolution,omitempty"`
 
+	// VideoMetadata carries Gemini's per-part Part.videoMetadata (clip range, frame rate) for a video block.
+	VideoMetadata *VideoMetadata `json:"video_metadata,omitempty"`
+
 	// PromptCacheBreakpoint marks an explicit prompt-cache breakpoint on this block (OpenAI gpt-5.6+).
 	PromptCacheBreakpoint *PromptCacheBreakpoint `json:"prompt_cache_breakpoint,omitempty"`
 
@@ -2222,6 +2276,14 @@ type Citations struct {
 type MediaResolution struct {
 	Level     string `json:"level,omitempty"`
 	NumTokens *int32 `json:"num_tokens,omitempty"`
+}
+
+// VideoMetadata clips or resamples an input video block (Gemini). Offsets are protobuf Duration
+// strings such as "60s" or "2.5s", forwarded verbatim; fps is in (0, 24].
+type VideoMetadata struct {
+	FPS         *float64 `json:"fps,omitempty"`
+	StartOffset *string  `json:"start_offset,omitempty"`
+	EndOffset   *string  `json:"end_offset,omitempty"`
 }
 type ResponsesInputMessageContentBlockImage struct {
 	ImageURL *string `json:"image_url,omitempty"`
@@ -2295,6 +2357,8 @@ type ResponsesToolMessage struct {
 	Output    *ResponsesToolMessageOutputStruct `json:"output,omitempty"`
 	Action    *ResponsesToolMessageActionStruct `json:"action,omitempty"`
 	Error     *ResponsesToolMessageError        `json:"error,omitempty"`
+	// EncryptedFunctionArgs is OpenAI's encrypted-arguments list; Codex reads [] as "none encrypted".
+	EncryptedFunctionArgs *[]string `json:"encrypted_function_args,omitempty"`
 	// Caller is the neutral form of Anthropic's "caller" union on server-tool blocks
 	Caller *ResponsesToolCaller `json:"tool_caller,omitempty"`
 	// ToolsetName is the client toolset a member call belongs to ("computer" for

@@ -28,12 +28,6 @@ type (
 	EntityWiseRateLimits map[string][]*configstoreTables.TableRateLimit
 )
 
-// inMemoryProviders is an optional in-memory source of provider configurations,
-// used for key-alias resolution when no config store is available.
-type inMemoryProviders interface {
-	GetConfiguredProvider(schemas.ModelProvider) (configstore.ProviderConfig, bool)
-}
-
 // LocalGovernanceStore answers governance questions from the live store's collections (keys,
 // teams, customers, model configs, providers, virtual MCPs, and budget and rate limit settings)
 // and keeps budget and rate limit usage in live store state tables, seeded from those collections.
@@ -78,10 +72,6 @@ type LocalGovernanceStore struct {
 	// Model catalog for cross-provider model matching (optional)
 	modelCatalog *modelcatalog.ModelCatalog
 
-	// inMemoryStore is an optional in-memory provider config source for key alias resolution.
-	// Enterprise overrides this; OSS leaves it nil.
-	inMemoryStore inMemoryProviders
-
 	// Reset hooks allow wrappers to observe request-time local resets.
 	resetHooksMu      sync.RWMutex
 	onBudgetsReset    func([]*configstoreTables.TableBudget)
@@ -89,53 +79,33 @@ type LocalGovernanceStore struct {
 
 	// Logger
 	logger schemas.Logger
-
-	// budgets and rateLimits mirror the in-memory peer-sync state populated by CreateVirtualKeyInMemory
-	// and cleared by DeleteVirtualKeyInMemory. Tests also read them to check visibility of registered limits.
-	budgets    sync.Map // string → *configstoreTables.TableBudget
-	rateLimits sync.Map // string → *configstoreTables.TableRateLimit
-
-	// vkBudgetIDs and vkRateLimitIDs track which limit IDs were registered for each virtual key,
-	// so DeleteVirtualKeyInMemory can clean them up.
-	vkBudgetIDs    sync.Map // string (vkID) → []string (budgetIDs)
-	vkRateLimitIDs sync.Map // string (vkID) → []string (rateLimitIDs)
-
-	// teams and customers mirror in-memory broadcast state. Tests read them to verify
-	// that background budget/rate-limit resets propagate embedded usage back to the
-	// parent entity.
-	teams     sync.Map // string (teamID) → *configstoreTables.TableTeam
-	customers sync.Map // string (customerID) → *configstoreTables.TableCustomer
-
-	// providers mirrors provider-level config for status checks. Tests from main write here
-	// directly; production code uses gs.live.Collections.Providers.
-	providers sync.Map // string (providerName) → *configstoreTables.TableProvider
-
-	// LastDBUsages* expose the last DB-side baseline applied, for tests that verify baseline deltas.
-	// Written by SetBudgetDBBaseline / ApplyBudgetBaseline / SetRateLimitDBBaseline / ApplyRateLimitBaselines.
-	LastDBUsagesBudgets            map[string]float64
-	LastDBUsagesTokensRateLimits   map[string]int64
-	LastDBUsagesRequestsRateLimits map[string]int64
-
-	// Mutexes guard the maps above in tests that race resets against baseline reads.
-	LastDBUsagesBudgetsMu            sync.RWMutex
-	LastDBUsagesRateLimitsTokensMu   sync.RWMutex
-	LastDBUsagesRateLimitsRequestsMu sync.RWMutex
-
-	// budgetResetGens and rateLimitResetGens expose per-ID reset generation counters for tests that
-	// verify inline-reset behavior. Each increment means a new window boundary was crossed.
-	budgetResetGens    map[string]uint64
-	rateLimitResetGens map[string]uint64
 }
 
+// GovernanceData is the governance configuration as the config store holds it, which the
+// from_memory admin reads serve: every key, team and customer row under its ID, every model config
+// row in creation order, and every budget and rate limit by ID with its live usage.
+// GovernanceDataFromRows builds it.
 type GovernanceData struct {
 	VirtualKeys  map[string]*configstoreTables.TableVirtualKey `json:"virtual_keys"`
 	Teams        map[string]*configstoreTables.TableTeam       `json:"teams"`
 	Customers    map[string]*configstoreTables.TableCustomer   `json:"customers"`
-	Users        map[string]*UserGovernance                    `json:"users"` // User-level governance (enterprise-only)
 	Budgets      map[string]*configstoreTables.TableBudget     `json:"budgets"`
 	RateLimits   map[string]*configstoreTables.TableRateLimit  `json:"rate_limits"`
 	ModelConfigs []*configstoreTables.TableModelConfig         `json:"model_configs"`
-	Providers    []*configstoreTables.TableProvider            `json:"providers"`
+}
+
+// GovernanceSnapshot is what a governance store holds in memory: the live-store records of every
+// virtual key, team, customer and model config, each list in ID order, and every budget and rate
+// limit by ID, each a copy of its settings with its live usage. The records are the collections'
+// own, shared and read-only, and include a key whose value could not be resolved. It carries no
+// row column the records leave out; GovernanceDataFromRows serves the rows.
+type GovernanceSnapshot struct {
+	VirtualKeys  []*registry.VirtualKey
+	Teams        []*registry.Team
+	Customers    []*registry.Customer
+	ModelConfigs []*registry.ModelConfig
+	Budgets      map[string]*configstoreTables.TableBudget
+	RateLimits   map[string]*configstoreTables.TableRateLimit
 }
 
 // BusinessUnitGovernance names the budgets and rate limit a business unit holds itself, as the
@@ -176,7 +146,9 @@ type GovernanceStore interface {
 	// ModelConfigIndexKey is the model spelling a config for (model, provider) is indexed under:
 	// the catalog base name for a provider-less config, the canonical spelling otherwise.
 	ModelConfigIndexKey(model string, provider *string) string
-	GetGovernanceData(ctx context.Context) *GovernanceData
+	// GetGovernanceData returns the records this store holds and every budget and rate limit with
+	// its live usage (see GovernanceSnapshot).
+	GetGovernanceData(ctx context.Context) *GovernanceSnapshot
 	GetVirtualKey(ctx context.Context, vkValue string) (*registry.VirtualKey, bool)
 	GetVirtualKeyByID(ctx context.Context, vkID string) (*registry.VirtualKey, bool)
 	// ResolvePermits reports the permits a request carries: the ones its caller holds, the permit
@@ -274,6 +246,16 @@ type GovernanceStore interface {
 	BumpBudgetUsage(ctx context.Context, budgetID string, cost float64) error
 	LoadRateLimit(ctx context.Context, rateLimitID string) *configstoreTables.TableRateLimit
 	BumpRateLimitUsage(ctx context.Context, rateLimitID string, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error
+	// OverlayLiveUsage gives the budgets and rate limits a response shows, rows read from the
+	// database, the figures enforcement reads for them, changing them in place: a budget's usage, last
+	// reset and reset epoch, with its override cycles re-derived from the result, and a rate limit's
+	// token and request usage, last resets and reset epochs. Every response that shows a limit's usage
+	// goes through it, so each shows the same figure; the database trails memory by a dump cycle,
+	// which is why a row's own usage is not that figure. Each of budgets is the budget slice of one
+	// owner or tier; nil rate limits are skipped, and a limit the store does not hold keeps the row's
+	// figures. A store that also counts usage outside itself, such as on other nodes sharing the
+	// limits, adds that usage. It writes nothing.
+	OverlayLiveUsage(ctx context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit)
 	// In-memory usage updates (for VK-level)
 	// In-memory usage updates for scoped model configs (mirror the global model updates).
 	// scope/scopeID identify the owning entity; an empty scope or scopeID is a no-op.
@@ -333,15 +315,10 @@ func NewLocalGovernanceStore(ctx context.Context, logger schemas.Logger, configS
 		return nil, fmt.Errorf("governance store: %w", livestore.ErrNoLiveStore)
 	}
 	store := &LocalGovernanceStore{
-		live:                           live,
-		configStore:                    configStore,
-		logger:                         logger,
-		modelCatalog:                   modelCatalog,
-		LastDBUsagesBudgets:            make(map[string]float64),
-		LastDBUsagesTokensRateLimits:   make(map[string]int64),
-		LastDBUsagesRequestsRateLimits: make(map[string]int64),
-		budgetResetGens:                make(map[string]uint64),
-		rateLimitResetGens:             make(map[string]uint64),
+		live:         live,
+		configStore:  configStore,
+		logger:       logger,
+		modelCatalog: modelCatalog,
 	}
 	if err := store.createTables(ctx); err != nil {
 		store.dropTables()
@@ -400,13 +377,15 @@ func (gs *LocalGovernanceStore) dropTables() {
 //
 // The live store stamps each limit's record with its holder's calendar flag as it reads the row,
 // so a record whose holder is unchanged, with the flag off before and on now, is the holder
-// switching alignment on (see budgetSwitchedToCalendar), and the limit's open windows are moved
-// onto the calendar grid of the new record, a duration the same edit changed included. A limit
+// switching alignment on (see budgetSwitchedToCalendar), a holder a build adds as much as one the
+// registry knows, and the limit's open windows are moved onto the calendar grid of the new record,
+// a duration the same edit changed included. A limit
 // first seen, one a holder takes over, or one whose holder was already aligned adopts nothing and
 // keeps a reset that is really due. A holder's reload moves the windows before the refresh brings
 // the new record in, since a sweep or charge between the record and this call would read an open
-// window as overdue; what it could not move, a window whose duration changed with the flag, is
-// moved here.
+// window as overdue. A window whose duration changed with the flag was moved then on the previous
+// duration's grid, and is moved here again when the new duration's boundary is later; a window
+// never moves back, so its next reset is the new duration's next boundary either way.
 func (gs *LocalGovernanceStore) follow() {
 	gs.unsubscribe = append(gs.unsubscribe,
 		gs.live.Collections.Budgets.Subscribe(func(ctx context.Context, changes []livestore.Change[registry.Budget]) {
@@ -490,37 +469,17 @@ func (gs *LocalGovernanceStore) follow() {
 }
 
 // budgetSwitchedToCalendar reports whether a budget record's change is its holder switching
-// calendar alignment on: a holder held it before and the same holder holds it now, with the flag
-// off before and on now. A holder taking over a budget it did not hold, as a write handing an owner
-// an existing budget does, is not a switch: like a holder first seen, it adopts nothing and keeps a
-// reset that is really due.
+// calendar alignment on: the same holder held it before and holds it now (registry.SameBudgetHolder,
+// a build's own holders included), with the flag off before and on now. A holder taking over a
+// budget it did not hold, as a write handing an owner an existing budget does, is not a switch:
+// like a holder first seen, it adopts nothing and keeps a reset that is really due.
 func budgetSwitchedToCalendar(old, cur *registry.Budget) bool {
-	if old == nil || cur == nil || old.IsCalendarAligned || !cur.IsCalendarAligned {
-		return false
-	}
-	held := old.VirtualKeyID != nil || old.ProviderConfigID != nil || old.TeamID != nil ||
-		old.CustomerID != nil || old.ModelConfigID != nil || old.Provider != ""
-	return held && samePtr(old.VirtualKeyID, cur.VirtualKeyID) && samePtr(old.ProviderConfigID, cur.ProviderConfigID) &&
-		samePtr(old.TeamID, cur.TeamID) && samePtr(old.CustomerID, cur.CustomerID) &&
-		samePtr(old.ModelConfigID, cur.ModelConfigID) && old.KeyID == cur.KeyID && old.Provider == cur.Provider
+	return old != nil && cur != nil && !old.IsCalendarAligned && cur.IsCalendarAligned && registry.SameBudgetHolder(old, cur)
 }
 
 // rateLimitSwitchedToCalendar is budgetSwitchedToCalendar for rate limits.
 func rateLimitSwitchedToCalendar(old, cur *registry.RateLimit) bool {
-	if old == nil || cur == nil || old.IsCalendarAligned || !cur.IsCalendarAligned {
-		return false
-	}
-	held := old.KeyID != "" || old.TeamID != "" || old.CustomerID != "" || old.ModelConfigID != "" || old.Provider != ""
-	return held && old.KeyID == cur.KeyID && old.TeamID == cur.TeamID && old.CustomerID == cur.CustomerID &&
-		old.ModelConfigID == cur.ModelConfigID && old.Provider == cur.Provider
-}
-
-// samePtr reports whether a and b are both nil or point to equal values.
-func samePtr[T comparable](a, b *T) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
+	return old != nil && cur != nil && !old.IsCalendarAligned && cur.IsCalendarAligned && registry.SameRateLimitHolder(old, cur)
 }
 
 // Close stops following the live store and drops the store's tables (the model config index and
@@ -631,54 +590,6 @@ func (gs *LocalGovernanceStore) keepUnresetRows(batch []budgetDumpRow, snapshot 
 	return kept
 }
 
-// rateLimitResetGensSnapshot returns a snapshot of every rate limit's current ResetGen, so a later
-// keepUnresetRateLimitRows call can filter rows whose rate limit was reset or deleted after the
-// snapshot was taken.
-func (gs *LocalGovernanceStore) rateLimitResetGensSnapshot() map[string]uint64 {
-	gens := make(map[string]uint64)
-	gs.rateLimitUsage.Range(func(id string, st *LimitState) bool {
-		gens[id] = st.ResetGen
-		return true
-	})
-	return gens
-}
-
-// keepUnresetRateLimitRows returns the rows of a dump batch whose rate limit has not been reset or
-// deleted since snapshot was taken.
-func (gs *LocalGovernanceStore) keepUnresetRateLimitRows(batch []rateLimitDumpRow, snapshot map[string]uint64) []rateLimitDumpRow {
-	var kept []rateLimitDumpRow
-	for i, row := range batch {
-		st, ok := gs.rateLimitUsage.Get(row.ID)
-		if ok && st.ResetGen == snapshot[row.ID] {
-			if kept != nil {
-				kept = append(kept, row)
-			}
-			continue
-		}
-		if kept == nil {
-			kept = make([]rateLimitDumpRow, i, len(batch)-1)
-			copy(kept, batch[:i])
-		}
-	}
-	if kept == nil {
-		return batch
-	}
-	return kept
-}
-
-// DeleteRateLimit removes a rate limit's live usage state from memory.
-func (gs *LocalGovernanceStore) DeleteRateLimit(_ context.Context, id string) {
-	gs.rateLimitUsage.Delete(id)
-}
-
-// DeleteBudget removes a budget and its baseline from the store.
-func (gs *LocalGovernanceStore) DeleteBudget(_ context.Context, id string) {
-	gs.budgetUsage.Delete(id)
-	gs.LastDBUsagesBudgetsMu.Lock()
-	delete(gs.LastDBUsagesBudgets, id)
-	gs.LastDBUsagesBudgetsMu.Unlock()
-}
-
 // LoadRateLimit returns a copy of a rate limit as this store holds it: its settings with its live
 // token and request usage and last resets. Nil when the rate limit is not held. Changing the copy
 // changes nothing in the store.
@@ -689,6 +600,37 @@ func (gs *LocalGovernanceStore) LoadRateLimit(ctx context.Context, rateLimitID s
 	}
 	view := rateLimitView(settings, st)
 	return &view
+}
+
+// OverlayLiveUsage gives the budgets and rate limits a response shows the figures this store holds
+// for them, as GovernanceStore.OverlayLiveUsage sets out; this store counts every use itself.
+func (gs *LocalGovernanceStore) OverlayLiveUsage(ctx context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit) {
+	for _, group := range budgets {
+		for i := range group {
+			budget := &group[i]
+			if live := gs.LoadBudget(ctx, budget.ID); live != nil {
+				budget.CurrentUsage = live.CurrentUsage
+				budget.LastReset = live.LastReset
+				budget.UsageResetEpoch = live.UsageResetEpoch
+			}
+			budget.RefreshOverrideCyclesRemaining()
+		}
+	}
+	for _, rateLimit := range rateLimits {
+		if rateLimit == nil {
+			continue
+		}
+		live := gs.LoadRateLimit(ctx, rateLimit.ID)
+		if live == nil {
+			continue
+		}
+		rateLimit.TokenCurrentUsage = live.TokenCurrentUsage
+		rateLimit.RequestCurrentUsage = live.RequestCurrentUsage
+		rateLimit.TokenLastReset = live.TokenLastReset
+		rateLimit.RequestLastReset = live.RequestLastReset
+		rateLimit.TokenUsageResetEpoch = live.TokenUsageResetEpoch
+		rateLimit.RequestUsageResetEpoch = live.RequestUsageResetEpoch
+	}
 }
 
 // maxRequestTimeResetAttempts bounds how many times a Bump* usage loop defers
@@ -762,8 +704,7 @@ func (gs *LocalGovernanceStore) BumpBudgetUsage(ctx context.Context, budgetID st
 // usageLogTimestamp applies the log backend's timestamp precision before comparing
 // a request's attribution time against the exact reset epoch.
 func (gs *LocalGovernanceStore) usageLogTimestamp(ctx context.Context) time.Time {
-	startedAt, _ := ctx.Value(usageRequestStartKey).(time.Time)
-	return startedAt.Truncate(gs.logTimestampPrecision)
+	return usageSettlementOf(ctx).startedAt().Truncate(gs.logTimestampPrecision)
 }
 
 // SetLogTimestampPrecision sets the precision the log store keeps request timestamps at, so a charge
@@ -787,8 +728,14 @@ func countsAfterUsageReset(startedAt time.Time, resetEpoch int64) bool {
 // callers. Eligibility is checked independently for each dimension against the
 // reset evidence in the same state as the write. No-op when the rate limit is
 // absent, including one whose usage state the store has not seeded yet.
+//
+// A limit whose settings leave cached reads out is charged tokensUsed minus the
+// cached read count ctx carries (see netOfCachedReads), recomputed from
+// tokensUsed on every retry; any other limit is charged tokensUsed. O(1) per
+// attempt; the only allocation is the state the swap stores.
 func (gs *LocalGovernanceStore) BumpRateLimitUsage(ctx context.Context, rateLimitID string, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
-	requestStartedAt := gs.usageLogTimestamp(ctx)
+	settlement := usageSettlementOf(ctx)
+	requestStartedAt := settlement.startedAt().Truncate(gs.logTimestampPrecision)
 	resetAttempts := 0
 	for {
 		settings, cur, ok := gs.rateLimitAt(rateLimitID)
@@ -831,7 +778,11 @@ func (gs *LocalGovernanceStore) BumpRateLimitUsage(ctx context.Context, rateLimi
 			return nil
 		}
 		if countTokens {
-			next.Usage[TokenSlot] = WholeCount(next.Usage[TokenSlot].Whole() + tokensUsed)
+			charged := tokensUsed
+			if settings.ExcludeCachedReadTokens {
+				charged = netOfCachedReads(tokensUsed, settlement.cachedReadTokens)
+			}
+			next.Usage[TokenSlot] = WholeCount(next.Usage[TokenSlot].Whole() + charged)
 		}
 		if countRequests {
 			next.Usage[RequestSlot] = WholeCount(next.Usage[RequestSlot].Whole() + 1)
@@ -840,6 +791,19 @@ func (gs *LocalGovernanceStore) BumpRateLimitUsage(ctx context.Context, rateLimi
 			return nil
 		}
 	}
+}
+
+// netOfCachedReads returns gross minus the cached reads it includes, with the read
+// count bounded to [0, gross]: a negative count leaves the gross and a count above
+// the gross charges nothing.
+func netOfCachedReads(gross, cachedReads int64) int64 {
+	if cachedReads <= 0 {
+		return gross
+	}
+	if cachedReads >= gross {
+		return 0
+	}
+	return gross - cachedReads
 }
 
 // BumpBudgetUsageBy atomically adds an arbitrary delta without applying a
@@ -862,7 +826,9 @@ func (gs *LocalGovernanceStore) BumpBudgetUsageBy(_ context.Context, budgetID st
 // dimensions — used to fold accumulated usage carried from another rate limit.
 // Same compare-and-swap contract: no increment is dropped under concurrent
 // callers. No window-reset side effect, since carried deltas are not request
-// traffic. No-op when the rate limit is absent or both deltas are zero.
+// traffic. The deltas are already counted, so a limit that leaves cached reads
+// out takes them as given. No-op when the rate limit is absent or both deltas
+// are zero.
 func (gs *LocalGovernanceStore) BumpRateLimitUsageBy(ctx context.Context, rateLimitID string, tokenDelta, requestDelta int64) error {
 	if tokenDelta == 0 && requestDelta == 0 {
 		return nil
@@ -908,76 +874,6 @@ func (gs *LocalGovernanceStore) ApplyBudgetBaselineWithResetEpoch(ctx context.Co
 		return s, true
 	})
 	return ok
-}
-
-// SeedBudgetConfig seeds a budget from scratch and records its current usage as the DB baseline.
-// It is used in tests that need a fully-initialized budget with baseline tracking.
-func (gs *LocalGovernanceStore) SeedBudgetConfig(ctx context.Context, id string, budget *configstoreTables.TableBudget) {
-	if budget == nil {
-		return
-	}
-	gs.UpsertBudgetConfig(ctx, id, budget, false)
-	gs.LastDBUsagesBudgetsMu.Lock()
-	gs.LastDBUsagesBudgets[id] = budget.CurrentUsage
-	gs.LastDBUsagesBudgetsMu.Unlock()
-}
-
-// SeedRateLimitConfig seeds a rate limit from scratch and records its current usage as the DB baseline.
-func (gs *LocalGovernanceStore) SeedRateLimitConfig(ctx context.Context, id string, rl *configstoreTables.TableRateLimit) {
-	if rl == nil {
-		return
-	}
-	gs.UpsertRateLimitConfig(ctx, id, rl, false)
-	gs.LastDBUsagesRateLimitsTokensMu.Lock()
-	gs.LastDBUsagesTokensRateLimits[id] = rl.TokenCurrentUsage
-	gs.LastDBUsagesRateLimitsTokensMu.Unlock()
-	gs.LastDBUsagesRateLimitsRequestsMu.Lock()
-	gs.LastDBUsagesRequestsRateLimits[id] = rl.RequestCurrentUsage
-	gs.LastDBUsagesRateLimitsRequestsMu.Unlock()
-}
-
-// SetBudgetDBBaseline records the DB-side baseline for a budget, used by tests to seed the
-// compare-and-delta logic that ApplyBudgetBaseline relies on.
-func (gs *LocalGovernanceStore) SetBudgetDBBaseline(budgetID string, baseline float64) {
-	gs.LastDBUsagesBudgets[budgetID] = baseline
-	gs.changeBudget(budgetID, func(_ *configstoreTables.TableBudget, s LimitState) (LimitState, bool) {
-		s.LastDBUsage[BudgetSlot] = DollarCount(baseline)
-		return s, true
-	})
-}
-
-// ApplyBudgetBaseline is a convenience wrapper around ApplyBudgetBaselineWithResetEpoch that passes
-// a zero reset epoch (no reset-based clearing). It also updates LastDBUsagesBudgets.
-func (gs *LocalGovernanceStore) ApplyBudgetBaseline(ctx context.Context, budgetID string, baseline float64, boundary time.Time) bool {
-	ok := gs.ApplyBudgetBaselineWithResetEpoch(ctx, budgetID, baseline, boundary, 0)
-	if ok {
-		gs.LastDBUsagesBudgets[budgetID] = baseline
-	}
-	return ok
-}
-
-// SetRateLimitDBBaseline records the DB-side baseline for a rate limit's token and request counters.
-func (gs *LocalGovernanceStore) SetRateLimitDBBaseline(rateLimitID string, tokens, requests int64) {
-	gs.LastDBUsagesTokensRateLimits[rateLimitID] = tokens
-	gs.LastDBUsagesRequestsRateLimits[rateLimitID] = requests
-	gs.changeRateLimit(rateLimitID, func(_ *configstoreTables.TableRateLimit, s LimitState) (LimitState, bool) {
-		s.LastDBUsage[TokenSlot] = WholeCount(tokens)
-		s.LastDBUsage[RequestSlot] = WholeCount(requests)
-		return s, true
-	})
-}
-
-// ApplyRateLimitBaselines is a convenience wrapper around ApplyRateLimitBaselinesWithResetEpochs
-// that passes zero reset epochs, and updates the LastDBUsages* maps for the accepted counters.
-func (gs *LocalGovernanceStore) ApplyRateLimitBaselines(ctx context.Context, rateLimitID string, tokens, requests int64, tokenBoundary, requestBoundary time.Time) (bool, bool) {
-	acceptTokens, acceptRequests := gs.ApplyRateLimitBaselinesWithResetEpochs(ctx, rateLimitID, tokens, requests, tokenBoundary, requestBoundary, 0, 0)
-	if acceptTokens {
-		gs.LastDBUsagesTokensRateLimits[rateLimitID] = tokens
-	}
-	if acceptRequests {
-		gs.LastDBUsagesRequestsRateLimits[rateLimitID] = requests
-	}
-	return acceptTokens, acceptRequests
 }
 
 // ApplyRateLimitBaselinesWithResetEpochs installs each baseline only in its matching window, with
@@ -1156,10 +1052,9 @@ func raiseLastReset(s *LimitState, slot int, target *time.Time) {
 	}
 }
 
-// GetGovernanceUsageData returns a snapshot containing only budgets and rate limits, each a copy
-// assembled from its settings and live usage. Use this when callers do not require the complete
-// governance state.
-func (gs *LocalGovernanceStore) GetGovernanceUsageData(_ context.Context) *GovernanceData {
+// GetGovernanceUsageData returns every budget and rate limit this store holds, by ID, each a copy of
+// its settings with its live usage. Use this when callers need usage and nothing else.
+func (gs *LocalGovernanceStore) GetGovernanceUsageData(_ context.Context) (map[string]*configstoreTables.TableBudget, map[string]*configstoreTables.TableRateLimit) {
 	budgets := make(map[string]*configstoreTables.TableBudget)
 	gs.budgetUsage.Range(func(id string, st *LimitState) bool {
 		if settings, ok := gs.budgetSettings(id); ok {
@@ -1178,105 +1073,43 @@ func (gs *LocalGovernanceStore) GetGovernanceUsageData(_ context.Context) *Gover
 		return true
 	})
 
-	return &GovernanceData{
-		Budgets:    budgets,
-		RateLimits: rateLimits,
-	}
+	return budgets, rateLimits
 }
 
-// GetGovernanceData returns a snapshot of what this store holds, as table structs: each key,
-// team, customer, model config and provider with its live budgets and rate limit, keys nested
-// under their team and customer, and teams under their customer. Only the fields the records
-// carry are set; the full rows are the config store's. Keys are keyed by value, and a key whose
-// value could not be resolved is left out. Lists are in ID order.
-func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *GovernanceData {
-	virtualKeys := make(map[string]*configstoreTables.TableVirtualKey)
+// GetGovernanceData returns a snapshot of what this store holds: the records of every key, team,
+// customer and model config, in ID order, and every budget and rate limit with its live usage.
+// The records are the collections' own, so a reader needing a row column reads the row.
+func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *GovernanceSnapshot {
+	snapshot := &GovernanceSnapshot{}
 	gs.live.Collections.VirtualKeys.Range(func(k *registry.VirtualKey) bool {
-		if k.Value != "" {
-			virtualKeys[k.Value] = gs.virtualKeyView(ctx, k)
-		}
+		snapshot.VirtualKeys = append(snapshot.VirtualKeys, k)
 		return true
 	})
-	teams := make(map[string]*configstoreTables.TableTeam)
 	gs.live.Collections.Teams.Range(func(t *registry.Team) bool {
-		teams[t.ID] = &configstoreTables.TableTeam{
-			ID: t.ID, Name: t.Name, CustomerID: optionalID(t.CustomerID), RateLimitID: optionalID(t.RateLimitID),
-			CalendarAligned: t.CalendarAligned, Budgets: gs.liveBudgets(ctx, t.BudgetIDs), RateLimit: gs.LoadRateLimit(ctx, t.RateLimitID),
-		}
+		snapshot.Teams = append(snapshot.Teams, t)
 		return true
 	})
-	customers := make(map[string]*configstoreTables.TableCustomer)
 	gs.live.Collections.Customers.Range(func(c *registry.Customer) bool {
-		customers[c.ID] = &configstoreTables.TableCustomer{
-			ID: c.ID, Name: c.Name, RateLimitID: optionalID(c.RateLimitID), CalendarAligned: c.CalendarAligned,
-			Budgets: gs.liveBudgets(ctx, c.BudgetIDs), RateLimit: gs.LoadRateLimit(ctx, c.RateLimitID),
-			Teams: make([]configstoreTables.TableTeam, 0), VirtualKeys: make([]configstoreTables.TableVirtualKey, 0),
-		}
+		snapshot.Customers = append(snapshot.Customers, c)
 		return true
 	})
-	for _, vk := range virtualKeys {
-		if vk.TeamID != nil {
-			if team, exists := teams[*vk.TeamID]; exists {
-				vk.Team = team
-				team.VirtualKeyCount++
-			}
-		}
-		if vk.CustomerID != nil {
-			if customer, exists := customers[*vk.CustomerID]; exists {
-				vk.Customer = customer
-				nested := *vk
-				nested.Customer = nil
-				customer.VirtualKeys = append(customer.VirtualKeys, nested)
-			}
-		}
-	}
-	for _, team := range teams {
-		if team.CustomerID != nil {
-			if customer, exists := customers[*team.CustomerID]; exists {
-				team.Customer = customer
-				nested := *team
-				nested.Customer = nil
-				customer.Teams = append(customer.Teams, nested)
-			}
-		}
-	}
-	for _, customer := range customers {
-		sort.Slice(customer.Teams, func(i, j int) bool { return customer.Teams[i].ID < customer.Teams[j].ID })
-		sort.Slice(customer.VirtualKeys, func(i, j int) bool { return customer.VirtualKeys[i].ID < customer.VirtualKeys[j].ID })
-	}
-	usage := gs.GetGovernanceUsageData(ctx)
-	var modelConfigs []*configstoreTables.TableModelConfig
 	gs.live.Collections.ModelConfigs.Range(func(m *registry.ModelConfig) bool {
-		modelConfigs = append(modelConfigs, gs.modelConfigView(ctx, m))
+		snapshot.ModelConfigs = append(snapshot.ModelConfigs, m)
 		return true
 	})
-	var providers []*configstoreTables.TableProvider
-	gs.live.Collections.Providers.Range(func(p *registry.Provider) bool {
-		providers = append(providers, &configstoreTables.TableProvider{
-			Name: string(p.Name), BudgetID: optionalID(p.BudgetID), RateLimitID: optionalID(p.RateLimitID),
-			Budget: gs.LoadBudget(ctx, p.BudgetID), RateLimit: gs.LoadRateLimit(ctx, p.RateLimitID),
-		})
-		return true
-	})
-	sort.Slice(modelConfigs, func(i, j int) bool { return modelConfigs[i].ID < modelConfigs[j].ID })
-	sort.Slice(providers, func(i, j int) bool { return providers[i].Name < providers[j].Name })
-	return &GovernanceData{
-		VirtualKeys:  virtualKeys,
-		Teams:        teams,
-		Customers:    customers,
-		Budgets:      usage.Budgets,
-		RateLimits:   usage.RateLimits,
-		ModelConfigs: modelConfigs,
-		Providers:    providers,
-	}
+	sort.Slice(snapshot.VirtualKeys, func(i, j int) bool { return snapshot.VirtualKeys[i].ID < snapshot.VirtualKeys[j].ID })
+	sort.Slice(snapshot.Teams, func(i, j int) bool { return snapshot.Teams[i].ID < snapshot.Teams[j].ID })
+	sort.Slice(snapshot.Customers, func(i, j int) bool { return snapshot.Customers[i].ID < snapshot.Customers[j].ID })
+	sort.Slice(snapshot.ModelConfigs, func(i, j int) bool { return snapshot.ModelConfigs[i].ID < snapshot.ModelConfigs[j].ID })
+	snapshot.Budgets, snapshot.RateLimits = gs.GetGovernanceUsageData(ctx)
+	return snapshot
 }
 
-// GovernanceDataFromRows assembles the snapshot GetGovernanceData used to build from in-memory
-// copies of the configuration rows, from the rows themselves: every key (listed under its value, and
-// under its previous value while a rotation's grace period lasts), team, customer, model config and
-// provider as the config store loads them, with their budgets and rate limits replaced by the live
-// ones in liveBudgets and liveRateLimits. Admin reads that serve the store's view of the configuration use
-// it, so their responses carry every column of the rows.
+// GovernanceDataFromRows assembles GovernanceData from the configuration rows: every key, team,
+// customer and model config as the config store loads them, with their budgets and rate limits
+// replaced by the live ones in liveBudgets and liveRateLimits. The from_memory admin reads serve it,
+// so their responses carry every column of the rows and list each key once, under its ID, as the
+// database listing does, a key whose value no longer resolves included.
 func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigStore, liveBudgets map[string]*configstoreTables.TableBudget, liveRateLimits map[string]*configstoreTables.TableRateLimit) (*GovernanceData, error) {
 	src, err := loadSnapshotSources(ctx, configStore, liveBudgets, liveRateLimits)
 	if err != nil {
@@ -1380,7 +1213,7 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 		}
 		clone := *team
 		refreshTeamAssociations(&clone)
-		// Reset to 0: recomputed from the keys below, counting each listing of a key.
+		// Reset to 0: recomputed from the keys below.
 		clone.VirtualKeyCount = 0
 		teams[key.(string)] = &clone
 		return true // continue iteration
@@ -1517,37 +1350,9 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 		modelConfigsList = append(modelConfigsList, &clone)
 		return true // continue iteration
 	})
-	var providersList []*configstoreTables.TableProvider
-	src.providers.Range(func(key, value interface{}) bool {
-		p, ok := value.(*configstoreTables.TableProvider)
-		if !ok || p == nil {
-			return true // continue
-		}
-		// Cross-reference live budget/rate limit from standalone maps
-		clone := *p
-		if clone.BudgetID != nil {
-			if liveBudget, exists := src.budgets.Load(*clone.BudgetID); exists && liveBudget != nil {
-				if b, ok := liveBudget.(*configstoreTables.TableBudget); ok {
-					clone.Budget = b
-				}
-			}
-		}
-		if clone.RateLimitID != nil {
-			if liveRL, exists := src.rateLimits.Load(*clone.RateLimitID); exists && liveRL != nil {
-				if rl, ok := liveRL.(*configstoreTables.TableRateLimit); ok {
-					clone.RateLimit = rl
-				}
-			}
-		}
-		providersList = append(providersList, &clone)
-		return true // continue iteration
-	})
-	// Sort slice fields by CreatedAt so responses are sent in consistent order
+	// Sort model configs by CreatedAt so responses are sent in consistent order
 	sort.Slice(modelConfigsList, func(i, j int) bool {
 		return modelConfigsList[i].CreatedAt.Before(modelConfigsList[j].CreatedAt)
-	})
-	sort.Slice(providersList, func(i, j int) bool {
-		return providersList[i].CreatedAt.Before(providersList[j].CreatedAt)
 	})
 	return &GovernanceData{
 		VirtualKeys:  virtualKeys,
@@ -1556,7 +1361,6 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 		Budgets:      budgets,
 		RateLimits:   rateLimits,
 		ModelConfigs: modelConfigsList,
-		Providers:    providersList,
 	}, nil
 }
 
@@ -1582,7 +1386,7 @@ func (s snapshotSource) Range(fn func(key, value any) bool) {
 // snapshotSources holds the rows GovernanceDataFromRows assembles from, under the names the
 // in-memory snapshot read them by.
 type snapshotSources struct {
-	virtualKeys, teams, customers, budgets, rateLimits, modelConfigs, providers snapshotSource
+	virtualKeys, teams, customers, budgets, rateLimits, modelConfigs snapshotSource
 }
 
 // loadSnapshotSources reads the configuration rows from configStore with the loaders the store
@@ -1591,27 +1395,14 @@ type snapshotSources struct {
 func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStore, budgets map[string]*configstoreTables.TableBudget, rateLimits map[string]*configstoreTables.TableRateLimit) (*snapshotSources, error) {
 	src := &snapshotSources{
 		virtualKeys: snapshotSource{}, teams: snapshotSource{}, customers: snapshotSource{}, budgets: snapshotSource{},
-		rateLimits: snapshotSource{}, modelConfigs: snapshotSource{}, providers: snapshotSource{},
+		rateLimits: snapshotSource{}, modelConfigs: snapshotSource{},
 	}
 	keys, err := configStore.GetVirtualKeys(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load virtual keys: %w", err)
 	}
-	now := time.Now()
 	for i := range keys {
-		vk := &keys[i]
-		value := vk.Value.GetValue()
-		if value == "" {
-			continue
-		}
-		src.virtualKeys[value] = vk
-		if vk.HasActivePreviousValue(now) {
-			if prev := vk.PreviousValue.GetValue(); prev != "" && prev != value {
-				if _, taken := src.virtualKeys[prev]; !taken {
-					src.virtualKeys[prev] = vk
-				}
-			}
-		}
+		src.virtualKeys[keys[i].ID] = &keys[i]
 	}
 	teams, err := configStore.GetTeams(ctx, "")
 	if err != nil {
@@ -1634,13 +1425,6 @@ func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStor
 	for i := range modelConfigs {
 		src.modelConfigs[modelConfigs[i].ID] = &modelConfigs[i]
 	}
-	providers, err := configStore.GetProviders(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load providers: %w", err)
-	}
-	for i := range providers {
-		src.providers[providers[i].Name] = &providers[i]
-	}
 	for id, b := range budgets {
 		src.budgets[id] = b
 	}
@@ -1648,124 +1432,6 @@ func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStor
 		src.rateLimits[id] = rl
 	}
 	return src, nil
-}
-
-// grantKeys is the keys a provider grant names, as a key's view shows them: each key's row ID,
-// name, key_id, models and provider, read from the provider key records. A grant names its keys
-// by key_id only, so the view shows a key as the provider holds it now; a key the provider no
-// longer holds, or one now held by another provider, is left out. A grant of every key lists none.
-func (gs *LocalGovernanceStore) grantKeys(p *registry.ProviderGrant) []configstoreTables.TableKey {
-	keys := make([]configstoreTables.TableKey, 0, len(p.KeyIDs))
-	if p.KeyIDs.IsUnrestricted() || len(p.KeyIDs) == 0 {
-		return keys
-	}
-	for _, id := range p.KeyIDs {
-		rec, ok := gs.live.Collections.ProviderKeys.Get(id)
-		if !ok || string(rec.Provider) != p.Provider {
-			continue
-		}
-		k := configstoreTables.TableKey{ID: rec.RowID, Name: rec.Key.Name, KeyID: rec.Key.ID, Provider: string(rec.Provider), Models: rec.Key.Models,
-			Value: *schemas.NewSecretVar("")}
-		// A config's read of its keys scanned these columns and an empty value, and ran the row's
-		// read hook, which fills the defaults of the columns it left out; build and run it the same
-		// way so the key shows as that read showed it.
-		if err := k.AfterFind(nil); err != nil {
-			continue
-		}
-		keys = append(keys, k)
-	}
-	return keys
-}
-
-// virtualKeyView is a key's record as a table struct, with its live budgets and rate limit and
-// its provider configs' live ones. Its grants come from its grant set, which keeps no row identity
-// of their own: MCP configs carry no row ID, and agent and relay grants no creation time.
-func (gs *LocalGovernanceStore) virtualKeyView(ctx context.Context, k *registry.VirtualKey) *configstoreTables.TableVirtualKey {
-	active := k.Active
-	set := k.Grants
-	if set == nil {
-		set = &registry.GrantSet{}
-	}
-	vk := &configstoreTables.TableVirtualKey{
-		ID: k.ID, Name: k.Name, Value: *schemas.NewSecretVar(k.Value), IsActive: &active,
-		CalendarAligned: k.CalendarAligned, AllowAllProviders: set.AllowAllProviders,
-		DisableContentLogging: k.DisableContentLogging, Metadata: k.Metadata,
-		TeamID: optionalID(k.TeamID), CustomerID: optionalID(k.CustomerID), BusinessUnitID: optionalID(k.BusinessUnitID),
-		CreatedByUserID: optionalID(k.CreatedByUserID), RateLimitID: optionalID(k.RateLimitID),
-		Budgets: gs.liveBudgets(ctx, k.BudgetIDs), RateLimit: gs.LoadRateLimit(ctx, k.RateLimitID),
-	}
-	if k.ExpiresAt != 0 {
-		expires := time.Unix(0, k.ExpiresAt).UTC()
-		vk.ExpiresAt = &expires
-	}
-	vk.ProviderConfigs = make([]configstoreTables.TableVirtualKeyProviderConfig, len(set.Providers))
-	for i := range set.Providers {
-		p := &set.Providers[i]
-		pc := configstoreTables.TableVirtualKeyProviderConfig{
-			VirtualKeyID: k.ID, Provider: p.Provider, Weight: p.Weight, AllowedModels: p.AllowedModels,
-			BlacklistedModels: p.BlacklistedModels, AllowAllKeys: p.KeyIDs.IsUnrestricted(), Keys: gs.grantKeys(p),
-		}
-		if i < len(k.ProviderLimits) {
-			limit := &k.ProviderLimits[i]
-			pc.ID, pc.RateLimitID = limit.ConfigID, optionalID(limit.RateLimitID)
-			pc.Budgets = gs.liveBudgets(ctx, limit.BudgetIDs)
-			if limit.RateLimitID != "" {
-				pc.RateLimit = gs.LoadRateLimit(ctx, limit.RateLimitID)
-			}
-		}
-		vk.ProviderConfigs[i] = pc
-	}
-	if set.MCP != nil {
-		vk.MCPConfigs = make([]configstoreTables.TableVirtualKeyMCPConfig, len(set.MCP))
-	}
-	for i := range set.MCP {
-		m := &set.MCP[i]
-		vk.MCPConfigs[i] = configstoreTables.TableVirtualKeyMCPConfig{
-			VirtualKeyID: k.ID, MCPClientID: m.ClientRowID, ToolsToExecute: m.Tools,
-			MCPClient: configstoreTables.TableMCPClient{ID: m.ClientRowID, ClientID: m.ClientID, Name: m.ClientName},
-		}
-	}
-	if set.Agents != nil {
-		vk.AgentGrants = make([]configstoreTables.TableVirtualKeyAgentGrant, len(set.Agents))
-	}
-	for i, name := range set.Agents {
-		vk.AgentGrants[i] = configstoreTables.TableVirtualKeyAgentGrant{VirtualKeyID: k.ID, AgentName: name}
-	}
-	if set.Relays != nil {
-		vk.RelayGrants = make([]configstoreTables.TableVirtualKeyRelayGrant, len(set.Relays))
-	}
-	for i, name := range set.Relays {
-		vk.RelayGrants[i] = configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: k.ID, RelayName: name}
-	}
-	return vk
-}
-
-// modelConfigView is a model config's record as a table struct, with its live budgets and rate
-// limit.
-func (gs *LocalGovernanceStore) modelConfigView(ctx context.Context, m *registry.ModelConfig) *configstoreTables.TableModelConfig {
-	return &configstoreTables.TableModelConfig{
-		ID: m.ID, ModelName: m.ModelName, Provider: m.Provider, Scope: m.Scope, ScopeID: optionalID(m.ScopeID),
-		RateLimitID: optionalID(m.RateLimitID), CalendarAligned: m.CalendarAligned, BudgetID: optionalID(m.BudgetID),
-		Budgets: gs.liveBudgets(ctx, m.BudgetIDs), RateLimit: gs.LoadRateLimit(ctx, m.RateLimitID),
-	}
-}
-
-// liveBudgets copies the live budgets with these IDs, leaving out any this store does not hold.
-func (gs *LocalGovernanceStore) liveBudgets(ctx context.Context, ids []string) []configstoreTables.TableBudget {
-	held := gs.loadBudgets(ctx, ids)
-	out := make([]configstoreTables.TableBudget, 0, len(held))
-	for _, b := range held {
-		out = append(out, *b)
-	}
-	return out
-}
-
-// optionalID is id as the optional reference a table struct holds, nil for "".
-func optionalID(id string) *string {
-	if id == "" {
-		return nil
-	}
-	return &id
 }
 
 // GetVirtualKey returns the key presented with this value: the key whose current value it is,
@@ -1879,6 +1545,8 @@ func (gs *LocalGovernanceStore) StampVirtualKeyScope(ctx *schemas.BifrostContext
 	recordVirtualKeyIdentity(ctx, virtualKey, org)
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, virtualKey.ID)
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, virtualKey.Name)
+	// A key's holder may name only the storage locations a provider key allows (operator credentials).
+	ctx.RestrictCallerStorageLocations()
 	stampVirtualKeyContentLogging(ctx, virtualKey)
 	stampVirtualKeyMetadata(ctx, virtualKey)
 	org.stamp(ctx)
@@ -4384,35 +4052,6 @@ func (gs *LocalGovernanceStore) ChargeRateLimits(ctx context.Context, limits []s
 		}
 	}
 	return nil
-}
-
-// UpdateModelConfigInMemory seeds the budget and rate-limit usage states from mc so they are
-// visible to BumpBudgetUsageBy / BumpRateLimitUsageBy without going through the live store
-// subscription path. Intended for tests and enterprise reload paths that inject a model config
-// directly into the store.
-func (gs *LocalGovernanceStore) UpdateModelConfigInMemory(ctx context.Context, mc *configstoreTables.TableModelConfig) configstoreTables.TableModelConfig {
-	if mc == nil {
-		return configstoreTables.TableModelConfig{}
-	}
-	for i := range mc.Budgets {
-		gs.applyBudgetRecord(mc.Budgets[i].ID, &mc.Budgets[i])
-	}
-	if mc.RateLimit != nil {
-		gs.seedRateLimitState(mc.RateLimit.ID, mc.RateLimit)
-	}
-	result := *mc
-	result.Budgets = make([]configstoreTables.TableBudget, len(mc.Budgets))
-	for i := range mc.Budgets {
-		if live := gs.LoadBudget(ctx, mc.Budgets[i].ID); live != nil {
-			result.Budgets[i] = *live
-		} else {
-			result.Budgets[i] = mc.Budgets[i]
-		}
-	}
-	if mc.RateLimit != nil {
-		result.RateLimit = gs.LoadRateLimit(ctx, mc.RateLimit.ID)
-	}
-	return result
 }
 
 // limitLabel names a limit's holder for the log lines and refusals the check emits. It is what the

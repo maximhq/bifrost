@@ -1,3 +1,4 @@
+import { SafeguardClassifierForm } from "../fragments/safeguardClassifierForm";
 import Provider from "@/components/provider";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -38,13 +39,14 @@ const OPENAI_CONFIG_TAB_LABELS: Record<string, string> = {
 	azure: "OpenAI Config",
 };
 
-const availableTabs = (
+export const availableTabs = (
 	hasCustomProviderConfig: boolean,
 	hasGovernanceAccess: boolean,
 	openAIConfigTabLabel: string | undefined,
 	hasBetaHeaders: boolean,
 	hasPassthrough: boolean,
 	t: TFunction<"models">,
+	canUpdateProvider: boolean,
 ) => {
 	const tabs = [];
 	if (hasCustomProviderConfig) {
@@ -77,6 +79,7 @@ const availableTabs = (
 			label: t("providers.betaHeadersTab"),
 		});
 	}
+	if (canUpdateProvider) tabs.push({ id: "safeguards", label: t("providers.safeguardsClassifier") });
 	tabs.push({
 		id: "prompt-cache",
 		label: t("providers.promptCaching"),
@@ -111,6 +114,7 @@ const availableTabs = (
 export default function ProviderConfigSheet({ show, onCancel, provider }: Props) {
 	const { t } = useTranslation("models");
 	const [selectedTab, setSelectedTab] = useState<string | undefined>(undefined);
+	const canUpdateProvider = useRbac(RbacResource.ModelProvider, RbacOperation.Update);
 	const hasGovernanceAccess = useRbac(RbacResource.Governance, RbacOperation.View);
 	const hasCustomProviderConfig = !!provider.custom_provider_config;
 	const openAIConfigTabLabel = OPENAI_CONFIG_TAB_LABELS[provider.name];
@@ -118,8 +122,16 @@ export default function ProviderConfigSheet({ show, onCancel, provider }: Props)
 	const hasPassthrough = passthroughRoutePrefix(provider) !== undefined;
 
 	const tabs = useMemo(() => {
-		return availableTabs(hasCustomProviderConfig, hasGovernanceAccess, openAIConfigTabLabel, hasBetaHeaders, hasPassthrough, t);
-	}, [hasCustomProviderConfig, hasGovernanceAccess, openAIConfigTabLabel, hasBetaHeaders, hasPassthrough, t]);
+		return availableTabs(
+			hasCustomProviderConfig,
+			hasGovernanceAccess,
+			openAIConfigTabLabel,
+			hasBetaHeaders,
+			hasPassthrough,
+			t,
+			canUpdateProvider,
+		);
+	}, [hasCustomProviderConfig, hasGovernanceAccess, openAIConfigTabLabel, hasBetaHeaders, hasPassthrough, t, canUpdateProvider]);
 
 	useEffect(() => {
 		setSelectedTab((previousTab) => {
@@ -189,6 +201,11 @@ export default function ProviderConfigSheet({ show, onCancel, provider }: Props)
 							<TabsContent value="beta-headers">
 								<BetaHeadersFormFragment provider={provider} />
 							</TabsContent>
+							{canUpdateProvider && (
+								<TabsContent value="safeguards">
+									<SafeguardClassifierForm provider={provider} />
+								</TabsContent>
+							)}
 							<TabsContent value="prompt-cache">
 								<PromptCacheFormFragment provider={provider} />
 							</TabsContent>

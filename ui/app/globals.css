@@ -846,3 +846,9 @@ div.content-container:has(.no-border-parent) #trial-notification-banner {
 		animation: none;
 	}
 }
+/* A tooltip marked pointer-events-none lets clicks through to what it covers. Radix positions it in
+   a wrapper of its own, which takes clicks (and hands them to the trigger's row through the portal)
+   unless it lets them through too. */
+[data-radix-popper-content-wrapper]:has(> [data-slot="tooltip-content"].pointer-events-none) {
+	pointer-events: none;
+}
