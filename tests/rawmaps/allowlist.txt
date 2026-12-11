@@ -29,6 +29,7 @@ syncmap	core/mcp	MCPManager.pendingRenegotiation	core: OSS core cannot import li
 syncmap	core/mcp	MCPManager.perCallConns	core: OSS core cannot import livestore
 syncmap	core/mcp	MCPManager.reconnectingClients	core: OSS core cannot import livestore
 lockedmap	core/mcp	memoryDiscoveryStore.discoveries	core: OSS core cannot import livestore
+pkgsyncmap	core/mcp	progressRoutes	core: OSS core cannot import livestore; inflight: maps progress tokens to the call that sent them, removed when the call ends
 lockedmap	core/network	HTTPClientFactory.fasthttpClients	core: OSS core cannot import livestore
 lockedmap	core/network	HTTPClientFactory.httpClients	core: OSS core cannot import livestore
 lockedmap	core/network	HTTPClientFactory.liveFasthttp	core: OSS core cannot import livestore
@@ -36,7 +37,6 @@ lockedmap	core/network	HTTPClientFactory.liveHTTP	core: OSS core cannot import l
 lockedmap	core/providers/anthropic	anthropicStreamDeltaPromptUsageLedger.absent	core: OSS core cannot import livestore
 pkgsyncmap	core/providers/anthropic	anthropicStreamDeltaPromptUsageLedgers	core: OSS core cannot import livestore
 syncmap	core/providers/azure	AzureProvider.credentials	core: OSS core cannot import livestore
-pkgsyncmap	core/providers/bedrock	assumeRoleCredsCache	core: OSS core cannot import livestore
 lockedmap	core/providers/bedrock	bedrockInvokeStreamState.openedBlocks	core: OSS core cannot import livestore
 lockedmap	core/providers/bedrock	signingKeyCache.cache	core: OSS core cannot import livestore
 syncmap	core/providers/databricks	DatabricksProvider.responsesUnsupported	core: OSS core cannot import livestore
@@ -50,6 +50,8 @@ syncmap	core/providers/utils	fasthttpRoundTripper.schemes	core: OSS core cannot 
 pkgsyncmap	core/providers/utils	fetchClients	core: OSS core cannot import livestore
 pkgsyncmap	core/providers/utils	requestContexts	core: OSS core cannot import livestore
 pkgsyncmap	core/providers/utils	streamPreambles	core: OSS core cannot import livestore
+pkgsyncmap	core/providers/utils/awsauth	assumeRoleProviders	core: OSS core cannot import livestore; AWS AssumeRole credential provider per role and source credential, built on first use
+pkgsyncmap	core/providers/utils/awsauth	defaultChainProviders	core: OSS core cannot import livestore; AWS default-chain credential provider per region, built on first use and dropped when a fetch fails
 syncmap	core/providers/utils/tokencache	Cache.slots	core: OSS core cannot import livestore
 syncmap	core/providers/vertex	VertexProvider.tokenSources	core: OSS core cannot import livestore
 atomicmaps	core/relay	Manager.endpoints	decided: compiled relay endpoints, a handle map
@@ -113,6 +115,7 @@ syncmap	framework/tracing	Tracer.deferredCompletions	inflight: traces and spans 
 syncmap	framework/tracing	Tracer.flushHolds	inflight: traces and spans being built
 lockedmap	framework/vectorstore	ChromemStore.namespaceDimensions	backend: the vector store backends' own bookkeeping
 lockedmap	framework/vectorstore	ChromemStore.snapshots	backend: the vector store backends' own bookkeeping
+lockedmap	framework/vectorstore	PgVectorStore.namespaces	backend: the vector store backends' own bookkeeping
 lockedmap	framework/vectorstore	PineconeStore.namespaces	backend: the vector store backends' own bookkeeping
 lockedmap	framework/vectorstore	RedisStore.namespaceFieldTypes	backend: the vector store backends' own bookkeeping
 lockedmap	framework/warp	ManagementCatalog.byName	config: built once from the management spec, then only read
@@ -137,6 +140,7 @@ syncmap	plugins/logging	LoggerPlugin.pendingLogsToInject	inflight: pending log e
 syncmap	plugins/logging	LoggerPlugin.pendingMCPLogsToInject	inflight: pending log entries per request
 syncmap	plugins/logging	LoggerPlugin.pendingRelayLogsToInject	inflight: pending log entries per request
 syncmap	plugins/logging	LoggerPlugin.provisionalMCPArguments	inflight: tool arguments before the MCP log row exists
+syncmap	plugins/logging	LoggerPlugin.relaySettling	inflight: relay+job settle deduplication, dropped when the settle finishes
 lockedmap	plugins/maxim	Plugin.loggers	handle: Maxim SDK loggers per repository
 lockedmap	plugins/mocker	MockerPlugin.ruleHits	decided: test plugin depending only on core; not worth a framework dependency
 atomicmaps	plugins/routing	RoutingPlugin.routers	handle: compiled model router runtimes (classifiers, capture), rebuilt from the router collection
@@ -182,6 +186,7 @@ pkgmap	transports/bifrost-http/handlers	scopeNameResolvers	registry: resolvers r
 lockedmap	transports/bifrost-http/handlers	skillsGitRepoCache.entries	handle: reference-counted temporary git repositories on disk
 lockedmap	transports/bifrost-http/handlers	webrtcRelayRegistry.relays	handle: open WebRTC relays
 pkgsyncmap	transports/bifrost-http/handlers	wildcardRegexpCache	handle: compiled origin patterns
+pkgsyncmap	transports/bifrost-http/integrations	genAIInteractionsStreams	inflight: per-request GenAI interactions stream state, removed when the stream ends
 atomicmaps	transports/bifrost-http/lib	Config.ConfigMarshallers	decided: derived plugin marshaller index, rebuilt on plugin change
 atomicmaps	transports/bifrost-http/lib	Config.headerMatcher	decided: compiled header matcher, a memo once client config is a store singleton
 lockedmap	transports/bifrost-http/lib	Config.pluginOrderMap	decided: plugin ordering metadata, kept as a map

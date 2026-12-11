@@ -2,7 +2,7 @@
 // Generate the semantic cache wiring Postman collection.
 //
 // The collection drives the semantic_cache plugin end to end against a clean server whose
-// vector store is Redis or Weaviate; run-newman-semantic-cache-wiring-tests.sh boots one server
+// vector store is Redis, Weaviate or pgvector; run-newman-semantic-cache-wiring-tests.sh boots one server
 // per store and runs this same collection against each. Folders, in order:
 //
 //   P  preconditions and the providers every later folder uses
@@ -149,7 +149,7 @@ const chatStream = (prompt, extra = {}) => chat(prompt, { max_tokens: 12, stream
 const responses = (input, extra = {}) => ({ model: MODEL, input, max_output_tokens: 16, temperature: 0, ...extra });
 const text = (prompt, extra = {}) => ({ model: TEXT_MODEL, prompt, max_tokens: 8, temperature: 0, ...extra });
 const embedding = (input, extra = {}) => ({ model: `openai/${EMBED_MODEL}`, input, ...extra });
-const image = (prompt) => ({ model: "openai/gpt-image-1.5", prompt, size: "1024x1024", quality: "low", n: 1 });
+const image = (prompt) => ({ model: "openai/gpt-image-2", prompt, size: "1024x1024", quality: "low", n: 1 });
 
 // Two tiny solid-color PNGs as data URLs, so the image-attachment rows never depend on a remote
 // fetch by the provider.
@@ -746,6 +746,22 @@ function folderH() {
     write("H12 the header key writes", "chat", body("H12"), [H.key("h12")], { save: "h12" }),
     hit("H12 the header key hits", "chat", body("H12"), [H.key("h12")], { same: "h12" }),
     miss("H12 the default bucket is untouched", "chat", body("H12"), [], { distinct: ["h12"] }),
+    write("H13 write without prewarm", "chat", body("H13"), [H.key("h13")], { save: "h13" }),
+    hit("H13 normal read hits", "chat", body("H13"), [H.key("h13")], { same: "h13" }),
+    infer("H13 prewarm request bypasses the cache (outcome none)", "chat", chat("H13: prewarm bypass", { prompt_cache_options: { prewarm: true } }), [H.key("h13")], { outcome: "none" }),
+    infer("H13 prewarm on a stream bypasses the cache (outcome none)", "chat", chatStream("H13: prewarm bypass", { prompt_cache_options: { prewarm: true } }), [H.key("h13")], { outcome: "none" }),
+    write("H13 responses write without prewarm", "responses", responses("H13: responses write"), [H.key("h13r")], { save: "h13r" }),
+    hit("H13 responses normal read hits", "responses", responses("H13: responses write"), [H.key("h13r")], { same: "h13r" }),
+    infer("H13 prewarm on responses bypasses the cache (outcome none)", "responses", responses("H13: responses write", { prompt_cache_options: { prewarm: true } }), [H.key("h13r")], { outcome: "none" }),
+    write("H14 write without comparison_response_id", "chat", body("H14"), [H.key("h14")], { save: "h14" }),
+    hit("H14 same request hits", "chat", body("H14"), [H.key("h14")], { same: "h14" }),
+    write("H14 comparison_response_id changes the hash: different entry", "chat", chat("H14: comparison_response_id", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14")], { save: "h14r", distinct: ["h14"] }),
+    hit("H14 comparison_response_id entry hits with the same id", "chat", chat("H14: comparison_response_id", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14")], { same: "h14r" }),
+    miss("H14 different comparison_response_id misses", "chat", chat("H14: comparison_response_id", { prompt_cache_options: { comparison_response_id: "resp_ref_2" } }), [H.key("h14")], { distinct: ["h14", "h14r"] }),
+    write("H14 responses write without comparison_response_id", "responses", responses("H14: responses comparison"), [H.key("h14resp")], { save: "h14resp" }),
+    write("H14 responses comparison_response_id changes the hash: different entry", "responses", responses("H14: responses comparison", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14resp")], { save: "h14respr", distinct: ["h14resp"] }),
+    hit("H14 responses comparison_response_id entry hits with the same id", "responses", responses("H14: responses comparison", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14resp")], { same: "h14respr" }),
+    miss("H14 responses different comparison_response_id misses", "responses", responses("H14: responses comparison", { prompt_cache_options: { comparison_response_id: "resp_ref_2" } }), [H.key("h14resp")], { distinct: ["h14resp", "h14respr"] }),
     putPlugin("H cleanup: direct baseline", DIRECT())
   );
   return folder("H: per-request headers", items);
@@ -1141,20 +1157,30 @@ function folderS() {
     putPlugin("S26 embedding provider with an invalid key", SEMANTIC({ provider: BADEMBED })),
     write("S26 the request still succeeds and writes", "chat", chat(p1.canonical), [H.key("s26")], { save: "s26", saveReq: "s26a", embedding: false }),
     hit("S26 the exact repeat hits direct", "chat", chat(p1.canonical), [H.key("s26")], { same: "s26", saveReq: "s26b" }),
-    logRow("S26 the write's log row has the plugin warning", "s26a", {
+    logRow("S26 the write's log row has the bounded plugin warning", "s26a", {
       outcome: "miss",
       same: "s26",
-      pluginLogs: { plugin: "semantic_cache", level: "warn", includes: "failed to generate embedding" },
+      pluginLogs: {
+        plugin: "semantic_cache",
+        level: "warn",
+        includes: "failed to generate embedding: authentication failed (status=401",
+        excludes: ['"is_bifrost_error"', "Incorrect API key"],
+      },
     }),
     logRow("S26 the hit's log row has no warning", "s26b", { outcome: "direct", same: "s26", pluginLogs: { plugin: "semantic_cache", level: "warn", absent: true } }),
     putPlugin("S27 semantic baseline", SEMANTIC()),
     api("S27 delete the embedding provider", "DELETE", ["api", "providers", EMBED], null, { status: [200, 204] }),
     write("S27 the request still succeeds and writes", "chat", chat(p2.canonical), [H.key("s27")], { save: "s27", saveReq: "s27a", embedding: false }),
     hit("S27 the exact repeat hits direct", "chat", chat(p2.canonical), [H.key("s27")], { same: "s27" }),
-    logRow("S27 the write's log row has the plugin warning", "s27a", {
+    logRow("S27 the write's log row has the bounded plugin warning", "s27a", {
       outcome: "miss",
       same: "s27",
-      pluginLogs: { plugin: "semantic_cache", level: "warn", includes: "failed to generate embedding" },
+      pluginLogs: {
+        plugin: "semantic_cache",
+        level: "warn",
+        includes: "failed to generate embedding: provider or key not configured",
+        excludes: ['"is_bifrost_error"'],
+      },
     }),
     api("S27 recreate the embedding provider", "POST", ["api", "providers"], { provider: EMBED, custom_provider_config: { base_provider_type: "openai", is_key_less: false } }, { status: [200, 201] }),
     api("S27 recreate the embedding key", "POST", ["api", "providers", EMBED, "keys"], { name: `${EMBED}-key`, value: "env.OPENAI_API_KEY", models: ["*"], weight: 1 }, { status: [200, 201] }),
@@ -1248,7 +1274,7 @@ const collection = buildCollection({
   id: "bifrost-semantic-cache-wiring",
   name: "Bifrost Semantic Cache Wiring",
   description:
-    "End-to-end semantic_cache plugin coverage against one vector store (Redis or Weaviate): plugin " +
+    "End-to-end semantic_cache plugin coverage against one vector store (Redis, Weaviate or pgvector): plugin " +
     "management, direct and semantic caching across every cacheable request type, streams, per-request " +
     "headers, clear endpoints, x-bifrost-cache-* response headers, identity scoping and the logs. " +
     "Machine-generated by runners/build-semantic-cache-wiring.mjs - do not hand-edit.",

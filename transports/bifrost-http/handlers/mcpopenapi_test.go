@@ -52,11 +52,18 @@ const petstoreSpecYAML = "openapi: 3.0.3\ninfo:\n  title: Petstore YAML\n  versi
 // the runtime would have synthesized from.
 type openAPIRecordingManager struct {
 	MCPManager
-	live      *livestore.Store // when set, an add or update loads the client's row, as the server does
-	added     []*schemas.MCPClientConfig
-	updated   []*schemas.MCPClientConfig
-	refreshed []string
-	updateErr error // when set, UpdateMCPClient fails with it and records nothing
+	live        *livestore.Store // when set, an add or update loads the client's row, as the server does
+	added       []*schemas.MCPClientConfig
+	updated     []*schemas.MCPClientConfig
+	refreshed   []string
+	reconnected []*schemas.MCPClientConfig
+	updateErr   error // when set, UpdateMCPClient fails with it and records nothing
+	addErr      error // when set, AddMCPClient records the client and fails with it
+}
+
+func (m *openAPIRecordingManager) UpdateMCPClientCredentials(_ context.Context, _ string, c *schemas.MCPClientConfig, _ ...livestore.RefreshOption) error {
+	m.reconnected = append(m.reconnected, c)
+	return nil
 }
 
 // loadRow loads an MCP client's row into the live store, as the server does after the runtime
@@ -74,14 +81,18 @@ func (m *openAPIRecordingManager) RefreshMCPClientTools(_ context.Context, id st
 	return 0, nil
 }
 
-// AddMCPClient records the client and loads its row, as the server does once the runtime has it.
-func (m *openAPIRecordingManager) AddMCPClient(ctx context.Context, c *schemas.MCPClientConfig) error {
+// AddMCPClient records the client and loads its row, as the server does once the runtime has
+// it, or fails with addErr when set.
+func (m *openAPIRecordingManager) AddMCPClient(ctx context.Context, c *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	m.added = append(m.added, c)
+	if m.addErr != nil {
+		return m.addErr
+	}
 	return m.loadRow(ctx, c.ID)
 }
 
 // UpdateMCPClient records the edit and loads the client's row, or fails with updateErr when set.
-func (m *openAPIRecordingManager) UpdateMCPClient(ctx context.Context, id string, c *schemas.MCPClientConfig) error {
+func (m *openAPIRecordingManager) UpdateMCPClient(ctx context.Context, id string, c *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	if m.updateErr != nil {
 		return m.updateErr
 	}
@@ -106,13 +117,12 @@ func (m *openAPIRecordingManager) VerifyHeadersConnection(_ context.Context, c *
 func newOpenAPITestHandler(t *testing.T) (*MCPHandler, *openAPIRecordingManager) {
 	t.Helper()
 	SetLogger(&mockLogger{})
-	store := libtest.FromStore(t, &lib.Config{
-		ConfigStore:  newRealOAuth2Store(t),
-		ClientConfig: &configstore.ClientConfig{},
-		MCPConfig:    &schemas.MCPConfig{},
-	})
+	store := libtest.FromStore(t, libtest.WithSettings(t, &lib.Config{ConfigStore: newRealOAuth2Store(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}))
+	store.OAuthProvider = newTestOAuthProvider(t, store.ConfigStore, &mockLogger{})
+	store.MCPHeadersProvider = newTestHeadersProvider(t, store.ConfigStore, &mockLogger{})
+	store.MCPPerUserDiscoveryStore = newTestPerUserDiscovery(t, store.ConfigStore, &mockLogger{})
 	mgr := &openAPIRecordingManager{live: store.LiveStore}
-	h := &MCPHandler{store: store, mcpManager: mgr}
+	h := &MCPHandler{store: store, manager: mgr, governanceManager: pricingOverrideTestGovernanceManager{}}
 	return h, mgr
 }
 
@@ -125,7 +135,7 @@ func loadMCPClient(t *testing.T, h *MCPHandler, id string) {
 // storeMCPClient writes client as a new row and loads it into the handler's live store.
 func storeMCPClient(t *testing.T, h *MCPHandler, client *schemas.MCPClientConfig) {
 	t.Helper()
-	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(context.Background(), client))
+	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(context.Background(), client, nil))
 	loadMCPClient(t, h, client.ID)
 }
 
@@ -325,7 +335,7 @@ func TestOpenAPISpec_ConfiguredMaxSpecSize(t *testing.T) {
 		"openapi_config":   map[string]any{"spec": padded},
 	})
 
-	h.store.ClientConfig.MCPOpenAPIMaxSpecMB = 1
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPOpenAPIMaxSpecMB = 1 })
 	status, body := doMCPRequest(t, h.previewOpenAPISpec, fasthttp.MethodPost, string(preview), "", false)
 	assert.Equal(t, fasthttp.StatusRequestEntityTooLarge, status, body)
 	assert.Contains(t, body, fmt.Sprintf("exceeds %d bytes", 1<<20))
@@ -333,7 +343,7 @@ func TestOpenAPISpec_ConfiguredMaxSpecSize(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusRequestEntityTooLarge, status, body)
 	assert.Empty(t, mgr.added)
 
-	h.store.ClientConfig.MCPOpenAPIMaxSpecMB = 0
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPOpenAPIMaxSpecMB = 0 })
 	status, body = doMCPRequest(t, h.previewOpenAPISpec, fasthttp.MethodPost, string(preview), "", false)
 	assert.Equal(t, fasthttp.StatusOK, status, body)
 	status, body = doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(create), "", false)
@@ -377,6 +387,26 @@ func TestAddMCPClient_OpenAPI_CreatesClientFromSpec(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, stored.OpenAPIConfig)
 	assert.JSONEq(t, petstoreSpecJSON, stored.OpenAPIConfig.Spec, "the row carries the document")
+}
+
+// TestAddMCPClient_OpenAPI_AWSSigV4: an OpenAPI client may sign its upstream API
+// calls with aws_sigv4 (API Gateway with IAM auth); the block reaches the manager.
+func TestAddMCPClient_OpenAPI_AWSSigV4(t *testing.T) {
+	h, mgr := newOpenAPITestHandler(t)
+	payload := map[string]any{
+		"name":             "iam_api",
+		"connection_type":  "openapi",
+		"auth_type":        "aws_sigv4",
+		"aws_sigv4":        map[string]string{"region": "us-east-1", "service": "execute-api"},
+		"tools_to_execute": []string{"*"},
+		"openapi_config":   map[string]any{"spec": petstoreSpecJSON, "base_url": "https://abc123.execute-api.us-east-1.amazonaws.com/prod"},
+	}
+	body, _ := json.Marshal(payload)
+	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(body), "", false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	require.Len(t, mgr.added, 1)
+	require.NotNil(t, mgr.added[0].AWSSigV4)
+	assert.Equal(t, "execute-api", mgr.added[0].AWSSigV4.Service)
 }
 
 func TestAddMCPClient_OpenAPI_SpecURLIsInlinedOnCreate(t *testing.T) {
@@ -761,7 +791,8 @@ func TestFlowSubmit_OpenAPIPerUserHeadersSavesWithoutMCPHandshake(t *testing.T) 
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))
 
-	headersHandler := NewMCPPerUserHeadersHandler(mgr, nil, h.store, nil)
+	headersHandler, err := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
+	require.NoError(t, err)
 	status, respBody := doMCPRequest(t, headersHandler.flowSubmit, fasthttp.MethodPost, `{"headers":{"x-user-token":"abc"}}`, flow.ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	cred, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
@@ -784,11 +815,12 @@ func TestFlowSubmit_ExpiredFlowIsGone(t *testing.T) {
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))
 
-	headersHandler := NewMCPPerUserHeadersHandler(mgr, nil, h.store, nil)
+	headersHandler, err := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
+	require.NoError(t, err)
 	status, respBody := doMCPRequest(t, headersHandler.flowSubmit, fasthttp.MethodPost, `{"headers":{"x-user-token":"abc"}}`, flow.ID, false)
 	assert.Equal(t, fasthttp.StatusGone, status, respBody)
 	assert.Contains(t, respBody, "Headers submission flow has expired; restart from the API error link")
-	_, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
+	_, err = h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
 	assert.ErrorContains(t, err, "credential not found", "nothing is saved for an expired flow")
 }
 
@@ -930,7 +962,7 @@ func TestOpenAPICredentialSecretReferences(t *testing.T) {
 	assert.Equal(t, []string{"openapi_config.security_credentials.ApiKey.value", "openapi_config.security_credentials.Basic.password"}, refs)
 	assert.Nil(t, openAPICredentialSecretReferences(nil))
 
-	full := mcpClientSecretReferences(nil, nil, nil, nil, nil, &schemas.MCPOpenAPIConfig{SecurityCredentials: map[string]schemas.MCPOpenAPICredential{"ApiKey": {Value: &env}}})
+	full := mcpClientSecretReferences(nil, nil, nil, nil, nil, nil, &schemas.MCPOpenAPIConfig{SecurityCredentials: map[string]schemas.MCPOpenAPICredential{"ApiKey": {Value: &env}}})
 	assert.Equal(t, []string{"openapi_config.security_credentials.ApiKey.value"}, full)
 }
 
@@ -1117,6 +1149,20 @@ func TestUpdateMCPClient_OpenAPI_AuthBypassedRetargetCannotReuseStoredSecrets(t 
 			"openapi_config": map[string]any{"spec": spec}})
 		status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, retarget, id, true)
 		assert.Equal(t, fasthttp.StatusForbidden, status, respBody)
+	})
+	t.Run("aws_sigv4", func(t *testing.T) {
+		// Created by an admin; nothing is stored but the identity it signs with.
+		h, mgr := newOpenAPITestHandler(t)
+		createBody, _ := json.Marshal(map[string]any{"name": "petstore", "connection_type": "openapi", "auth_type": "aws_sigv4", "tools_to_execute": []string{"listPets"},
+			"aws_sigv4": map[string]any{"region": "us-east-1", "service": "execute-api"}, "openapi_config": map[string]any{"spec": spec}})
+		status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(createBody), "", false)
+		require.Equal(t, fasthttp.StatusOK, status, respBody)
+		loadMCPClient(t, h, mgr.added[0].ID)
+		status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, retarget, mgr.added[0].ID, true)
+		assert.Equal(t, fasthttp.StatusForbidden, status, respBody)
+		assert.Contains(t, respBody, "signed with Bifrost's own AWS identity")
+		status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, retarget, mgr.added[0].ID, false)
+		assert.Equal(t, fasthttp.StatusOK, status, "an authenticated admin may retarget it: "+respBody)
 	})
 	t.Run("credentials replaced", func(t *testing.T) {
 		h, id := setup(t, nil)
