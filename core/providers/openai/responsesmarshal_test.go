@@ -246,6 +246,27 @@ func TestNormalizeReasoningEffortHonorsProviderCapabilityRecord(t *testing.T) {
 	}
 }
 
+// TestOpenAIRequestsOmitReasoningBlockBinding: reasoning.block_binding is Anthropic's
+// thinking.block_binding, so neither OpenAI wire shape may carry it.
+func TestOpenAIRequestsOmitReasoningBlockBinding(t *testing.T) {
+	binding := &schemas.ReasoningBlockBinding{PrefixMismatchBehavior: schemas.Ptr("drop_block")}
+	responses, err := (&OpenAIResponsesRequest{
+		Model: "gpt-5", Input: OpenAIResponsesRequestInput{OpenAIResponsesRequestInputStr: schemas.Ptr("hi")},
+		ResponsesParameters: schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high"), BlockBinding: binding}},
+	}).MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, "high", gjson.GetBytes(responses, "reasoning.effort").String())
+	require.False(t, gjson.GetBytes(responses, "reasoning.block_binding").Exists(), "responses body: %s", responses)
+
+	chat, err := (&OpenAIChatRequest{
+		Model: "gpt-5", Messages: []OpenAIMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		ChatParameters: schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr("high"), BlockBinding: binding}},
+	}).MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, "high", gjson.GetBytes(chat, "reasoning_effort").String())
+	require.False(t, strings.Contains(string(chat), "block_binding"), "chat body: %s", chat)
+}
+
 func TestOpenAIResponsesRequest_MarshalJSON_InputStringForm(t *testing.T) {
 	tests := []struct {
 		name        string

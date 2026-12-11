@@ -583,6 +583,9 @@ func (m *ToolsManager) ParseAndAddToolsToRequest(ctx *schemas.BifrostContext, re
 		if _, ok := connectNames[toolName]; ok {
 			schemas.AppendToContextList(ctx, addedConnectToolsKey, toolName)
 		}
+		if toolName == ToolTypeListToolFiles {
+			ctx.SetValue(addedCatalogueToolKey, true)
+		}
 	}
 
 	if len(availableTools) == 0 {
@@ -626,6 +629,13 @@ func (m *ToolsManager) ParseAndAddToolsToRequest(ctx *schemas.BifrostContext, re
 					recordAdded(toolName)
 					// Update the duplicate check map to prevent duplicates within MCP tools as well
 					markToolSeenInDuplicateCheckMap(duplicateCheckMap, toolName, integrationUserAgentStr)
+				} else if refreshesCatalogueTool(ctx, toolName) {
+					if i := slices.IndexFunc(tools, func(tool schemas.ChatTool) bool {
+						return tool.Function != nil && tool.Function.Name == toolName
+					}); i >= 0 {
+						tools = slices.Clone(tools)
+						tools[i] = mcpTool
+					}
 				}
 			}
 			req.ChatRequest.Params.Tools = tools
@@ -671,6 +681,13 @@ func (m *ToolsManager) ParseAndAddToolsToRequest(ctx *schemas.BifrostContext, re
 					tools = append(tools, *responsesTool)
 					recordAdded(toolName)
 					markToolSeenInDuplicateCheckMap(duplicateCheckMap, toolName, integrationUserAgentStr)
+				} else if refreshesCatalogueTool(ctx, toolName) {
+					if i := slices.IndexFunc(tools, func(tool schemas.ResponsesTool) bool {
+						return tool.Name != nil && *tool.Name == toolName
+					}); i >= 0 {
+						tools = slices.Clone(tools)
+						tools[i] = *mcpTool.ToResponsesTool()
+					}
 				}
 			}
 			req.ResponsesRequest.Params.Tools = tools
@@ -720,6 +737,22 @@ func dropStaleConnectTools(ctx *schemas.BifrostContext, req *schemas.BifrostRequ
 			return tool.Name != nil && stale(*tool.Name)
 		})
 	}
+}
+
+// addedCatalogueToolKey marks, on a request's context, that Bifrost added listToolFiles to the
+// request. Its description carries the catalogue of the code mode servers the caller reaches, so a
+// later turn of the agent loop replaces it with that turn's listing: a server connected during the
+// request is then named. A listToolFiles the caller defined is never marked, and stays the caller's.
+const addedCatalogueToolKey schemas.BifrostContextKey = "bifrost-mcp-added-catalogue-tool"
+
+// refreshesCatalogueTool reports whether toolName is the listToolFiles an earlier turn of this
+// request added, which this turn's listing replaces.
+func refreshesCatalogueTool(ctx *schemas.BifrostContext, toolName string) bool {
+	if toolName != ToolTypeListToolFiles {
+		return false
+	}
+	added, _ := ctx.Value(addedCatalogueToolKey).(bool)
+	return added
 }
 
 // serverInstructionsInjected reports whether an earlier turn of this request already
