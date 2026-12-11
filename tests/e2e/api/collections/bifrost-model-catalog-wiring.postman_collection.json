@@ -14069,8 +14069,104 @@
           }
         },
         {
-          "id": "catwiring-gnani-pattern-alias-04-assert-provider-models",
-          "name": "04. provider expands only the alias with a supported target [gnani-pattern-alias]",
+          "id": "catwiring-gnani-pattern-alias-04-assert-model-details",
+          "name": "04. model details expose the alias before the key update [gnani-pattern-alias]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [\"catalog-evon\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"evon-v3.5\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. model details expose the alias before the key update [gnani-pattern-alias]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. model details expose the alias before the key update [gnani-pattern-alias]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-pattern-alias-05-assert-provider-models",
+          "name": "05. provider expands only the alias with a supported target [gnani-pattern-alias]",
           "event": [
             {
               "listen": "test",
@@ -14085,7 +14181,7 @@
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"04. provider expands only the alias with a supported target [gnani-pattern-alias]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"05. provider expands only the alias with a supported target [gnani-pattern-alias]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -14113,8 +14209,8 @@
           }
         },
         {
-          "id": "catwiring-gnani-pattern-alias-05-update-key",
-          "name": "05. update key k1 [gnani-pattern-alias]",
+          "id": "catwiring-gnani-pattern-alias-06-update-key",
+          "name": "06. update key k1 [gnani-pattern-alias]",
           "event": [
             {
               "listen": "test",
@@ -14123,7 +14219,7 @@
                 "exec": [
                   "var acceptable = [200];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias]\";",
-                  "pm.test(\"05. update key k1 [gnani-pattern-alias]\", function () {",
+                  "pm.test(\"06. update key k1 [gnani-pattern-alias]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -14159,8 +14255,8 @@
           }
         },
         {
-          "id": "catwiring-gnani-pattern-alias-06-assert-models",
-          "name": "06. management catalog applies the changed key gate [gnani-pattern-alias]",
+          "id": "catwiring-gnani-pattern-alias-07-assert-models",
+          "name": "07. management catalog applies the changed key gate [gnani-pattern-alias]",
           "event": [
             {
               "listen": "prerequest",
@@ -14213,7 +14309,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"06. management catalog applies the changed key gate [gnani-pattern-alias]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"07. management catalog applies the changed key gate [gnani-pattern-alias]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -14221,7 +14317,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"06. management catalog applies the changed key gate [gnani-pattern-alias]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"07. management catalog applies the changed key gate [gnani-pattern-alias]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -14254,8 +14350,104 @@
           }
         },
         {
-          "id": "catwiring-gnani-pattern-alias-07-assert-provider-models",
-          "name": "07. provider excludes the blacklisted alias [gnani-pattern-alias]",
+          "id": "catwiring-gnani-pattern-alias-08-assert-model-details",
+          "name": "08. model details expose Evon and remove the blacklisted alias [gnani-pattern-alias]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"gnani\";",
+                  "  var expectSubset = [\"evon-v3.5\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"catalog-evon\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"08. model details expose Evon and remove the blacklisted alias [gnani-pattern-alias]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"08. model details expose Evon and remove the blacklisted alias [gnani-pattern-alias]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=gnani&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "gnani"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-gnani-pattern-alias-09-assert-provider-models",
+          "name": "09. provider excludes the blacklisted alias [gnani-pattern-alias]",
           "event": [
             {
               "listen": "test",
@@ -14270,7 +14462,7 @@
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"07. provider excludes the blacklisted alias [gnani-pattern-alias]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"09. provider excludes the blacklisted alias [gnani-pattern-alias]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -14298,8 +14490,8 @@
           }
         },
         {
-          "id": "catwiring-gnani-pattern-alias-08-delete-provider",
-          "name": "08. delete provider [gnani-pattern-alias]",
+          "id": "catwiring-gnani-pattern-alias-10-delete-provider",
+          "name": "10. delete provider [gnani-pattern-alias]",
           "event": [
             {
               "listen": "test",
@@ -14308,7 +14500,7 @@
                 "exec": [
                   "var acceptable = [200,204];",
                   "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias]\";",
-                  "pm.test(\"08. delete provider [gnani-pattern-alias]\", function () {",
+                  "pm.test(\"10. delete provider [gnani-pattern-alias]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -14333,8 +14525,8 @@
           }
         },
         {
-          "id": "catwiring-gnani-pattern-alias-09-assert-models",
-          "name": "09. removing the provider clears its catalog entries [gnani-pattern-alias]",
+          "id": "catwiring-gnani-pattern-alias-11-assert-models",
+          "name": "11. removing the provider clears its catalog entries [gnani-pattern-alias]",
           "event": [
             {
               "listen": "prerequest",
@@ -14387,7 +14579,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"09. removing the provider clears its catalog entries [gnani-pattern-alias]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"11. removing the provider clears its catalog entries [gnani-pattern-alias]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -14395,7 +14587,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"09. removing the provider clears its catalog entries [gnani-pattern-alias]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"11. removing the provider clears its catalog entries [gnani-pattern-alias]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]

@@ -239,6 +239,10 @@ function routeAssertLines(sid, step, jsNameOf) {
         `if (!ri.resolved_key_alias || ri.resolved_key_alias.model_id !== ${JSON.stringify(step.expectResolvedModelId)}) { throw new Error('resolved_key_alias=' + JSON.stringify(ri.resolved_key_alias)); }`
       );
     }
+    if (step.expectDirectModel) {
+      lines.push(`var directModel = pm.variables.replaceIn(${JSON.stringify(step.model)});`);
+      lines.push("if (ri.model !== directModel || ri.resolved_key_alias) { throw new Error('expected direct route for ' + directModel + ': ' + JSON.stringify(ri)); }");
+    }
     if (step.expectIsFallback != null) {
       lines.push(`if (Boolean(ri.is_fallback) !== ${JSON.stringify(step.expectIsFallback)}) { throw new Error('is_fallback=' + ri.is_fallback); }`);
     }
@@ -262,7 +266,8 @@ function routeAssertLines(sid, step, jsNameOf) {
     lines.push("if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }");
   }
   if (step.expectErrorMessage != null) {
-    lines.push(`if (msg !== ${JSON.stringify(step.expectErrorMessage)}) { throw new Error('error message=' + msg); }`);
+    lines.push(`var expectedMessage = pm.variables.replaceIn(${JSON.stringify(step.expectErrorMessage)});`);
+    lines.push("if (msg !== expectedMessage) { throw new Error('error message=' + msg + ' expected ' + expectedMessage); }");
   }
   if (step.expectErrorProviderRef != null) {
     lines.push(`if ((body.extra_fields || {}).provider !== ${jsNameOf(step.expectErrorProviderRef)}) { throw new Error('error provider=' + (body.extra_fields || {}).provider); }`);
@@ -834,13 +839,24 @@ function expandScenario(sc) {
     name: sc.title,
     description: sc.description,
     item: [...items, { name: "Cleanup", item: cleanupItems }],
-    event: events(folderPrerequest(sc.requiredVars || []), null),
+    event: events([...folderPrerequest(sc.requiredVars || []), ...(sc.prerequest || [])], null),
   };
 }
 
 // --------------------------------------------------------------------------- //
 // Scenarios — governance × model-catalog routing
 // --------------------------------------------------------------------------- //
+
+const GNANI_ROUTE_ALIAS = "catwiring-{{run_id}}-evon";
+const GNANI_ROUTE_ALIASES = { "regex:^catwiring-{{gnani_run_id_pattern}}-(.+)$": "$1-v3.5" };
+
+function refusedGnaniRoute(model, label) {
+  return {
+    type: "route", model, label, useVk: false, expectStatus: 400,
+    expectErrorType: "no_key_supports_model", expectErrorMessage: `no keys found that support model: ${model}`,
+    expectErrorProviderRef: "self", expectNoSelectedKey: true,
+  };
+}
 
 const SCENARIOS = [
   {
@@ -928,14 +944,22 @@ const SCENARIOS = [
   {
     id: "gnani-pattern-alias-route",
     title: "Gnani routes a concrete regex alias to Evon",
-    description: "A key allows one concrete alias. Its regex capture resolves to Evon, and the same key refuses a direct request for the target.",
+    description: "A key initially serves Evon only through its regex alias. After a key update blacklists the alias, the next routes refuse the alias and serve Evon directly.",
     requiredVars: ["gnaniConfigured"],
+    prerequest: [
+      // The run ID enters an RE2 pattern inside a JSON string in the key request.
+      String.raw`var literal = pm.variables.get('run_id').replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');`,
+      "pm.variables.set('gnani_run_id_pattern', JSON.stringify(literal).slice(1, -1));",
+    ],
     steps: [
       { type: "addProvider", providerType: "gnani", keys: [
-        key({ id: "k1", models: ["catwiring-{{run_id}}-evon"], aliases: { "regex:^catwiring-{{run_id}}-(.+)$": "$1-v3.5" } }),
+        key({ id: "k1", models: [GNANI_ROUTE_ALIAS], aliases: GNANI_ROUTE_ALIASES }),
       ] },
-      { type: "route", model: "catwiring-{{run_id}}-evon", useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "key serves the expanded alias" },
-      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 400, expectErrorType: "no_key_supports_model", expectErrorMessage: `no keys found that support model: ${PROVIDERS.gnani.model}`, expectErrorProviderRef: "self", expectNoSelectedKey: true, label: "key rejects a direct request for the target" },
+      { type: "route", model: GNANI_ROUTE_ALIAS, useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "key serves the expanded alias" },
+      refusedGnaniRoute(PROVIDERS.gnani.model, "key rejects a direct request for the target"),
+      { type: "updateKey", key: key({ id: "k1", models: [GNANI_ROUTE_ALIAS, PROVIDERS.gnani.model], blacklisted: [GNANI_ROUTE_ALIAS], aliases: GNANI_ROUTE_ALIASES }), label: "blacklist the alias and allow direct Evon requests" },
+      refusedGnaniRoute(GNANI_ROUTE_ALIAS, "updated key rejects the blacklisted alias"),
+      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "updated key serves Evon directly" },
       { type: "cleanup" },
     ],
   },

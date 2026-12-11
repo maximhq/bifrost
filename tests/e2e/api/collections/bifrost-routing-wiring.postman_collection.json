@@ -4750,7 +4750,7 @@
     },
     {
       "name": "Gnani routes a concrete regex alias to Evon",
-      "description": "A key allows one concrete alias. Its regex capture resolves to Evon, and the same key refuses a direct request for the target.",
+      "description": "A key initially serves Evon only through its regex alias. After a key update blacklists the alias, the next routes refuse the alias and serve Evon directly.",
       "item": [
         {
           "id": "rt-gnani-pattern-alias-route-01-add-provider",
@@ -4836,7 +4836,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-gnani-pattern-alias-route-k1-{{run_id}}\",\"models\":[\"catwiring-{{run_id}}-evon\"],\"enabled\":true,\"value\":\"env.GNANI_API_KEY\",\"aliases\":{\"regex:^catwiring-{{run_id}}-(.+)$\":\"$1-v3.5\"}}"
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-gnani-pattern-alias-route-k1-{{run_id}}\",\"models\":[\"catwiring-{{run_id}}-evon\"],\"enabled\":true,\"value\":\"env.GNANI_API_KEY\",\"aliases\":{\"regex:^catwiring-{{gnani_run_id_pattern}}-(.+)$\":\"$1-v3.5\"}}"
             }
           }
         },
@@ -4988,7 +4988,8 @@
                   "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
                   "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
-                  "  if (msg !== \"no keys found that support model: evon-v3.5\") { throw new Error('error message=' + msg); }",
+                  "  var expectedMessage = pm.variables.replaceIn(\"no keys found that support model: evon-v3.5\");",
+                  "  if (msg !== expectedMessage) { throw new Error('error message=' + msg + ' expected ' + expectedMessage); }",
                   "  if ((body.extra_fields || {}).provider !== \"gnani\") { throw new Error('error provider=' + (body.extra_fields || {}).provider); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  if (ri.key || pm.response.headers.get('x-bifrost-routing-info-key')) { throw new Error('unexpected selected key: ' + JSON.stringify(ri)); }",
@@ -4997,6 +4998,161 @@
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "pm.test(\"05. key rejects a direct request for the target [gnani-pattern-alias-route]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gnani/evon-v3.5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-pattern-alias-route-06-update-key",
+          "name": "06. blacklist the alias and allow direct Evon requests [gnani-pattern-alias-route]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias-route]\";",
+                  "pm.test(\"06. blacklist the alias and allow direct Evon requests [gnani-pattern-alias-route]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/gnani/keys/k1-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "gnani",
+                "keys",
+                "k1-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-gnani-pattern-alias-route-k1-{{run_id}}\",\"models\":[\"catwiring-{{run_id}}-evon\",\"evon-v3.5\"],\"enabled\":true,\"value\":\"env.GNANI_API_KEY\",\"blacklisted_models\":[\"catwiring-{{run_id}}-evon\"],\"aliases\":{\"regex:^catwiring-{{gnani_run_id_pattern}}-(.+)$\":\"$1-v3.5\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-pattern-alias-route-07-route",
+          "name": "07. updated key rejects the blacklisted alias [gnani-pattern-alias-route]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias-route]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedMessage = pm.variables.replaceIn(\"no keys found that support model: catwiring-{{run_id}}-evon\");",
+                  "  if (msg !== expectedMessage) { throw new Error('error message=' + msg + ' expected ' + expectedMessage); }",
+                  "  if ((body.extra_fields || {}).provider !== \"gnani\") { throw new Error('error provider=' + (body.extra_fields || {}).provider); }",
+                  "  var ri = (body.extra_fields || {}).routing_info || {};",
+                  "  if (ri.key || pm.response.headers.get('x-bifrost-routing-info-key')) { throw new Error('unexpected selected key: ' + JSON.stringify(ri)); }",
+                  "  if (body.type !== \"no_key_supports_model\") { throw new Error('error type=' + body.type + ' expected no_key_supports_model'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"07. updated key rejects the blacklisted alias [gnani-pattern-alias-route]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gnani/catwiring-{{run_id}}-evon\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "rt-gnani-pattern-alias-route-08-route",
+          "name": "08. updated key serves Evon directly [gnani-pattern-alias-route]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [gnani-pattern-alias-route]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  var ri = (body.extra_fields || {}).routing_info || {};",
+                  "  var providerName = \"gnani\";",
+                  "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
+                  "  var expectedKey = 'catwiring-rt-gnani-pattern-alias-route-k1-' + pm.variables.get('run_id');",
+                  "  if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
+                  "  var directModel = pm.variables.replaceIn(\"evon-v3.5\");",
+                  "  if (ri.model !== directModel || ri.resolved_key_alias) { throw new Error('expected direct route for ' + directModel + ': ' + JSON.stringify(ri)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"08. updated key serves Evon directly [gnani-pattern-alias-route]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -5079,7 +5235,9 @@
               "    pm.execution.skipRequest();",
               "    return;",
               "  }",
-              "}"
+              "}",
+              "var literal = pm.variables.get('run_id').replace(/[.*+?^$(){}|[\\]\\\\]/g, '\\\\$&');",
+              "pm.variables.set('gnani_run_id_pattern', JSON.stringify(literal).slice(1, -1));"
             ]
           }
         }

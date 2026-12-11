@@ -1092,14 +1092,25 @@ test("routing-wiring: the alias-collision case checks each key's alias target on
   assert.deepStrictEqual([...pinned].sort(), ["k1-{{run_id}}", "k2-{{run_id}}"]);
 });
 
-// With two equal keys, n samples all land on one key one run in 2^(n-1): 8 samples fail one run in
-// 128, 24 about one in eight million.
+test("routing-wiring: Gnani matches regex metacharacters in the seed literally", () => {
+  const folder = routingWiring.item.find((item) => item.name.startsWith("Gnani routes a concrete regex alias"));
+  const vars = { gnaniConfigured: "1", run_id: "qa+blue.($)^{}|[1]?*-nonce" };
+  const variables = { get: (key) => vars[key], set: (key, value) => { vars[key] = value; } };
+  new Function("pm", listenScript(folder, "prerequest"))({ variables });
+  const row = folder.item.find((item) => item.name.includes("add key k1"));
+  const body = JSON.parse(row.request.body.raw.replace(/{{(\w+)}}/g, (_, key) => vars[key]));
+  const [pattern] = Object.keys(body.aliases);
+  const alias = new RegExp(pattern.slice("regex:".length));
+  assert.deepStrictEqual(alias.exec(body.models[0])?.slice(1), ["evon"]);
+  assert.strictEqual(alias.test(body.models[0].replace("qa+blue", "qaaablue")), false);
+});
+
 test("routing-wiring: a Gnani key refusal identifies the exact model and provider without a selected key", () => {
   const row = requestsIn("Gnani routes a concrete regex alias").find((item) => item.name.includes("key rejects a direct request"));
   const check = new Function("pm", listenScript(row, "test"));
   const expected = { type: "no_key_supports_model", error: { message: "no keys found that support model: evon-v3.5" }, extra_fields: { provider: "gnani", routing_info: {} } };
   function verify(body, headerKey) {
-    check({ response: { code: 400, json: () => body, headers: { get: () => headerKey } }, test: (_, assertion) => assertion() });
+    check({ variables: { replaceIn: (value) => value }, response: { code: 400, json: () => body, headers: { get: () => headerKey } }, test: (_, assertion) => assertion() });
   }
   verify(expected);
   assert.throws(() => verify({ ...expected, error: { message: "no keys found that support model: another" } }), /error message/);
@@ -1108,6 +1119,8 @@ test("routing-wiring: a Gnani key refusal identifies the exact model and provide
   assert.throws(() => verify(expected, "selected"), /unexpected selected key/);
 });
 
+// With two equal keys, n samples all land on one key one run in 2^(n-1): 8 samples fail one run in
+// 128, 24 about one in eight million.
 test("routing-wiring: the weighted key split takes enough samples that a fair split shows both keys", () => {
   const samples = requestsIn("Both keys serve under weighted key selection").filter((item) => / sample \d+\/\d+ /.test(item.name));
   assert.ok(samples.length >= 24, `only ${samples.length} samples`);

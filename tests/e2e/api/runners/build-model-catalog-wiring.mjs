@@ -457,9 +457,11 @@ const GLOBAL_SCENARIOS = [
     steps: [
       { type: "addProvider", keys: [key({ id: "k1", models: ["catalog-evon", "catalog-unknown"], aliases: { "regex:^catalog-(.+)$": "$1-v3.5" } })] },
       { type: "assertModels", subset: ["catalog-evon"], label: "management catalog includes the configured alias" },
+      { type: "assertModelDetails", subset: ["catalog-evon"], absent: ["evon-v3.5"], label: "model details expose the alias before the key update" },
       { type: "assertProviderModels", expected: [["gnani/catalog-evon", "evon-v3.5"]], label: "provider expands only the alias with a supported target" },
       { type: "updateKey", key: key({ id: "k1", models: ["catalog-evon", "evon-v3.5"], blacklisted: ["catalog-evon"], aliases: { "regex:^catalog-(.+)$": "$1-v3.5" } }) },
       { type: "assertModels", subset: ["evon-v3.5"], absent: ["catalog-evon"], label: "management catalog applies the changed key gate" },
+      { type: "assertModelDetails", subset: ["evon-v3.5"], absent: ["catalog-evon"], label: "model details expose Evon and remove the blacklisted alias" },
       { type: "assertProviderModels", expected: [["gnani/evon-v3.5", null]], label: "provider excludes the blacklisted alias" },
       { type: "deleteProvider" },
       { type: "assertModels", empty: true, label: "removing the provider clears its catalog entries" },
