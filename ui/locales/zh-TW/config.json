@@ -284,7 +284,7 @@
 		"enableLogsHelp": "將請求和響應（包括轉送呼叫）記錄到 SQL 資料庫。這可能增加 40-60mb 的系統記憶體開銷。",
 		"requiresStore": "需要在 config.json 中配置並啟用日誌儲存。",
 		"disableContentLogging": "停用內容日誌",
-		"disableContentLoggingHelp": "適用於 LLM、MCP、代理與轉送日誌。啟用後，只會記錄用量中繼資料（延遲、成本、權杖數、狀態、路由 ID 等）。請求/回應內容（訊息、參數、工具呼叫及任何供應商原始位元組）會從日誌記錄中捨棄，即使 <code0>store_raw_request_response</code0> 已開啟亦然。透過 <code1>send_back_raw_*</code1> 將原始位元組回傳給呼叫端的功能不受影響。代理協定本文遵循此設定；上游原始擷取還需要在代理閘道設定中啟用「擷取原始請求與回應」。",
+		"disableContentLoggingHelp": "適用於 LLM、MCP、代理與轉送日誌。啟用後，只會記錄用量中繼資料（延遲、成本、權杖數、狀態、路由 ID 等）。請求/回應內容（訊息、參數、工具呼叫及任何供應商原始位元組）會從日誌記錄中捨棄，即使 <code0>store_raw_request_response</code0> 已開啟亦然。錯誤訊息仍會顯示，且可能包含請求或供應商的內容。失敗的請求會保留錯誤訊息（最多 2 KB）、類型、代碼與 HTTP 狀態。透過 <code1>send_back_raw_*</code1> 將原始位元組回傳給呼叫端的功能不受影響。代理協定本文遵循此設定；上游原始擷取還需要在代理閘道設定中啟用「擷取原始請求與回應」。",
 		"retainContent": "在物件儲存中保留內容",
 		"retainContentHelp": "啟用後，已停用內容日誌的請求（透過上方全域設定或 x-bf-disable-content-logging 請求頭）仍會將完整內容卸載到物件儲存，但日誌中永不展示：資料庫行保持僅中繼資料，UI/API 也不會取回 payload。此時只能透過直接存取儲存桶讀取內容。關閉後，這類請求的內容會被完全丟棄（目前行為）。",
 		"requiresObjectStorage": "需要在 config.json 的日誌儲存上配置物件儲存。",
