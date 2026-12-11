@@ -680,6 +680,7 @@ func isDecisionInstructionPartList(parts []interface{}) bool {
 // model, so the requested one is reported, and a score answer without a legend
 // gets the one its levels give.
 func ToBifrostDecisionResponse(resp *GeminiDecisionResponse, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	originalQuestions := request.Questions
 	normalized := *request
 	normalized.Questions = schemas.DecisionQuestionsForText(request.Questions)
 	request = &normalized
@@ -732,7 +733,7 @@ func ToBifrostDecisionResponse(resp *GeminiDecisionResponse, request *schemas.Bi
 		answers = append(answers, answer)
 	}
 
-	response := &schemas.BifrostDecisionResponse{Model: request.Model, Answers: answers}
+	response := &schemas.BifrostDecisionResponse{Model: request.Model, Answers: schemas.DecisionAnswersInRequestOrder(originalQuestions, request.Questions, answers)}
 	if resp.Usage != nil {
 		response.Usage = resp.Usage.toBifrostLLMUsage()
 	}

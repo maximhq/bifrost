@@ -119,6 +119,25 @@ func questionDescription(t *testing.T, req *schemas.BifrostResponsesRequest, que
 	return desc
 }
 
+func TestEmulateDecisionTypeSafeMapRestoresAnswerOrder(t *testing.T) {
+	provider := &decisionEmulationProvider{response: emulationFunctionCallResponse(`{"a":{"value":0.1},"z":{"value":0.9}}`)}
+	req := &schemas.BifrostDecisionRequest{
+		Provider: schemas.OpenAI, Model: "gpt-4o-mini", Input: schemas.DecisionInput{Text: schemas.Ptr("state")},
+		Questions: []schemas.DecisionQuestion{
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("z"), FromTypeSafeMap: true},
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("a"), FromTypeSafeMap: true},
+		},
+	}
+	var b Bifrost
+	resp, err := b.emulateDecisionViaResponses(nil, provider, schemas.Key{}, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(resp.Answers) != 2 || *resp.Answers[0].Name != "z" || *resp.Answers[0].Probability != 0.9 || *resp.Answers[1].Name != "a" || *resp.Answers[1].Probability != 0.1 {
+		t.Fatalf("answers do not follow original questions: %+v", resp.Answers)
+	}
+}
+
 func TestEmulateDecisionForwardsStructuredCriteria(t *testing.T) {
 	args := `{
 		"approve":  {"value": 0.9, "confidence": 0.8},

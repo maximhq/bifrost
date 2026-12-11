@@ -37,6 +37,8 @@ func ToDatabricksDecisionRequest(request *schemas.BifrostDecisionRequest) (*Data
 	if err != nil {
 		return nil, providerUtils.InvalidRequestErrorf("decision state could not be decoded: %v", err)
 	}
+	// ai_decide retains its existing sorted wire order; unlike the System One
+	// route, it does not opt into TypeSafe's caller-order serialization.
 	questions := make(map[string]typesafe.TypesafeQuestion, len(native.Questions))
 	for name, question := range native.Questions {
 		questions[name] = typesafe.TypesafeQuestion{

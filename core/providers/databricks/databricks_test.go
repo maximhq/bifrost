@@ -1714,8 +1714,8 @@ func newDatabricksDecisionRequest(input schemas.DecisionInput) *schemas.BifrostD
 				Name:         schemas.Ptr("team"),
 				Instructions: schemas.NewDecisionText("Which team should handle this ticket?"),
 				Choices: []schemas.DecisionChoice{
-					{Value: schemas.DecisionScalar{Str: schemas.Ptr("billing")}, Description: schemas.NewDecisionText("Charges and refunds")},
 					{Value: schemas.DecisionScalar{Str: schemas.Ptr("engineering")}, Description: schemas.NewDecisionText("Bugs and outages")},
+					{Value: schemas.DecisionScalar{Str: schemas.Ptr("billing")}, Description: schemas.NewDecisionText("Charges and refunds")},
 				},
 			},
 			{
@@ -1803,6 +1803,8 @@ func TestDatabricksDecisionSendsAIDecideBody(t *testing.T) {
 		})
 		return names
 	}
+	// ai_decide keeps its pre-existing sorted wire order even when the caller's
+	// questions and choices are not alphabetically ordered.
 	questions := gjson.GetBytes(sent.body, "questions")
 	if got := keys(questions); !slices.Equal(got, []string{"escalate", "severity", "team"}) {
 		t.Errorf("question order = %q, want escalate, severity, team", got)

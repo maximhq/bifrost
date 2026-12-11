@@ -40,6 +40,7 @@ func (bifrost *Bifrost) emulateDecisionViaResponses(
 	if req == nil || len(req.Questions) == 0 {
 		return nil, providerUtils.NewBifrostBadRequestError("decision request requires at least one question")
 	}
+	originalQuestions := req.Questions
 	normalized := *req
 	normalized.Questions = schemas.DecisionQuestionsForText(req.Questions)
 	req = &normalized
@@ -119,7 +120,7 @@ func (bifrost *Bifrost) emulateDecisionViaResponses(
 
 	decision := &schemas.BifrostDecisionResponse{
 		Model:   modelForDecisionResponse(resp, req),
-		Answers: answers,
+		Answers: schemas.DecisionAnswersInRequestOrder(originalQuestions, req.Questions, answers),
 	}
 	// Carry the underlying response's id and resolved-model/latency metadata so
 	// downstream pricing and integrations see the model that actually handled the

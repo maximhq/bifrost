@@ -459,8 +459,9 @@ type DecisionQuestion struct {
 	FromTypeSafeMap bool              `json:"-"`
 }
 
-// DecisionQuestionsForText restores the ordering used before TypeSafe wire
-// questions began retaining their original order. Array inputs are unchanged.
+// DecisionQuestionsForText restores the prior provider wire ordering for
+// TypeSafe map inputs. Array inputs are unchanged. Responses must still follow
+// the original request order (see DecisionAnswersInRequestOrder).
 func DecisionQuestionsForText(questions []DecisionQuestion) []DecisionQuestion {
 	if len(questions) == 0 || !questions[0].FromTypeSafeMap {
 		return questions
@@ -482,6 +483,33 @@ func DecisionQuestionsForText(questions []DecisionQuestion) []DecisionQuestion {
 			right, _ := result[i].Choices[b].Key()
 			return left < right
 		})
+	}
+	return result
+}
+
+// DecisionAnswersInRequestOrder reverses the wire ordering for TypeSafe map
+// inputs after answers have been matched to the wire questions.
+func DecisionAnswersInRequestOrder(original, wire []DecisionQuestion, answers []DecisionAnswer) []DecisionAnswer {
+	if len(original) == 0 || !original[0].FromTypeSafeMap || len(original) != len(wire) || len(wire) != len(answers) {
+		return answers
+	}
+	positions := make(map[string]int, len(original))
+	for i, question := range original {
+		if question.Name == nil {
+			return answers
+		}
+		positions[*question.Name] = i
+	}
+	result := make([]DecisionAnswer, len(answers))
+	for i, question := range wire {
+		if question.Name == nil {
+			return answers
+		}
+		position, ok := positions[*question.Name]
+		if !ok {
+			return answers
+		}
+		result[position] = answers[i]
 	}
 	return result
 }

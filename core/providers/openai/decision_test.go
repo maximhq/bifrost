@@ -619,7 +619,7 @@ func TestOpenAIDecisionPreservesExplicitRawInput(t *testing.T) {
 	require.Equal(t, `{"z":1,"a":2}`, *request.Input.Text)
 }
 
-func TestOpenAIDecisionTypeSafeMapUsesPreviousOrderForRequestAndResponse(t *testing.T) {
+func TestOpenAIDecisionTypeSafeMapKeepsWireOrderAndRestoresAnswerOrder(t *testing.T) {
 	request := &schemas.BifrostDecisionRequest{
 		Input: schemas.DecisionInput{Text: schemas.Ptr("state")},
 		Questions: []schemas.DecisionQuestion{
@@ -636,7 +636,9 @@ func TestOpenAIDecisionTypeSafeMapUsesPreviousOrderForRequestAndResponse(t *test
 	require.NoError(t, json.Unmarshal([]byte(`{"answers":[{"type":"predicate","name":"a","probability":0.1},{"type":"predicate","name":"z","probability":0.9}]}`), &response))
 	result, err := response.ToBifrostDecisionResponse(request)
 	require.NoError(t, err)
-	require.Equal(t, "a", *result.Answers[0].Name)
-	require.Equal(t, "z", *result.Answers[1].Name)
+	require.Equal(t, "z", *result.Answers[0].Name)
+	require.Equal(t, 0.9, *result.Answers[0].Probability)
+	require.Equal(t, "a", *result.Answers[1].Name)
+	require.Equal(t, 0.1, *result.Answers[1].Probability)
 	require.Equal(t, "z", *request.Questions[0].Name)
 }

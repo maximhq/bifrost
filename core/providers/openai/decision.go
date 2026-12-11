@@ -251,6 +251,7 @@ func openAIText(text *schemas.DecisionText) *string {
 // request. A refusal is kept as it is, an answer of any other type than its
 // question's is an error, and an answer without a name takes its question's.
 func (response *OpenAIDecisionResponse) ToBifrostDecisionResponse(request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, error) {
+	originalQuestions := request.Questions
 	normalized := *request
 	normalized.Questions = schemas.DecisionQuestionsForText(request.Questions)
 	request = &normalized
@@ -279,7 +280,7 @@ func (response *OpenAIDecisionResponse) ToBifrostDecisionResponse(request *schem
 	}
 	return &schemas.BifrostDecisionResponse{
 		Model:   response.Model,
-		Answers: answers,
+		Answers: schemas.DecisionAnswersInRequestOrder(originalQuestions, request.Questions, answers),
 		Usage:   response.Usage.ToBifrostLLMUsage(),
 	}, nil
 }

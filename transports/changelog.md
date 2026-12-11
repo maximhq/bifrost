@@ -79,7 +79,7 @@
 
 ## 🐞 Fixed
 
-- fix: Preserve the order of questions, choices, and state keys on TypeSafe decision routes. Go callers that inspect structured input after JSON decoding should handle `schemas.OrderedDecisionJSON` for objects (and arrays in TypeSafe state).
+- **TypeSafe System One Decision Ordering** - Preserve the order of questions, choices, and structured state keys on TypeSafe System One routes. Databricks `ai_decide` retains its existing wire order. Go callers that inspect structured input after JSON decoding should handle `schemas.OrderedDecisionJSON` for objects (and arrays in TypeSafe state).
 
 - **A2A push callback secrets stay the caller's values** - The notification token and callback credentials a client registers for an Agent Gateway push callback are stored exactly as given and sent back as the caller's values (HTTP drops leading whitespace from a token header), even when they start with `env.` or `vault.`; the gateway no longer reads them as references to its own environment or vault, and never writes them to a vault. With an encryption key they are encrypted. On a deployment with vault writes and no encryption key, a registration that carries a token or credentials is refused (JSON-RPC invalid params, REST `400`, naming the encryption key); registrations without them still work. Configure the same encryption key on every node before sending push traffic: a node that cannot decrypt a registration's secrets dead-letters its deliveries with `encryption key unavailable or wrong`.
   <Warning>
