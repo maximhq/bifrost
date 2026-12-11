@@ -171,6 +171,19 @@ func ResolveHarnessSessionID(headers map[string]string) string {
 	return ""
 }
 
+// ParseSessionTTL parses an x-bf-session-ttl value: a Go duration string, or a positive
+// integer number of seconds. It returns 0 for anything else.
+func ParseSessionTTL(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if ttl, err := time.ParseDuration(value); err == nil {
+		return ttl
+	}
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return 0
+}
+
 // ResolveSessionIDFromHeaders returns the session ID for a request from a
 // lowercased header map. An explicit x-bf-session-id decides the outcome
 // whenever the caller sends one: if it is valid it wins, and if it is oversized
@@ -657,16 +670,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		}
 		// Session stickiness: per-request TTL override (duration string or seconds integer)
 		if keyStr == "x-bf-session-ttl" {
-			valueStr := strings.TrimSpace(string(value))
-			var ttlDuration time.Duration
-			var err error
-			if ttlDuration, err = time.ParseDuration(valueStr); err != nil {
-				if seconds, parseErr := strconv.Atoi(valueStr); parseErr == nil && seconds > 0 {
-					ttlDuration = time.Duration(seconds) * time.Second
-					err = nil
-				}
-			}
-			if err == nil && ttlDuration > 0 {
+			if ttlDuration := ParseSessionTTL(string(value)); ttlDuration > 0 {
 				bifrostCtx.SetValue(schemas.BifrostContextKeySessionTTL, ttlDuration)
 			}
 			return true
