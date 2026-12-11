@@ -21,7 +21,10 @@
        names. Ports given as env.VAR references are unknown at render time and belong in egress.ports. */}}
 {{- $external := list }}
 {{- $logs := .Values.storage.logsStore }}
-{{- $usesPostgres := or (eq .Values.storage.mode "postgres") (eq (toString .Values.storage.configStore.type) "postgres") (eq (toString $logs.type) "postgres") }}
+{{- /* pgvector uses its own external database when that is enabled, otherwise the chart's PostgreSQL. */}}
+{{- $pgvector := and $vs.enabled (eq $vs.type "pgvector") }}
+{{- $pgvectorExternal := and $pgvector (dig "pgvector" "external" "enabled" false $vs) }}
+{{- $usesPostgres := or (eq .Values.storage.mode "postgres") (eq (toString .Values.storage.configStore.type) "postgres") (eq (toString $logs.type) "postgres") (and $pgvector (not $pgvectorExternal)) }}
 {{- if and $usesPostgres .Values.postgresql.external.enabled }}{{ $external = append $external .Values.postgresql.external.port }}{{ end }}
 {{- if dig "postgres" "enabled" false $logs }}{{ $external = append $external $logs.postgres.port }}{{ end }}
 {{- if eq (toString $logs.type) "clickhouse" }}
@@ -31,10 +34,14 @@
 {{- end }}
 {{- if and $vs.enabled (eq $vs.type "redis") $vs.redis.external.enabled }}{{ $external = append $external $vs.redis.external.port }}{{ end }}
 {{- if and $vs.enabled (eq $vs.type "qdrant") $vs.qdrant.external.enabled }}{{ $external = append $external $vs.qdrant.external.port }}{{ end }}
+{{- if $pgvectorExternal }}{{ $external = append $external (dig "pgvector" "external" "port" 5432 $vs) }}{{ end }}
 {{- if and $vs.enabled (eq $vs.type "weaviate") $vs.weaviate.external.enabled }}
 {{- $w := $vs.weaviate.external }}
 {{- $external = append $external (regexFind ":[0-9]+$" (toString $w.host) | trimPrefix ":" | default (ternary 443 80 (eq $w.scheme "https"))) }}
-{{- with regexFind ":[0-9]+$" (toString $w.grpcHost) | trimPrefix ":" }}{{ $external = append $external . }}{{ end }}
+{{- /* The Weaviate client dials a gRPC host without a port on 443 when grpcSecured is true, else on 80. */}}
+{{- with $w.grpcHost }}
+{{- $external = append $external (regexFind ":[0-9]+$" (toString .) | trimPrefix ":" | default (ternary 443 80 (dig "grpcSecured" false $w))) }}
+{{- end }}
 {{- end }}
 {{- $externalPorts := list }}
 {{- range $external }}{{ if regexMatch "^[0-9]+$" (toString .) }}{{ $externalPorts = append $externalPorts (toString . | atoi) }}{{ end }}{{ end }}

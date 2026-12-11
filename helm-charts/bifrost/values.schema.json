@@ -448,7 +448,31 @@
             "ports": {
               "type": "array",
               "items": {
-                "type": "object"
+                "type": "object",
+                "description": "A NetworkPolicyPort: a numeric or named port, an optional protocol, and an optional endPort for a numeric range.",
+                "properties": {
+                  "port": {
+                    "description": "Port number (1-65535) or IANA service name.",
+                    "oneOf": [
+                      { "type": "integer", "minimum": 1, "maximum": 65535 },
+                      {
+                        "type": "string",
+                        "maxLength": 15,
+                        "allOf": [
+                          { "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" },
+                          { "pattern": "[a-z]" },
+                          { "not": { "pattern": "--" } }
+                        ]
+                      }
+                    ]
+                  },
+                  "protocol": { "type": "string", "enum": ["TCP", "UDP", "SCTP"], "description": "TCP (default), UDP or SCTP." },
+                  "endPort": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Last port of a range that starts at port; needs a numeric port." }
+                },
+                "dependentSchemas": {
+                  "endPort": { "required": ["port"], "properties": { "port": { "type": "integer" } } }
+                },
+                "additionalProperties": false
               },
               "description": "Additional NetworkPolicyPorts the Bifrost pods can connect to (default 443/TCP)."
             },
