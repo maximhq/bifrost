@@ -222,7 +222,7 @@ func DecodeDecisionState(raw []byte) (any, error) {
 		if err := json.Compact(&compact, raw); err != nil {
 			return nil, err
 		}
-		return json.RawMessage(compact.Bytes()), nil
+		return schemas.OrderedDecisionJSON(compact.Bytes()), nil
 	}
 	var state any
 	if err := sonic.Unmarshal(raw, &state); err != nil {

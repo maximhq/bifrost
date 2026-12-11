@@ -1804,11 +1804,11 @@ func TestDatabricksDecisionSendsAIDecideBody(t *testing.T) {
 		return names
 	}
 	questions := gjson.GetBytes(sent.body, "questions")
-	if got := keys(questions); !slices.Equal(got, []string{"escalate", "team", "severity"}) {
-		t.Errorf("question order = %q, want escalate, team, severity", got)
+	if got := keys(questions); !slices.Equal(got, []string{"escalate", "severity", "team"}) {
+		t.Errorf("question order = %q, want escalate, severity, team", got)
 	}
-	if got := keys(questions.Get("team.criteria")); !slices.Equal(got, []string{"engineering", "billing"}) {
-		t.Errorf("choice order = %q, want engineering, billing", got)
+	if got := keys(questions.Get("team.criteria")); !slices.Equal(got, []string{"billing", "engineering"}) {
+		t.Errorf("choice order = %q, want billing, engineering", got)
 	}
 
 	if resp.Model != "ai_decide" {

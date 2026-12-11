@@ -18,7 +18,7 @@ const openAIDecisionsPath = "/v1/decisions"
 // ToOpenAIDecisionRequest converts a normalized decision request into the
 // body of OpenAI's POST /v1/decisions. OpenAI takes text where the normalized
 // shape also carries Typesafe's structured values, so a structured input is
-// sent as JSON text, preserving caller key order for raw objects. Structured
+// sent as sorted JSON text for wire input. Structured
 // instructions and descriptions are sent as sorted JSON text, and a predicate's
 // criteria are folded into its instructions, as emulation renders them for a
 // chat model (as a final text part of instructions written as parts). Input
@@ -33,6 +33,9 @@ func ToOpenAIDecisionRequest(request *schemas.BifrostDecisionRequest) (*OpenAIDe
 	if request == nil {
 		return nil, providerUtils.InvalidRequestErrorf("decision request is nil")
 	}
+	normalized := *request
+	normalized.Questions = schemas.DecisionQuestionsForText(request.Questions)
+	request = &normalized
 	if len(request.Questions) == 0 {
 		return nil, providerUtils.InvalidRequestErrorf("decision request requires at least one question")
 	}
@@ -48,7 +51,11 @@ func ToOpenAIDecisionRequest(request *schemas.BifrostDecisionRequest) (*OpenAIDe
 
 	input := request.Input
 	if input.Structured != nil {
-		text, err := providerUtils.MarshalSorted(input.Structured)
+		value, err := schemas.DecisionInputForText(input.Structured)
+		if err != nil {
+			return nil, providerUtils.InvalidRequestErrorf("decision input could not be decoded: %v", err)
+		}
+		text, err := providerUtils.MarshalSorted(value)
 		if err != nil {
 			return nil, providerUtils.InvalidRequestErrorf("decision input could not be encoded as text: %v", err)
 		}
@@ -244,6 +251,9 @@ func openAIText(text *schemas.DecisionText) *string {
 // request. A refusal is kept as it is, an answer of any other type than its
 // question's is an error, and an answer without a name takes its question's.
 func (response *OpenAIDecisionResponse) ToBifrostDecisionResponse(request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, error) {
+	normalized := *request
+	normalized.Questions = schemas.DecisionQuestionsForText(request.Questions)
+	request = &normalized
 	if len(response.Answers) != len(request.Questions) {
 		return nil, fmt.Errorf("OpenAI returned %d decision answers for %d questions", len(response.Answers), len(request.Questions))
 	}

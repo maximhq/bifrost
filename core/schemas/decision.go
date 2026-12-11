@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -71,7 +72,28 @@ func (t DecisionType) IsQuestionType() bool {
 type DecisionInput struct {
 	Text       *string
 	Messages   []DecisionInputMessage
-	Structured interface{} // JSON objects decoded from the wire are json.RawMessage.
+	Structured interface{} // JSON objects decoded from the wire are OrderedDecisionJSON.
+}
+
+// OrderedDecisionJSON retains a wire input's key order for TypeSafe.
+type OrderedDecisionJSON json.RawMessage
+
+func (value OrderedDecisionJSON) MarshalJSON() ([]byte, error) {
+	return json.RawMessage(value).MarshalJSON()
+}
+
+// DecisionInputForText restores the pre-existing decoded representation for
+// providers that render structured decision input as prompt text.
+func DecisionInputForText(value interface{}) (interface{}, error) {
+	raw, ok := value.(OrderedDecisionJSON)
+	if !ok {
+		return value, nil
+	}
+	var decoded interface{}
+	if err := Unmarshal(raw, &decoded); err != nil {
+		return nil, err
+	}
+	return decoded, nil
 }
 
 // IsEmpty reports whether no member is set, that is, whether the input is an
@@ -197,7 +219,7 @@ func (in *DecisionInput) UnmarshalJSON(data []byte) error {
 		if err := json.Compact(&structured, trimmed); err != nil {
 			return err
 		}
-		in.Structured = json.RawMessage(structured.Bytes())
+		in.Structured = OrderedDecisionJSON(structured.Bytes())
 		return nil
 	}
 	return fmt.Errorf("decision input must be a string, an array of messages, or an object")
@@ -428,12 +450,40 @@ func (p DecisionInputPart) IsTextual() bool {
 // answers carry it back. Criteria applies to predicate questions only, Choices
 // to choice questions, and Levels to score questions.
 type DecisionQuestion struct {
-	Type         DecisionType      `json:"type"`
-	Name         *string           `json:"name,omitempty"`
-	Instructions *DecisionText     `json:"instructions,omitempty"`
-	Criteria     *DecisionCriteria `json:"criteria,omitempty"`
-	Choices      []DecisionChoice  `json:"choices,omitempty"`
-	Levels       []DecisionLevel   `json:"levels,omitempty"`
+	Type            DecisionType      `json:"type"`
+	Name            *string           `json:"name,omitempty"`
+	Instructions    *DecisionText     `json:"instructions,omitempty"`
+	Criteria        *DecisionCriteria `json:"criteria,omitempty"`
+	Choices         []DecisionChoice  `json:"choices,omitempty"`
+	Levels          []DecisionLevel   `json:"levels,omitempty"`
+	FromTypeSafeMap bool              `json:"-"`
+}
+
+// DecisionQuestionsForText restores the ordering used before TypeSafe wire
+// questions began retaining their original order. Array inputs are unchanged.
+func DecisionQuestionsForText(questions []DecisionQuestion) []DecisionQuestion {
+	if len(questions) == 0 || !questions[0].FromTypeSafeMap {
+		return questions
+	}
+	result := append([]DecisionQuestion(nil), questions...)
+	sort.SliceStable(result, func(i, j int) bool {
+		if result[i].Name == nil || result[j].Name == nil {
+			return result[i].Name == nil && result[j].Name != nil
+		}
+		return *result[i].Name < *result[j].Name
+	})
+	for i := range result {
+		if result[i].Choices == nil {
+			continue
+		}
+		result[i].Choices = append([]DecisionChoice{}, result[i].Choices...)
+		sort.SliceStable(result[i].Choices, func(a, b int) bool {
+			left, _ := result[i].Choices[a].Key()
+			right, _ := result[i].Choices[b].Key()
+			return left < right
+		})
+	}
+	return result
 }
 
 // DecisionText is a piece of question text: a string, or a structured value

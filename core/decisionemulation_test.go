@@ -463,14 +463,35 @@ func TestSafeguardLargeResponseThreshold(t *testing.T) {
 	}
 }
 
-func TestDecisionStateTextKeepsOrderAndCompactsStructuredInput(t *testing.T) {
+func TestDecisionStateTextPreservesPreviousSortedInput(t *testing.T) {
 	var input schemas.DecisionInput
 	if err := input.UnmarshalJSON([]byte(`{ "z": 9007199254740993, "a": "two  spaces" }`)); err != nil {
 		t.Fatal(err)
 	}
 	got, err := decisionStateText(input)
-	want := `{"z":9007199254740993,"a":"two  spaces"}`
+	want := `{"a":"two  spaces","z":9007199254740992}`
 	if err != nil || got != want {
 		t.Fatalf("decision prompt = %q, err = %v, want %q", got, err, want)
+	}
+}
+
+func TestDecisionStateTextPreservesPreviousStateWithAssets(t *testing.T) {
+	ordered := schemas.OrderedDecisionJSON(`{"z":1,"a":2}`)
+	input := schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{
+		Role: "user",
+		Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{{
+			Type: schemas.DecisionInputPartTypeText,
+			Text: &schemas.DecisionText{Structured: ordered},
+		}}},
+	}}}
+	got, err := decisionStateText(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, `"a":2`) || !strings.Contains(got, `"z":1`) {
+		t.Fatalf("state missing from decision prompt: %s", got)
+	}
+	if _, ok := input.Messages[0].Content.Parts[0].Text.Structured.(schemas.OrderedDecisionJSON); !ok {
+		t.Fatal("rendering modified the original input")
 	}
 }

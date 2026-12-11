@@ -40,6 +40,9 @@ func (bifrost *Bifrost) emulateDecisionViaResponses(
 	if req == nil || len(req.Questions) == 0 {
 		return nil, providerUtils.NewBifrostBadRequestError("decision request requires at least one question")
 	}
+	normalized := *req
+	normalized.Questions = schemas.DecisionQuestionsForText(req.Questions)
+	req = &normalized
 	// Extensions the caller asked to reach the wire (e.g. images) have no
 	// meaning to an emulating chat model; refusing beats a silent text-only
 	// answer.
@@ -168,14 +171,37 @@ func decisionToolChoice(ctx *schemas.BifrostContext, provider schemas.ModelProvi
 }
 
 // decisionStateText renders the input into a message body: text verbatim,
-// and messages, a structured input, or null as JSON. Raw objects keep caller key order.
+// and messages, a structured input, or null as sorted JSON for wire input.
 func decisionStateText(input schemas.DecisionInput) (string, error) {
 	var value interface{} = input.Structured
+	var err error
+	value, err = schemas.DecisionInputForText(value)
+	if err != nil {
+		return "", err
+	}
 	switch {
 	case input.Text != nil:
 		return *input.Text, nil
 	case input.Messages != nil:
-		value = input.Messages
+		messages := append([]schemas.DecisionInputMessage(nil), input.Messages...)
+		for i := range messages {
+			parts := append([]schemas.DecisionInputPart(nil), messages[i].Content.Parts...)
+			for j := range parts {
+				if parts[j].Text == nil {
+					continue
+				}
+				text := *parts[j].Text
+				text.Structured, err = schemas.DecisionInputForText(text.Structured)
+				if err != nil {
+					return "", err
+				}
+				parts[j].Text = &text
+			}
+			if messages[i].Content.Parts != nil {
+				messages[i].Content.Parts = parts
+			}
+		}
+		value = messages
 	}
 	raw, err := providerUtils.MarshalSorted(value)
 	if err != nil {

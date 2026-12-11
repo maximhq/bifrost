@@ -1058,7 +1058,7 @@ func TestPrepareDecisionMapFormRequestNormalizes(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, schemas.Typesafe, req.Provider)
-	assert.Equal(t, json.RawMessage(`{"ticket":"refund"}`), req.Input.Structured)
+	assert.Equal(t, schemas.OrderedDecisionJSON(`{"ticket":"refund"}`), req.Input.Structured)
 	require.Len(t, req.Questions, 3)
 	urgency, angry, category := req.Questions[0], req.Questions[1], req.Questions[2]
 	assert.Equal(t, "angry", *angry.Name)
@@ -1096,7 +1096,7 @@ func TestPrepareDecisionRequestReadsNormalizedBody(t *testing.T) {
 			assert.Equal(t, schemas.DecisionInputPartTypeImage, input.NonTextPartType())
 		}},
 		"structured": {`{"ticket":"refund"}`, func(t *testing.T, input schemas.DecisionInput) {
-			assert.Equal(t, json.RawMessage(`{"ticket":"refund"}`), input.Structured)
+			assert.Equal(t, schemas.OrderedDecisionJSON(`{"ticket":"refund"}`), input.Structured)
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1203,5 +1203,12 @@ func TestDecisionMapFormStateRetainsOrderedCompactJSON(t *testing.T) {
 	want := `{"z":9007199254740993,"a":[1,2]}`
 	if err != nil || string(wire) != want {
 		t.Fatalf("state = %s, err = %v, want %s", wire, err, want)
+	}
+	openAIRequest, err := openai.ToOpenAIDecisionRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if openAIRequest.Input.Text == nil || *openAIRequest.Input.Text != `{"a":[1,2],"z":9007199254740992}` {
+		t.Fatalf("OpenAI prompt = %v, want the previous decoded and sorted JSON", openAIRequest.Input.Text)
 	}
 }

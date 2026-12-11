@@ -1,7 +1,6 @@
 package schemas
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -52,7 +51,7 @@ func TestDecisionInputJSON(t *testing.T) {
 	assert.Equal(t, "hi", *messages.Messages[0].Content.Text)
 
 	require.NoError(t, Unmarshal([]byte(`{"ticket":{"id":42}}`), &structured))
-	assert.Equal(t, json.RawMessage(`{"ticket":{"id":42}}`), structured.Structured)
+	assert.Equal(t, OrderedDecisionJSON(`{"ticket":{"id":42}}`), structured.Structured)
 
 	require.NoError(t, Unmarshal([]byte(`null`), &null))
 	assert.True(t, null.IsEmpty())
@@ -435,4 +434,22 @@ func BenchmarkDecisionInputMessagesJSON(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestDecisionQuestionsForTextOnlySortsTypeSafeMapInputs(t *testing.T) {
+	questions := []DecisionQuestion{
+		{Name: Ptr("z"), FromTypeSafeMap: true, Choices: []DecisionChoice{
+			{Value: DecisionScalar{Str: Ptr("z")}},
+			{Value: DecisionScalar{Str: Ptr("a")}},
+		}},
+		{Name: Ptr("a"), FromTypeSafeMap: true},
+	}
+	sorted := DecisionQuestionsForText(questions)
+	require.Equal(t, "a", *sorted[0].Name)
+	require.Equal(t, "a", *sorted[1].Choices[0].Value.Str)
+	require.Equal(t, "z", *questions[0].Name)
+	require.Equal(t, "z", *questions[0].Choices[0].Value.Str)
+
+	questions[0].FromTypeSafeMap = false
+	require.Equal(t, questions, DecisionQuestionsForText(questions))
 }

@@ -158,6 +158,9 @@ func DecisionTextString(text *schemas.DecisionText) string {
 // text: strings pass through, structured values serialize with sorted keys so
 // the emitted schema stays byte-stable, nil renders empty.
 func renderStructuredText(value any) string {
+	if decoded, err := schemas.DecisionInputForText(value); err == nil {
+		value = decoded
+	}
 	if value == nil {
 		return ""
 	}
