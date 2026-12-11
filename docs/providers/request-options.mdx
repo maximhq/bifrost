@@ -412,6 +412,8 @@ Optional. Caps the total time of the request, including every retry, the backoff
 
 A value that is not a positive duration or number of seconds is ignored.
 
+The header does not apply to async requests (`/v1/async/*`): it bounds only the submit call, and the job itself runs on a fresh background context without this deadline.
+
 <Tabs>
 <Tab title="Gateway (cURL)">
 ```bash

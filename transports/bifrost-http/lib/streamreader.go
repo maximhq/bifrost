@@ -343,7 +343,7 @@ func StreamProducerPanicError() *schemas.BifrostError {
 
 // StreamDeadlineMessage is the message of the error frame a stream ends with when the
 // request's deadline (x-bf-request-timeout) passed while it was streaming.
-const StreamDeadlineMessage = "request timed out: the x-bf-request-timeout deadline passed while the response was streaming"
+const StreamDeadlineMessage = "request timed out while the response was streaming"
 
 // StreamDeadlineError returns the error a stream producer frames for the client when the
 // stream channel closed because ctx's deadline passed, or nil when it did not. Once the

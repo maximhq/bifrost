@@ -197,7 +197,7 @@ function routeHeaderLines(step, jsNameOf) {
 }
 
 // StreamDeadlineMessage in transports/bifrost-http/lib/streamreader.go.
-const STREAM_DEADLINE_MESSAGE = "request timed out: the x-bf-request-timeout deadline passed while the response was streaming";
+const STREAM_DEADLINE_MESSAGE = "request timed out while the response was streaming";
 
 // A streamed route whose deadline passes after the stream started: the response keeps its 200 as an
 // event stream, carries at least one content frame, and ends with a request_timed_out error frame

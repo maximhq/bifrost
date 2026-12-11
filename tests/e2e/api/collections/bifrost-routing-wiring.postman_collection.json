@@ -29907,7 +29907,7 @@
                   "  if (tail !== '') { throw new Error('the stream ends with an unterminated event: ' + JSON.stringify(tail.slice(-600))); }",
                   "  var frames = chunks.map(function (ev) { return ev.split('\\n').filter(function (l) { return l.indexOf('data:') === 0; }); }).filter(function (data) { return data.length > 0; }).map(function (data) { return data.map(function (l) { return l.slice(5).replace(/^ /, ''); }).join('\\n'); });",
                   "  var firstContent = -1, timeoutAt = -1, done = 0;",
-                  "  var deadlineMessage = \"request timed out: the x-bf-request-timeout deadline passed while the response was streaming\";",
+                  "  var deadlineMessage = \"request timed out while the response was streaming\";",
                   "  frames.forEach(function (p, i) {",
                   "    if (p === '[DONE]') { done++; return; }",
                   "    var c = null; try { c = JSON.parse(p); } catch (e) { return; }",

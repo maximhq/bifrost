@@ -1219,7 +1219,7 @@ function streamCutCheck(body, contentType = "text/event-stream") {
   }
 }
 
-const STREAM_DEADLINE = "request timed out: the x-bf-request-timeout deadline passed while the response was streaming";
+const STREAM_DEADLINE = "request timed out while the response was streaming";
 const contentFrame = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n';
 const timeoutFrame = (message) => `data: ${JSON.stringify({ error: { type: "request_timed_out", message } })}`;
 
