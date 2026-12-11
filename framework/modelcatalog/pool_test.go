@@ -122,8 +122,8 @@ func BenchmarkElevenlabsScribeWildcardAuthorization(b *testing.B) {
 
 // TestUpsertLiveFromResponse_NilRespIsNoop guards the API surface: handing a
 // nil response into UpsertLiveFromResponse must not clear an existing cache
-// entry by storing an empty slice. Without the early-return, extractModelIDs
-// would return nil and the live store would publish an empty model list,
+// entry by storing an empty slice. Without the early-return, extractLiveEntry
+// would return an empty entry and the live store would publish an empty model list,
 // silently removing the provider's previously-fetched models from routing.
 func TestUpsertLiveFromResponse_NilRespIsNoop(t *testing.T) {
 	mc := catalogForTest(t, nil)
@@ -140,7 +140,7 @@ func TestUpsertLiveFromResponse_NilRespIsNoop(t *testing.T) {
 }
 
 // TestUpsertLiveFromResponse_PopulatesFromResponse covers the happy path:
-// extractModelIDs strips the owning provider prefix and the resulting bare
+// extractLiveEntry strips the owning provider prefix and the resulting bare
 // names land in the live cache for GetModelsForProvider.
 func TestUpsertLiveFromResponse_PopulatesFromResponse(t *testing.T) {
 	mc := catalogForTest(t, nil)
@@ -552,11 +552,11 @@ func TestExtractModelIDs_StripsOwningProviderPrefix(t *testing.T) {
 			{ID: "openai/o1"},
 		},
 	}
-	got, _ := extractModelIDs(resp, schemas.OpenAI)
+	got := extractLiveEntry(resp, schemas.OpenAI).Models
 	slices.Sort(got)
 	want := []string{"gpt-4o", "o1"}
 	if !slices.Equal(got, want) {
-		t.Errorf("extractModelIDs = %v, want %v", got, want)
+		t.Errorf("extractLiveEntry = %v, want %v", got, want)
 	}
 }
 
@@ -571,11 +571,11 @@ func TestExtractModelIDs_KeepsNestedProviderForGateway(t *testing.T) {
 			{ID: "openrouter/anthropic/claude-sonnet-4"},
 		},
 	}
-	got, _ := extractModelIDs(resp, schemas.OpenRouter)
+	got := extractLiveEntry(resp, schemas.OpenRouter).Models
 	slices.Sort(got)
 	want := []string{"anthropic/claude-sonnet-4", "openai/gpt-4"}
 	if !slices.Equal(got, want) {
-		t.Errorf("extractModelIDs = %v, want %v", got, want)
+		t.Errorf("extractLiveEntry = %v, want %v", got, want)
 	}
 }
 
@@ -592,19 +592,19 @@ func TestExtractModelIDs_DropsForeignPrefix(t *testing.T) {
 			{ID: "anthropic/claude-sonnet"}, // foreign — should be dropped
 		},
 	}
-	got, _ := extractModelIDs(resp, schemas.OpenAI)
+	got := extractLiveEntry(resp, schemas.OpenAI).Models
 	slices.Sort(got)
 	want := []string{"gpt-4o"}
 	if !slices.Equal(got, want) {
-		t.Errorf("extractModelIDs = %v, want %v (anthropic-prefixed entry must be dropped when caller asks for openai)", got, want)
+		t.Errorf("extractLiveEntry = %v, want %v (anthropic-prefixed entry must be dropped when caller asks for openai)", got, want)
 	}
 }
 
 // TestExtractModelIDs_NilResp returns nil — the public wrapper relies on
 // this to short-circuit cleanly when a list-models call returns no body.
 func TestExtractModelIDs_NilResp(t *testing.T) {
-	if got, _ := extractModelIDs(nil, schemas.OpenAI); got != nil {
-		t.Errorf("extractModelIDs(nil) = %v, want nil", got)
+	if got := extractLiveEntry(nil, schemas.OpenAI).Models; got != nil {
+		t.Errorf("extractLiveEntry(nil) = %v, want nil", got)
 	}
 }
 
@@ -618,9 +618,9 @@ func TestExtractModelIDs_Dedup(t *testing.T) {
 			{ID: "openai/gpt-4o"},
 		},
 	}
-	got, _ := extractModelIDs(resp, schemas.OpenAI)
+	got := extractLiveEntry(resp, schemas.OpenAI).Models
 	if len(got) != 1 || got[0] != "gpt-4o" {
-		t.Errorf("extractModelIDs = %v, want [gpt-4o] (deduped)", got)
+		t.Errorf("extractLiveEntry = %v, want [gpt-4o] (deduped)", got)
 	}
 }
 
@@ -634,9 +634,10 @@ func TestExtractModelIDs_DedupKeepsLatestCreated(t *testing.T) {
 			{ID: "openai/gpt-4o", Created: new(int64(200))},
 		},
 	}
-	got, created := extractModelIDs(resp, schemas.OpenAI)
+	entry := extractLiveEntry(resp, schemas.OpenAI)
+	got, created := entry.Models, entry.Created
 	if !slices.Equal(got, []string{"gpt-4o"}) {
-		t.Errorf("extractModelIDs = %v, want [gpt-4o]", got)
+		t.Errorf("extractLiveEntry = %v, want [gpt-4o]", got)
 	}
 	if want := map[string]int64{"gpt-4o": 200}; !maps.Equal(created, want) {
 		t.Errorf("created = %v, want %v", created, want)
@@ -778,4 +779,37 @@ func TestGetModelCreatedTimes(t *testing.T) {
 	if got := mc.GetModelCreatedTimes(schemas.OpenAI, false); !maps.Equal(got, map[string]int64{"model-a": 100}) {
 		t.Fatalf("unfiltered times must not leak into filtered reads: %v", got)
 	}
+}
+
+func TestLiveCanonicalSlugsFollowKeyListings(t *testing.T) {
+	mc := catalogForTest(t, nil)
+	list := func(target string) *schemas.BifrostListModelsResponse {
+		return &schemas.BifrostListModelsResponse{Data: []schemas.Model{
+			{ID: "nace/drex-latest", CanonicalSlug: schemas.Ptr(target)},
+			{ID: "nace/my-drex", CanonicalSlug: schemas.Ptr(target)},
+			{ID: "anthropic/foreign", CanonicalSlug: schemas.Ptr(target)},
+		}}
+	}
+	expect := func(keys []string, unfiltered bool, want map[string]string) {
+		t.Helper()
+		if got := mc.LiveCanonicalSlugs(schemas.Nace, unfiltered, keys); !maps.Equal(got, want) {
+			t.Fatalf("keys %v unfiltered %v: canonical slugs %v, want %v", keys, unfiltered, got, want)
+		}
+	}
+	maxV2 := map[string]string{"drex-latest": "drex-max-v2", "my-drex": "drex-max-v2"}
+	gen := mc.LiveGeneration(schemas.Nace)
+	mc.UpsertLiveFromResponseIfCurrent(schemas.Nace, "k1", false, list("drex-max-v2"), gen)
+	mc.UpsertLiveFromResponse(schemas.Nace, "k2", false, list("different-model"))
+	expect([]string{"k1"}, false, maxV2)
+	expect(nil, false, nil)
+	expect(nil, true, nil)
+	mc.UpsertLiveFromResponse(schemas.Nace, "k2", false, &schemas.BifrostListModelsResponse{
+		Data: []schemas.Model{{ID: "nace/my-drex"}},
+	})
+	expect(nil, false, map[string]string{"drex-latest": "drex-max-v2"})
+	mc.InvalidateLive(schemas.Nace, "k2")
+	if mc.UpsertLiveFromResponseIfCurrent(schemas.Nace, "k2", false, list("stale"), gen) {
+		t.Fatal("stale listing was accepted")
+	}
+	expect(nil, false, maxV2)
 }

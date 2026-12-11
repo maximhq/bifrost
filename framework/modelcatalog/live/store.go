@@ -37,8 +37,9 @@ type Key struct {
 
 // Entry is a single cached response.
 type Entry struct {
-	Models  []string
-	Created map[string]int64 // provider-reported creation time in Unix seconds; untimed models are absent
+	CanonicalSlugs map[string]string // provider-reported canonical ID by advertised model name
+	Models         []string
+	Created        map[string]int64 // provider-reported creation time in Unix seconds; untimed models are absent
 }
 
 // Store keeps the cached /v1/models responses and each provider's invalidation generation in
@@ -112,11 +113,14 @@ func (s *Store) keysOf(provider schemas.ModelProvider) []Key {
 // models is copied; the store takes ownership of created, so callers must not
 // modify it after the call.
 func (s *Store) Upsert(provider schemas.ModelProvider, keyID string, unfiltered bool, models []string, created map[string]int64) {
-	cp := make([]string, len(models))
-	copy(cp, models)
+	s.UpsertEntry(provider, keyID, unfiltered, Entry{Models: append([]string{}, models...), Created: created})
+}
+
+// UpsertEntry takes ownership of the freshly extracted listing and its metadata.
+func (s *Store) UpsertEntry(provider schemas.ModelProvider, keyID string, unfiltered bool, entry Entry) {
 	k := Key{Provider: provider, KeyID: keyID, Unfiltered: unfiltered}
 	s.mu.Lock()
-	s.entries.Put(k, Entry{Models: cp, Created: created})
+	s.entries.Put(k, entry)
 	s.mu.Unlock()
 	s.writeGen.Add(1)
 }
@@ -146,15 +150,18 @@ func (s *Store) Generation(provider schemas.ModelProvider) uint64 {
 // prunes a key that is no longer configured, so an unguarded commit would
 // advertise that key's models until the process restarted.
 func (s *Store) UpsertIfCurrent(provider schemas.ModelProvider, keyID string, unfiltered bool, models []string, created map[string]int64, gen uint64) bool {
-	cp := make([]string, len(models))
-	copy(cp, models)
+	return s.UpsertEntryIfCurrent(provider, keyID, unfiltered, Entry{Models: append([]string{}, models...), Created: created}, gen)
+}
+
+// UpsertEntryIfCurrent takes ownership of the freshly extracted listing and its metadata.
+func (s *Store) UpsertEntryIfCurrent(provider schemas.ModelProvider, keyID string, unfiltered bool, entry Entry, gen uint64) bool {
 	k := Key{Provider: provider, KeyID: keyID, Unfiltered: unfiltered}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if current, _ := s.gen.Get(provider); current != gen {
 		return false
 	}
-	s.entries.Put(k, Entry{Models: cp, Created: created})
+	s.entries.Put(k, entry)
 	s.writeGen.Add(1)
 	return true
 }
@@ -261,6 +268,35 @@ func (s *Store) Providers() []schemas.ModelProvider {
 	})
 	slices.Sort(out)
 	return out
+}
+
+// CanonicalSlugs returns live alias targets for the selected listing. Names with conflicting
+// targets across these keys are absent, allowing the caller to use its usual fallback.
+func (s *Store) CanonicalSlugs(provider schemas.ModelProvider, unfiltered bool, keys []string) map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var entries []Entry
+	targets := make(map[string]string)
+	s.entries.Range(func(k Key, entry Entry) bool {
+		if k.Provider == provider && k.Unfiltered == unfiltered && (len(keys) == 0 || slices.Contains(keys, k.KeyID)) {
+			entries = append(entries, entry)
+			for name, target := range entry.CanonicalSlugs {
+				targets[name] = target
+			}
+		}
+		return true
+	})
+	// A name may be an alias on one key and a regular model on another.
+	if len(entries) > 1 && len(targets) > 0 {
+		for _, entry := range entries {
+			for _, name := range entry.Models {
+				if target, ok := targets[name]; ok && target != entry.CanonicalSlugs[name] {
+					delete(targets, name)
+				}
+			}
+		}
+	}
+	return targets
 }
 
 // CreatedForProvider returns the provider creation time of each model across

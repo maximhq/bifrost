@@ -11718,7 +11718,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"nace-wiring-{{run_id}}\",\"value\":\"nace-fixture\",\"models\":[\"*\"],\"enabled\":true,\"weight\":1}"
+              "raw": "{\"name\":\"nace-wiring-{{run_id}}\",\"value\":\"nace-catalog-{{run_id}}\",\"aliases\":{\"my-drex-{{run_id}}\":{\"model_id\":\"drex-latest-{{run_id}}\"}},\"models\":[\"*\"],\"enabled\":true,\"weight\":1}"
             }
           }
         },
@@ -11749,7 +11749,7 @@
                   "var cleanupReq = \"Remove Nace catalog provider\";",
                   "function assertNow() {",
                   "  var providerName = 'nace';",
-                  "  var expected = [\"drex-max-v2\",\"drex-latest\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  var expected = [\"drex-max-v2\",\"drex-max-v2-{{run_id}}\",\"drex-latest-{{run_id}}\",\"my-drex-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -11804,6 +11804,251 @@
         },
         {
           "id": "nace-decision-catalog-3",
+          "name": "Seed canonical Nace datasheet row",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "pm.test(\"Seed canonical Nace datasheet row\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "if (pm.response.code === 200) pm.collectionVariables.set('nace_canonical_row', pm.response.json().override.id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/models/datasheet/overrides",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "datasheet",
+                "overrides"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"nace\",\"model\":\"drex-max-v2-{{run_id}}\",\"mode\":\"decisions\",\"is_custom\":true,\"pricing_patch\":{\"input_cost_per_token\":0.000004,\"max_input_tokens\":64000}}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-4",
+          "name": "Seed stale Nace datasheet row",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "pm.test(\"Seed stale Nace datasheet row\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "if (pm.response.code === 200) pm.collectionVariables.set('nace_stale_row', pm.response.json().override.id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/models/datasheet/overrides",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "datasheet",
+                "overrides"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"nace\",\"model\":\"drex-latest-{{run_id}}\",\"mode\":\"decisions\",\"is_custom\":true,\"pricing_patch\":{\"input_cost_per_token\":0.000009,\"max_input_tokens\":4096}}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-5",
+          "name": "List Nace aliases with their advertised names and canonical pricing",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var [canonical, nativeAlias, keyAlias] = [\"drex-max-v2-{{run_id}}\",\"drex-latest-{{run_id}}\",\"my-drex-{{run_id}}\"].map(m => pm.variables.replaceIn(m));",
+                  "  var rows = pm.response.json().data;",
+                  "  for (const id of [canonical, nativeAlias, keyAlias]) {",
+                  "    const row = rows.find(r => r.id === 'nace/' + id);",
+                  "    pm.expect(row, id).to.exist;",
+                  "    pm.expect(Number(row.pricing.prompt)).to.equal(0.000004);",
+                  "    pm.expect(row.max_input_tokens).to.equal(64000);",
+                  "    if (id !== canonical) pm.expect(row.canonical_slug).to.equal(canonical);",
+                  "    if (id !== canonical) pm.expect(row.alias).to.equal(id === keyAlias ? nativeAlias : canonical);",
+                  "  }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"List Nace aliases with their advertised names and canonical pricing\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/v1/models?provider=nace",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "nace"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-6",
+          "name": "Read canonical Nace pricing and limits from management details",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var [canonical, nativeAlias, keyAlias] = [\"drex-max-v2-{{run_id}}\",\"drex-latest-{{run_id}}\",\"my-drex-{{run_id}}\"].map(m => pm.variables.replaceIn(m));",
+                  "  var rows = pm.response.json().models;",
+                  "  for (const id of [canonical, nativeAlias, keyAlias]) {",
+                  "    const row = rows.find(r => r.name === id && r.provider === 'nace');",
+                  "    pm.expect(row, id).to.exist;",
+                  "    pm.expect(row.input_cost_per_token, id).to.equal(0.000004);",
+                  "    pm.expect(row.max_input_tokens, id).to.equal(64000);",
+                  "  }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"Read canonical Nace pricing and limits from management details\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/details?provider=nace",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "details"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "nace"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-7",
+          "name": "Send a decision through the configured alias to the native wire ID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"Remove Nace catalog provider\";",
+                  "function assertNow() {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var [canonical, nativeAlias, keyAlias] = [\"drex-max-v2-{{run_id}}\",\"drex-latest-{{run_id}}\",\"my-drex-{{run_id}}\"].map(m => pm.variables.replaceIn(m));",
+                  "  var result = pm.response.json();",
+                  "  pm.expect(result.model).to.equal(canonical);",
+                  "  pm.expect(result.answers[0].name).to.equal('greeting');",
+                  "  pm.expect(result.answers[0].probability).to.equal(0.9);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"Send a decision through the configured alias to the native wire ID\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"nace/my-drex-{{run_id}}\",\"input\":\"hello\",\"questions\":[{\"name\":\"greeting\",\"type\":\"predicate\",\"instructions\":\"Is this a greeting?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-8",
           "name": "Remove Nace catalog provider",
           "event": [
             {
@@ -11830,6 +12075,92 @@
                 "api",
                 "providers",
                 "nace"
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-9",
+          "name": "Remove canonical Nace datasheet row",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('nace_canonical_row')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Remove canonical Nace datasheet row\", function () {",
+                  "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/datasheet/overrides/{{nace_canonical_row}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "datasheet",
+                "overrides",
+                "{{nace_canonical_row}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "nace-decision-catalog-10",
+          "name": "Remove stale Nace datasheet row",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('nace_stale_row')) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Remove stale Nace datasheet row\", function () {",
+                  "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models/datasheet/overrides/{{nace_stale_row}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "datasheet",
+                "overrides",
+                "{{nace_stale_row}}"
               ]
             }
           }

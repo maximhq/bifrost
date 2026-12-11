@@ -1117,7 +1117,7 @@ CI runs it this way from `.github/workflows/scripts/test-api-integrations.sh`.
 node runners/build-routing-wiring.mjs                                                  # regenerate after editing scenarios
 ```
 
-The `nace-decision-catalog` and `nace-decision-classifier` folders use a local scripted upstream. With `--binary`, the runners start it automatically. For an existing test gateway, run `node runners/provider-error-fixture.mjs` on the gateway host and set `WIRING_FIXTURE_URL=http://127.0.0.1:8791` for the runner. These folders cover discovery, a successful Drex Max v2 classification and an upstream refusal without a Nace credential.
+The `nace-decision-catalog` and `nace-decision-classifier` folders use a local scripted upstream. With `--binary`, the runners start it automatically. For an existing test gateway, run `node runners/provider-error-fixture.mjs` on the gateway host and set `WIRING_FIXTURE_URL=http://127.0.0.1:8791` for the runner. The catalog folder seeds run-scoped pricing rows and checks native and configured aliases through public discovery, management details and a decision request. The classifier folder covers a successful Drex Max v2 classification and an upstream refusal. Both folders run without a Nace credential.
 
 It calls real providers through `env.<NAME>` keys, so the server's environment
 needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AZURE_API_KEY` and
