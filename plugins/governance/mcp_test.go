@@ -337,3 +337,84 @@ func TestPostMCPHook_AccountsPromptAndResourceReads(t *testing.T) {
 		})
 	}
 }
+
+// refusedToolCallError is the error the MCP gate hands post-hooks for a recorded authentication refusal.
+func refusedToolCallError() *schemas.BifrostError {
+	refusal := schemas.AuthenticationRefusal{Status: 401, Reason: schemas.AuthenticationRefusalCredentialRequired}
+	bErr := &schemas.BifrostError{Error: &schemas.ErrorField{Message: refusal.Error(), Error: refusal}}
+	bErr.PopulateMCPExtraFields(schemas.MCPRequestTypeChatToolCall, "local", "local-read")
+	schemas.ApplyAuthenticationRefusal(bErr, refusal)
+	return bErr
+}
+
+// A recorded authentication refusal carries no caller, so PreMCPHook lets it through even when a
+// virtual key is mandatory: the gateway has already refused it, and governance has nothing to evaluate.
+func TestPreMCPHook_PassesARecordedAuthenticationRefusal(t *testing.T) {
+	logger := NewMockLogger()
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*buildVKForMCPStamping(nil)},
+	}, nil, nil)
+	require.NoError(t, err)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
+	require.NoError(t, err)
+	defer plugin.Cleanup()
+	for _, requiredHeaders := range [][]string{nil, {"x-required"}} {
+		t.Run(fmt.Sprintf("required headers=%v", requiredHeaders != nil), func(t *testing.T) {
+			saveClientSettings(t, store.live, configstore.ClientConfig{EnforceAuthOnInference: true, RequiredHeaders: requiredHeaders})
+
+			unmarked := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			_, short, err := plugin.PreMCPHook(unmarked, mcpToolCallRequest("local", "local-read"))
+			require.NoError(t, err)
+			require.NotNil(t, short, "the same identity-free call without the marker is refused")
+
+			refused := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			refused.SetValue(schemas.BifrostContextKeyAuthenticationRefusal, true)
+			req := mcpToolCallRequest("local", "local-read")
+			got, short, err := plugin.PreMCPHook(refused, req)
+			require.NoError(t, err)
+			require.Nil(t, short)
+			require.Same(t, req, got)
+		})
+	}
+}
+
+// A recorded authentication refusal ran no tool, so PostMCPHook bills nothing for it and leaves its
+// error untouched, while the same error without the marker is accounted like any failed tool call.
+func TestPostMCPHook_DoesNotAccountARecordedAuthenticationRefusal(t *testing.T) {
+	logger := NewMockLogger()
+	rateLimit := buildRateLimitWithUsage("vk-rl", 10000, 0, 1000, 0)
+	vk := buildVirtualKeyWithRateLimit("vk1", "sk-bf-test", "Test VK", rateLimit)
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		RateLimits:  []configstoreTables.TableRateLimit{*rateLimit},
+	}, nil, nil)
+	require.NoError(t, err)
+	saveClientSettings(t, store.live, configstore.ClientConfig{EnforceAuthOnInference: true})
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
+	require.NoError(t, err)
+	defer plugin.Cleanup()
+
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
+			ctx := resolverCtx(store, "sk-bf-test")
+			_, settleErr := resolveLimits(ctx, store, "", "")
+			require.NoError(t, settleErr)
+			if marked {
+				ctx.SetValue(schemas.BifrostContextKeyAuthenticationRefusal, true)
+			}
+			bErr := refusedToolCallError()
+			resp, gotErr, err := plugin.PostMCPHook(ctx, nil, bErr)
+			require.NoError(t, err)
+			plugin.wg.Wait()
+			require.Nil(t, resp)
+			require.Same(t, bErr, gotErr)
+
+			rateLimitIDs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string)
+			if marked {
+				assert.Empty(t, rateLimitIDs, "a recorded refusal is not accounted")
+			} else {
+				assert.Contains(t, rateLimitIDs, "vk-rl", "the unmarked control is accounted")
+			}
+		})
+	}
+}

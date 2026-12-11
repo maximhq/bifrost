@@ -33,6 +33,13 @@ func TestMCPErrorTypeClassification(t *testing.T) {
 			want: "auth_required",
 		},
 		{
+			name: "authentication refusal",
+			err: &schemas.BifrostError{Error: &schemas.ErrorField{
+				Error: schemas.AuthenticationRefusal{Status: 401, Reason: schemas.AuthenticationRefusalTokenInvalid},
+			}},
+			want: "unauthenticated",
+		},
+		{
 			name: "timeout sentinel through fmt wrap",
 			err: &schemas.BifrostError{
 				Error: &schemas.ErrorField{
