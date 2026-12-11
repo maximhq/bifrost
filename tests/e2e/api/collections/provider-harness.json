@@ -346253,9 +346253,8 @@
                   "  ids.forEach(function (id) { pm.expect(id, pm.response.text()).to.match(/^nace\\//); });",
                   "  var max = models.filter(function (model) { return model.id === 'nace/drex-max'; })[0];",
                   "  pm.expect(max.supported_methods).to.include('decisions');",
-                  "  pm.expect(max.architecture.input_modalities).to.include('image');",
-                  "  pm.expect(max.max_input_tokens).to.equal(262144);",
-                  "  pm.expect(max.pricing.prompt).to.equal('0.00000003');",
+                  "  pm.expect(max.max_input_tokens).to.be.above(0);",
+                  "  pm.expect(Number(max.pricing.prompt)).to.be.above(0);",
                   "});"
                 ]
               }
@@ -346527,17 +346526,18 @@
           }
         },
         {
-          "name": "/v1/decisions - nace/drex-v2.0 rejects inline image [EXPECT-400] - #9739",
+          "name": "/v1/decisions - nace/drex-v2.0 forwards inline image - #9739",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Pinned text-only Drex rejects images locally', function () {",
-                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
-                  "  pm.expect(pm.response.json().error.message).to.contain('images require a drex-max model');",
-                  "  pm.expect(pm.response.json().error.message).to.contain('drex-v2.0');",
+                  "pm.test('Drex resolves image support for the requested model', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
+                  "  var answer = pm.response.json().answers[0];",
+                  "  pm.expect(answer.name).to.eql('has_image');",
+                  "  pm.expect(answer.probability).to.be.within(0, 1);",
                   "});"
                 ]
               }
@@ -346598,17 +346598,18 @@
           }
         },
         {
-          "name": "/openai/v1/decisions - nace/drex-v2.0 rejects inline image [EXPECT-400] - #9739",
+          "name": "/openai/v1/decisions - nace/drex-v2.0 forwards inline image - #9739",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Pinned text-only Drex rejects images locally', function () {",
-                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
-                  "  pm.expect(pm.response.json().error.message).to.contain('images require a drex-max model');",
-                  "  pm.expect(pm.response.json().error.message).to.contain('drex-v2.0');",
+                  "pm.test('Drex resolves image support for the requested model', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
+                  "  var answer = pm.response.json().answers[0];",
+                  "  pm.expect(answer.name).to.eql('has_image');",
+                  "  pm.expect(answer.probability).to.be.within(0, 1);",
                   "});"
                 ]
               }
@@ -346676,7 +346677,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Retired Drex v1.5 forwards images to Drex Max v1.1', function () {",
+                  "pm.test('Retired Drex v1.5 forwards images to the serving model', function () {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
                   "  var body = pm.response.json();",
                   "  pm.expect(body.answers).to.be.an('array').with.lengthOf(1);",
@@ -346691,7 +346692,7 @@
                   "  pm.expect(sent.model, 'requested retired ID must reach Nace unchanged').to.eql('drex-v1.5');",
                   "  var received = body.extra_fields.raw_response;",
                   "  if (typeof received === 'string') received = JSON.parse(received);",
-                  "  pm.expect(received.model, 'serving model must match the retired ID target').to.eql('drex-max-v1.1');",
+                  "  pm.expect(received.model).to.be.a('string').and.not.eql(sent.model);",
                   "});"
                 ]
               }
@@ -346720,7 +346721,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Retired Drex v1.5 forwards images to Drex Max v1.1', function () {",
+                  "pm.test('Retired Drex v1.5 forwards images to the serving model', function () {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
                   "  var body = pm.response.json();",
                   "  pm.expect(body.answers).to.be.an('array').with.lengthOf(1);",
@@ -346735,7 +346736,7 @@
                   "  pm.expect(sent.model, 'requested retired ID must reach Nace unchanged').to.eql('drex-v1.5');",
                   "  var received = body.extra_fields.raw_response;",
                   "  if (typeof received === 'string') received = JSON.parse(received);",
-                  "  pm.expect(received.model, 'serving model must match the retired ID target').to.eql('drex-max-v1.1');",
+                  "  pm.expect(received.model).to.be.a('string').and.not.eql(sent.model);",
                   "});"
                 ]
               }

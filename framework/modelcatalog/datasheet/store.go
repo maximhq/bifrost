@@ -253,12 +253,22 @@ func (s *Store) GetPricingEntryForModel(model string, provider schemas.ModelProv
 		schemas.VideoGenerationRequest,
 		schemas.OCRRequest,
 	} {
-		key := makeKeyNormalized(model, catalogProvider, normalizeRequestType(mode))
-		if pricing, ok := s.pricingData.Get(key); ok {
+		if pricing, ok := s.pricingForMode(model, catalogProvider, normalizeRequestType(mode)); ok {
 			return convertTablePricingToEntry(&pricing)
 		}
 	}
 	return nil
+}
+
+// pricingForMode reads the exact row first. The hosted datasheet files Drex
+// decision models under "evaluation". Use that rate for both listing and
+// billing unless a decisions row has been provided. Caller holds s.mu.
+func (s *Store) pricingForMode(model, provider, mode string) (configstoreTables.TableModelPricing, bool) {
+	row, ok := s.pricingData.Get(makeKeyNormalized(model, provider, mode))
+	if !ok && provider == string(schemas.Nace) && mode == "decisions" {
+		return s.pricingData.Get(makeKeyNormalized(model, provider, "evaluation"))
+	}
+	return row, ok
 }
 
 // GetCapabilityEntry returns capability metadata (context length, supported

@@ -2818,7 +2818,7 @@ func (s *Store) getBasePricing(model, provider string, requestType schemas.Reque
 		}
 	}
 
-	pricing, ok := s.pricingData.Get(makeKeyNormalized(model, provider, mode))
+	pricing, ok := s.pricingForMode(model, provider, mode)
 	if ok {
 		return &pricing, true
 	}

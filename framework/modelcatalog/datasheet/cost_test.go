@@ -7014,6 +7014,28 @@ func lunaDecisionCost(s *Store, prompt, completion int) float64 {
 	}), nil)
 }
 
+// The Nace feed uses evaluation mode. Both the model list and billing must use
+// that row, while an explicit decisions row takes precedence over it.
+func TestNaceDecisionPricingMatchesModelList(t *testing.T) {
+	const model = "drex-example"
+	rows := map[string]configstoreTables.TableModelPricing{}
+	for _, mode := range []string{"evaluation", "decisions"} {
+		rate := 0.000001
+		if mode == "decisions" {
+			rate = 0.000002
+		}
+		rows[makeKeyNormalized(model, "nace", mode)] = configstoreTables.TableModelPricing{
+			Provider: "nace", Model: model, Mode: mode, InputCostPerToken: &rate,
+		}
+		store := testStoreWithPricing(t, rows)
+		entry := store.GetPricingEntryForModel(model, schemas.Nace)
+		require.NotNil(t, entry, mode)
+		require.Equal(t, rate, *entry.InputCostPerToken)
+		resp := makeDecisionResponse(schemas.Nace, model, &schemas.BifrostLLMUsage{PromptTokens: 100, TotalTokens: 100})
+		require.InDelta(t, rate*100, store.CalculateCost(resp, nil), 1e-12)
+	}
+}
+
 // TestDecisionPricing_NativeUsesDecisionRates pins that a chat row carrying
 // decision rates prices a decision from them, not from its chat rates.
 func TestDecisionPricing_NativeUsesDecisionRates(t *testing.T) {

@@ -10,17 +10,6 @@ import (
 
 const defaultBaseURL = "https://console.nace.ai"
 
-// resolveModelAlias supplies fallback metadata for aliases and retired IDs.
-// The live catalog's alias_for takes precedence; inference forwards IDs unchanged.
-func resolveModelAlias(model string) string {
-	switch model {
-	case "drex-latest", "nacedm-latest", "drex-v1.0", "drex-v1.1", "drex-v1.5", "drex-max":
-		return "drex-max-v1.1"
-	default:
-		return model
-	}
-}
-
 // clientIdentity is bounded to the API's 64-byte attribution limit and keeps only
 // the version characters the API accepts (letters, digits and ._@+-).
 func clientIdentity(version string) string {
@@ -45,11 +34,9 @@ func clientIdentity(version string) string {
 	return clean.String()
 }
 
-// setHeaders applies configured extra headers, then sets the bearer key and the X-Nace-Client and
-// User-Agent identity, which extra headers cannot override.
+// setHeaders protects credentials and attribution after applying operator headers.
 func (provider *NaceProvider) setHeaders(ctx *schemas.BifrostContext, req *fasthttp.Request, key schemas.Key) {
 	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
 	req.Header.Set("Authorization", "Bearer "+key.Value.GetValue())
 	req.Header.Set("X-Nace-Client", provider.clientID)
-	req.Header.SetUserAgent(provider.clientID)
 }

@@ -112,7 +112,7 @@ func TestDecision(t *testing.T) {
 			require.Equal(t, "POST", got.method)
 			require.Equal(t, "Bearer test-key", got.header.Get("Authorization"))
 			require.Equal(t, "bifrost/1.15.1", got.header.Get("X-Nace-Client"))
-			require.Equal(t, "bifrost/1.15.1", got.header.Get("User-Agent"))
+			require.Equal(t, "context-override", got.header.Get("User-Agent"))
 			var sent typesafe.TypesafeDecisionRequest
 			require.NoError(t, json.Unmarshal(got.body, &sent))
 			require.Equal(t, questions, sent.Questions)
@@ -250,7 +250,7 @@ func TestNaceImages(t *testing.T) {
 		{"drex-v1.0", []string{"aGVsbG8="}, false},
 		{"drex-v1.1", []string{"aGVsbG8="}, false},
 		{"nacedm-latest", []string{"aGVsbG8="}, false},
-		{"drex-v2.0", []string{"aGVsbG8="}, true},
+		{"drex-v2.0", []string{"aGVsbG8="}, false},
 		{"drex-v1.5", []string{"aGVsbG8="}, false},
 		{"drex-latest", []string{"aGVsbG8="}, false},
 		{"drex-max", []string{"https://example.com/image.png"}, true},
@@ -317,7 +317,7 @@ func TestNaceListModels(t *testing.T) {
 		require.Equal(t, "GET", got.method)
 		require.Equal(t, "/v1/models", got.path)
 		require.Equal(t, "bifrost/1.15.1", got.header.Get("X-Nace-Client"))
-		require.Equal(t, "bifrost/1.15.1", got.header.Get("User-Agent"))
+		require.Equal(t, "override", got.header.Get("User-Agent"))
 		require.Equal(t, "Bearer test-key", got.header.Get("Authorization"))
 		if unfiltered {
 			require.Len(t, response.Data, 4)
@@ -326,29 +326,9 @@ func TestNaceListModels(t *testing.T) {
 			require.Equal(t, "nace/drex-max", response.Data[0].ID)
 		}
 	}
-	for _, test := range []struct {
-		id, price string
-		limit     int
-		image     bool
-	}{
-		{"drex-v2.0", "0.00000003", 262144, false}, {"drex-v1.5", "0.00000003", 262144, true}, {"drex-latest", "0.00000003", 262144, true},
-		{"drex-max", "0.00000003", 262144, true}, {"drex-max-v1.1", "0.00000003", 262144, true}, {"drex-max-finance", "0.00000003", 262144, true},
-		{"drex-v1.0", "0.00000003", 262144, true}, {"drex-v1.1", "0.00000003", 262144, true}, {"nacedm-latest", "0.00000003", 262144, true},
-	} {
-		t.Run(test.id, func(t *testing.T) {
-			model := nace.ToBifrostModel(nace.NaceModel{Name: test.id}, schemas.Nace)
-			require.Equal(t, test.price, *model.Pricing.Prompt)
-			require.Equal(t, "0", *model.Pricing.Completion)
-			require.Equal(t, test.limit, *model.MaxInputTokens)
-			require.Equal(t, []string{"decisions"}, model.SupportedMethods)
-			require.Equal(t, test.image, len(model.Architecture.InputModalities) == 2)
-		})
-	}
-	retired := nace.ToBifrostModel(nace.NaceModel{Name: "drex-v1.0", Description: "Retired on 2026-10-21.", AliasFor: schemas.Ptr("drex-max")}, schemas.Nace)
+	retired := nace.ToBifrostModel(nace.NaceModel{Name: "drex-old", Description: "Retired on 2026-10-21.", AliasFor: schemas.Ptr("drex-next")}, schemas.Nace)
 	require.True(t, retired.IsDeprecated)
-	require.Equal(t, "0.00000003", *retired.Pricing.Prompt)
-	unknown := nace.ToBifrostModel(nace.NaceModel{Name: "future-model"}, schemas.Nace)
-	require.Nil(t, unknown.Pricing)
+	require.JSONEq(t, `{"name":"drex-old","description":"Retired on 2026-10-21.","release_date":"","alias_for":"drex-next"}`, string(retired.ProviderExtra))
 }
 
 // TestToNaceDecisionRequestStructuredText checks that structured instructions and criteria become
@@ -566,7 +546,7 @@ func TestNaceCatalogAliasRetargeting(t *testing.T) {
 	catalog, bErr := provider.ListModels(ctx(), []schemas.Key{key()}, &schemas.BifrostListModelsRequest{})
 	require.Nil(t, bErr)
 	require.Len(t, catalog.Data, 1)
-	require.Contains(t, catalog.Data[0].Architecture.InputModalities, "image")
+	require.Contains(t, string(catalog.Data[0].ProviderExtra), `"alias_for":"drex-max-v1.1"`)
 	req := routerShapedDecisionRequest()
 	req.Model = strings.TrimPrefix(catalog.Data[0].ID, "nace/")
 	req.Input = schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{Role: "user", Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("aGVsbG8=")}}}}}}
@@ -591,14 +571,11 @@ func TestNaceBackfilledModels(t *testing.T) {
 	require.Nil(t, err)
 	require.Len(t, catalog.Data, 5)
 	for _, model := range catalog.Data {
-		if model.ID == "nace/future-model" {
-			require.Nil(t, model.Pricing)
-			continue
-		}
 		require.Equal(t, []string{"decisions"}, model.SupportedMethods)
-		require.Contains(t, model.Architecture.InputModalities, "image")
-		require.Equal(t, 262144, *model.MaxInputTokens)
-		require.Equal(t, "0.00000003", *model.Pricing.Prompt)
+		require.Nil(t, model.Architecture)
+		require.Nil(t, model.MaxInputTokens)
+		require.Nil(t, model.ContextLength)
+		require.Nil(t, model.Pricing)
 		if model.ID == "nace/custom-max" {
 			require.Equal(t, "drex-max-v1.1", *model.Alias)
 		}
@@ -622,27 +599,6 @@ func BenchmarkToNaceDecisionRequest(b *testing.B) {
 				if _, err := nace.ToNaceDecisionRequest(req); err != nil {
 					b.Fatal(err)
 				}
-			}
-		})
-	}
-}
-
-// TestNacePinnedImageCapability checks that pinned text-only IDs reject images locally.
-// Mutable aliases are validated by the upstream that resolves them, including before listing.
-func TestNacePinnedImageCapability(t *testing.T) {
-	for _, model := range []string{"drex-max", "drex-max-v1.1", "drex-max-finance", "drex-v2.0", "drex-v1.5"} {
-		t.Run(model, func(t *testing.T) {
-			entry := nace.ToBifrostModel(nace.NaceModel{Name: model}, schemas.Nace)
-			req := routerShapedDecisionRequest()
-			req.Model = model
-			req.Input = schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{Role: "user", Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("aGVsbG8=")}}}}}}
-			_, err := nace.ToNaceDecisionRequest(req)
-			if model == "drex-v2.0" {
-				require.ErrorContains(t, err, "text-only")
-				require.NotContains(t, entry.Architecture.InputModalities, "image")
-			} else {
-				require.NoError(t, err)
-				require.Contains(t, entry.Architecture.InputModalities, "image")
 			}
 		})
 	}

@@ -27,7 +27,9 @@ func NewNaceProvider(config *schemas.ProviderConfig, logger schemas.Logger, vers
 	config.CheckAndSetDefaults()
 
 	requestTimeout := time.Second * time.Duration(config.NetworkConfig.DefaultRequestTimeoutInSeconds)
+	identity := clientIdentity(version)
 	client := &fasthttp.Client{
+		Name:                identity, // Default User-Agent when the request has no operator override.
 		ReadTimeout:         requestTimeout,
 		WriteTimeout:        requestTimeout,
 		MaxConnsPerHost:     config.NetworkConfig.MaxConnsPerHost,
@@ -55,7 +57,7 @@ func NewNaceProvider(config *schemas.ProviderConfig, logger schemas.Logger, vers
 		networkConfig:        config.NetworkConfig,
 		sendBackRawRequest:   config.SendBackRawRequest,
 		sendBackRawResponse:  config.SendBackRawResponse,
-		clientID:             clientIdentity(version),
+		clientID:             identity,
 		customProviderConfig: config.CustomProviderConfig,
 	}, nil
 }

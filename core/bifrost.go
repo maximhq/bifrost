@@ -6,7 +6,6 @@ package bifrost
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -73,9 +72,6 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
-
-//go:embed version
-var coreVersion string
 
 // ChannelMessage represents a message passed through the request channel.
 // It contains the request, response and error channels, and the request type.
@@ -5220,13 +5216,7 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 	case schemas.Databricks:
 		return databricks.NewDatabricksProvider(config, bifrost.logger)
 	case schemas.Nace:
-		version := coreVersion
-		if bifrost.ctx != nil {
-			if runtimeVersion, ok := bifrost.ctx.Value(schemas.BifrostContextKeyRuntimeVersion).(string); ok && strings.TrimSpace(runtimeVersion) != "" {
-				version = runtimeVersion
-			}
-		}
-		return nace.NewNaceProvider(config, bifrost.logger, version)
+		return nace.NewNaceProvider(config, bifrost.logger, runtimeVersion(bifrost.ctx))
 	case schemas.Typesafe:
 		return typesafe.NewTypesafeProvider(config, bifrost.logger)
 	default:
