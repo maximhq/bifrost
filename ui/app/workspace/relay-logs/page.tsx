@@ -1,4 +1,5 @@
 import { LogsVolumeChart } from "@/app/workspace/logs/views/logsVolumeChart";
+import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import { useTranslation } from "react-i18next";
 import { RelayFilterSidebar } from "@/components/filters/relayFilterSidebar";
@@ -88,8 +89,10 @@ export default function RelayLogsPage() {
 	const polling = urlState.polling;
 	const [isChartOpen, setIsChartOpen] = useState(true);
 
+	const [timezone] = useTimezonePreference();
 	const filters: RelayLogFilters = useMemo(
 		() => ({
+			timezone,
 			relay_names: urlState.relay_names,
 			methods: urlState.methods,
 			status: urlState.status,
@@ -118,7 +121,7 @@ export default function RelayLogsPage() {
 				? { period: urlState.period }
 				: { start_time: dateUtils.toISOString(urlState.start_time), end_time: dateUtils.toISOString(urlState.end_time) }),
 		}),
-		[urlState],
+		[timezone, urlState],
 	);
 	const pagination: RelayLogPagination = useMemo(
 		() => ({
