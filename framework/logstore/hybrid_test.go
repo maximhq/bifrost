@@ -6728,6 +6728,7 @@ func newCadenceHybrid(t *testing.T, marker *cadenceMarker, clock *fakeMarkClock,
 	opts := defaultMarkWorkerOptions()
 	opts.now = clock.now
 	opts.tick = make(chan time.Time)
+	opts.interval = 5 * time.Second // the mechanics below are checked on a 5s cadence
 	if tune != nil {
 		tune(&opts)
 	}
@@ -6745,7 +6746,7 @@ func testMark(kind uploadKind, id string) hasObjectMark {
 // TestHybridMarkWorkerDefaults pins the mark worker's limits.
 func TestHybridMarkWorkerDefaults(t *testing.T) {
 	opts := defaultMarkWorkerOptions()
-	assert.Equal(t, 5*time.Second, opts.interval, "at most one statement per table every 5s")
+	assert.Equal(t, 15*time.Second, opts.interval, "at most one statement per table every 15s")
 	assert.Equal(t, 50_000, opts.bufferCap, "pending plus in-flight marks")
 	assert.Equal(t, 256<<10, opts.maxBytes, "rendered SQL per statement")
 	assert.Equal(t, 10*time.Second, opts.backoffMin)
@@ -7033,7 +7034,7 @@ func TestHybridMarkLogsRefusedMarksOncePerPass(t *testing.T) {
 	require.NoError(t, err)
 	marker.LogStore = inner
 	opts := defaultMarkWorkerOptions()
-	opts.now, opts.tick, opts.bufferCap = clock.now, make(chan time.Time), 1
+	opts.now, opts.tick, opts.bufferCap, opts.interval = clock.now, make(chan time.Time), 1, 5*time.Second
 	hybrid := newHybridLogStoreWithMarkOptions(marker, objectstore.NewInMemoryObjectStore(), "test", logger, opts)
 	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
 
@@ -7402,4 +7403,46 @@ func TestHybridOverPostgresOffloadsAndFlagsRows(t *testing.T) {
 	assert.NotEmpty(t, found.InputHistory, "the row hydrates from its object")
 	assert.Zero(t, hybrid.DroppedUploads())
 	require.NoError(t, hybrid.Close(ctx))
+}
+
+// skippingMarker is a batching inner store that reports every mark it gets as
+// skipped.
+type skippingMarker struct {
+	LogStore
+}
+
+// MarkHasObject reports every mark as skipped.
+func (m *skippingMarker) MarkHasObject(_ context.Context, _ string, marks []HasObjectMark) (HasObjectMarkResult, error) {
+	return HasObjectMarkResult{Skipped: len(marks)}, nil
+}
+
+// TestHybridMarkCountsSkippedAndOversizedMarks pins that a mark the store
+// skips is counted as a dropped upload, and that a mark too large for one
+// statement on its own is refused at admission and counted, never sent.
+func TestHybridMarkCountsSkippedAndOversizedMarks(t *testing.T) {
+	t.Run("SkippedByTheStore", func(t *testing.T) {
+		inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+		require.NoError(t, err)
+		opts := defaultMarkWorkerOptions()
+		opts.tick = make(chan time.Time)
+		hybrid := newHybridLogStoreWithMarkOptions(&skippingMarker{LogStore: inner}, objectstore.NewInMemoryObjectStore(), "test", hybridTestLogger{}, opts)
+		t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, "skipped-1")))
+		require.True(t, hybrid.enqueueMark(testMark(uploadKindLog, "skipped-2")))
+		hybrid.markPass(context.Background())
+		assert.Equal(t, int64(2), hybrid.DroppedUploads(), "marks the store skipped are counted")
+	})
+
+	t.Run("TooLargeForOneStatement", func(t *testing.T) {
+		marker := &cadenceMarker{}
+		clock := &fakeMarkClock{t: time.Now()}
+		hybrid := newCadenceHybrid(t, marker, clock, nil)
+		t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+		huge := testMark(uploadKindAgent, "huge")
+		huge.key = strings.Repeat("k", markStatementMaxBytes)
+		assert.False(t, hybrid.enqueueMark(huge), "a mark larger than a statement is refused")
+		assert.Equal(t, int64(1), hybrid.DroppedUploads())
+		hybrid.markPass(context.Background())
+		assert.Empty(t, marker.snapshot(), "it is never sent")
+	})
 }

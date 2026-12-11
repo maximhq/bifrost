@@ -30,16 +30,17 @@ const (
 	defaultMaxUploadQueueBytes = 1 << 30 // 1 GiB
 	// has_object flips are batched when the inner store implements
 	// hasObjectMarker; markWorkerOptions describes each limit.
-	markMutationInterval  = 5 * time.Second
-	markStatementCap      = 512
-	markStatementMaxBytes = 256 << 10
+	// markMutationInterval leaves room for one statement to finish before the
+	// table's next one starts: on a replicated table with a few hundred active
+	// parts a has_object mutation takes about 7s, every part being mutated.
+	markMutationInterval  = 15 * time.Second
+	markStatementCap      = chMarkStatementCap
+	markStatementMaxBytes = chMarkStatementMaxBytes
 	markBufferCap         = 50_000
 	markBackoffMin        = 10 * time.Second
 	markBackoffMax        = 5 * time.Minute
 	markCloseBudget       = 30 * time.Second
 	markStatementTimeout  = 30 * time.Second
-	// markTupleOverhead is the rendered SQL of one mark's tuple besides its id and key.
-	markTupleOverhead = 64
 )
 
 // hasObjectMarker is implemented by inner stores that set has_object on many
@@ -64,7 +65,7 @@ type hasObjectMark struct {
 type markWorkerOptions struct {
 	interval     time.Duration    // time between passes; each pass sends at most one statement per table
 	statementCap int              // most marks in one statement
-	maxBytes     int              // most estimated SQL bytes in one statement (markSQLBytes)
+	maxBytes     int              // most rendered SQL bytes in one statement (chMarkHeaderBytes plus markSQLBytes)
 	bufferCap    int              // most marks held, pending plus in flight
 	backoffMin   time.Duration    // first pause of a table after a failed statement
 	backoffMax   time.Duration    // longest pause of a table
@@ -182,6 +183,8 @@ type HybridLogStore struct {
 	markStop              chan struct{}      // closed by Close to stop markWorker
 	markCancel            context.CancelFunc // cancels markWorker's statements when Close runs out of time
 	markWG                sync.WaitGroup
+	markHeaders           [len(markTables)]int // statement header bound per table; see markHeaderBytes
+	markHeadersOnce       sync.Once
 	mirror                *objectMirror // copies logs matching an object storage route; nil without routes
 
 	// unconfirmed holds the ids of route-matching logs from batch inserts
@@ -567,26 +570,39 @@ func markTableIndex(kind uploadKind) int {
 	}
 }
 
-// markSQLBytes estimates the SQL one mark adds to a has_object statement: its
-// id, its key where the statement matches on it (agent_logs), and the fixed
-// rest of its tuple. O(1).
+// markHeaderBytes returns chMarkHeaderBytes for table i and this store's id,
+// computed for every table on first use (the id is set once, before any upload)
+// and cached.
+func (h *HybridLogStore) markHeaderBytes(i int) int {
+	h.markHeadersOnce.Do(func() {
+		for j, table := range markTables {
+			h.markHeaders[j] = chMarkHeaderBytes(table, h.id)
+		}
+	})
+	return h.markHeaders[i]
+}
+
+// markSQLBytes is the upper bound the store counts for one mark's tuple in a
+// has_object statement (chMarkTupleBytes): its id, its key where the statement
+// matches on it (agent_logs), escaped, and the fixed rest of its tuple.
+// O(len(id)+len(key)).
 func markSQLBytes(m hasObjectMark) int {
-	n := len(m.logID) + markTupleOverhead
-	if m.kind == uploadKindAgent {
-		n += len(m.key)
-	}
-	return n
+	return chMarkTupleBytes(m.logID, m.key, m.kind == uploadKindAgent)
 }
 
 // enqueueMark hands a flip to the mark worker without blocking. It reports
 // false, and counts the flip as a dropped upload, when the buffer already holds
 // opts.bufferCap flips (in flight included), its table already holds half of
-// them (so a table in backoff cannot starve the others), or Close has stopped
-// admission. The object stays written with the row's flag false. O(1) amortized.
+// them (so a table in backoff cannot starve the others), Close has stopped
+// admission, or the flip alone would render a statement longer than
+// opts.maxBytes. The object stays written with the row's flag false. A full or
+// closed buffer refuses at once; otherwise admission costs O(len(id)+len(key))
+// to bound the flip's SQL plus an amortized O(1) append.
 func (h *HybridLogStore) enqueueMark(m hasObjectMark) bool {
 	b, i := &h.marks, markTableIndex(m.kind)
 	b.mu.Lock()
-	ok := !b.closed && b.held < h.markOpts.bufferCap && b.heldBy[i] < max(h.markOpts.bufferCap/2, 1)
+	ok := !b.closed && b.held < h.markOpts.bufferCap && b.heldBy[i] < max(h.markOpts.bufferCap/2, 1) &&
+		h.markHeaderBytes(i)+markSQLBytes(m) <= h.markOpts.maxBytes
 	if ok {
 		b.pending[i] = append(b.pending[i], m)
 		b.held, b.heldBy[i] = b.held+1, b.heldBy[i]+1
@@ -674,7 +690,7 @@ func (h *HybridLogStore) runMarkPass(ctx context.Context, final bool) {
 	h.marks.refused = 0
 	h.marks.mu.Unlock()
 	if refused > 0 {
-		h.logger.Warn("objectstore: the has_object buffer was full; %d marks were dropped since the last pass and their rows keep has_object false", refused)
+		h.logger.Warn("objectstore: %d marks were dropped since the last pass (the has_object buffer was full, or a mark was too large for one statement); their rows keep has_object false", refused)
 	}
 	for i := range markTables {
 		if ctx.Err() != nil {
@@ -701,7 +717,7 @@ func (h *HybridLogStore) takeMarkBatch(i int, final bool) []hasObjectMark {
 		return nil
 	}
 	b.started[i] = now
-	n, size := 0, 0
+	n, size := 0, h.markHeaderBytes(i)
 	for n < len(pending) && n < h.markOpts.statementCap {
 		next := markSQLBytes(pending[n])
 		if n > 0 && size+next > h.markOpts.maxBytes {
@@ -739,7 +755,7 @@ func (h *HybridLogStore) sendMarks(ctx context.Context, i int, batch []hasObject
 		rows[j] = HasObjectMark{ID: m.logID, Timestamp: m.timestamp, Key: m.key, StoreID: h.id}
 	}
 	stmtCtx, cancel := context.WithTimeout(ctx, markStatementTimeout)
-	_, err := h.marker.MarkHasObject(stmtCtx, markTables[i], rows)
+	result, err := h.marker.MarkHasObject(stmtCtx, markTables[i], rows)
 	cancel()
 	b := &h.marks
 	b.mu.Lock()
@@ -754,10 +770,16 @@ func (h *HybridLogStore) sendMarks(ctx context.Context, i int, batch []hasObject
 		b.backoff[i], b.retryAt[i] = 0, time.Time{}
 	}
 	b.mu.Unlock()
+	if err == nil && result.Skipped > 0 {
+		h.dropMarks(result.Skipped)
+	}
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		switch {
+		case isClickHouseAccessDenied(err):
+			// The store logged this refusal as an error with what to grant.
+		case errors.Is(err, context.DeadlineExceeded):
 			h.logger.Warn("objectstore: has_object statement for %d %s rows timed out; it may have been submitted and its outcome is unknown, not retried", len(batch), markTables[i])
-		} else {
+		default:
 			h.logger.Warn("objectstore: failed to set has_object for %d %s rows, not retried: %v", len(batch), markTables[i], err)
 		}
 		h.dropMarks(len(batch))

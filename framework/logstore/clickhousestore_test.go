@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -2285,42 +2287,6 @@ func chRowVer(t *testing.T, store *ClickHouseLogStore, id string) string {
 	return ver
 }
 
-// TestClickHouseMarkHasObject: one call flags every listed row whatever its
-// timestamp hint (exact, zero, or wrong), reports ids with no row once, and
-// leaves already-flagged rows without a new version.
-func TestClickHouseMarkHasObject(t *testing.T) {
-	store := trySetupClickHouseStore(t)
-	ctx := context.Background()
-	ts := time.Now().Add(-72 * time.Hour).Truncate(time.Millisecond)
-	for _, id := range []string{"mark-exact", "mark-zero", "mark-wrong", "mark-done"} {
-		require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(id, ts)))
-	}
-	require.NoError(t, store.Update(ctx, "mark-done", map[string]interface{}{"has_object": true}))
-	doneVer, exactVer := chRowVer(t, store, "mark-done"), chRowVer(t, store, "mark-exact")
-
-	result, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{
-		{ID: "mark-exact", Timestamp: ts},
-		{ID: "mark-zero"},
-		{ID: "mark-wrong", Timestamp: ts.Add(48 * time.Hour)},
-		{ID: "mark-done", Timestamp: ts},
-		{ID: "mark-absent", Timestamp: ts},
-		{ID: "mark-absent", Timestamp: ts},
-	})
-	require.NoError(t, err)
-	assert.Equal(t, []string{"mark-absent"}, result.Missing)
-	assert.Empty(t, result.Superseded, "logs rows track no object reference, so no mark is superseded")
-	for _, id := range []string{"mark-exact", "mark-zero", "mark-wrong", "mark-done"} {
-		row, err := store.FindByID(ctx, id)
-		require.NoError(t, err)
-		assert.True(t, row.HasObject, id)
-	}
-	assert.Equal(t, doneVer, chRowVer(t, store, "mark-done"), "an already-flagged row must not be re-inserted")
-	assert.NotEqual(t, exactVer, chRowVer(t, store, "mark-exact"))
-
-	_, err = store.MarkHasObject(ctx, "warp_topics", []HasObjectMark{{ID: "x"}})
-	assert.Error(t, err)
-}
-
 // TestClickHouseHybridBatchesHasObjectFlips: over ClickHouse the hybrid store
 // flips has_object through the batcher, and every offloaded row ends flagged
 // and hydrates.
@@ -2358,8 +2324,9 @@ func TestClickHouseHybridBatchesHasObjectFlips(t *testing.T) {
 // count stays fixed, matching a server whose merges lag the insert rate.
 // Without the hint the read is the bare id lookup Update made before.
 //
-// batched_per_row runs MarkHasObject over chRMWBatchChunk rows at a time, and
-// b.N counts rows, so its ns/op and allocs/op are per row like the others.
+// batched_per_row runs MarkHasObject, one mutation, over chRMWBatchChunk rows
+// at a time, and b.N counts rows, so its ns/op and allocs/op are per row like
+// the others.
 //
 // Size the table with BENCH_CH_ROWS (default 1,000,000) and BENCH_CH_PARTS
 // (default 200 seed inserts).
@@ -2468,8 +2435,8 @@ FROM (SELECT number * %d + %d AS n FROM numbers(%d))`,
 	})
 }
 
-// TestClickHouseMarkHasObjectRecordsStoreID: the batched flip writes the store id with has_object, re-inserts a row
-// only when the id changes, and leaves the column unset for a mark without one.
+// TestClickHouseMarkHasObjectRecordsStoreID: the batched flip writes the store id with has_object, rewrites a
+// flagged row only when the id changes, and leaves the column unset for a mark without one.
 func TestClickHouseMarkHasObjectRecordsStoreID(t *testing.T) {
 	store := trySetupClickHouseStore(t)
 	ctx := context.Background()
@@ -2504,7 +2471,7 @@ func TestClickHouseMarkHasObjectRecordsStoreID(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, sameVer, chRowVer(t, store, "store-eu"), "the same store id does not re-insert the row")
-	assert.NotEqual(t, movedVer, chRowVer(t, store, "store-moved"), "a new store id does")
+	assert.Equal(t, movedVer, chRowVer(t, store, "store-moved"), "a new store id is written in place by the mutation, keeping the row's version")
 	moved, err := store.FindByID(ctx, "store-moved")
 	require.NoError(t, err)
 	assert.Equal(t, "us", *moved.ObjectStoreID)
@@ -3635,4 +3602,871 @@ func TestClickHouseWithoutObjectStorageHasNoMarkPath(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, row.HasObject)
 	assert.Nil(t, row.ObjectStoreID)
+}
+
+// --- has_object update without a read ---
+
+// chStatementsDuring runs fn and returns every client statement the server
+// started in this database while fn ran (selects, inserts and mutations), in
+// start order, leaving out the bookkeeping statements this helper sends itself.
+func chStatementsDuring(t *testing.T, store *ClickHouseLogStore, fn func()) []chLoggedQuery {
+	t.Helper()
+	t0 := chServerMicros(t, store)
+	fn()
+	t1 := chServerMicros(t, store)
+	require.NoError(t, store.db.Exec("SYSTEM FLUSH LOGS").Error)
+	var rows []chLoggedQuery
+	require.NoError(t, store.db.Raw(`SELECT toString(query_kind) AS kind, query,
+			Settings['max_execution_time'] AS max_execution_time,
+			Settings['use_skip_indexes_if_final'] AS skip_indexes_final
+		FROM system.query_log
+		WHERE type = 'QueryStart' AND is_initial_query AND current_database = currentDatabase()
+			AND toUnixTimestamp64Micro(event_time_microseconds) > ? AND toUnixTimestamp64Micro(event_time_microseconds) < ?
+			AND position(query, 'now64(6)') = 0 AND position(query, 'system.query_log') = 0
+		ORDER BY event_time_microseconds`, t0, t1).Scan(&rows).Error)
+	return rows
+}
+
+// chSummarize renders statements as their kind and the first 100 bytes of
+// their text, so a failure message stays readable.
+func chSummarize(qs []chLoggedQuery) []string {
+	out := make([]string, 0, len(qs))
+	for _, q := range qs {
+		text := q.Query
+		if len(text) > 100 {
+			text = text[:100] + "..."
+		}
+		out = append(out, q.Kind+": "+text)
+	}
+	return out
+}
+
+// chSeedAgentLog inserts one agent_logs row whose payload_reference is key.
+func chSeedAgentLog(t *testing.T, store *ClickHouseLogStore, id string, ts time.Time, key string) {
+	t.Helper()
+	body := `{"message":"seed"}`
+	entry := &AgentLog{
+		ID: id, Timestamp: ts, RecordKind: "request", Operation: "SendMessage", Status: "success",
+		AgentName: "fixture", RequestID: "req-" + id, RequestBody: &body,
+	}
+	PrepareAgentLogDBEntry(entry, key)
+	_, err := store.BatchCreateAgentLogsIfNotExists(context.Background(), []*AgentLog{entry})
+	require.NoError(t, err)
+}
+
+// TestClickHouseMarkHasObjectWithoutRead pins the has_object update as one
+// mutation per table and nothing else: no SELECT, not even for an absent id, no
+// re-insert, and exactly one ALTER ... UPDATE for a nonempty table. Marks that
+// cannot be matched exactly (a zero timestamp, an agent mark without a key)
+// send nothing, and the result never reports missing or superseded marks: the
+// update does not read, so it cannot know.
+func TestClickHouseMarkHasObjectWithoutRead(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	ts := time.Now().Add(-6 * time.Hour).Truncate(time.Millisecond)
+
+	t.Run("LogsOneMutationNoSelectNoInsert", func(t *testing.T) {
+		for _, id := range []string{"noread-a", "noread-b"} {
+			require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(id, ts)))
+		}
+		var result HasObjectMarkResult
+		stmts := chStatementsDuring(t, store, func() {
+			var err error
+			result, err = store.MarkHasObject(ctx, "logs", []HasObjectMark{
+				{ID: "noread-a", Timestamp: ts},
+				{ID: "noread-b", Timestamp: ts},
+				// An absent id with a timestamp: it is matched in the same mutation,
+				// matches nothing, and causes no read.
+				{ID: "noread-absent", Timestamp: ts},
+			})
+			require.NoError(t, err)
+		})
+		selects, inserts, alters := chQueriesOfKind(stmts, "Select"), chQueriesOfKind(stmts, "Insert"), chQueriesOfKind(stmts, "Alter")
+		for _, q := range selects {
+			if !strings.Contains(q.Query, "timestamp") {
+				t.Logf("id-only fallback read: %s", q.Query)
+			}
+		}
+		assert.Empty(t, chSummarize(selects), "the mark must not read")
+		assert.Empty(t, chSummarize(inserts), "the mark must not re-insert rows")
+		require.Len(t, alters, 1, "one mutation for the table, got %v", chSummarize(stmts))
+		assert.Contains(t, alters[0].Query, "UPDATE")
+		assert.Contains(t, alters[0].Query, "has_object")
+		assert.Empty(t, result.Missing, "the update does not read, so it reports no missing ids")
+		assert.Empty(t, result.Superseded)
+	})
+
+	t.Run("ZeroTimestampOnlySendsNothing", func(t *testing.T) {
+		require.NoError(t, store.CreateIfNotExists(ctx, chTestLog("noread-zero", ts)))
+		var result HasObjectMarkResult
+		stmts := chStatementsDuring(t, store, func() {
+			var err error
+			result, err = store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: "noread-zero"}})
+			require.NoError(t, err)
+		})
+		assert.Empty(t, chSummarize(chMentioning(stmts, "noread-zero")), "a mark with no timestamp cannot be matched exactly, so nothing is sent")
+		assert.Empty(t, result.Missing)
+		assert.Equal(t, 1, result.Skipped, "the skipped mark is returned to the caller")
+		row, err := store.FindByID(ctx, "noread-zero")
+		require.NoError(t, err)
+		assert.False(t, row.HasObject, "a zero-timestamp mark is skipped, not applied by id alone")
+	})
+
+	t.Run("AgentMarkWithoutKeySendsNothing", func(t *testing.T) {
+		chSeedAgentLog(t, store, "noread-agent-nokey", ts, "agent/key-current")
+		var result HasObjectMarkResult
+		stmts := chStatementsDuring(t, store, func() {
+			var err error
+			result, err = store.MarkHasObject(ctx, "agent_logs", []HasObjectMark{{ID: "noread-agent-nokey", Timestamp: ts}})
+			require.NoError(t, err)
+		})
+		assert.Empty(t, chSummarize(chMentioning(stmts, "noread-agent-nokey")), "an agent mark without a key cannot be matched to its object, so nothing is sent")
+		assert.Equal(t, 1, result.Skipped, "the skipped mark is returned to the caller")
+	})
+
+	t.Run("AgentStaleKeyOneMutationNoSuperseded", func(t *testing.T) {
+		chSeedAgentLog(t, store, "noread-agent-stale", ts, "agent/key-current")
+		var result HasObjectMarkResult
+		stmts := chStatementsDuring(t, store, func() {
+			var err error
+			result, err = store.MarkHasObject(ctx, "agent_logs", []HasObjectMark{{ID: "noread-agent-stale", Timestamp: ts, Key: "agent/key-old"}})
+			require.NoError(t, err)
+		})
+		assert.Empty(t, chSummarize(chQueriesOfKind(stmts, "Select")), "the mark must not read")
+		assert.Empty(t, chSummarize(chQueriesOfKind(stmts, "Insert")), "the mark must not re-insert rows")
+		assert.Len(t, chQueriesOfKind(stmts, "Alter"), 1, "one mutation for the table, got %v", chSummarize(stmts))
+		assert.Empty(t, result.Superseded, "the update does not read, so it reports no superseded keys")
+		row, err := store.FindAgentLog(ctx, "noread-agent-stale")
+		require.NoError(t, err)
+		assert.False(t, row.HasObject, "a mark for an object the row no longer references must not flag it")
+	})
+}
+
+// TestClickHouseMarkHasObjectKeepsRowsIntact guards what the has_object update
+// must keep doing whatever its SQL: an exact-timestamp mark flags the row and
+// leaves every other column as it was, an already-flagged row keeps its
+// version, a mark flags only the row at its own timestamp when one id has rows
+// at two timestamps, and an agent mark whose key the row no longer references
+// leaves the flag alone.
+func TestClickHouseMarkHasObjectKeepsRowsIntact(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	ts := time.Now().Add(-6 * time.Hour).Truncate(time.Millisecond)
+
+	t.Run("ExactTimestampFlagsAndKeepsOtherColumns", func(t *testing.T) {
+		entry := chTestLog("intact-exact", ts)
+		entry.Status = "success"
+		cost := 0.25
+		entry.Cost = &cost
+		entry.ContentSummary = "summary kept"
+		require.NoError(t, store.CreateIfNotExists(ctx, entry))
+		before, err := store.FindByID(ctx, entry.ID)
+		require.NoError(t, err)
+		_, err = store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: entry.ID, Timestamp: ts}})
+		require.NoError(t, err)
+		after, err := store.FindByID(ctx, entry.ID)
+		require.NoError(t, err)
+		assert.True(t, after.HasObject)
+		assert.Equal(t, before.Status, after.Status)
+		assert.Equal(t, before.Provider, after.Provider)
+		assert.Equal(t, before.Model, after.Model)
+		require.NotNil(t, after.Cost)
+		assert.Equal(t, *before.Cost, *after.Cost)
+		assert.Equal(t, before.ContentSummary, after.ContentSummary)
+		assert.True(t, before.Timestamp.Equal(after.Timestamp))
+		assert.True(t, before.CreatedAt.Equal(after.CreatedAt))
+		assert.Equal(t, int64(1), chCountRows(t, store.db, "logs", entry.ID), "the flip must not add a row")
+	})
+
+	t.Run("AlreadyFlaggedKeepsVersion", func(t *testing.T) {
+		require.NoError(t, store.CreateIfNotExists(ctx, chTestLog("intact-done", ts)))
+		require.NoError(t, store.Update(ctx, "intact-done", map[string]any{"has_object": true}))
+		ver := chRowVer(t, store, "intact-done")
+		_, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: "intact-done", Timestamp: ts}})
+		require.NoError(t, err)
+		assert.Equal(t, ver, chRowVer(t, store, "intact-done"), "an already-flagged row keeps its version")
+	})
+
+	t.Run("SameIDAtTwoTimestampsFlagsOnlyTheMatchingRow", func(t *testing.T) {
+		other := ts.Add(48 * time.Hour)
+		require.NoError(t, store.CreateIfNotExists(ctx, chTestLog("intact-dup", ts)))
+		// CreateIfNotExists skips an id it already holds, so the second row is inserted directly.
+		require.NoError(t, store.db.WithContext(ctx).Omit("inc_number").Create(chTestLog("intact-dup", other)).Error)
+		_, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: "intact-dup", Timestamp: ts}})
+		require.NoError(t, err)
+		var rows []struct {
+			TS        int64 `gorm:"column:ts"`
+			HasObject bool  `gorm:"column:has_object"`
+		}
+		require.NoError(t, store.db.Raw("SELECT toUnixTimestamp64Milli(timestamp) AS ts, has_object FROM logs WHERE id = ? ORDER BY timestamp", "intact-dup").Scan(&rows).Error)
+		require.Len(t, rows, 2)
+		assert.Equal(t, ts.UnixMilli(), rows[0].TS)
+		assert.True(t, rows[0].HasObject, "the row at the mark's timestamp is flagged")
+		assert.Equal(t, other.UnixMilli(), rows[1].TS)
+		assert.False(t, rows[1].HasObject, "the row at the other timestamp is not")
+	})
+
+	t.Run("AgentStaleKeyNotFlagged", func(t *testing.T) {
+		chSeedAgentLog(t, store, "intact-agent", ts, "agent/key-current")
+		_, err := store.MarkHasObject(ctx, "agent_logs", []HasObjectMark{{ID: "intact-agent", Timestamp: ts, Key: "agent/key-old"}})
+		require.NoError(t, err)
+		row, err := store.FindAgentLog(ctx, "intact-agent")
+		require.NoError(t, err)
+		assert.False(t, row.HasObject, "a stale key must not flag the row")
+		_, err = store.MarkHasObject(ctx, "agent_logs", []HasObjectMark{{ID: "intact-agent", Timestamp: ts, Key: "agent/key-current"}})
+		require.NoError(t, err)
+		row, err = store.FindAgentLog(ctx, "intact-agent")
+		require.NoError(t, err)
+		assert.True(t, row.HasObject, "the current key flags the row")
+	})
+}
+
+// badConnAfterExecDriver is a database/sql driver whose every ALTER fails with
+// driver.ErrBadConn after the statement was sent, the way a connection that
+// broke mid-statement answers. database/sql retries a statement that failed
+// with ErrBadConn on another pooled connection, so a test can count how many
+// times the server would have received it. Reads fail, every other statement
+// succeeds.
+type badConnAfterExecDriver struct {
+	mu      sync.Mutex
+	alters  int
+	queries int
+}
+
+// Connect opens a fake connection.
+func (d *badConnAfterExecDriver) Connect(context.Context) (driver.Conn, error) {
+	return &badConnAfterExecConn{d: d}, nil
+}
+
+// Driver returns the connector itself.
+func (d *badConnAfterExecDriver) Driver() driver.Driver { return d }
+
+// Open opens a fake connection.
+func (d *badConnAfterExecDriver) Open(string) (driver.Conn, error) {
+	return &badConnAfterExecConn{d: d}, nil
+}
+
+// counts returns how many ALTER statements and reads were sent.
+func (d *badConnAfterExecDriver) counts() (alters, queries int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.alters, d.queries
+}
+
+// badConnAfterExecConn is one fake connection of badConnAfterExecDriver.
+type badConnAfterExecConn struct{ d *badConnAfterExecDriver }
+
+// Prepare is not supported.
+func (c *badConnAfterExecConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("fake driver: prepare not supported")
+}
+
+// Close closes nothing.
+func (c *badConnAfterExecConn) Close() error { return nil }
+
+// Begin is not supported.
+func (c *badConnAfterExecConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("fake driver: transactions not supported")
+}
+
+// CheckNamedValue accepts every argument as is.
+func (c *badConnAfterExecConn) CheckNamedValue(*driver.NamedValue) error { return nil }
+
+// ExecContext counts ALTER statements and fails each with driver.ErrBadConn.
+func (c *badConnAfterExecConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.HasPrefix(strings.TrimSpace(strings.ToUpper(query)), "ALTER") {
+		c.d.mu.Lock()
+		c.d.alters++
+		c.d.mu.Unlock()
+		return nil, driver.ErrBadConn
+	}
+	return driver.RowsAffected(0), nil
+}
+
+// QueryContext counts reads and fails them.
+func (c *badConnAfterExecConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	c.d.mu.Lock()
+	c.d.queries++
+	c.d.mu.Unlock()
+	return nil, errors.New("fake driver: reads not supported")
+}
+
+// TestClickHouseMarkHasObjectMutationSentOnce pins that the has_object
+// mutation is sent exactly once even when its connection reports
+// driver.ErrBadConn after sending it. A mutation stays queued on the server
+// after its connection breaks, so a silent re-send by database/sql on another
+// connection would queue a second copy behind the first; the store runs the
+// statement on one checked-out connection and returns the error instead.
+func TestClickHouseMarkHasObjectMutationSentOnce(t *testing.T) {
+	fake := &badConnAfterExecDriver{}
+	sqlDB := sql.OpenDB(fake)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	db, err := gorm.Open(clickhousedriver.New(clickhousedriver.Config{Conn: sqlDB, SkipInitializeWithVersion: true}), &gorm.Config{Logger: gormlogger.Discard})
+	require.NoError(t, err)
+	store := &ClickHouseLogStore{RDBLogStore: &RDBLogStore{db: db, logger: testLogger{}}}
+
+	ts := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+	_, err = store.MarkHasObject(context.Background(), "logs", []HasObjectMark{{ID: "once-a", Timestamp: ts}, {ID: "once-b", Timestamp: ts}})
+	require.Error(t, err, "a broken connection is reported to the caller")
+	alters, queries := fake.counts()
+	assert.Equal(t, 1, alters, "the mutation must be sent exactly once (reads sent: %d)", queries)
+	assert.Zero(t, queries, "the mark must not read")
+}
+
+// TestClickHouseMarkHasObject pins that one mutation flags the rows matched by
+// exact (timestamp, id); a zero or wrong timestamp matches nothing and is not
+// applied by id alone; an already-flagged row keeps its version; an absent id
+// is not an error; Missing and Superseded stay empty, and Skipped counts only
+// marks that could not be sent.
+func TestClickHouseMarkHasObject(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	ts := time.Now().Add(-72 * time.Hour).Truncate(time.Millisecond)
+	for _, id := range []string{"mark-exact", "mark-zero", "mark-wrong", "mark-done"} {
+		require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(id, ts)))
+	}
+	require.NoError(t, store.Update(ctx, "mark-done", map[string]interface{}{"has_object": true}))
+	doneVer := chRowVer(t, store, "mark-done")
+
+	result, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{
+		{ID: "mark-exact", Timestamp: ts},
+		{ID: "mark-zero"},
+		{ID: "mark-wrong", Timestamp: ts.Add(48 * time.Hour)},
+		{ID: "mark-done", Timestamp: ts},
+		{ID: "mark-absent", Timestamp: ts},
+		{ID: "mark-absent", Timestamp: ts},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, result.Missing, "the update does not read, so it reports no missing ids")
+	assert.Empty(t, result.Superseded)
+	for id, want := range map[string]bool{"mark-exact": true, "mark-zero": false, "mark-wrong": false, "mark-done": true} {
+		row, err := store.FindByID(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, want, row.HasObject, id)
+	}
+	assert.Equal(t, doneVer, chRowVer(t, store, "mark-done"), "an already-flagged row keeps its version")
+
+	_, err = store.MarkHasObject(ctx, "warp_topics", []HasObjectMark{{ID: "x", Timestamp: ts}})
+	assert.Error(t, err)
+}
+
+// TestClickHouseMarkStatementFitsItsEstimate checks the mark worker's size
+// estimate against the statements MarkHasObject really sends: for logs ids and
+// for agent_logs keys of realistic length, each rendered ALTER is no longer
+// than the sum of markSQLBytes over its marks plus a fixed header, so the
+// worker's byte bound holds for the SQL the server and Keeper store.
+func TestClickHouseMarkStatementFitsItsEstimate(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	ts := time.Now().Add(-3 * time.Hour).Truncate(time.Millisecond)
+	cases := []struct {
+		table string
+		kind  uploadKind
+	}{{"logs", uploadKindLog}, {"agent_logs", uploadKindAgent}}
+	for _, c := range cases {
+		t.Run(c.table, func(t *testing.T) {
+			marks := make([]HasObjectMark, 0, 200)
+			estimate := chMarkHeaderBytes(c.table, "store-a")
+			for i := range 200 {
+				id := fmt.Sprintf("%08d-0000-4000-8000-%012d", i, time.Now().UnixNano()%1_000_000_000_000)
+				key := ""
+				if c.kind == uploadKindAgent {
+					key = "logs/agent-logs/2026/12/11/10/" + id + "-" + strings.Repeat("r", 120) + ".json.gz"
+				}
+				marks = append(marks, HasObjectMark{ID: id, Timestamp: ts.Add(time.Duration(i) * time.Millisecond), Key: key, StoreID: "store-a"})
+				estimate += markSQLBytes(hasObjectMark{kind: c.kind, logID: id, timestamp: ts, key: key})
+			}
+			stmts := chStatementsDuring(t, store, func() {
+				_, err := store.MarkHasObject(ctx, c.table, marks)
+				require.NoError(t, err)
+			})
+			alters := chMentioning(chQueriesOfKind(stmts, "Alter"), marks[0].ID)
+			require.Len(t, alters, 1, "one statement for 200 marks, got %v", chSummarize(stmts))
+			rendered := len(alters[0].Query)
+			t.Logf("%s: rendered %d bytes for 200 marks (%.1f per mark), bound %d", c.table, rendered, float64(rendered)/200, estimate)
+			assert.LessOrEqual(t, rendered, estimate, "the rendered statement must fit the bound the worker and the store count")
+		})
+	}
+}
+
+// --- has_object marks on rows an earlier version wrote ---
+
+// TestClickHouseMarkHasObjectOnRowsWrittenBeforeTheUpgrade pins how a mark
+// treats rows an earlier version left behind: a flagged row without a store id
+// takes the store id a mark names and keeps the column unset when the mark
+// names none, and an unflagged row keeps the store id it already has when the
+// mark names none.
+func TestClickHouseMarkHasObjectOnRowsWrittenBeforeTheUpgrade(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	ts := time.Now().Add(-12 * time.Hour).Truncate(time.Millisecond)
+
+	t.Run("FlaggedRowWithoutStoreIDTakesTheMarkedStoreID", func(t *testing.T) {
+		entry := chTestLog("upgrade-flagged-null", ts)
+		entry.HasObject = true
+		require.NoError(t, store.CreateIfNotExists(ctx, entry))
+		_, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: entry.ID, Timestamp: ts, StoreID: "eu"}})
+		require.NoError(t, err)
+		row, err := store.FindByID(ctx, entry.ID)
+		require.NoError(t, err)
+		assert.True(t, row.HasObject)
+		require.NotNil(t, row.ObjectStoreID, "a flagged row without a store id takes the one the mark names")
+		assert.Equal(t, "eu", *row.ObjectStoreID)
+		assert.Equal(t, int64(1), chCountRows(t, store.db, "logs", entry.ID))
+	})
+
+	t.Run("FlaggedRowWithoutStoreIDIsLeftAloneWhenNoStoreIDIsMarked", func(t *testing.T) {
+		entry := chTestLog("upgrade-flagged-null-plain", ts)
+		entry.HasObject = true
+		require.NoError(t, store.CreateIfNotExists(ctx, entry))
+		ver := chRowVer(t, store, entry.ID)
+		_, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: entry.ID, Timestamp: ts}})
+		require.NoError(t, err)
+		row, err := store.FindByID(ctx, entry.ID)
+		require.NoError(t, err)
+		assert.True(t, row.HasObject)
+		assert.Nil(t, row.ObjectStoreID, "a mark without a store id leaves the column unset")
+		assert.Equal(t, ver, chRowVer(t, store, entry.ID), "an already-flagged row is not rewritten")
+	})
+
+	t.Run("UnflaggedRowKeepsItsStoreIDWhenNoStoreIDIsMarked", func(t *testing.T) {
+		entry := chTestLog("upgrade-unflagged-eu", ts)
+		eu := "eu"
+		entry.ObjectStoreID = &eu
+		require.NoError(t, store.CreateIfNotExists(ctx, entry))
+		_, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: entry.ID, Timestamp: ts}})
+		require.NoError(t, err)
+		row, err := store.FindByID(ctx, entry.ID)
+		require.NoError(t, err)
+		assert.True(t, row.HasObject)
+		require.NotNil(t, row.ObjectStoreID, "a mark without a store id keeps the row's store id")
+		assert.Equal(t, "eu", *row.ObjectStoreID)
+	})
+}
+
+// TestClickHouseMarkHasObjectFlagsEveryOffloadedTable: a mark on mcp_tool_logs
+// and on relay_logs flags its row and records the store id, and leaves an
+// unmarked row of the same table as it was.
+func TestClickHouseMarkHasObjectFlagsEveryOffloadedTable(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	ts := time.Now().Add(-3 * time.Hour).Truncate(time.Millisecond)
+
+	t.Run("MCPToolLogs", func(t *testing.T) {
+		require.NoError(t, store.CreateMCPToolLog(ctx, chTestMCPToolLog("mark-mcp", ts)))
+		require.NoError(t, store.CreateMCPToolLog(ctx, chTestMCPToolLog("mark-mcp-other", ts)))
+		_, err := store.MarkHasObject(ctx, "mcp_tool_logs", []HasObjectMark{{ID: "mark-mcp", Timestamp: ts, StoreID: "eu"}})
+		require.NoError(t, err)
+		row, err := store.FindMCPToolLog(ctx, "mark-mcp")
+		require.NoError(t, err)
+		assert.True(t, row.HasObject)
+		require.NotNil(t, row.ObjectStoreID)
+		assert.Equal(t, "eu", *row.ObjectStoreID)
+		other, err := store.FindMCPToolLog(ctx, "mark-mcp-other")
+		require.NoError(t, err)
+		assert.False(t, other.HasObject, "an unmarked row stays unflagged")
+	})
+
+	t.Run("RelayLogs", func(t *testing.T) {
+		// relay_logs is not truncated by the suite setup, so the ids are unique per run.
+		id := fmt.Sprintf("mark-relay-%d", time.Now().UnixNano())
+		otherID := id + "-other"
+		_, err := store.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{
+			{ID: id, RequestID: id, Timestamp: ts, RelayName: "docs", Status: RelayLogStatusSuccess},
+			{ID: otherID, RequestID: otherID, Timestamp: ts, RelayName: "docs", Status: RelayLogStatusSuccess},
+		})
+		require.NoError(t, err)
+		_, err = store.MarkHasObject(ctx, "relay_logs", []HasObjectMark{{ID: id, Timestamp: ts, StoreID: "eu"}})
+		require.NoError(t, err)
+		row, err := store.FindRelayLog(ctx, id)
+		require.NoError(t, err)
+		assert.True(t, row.HasObject)
+		require.NotNil(t, row.ObjectStoreID)
+		assert.Equal(t, "eu", *row.ObjectStoreID)
+		other, err := store.FindRelayLog(ctx, otherID)
+		require.NoError(t, err)
+		assert.False(t, other.HasObject, "an unmarked row stays unflagged")
+	})
+}
+
+// TestClickHouseUpdateAfterMarkKeepsHasObject: a read-modify-write update of a
+// row after its has_object mark keeps the flag and the store id, so a later
+// status or cost write does not hide the offloaded payload.
+func TestClickHouseUpdateAfterMarkKeepsHasObject(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	ts := time.Now().Add(-2 * time.Hour).Truncate(time.Millisecond)
+	require.NoError(t, store.CreateIfNotExists(ctx, chTestLog("mark-then-update", ts)))
+	_, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: "mark-then-update", Timestamp: ts, StoreID: "eu"}})
+	require.NoError(t, err)
+
+	require.NoError(t, store.Update(ctx, "mark-then-update", map[string]any{"status": "success"}))
+	row, err := store.FindByID(ctx, "mark-then-update")
+	require.NoError(t, err)
+	assert.Equal(t, "success", row.Status)
+	assert.True(t, row.HasObject, "the update keeps the flag the mark set")
+	require.NotNil(t, row.ObjectStoreID)
+	assert.Equal(t, "eu", *row.ObjectStoreID)
+	assert.Equal(t, int64(1), chCountRows(t, store.db, "logs", "mark-then-update"))
+}
+
+// chMentioning keeps the logged statements whose text contains marker.
+func chMentioning(qs []chLoggedQuery, marker string) []chLoggedQuery {
+	var out []chLoggedQuery
+	for _, q := range qs {
+		if strings.Contains(q.Query, marker) {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// chFullQueryLogContext returns ctx with the query log keeping statements of
+// any length, so a test can measure what the store really sent.
+func chFullQueryLogContext(ctx context.Context) context.Context {
+	return clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{"log_queries_cut_to_length": 4 << 20}))
+}
+
+// TestClickHouseMarkStatementBoundIsEnforced pins the 256 KiB statement limit
+// on the SQL the server receives: with keys and a store id full of characters
+// the driver escapes, every statement renders within chMarkStatementMaxBytes
+// and within the bound counted for it, rows whose key holds such characters
+// are still matched, and a mark too large for a statement on its own is not
+// sent and is returned as skipped.
+func TestClickHouseMarkStatementBoundIsEnforced(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := chFullQueryLogContext(context.Background())
+	ts := time.Now().Add(-2 * time.Hour).Truncate(time.Millisecond)
+	storeID := `eu'\region`
+	run := strconv.FormatInt(time.Now().UnixNano(), 36)
+
+	escapedKey := func(i int) string {
+		return fmt.Sprintf("agent-logs/%s/%d-", run, i) + strings.Repeat(`'\`, 100)
+	}
+	seededID := "bound-seeded-" + run
+	chSeedAgentLog(t, store, seededID, ts, escapedKey(-1))
+	marks := []HasObjectMark{{ID: seededID, Timestamp: ts, Key: escapedKey(-1), StoreID: storeID}}
+	bound := chMarkHeaderBytes("agent_logs", storeID)
+	for i := range 1500 {
+		id := fmt.Sprintf("bound-%s-%04d", run, i)
+		marks = append(marks, HasObjectMark{ID: id, Timestamp: ts.Add(time.Duration(i) * time.Millisecond), Key: escapedKey(i), StoreID: storeID})
+		bound += chMarkTupleBytes(id, escapedKey(i), true)
+	}
+	huge := HasObjectMark{ID: "bound-huge-" + run, Timestamp: ts, Key: strings.Repeat("k", chMarkStatementMaxBytes), StoreID: storeID}
+	marks = append(marks, huge)
+
+	var result HasObjectMarkResult
+	stmts := chStatementsDuring(t, store, func() {
+		var err error
+		result, err = store.MarkHasObject(ctx, "agent_logs", marks)
+		require.NoError(t, err)
+	})
+	alters := chMentioning(chQueriesOfKind(stmts, "Alter"), "bound-"+run)
+	require.GreaterOrEqual(t, len(alters), 2, "1,501 escaped marks need more than one statement")
+	total := 0
+	for _, a := range alters {
+		assert.LessOrEqual(t, len(a.Query), chMarkStatementMaxBytes, "a statement renders within the limit")
+		assert.Greater(t, len(a.Query), chMarkStatementMaxBytes/2, "statements are filled toward the limit, not split early")
+		assert.NotContains(t, a.Query, huge.ID, "the oversized mark is never sent")
+		total += len(a.Query)
+	}
+	assert.LessOrEqual(t, total, bound, "the statements together stay within the bound counted for their marks")
+	assert.Equal(t, 1, result.Skipped, "the oversized mark is returned as skipped")
+
+	row, err := store.FindAgentLog(context.Background(), seededID)
+	require.NoError(t, err)
+	assert.True(t, row.HasObject, "a key with escaped characters still matches its row")
+	require.NotNil(t, row.ObjectStoreID)
+	assert.Equal(t, storeID, *row.ObjectStoreID)
+}
+
+// TestClickHouseMarkHasObjectSubMillisecondTimestamps pins that marks whose
+// timestamp carries digits below the millisecond still match the row stored
+// at that timestamp, through MarkHasObject directly and through the hybrid's
+// upload and mark path.
+func TestClickHouseMarkHasObjectSubMillisecondTimestamps(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	base := time.Now().Add(-90 * time.Minute).Truncate(time.Millisecond)
+	offsets := []time.Duration{600 * time.Microsecond, 999_999 * time.Nanosecond}
+
+	t.Run("Direct", func(t *testing.T) {
+		for i, off := range offsets {
+			id := fmt.Sprintf("submilli-direct-%d-%d", i, base.UnixNano())
+			ts := base.Add(time.Duration(i) * time.Second).Add(off)
+			require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(id, ts)))
+			_, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: id, Timestamp: ts}})
+			require.NoError(t, err)
+			row, err := store.FindByID(ctx, id)
+			require.NoError(t, err)
+			assert.True(t, row.HasObject, "a mark at %s matches its row", ts.Format(time.RFC3339Nano))
+		}
+	})
+
+	t.Run("Hybrid", func(t *testing.T) {
+		hybrid := newPassDrivenHybrid(t, store, objectstore.NewInMemoryObjectStore())
+		t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+		input := "sub-millisecond"
+		ids := make([]string, 0, len(offsets))
+		for i, off := range offsets {
+			id := fmt.Sprintf("submilli-hybrid-%d-%d", i, base.UnixNano())
+			e := chTestLog(id, base.Add(time.Duration(i+5)*time.Second).Add(off))
+			e.InputHistoryParsed = []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &input}}}
+			require.NoError(t, hybrid.Create(ctx, e))
+			ids = append(ids, id)
+		}
+		require.Eventually(t, func() bool { return hybrid.pendingMarks() == len(ids) }, 10*time.Second, 5*time.Millisecond, "both uploads hand their mark to the worker")
+		hybrid.markPass(ctx)
+		for _, id := range ids {
+			row, err := store.FindByID(ctx, id)
+			require.NoError(t, err)
+			assert.True(t, row.HasObject, "%s ends flagged", id)
+		}
+		assert.Zero(t, hybrid.DroppedUploads())
+	})
+}
+
+// chDeadlineDriver is a database/sql driver whose ExecContext records the
+// deadline of each context it gets, counts the statements, and blocks until
+// that context ends.
+type chDeadlineDriver struct {
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+// Connect returns a connection of this driver.
+func (d *chDeadlineDriver) Connect(context.Context) (driver.Conn, error) {
+	return &chDeadlineConn{d: d}, nil
+}
+
+// Driver returns d.
+func (d *chDeadlineDriver) Driver() driver.Driver { return d }
+
+// Open returns a connection of this driver.
+func (d *chDeadlineDriver) Open(string) (driver.Conn, error) { return &chDeadlineConn{d: d}, nil }
+
+// seen returns the deadlines recorded so far.
+func (d *chDeadlineDriver) seen() []time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]time.Time(nil), d.deadlines...)
+}
+
+// chDeadlineConn is a chDeadlineDriver connection.
+type chDeadlineConn struct{ d *chDeadlineDriver }
+
+// Prepare is not supported.
+func (c *chDeadlineConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not supported")
+}
+
+// Close does nothing.
+func (c *chDeadlineConn) Close() error { return nil }
+
+// Begin is not supported.
+func (c *chDeadlineConn) Begin() (driver.Tx, error) { return nil, errors.New("not supported") }
+
+// CheckNamedValue accepts every value.
+func (c *chDeadlineConn) CheckNamedValue(*driver.NamedValue) error { return nil }
+
+// ExecContext records ctx's deadline and waits for ctx to end.
+func (c *chDeadlineConn) ExecContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+	deadline, _ := ctx.Deadline()
+	c.d.mu.Lock()
+	c.d.deadlines = append(c.d.deadlines, deadline)
+	c.d.mu.Unlock()
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestClickHouseMarkHasObjectBoundsItsOwnTime pins that MarkHasObject gives
+// its statements at most chMarkTimeout even when the caller allows much more,
+// and sends no further statement once its time is up.
+func TestClickHouseMarkHasObjectBoundsItsOwnTime(t *testing.T) {
+	open := func(t *testing.T) (*ClickHouseLogStore, *chDeadlineDriver) {
+		fake := &chDeadlineDriver{}
+		sqlDB := sql.OpenDB(fake)
+		t.Cleanup(func() { _ = sqlDB.Close() })
+		db, err := gorm.Open(clickhousedriver.New(clickhousedriver.Config{Conn: sqlDB, SkipInitializeWithVersion: true}), &gorm.Config{Logger: gormlogger.Discard})
+		require.NoError(t, err)
+		return &ClickHouseLogStore{RDBLogStore: &RDBLogStore{db: db, logger: testLogger{}}}, fake
+	}
+	ts := time.Now().Truncate(time.Millisecond)
+
+	t.Run("LongerCallerDeadline", func(t *testing.T) {
+		store, fake := open(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		go func() { _, _ = store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: "own-time", Timestamp: ts}}) }()
+		require.Eventually(t, func() bool { return len(fake.seen()) == 1 }, 5*time.Second, time.Millisecond)
+		left := time.Until(fake.seen()[0])
+		assert.LessOrEqual(t, left, chMarkTimeout, "the statement gets at most chMarkTimeout, not the caller's 10 minutes")
+		assert.Greater(t, left, chMarkTimeout-5*time.Second)
+	})
+
+	t.Run("NoStatementAfterTheTimeIsUp", func(t *testing.T) {
+		store, fake := open(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		_, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: "a", Timestamp: ts, StoreID: "eu"}, {ID: "b", Timestamp: ts, StoreID: "us"}})
+		require.Error(t, err)
+		assert.Len(t, fake.seen(), 1, "the second store id's statement is not sent once the first used up the time")
+	})
+
+	t.Run("PreCancelledCallReturnsTheContextError", func(t *testing.T) {
+		store, fake := open(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		result, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{{ID: "no-ts"}, {ID: "no-ts-2"}})
+		require.ErrorIs(t, err, context.Canceled, "a cancelled call with only invalid marks still reports the cancellation")
+		assert.Zero(t, result.Skipped, "nothing is prepared")
+		assert.Empty(t, fake.seen())
+	})
+
+	t.Run("CancelledPartwayStopsPreparing", func(t *testing.T) {
+		store, fake := open(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		result, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{
+			{ID: "eu-invalid", StoreID: "eu"},
+			{ID: "eu-a", Timestamp: ts, StoreID: "eu"},
+			{ID: "us-invalid", StoreID: "us"},
+			{ID: "us-a", Timestamp: ts, StoreID: "us"},
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, 1, strings.Count(err.Error(), "deadline exceeded"), "the context error is returned once: %v", err)
+		assert.Equal(t, 1, result.Skipped, "the partial result covers what was prepared before the deadline, not the second store id's marks")
+		assert.Len(t, fake.seen(), 1)
+	})
+}
+
+// TestClickHouseMarkStatementSplitsAndBounds pins the configured statement
+// limits on the SQL the server receives: the 4,096-mark count cap splits a
+// batch of short ids, the byte bound limits a batch of UUIDs, and the
+// timestamp range carries the lowest and highest millisecond of unsorted marks.
+func TestClickHouseMarkStatementSplitsAndBounds(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := chFullQueryLogContext(context.Background())
+	ts := time.Now().Add(-100 * time.Minute).Truncate(time.Millisecond)
+	run := strconv.FormatInt(time.Now().UnixNano(), 36)
+	tuples := regexp.MustCompile(`\(-?\d+, '`)
+	require.Equal(t, 4096, chMarkStatementCap)
+	require.Equal(t, chMarkStatementCap, markStatementCap, "the worker and the store share the count cap")
+
+	t.Run("CountCapSplitsShortIDs", func(t *testing.T) {
+		marks := make([]HasObjectMark, 0, chMarkStatementCap+1)
+		for i := range chMarkStatementCap + 1 {
+			marks = append(marks, HasObjectMark{ID: fmt.Sprintf("c%s%d", run, i), Timestamp: ts})
+		}
+		stmts := chStatementsDuring(t, store, func() {
+			_, err := store.MarkHasObject(ctx, "logs", marks)
+			require.NoError(t, err)
+		})
+		alters := chMentioning(chQueriesOfKind(stmts, "Alter"), "c"+run)
+		require.Len(t, alters, 2, "4,097 short marks make two statements")
+		assert.Equal(t, chMarkStatementCap, len(tuples.FindAllString(alters[0].Query, -1)), "the first statement holds exactly the count cap")
+		assert.Equal(t, 1, len(tuples.FindAllString(alters[1].Query, -1)))
+	})
+
+	t.Run("ByteBoundLimitsUUIDs", func(t *testing.T) {
+		// Every id ends with the same 12-digit run identifier, so both
+		// statements of this batch can be found by it.
+		uuidRun := fmt.Sprintf("%012d", time.Now().UnixNano()%1_000_000_000_000)
+		marks := make([]HasObjectMark, 0, 4000)
+		for i := range 4000 {
+			marks = append(marks, HasObjectMark{ID: fmt.Sprintf("%08d-0000-4000-8000-%s", i, uuidRun), Timestamp: ts, StoreID: "eu"})
+		}
+		require.Len(t, marks[0].ID, 36)
+		stmts := chStatementsDuring(t, store, func() {
+			_, err := store.MarkHasObject(ctx, "logs", marks)
+			require.NoError(t, err)
+		})
+		alters := chMentioning(chQueriesOfKind(stmts, "Alter"), uuidRun)
+		require.Len(t, alters, 2, "4,000 UUID marks make two statements")
+		assert.Equal(t, 3850, len(tuples.FindAllString(alters[0].Query, -1)), "the byte bound fits 3,850 UUID marks with store id eu in one logs statement")
+		assert.Equal(t, 150, len(tuples.FindAllString(alters[1].Query, -1)), "the rest go in the second statement")
+	})
+
+	t.Run("RangeCarriesTheEndpointsOfUnsortedMarks", func(t *testing.T) {
+		offsets := []time.Duration{5, 1, 9, 3}
+		marks := make([]HasObjectMark, 0, len(offsets))
+		for i, off := range offsets {
+			marks = append(marks, HasObjectMark{ID: fmt.Sprintf("range-%s-%d", run, i), Timestamp: ts.Add(off * time.Millisecond)})
+		}
+		stmts := chStatementsDuring(t, store, func() {
+			_, err := store.MarkHasObject(ctx, "logs", marks)
+			require.NoError(t, err)
+		})
+		alters := chMentioning(chQueriesOfKind(stmts, "Alter"), "range-"+run)
+		require.Len(t, alters, 1)
+		lo, hi := ts.Add(time.Millisecond).UnixMilli(), ts.Add(9*time.Millisecond).UnixMilli()
+		assert.Contains(t, alters[0].Query, fmt.Sprintf("timestamp >= fromUnixTimestamp64Milli(%d) AND timestamp <= fromUnixTimestamp64Milli(%d)", lo, hi))
+	})
+}
+
+// chLevelRecordingLogger records every warning and error with its level.
+type chLevelRecordingLogger struct {
+	hybridTestLogger
+	mu    sync.Mutex
+	lines []string
+}
+
+// Warn records the line as a warning.
+func (l *chLevelRecordingLogger) Warn(msg string, args ...any) {
+	l.record("WARN " + fmt.Sprintf(msg, args...))
+}
+
+// Error records the line as an error.
+func (l *chLevelRecordingLogger) Error(msg string, args ...any) {
+	l.record("ERROR " + fmt.Sprintf(msg, args...))
+}
+
+// record appends one line.
+func (l *chLevelRecordingLogger) record(line string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, line)
+}
+
+// snapshot returns the recorded lines.
+func (l *chLevelRecordingLogger) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.lines...)
+}
+
+// TestClickHouseMarkAccessDeniedLogsOneError pins the handling of a ClickHouse
+// user without the ALTER grant: a refused has_object statement is logged once,
+// as an error naming the table, the count, the code and the grant needed, and
+// the hybrid adds no warning of its own for the same statement.
+func TestClickHouseMarkAccessDeniedLogsOneError(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	user := "bifrost_test_no_alter_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	if err := store.db.Exec("CREATE USER " + user + " IDENTIFIED WITH plaintext_password BY 'pw'").Error; err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("the ClickHouse test user cannot create users (CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT in tests/docker-compose.yml): %v", err)
+		}
+		t.Skipf("the ClickHouse test user cannot create users; recreate the compose service: %v", err)
+	}
+	t.Cleanup(func() { _ = store.db.Exec("DROP USER IF EXISTS " + user).Error })
+	require.NoError(t, store.db.Exec("GRANT SELECT, INSERT ON `"+chEscapeIdentifier(clickhouseTestConfig().Database.GetValue())+"`.* TO "+user).Error)
+
+	logger := &chLevelRecordingLogger{}
+	denied := openSecondClickHouseStore(t, store, user, "pw", logger)
+	opts := defaultMarkWorkerOptions()
+	opts.tick = make(chan time.Time)
+	hybrid := newHybridLogStoreWithMarkOptions(denied, objectstore.NewInMemoryObjectStore(), "test", logger, opts)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	ts := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+	require.True(t, hybrid.enqueueMark(hasObjectMark{kind: uploadKindLog, logID: "denied-1", timestamp: ts, key: "k1"}))
+	require.True(t, hybrid.enqueueMark(hasObjectMark{kind: uploadKindLog, logID: "denied-2", timestamp: ts, key: "k2"}))
+	hybrid.markPass(context.Background())
+
+	lines := logger.snapshot()
+	require.Len(t, lines, 1, "one line for the refused statement: %v", lines)
+	assert.True(t, strings.HasPrefix(lines[0], "ERROR "), lines[0])
+	for _, want := range []string{"logs", "497", "2 has_object marks", "grant ALTER UPDATE"} {
+		assert.Contains(t, lines[0], want)
+	}
+	assert.Equal(t, int64(2), hybrid.DroppedUploads(), "the refused marks are counted")
 }
