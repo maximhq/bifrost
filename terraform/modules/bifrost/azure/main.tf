@@ -235,19 +235,23 @@ module "aks" {
   # identity_principal_id is the Object ID (UUID) used in RBAC role assignments.
   identity_id           = azurerm_user_assigned_identity.this.id
   identity_principal_id = azurerm_user_assigned_identity.this.principal_id
-  # create_subnet_role is a plan-time-known bool derived from input variables only,
-  # so it is never unknown.  AKS needs Network Contributor on the subnet in both
-  # the existing-network case (var.existing_subnet_ids != null) and the
-  # module-created-network case (var.existing_subnet_ids == null, module creates
-  # the VNet and subnet), so the flag is always true when a subnet exists.
+  # create_subnet_role is a constant, so the role assignment count never depends
+  # on a subnet list another resource computes. AKS needs Network Contributor on
+  # the subnet whether the network is passed in or created here.
   create_subnet_role = true
+
+  # Opt-in: changing or removing a policy an existing cluster has replaces it.
+  network_policy = var.network_policy
 
   # Managed database, generated secrets and exposure
   extra_environment        = local.managed_environment
   extra_secret_environment = local.managed_secure_environment
   service_type             = var.service_type
 
+  # validate_network_inputs comes first so a VNet passed without subnets is
+  # reported by its precondition and the subnet lookups inside never run.
   depends_on = [
+    terraform_data.validate_network_inputs,
     azurerm_postgresql_flexible_server_database.bifrost,
     azurerm_postgresql_flexible_server_firewall_rule.azure_services,
   ]

@@ -630,6 +630,10 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"widen_batch_jobs_id_and_batch_id"}, run: migrationWidenProviderJobIDColumns},
 	{IDs: []string{"add_avatar_pricing_columns"}, run: migrationAddAvatarPricingColumns},
 	{IDs: []string{"add_raw_request_response_mode_column"}, run: migrationAddRawRequestResponseModeColumn},
+	{IDs: []string{"add_rate_limit_exclude_cached_read_tokens"}, run: migrationAddRateLimitExcludeCachedReadTokens},
+	{IDs: []string{"add_agent_push_config_secret_storage_column"}, run: migrationAddAgentPushConfigSecretStorageColumn},
+	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
+	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -1572,6 +1576,35 @@ func migrationAddAgentPushConfigTenantColumn(ctx context.Context, db *gorm.DB, l
 		},
 		Rollback: func(*gorm.DB) error {
 			return fmt.Errorf("%s is non-rollbackable: dropping the tenant column would permanently delete the only stored copy of each push configuration's tenant", migrationName)
+		},
+	})
+}
+
+// migrationAddAgentPushConfigSecretStorageColumn adds the nullable
+// secret_storage column to config_agent_push_configs. It is DDL only: no row is
+// read or rewritten, so the table is never rewritten and the lock is held only
+// for the catalog change, with acquisition bounded by setMigrationLockTimeout.
+// Rows keep NULL until they are written again; readers classify a NULL row from
+// its stored values. Older binaries ignore the column.
+func migrationAddAgentPushConfigSecretStorageColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_agent_push_config_secret_storage_column"
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if tx.Migrator().HasColumn(&tables.TableAgentPushConfig{}, "secret_storage") {
+				return nil
+			}
+			if err := tx.Exec("ALTER TABLE config_agent_push_configs ADD COLUMN secret_storage VARCHAR(16)").Error; err != nil {
+				return fmt.Errorf("add config_agent_push_configs.secret_storage: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: dropping secret_storage would lose how each push registration's callback secrets are stored", migrationName)
 		},
 	})
 }
@@ -18228,6 +18261,57 @@ func migrationAddGovernanceUsageResetEpochs(ctx context.Context, db *gorm.DB, lo
 	}})
 	return migration.Migrate()
 }
+
+// migrationAddRateLimitExcludeCachedReadTokens adds the rate limit flag that leaves
+// prompt cache reads out of its token count. Existing rows read false, so every
+// limit keeps counting cached reads until it is changed. The add is idempotent.
+// Rolling back drops the column, which only loses the flag.
+func migrationAddRateLimitExcludeCachedReadTokens(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return RunSingleMigration(ctx, nil, db, logger, rateLimitExcludeCachedReadTokensMigration(ctx, logger))
+}
+
+// rateLimitExcludeCachedReadTokensMigration is the add_rate_limit_exclude_cached_read_tokens
+// migration: Migrate adds governance_rate_limits.exclude_cached_read_tokens and Rollback drops it
+// (see dropRateLimitExcludeCachedReadTokens).
+func rateLimitExcludeCachedReadTokensMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: "add_rate_limit_exclude_cached_read_tokens",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableRateLimit{}, "ExcludeCachedReadTokens")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return dropRateLimitExcludeCachedReadTokens(tx.WithContext(ctx), logger)
+		},
+	}
+}
+
+// dropRateLimitExcludeCachedReadTokens drops governance_rate_limits.exclude_cached_read_tokens if it
+// exists. On SQLite it uses a native DROP COLUMN, which removes the column in place: GORM's SQLite
+// DropColumn rebuilds the table with DROP TABLE, whose implicit delete fails, with foreign keys on,
+// while virtual key provider configs reference a rate limit, and the pragma that would turn foreign
+// keys off has no effect inside the migrator's transaction. The column carries no index or
+// constraint, so SQLite (3.35 and later) can drop it in place. Other dialects use dropColumnIfExists.
+func dropRateLimitExcludeCachedReadTokens(tx *gorm.DB, logger schemas.Logger) error {
+	const column = "exclude_cached_read_tokens"
+	if tx.Dialector.Name() != "sqlite" {
+		return dropColumnIfExists(tx, logger, &tables.TableRateLimit{}, column)
+	}
+	if !tx.Migrator().HasColumn(&tables.TableRateLimit{}, column) {
+		return nil
+	}
+	if logger != nil {
+		logger.Info("[migrator] dropping column %s from table governance_rate_limits", column)
+	}
+	if err := tx.Exec("ALTER TABLE governance_rate_limits DROP COLUMN " + column).Error; err != nil {
+		return fmt.Errorf("failed to drop governance_rate_limits.%s: %w", column, err)
+	}
+	return nil
+}
+
 func migrationWidenProviderJobColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "widen_batch_jobs_provider_status_and_endpoint"
 	logger.Info("[configstore] starting migration %s", migrationName)
@@ -18527,6 +18611,66 @@ func migrationAddObjectStorageTagsJSONColumn(ctx context.Context, db *gorm.DB, l
 			}
 			if err := dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "object_storage_tags_json"); err != nil {
 				return fmt.Errorf("failed to drop object_storage_tags_json column: %w", err)
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+const safeguardsClassifierMigrationID = "add_safeguards_classifier_columns"
+
+func migrateSafeguardsClassifierColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return RunSingleMigration(ctx, nil, db, logger, safeguardsClassifierColumnsMigration(logger))
+}
+
+func safeguardsClassifierColumnsMigration(logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: safeguardsClassifierMigrationID,
+		Migrate: func(tx *gorm.DB) error {
+			// Bound the ACCESS EXCLUSIVE wait so a long transaction cannot stall config reads at boot.
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier"); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableProvider{}, "safeguards_classifier")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			if err := dropColumnIfExists(tx, logger, &tables.TableProvider{}, "safeguards_classifier"); err != nil {
+				return err
+			}
+			return dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier")
+		},
+	}
+}
+
+// migrationAddMCPClientDescriptionColumn adds the description column to config_mcp_clients.
+// Existing rows take the empty default, which means no description: today's behavior.
+func migrationAddMCPClientDescriptionColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_mcp_client_description_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableMCPClient{}, "Description"); err != nil {
+				return fmt.Errorf("add description column to config_mcp_clients: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := dropColumnIfExists(tx, logger, &tables.TableMCPClient{}, "Description"); err != nil {
+				return fmt.Errorf("drop description column from config_mcp_clients: %w", err)
 			}
 			return nil
 		},

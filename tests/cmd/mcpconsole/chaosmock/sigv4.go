@@ -31,6 +31,13 @@ type SigV4Auth struct {
 	// Allow lists the identities IAM lets call this server ("pod", or
 	// "assumed-role/<role>/<session>"); empty allows every identity of the account.
 	Allow []string `json:"allow,omitempty"`
+	// ExpiredKeys lists access key IDs whose otherwise valid signatures are refused as
+	// expired, the way AWS refuses a temporary credential past its expiry.
+	ExpiredKeys []string `json:"expired_keys,omitempty"`
+	// SSEEndpointBase, when set, is the scheme, host and port the SSE endpoint event
+	// names instead of the stream's own, to check that a client refuses a message
+	// endpoint on another origin.
+	SSEEndpointBase string `json:"sse_endpoint_base,omitempty"`
 }
 
 // SigV4Entry is one request the verifier saw.
@@ -112,6 +119,9 @@ func (s *Server) verifySigV4(w http.ResponseWriter, r *http.Request, cfg *SigV4A
 	}
 	entry := SigV4Entry{Method: r.Method, Path: r.URL.Path, SessionToken: r.Header.Get("X-Amz-Security-Token") != ""}
 	identity, reason := checkSigV4(r, body, awsAccount.lookup, cfg.Region, cfg.Service, time.Now(), &entry)
+	if reason == "" && slices.Contains(cfg.ExpiredKeys, entry.AccessKeyID) {
+		reason = "ExpiredTokenException: The security token included in the request is expired"
+	}
 	if reason == "" && len(cfg.Allow) > 0 && !slices.Contains(cfg.Allow, identity) {
 		reason = "AccessDenied: " + identity + " is not authorized to invoke this server"
 	}

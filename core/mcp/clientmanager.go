@@ -6,11 +6,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -66,7 +68,12 @@ func (m *MCPManager) AcquireClientConn(ctx *schemas.BifrostContext, state *schem
 // through it too, so a credential its upstream rejects is refreshed there as well.
 func (m *MCPManager) acquireClientConn(ctx *schemas.BifrostContext, state *schemas.MCPClientState) (*client.Client, func(), string, error) {
 	conn, release, instructions, err := m.dialClientConn(ctx, state)
-	if err == nil || !isAuthRequiredError(err) || !refreshesOnConnectRejection(m.credStore, state.ExecutionConfig) {
+	if err == nil {
+		return conn, release, instructions, nil
+	}
+	// An aws_sigv4 signer reports a 401/403 as its own error, which mcp-go never sees.
+	_, sigv4Rejected := errors.AsType[*utils.AWSSigV4RejectedError](err)
+	if !(isAuthRequiredError(err) || sigv4Rejected) || !refreshesOnConnectRejection(m.credStore, state.ExecutionConfig) {
 		return conn, release, instructions, err
 	}
 	if refreshErr := m.credStore.ForceRefresh(ctx, state.ExecutionConfig); refreshErr != nil {
@@ -83,7 +90,7 @@ func refreshesOnConnectRejection(credStore schemas.MCPCredentialStore, config *s
 		return false
 	}
 	switch config.AuthType {
-	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth:
+	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeClientCredentials, schemas.MCPAuthTypeAWSSigV4:
 		return true
 	}
 	return false
@@ -182,7 +189,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 		initRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s-user", config.Name),
 					Version: "1.0.0",
@@ -215,16 +222,17 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 					m.logger.Warn("%s Failed to close ephemeral client during retry: %v", MCPLogPrefix, closeErr)
 				}
 			}
-			httpTransport, err := transport.NewStreamableHTTP(targetURL, perUserOpts...)
+			httpTransport, err := transport.NewStreamableHTTP(targetURL, append(perUserOpts, signerSafeHTTPLogger(config)...)...)
 			if err != nil {
 				return fmt.Errorf("failed to create HTTP transport: %w", err)
 			}
 			request := initRequest
+			perCallTransport := signerSafeTransport(config, httpTransport)
 			if pinned != "" {
 				request.Params.ProtocolVersion = pinned
-				tempClient = client.NewClient(httpTransport, manualInputRoundTrips, client.WithProtocolVersion(pinned))
+				tempClient = client.NewClient(perCallTransport, manualInputRoundTrips, client.WithProtocolVersion(pinned))
 			} else {
-				tempClient = client.NewClient(httpTransport, manualInputRoundTrips)
+				tempClient = client.NewClient(perCallTransport, manualInputRoundTrips)
 			}
 			if err := tempClient.Start(ctx); err != nil {
 				return err
@@ -323,6 +331,9 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 		// no live transport — we have nothing to execute against.
 		return nil, nil, "", fmt.Errorf("ephemeral MCP connection was short-circuited by plugin for %s", config.Name)
 	}
+	if ctx.Value(schemas.BifrostContextKeyMCPProgressReporter) != nil {
+		relayProgress(tempClient)
+	}
 
 	release := func() {
 		if err := tempClient.Close(); err != nil {
@@ -339,6 +350,8 @@ type perCallConn struct {
 	insecureSkipVerify  bool
 	caCertPEM           string
 	requirePublicTarget bool
+	awsSigV4            *schemas.MCPAWSSigV4Config // the signer's settings; nil when requests are not signed
+	awsSigV4Server      string                     // the server URL the signer is pinned to; "" when not signed
 
 	httpClient *http.Client
 	negotiated atomic.Pointer[negotiatedVersion]
@@ -352,7 +365,30 @@ type negotiatedVersion struct {
 
 func newPerCallConn(config *schemas.MCPClientConfig, httpClient *http.Client) *perCallConn {
 	insecure, caPEM := perCallTLSSettings(config)
-	return &perCallConn{insecureSkipVerify: insecure, caCertPEM: caPEM, requirePublicTarget: config.RequirePublicTarget, httpClient: httpClient}
+	conn := &perCallConn{insecureSkipVerify: insecure, caCertPEM: caPEM, requirePublicTarget: config.RequirePublicTarget, awsSigV4: perCallAWSSigV4(config), httpClient: httpClient}
+	if conn.awsSigV4 != nil {
+		conn.awsSigV4Server = config.ConnectionString.GetValue()
+	}
+	return conn
+}
+
+// perCallAWSSigV4 is a copy of the aws_sigv4 block config's requests are signed with, or nil.
+func perCallAWSSigV4(config *schemas.MCPClientConfig) *schemas.MCPAWSSigV4Config {
+	block := signingBlock(config)
+	if block == nil {
+		return nil
+	}
+	cfg := *block
+	return &cfg
+}
+
+// signingBlock returns the aws_sigv4 block config's requests are signed with, or nil
+// for every other auth type. It returns the record's own block, so callers only read it.
+func signingBlock(config *schemas.MCPClientConfig) *schemas.MCPAWSSigV4Config {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return nil
+	}
+	return config.AWSSigV4
 }
 
 func perCallTLSSettings(config *schemas.MCPClientConfig) (insecure bool, caPEM string) {
@@ -365,7 +401,20 @@ func perCallTLSSettings(config *schemas.MCPClientConfig) (insecure bool, caPEM s
 // builtFrom reports whether p's HTTP client matches the settings config asks for.
 func (p *perCallConn) builtFrom(config *schemas.MCPClientConfig) bool {
 	insecure, caPEM := perCallTLSSettings(config)
-	return p.insecureSkipVerify == insecure && p.caCertPEM == caPEM && p.requirePublicTarget == config.RequirePublicTarget
+	// A client without signing on either side pays only the auth type check.
+	return p.insecureSkipVerify == insecure && p.caCertPEM == caPEM && p.requirePublicTarget == config.RequirePublicTarget &&
+		((p.awsSigV4 == nil && config.AuthType != schemas.MCPAuthTypeAWSSigV4) || p.signsWith(config))
+}
+
+// signsWith reports whether p's HTTP client signs with the aws_sigv4 block config asks for,
+// for the server URL config names, both nil counting as equal. O(1) field compares plus
+// O(len) string compares; it allocates nothing.
+func (p *perCallConn) signsWith(config *schemas.MCPClientConfig) bool {
+	block := signingBlock(config)
+	if !p.awsSigV4.Equal(block) {
+		return false
+	}
+	return block == nil || p.awsSigV4Server == config.ConnectionString.GetValue()
 }
 
 // knownVersion returns the version the upstream at url last negotiated, or "".
@@ -721,11 +770,12 @@ func (m *MCPManager) reconnect(id string, dialCtx context.Context) error {
 	return m.connectToMCPClientWithin(dialCtx, dialCtx, config)
 }
 
-// writeBackDiscovery installs a discovery found over an existing connection (the checker,
-// RefreshClientTools) and fires the change callback on a genuine change. A connGeneration
-// mismatch means a reconnect replaced the connection meanwhile, so the result is dropped. State is
-// left to the connection checker. Instructions are only replaced when instructionsKnown (the
-// discovery ran initialize). Returns whether the write landed.
+// writeBackDiscovery installs a discovery found over an existing connection or a per-call dial
+// (the checker, RefreshClientTools) and fires the change callback on a genuine change. A
+// connGeneration mismatch means the connection or the client's credentials were replaced
+// meanwhile, so the result is dropped. State is left to the connection checker. Instructions are
+// only replaced when instructionsKnown (the discovery ran initialize). Returns whether the write
+// landed.
 func (m *MCPManager) writeBackDiscovery(clientID string, connGeneration uint64, discovery *schemas.MCPDiscovery, instructionsKnown bool) bool {
 	// Precompute serialized JSON before the lock (see precomputeToolSerialization),
 	// so per-request logging/marshal reuse the bytes and the manager mutex isn't
@@ -741,7 +791,7 @@ func (m *MCPManager) writeBackDiscovery(clientID string, connGeneration uint64, 
 	}
 	if clientState.ConnGeneration != connGeneration {
 		m.mu.Unlock()
-		m.logger.Debug("%s Skipping tool write-back for %s: connection was replaced during discovery", MCPLogPrefix, clientID)
+		m.logger.Debug("%s Skipping tool write-back for %s: the connection or the client's credentials were replaced during discovery", MCPLogPrefix, clientID)
 		return false
 	}
 	installed := &schemas.MCPDiscovery{
@@ -1254,21 +1304,21 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 		if tlsClient != nil {
 			opts = append(opts, transport.WithHTTPClient(tlsClient))
 		}
-		sseTransport, err := transport.NewSSE(url, opts...)
+		sseTransport, err := transport.NewSSE(url, append(opts, signerSafeSSELogger(config)...)...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", err)
 		}
-		return sseTransport, nil
+		return signerSafeTransport(config, sseTransport), nil
 	}
 	opts := []transport.StreamableHTTPCOption{transport.WithHTTPHeaders(headers)}
 	if tlsClient != nil {
 		opts = append(opts, transport.WithHTTPBasicClient(tlsClient))
 	}
-	httpTransport, err := transport.NewStreamableHTTP(url, opts...)
+	httpTransport, err := transport.NewStreamableHTTP(url, append(opts, signerSafeHTTPLogger(config)...)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", err)
 	}
-	return httpTransport, nil
+	return signerSafeTransport(config, httpTransport), nil
 }
 
 // VerifyPerUserOAuthConnection creates a temporary MCP connection using the
@@ -1363,7 +1413,7 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 		initRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s-verify", config.Name),
 					Version: "1.0.0",
@@ -1549,7 +1599,7 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 		initRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s-verify", config.Name),
 					Version: "1.0.0",
@@ -1648,17 +1698,18 @@ func (m *MCPManager) discoverWithHeaders(ctx context.Context, config *schemas.MC
 		authType = schemas.MCPAuthTypeHeaders
 	}
 	switch authType {
-	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth:
-		// All three resolve to a bearer credential (the retained bootstrap
-		// token, a client-credentials token for token exchange, or the
-		// shared oauth token), so they share the bearer-based one-shot
-		// verification path.
+	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeClientCredentials:
+		// All resolve to a bearer credential (the retained bootstrap token,
+		// a client-credentials token for token exchange, the shared oauth
+		// token, or a client_credentials grant token), so they share the
+		// bearer-based one-shot verification path.
 		accessToken := strings.TrimPrefix(headers.Get("Authorization"), "Bearer ")
 		if accessToken == "" {
 			return nil, fmt.Errorf("admin credential resolved no access token")
 		}
 		return m.verifyPerUserOAuthConnection(ctx, config, accessToken, eachList)
-	case schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone:
+	case schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone, schemas.MCPAuthTypeAWSSigV4:
+		// aws_sigv4 resolves no headers: the HTTP client signs each request.
 		userHeaders := make(map[string]string, len(headers))
 		for k := range headers {
 			userHeaders[k] = headers.Get(k)
@@ -1672,6 +1723,9 @@ func (m *MCPManager) discoverWithHeaders(ctx context.Context, config *schemas.MC
 // SetClientDiscovery installs a discovery discovered outside client creation: per-user verification,
 // per-call discovery, or a cluster peer's stored result. A client that was in pending_verification
 // also gets its connection checker started here.
+//
+// On a per-call client the install also moves ConnGeneration, so a check or refresh that began
+// before it drops its tools and state instead of writing them over this discovery.
 func (m *MCPManager) SetClientDiscovery(clientID string, discovery *schemas.MCPDiscovery) {
 	if discovery == nil {
 		discovery = &schemas.MCPDiscovery{}
@@ -1713,6 +1767,15 @@ func (m *MCPManager) SetClientDiscovery(clientID string, discovery *schemas.MCPD
 	// this process must stop reading the client as unverified too, even before
 	// the row is loaded again. The discovery itself is the discovery store's.
 	client.pendingVerification = false
+	// A per-call client is checked and refreshed with whatever credential was
+	// current when that check began. This discovery supersedes any such check
+	// still in flight, so the generation moves and the check's tools and state
+	// are dropped when it finishes. A sticky client keeps its generation,
+	// connected or not: it identifies the connection to the writers bound to
+	// it, and only a dial or a teardown moves it.
+	if client.Conn == nil && m.credStore.RequiresPerCallConnection(config) {
+		client.ConnGeneration++
+	}
 	markClientHealthy(client)
 	m.logger.Debug("%s Set %d tools on client '%s'", MCPLogPrefix, len(tools), client.Name)
 	fire := m.discoveryChanged(client, clientID)
@@ -2187,6 +2250,11 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		if err := validateMCPTLSConfig(newConfig); err != nil {
 			return fmt.Errorf("invalid MCP client configuration: %w", err)
 		}
+		// The signing block and headers are checked as at create, so an update cannot
+		// sign for a service outside the allowlist.
+		if err := validateAWSSigV4Update(newConfig); err != nil {
+			return err
+		}
 
 		// A client is created with these and keeps them: a record that changed one is refused.
 		if newConfig.ConnectionType != "" && newConfig.ConnectionType != oldConfig.ConnectionType {
@@ -2234,8 +2302,8 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		// shape as the per-call -> sticky transition below). Synthesized tool
 		// names are shortened to fit beside the client name, so a rename rebuilds
 		// too. The resolver and guarded HTTP client handed to the factory are
-		// built from the headers, extras allow-list, per-user keys and TLS
-		// settings at connect time, so an edit to any of them is also a rebuild.
+		// built from the headers, extras allow-list, per-user keys, TLS settings
+		// and aws_sigv4 block at connect time, so an edit to any of them is also a rebuild.
 		if oldConfig.ConnectionType == schemas.MCPConnectionTypeOpenAPI {
 			if err := validateOpenAPIClientConfig(newConfig); err != nil {
 				return fmt.Errorf("invalid MCP client configuration: %w", err)
@@ -2575,7 +2643,7 @@ func openAPIConfigChanged(oldCfg, newCfg *schemas.MCPOpenAPIConfig) bool {
 // openAPIConnectionInputsChanged reports whether an edit touched a client field
 // that createOpenAPIConnection bakes into the synthesized server outside
 // openapi_config: static headers, the extras allow-list, per-user header keys,
-// TLS settings and the public-target restriction on its HTTP client.
+// TLS settings, the public-target restriction and the aws_sigv4 block on its HTTP client.
 func openAPIConnectionInputsChanged(oldCfg, newCfg *schemas.MCPClientConfig) bool {
 	if oldCfg.RequirePublicTarget != newCfg.RequirePublicTarget {
 		return true
@@ -2598,7 +2666,25 @@ func openAPIConnectionInputsChanged(oldCfg, newCfg *schemas.MCPClientConfig) boo
 	if oldCfg.TLSConfig != nil && (oldCfg.TLSConfig.InsecureSkipVerify != newCfg.TLSConfig.InsecureSkipVerify || !oldCfg.TLSConfig.CACertPEM.Equals(newCfg.TLSConfig.CACertPEM)) {
 		return true
 	}
-	return false
+	// The guarded HTTP client signs with the block it was built from.
+	return !oldCfg.AWSSigV4.Equal(newCfg.AWSSigV4)
+}
+
+// validateAWSSigV4Update checks the signing block and headers of an aws_sigv4 client's
+// updated record as AddClient does, so an update cannot drop the block, sign for a
+// service outside the allowlist, or configure a header the signer sets. Other auth
+// types pass.
+func validateAWSSigV4Update(config *schemas.MCPClientConfig) error {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return nil
+	}
+	if err := config.AWSSigV4.Validate(); err != nil {
+		return fmt.Errorf("invalid MCP client configuration: %w", err)
+	}
+	if err := schemas.CheckAWSSigV4Headers(config.Headers, config.AllowedExtraHeaders); err != nil {
+		return fmt.Errorf("invalid MCP client configuration: %w", err)
+	}
+	return nil
 }
 
 func derefString(s *string) string {
@@ -2646,6 +2732,10 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 	if newConfig == nil {
 		m.mu.RUnlock()
 		return fmt.Errorf("client %s has no configuration in the account; cannot update connection", id)
+	}
+	if err := validateAWSSigV4Update(newConfig); err != nil {
+		m.mu.RUnlock()
+		return err
 	}
 	// Per-call clients have no persistent connection to update — this covers
 	// both genuine per-user auth types (always per-call) and a shared HTTP
@@ -2734,13 +2824,33 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 		isDisabled := client.State == schemas.MCPConnectionStateDisabled
 		m.mu.RUnlock()
 		switch newConfig.AuthType {
-		case schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone:
+		case schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone, schemas.MCPAuthTypeClientCredentials, schemas.MCPAuthTypeAWSSigV4:
 			if isDisabled {
 				return fmt.Errorf("client uses per-call connections; there is no persistent connection to update: %w", schemas.ErrMCPReconnectNotApplicable)
 			}
+			// The credential swap counts as a connection swap: a check or refresh
+			// that captured the generation from the previous record drops its
+			// result instead of installing tools found with the old credentials.
+			// It moves before the discovery, so a result from the old record is
+			// dropped even when this discovery fails.
+			m.mu.Lock()
+			if cs, exists := m.clientMap[id]; exists {
+				cs.ConnGeneration++
+			}
+			m.mu.Unlock()
 			discovery, discErr := m.performAdminToolDiscovery(m.ctx, newConfig, 0)
 			if discErr != nil {
 				return fmt.Errorf("credentials updated but tool discovery with them failed for MCP client %s: %w", newConfig.Name, discErr)
+			}
+			// The signing block is part of the connection, as on the sticky branch: once
+			// discovery with it succeeds the entry records it, and the per-call HTTP
+			// client is rebuilt from it on the next call (perCallConn.builtFrom).
+			if newConfig.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+				m.mu.Lock()
+				if cs, exists := m.clientMap[id]; exists {
+					cs.dialed = newConfig
+				}
+				m.mu.Unlock()
 			}
 			m.SetClientDiscovery(id, discovery)
 			return nil
@@ -3192,7 +3302,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		extInitRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s", config.Name),
 					Version: "1.0.0",
@@ -3263,7 +3373,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		needsReauth := gateErr.Error != nil && errors.Is(gateErr.Error.Error, schemas.ErrOAuth2TokenExpired)
 		m.failConnectAttempt(entry, config, cancel, externalClient, oldCancel, oldConn, needsReauth, recordable(errors.New(gateErr.GetErrorString())))
 		// The reason alone: each caller says what failed and for which client.
-		return errors.New(gateErr.GetErrorString())
+		return connectGateFailure(gateErr)
 	}
 
 	tools := make(map[string]schemas.ChatTool)
@@ -3284,6 +3394,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		if listChanges(initResult) {
 			toolChanges = m.newToolChangeListener(config.ID, externalClient)
 		}
+		relayProgress(externalClient)
 		// Retrieve tools from the external server through the list_tools plugin gate.
 		// Use a bounded timeout context to prevent indefinite hangs during tool retrieval.
 		// For STDIO/SSE, ctx is longLivedCtx (no timeout), so we create a separate one here.
@@ -3679,7 +3790,236 @@ func (m *MCPManager) failConnectAttempt(entry *clientConn, config *schemas.MCPCl
 // client's life, must resolve to a public address. The registration-time
 // check in the HTTP handler only sees one DNS answer; this is what holds when
 // the name later resolves somewhere else.
+//
+// An aws_sigv4 client's requests are SigV4-signed on top of all of the above
+// (utils.NewAWSSigV4MCPClient, which also refuses any request outside the
+// connection string's scheme, host and port, a URL a connect hook rewrites
+// included); buildUnsignedTLSHTTPClient is the same client without signing,
+// for fetches that must not carry Bifrost's AWS identity.
 func (m *MCPManager) buildTLSHTTPClient(config *schemas.MCPClientConfig) (*http.Client, error) {
+	httpClient, err := m.buildUnsignedTLSHTTPClient(config)
+	if err != nil || config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return httpClient, err
+	}
+	if config.AWSSigV4 == nil {
+		return nil, misconfiguredError{fmt.Errorf("aws_sigv4 is required for aws_sigv4 auth type in client '%s'", config.Name)}
+	}
+	if config.ConnectionType == schemas.MCPConnectionTypeOpenAPI {
+		// An OpenAPI upstream's 401 or 403 is the API's own answer, and its calls go to
+		// the operations' URLs rather than one MCP endpoint.
+		return utils.NewAWSSigV4Client(httpClient, config.AWSSigV4, false), nil
+	}
+	// Every request is pinned to the configured server's origin, so an SSE server
+	// cannot direct a signed message post to another scheme, host or port.
+	signed, err := utils.NewAWSSigV4MCPClient(httpClient, config.AWSSigV4, config.ConnectionString.GetValue())
+	if err != nil {
+		return nil, misconfiguredError{fmt.Errorf("%w in client '%s'", err, config.Name)}
+	}
+	return signed, nil
+}
+
+// signerSafeHTTPLogger is the logger option of an aws_sigv4 client's streamable HTTP
+// transport: mcp-go logs errors its background listener meets (a standalone GET that met a
+// redirect) where Bifrost never sees them, so those logs go through signerSafeLogger.
+// Other clients get no option and keep mcp-go's default logger.
+func signerSafeHTTPLogger(config *schemas.MCPClientConfig) []transport.StreamableHTTPCOption {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return nil
+	}
+	return []transport.StreamableHTTPCOption{transport.WithHTTPLogger(signerSafeLogger())}
+}
+
+// signerSafeSSELogger is signerSafeHTTPLogger for an SSE transport.
+func signerSafeSSELogger(config *schemas.MCPClientConfig) []transport.ClientOption {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return nil
+	}
+	return []transport.ClientOption{transport.WithSSELogger(signerSafeLogger())}
+}
+
+// signerSafeLogger logs through slog.Default's handler, with every error attribute passed
+// through utils.StripSignerRequestURL, so a signer error mcp-go logs never names the URL
+// net/http wrapped it with.
+func signerSafeLogger() *slog.Logger {
+	return slog.New(signerSafeLogHandler{slog.Default().Handler()})
+}
+
+// signerSafeLogHandler is a slog.Handler that strips the signer request URL from error
+// attributes before the wrapped handler sees them.
+type signerSafeLogHandler struct{ slog.Handler }
+
+// Handle passes r on with its error attributes stripped.
+func (h signerSafeLogHandler) Handle(ctx context.Context, r slog.Record) error {
+	clean := slog.NewRecord(r.Time, r.Level, stripSignerURLText(r.Message), r.PC)
+	r.Attrs(func(a slog.Attr) bool {
+		clean.AddAttrs(stripSignerAttr(a))
+		return true
+	})
+	return h.Handler.Handle(ctx, clean)
+}
+
+// WithAttrs returns the handler with attrs added, their errors stripped.
+func (h signerSafeLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	clean := make([]slog.Attr, len(attrs))
+	for i, a := range attrs {
+		clean[i] = stripSignerAttr(a)
+	}
+	return signerSafeLogHandler{h.Handler.WithAttrs(clean)}
+}
+
+// WithGroup returns the handler with the group opened.
+func (h signerSafeLogHandler) WithGroup(name string) slog.Handler {
+	return signerSafeLogHandler{h.Handler.WithGroup(name)}
+}
+
+// stripSignerAttr returns a without a signer request URL: an error value is passed through
+// utils.StripSignerRequestURL, and an error or string whose text still quotes one (an error
+// already formatted, a string attribute) has it removed from the text
+// (stripSignerURLText). A group's attributes are stripped the same way.
+func stripSignerAttr(a slog.Attr) slog.Attr {
+	switch v := a.Value.Resolve(); v.Kind() {
+	case slog.KindString:
+		if text := stripSignerURLText(v.String()); text != v.String() {
+			a.Value = slog.StringValue(text)
+		}
+	case slog.KindGroup:
+		group := v.Group()
+		clean := make([]slog.Attr, len(group))
+		for i, g := range group {
+			clean[i] = stripSignerAttr(g)
+		}
+		a.Value = slog.GroupValue(clean...)
+	case slog.KindAny:
+		if err, ok := v.Any().(error); ok {
+			err = utils.StripSignerRequestURL(err)
+			if text := stripSignerURLText(err.Error()); text != err.Error() {
+				a.Value = slog.StringValue(text)
+			} else {
+				a.Value = slog.AnyValue(err)
+			}
+		}
+	}
+	return a
+}
+
+// signerURLDecoration matches the text net/http puts before an error it wraps with the
+// request URL (`Get "https://host/path?query": `) when the error is the aws_sigv4 signer's.
+var signerURLDecoration = regexp.MustCompile(`[A-Z][a-z]+ "[^"]*": (aws_sigv4: )`)
+
+// stripSignerURLText returns s without any request URL quoted before a signer error. It
+// costs one substring search for text with no signer error, and runs only on the log
+// records of aws_sigv4 transports.
+func stripSignerURLText(s string) string {
+	if !strings.Contains(s, "aws_sigv4: ") {
+		return s
+	}
+	return signerURLDecoration.ReplaceAllString(s, "$1")
+}
+
+// connectGateFailure is the error a connect whose gate failed returns: the gate's text
+// alone, except that an aws_sigv4 signer refusal (awsSigV4ConfigRefusal) is kept behind
+// it, so a caller can tell a configuration the signer refuses on every attempt from any
+// other failure. Only the refusal's sentinel is kept, never the rest of the chain, and the
+// text is the same either way.
+func connectGateFailure(gateErr *schemas.BifrostError) error {
+	text := gateErr.GetErrorString()
+	if gateErr.Error != nil {
+		if refusal := awsSigV4ConfigRefusal(gateErr.Error.Error); refusal != nil {
+			return &signerRefusalError{text: text, refusal: refusal}
+		}
+	}
+	return errors.New(text)
+}
+
+// awsSigV4ConfigRefusal returns the sentinel of a request the aws_sigv4 signer refused
+// because of where the configured server led it (a message endpoint on another origin, a
+// redirect) when err carries one, and nil otherwise.
+func awsSigV4ConfigRefusal(err error) error {
+	if errors.Is(err, utils.ErrAWSSigV4OriginMismatch) {
+		return utils.ErrAWSSigV4OriginMismatch
+	}
+	if errors.Is(err, utils.ErrAWSSigV4Redirect) {
+		return utils.ErrAWSSigV4Redirect
+	}
+	return nil
+}
+
+// signerRefusalError is a connect gate's text with the aws_sigv4 refusal sentinel behind it.
+type signerRefusalError struct {
+	text    string
+	refusal error
+}
+
+// Error returns the gate's text.
+func (e *signerRefusalError) Error() string { return e.text }
+
+// Unwrap returns the signer's refusal sentinel.
+func (e *signerRefusalError) Unwrap() error { return e.refusal }
+
+// signerSafeTransport returns t, wrapped for an aws_sigv4 client so that an error the
+// signer raises reaches mcp-go without the URL net/http names it with
+// (utils.StripSignerRequestURL): an SSE server chooses the URL its messages are posted
+// to. Other clients get t as it is. The wrapper embeds the transport, so every
+// optional interface mcp-go looks for is kept.
+func signerSafeTransport(config *schemas.MCPClientConfig, t transport.Interface) transport.Interface {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return t
+	}
+	switch v := t.(type) {
+	case *transport.SSE:
+		return &signedSSETransport{SSE: v}
+	case *transport.StreamableHTTP:
+		return &signedStreamableHTTPTransport{StreamableHTTP: v}
+	}
+	return t
+}
+
+// signedSSETransport is an aws_sigv4 client's SSE transport; see signerSafeTransport.
+type signedSSETransport struct{ *transport.SSE }
+
+// Start starts the stream, reporting a signer error without its URL.
+func (t *signedSSETransport) Start(ctx context.Context) error {
+	return utils.StripSignerRequestURL(t.SSE.Start(ctx))
+}
+
+// SendRequest posts request, reporting a signer error without its URL.
+func (t *signedSSETransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	resp, err := t.SSE.SendRequest(ctx, request)
+	return resp, utils.StripSignerRequestURL(err)
+}
+
+// SendNotification posts notification, reporting a signer error without its URL.
+func (t *signedSSETransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
+	return utils.StripSignerRequestURL(t.SSE.SendNotification(ctx, notification))
+}
+
+// SetConnectionLostHandler hands handler the stream's errors without a signer URL.
+func (t *signedSSETransport) SetConnectionLostHandler(handler func(error)) {
+	t.SSE.SetConnectionLostHandler(func(err error) { handler(utils.StripSignerRequestURL(err)) })
+}
+
+// signedStreamableHTTPTransport is an aws_sigv4 client's streamable HTTP transport; see
+// signerSafeTransport.
+type signedStreamableHTTPTransport struct{ *transport.StreamableHTTP }
+
+// Start starts the transport, reporting a signer error without its URL.
+func (t *signedStreamableHTTPTransport) Start(ctx context.Context) error {
+	return utils.StripSignerRequestURL(t.StreamableHTTP.Start(ctx))
+}
+
+// SendRequest posts request, reporting a signer error without its URL.
+func (t *signedStreamableHTTPTransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	resp, err := t.StreamableHTTP.SendRequest(ctx, request)
+	return resp, utils.StripSignerRequestURL(err)
+}
+
+// SendNotification posts notification, reporting a signer error without its URL.
+func (t *signedStreamableHTTPTransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
+	return utils.StripSignerRequestURL(t.StreamableHTTP.SendNotification(ctx, notification))
+}
+
+// buildUnsignedTLSHTTPClient is buildTLSHTTPClient without SigV4 signing.
+func (m *MCPManager) buildUnsignedTLSHTTPClient(config *schemas.MCPClientConfig) (*http.Client, error) {
 	return m.buildTLSHTTPClientWithProxy(config, network.DefaultProxyFunc(network.ClientPurposeAPI))
 }
 
@@ -3931,7 +4271,7 @@ func (m *MCPManager) createHTTPConnection(ctx context.Context, config *schemas.M
 	if listenOn != "" {
 		opts = append(opts, transport.WithContinuousListening())
 	}
-	httpTransport, err := transport.NewStreamableHTTP(url, opts...)
+	httpTransport, err := transport.NewStreamableHTTP(url, append(opts, signerSafeHTTPLogger(config)...)...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create HTTP transport: %w", err)
 	}
@@ -3940,9 +4280,9 @@ func (m *MCPManager) createHTTPConnection(ctx context.Context, config *schemas.M
 		ConnectionURL: &url,
 	}
 	if listenOn != "" {
-		return client.NewClient(httpTransport, manualInputRoundTrips, client.WithProtocolVersion(listenOn)), connectionInfo, nil
+		return client.NewClient(signerSafeTransport(config, httpTransport), manualInputRoundTrips, client.WithProtocolVersion(listenOn)), connectionInfo, nil
 	}
-	return client.NewClient(httpTransport, manualInputRoundTrips), connectionInfo, nil
+	return client.NewClient(signerSafeTransport(config, httpTransport), manualInputRoundTrips), connectionInfo, nil
 }
 
 // createSTDIOConnection creates a STDIO-based MCP client connection without holding locks.
@@ -4044,7 +4384,7 @@ func (m *MCPManager) createSSEConnection(ctx context.Context, config *schemas.MC
 	if sseHTTPClient != nil {
 		sseOpts = append(sseOpts, transport.WithHTTPClient(sseHTTPClient))
 	}
-	sseTransport, err := transport.NewSSE(url, sseOpts...)
+	sseTransport, err := transport.NewSSE(url, append(sseOpts, signerSafeSSELogger(config)...)...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create SSE transport: %w", err)
 	}
@@ -4053,7 +4393,7 @@ func (m *MCPManager) createSSEConnection(ctx context.Context, config *schemas.MC
 		Type:          config.ConnectionType,
 		ConnectionURL: &url,
 	}
-	return client.NewClient(sseTransport), connectionInfo, nil
+	return client.NewClient(signerSafeTransport(config, sseTransport)), connectionInfo, nil
 }
 
 // createInProcessConnection creates an in-process MCP client connection without holding locks.
@@ -4104,10 +4444,18 @@ func (m *MCPManager) createOpenAPIConnection(ctx context.Context, config *schema
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to build HTTP client for OpenAPI upstream: %w", err)
 	}
+	// The spec URL is not the upstream API, so a signing client fetches it unsigned.
+	specClient := httpClient
+	if config.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+		if specClient, err = m.buildUnsignedTLSHTTPClient(config); err != nil {
+			return nil, nil, fmt.Errorf("failed to build HTTP client for the OpenAPI spec: %w", err)
+		}
+	}
 	srv, err := factory(ctx, config, schemas.InProcessServerDeps{
-		HTTPClient: httpClient,
-		Headers:    m.openAPIHeaderResolver(config, staticHeaders),
-		Logger:     m.logger,
+		HTTPClient:     httpClient,
+		SpecHTTPClient: specClient,
+		Headers:        m.openAPIHeaderResolver(config, staticHeaders),
+		Logger:         m.logger,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to synthesize MCP server from OpenAPI spec: %w", err)
