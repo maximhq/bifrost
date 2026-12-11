@@ -1,6 +1,7 @@
 package tables
 
 import (
+	"github.com/bytedance/sonic"
 	"os"
 	"testing"
 	"time"
@@ -499,6 +500,39 @@ func TestTableKey_BedrockFieldsEncryptDecrypt(t *testing.T) {
 	assert.Equal(t, "my-batch-bucket", found.BedrockKeyConfig.BatchS3Config.Buckets[0].BucketName)
 	assert.Equal(t, "jobs/", found.BedrockKeyConfig.BatchS3Config.Buckets[0].Prefix)
 	assert.True(t, found.BedrockKeyConfig.BatchS3Config.Buckets[0].IsDefault)
+}
+
+// batch_s3_config is stored as one JSON column, so allow_any_bucket travels in it with the bucket
+// list: written, encrypted, read back, with and without a list.
+func TestTableKey_BedrockAllowAnyBucketRoundTrips(t *testing.T) {
+	for name, batch := range map[string]string{
+		"alone":         `{"allow_any_bucket":true}`,
+		"beside a list": `{"buckets":[{"bucket_name":"team-files","prefix":"uploads/"}],"allow_any_bucket":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := setupTestDB(t)
+			var cfg schemas.BatchS3Config
+			require.NoError(t, sonic.Unmarshal([]byte(batch), &cfg))
+			key := &TableKey{
+				Name: "bedrock-opt-out", ProviderID: 1, Provider: "bedrock", KeyID: "bedrock-opt-out-" + name,
+				BedrockKeyConfig: &schemas.BedrockKeyConfig{
+					AccessKey:     *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
+					SecretKey:     *schemas.NewSecretVar("secret"),
+					Region:        schemas.NewSecretVar("us-east-1"),
+					BatchS3Config: &cfg,
+				},
+			}
+			require.NoError(t, db.Create(key).Error)
+
+			var found TableKey
+			require.NoError(t, db.First(&found, key.ID).Error)
+			require.NotNil(t, found.BedrockKeyConfig)
+			require.NotNil(t, found.BedrockKeyConfig.BatchS3Config, "the batch config was lost on read")
+			data, err := sonic.Marshal(found.BedrockKeyConfig.BatchS3Config)
+			require.NoError(t, err)
+			assert.Contains(t, string(data), `"allow_any_bucket":true`, "allow_any_bucket did not survive the key JSON column")
+		})
+	}
 }
 
 func TestTableKey_SecretVarNotEncrypted(t *testing.T) {

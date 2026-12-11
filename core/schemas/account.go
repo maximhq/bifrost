@@ -163,6 +163,13 @@ type Key struct {
 	UseForBatchAPI         *bool                   `json:"use_for_batch_api,omitempty"`         // Whether this key can be used for batch API operations (default:false for new keys, migrated keys default to true)
 	UseAnthropicEndpoints  *bool                   `json:"use_anthropic_endpoints,omitempty"`   // Whether to use anthropic endpoints for this key
 	UseOpenAIEndpoints     *bool                   `json:"use_openai_endpoints,omitempty"`      // Whether to use OpenAI-compatible endpoints for this key
+	// DisableContentLogging is the key's own content-logging decision: nil inherits, true turns
+	// content off and false turns it on, each subject to the tier order. It sits in the credential
+	// tier with the virtual key and access profile, below every org layer, so a business unit, team
+	// or user that decides outranks either value; inside the tier any true wins, so false holds only
+	// when no peer says true. It is stamped when core selects the key.
+	DisableContentLogging *bool               `json:"disable_content_logging,omitempty"`
+	ServiceTier           *BifrostServiceTier `json:"service_tier,omitempty"` // Tier enforced on chat and responses requests over the request's own; an alias's service_tier wins
 	ConfigHash             string                  `json:"config_hash,omitempty"`               // Hash of config.json version, used for change detection
 	Status                 KeyStatusType           `json:"status,omitempty"`                    // Status of key
 	Description            string                  `json:"description,omitempty"`               // Description of key
@@ -335,6 +342,8 @@ type AliasConfig struct {
 	UseAnthropicEndpoints *bool      `json:"use_anthropic_endpoints,omitempty"` // Whether to use anthropic endpoints for this alias
 	UseOpenAIEndpoints    *bool      `json:"use_openai_endpoints,omitempty"`    // Whether to use OpenAI-compatible endpoints for this alias
 
+	ServiceTier *BifrostServiceTier `json:"service_tier,omitempty"` // Overrides the key's service_tier for this alias
+
 	*AzureAliasCfg
 	*VertexAliasCfg
 	*BedrockAliasCfg
@@ -388,6 +397,7 @@ func (ac AliasConfig) isLegacyShape() bool {
 		ac.ProjectID == nil &&
 		ac.UseAnthropicEndpoints == nil &&
 		ac.UseOpenAIEndpoints == nil &&
+		ac.ServiceTier == nil &&
 		ac.AzureAliasCfg == nil &&
 		ac.VertexAliasCfg == nil &&
 		ac.BedrockAliasCfg == nil &&
@@ -428,6 +438,24 @@ func (ac AliasConfig) MarshalJSON() ([]byte, error) {
 // ModelName / ModelFamily / provider sub-configs are populated explicitly.
 type KeyAliases map[string]AliasConfig
 
+// keyServiceTiers lists the service_tier values a key or alias may set, by base provider.
+// Each provider's converter sends or maps these; a provider not listed takes no key tier.
+var keyServiceTiers = map[ModelProvider][]BifrostServiceTier{
+	OpenAI:    {BifrostServiceTierAuto, BifrostServiceTierDefault, BifrostServiceTierFlex, BifrostServiceTierPriority, BifrostServiceTierFast, BifrostServiceTierUltrafast},
+	Azure:     {BifrostServiceTierAuto, BifrostServiceTierDefault, BifrostServiceTierFlex, BifrostServiceTierPriority},
+	Anthropic: {BifrostServiceTierAuto, BifrostServiceTierDefault},
+	Vertex:    {BifrostServiceTierDefault, BifrostServiceTierFlex, BifrostServiceTierPriority},
+	Gemini:    {BifrostServiceTierDefault, BifrostServiceTierFlex, BifrostServiceTierPriority},
+}
+
+// ValidateKeyServiceTier rejects a key or alias service_tier that provider does not take.
+func ValidateKeyServiceTier(provider ModelProvider, tier *BifrostServiceTier) error {
+	if tier == nil || slices.Contains(keyServiceTiers[provider], *tier) {
+		return nil
+	}
+	return fmt.Errorf("service_tier %q is not supported for %s keys", *tier, provider)
+}
+
 // Validate checks that every entry in the alias map is well-formed and that
 // any provider-specific sub-configs (AzureAliasCfg, VertexAliasCfg,
 // BedrockAliasCfg, ReplicateAliasCfg) are only set when the owning Key
@@ -456,6 +484,9 @@ func (ka KeyAliases) Validate(providerKey ModelProvider) error {
 		}
 		if ac.ModelFamily != nil && !ac.ModelFamily.IsValid() {
 			return fmt.Errorf("alias %q: invalid model_family %q", from, *ac.ModelFamily)
+		}
+		if err := ValidateKeyServiceTier(providerKey, ac.ServiceTier); err != nil {
+			return fmt.Errorf("alias %q: %w", from, err)
 		}
 		if IsRegexEntry(from) {
 			if err := ValidateRegexTemplate(from, ac.ModelID); err != nil {
@@ -959,6 +990,21 @@ type VertexKeyConfig struct {
 	UseSessionRouting bool `json:"use_session_routing,omitempty"`
 	// AWSWorkloadIdentity federates the workload's AWS identity into GCP; see VertexAWSWorkloadIdentityConfig.
 	AWSWorkloadIdentity *VertexAWSWorkloadIdentityConfig `json:"aws_workload_identity,omitempty"`
+	// BatchGCSConfig lists the Cloud Storage buckets this key serves for file and batch operations.
+	BatchGCSConfig *BatchGCSConfig `json:"batch_gcs_config,omitempty"`
+}
+
+// GCSBucketConfig represents a single Cloud Storage bucket configuration for file and batch operations.
+type GCSBucketConfig struct {
+	BucketName string `json:"bucket_name"`      // GCS bucket name
+	Prefix     string `json:"prefix,omitempty"` // GCS object name prefix for file and batch operations
+}
+
+// BatchGCSConfig holds Cloud Storage bucket configurations for Vertex file and batch operations.
+// A key that lists buckets serves only those buckets, and only objects inside an entry's prefix
+// when one is set. A key that lists none accepts whichever bucket the request names.
+type BatchGCSConfig struct {
+	Buckets []GCSBucketConfig `json:"buckets,omitempty"` // List of GCS bucket configurations
 }
 
 // VertexAWSWorkloadIdentityConfig configures GCP Workload Identity Federation from an AWS identity.
@@ -1127,8 +1173,14 @@ type S3BucketConfig struct {
 
 // BatchS3Config holds S3 bucket configurations for Bedrock batch operations.
 // Supports multiple buckets to allow flexible batch job routing.
+//
+// A virtual-key caller may name only the S3 locations a key allows: a listed bucket (inside its
+// prefix when one is set). A key that lists no buckets allows none of them unless AllowAnyBucket
+// is set, which restores the old behavior of accepting any bucket the key's credentials reach.
+// AllowAnyBucket never widens a key that lists buckets.
 type BatchS3Config struct {
-	Buckets []S3BucketConfig `json:"buckets,omitempty"` // List of S3 bucket configurations
+	Buckets        []S3BucketConfig `json:"buckets,omitempty"`          // List of S3 bucket configurations
+	AllowAnyBucket bool             `json:"allow_any_bucket,omitempty"` // With no buckets listed, let virtual-key callers name any bucket
 }
 
 // BedrockEndpoints overrides the host Bifrost dials for each AWS endpoint service, so Bedrock
@@ -1650,4 +1702,21 @@ type Account interface {
 	// This includes network settings, authentication details, and other provider-specific
 	// configurations.
 	GetConfigForProvider(providerKey ModelProvider) (*ProviderConfig, error)
+
+	// GetConfiguredMCPClients returns the IDs of the MCP clients configured in the account.
+	// Bifrost dials them when ConnectConfiguredMCPClients runs.
+	GetConfiguredMCPClients() ([]string, error)
+
+	// GetConfigForMCPClient returns the configuration of the MCP client with this ID. Bifrost
+	// keeps the returned value without copying it and compares it with the next one when the
+	// client is updated, so the value must never be edited in place. To change a client's
+	// configuration, serve the changed configuration as a new value, then call UpdateMCPClient.
+	// An implementation may return the value it stores, as long as it replaces that value rather
+	// than editing it.
+	GetConfigForMCPClient(clientID string) (*MCPClientConfig, error)
+
+	// GetConfigForMCPClientByName returns the configuration of the MCP client with this name, the
+	// same value GetConfigForMCPClient returns and under the same rules: kept without copying,
+	// never edited in place. Bifrost resolves a tool call's client by name with it.
+	GetConfigForMCPClientByName(name string) (*MCPClientConfig, error)
 }

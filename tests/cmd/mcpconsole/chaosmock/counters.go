@@ -1,6 +1,8 @@
 package chaosmock
 
 import (
+	"net/http"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -33,6 +35,8 @@ type CountersSnapshot struct {
 
 	// Calls counts tools/call by resolved tool name.
 	Calls map[string]int64 `json:"calls"`
+	// ProgressCalls counts, by tool, the calls whose progress was written to the transport.
+	ProgressCalls map[string]int64 `json:"progress_calls"`
 	// CallsByIdentity counts tools/call by the identity that made them, which
 	// is how "revoking user A did not affect user B" becomes checkable.
 	CallsByIdentity map[string]int64 `json:"calls_by_identity"`
@@ -49,6 +53,10 @@ type CountersSnapshot struct {
 	// sent it, identity first, so a test can prove which credential a
 	// discovery used. Requests from no identity are only in Methods.
 	MethodsByIdentity map[string]map[string]int64 `json:"methods_by_identity"`
+	// HeadersSeen lists, by canonical header name, every distinct value the
+	// server received on an MCP request, sorted, so a test can prove which
+	// credentials reached this server and that a header never did.
+	HeadersSeen map[string][]string `json:"headers_seen"`
 }
 
 // TotalCalls sums Calls across every tool.
@@ -86,19 +94,29 @@ func newCounters() *Counters {
 func newSnapshot() CountersSnapshot {
 	return CountersSnapshot{
 		Calls:             map[string]int64{},
+		ProgressCalls:     map[string]int64{},
 		CallsByIdentity:   map[string]int64{},
 		Methods:           map[string]int64{},
 		SessionRequests:   map[string]int64{},
 		MethodsByIdentity: map[string]map[string]int64{},
 		Handshakes:        []Handshake{},
+		HeadersSeen:       map[string][]string{},
 	}
 }
 
-// request counts one request received.
-func (c *Counters) request() {
+// request counts one request received and records the header values it carried.
+func (c *Counters) request(h http.Header) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.d.Requests++
-	c.mu.Unlock()
+	for name, values := range h {
+		for _, v := range values {
+			seen := c.d.HeadersSeen[name]
+			if i, found := slices.BinarySearch(seen, v); !found {
+				c.d.HeadersSeen[name] = slices.Insert(seen, i, v)
+			}
+		}
+	}
 }
 
 // initialize counts one successful initialize.
@@ -163,6 +181,13 @@ func (c *Counters) call(tool, identity string) {
 	c.mu.Unlock()
 }
 
+// progressCall counts one call to tool that was sent progress.
+func (c *Counters) progressCall(tool string) {
+	c.mu.Lock()
+	c.d.ProgressCalls[tool]++
+	c.mu.Unlock()
+}
+
 // faulted counts one injected failure.
 func (c *Counters) faulted() {
 	c.mu.Lock()
@@ -195,10 +220,15 @@ func (c *Counters) Snapshot() CountersSnapshot {
 	defer c.mu.Unlock()
 	out := c.d
 	out.Calls = copyCounts(c.d.Calls)
+	out.ProgressCalls = copyCounts(c.d.ProgressCalls)
 	out.CallsByIdentity = copyCounts(c.d.CallsByIdentity)
 	out.Methods = copyCounts(c.d.Methods)
 	out.SessionRequests = copyCounts(c.d.SessionRequests)
 	out.Handshakes = append([]Handshake{}, c.d.Handshakes...)
+	out.HeadersSeen = make(map[string][]string, len(c.d.HeadersSeen))
+	for name, values := range c.d.HeadersSeen {
+		out.HeadersSeen[name] = slices.Clone(values)
+	}
 	out.MethodsByIdentity = make(map[string]map[string]int64, len(c.d.MethodsByIdentity))
 	for identity, methods := range c.d.MethodsByIdentity {
 		out.MethodsByIdentity[identity] = copyCounts(methods)

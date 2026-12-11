@@ -2,13 +2,16 @@ package jobaccounting
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/stretchr/testify/assert"
@@ -66,6 +69,10 @@ func (s *fakeAccountingStore) UpsertProviderJob(ctx context.Context, job *cstabl
 		s.jobs[job.ID] = &copied
 		return nil
 	}
+	if existing.Kind == cstables.ProviderJobKindRelay &&
+		(existing.AccountingStatus == cstables.ProviderJobAccountingStatusAccounted || existing.AccountingStatus == cstables.ProviderJobAccountingStatusUnpriceable) {
+		return nil
+	}
 	if job.ProviderStatus != "" {
 		existing.ProviderStatus = job.ProviderStatus
 	}
@@ -75,12 +82,19 @@ func (s *fakeAccountingStore) UpsertProviderJob(ctx context.Context, job *cstabl
 	if job.NextCheckAt != nil {
 		existing.NextCheckAt = job.NextCheckAt
 	}
-	if job.PollAttempts > 0 {
+	if job.PollAttempts > 0 && existing.Kind != cstables.ProviderJobKindRelay {
 		existing.PollAttempts = job.PollAttempts
 	}
 	// Refresh updated_at like the real store does. This is deliberately unfenced,
 	// which is exactly why claim staleness must not be measured on it.
 	existing.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
+func (s *fakeAccountingStore) IncrementProviderJobPollAttempts(_ context.Context, jobID string) error {
+	if job, ok := s.jobs[jobID]; ok {
+		job.PollAttempts++
+	}
 	return nil
 }
 
@@ -91,7 +105,8 @@ func (s *fakeAccountingStore) GetProviderJob(ctx context.Context, jobID string) 
 	}
 	job, ok := s.jobs[jobID]
 	if !ok {
-		return nil, errors.New("missing batch job")
+		// The config store answers a missing row with ErrNotFound.
+		return nil, fmt.Errorf("missing batch job: %w", configstore.ErrNotFound)
 	}
 	copied := *job
 	return &copied, nil
@@ -233,6 +248,10 @@ func (s *fakeAccountingStore) MarkProviderJobUnpriceable(ctx context.Context, id
 }
 
 func (s *fakeAccountingStore) FailProviderJob(ctx context.Context, id, runnerID string, err error) error {
+	// A database call on a dead context fails, as the real one does.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	// Fenced on runnerID like the real finishProviderJob: a stale runner must not be
 	// able to release another runner's live claim.
 	entry, ownErr := s.ownedJob(id, runnerID)
@@ -270,6 +289,14 @@ func (fakePricing) CalculateVideoCostDetails(dims modelcatalog.VideoPricingDimen
 // Interaction rates for the settler tests: one agent priced per token at the standard (not batch)
 // rate, and nothing for anything else. It prices only what a passthrough read would have carried.
 func (fakePricing) CalculateCostBreakdown(result *schemas.BifrostResponse, scopes *modelcatalog.PricingLookupScopes) *schemas.BifrostCost {
+	// A background response is priced as the Responses response its final read returned.
+	if result != nil && result.ResponsesResponse != nil {
+		usage := result.ResponsesResponse.Usage
+		if usage == nil || result.ResponsesResponse.ExtraFields.RoutingInfo.Model != backgroundModel {
+			return nil
+		}
+		return &schemas.BifrostCost{TotalCost: responseCost(usage.InputTokens, usage.OutputTokens)}
+	}
 	if result == nil || result.PassthroughResponse == nil || result.PassthroughResponse.PassthroughUsage == nil {
 		return nil
 	}
@@ -781,6 +808,49 @@ func TestAccountBatchResults_RetryAfterCompleteFailureDoesNotReportGovernanceTwi
 	require.Len(t, reporter.reports, 1)
 }
 
+// cancelingUsageReporter ends the settle's context mid-report, as the inline settle timeout does.
+type cancelingUsageReporter struct {
+	cancel context.CancelFunc
+}
+
+// ReportUsage cancels the settle's context and fails with its error.
+func (r *cancelingUsageReporter) ReportUsage(ctx context.Context, report UsageReport) error {
+	r.cancel()
+	return ctx.Err()
+}
+
+// A settle whose context ends mid-way still releases its claim, so the next attempt retries
+// at once instead of waiting out the claim TTL.
+func TestAccountBatchResults_ReleasesClaimAfterContextEnds(t *testing.T) {
+	store := newFakeAccountingStore()
+	ctx, cancel := context.WithCancel(context.Background())
+	req := JobRequest{
+		ClaimedBy:     "test-node",
+		Provider:      schemas.OpenAI,
+		ProviderJobID: "batch_canceled",
+		FallbackModel: "gpt-4o-mini",
+		UsageReporter: &cancelingUsageReporter{cancel: cancel},
+		Payload: BatchPayload{
+			Results: []schemas.BatchResultItem{openAIResult(200, "gpt-4o-mini", 18, 9)},
+		},
+	}
+
+	_, err := AccountBatchResults(ctx, store, store, fakePricing{}, req)
+	require.ErrorIs(t, err, context.Canceled)
+	job := store.jobs[cstables.ProviderJobID(cstables.ProviderJobKindBatch, string(schemas.OpenAI), "batch_canceled")]
+	require.NotNil(t, job)
+	assert.Equal(t, cstables.ProviderJobAccountingStatusError, job.AccountingStatus, "the claim is released, not left processing")
+	assert.Nil(t, job.RunnerID)
+
+	reporter := &fakeUsageReporter{}
+	req.UsageReporter = reporter
+	summary, err := AccountBatchResults(context.Background(), store, store, fakePricing{}, req)
+	require.NoError(t, err)
+	require.NotNil(t, summary)
+	assert.True(t, summary.Accounted, "the retry claims the job straight away")
+	require.Len(t, reporter.reports, 1)
+}
+
 func TestAccountBatchResults_RecordsPartialPricingMetadata(t *testing.T) {
 	store := newFakeAccountingStore()
 	reporter := &fakeUsageReporter{}
@@ -862,28 +932,31 @@ func (f *fakeBatchResultFetcher) FetchBatchResults(ctx context.Context, job *cst
 	return f.resultsResp, nil
 }
 
-type fakeKVStore struct {
-	setNXAllowed bool
-	setNXCalls   int
-	deleteCalls  int
+// leaseWrite is one lease write a poll lease table's set observer heard.
+type leaseWrite struct {
+	key   string
+	lease PollLease
 }
 
-func (s *fakeKVStore) Get(key string) (any, error) {
-	return nil, nil
+// leaseWrites records what a poll lease table's observers hear.
+type leaseWrites struct {
+	sets    []leaseWrite
+	deletes []string
 }
 
-func (s *fakeKVStore) SetWithTTL(key string, value any, ttl time.Duration) error {
-	return nil
-}
-
-func (s *fakeKVStore) SetNXWithTTL(key string, value any, ttl time.Duration) (bool, error) {
-	s.setNXCalls++
-	return s.setNXAllowed, nil
-}
-
-func (s *fakeKVStore) Delete(key string) (bool, error) {
-	s.deleteCalls++
-	return true, nil
+// pollLeasesForTest returns the poll lease table for kind on a new live store, with observers
+// recording its writes.
+func pollLeasesForTest(t *testing.T, kind ProviderJobKind) (*livestore.Table[string, PollLease], *leaseWrites) {
+	t.Helper()
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	leases, err := live.NewTable[string, PollLease](context.Background(), PollLeaseTable(kind), livestore.WithWriteTimes())
+	require.NoError(t, err)
+	w := &leaseWrites{}
+	leases.OnSet(func(key string, lease PollLease, _, _ int64) { w.sets = append(w.sets, leaseWrite{key, lease}) })
+	leases.OnDelete(func(key string, _ int64) { w.deletes = append(w.deletes, key) })
+	return leases, w
 }
 
 func TestSweeper_AccountsCompletedOpenAIJob(t *testing.T) {
@@ -1016,17 +1089,22 @@ func TestSweeper_SkipsProviderPollWhenKVLeaseIsHeld(t *testing.T) {
 	require.NoError(t, store.UpsertProviderJob(context.Background(), job))
 
 	fetcher := &fakeBatchResultFetcher{}
-	kv := &fakeKVStore{setNXAllowed: false}
+	leases, sent := pollLeasesForTest(t, ProviderJobKindBatch)
+	held := PollLease{ClaimedBy: "another-sweeper", JobID: job.ID}
+	leases.PutWithTTL("batch-accounting:poll:openai:batch_sweep_lease", held, time.Minute)
 	sweeper := NewBatchSweeper(store, store, fakePricing{}, fetcher, nil, nil, SweeperConfig{
 		Provider: schemas.OpenAI,
 		Limit:    10,
-		KVStore:  kv,
+		Leases:   leases,
 	})
 
 	sweeper.SweepOnce(context.Background())
 
-	assert.Equal(t, 1, kv.setNXCalls)
-	assert.Zero(t, kv.deleteCalls)
+	got, ok := leases.Get("batch-accounting:poll:openai:batch_sweep_lease")
+	assert.True(t, ok)
+	assert.Equal(t, held, got, "the held lease must stand")
+	assert.Len(t, sent.sets, 1, "only the held lease was written")
+	assert.Empty(t, sent.deletes)
 	assert.Zero(t, fetcher.retrieveCalls)
 	assert.Zero(t, fetcher.resultsCalls)
 }
@@ -1047,17 +1125,27 @@ func TestSweeper_ReleasesProviderPollLeaseAfterSuccessfulPoll(t *testing.T) {
 		ID:     job.JobID,
 		Status: schemas.BatchStatusInProgress,
 	}}
-	kv := &fakeKVStore{setNXAllowed: true}
+	leases, sent := pollLeasesForTest(t, ProviderJobKindBatch)
 	sweeper := NewBatchSweeper(store, store, fakePricing{}, fetcher, nil, nil, SweeperConfig{
-		Provider: schemas.OpenAI,
-		Limit:    10,
-		KVStore:  kv,
+		Provider:  schemas.OpenAI,
+		Limit:     10,
+		ClaimedBy: "sweeper-a",
+		Leases:    leases,
 	})
 
 	sweeper.SweepOnce(context.Background())
 
-	assert.Equal(t, 1, kv.setNXCalls)
-	assert.Equal(t, 1, kv.deleteCalls)
+	// The lease was written under the batch key, then released.
+	lease := PollLease{ClaimedBy: "sweeper-a", JobID: job.ID}
+	assert.Equal(t, []leaseWrite{{"batch-accounting:poll:openai:batch_release_lease", lease}}, sent.sets)
+	// It encodes with the field names earlier versions wrote.
+	encoded, err := json.Marshal(lease)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"claimed_by":"sweeper-a","job_id":"`+job.ID+`"}`, string(encoded))
+	assert.Equal(t, []string{"batch-accounting:poll:openai:batch_release_lease"}, sent.deletes)
+	_, ok := leases.Get("batch-accounting:poll:openai:batch_release_lease")
+	assert.False(t, ok)
+	assert.Equal(t, 1, fetcher.retrieveCalls)
 }
 
 func TestSweeper_RescheduleUsesBackoffAndJitter(t *testing.T) {
@@ -1267,6 +1355,40 @@ func TestSweeper_SettlementFailureHitsPollAttemptCap(t *testing.T) {
 	assert.Equal(t, cstables.ProviderJobAccountingStatusUnpriceable, updated.AccountingStatus)
 	require.NotNil(t, updated.UnpriceableReason)
 	assert.Equal(t, UnpriceableReasonMaxPollAttempts, *updated.UnpriceableReason)
+}
+
+// A write-off that cannot save its marker releases its claim, so the next sweep retries at once.
+func TestSweeper_FailedWriteOffReleasesClaim(t *testing.T) {
+	store := newFakeAccountingStore()
+	store.failCompleteAlways = true
+	store.failUnpriceable = true
+	now := time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC)
+	jobID := cstables.ProviderJobID(cstables.ProviderJobKindBatch, string(schemas.OpenAI), "batch_writeoff")
+	job := &cstables.TableProviderJob{
+		ID:               jobID,
+		Provider:         string(schemas.OpenAI),
+		JobID:            "batch_writeoff",
+		Model:            "gpt-4o-mini",
+		AccountingStatus: cstables.ProviderJobAccountingStatusPending,
+		PollAttempts:     MaxPollAttempts - 1,
+		NextCheckAt:      &now,
+	}
+	require.NoError(t, store.UpsertProviderJob(context.Background(), job))
+	fetcher := &fakeBatchResultFetcher{
+		retrieveResp: &schemas.BifrostBatchRetrieveResponse{ID: "batch_writeoff", Status: schemas.BatchStatusCompleted},
+		resultsResp: &schemas.BifrostBatchResultsResponse{
+			BatchID: "batch_writeoff",
+			Results: []schemas.BatchResultItem{openAIResult(200, "gpt-4o-mini", 18, 9)},
+		},
+	}
+	sweeper := NewBatchSweeper(store, store, fakePricing{}, fetcher, nil, nil, SweeperConfig{Interval: time.Minute, Limit: 10})
+
+	sweeper.sweepJob(context.Background(), job, now)
+
+	updated := store.jobs[jobID]
+	require.NotNil(t, updated)
+	assert.NotEqual(t, cstables.ProviderJobAccountingStatusProcessing, updated.AccountingStatus, "the claim is released, not left processing")
+	assert.Nil(t, updated.RunnerID)
 }
 
 func openAIResult(status int, model string, promptTokens int, completionTokens int) schemas.BatchResultItem {
@@ -2407,4 +2529,51 @@ func TestBatchSweeper_TransientRetrieveFailureStillRetries(t *testing.T) {
 	assert.NotEqual(t, cstables.ProviderJobAccountingStatusUnpriceable, settled.AccountingStatus,
 		"a 5xx must stay retryable, not park the batch")
 	assert.Positive(t, settled.PollAttempts, "the attempt must be recorded for backoff")
+}
+
+// These ids are billing idempotency keys, so a settled job must keep its id forever.
+func TestAccountingLogIDsAreStable(t *testing.T) {
+	assert.Equal(t, "7622b3da-cc87-528e-a129-6128148cda72", AccountingLogID(ProviderJobKindBatch, schemas.OpenAI, "job-1"))
+	assert.Equal(t, "64b947bf-9184-5546-8d45-a0c2c809759a", AccountingLogID(ProviderJobKindVideo, schemas.OpenAI, "job-1"))
+	assert.Equal(t, "078f8d89-c32e-59ac-b273-6cf8900fb93f", AccountingLogID(ProviderJobKindInteraction, schemas.OpenAI, "job-1"))
+}
+
+// A settled job's report carries the prompt cache read count of its aggregate
+// usage and of each model's share, beside the gross token count that already
+// includes them; usage without read detail reports zero reads.
+func TestUsageReportCarriesCachedReadTokens(t *testing.T) {
+	cost := 0.5
+	out := &Outcome{
+		Usage: schemas.BifrostLLMUsage{
+			PromptTokens: 900, CompletionTokens: 100, TotalTokens: 1000,
+			PromptTokensDetails: &schemas.ChatPromptTokensDetails{CachedReadTokens: 600},
+		},
+		ModelBreakdowns: map[string]schemas.BatchModelBreakdown{
+			"gpt-4o": {Model: "gpt-4o", Cost: &cost, Usage: schemas.BifrostLLMUsage{
+				TotalTokens: 700, PromptTokensDetails: &schemas.ChatPromptTokensDetails{CachedReadTokens: 600},
+			}},
+			"gpt-5": {Model: "gpt-5", Usage: schemas.BifrostLLMUsage{TotalTokens: 300}},
+		},
+	}
+	report := usageReportFor(schemas.OpenAI, &logstore.Log{ID: "log-1", TotalTokens: 1000}, out)
+	if report.TokensUsed != 1000 || report.CachedReadTokens != 600 {
+		t.Fatalf("aggregate: got tokens %d reads %d, want 1000 and 600", report.TokensUsed, report.CachedReadTokens)
+	}
+	want := []ModelUsage{
+		{Model: "gpt-4o", Cost: 0.5, TokensUsed: 700, CachedReadTokens: 600},
+		{Model: "gpt-5", TokensUsed: 300},
+	}
+	if len(report.ModelUsage) != len(want) {
+		t.Fatalf("model usage: got %+v, want %+v", report.ModelUsage, want)
+	}
+	for i := range want {
+		if report.ModelUsage[i] != want[i] {
+			t.Fatalf("model usage %d: got %+v, want %+v", i, report.ModelUsage[i], want[i])
+		}
+	}
+
+	bare := usageReportFor(schemas.OpenAI, &logstore.Log{ID: "log-2", TotalTokens: 50}, &Outcome{Usage: schemas.BifrostLLMUsage{TotalTokens: 50}})
+	if bare.CachedReadTokens != 0 || bare.TokensUsed != 50 {
+		t.Fatalf("no read detail: got tokens %d reads %d, want 50 and 0", bare.TokensUsed, bare.CachedReadTokens)
+	}
 }

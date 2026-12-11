@@ -10,6 +10,9 @@
 //   postgres+s3                    hybrid store over a fake S3             (needs a Postgres server)
 //   sqlite+s3-exclude-types        hybrid, relay and chat_completion excluded from offload (object_storage_exclude_request_types)
 //   sqlite+s3-exclude-fields       hybrid, request_body kept resident (object_storage_exclude_fields)
+//   postgres+s3-multi-region       two gateways on one Postgres, a fake S3 bucket each, configured as
+//                                  each other's object_storage_peers; runs run-multi-region-matrix.mjs
+//                                  instead of the relay and content suites (needs a Postgres server)
 //
 // Object storage is lib/fake-s3.mjs: an S3-compatible bucket on loopback, so the hybrid store is
 // exercised end to end (uploads, previews, hydration, deletes) with no docker and no cloud bucket.
@@ -49,6 +52,7 @@ export const CELLS = [
 	{ id: "postgres+s3", store: "postgres", s3: true },
 	{ id: "sqlite+s3-exclude-types", store: "sqlite", s3: true, excludeTypes: ["relay", "chat_completion"] },
 	{ id: "sqlite+s3-exclude-fields", store: "sqlite", s3: true, excludeFields: ["request_body"] },
+	{ id: "postgres+s3-multi-region", store: "postgres", s3: true, multiRegion: true },
 ];
 
 function arg(name) {
@@ -95,6 +99,55 @@ function runNode(script, env, extraArgs = [], logFile = null) {
 	});
 }
 
+// runMultiRegionCell boots two gateways, eu and us, on one fresh Postgres database. Each owns a fake S3
+// bucket under its own prefix and lists the other's bucket as a peer, then run-multi-region-matrix.mjs
+// logs on one and reads and deletes through the other.
+async function runMultiRegionCell(cell, opts, say, keepDir, runnerLog) {
+	const pgName = `bifrost_logstore_matrix_${cell.id.replace(/[^a-z0-9]/g, "_")}_${process.pid}`;
+	const regions = { eu: {}, us: {} };
+	let pg = null;
+	try {
+		pg = await freshPostgresDB(opts.postgresURL, pgName);
+		for (const id of Object.keys(regions)) regions[id].fake = await startFakeS3({ bucket: `bifrost-${id}` });
+		const dbStore = { type: "postgres", config: { host: pg.host, port: pg.port, user: pg.user, password: pg.password, db_name: pg.db, ssl_mode: "disable" } };
+		const objectStorage = (id) => ({ id, ...s3ObjectStorageConfig(regions[id].fake, `${id}-logs`) });
+		for (const id of Object.keys(regions)) {
+			const peer = id === "eu" ? "us" : "eu";
+			regions[id].gw = await bootGateway({
+				binary: opts.binary,
+				logsStore: { ...dbStore, object_storage: objectStorage(id), object_storage_peers: [objectStorage(peer)] },
+			});
+			say(`gateway ${id} ${regions[id].gw.baseURL} (app dir ${regions[id].gw.dir}, bucket ${regions[id].fake.url})`);
+		}
+		const env = {
+			BIFROST_E2E_REGION_EU_URL: regions.eu.gw.baseURL,
+			BIFROST_E2E_REGION_US_URL: regions.us.gw.baseURL,
+			BIFROST_E2E_FAKE_S3_EU_URL: regions.eu.fake.url,
+			BIFROST_E2E_FAKE_S3_US_URL: regions.us.fake.url,
+			BIFROST_E2E_REGION_EU_LOG: regions.eu.gw.logPath,
+			BIFROST_E2E_REGION_US_LOG: regions.us.gw.logPath,
+			BIFROST_E2E_SETUP_TOKEN: process.env.BIFROST_SETUP_TOKEN || DEFAULT_SETUP_TOKEN,
+			BIFROST_LOGS_DB_URL: `${pg.url}${pg.url.includes("?") ? "&" : "?"}sslmode=disable`,
+		};
+		const codes = { multiRegion: await runNode("run-multi-region-matrix.mjs", env, [], runnerLog) };
+		return { cell: cell.id, ok: codes.multiRegion === 0, codes, logPath: regions.eu.gw.logPath };
+	} catch (err) {
+		say(`cell ${cell.id} failed to run: ${err.message}`);
+		return { cell: cell.id, ok: false, codes: { setup: 1 }, error: err.message, logPath: regions.eu.gw?.logPath };
+	} finally {
+		for (const [id, region] of Object.entries(regions)) {
+			if (region.gw) {
+				try {
+					fs.copyFileSync(region.gw.logPath, path.join(keepDir, `server-${id}.log`));
+				} catch {}
+				await region.gw.stop();
+			}
+			if (region.fake) await region.fake.close();
+		}
+		if (pg) await dropPostgresDB(opts.postgresURL, pgName).catch((e) => console.warn(`WARNING: drop ${pgName}: ${e.message}`));
+	}
+}
+
 async function runCell(cell, opts) {
 	const keepDir = path.join(repoRoot, "tmp/log-store-matrix", cell.id);
 	fs.mkdirSync(keepDir, { recursive: true });
@@ -102,6 +155,7 @@ async function runCell(cell, opts) {
 	if (runnerLog) fs.writeFileSync(runnerLog, "");
 	const say = (line) => (runnerLog ? fs.appendFileSync(runnerLog, `${line}\n`) : console.log(line));
 	say(`\n================ cell ${cell.id} ================`);
+	if (cell.multiRegion) return runMultiRegionCell(cell, opts, say, keepDir, runnerLog);
 	let fake = null;
 	let pg = null;
 	let gw = null;
@@ -141,16 +195,20 @@ async function runCell(cell, opts) {
 		say(`cell ${cell.id} failed to run: ${err.message}`);
 		return { cell: cell.id, ok: false, codes: { setup: 1 }, error: err.message, logPath: gw?.logPath };
 	} finally {
-		if (gw) {
-			try {
-				fs.copyFileSync(gw.logPath, path.join(keepDir, "server.log"));
-			} catch {
-				// The log is best effort.
+		try {
+			if (gw) {
+				try {
+					fs.copyFileSync(gw.logPath, path.join(keepDir, "server.log"));
+				} catch {}
+				await gw.stop();
 			}
-			await gw.stop();
+		} finally {
+			try {
+				if (fake) await fake.close();
+			} finally {
+				if (pg) await dropPostgresDB(opts.postgresURL, pgName).catch((e) => console.warn(`WARNING: drop ${pgName}: ${e.message}`));
+			}
 		}
-		if (fake) await fake.close();
-		if (pg) await dropPostgresDB(opts.postgresURL, pgName).catch((e) => console.warn(`WARNING: drop ${pgName}: ${e.message}`));
 	}
 }
 
@@ -184,17 +242,17 @@ async function main() {
 	await Promise.all(Array.from({ length: Math.min(parallel, cells.length) }, worker));
 	console.log("\nLog-store matrix:");
 	for (const r of results) {
-		const status = r.skipped ? "skipped" : r.ok ? "ok" : `FAIL ${JSON.stringify(r.codes)}${r.error ? ` (${r.error})` : ""}`;
+		const status = r.skipped ? "skipped" : r.ok ? "ok" : `FAIL ${JSON.stringify(r.codes)}${r.error ? ` (${r.error.split("\n")[0]})` : ""}`;
 		console.log(`  ${r.cell.padEnd(26)} ${status}`);
 	}
-	if (results.some((r) => !r.ok)) process.exit(1);
+	if (results.some((r) => !r.ok)) process.exitCode = 1;
 	if (results.every((r) => r.skipped)) {
 		console.error("every cell was skipped");
-		process.exit(1);
+		process.exitCode = 1;
 	}
 }
 
 main().catch((err) => {
 	console.error(`Log-store matrix failed: ${err.stack || err.message}`);
-	process.exit(1);
+	process.exitCode = 1;
 });

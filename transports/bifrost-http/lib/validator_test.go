@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -173,6 +174,103 @@ func TestValidateConfigSchema_GlobalProxyTypes(t *testing.T) {
 	}
 }
 
+// TestValidateConfigSchema_RelayBodyOverrides pins that body_overrides is accepted on a relay and a
+// route with any JSON value, and that a key the relay would refuse (path syntax, an array index) is
+// refused when config.json loads.
+func TestValidateConfigSchema_RelayBodyOverrides(t *testing.T) {
+	relay := func(endpoint, route string) string {
+		return `{"relays": [{"name": "tavily", "base_url": "https://api.tavily.com", "auth": {"type": "bearer"}, "credential": {"value": "tvly-x"},
+			"body_overrides": ` + endpoint + `, "routes": [{"method": "POST", "path": "/search", "body_overrides": ` + route + `}]}]}`
+	}
+	for _, tc := range []struct {
+		name     string
+		endpoint string
+		route    string
+		valid    bool
+	}{
+		{"any JSON values", `{"include_usage": true}`, `{"options.depth": "advanced", "limits": {"max": 3}, "tags": [1], "x": null, "max_results": 5}`, true},
+		{"hyphen and digits inside a key", `{"x-trace-2": "a"}`, `{"v2.flag": true}`, true},
+		{"array index", `{}`, `{"items.0": 1}`, false},
+		{"path syntax", `{"items.#.id": 1}`, `{}`, false},
+		{"empty segment", `{"a..b": 1}`, `{}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateConfigSchema([]byte(relay(tc.endpoint, tc.route)), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Fatalf("expected body_overrides to pass validation: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatal("expected body_overrides to fail validation")
+			}
+		})
+	}
+}
+
+// TestValidateConfigSchema_ObjectStorageTags pins that the schema rejects the tag specs the loader refuses,
+// in every table.
+func TestValidateConfigSchema_ObjectStorageTags(t *testing.T) {
+	for _, table := range []string{"logs", "mcp_logs", "agent_logs", "relay_logs"} {
+		for _, tc := range []struct {
+			name  string
+			tag   string
+			valid bool
+		}{
+			{"field", `{"key": "team", "field": "status"}`, true},
+			{"literal value", `{"key": "team", "value": "platform"}`, true},
+			{"env value", `{"key": "env", "value": "env.DEPLOY_ENV"}`, true},
+			{"neither field nor value", `{"key": "team"}`, false},
+			{"both field and value", `{"key": "team", "field": "status", "value": "platform"}`, false},
+			{"empty key", `{"key": "", "field": "status"}`, false},
+			{"blank key", `{"key": "   ", "field": "status"}`, false},
+			{"aws prefix", `{"key": "AWS:team", "value": "x"}`, false},
+			{"value over the limit", `{"key": "team", "value": "` + strings.Repeat("v", 257) + `"}`, false},
+			{"allowed punctuation", `{"key": "cost+center=a.b_c:d/e@f-g", "value": "a b+c=d.e_f:g/h@i-j"}`, true},
+			{"unicode key", `{"key": "équipe", "value": "plateforme"}`, true},
+			{"hash in key", `{"key": "cost#center", "value": "platform"}`, false},
+			{"comma in value", `{"key": "team", "value": "a,b"}`, false},
+			{"tab in key", "{\"key\": \"cost\\tcenter\", \"value\": \"x\"}", false},
+			{"unknown field", `{"key": "team", "field": "typo_provider"}`, false},
+		} {
+			t.Run(table+"/"+tc.name, func(t *testing.T) {
+				config := `{"client": {"object_storage_tags": {"` + table + `": [` + tc.tag + `]}}}`
+				err := ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+				if tc.valid && err != nil {
+					t.Fatalf("expected the tag to pass validation: %v", err)
+				}
+				if !tc.valid && err == nil {
+					t.Fatal("expected the tag to fail validation")
+				}
+			})
+		}
+	}
+}
+
+// TestValidateConfigSchema_ObjectStorageTagFieldsMatchTheCatalog pins each table's field list in the schema to the
+// loader's catalog: every catalog field passes on its own table, and a field of another table fails.
+func TestValidateConfigSchema_ObjectStorageTagFieldsMatchTheCatalog(t *testing.T) {
+	catalog := logstore.ObjectStorageTagCatalog()
+	validate := func(table, field string) error {
+		config := `{"client": {"object_storage_tags": {"` + table + `": [{"key": "k", "field": "` + field + `"}]}}}`
+		return ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+	}
+	for table, entry := range catalog {
+		own := make(map[string]bool, len(entry.Fields))
+		for _, f := range entry.Fields {
+			own[f.Name] = true
+			if err := validate(table, f.Name); err != nil {
+				t.Errorf("%s field %s fails schema validation: %v", table, f.Name, err)
+			}
+		}
+		for other, otherEntry := range catalog {
+			for _, f := range otherEntry.Fields {
+				if !own[f.Name] && validate(table, f.Name) == nil {
+					t.Errorf("%s accepts %s, a field of %s only", table, f.Name, other)
+				}
+			}
+		}
+	}
+}
+
 // TestValidateConfigSchema_NoWorkloadIdentityMappings pins that config.json holds no
 // workload identity mappings: workloads are mapped to service accounts in the dashboard or
 // through the API, and only the trusted issuers live in the file, on the SSO provider.
@@ -281,6 +379,67 @@ func TestValidateConfigSchema_WarpSectionCoversEverySetting(t *testing.T) {
 		if !fields[name] {
 			t.Errorf("$defs.warp_config declares %q, which warp.ConfigInput does not take", name)
 		}
+	}
+}
+
+// TestValidateConfigSchema_LogsStoreObjectStorageRoutes checks that a route
+// with a guardrail match and its own bucket validates, and that an empty
+// match or criterion, an unknown outcome or a missing bucket is rejected.
+func TestValidateConfigSchema_LogsStoreObjectStorageRoutes(t *testing.T) {
+	const valid = `{
+		"logs_store": {
+			"enabled": true,
+			"type": "sqlite",
+			"config": {"path": "./logs.db"},
+			"object_storage": {"type": "s3", "bucket": "logs"},
+			"object_storage_routes": [
+				{
+					"name": "guardrail-flagged",
+					"match": {"guardrail_outcomes": ["blocked", "redacted"], "guardrail_phases": ["input", "output"]},
+					"object_storage": {"type": "s3", "bucket": "quarantine", "format": "parquet"}
+				},
+				{
+					"name": "rate-limits",
+					"match": {"error_types": ["rate_limit_error"], "status_codes": [429]},
+					"object_storage": {"type": "gcs", "bucket": {"value": "", "ref": "env.ERRORS_BUCKET", "type": "env"}}
+				},
+				{
+					"name": "azure-copy",
+					"match": {"request_types": ["chat_completion"]},
+					"object_storage": {"type": "azure", "bucket": {"value": "copies", "type": "plain_text"}, "endpoint": "https://acct.blob.core.windows.net"}
+				},
+				{
+					"name": "legacy-env",
+					"match": {"status_codes": [500]},
+					"object_storage": {"type": "s3", "bucket": {"value": "env.LEGACY_BUCKET", "env_var": "env.LEGACY_BUCKET", "from_env": true}}
+				}
+			]
+		}
+	}`
+	if err := ValidateConfigSchema([]byte(valid), loadLocalSchema(t)); err != nil {
+		t.Fatalf("expected routes to validate, got: %v", err)
+	}
+
+	invalid := map[string]string{
+		"empty match":     `{"name": "r", "match": {}, "object_storage": {"type": "s3", "bucket": "b"}}`,
+		"empty criterion": `{"name": "r", "match": {"status_codes": []}, "object_storage": {"type": "s3", "bucket": "b"}}`,
+		"unknown outcome": `{"name": "r", "match": {"guardrail_outcomes": ["block"]}, "object_storage": {"type": "s3", "bucket": "b"}}`,
+		"unknown field":   `{"name": "r", "match": {"guardrail_outcome": ["blocked"]}, "object_storage": {"type": "s3", "bucket": "b"}}`,
+		"missing bucket":  `{"name": "r", "match": {"guardrail_outcomes": ["blocked"]}}`,
+		"empty bucket":    `{"name": "r", "match": {"guardrail_outcomes": ["blocked"]}, "object_storage": {"type": "s3", "bucket": {"value": ""}}}`,
+		"empty gcs":       `{"name": "r", "match": {"guardrail_outcomes": ["blocked"]}, "object_storage": {"type": "gcs", "bucket": {"value": "", "type": "plain_text"}}}`,
+		"bad name":        `{"name": "Bad Name", "match": {"guardrail_outcomes": ["blocked"]}, "object_storage": {"type": "s3", "bucket": "b"}}`,
+		"env no flag":     `{"name": "r", "match": {"status_codes": [500]}, "object_storage": {"type": "s3", "bucket": {"value": "", "env_var": "BUCKET"}}}`,
+		"env flag false":  `{"name": "r", "match": {"status_codes": [500]}, "object_storage": {"type": "s3", "bucket": {"value": "", "env_var": "BUCKET", "from_env": false}}}`,
+		"gcs env no flag": `{"name": "r", "match": {"status_codes": [500]}, "object_storage": {"type": "gcs", "bucket": {"value": "", "env_var": "BUCKET"}}}`,
+	}
+	for name, route := range invalid {
+		t.Run(name, func(t *testing.T) {
+			config := `{"logs_store": {"enabled": true, "type": "sqlite", "config": {"path": "./logs.db"}, "object_storage_routes": [` + route + `]}}`
+			if err := ValidateConfigSchema([]byte(config), loadLocalSchema(t)); err == nil {
+				t.Fatal("expected the route to be rejected")
+			}
+		})
 	}
 }
 
@@ -1067,6 +1226,108 @@ func TestValidateConfigSchema_MCPClientConfig_Valid_Sse(t *testing.T) {
 	err := ValidateConfigSchema([]byte(validConfig), loadLocalSchema(t))
 	if err != nil {
 		t.Errorf("expected valid MCP client config (sse) to pass validation, got error: %v", err)
+	}
+}
+
+// TestValidateConfigSchema_MCPClientConfig_ClientCredentialsTransports: client_credentials is a
+// shared credential, so SSE takes it like HTTP; a STDIO subprocess has nothing to send it to.
+func TestValidateConfigSchema_MCPClientConfig_ClientCredentialsTransports(t *testing.T) {
+	client := func(transport string) string {
+		target := `"connection_string": "https://mcp.example.com/mcp"`
+		if transport == "stdio" {
+			target = `"stdio_config": {"command": "npx", "args": []}`
+		}
+		return `{"mcp": {"client_configs": [{"name": "cc", "connection_type": "` + transport + `", ` + target +
+			`, "auth_type": "client_credentials", "client_credentials": {"client_id": "svc", "client_secret": "env.CC_SECRET"}}]}}`
+	}
+	for _, transport := range []string{"http", "sse"} {
+		if err := ValidateConfigSchema([]byte(client(transport)), loadLocalSchema(t)); err != nil {
+			t.Errorf("expected client_credentials on %s to pass validation, got error: %v", transport, err)
+		}
+	}
+	if err := ValidateConfigSchema([]byte(client("stdio")), loadLocalSchema(t)); err == nil {
+		t.Error("expected client_credentials on stdio to fail validation")
+	}
+}
+
+// TestValidateConfigSchema_MCPClientConfig_ClientCredentialsBlock: the schema refuses what
+// MCPClientCredentialsConfig.Validate refuses: no credential or both, auth_method without a
+// secret, and key_id, signing_algorithm or assertion_audience without a private key. Empty
+// optional settings stay valid.
+func TestValidateConfigSchema_MCPClientConfig_ClientCredentialsBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		block string
+		valid bool
+	}{
+		{"secret only", `"client_id": "svc", "client_secret": "s"`, true},
+		{"key only", `"client_id": "svc", "private_key": "pem"`, true},
+		{"no credential", `"client_id": "svc"`, false},
+		{"both credentials", `"client_id": "svc", "client_secret": "s", "private_key": "pem"`, false},
+		{"secret with auth_method", `"client_id": "svc", "client_secret": "s", "auth_method": "client_secret_post"`, true},
+		{"key with signing_algorithm and key_id", `"client_id": "svc", "private_key": "pem", "signing_algorithm": "ES256", "key_id": "k1"`, true},
+		{"secret with an empty signing_algorithm", `"client_id": "svc", "client_secret": "s", "signing_algorithm": ""`, true},
+		{"key with an empty auth_method", `"client_id": "svc", "private_key": "pem", "auth_method": ""`, true},
+		{"secret with signing_algorithm", `"client_id": "svc", "client_secret": "s", "signing_algorithm": "RS256"`, false},
+		{"secret with key_id", `"client_id": "svc", "client_secret": "s", "key_id": "k1"`, false},
+		{"secret with assertion_audience", `"client_id": "svc", "client_secret": "s", "assertion_audience": "https://as.example.com"`, false},
+		{"key with auth_method", `"client_id": "svc", "private_key": "pem", "auth_method": "client_secret_post"`, false},
+		{"secret with audience", `"client_id": "svc", "client_secret": "s", "audience": "https://api.example.com"`, true},
+		{"key with audience", `"client_id": "svc", "private_key": "pem", "audience": "https://api.example.com"`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := `{"mcp": {"client_configs": [{"name": "cc", "connection_type": "http", "connection_string": "https://mcp.example.com/mcp", ` +
+				`"auth_type": "client_credentials", "client_credentials": {` + tc.block + `}}]}}`
+			err := ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Errorf("expected valid, got error: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Error("expected a validation error")
+			}
+		})
+	}
+}
+
+// TestValidateConfigSchema_MCPClientConfig_AWSSigV4: the aws_sigv4 block is required
+// for its auth type and forbidden on others, its fields are checked, and the auth
+// type is accepted on http, sse and openapi but not stdio.
+func TestValidateConfigSchema_MCPClientConfig_AWSSigV4(t *testing.T) {
+	client := func(fields string) string {
+		return `{"mcp": {"client_configs": [{"name": "gateway", ` + fields + `}]}}`
+	}
+	const http = `"connection_type": "http", "connection_string": "https://gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp", `
+	valid := map[string]string{
+		"region only":        http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-gov-west-1"}`,
+		"assumed role":       http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "service": "bedrock-agentcore", "role_arn": "env.GATEWAY_ROLE_ARN", "external_id": "ext", "session_name": "bifrost"}`,
+		"references":         http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "env.AWS_REGION", "role_arn": "vault.aws/gateway-role", "session_name": "env.GATEWAY_SESSION"}`,
+		"sse":                `"connection_type": "sse", "connection_string": "https://mcp.example.com/sse", "auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "service": "lambda"}`,
+		"openapi":            `"connection_type": "openapi", "openapi_config": {"spec_url": "https://api.example.com/openapi.json"}, "auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "service": "execute-api"}`,
+		"empty session name": http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "role_arn": "arn:aws:iam::123456789012:role/r", "session_name": ""}`,
+	}
+	for name, fields := range valid {
+		if err := ValidateConfigSchema([]byte(client(fields)), loadLocalSchema(t)); err != nil {
+			t.Errorf("%s: expected valid, got %v", name, err)
+		}
+	}
+	invalid := map[string]string{
+		"missing block":             http + `"auth_type": "aws_sigv4"`,
+		"block on another type":     http + `"auth_type": "headers", "aws_sigv4": {"region": "us-east-1"}`,
+		"missing region":            http + `"auth_type": "aws_sigv4", "aws_sigv4": {"service": "lambda"}`,
+		"malformed region":          http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "US East"}`,
+		"service outside allowlist": http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "service": "s3"}`,
+		"external id without role":  http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "external_id": "ext"}`,
+		"role ARN not a role":       http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "role_arn": "arn:aws:iam::123456789012:user/u"}`,
+		"role ARN short account":    http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "role_arn": "arn:aws:iam::1234:role/r"}`,
+		"session name too short":    http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "role_arn": "arn:aws:iam::123456789012:role/r", "session_name": "a"}`,
+		"session name too long":     http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "role_arn": "arn:aws:iam::123456789012:role/r", "session_name": "` + strings.Repeat("s", 65) + `"}`,
+		"unknown field":             http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "access_key": "AKIA"}`,
+		"stdio":                     `"connection_type": "stdio", "stdio_config": {"command": "npx", "args": []}, "auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1"}`,
+	}
+	for name, fields := range invalid {
+		if err := ValidateConfigSchema([]byte(client(fields)), loadLocalSchema(t)); err == nil {
+			t.Errorf("%s: expected a validation error", name)
+		}
 	}
 }
 
@@ -1932,6 +2193,40 @@ func TestValidateConfigSchema_VertexKeyConfig_AWSWorkloadIdentity(t *testing.T) 
 
 	if err := ValidateConfigSchema([]byte(validConfig), loadLocalSchema(t)); err != nil {
 		t.Errorf("expected Vertex key with aws_workload_identity to pass validation, got: %v", err)
+	}
+}
+
+// A Vertex key may list the Cloud Storage buckets it serves; each entry needs a bucket name.
+func TestValidateConfigSchema_VertexKeyConfig_BatchGCSConfig(t *testing.T) {
+	config := func(bucketEntry string) []byte {
+		return []byte(`{
+			"providers": {
+				"vertex": {
+					"keys": [
+						{
+							"name": "vertex-buckets-key",
+							"value": "",
+							"weight": 1.0,
+							"vertex_key_config": {
+								"project_id": "my-gcp-project",
+								"region": "us-central1",
+								"batch_gcs_config": {"buckets": [` + bucketEntry + `]}
+							}
+						}
+					]
+				}
+			}
+		}`)
+	}
+
+	if err := ValidateConfigSchema(config(`{"bucket_name": "team-batch", "prefix": "jobs/"}, {"bucket_name": "team-files"}`), loadLocalSchema(t)); err != nil {
+		t.Errorf("expected Vertex key with batch_gcs_config to pass validation, got: %v", err)
+	}
+	if err := ValidateConfigSchema(config(`{"prefix": "jobs/"}`), loadLocalSchema(t)); err == nil {
+		t.Error("expected a bucket entry without 'bucket_name' to fail validation")
+	}
+	if err := ValidateConfigSchema(config(`{"bucket_name": "team-batch", "is_default": true}`), loadLocalSchema(t)); err == nil {
+		t.Error("expected an unknown field inside a bucket entry to fail validation")
 	}
 }
 
@@ -3126,8 +3421,8 @@ func workloadIssuer(fields string) string {
 
 // TestSchemaSCIMSharedProvisioningFields pins the fields every identity provider inherits from
 // the enterprise mapping.ProvisioningConfig: Cross App Access (crossAppAccess), workload
-// identity (workloadIdentity), the token exchange host allowlist (tokenExchangeHosts) and
-// accessProfileResolutionStrategy. Each
+// identity (workloadIdentity), the token exchange host allowlist (tokenExchangeHosts),
+// accessProfileResolutionStrategy and the minimum session lifetime (minSessionDuration). Each
 // provider's config refuses unknown keys, so a provider missing one of them rejects a config
 // the loader accepts.
 func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
@@ -3151,7 +3446,8 @@ func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 			extra := `,"crossAppAccess":{"enabled":true,"accessTokenTtl":3600,"provisionUsers":false},` +
 				`"workloadIdentity":{"additionalTrustedIssuers":[{"name":"AWS prod","kind":"aws","issuerUrl":"https://abc.tokens.sts.global.api.aws","audiences":["https://bifrost.example"]}]},` +
 				`"tokenExchangeHosts":["auth.example.com","login.example.com:8443"],` +
-				`"accessProfileResolutionStrategy":"order"`
+				`"accessProfileResolutionStrategy":"order",` +
+				`"minSessionDuration":"8h"`
 			if err := validateConfig(t, compiled, scimConfig(provider, extra)); err != nil {
 				t.Fatalf("expected config to validate, got: %v", err)
 			}
@@ -3191,6 +3487,11 @@ func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 		{name: "tokenExchangeHosts rejects a URL", extra: `,"tokenExchangeHosts":["https://auth.example.com"]`, wantError: true},
 		{name: "tokenExchangeHosts rejects a path", extra: `,"tokenExchangeHosts":["auth.example.com/oauth2"]`, wantError: true},
 		{name: "accessProfileResolutionStrategy rejects unknown values", extra: `,"accessProfileResolutionStrategy":"first"`, wantError: true},
+		{name: "minSessionDuration accepts whole days", extra: `,"minSessionDuration":"1d"`},
+		{name: "minSessionDuration accepts compound h/m/s pairs", extra: `,"minSessionDuration":"1h30m"`},
+		{name: "minSessionDuration rejects a number", extra: `,"minSessionDuration":1800`, wantError: true},
+		{name: "minSessionDuration rejects free text", extra: `,"minSessionDuration":"soon"`, wantError: true},
+		{name: "minSessionDuration rejects a signed duration", extra: `,"minSessionDuration":"+1h"`, wantError: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3895,6 +4196,29 @@ func TestSchemaBedrockKeyConfigSTSFields(t *testing.T) {
 		}
 	})
 
+	// allow_any_bucket lets a key with no bucket list keep serving the buckets virtual-key callers
+	// name. It sits beside the list, alone or with it, and must be a boolean.
+	t.Run("bedrock batch_s3_config accepts allow_any_bucket", func(t *testing.T) {
+		compiled := compileSchema(t)
+		for name, batch := range map[string]string{
+			"alone":             `{"allow_any_bucket": true}`,
+			"false":             `{"allow_any_bucket": false}`,
+			"beside a list":     `{"buckets": [{"bucket_name": "team-files", "prefix": "uploads/"}], "allow_any_bucket": true}`,
+			"empty bucket list": `{"buckets": [], "allow_any_bucket": true}`,
+		} {
+			config := `{"providers": {"bedrock": {"keys": [{"name": "batch-key", "weight": 1, "models": ["*"],
+				"bedrock_key_config": {"region": "us-east-1", "batch_s3_config": ` + batch + `}}]}}}`
+			if err := validateConfig(t, compiled, config); err != nil {
+				t.Errorf("%s: batch_s3_config %s should be valid, got: %v", name, batch, err)
+			}
+		}
+		config := `{"providers": {"bedrock": {"keys": [{"name": "batch-key", "weight": 1, "models": ["*"],
+			"bedrock_key_config": {"region": "us-east-1", "batch_s3_config": {"allow_any_bucket": "yes"}}}]}}}`
+		if err := validateConfig(t, compiled, config); err == nil {
+			t.Error("a non-boolean allow_any_bucket should fail schema validation")
+		}
+	})
+
 	t.Run("bedrock config with unknown fields is rejected", func(t *testing.T) {
 		compiled := compileSchema(t)
 		config := `{
@@ -4223,6 +4547,7 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 		vectorstore.VectorStoreTypeQdrant:   "qdrant_config",
 		vectorstore.VectorStoreTypePinecone: "pinecone_config",
 		vectorstore.VectorStoreTypeChromem:  "chromem_config",
+		vectorstore.VectorStoreTypePgVector: "pgvector_config",
 	}
 
 	schema := loadSchema(t)
@@ -4274,6 +4599,7 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 			"qdrant":   `{"vector_store": {"enabled": true, "type": "qdrant", "config": {"host": "localhost"}}}`,
 			"pinecone": `{"vector_store": {"enabled": true, "type": "pinecone", "config": {"api_key": "k", "index_host": "h"}}}`,
 			"chromem":  `{"vector_store": {"enabled": true, "type": "chromem", "config": {"path": "/app/data/chromem"}}}`,
+			"pgvector": `{"vector_store": {"enabled": true, "type": "pgvector", "config": {"host": "localhost", "port": "5432", "user": "bifrost", "password": "p", "db_name": "bifrost", "ssl_mode": "disable"}}}`,
 		}
 		for name, config := range valid {
 			if err := validateConfig(t, compiled, config); err != nil {
@@ -4293,6 +4619,12 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 			"chromem with a redis config":   `{"vector_store": {"enabled": true, "type": "chromem", "config": {"addr": "localhost:6379"}}}`,
 			"weaviate with an empty config": `{"vector_store": {"enabled": true, "type": "weaviate", "config": {}}}`,
 			"pinecone with an empty config": `{"vector_store": {"enabled": true, "type": "pinecone", "config": {}}}`,
+			// pgvector_config takes the connection fields the stores share, but
+			// not the logs store's materialized-view and migration settings.
+			"pgvector with a redis config":    `{"vector_store": {"enabled": true, "type": "pgvector", "config": {"addr": "localhost:6379"}}}`,
+			"pgvector with an empty config":   `{"vector_store": {"enabled": true, "type": "pgvector", "config": {}}}`,
+			"pgvector with a logs-only field": `{"vector_store": {"enabled": true, "type": "pgvector", "config": {"host": "localhost", "port": "5432", "user": "bifrost", "password": "p", "db_name": "bifrost", "ssl_mode": "disable", "matview_refresh_interval": "1m"}}}`,
+			"redis with a pgvector config":    `{"vector_store": {"enabled": true, "type": "redis", "config": {"host": "localhost", "port": "5432", "user": "bifrost", "password": "p", "db_name": "bifrost", "ssl_mode": "disable"}}}`,
 		}
 		for name, config := range mismatched {
 			if err := validateConfig(t, compiled, config); err == nil {
@@ -4307,7 +4639,7 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 	t.Run("service-backed types require a config block", func(t *testing.T) {
 		compiled := compileSchema(t)
 
-		for _, storeType := range []string{"weaviate", "redis", "qdrant", "pinecone"} {
+		for _, storeType := range []string{"weaviate", "redis", "qdrant", "pinecone", "pgvector"} {
 			omitted := `{"vector_store": {"enabled": true, "type": "` + storeType + `"}}`
 			if err := validateConfig(t, compiled, omitted); err == nil {
 				t.Errorf("%s with no config block must be rejected: it has no endpoint to dial", storeType)
@@ -4429,6 +4761,37 @@ func TestSchemaGovernanceProjectsValidation(t *testing.T) {
 				t.Fatalf("config should be valid, got: %v", err)
 			}
 		})
+	}
+}
+
+// TestSchemaContentLoggingLayersAcceptNull pins that every content-logging layer config.json can
+// carry (team, virtual key, provider key) takes null as inherit, the way the API and the Go *bool
+// fields do, alongside both explicit decisions, and still refuses anything else.
+func TestSchemaContentLoggingLayersAcceptNull(t *testing.T) {
+	compiled := compileSchema(t)
+	layers := map[string]func(value string) string{
+		"team": func(value string) string {
+			return fmt.Sprintf(`{"governance": {"teams": [{"id": "t1", "name": "t1", "disable_content_logging": %s}]}}`, value)
+		},
+		"virtual key": func(value string) string {
+			return fmt.Sprintf(`{"governance": {"virtual_keys": [{"id": "vk1", "name": "vk1", "disable_content_logging": %s}]}}`, value)
+		},
+		"provider key": func(value string) string {
+			return fmt.Sprintf(`{"providers": {"openai": {"keys": [{"name": "k1", "value": "sk-test", "weight": 1, "disable_content_logging": %s}]}}}`, value)
+		},
+	}
+	for layer, config := range layers {
+		for value, wantError := range map[string]bool{"null": false, "true": false, "false": false, `"off"`: true} {
+			t.Run(layer+" "+value, func(t *testing.T) {
+				err := validateConfig(t, compiled, config(value))
+				if wantError && err == nil {
+					t.Fatal("config should be invalid")
+				}
+				if !wantError && err != nil {
+					t.Fatalf("config should be valid, got: %v", err)
+				}
+			})
+		}
 	}
 }
 
@@ -4744,6 +5107,10 @@ func TestValidateConfigSchema_IssuerURLRequiredForDiscovery(t *testing.T) {
 		{"both without issuer_url", `{"client":{"mcp_server_auth_mode":"both","oauth2_server_config":{}}}`, true},
 		{"oauth with issuer_url", `{"client":{"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"https://issuer.example.com"}}}`, false},
 		{"headers without issuer_url", `{"client":{"mcp_server_auth_mode":"headers"}}`, false},
+		{"oauth with additional_issuer_urls", `{"client":{"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"https://corp.example.com","additional_issuer_urls":["https://tunnel.example.com",{"value":"env.BIFROST_TUNNEL_ISSUER","env_var":"BIFROST_TUNNEL_ISSUER","from_env":true}]}}}`, false},
+		{"additional_issuer_urls as a string", `{"client":{"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"https://corp.example.com","additional_issuer_urls":"https://tunnel.example.com"}}}`, true},
+		{"oauth with browser_base_url", `{"client":{"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"https://tunnel.example.com","browser_base_url":"https://bifrost.corp.example.com"}}}`, false},
+		{"browser_base_url as an env reference", `{"client":{"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"https://tunnel.example.com","browser_base_url":{"value":"env.BIFROST_BROWSER_URL","env_var":"BIFROST_BROWSER_URL","from_env":true}}}}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := ValidateConfigSchema([]byte(tc.config))
@@ -4869,8 +5236,10 @@ func TestValidateConfigSchema_InjectedTools(t *testing.T) {
 	if err := json.Unmarshal(schema, &doc); err != nil {
 		t.Fatalf("parse schema: %v", err)
 	}
-	if _, ok := doc.Properties.Governance.Properties.Providers.Items.Properties["injected_tools"]; ok {
-		t.Error("governance.providers must not declare injected_tools: its loader never reads it")
+	for _, field := range []string{"injected_tools", "safeguards_classifier"} {
+		if _, ok := doc.Properties.Governance.Properties.Providers.Items.Properties[field]; ok {
+			t.Errorf("governance.providers must not declare %s: its loader never reads it", field)
+		}
 	}
 
 	openaiBase := `{"providers": {"openai": {"keys": [{"name": "k", "value": "v", "weight": 1.0}]}}}`
@@ -5157,5 +5526,153 @@ func TestConfigSchemaSuggestionsScheduleMatchesParser(t *testing.T) {
 		if (goErr == nil) != (schemaErr == nil) {
 			t.Errorf("start_at %s: decoder error %v, schema error %v", start, goErr, schemaErr)
 		}
+	}
+}
+
+// TestValidateConfigSchema_RelayJob pins that a route's job block loads from config.json, and that
+// a malformed one is refused when the file loads.
+func TestValidateConfigSchema_RelayJob(t *testing.T) {
+	relay := func(job string) string {
+		return `{"relays": [{"name": "textract", "base_url": "https://textract.us-east-1.amazonaws.com", "auth": {"type": "aws_sigv4", "aws": {"service": "textract"}},
+			"credential": {"aws": {"region": "us-east-1"}}, "routes": [{"method": "POST", "path": "/", "headers": {"X-Amz-Target": "Textract.Start*"}, "job": ` + job + `}]}]}`
+	}
+	textract := `{"id_path": "JobId", "poll": {"method": "POST", "path": "/", "headers": {"X-Amz-Target": "Textract.GetDocumentAnalysis"}, "body": "{\"JobId\":\"{{job.id}}\"}", "content_type": "application/x-amz-json-1.1"},
+		"status_path": "JobStatus", "succeeded": ["SUCCEEDED", "PARTIAL_SUCCESS"], "failed": ["FAILED"], "interval_seconds": 15, "timeout_seconds": 21600,
+		"usage": {"units_path": "DocumentMetadata.Pages", "cost_per_unit": 0.0015}}`
+	for _, tc := range []struct {
+		name  string
+		job   string
+		valid bool
+	}{
+		{"textract job", textract, true},
+		{"no succeeded status", `{"id_path": "JobId", "poll": {"path": "/"}, "status_path": "s", "succeeded": []}`, false},
+		{"unknown poll field", `{"id_path": "JobId", "poll": {"path": "/", "url": "https://x"}, "status_path": "s", "succeeded": ["x"]}`, false},
+		{"timeout over 7 days", `{"id_path": "JobId", "poll": {"path": "/"}, "status_path": "s", "succeeded": ["x"], "timeout_seconds": 604801}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateConfigSchema([]byte(relay(tc.job)), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Fatalf("expected the job to pass validation: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatal("expected the job to fail validation")
+			}
+		})
+	}
+}
+
+// TestValidateConfigSchema_RelayInheritBodyOverrides pins the route switch that turns the relay's
+// body_overrides off.
+func TestValidateConfigSchema_RelayInheritBodyOverrides(t *testing.T) {
+	cfg := func(v string) []byte {
+		return []byte(`{"relays": [{"name": "tavily", "base_url": "https://api.tavily.com", "auth": {"type": "bearer"}, "credential": {"value": "tvly-x"},
+			"body_overrides": {"include_usage": true}, "routes": [{"method": "POST", "path": "/usage", "inherit_body_overrides": ` + v + `}]}]}`)
+	}
+	if err := ValidateConfigSchema(cfg("false"), loadLocalSchema(t)); err != nil {
+		t.Fatalf("expected inherit_body_overrides: false to pass validation: %v", err)
+	}
+	if err := ValidateConfigSchema(cfg(`"no"`), loadLocalSchema(t)); err == nil {
+		t.Fatal("expected a non-boolean inherit_body_overrides to fail validation")
+	}
+}
+
+// TestValidateConfigSchema_AuditLogConnectors pins the audit_logs.connectors
+// shapes: each destination type with its own fields, secrets as literals, env
+// references or secret objects, required fields when enabled, and https unless
+// a Splunk entry opts into plain http.
+func TestValidateConfigSchema_AuditLogConnectors(t *testing.T) {
+	t.Run("null connectors", func(t *testing.T) {
+		// Like every other array section of the file, connectors must be an array.
+		if err := ValidateConfigSchema([]byte(`{"audit_logs": {"connectors": null}}`), loadLocalSchema(t)); err == nil {
+			t.Fatal("expected null connectors to fail validation")
+		}
+	})
+
+	const lake = `"location": "s3://aws-security-data-lake-us-east-1-abc/ext/bifrost/", "region": "us-east-1", "account_id": "123456789012", "role_arn": "arn:aws:iam::123456789012:role/sl-provider", "external_id": "env.SL_EXTERNAL_ID"`
+	for _, tc := range []struct {
+		name  string
+		entry string
+		valid bool
+	}{
+		{"splunk https", `{"type": "splunk", "enabled": true, "config": {"endpoint": "https://hec.example.com:8088", "token": "env.HEC_TOKEN", "index": "audit", "ca_cert": {"value": "-----BEGIN CERTIFICATE-----"}, "high_severity_only": true}}`, true},
+		{"splunk http with allow_http", `{"type": "splunk", "enabled": true, "config": {"endpoint": "http://10.0.0.5:8088", "token": "t", "allow_http": true}}`, true},
+		{"splunk http without allow_http", `{"type": "splunk", "enabled": true, "config": {"endpoint": "http://10.0.0.5:8088", "token": "t"}}`, false},
+		{"splunk enabled without token", `{"type": "splunk", "enabled": true, "config": {"endpoint": "https://hec:8088"}}`, false},
+		{"splunk disabled may be incomplete", `{"type": "splunk", "enabled": false, "config": {"endpoint": "https://hec:8088"}}`, true},
+		{"splunk with a sumo field", `{"type": "splunk", "enabled": true, "config": {"endpoint": "https://hec:8088", "token": "t", "url": "https://x"}}`, false},
+		{"sumologic https", `{"type": "sumologic", "enabled": true, "config": {"url": "https://collectors.sumologic.com/receiver/v1/http/abc", "source_category": "sec/bifrost"}}`, true},
+		{"sumologic env reference", `{"type": "sumologic", "enabled": true, "config": {"url": {"env_var": "SUMO_URL", "from_env": true}}}`, true},
+		{"sumologic http string", `{"type": "sumologic", "enabled": true, "config": {"url": "http://collectors.sumologic.com/receiver/v1/http/abc"}}`, false},
+		{"sumologic http object", `{"type": "sumologic", "enabled": true, "config": {"url": {"value": "http://collectors.sumologic.com/receiver/v1/http/abc"}}}`, false},
+		{"securitylake", `{"type": "securitylake", "enabled": true, "config": {` + lake + `, "flush_interval_seconds": 300}}`, true},
+		{"securitylake bad account", `{"type": "securitylake", "enabled": true, "config": {` + strings.Replace(lake, "123456789012\"", "1234\"", 1) + `}}`, false},
+		{"securitylake half a key pair", `{"type": "securitylake", "enabled": true, "config": {` + lake + `, "access_key_id": "AKIA"}}`, false},
+		{"securitylake flush too short", `{"type": "securitylake", "enabled": true, "config": {` + lake + `, "flush_interval_seconds": 10}}`, false},
+		{"unknown type", `{"type": "datadog", "enabled": true, "config": {}}`, false},
+		{"splunk indexer_ack", `{"type": "splunk", "enabled": true, "config": {"endpoint": "https://hec:8088", "token": "t", "indexer_ack": true}}`, true},
+		{"splunk relative endpoint", `{"type": "splunk", "enabled": true, "config": {"endpoint": "hec.example.com:8088", "token": "t"}}`, false},
+		{"splunk endpoint without host", `{"type": "splunk", "enabled": true, "config": {"endpoint": "https:///services/collector", "token": "t"}}`, false},
+		{"splunk token reference object", `{"type": "splunk", "enabled": true, "config": {"endpoint": "https://hec:8088", "token": {"ref": "env.HEC_TOKEN", "type": "env"}}}`, true},
+		{"splunk token without a usable value", `{"type": "splunk", "enabled": true, "config": {"endpoint": "https://hec:8088", "token": {"ref": "hec-token", "type": "plain_text"}}}`, false},
+		{"splunk disabled http without allow_http", `{"type": "splunk", "enabled": false, "config": {"endpoint": "http://10.0.0.5:8088", "token": "t"}}`, true},
+		{"sumologic relative string", `{"type": "sumologic", "enabled": true, "config": {"url": "collectors.sumologic.com/receiver/v1/http/abc"}}`, false},
+		{"sumologic non-https object", `{"type": "sumologic", "enabled": true, "config": {"url": {"value": "ftp://collectors.sumologic.com/receiver/v1/http/abc"}}}`, false},
+		{"sumologic env string", `{"type": "sumologic", "enabled": true, "config": {"url": "env.SUMO_URL"}}`, true},
+		{"sumologic vault object", `{"type": "sumologic", "enabled": true, "config": {"url": {"ref": "vault.audit/sumo", "type": "vault"}}}`, true},
+		{"sumologic disabled http", `{"type": "sumologic", "enabled": false, "config": {"url": "http://collectors.sumologic.com/receiver/v1/http/abc"}}`, true},
+		{"securitylake default flush", `{"type": "securitylake", "enabled": true, "config": {` + lake + `, "flush_interval_seconds": 0}}`, true},
+		{"securitylake disabled with half a key pair", `{"type": "securitylake", "enabled": false, "config": {"account_id": "1234", "access_key_id": "AKIA", "flush_interval_seconds": 10}}`, true},
+		{"securitylake disabled with a wrong field type", `{"type": "securitylake", "enabled": false, "config": {"flush_interval_seconds": "300"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := `{"audit_logs": {"connectors": [` + tc.entry + `]}}`
+			err := ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Fatalf("expected the entry to pass validation: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatal("expected the entry to fail validation")
+			}
+		})
+	}
+}
+
+// TestValidateConfigSchema_MCPClientDescription: the file takes a one-line MCP client description
+// and refuses one longer than 200 characters or spanning several lines, counted after the
+// surrounding whitespace the loader trims, as the API does.
+func TestValidateConfigSchema_MCPClientDescription(t *testing.T) {
+	for _, tc := range []struct {
+		name, description string
+		valid             bool
+	}{
+		{"one line", "Dashboards, alerts, Prometheus and Loki queries", true},
+		{"too long", strings.Repeat("a", 201), false},
+		{"newline", "Dashboards\nalerts", false},
+		{"line separator", "Dashboards alerts", false},
+		{"200 characters between spaces", " " + strings.Repeat("a", 200) + " ", true},
+		{"200 characters between newlines", "\n" + strings.Repeat("a", 200) + "\r\n", true},
+		{"201 characters between spaces", " " + strings.Repeat("a", 201) + " ", false},
+		{"whitespace only", " \n\t ", true},
+		{"next line around text", "\u0085Dashboards and alerts\u0085", true},
+		{"200 characters between no-break spaces", "\u00a0" + strings.Repeat("a", 200) + "\u00a0", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The schema and the loader's normalization must agree on every case.
+			if _, err := NormalizeMCPClientDescription(tc.description); (err == nil) != tc.valid {
+				t.Fatalf("NormalizeMCPClientDescription(%q) error = %v, want valid %v", tc.description, err, tc.valid)
+			}
+			client, err := json.Marshal(map[string]any{"name": "grafana", "connection_type": "http", "connection_string": "https://example.com/mcp", "description": tc.description})
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := `{"mcp": {"client_configs": [` + string(client) + `]}}`
+			err = ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Fatalf("expected description %q to pass validation: %v", tc.description, err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatalf("expected description %q to fail validation", tc.description)
+			}
+		})
 	}
 }

@@ -111,7 +111,7 @@ func TokenExchangeMinter(cfg TokenExchangeConfig, hc *http.Client) Minter[string
 			bErr.AllowFallbacks = schemas.Ptr(false)
 			return nil, bErr
 		}
-		return entryFor(resp.accessToken, resp.expiry, margin), nil
+		return EntryFor(resp.accessToken, resp.expiry, margin), nil
 	}
 }
 

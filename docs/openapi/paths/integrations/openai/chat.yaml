@@ -36,6 +36,8 @@ chat-completions:
         type: integer
         default: 3600
       description: Override the default result TTL in seconds. Results expire after this duration from completion time.
+        The value is capped at 2592000 (30 days), or at the configured default `client.async_job_result_ttl`
+        when that is longer. A larger value is clamped to the cap; the request is not rejected.
     requestBody:
       required: true
       content:
@@ -54,6 +56,8 @@ chat-completions:
               $ref: '../../../schemas/integrations/openai/chat.yaml#/OpenAIChatStreamResponse'
       '400':
         $ref: '../../../openapi.yaml#/components/responses/BadRequest'
+      '401':
+        $ref: '../../../openapi.yaml#/components/responses/Unauthorized'
       '500':
         $ref: '../../../openapi.yaml#/components/responses/InternalError'
 

@@ -114,7 +114,7 @@ Sources:
 - [x] **Prompt caching persistent / 1-hour** (`cache_control: { type: "ephemeral", ttl: "1h" }`) - folder 64.1 asserts `"ttl":"1h"` reaching the Anthropic, Vertex Claude and Bedrock wires (and being dropped where the dialect cannot carry it) for an **injected** breakpoint via `prompt_cache.ttl`. A client-sent `cache_control.ttl` on the request itself is still uncovered. — audited: covered (weak: status/shape assertions only)
 - [x] **Web fetch tool** (`web_fetch_20250910`, `web_fetch_20260209`, `web_fetch_20260309`) — built: folder 145.6 (web_fetch_20260209) / 155.19 (20250910 + beta header) / 155.20 (20260309), all [PREVIEW]
 - [x] **Memory tool** (`memory_20250818`) — audited: covered (weak: status/shape assertions only)
-- [x] **Tool search** (`tool_search_tool_bm25`, `tool_search_tool_regex`) - Anthropic accept-path in folder 12; Bedrock InvokeModel routing (tool_search + defer_loading) pinned in folder 71
+- [x] **Tool search** (`tool_search_tool_bm25`, `tool_search_tool_regex`) - Anthropic accept-path in folder 12; Bedrock InvokeModel routing (tool_search + defer_loading) pinned in folder 71; Gemini Interactions tool retrieval (server and client tool_search, deferred tools, signed replay) in folder 383
 - [x] **MCP toolset** (`mcp_toolset` server reference) — gated: folder 145.7 [PREVIEW]
 - [x] **Code execution v2** (`code_execution_20250825`) — audited: covered
 - [x] **Code execution programmatic** (`code_execution_20260120`) - folder 177 (responses-tool-vocabulary): 177.5 pins that a version-less `code_interpreter` plus a programmatic-restricted tool is RAISED to `code_execution_20260120` on the wire, since 20250825 has no programmatic tool calling; 177.7 pins that a dropped mcp caller does not raise it
@@ -447,6 +447,25 @@ should be re-tested through passthrough since the translation layer is bypassed.
 - [x] **Streaming through any passthrough route** — audited: covered (weak: status/shape assertions only)
 - [x] **Vision through any passthrough route** — audited: covered
 - [x] **All passthrough routes with disallowed auth headers** (verify they're stripped, not forwarded) — built: folder 148.7-148.10 (openai, anthropic, azure, genai)
+
+---
+
+## Stream lifecycle
+
+- [x] **Consumer processing must not trigger provider idle timeout (#10165)** — folder **428 [PREVIEW]** has a loopback fixture that exercises the real OpenAI provider read loop and gateway SSE writer. The test runs these collection assertions using Node and a controlled HTTP upstream.
+
+  - **428.1** pauses the synchronous provider post-hook after reading the first chat chunk. The upstream sends the remaining chunks while the hook is held for three idle windows. The hook records the measured pause and the second write's completion in the first SSE data event. The assertion requires both chunks and a complete `[DONE]` frame.
+  - **428.2** sends an SSE error on a streamed Responses retrieval and keeps the upstream body open. The fixture checks that the upstream stays connected during the error post-hook, that the response ends with the structured error, and that the upstream disconnects after the hook returns.
+
+  Run from the repository root with Go 1.27.4, Node, and a local Go workspace:
+
+  ```sh
+  BIFROST_TEST_STREAM_IDLE_HARNESS=1 go test ./transports/bifrost-http/handlers -run '^TestStreamIdleHarnessFixture$' -count=1 -v
+  ```
+
+  The Go test starts both listeners on ephemeral loopback ports and passes the gateway URL to the Node runner in `BIFROST_STREAM_IDLE_FIXTURE_URL`. The runner sends the requests and evaluates the collection assertions directly.
+
+  The general provider harness skips these preview cases by default. For a Newman run against a separately started equivalent fixture, point `baseUrl` at its gateway. Once both listeners are ready, the fixture launcher passes `--env-var include_preview=1 --env-var streamIdlePauseFixtureReady=v1` to Newman.
 
 ---
 
