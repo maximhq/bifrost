@@ -110,10 +110,10 @@ A role attribute below is one your attribute mappings for roles read. Without at
 
 Things to know:
 
-- **A failed lookup doesn't remove access, except on a refused sign-in.** When Bifrost can't read an attribute because a call to your IdP's directory API failed, it keeps the last value either way.
+- **A failed lookup doesn't remove access, except on a refused sign-in.** When Bifrost can't read an attribute because a call to your IdP failed, it keeps the last value either way. When the whole lookup fails, every attribute it supplies keeps its last value, and the claims in the token itself still apply. A userinfo request your IdP refuses (for example with a 401 or 403) is not a failed lookup: Bifrost uses the token alone, so with claim merge off a claim your IdP sends only through userinfo counts as empty and can remove access. Bifrost logs this at debug level, since it repeats on every refresh.
 - **A refused sign-in during a lookup failure.** When a returning user's sign-in is refused because their role attribute maps to no role, and a call to your IdP's userinfo or directory API fails during that sign-in, the token is applied as complete. Teams, business units and access profiles from attributes only that call supplies are removed along with the role. They come back at the user's next successful sign-in.
 - **SCIM memberships can be removed at sign-in.** In **both** mode, a membership SCIM created is removed at the next sign-in or refresh if the token doesn't carry the attribute or group that grants it. Send the same data in the token as over SCIM.
-- **Roles from token-only claims.** Directory sync reads your IdP's directory API. If your role mappings read a claim that API can't return, such as a custom claim a token mapper adds, each directory sync removes the role, and the user gets it back at their next sign-in. Map roles from attributes the directory also returns, or keep claim merge on. Entra app roles and Keycloak realm and client roles are read from the directory, and Okta keeps claims it only sends at sign-in, so those roles are not removed.
+- **Roles from attributes the directory doesn't return.** Directory sync reads your IdP's directory API. If a role mapping reads an attribute that only appears in tokens and that the directory API doesn't return, each directory sync removes the role, and the user gets it back at their next sign-in. Map roles from attributes the directory also returns, or keep claim merge on. Entra app roles and Keycloak realm and client roles are read from the directory, and Okta keeps claims it only sends at sign-in, so those roles are not removed.
 - **Identity-aware proxy in full mode.** The proxy's token must pass through every claim your mapping rules read.
 - **SCIM only mode.** The setting has no effect, because sign-in claims are ignored.
 
@@ -219,7 +219,7 @@ Service accounts are never removed this way.
 | **Sign-in** | Every sign-in | Full update. |
 | **Session refresh** | When a session expires | Bifrost silently refreshes the session with your IdP and re-applies the token. |
 | **Session sweep** | Every 24 hours | Refreshes sessions about to expire and removes users your IdP reports as gone. **Skipped when SCIM Provisioning is on.** |
-| **Directory sync** | Every **Directory sync interval** (default 24 hours, from 1 hour to 30 days) | Re-reads users from your IdP's directory: creates, updates, and removes users. Needs directory API credentials. **Skipped when SCIM Provisioning is on.** |
+| **Directory sync** | Every **Directory sync interval** (default 24 hours, from 1 hour to 30 days) | Re-reads users from your IdP's directory: creates, restores, updates, and removes users. A user deleted in Bifrost whom your IdP still lists as active is restored, so remove users in your IdP. With **Only create users with a role** on, a user no attribute mapping gives a role is neither created nor restored. Needs directory API credentials. **Skipped when SCIM Provisioning is on.** |
 | **SCIM push** | Real time | Whenever your IdP sends a change. |
 
 <Warning>
@@ -227,7 +227,7 @@ Service accounts are never removed this way.
 	change, including removals. Check that your IdP's SCIM connector has deprovisioning turned on.
 </Warning>
 
-A refresh token can carry fewer claims than the original sign-in token. Because Bifrost remembers each attribute and only treats an attribute as changed when it is actually present, a slim refresh token never strips anyone's access. With [claim merge turned off](#turning-off-claim-merge), a refreshed token is treated as complete, so make sure your IdP sends the same claims on refresh as at sign-in.
+A refresh token can carry fewer claims than the original sign-in token. Because Bifrost remembers each attribute and only treats an attribute as changed when it is actually present, a slim refresh token never strips anyone's access. With [claim merge turned off](#turning-off-claim-merge), a refreshed token is treated as complete, so make sure your IdP sends the same claims on refresh as at sign-in. Each refresh also reads your IdP's userinfo endpoint, as sign-in does, so a claim your IdP sends only through userinfo is kept on refresh too. If that endpoint is temporarily unavailable, the claims it supplies keep their last values; if it refuses the request, Bifrost uses the token alone (see [Turning off claim merge](#turning-off-claim-merge) for what that means with claim merge off).
 
 ### Which token Bifrost reads
 
