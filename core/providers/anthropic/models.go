@@ -71,7 +71,7 @@ func (response *AnthropicListModelsResponse) ToBifrostListModelsResponse(provide
 }
 
 // ToAnthropicListModelsResponse converts a Bifrost list-models response to the Anthropic Models API shape.
-// max_input_tokens falls back to context_length for providers that only report the latter.
+// A positive context_length fills an unset max_input_tokens limit.
 func ToAnthropicListModelsResponse(response *schemas.BifrostListModelsResponse) *AnthropicListModelsResponse {
 	if response == nil {
 		return nil
@@ -119,10 +119,7 @@ func ToAnthropicListModelsResponse(response *schemas.BifrostListModelsResponse) 
 			MaxTokens:      model.MaxOutputTokens,
 			Capabilities:   model.ProviderExtra,
 		}
-		// Many providers only report ContextLength; clients such as Claude Code read
-		// max_input_tokens to size the context window, so fall back to it (the OpenAI
-		// converter does the same in the other direction).
-		if anthropicModel.MaxInputTokens == nil && model.ContextLength != nil {
+		if anthropicModel.MaxInputTokens == nil && model.ContextLength != nil && *model.ContextLength > 0 {
 			anthropicModel.MaxInputTokens = model.ContextLength
 		}
 		if model.Created != nil {

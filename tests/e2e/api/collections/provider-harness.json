@@ -756,6 +756,207 @@
               ]
             }
           }
+        },
+        {
+          "name": "anthropic/claude-haiku-4-5 POST /v1/messages returns an Anthropic message (Anthropic root aliases) - PR #9717",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Root Messages returns an Anthropic Message', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.id).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(body.type).to.equal('message');",
+                  "  pm.expect(body.role).to.equal('assistant');",
+                  "  pm.expect(body.content).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(body.content[0].type).to.equal('text');",
+                  "  pm.expect(body.content[0].text).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(body.usage.input_tokens).to.be.a('number').above(0);",
+                  "  pm.expect(body.usage.output_tokens).to.be.a('number').above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with OK.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-haiku-4-5 POST /v1/messages/count_tokens returns an Anthropic token count (Anthropic root aliases) - PR #9717",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Root token counting returns an Anthropic token count', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('input_tokens');",
+                  "  pm.expect(body.input_tokens).to.be.a('number').above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with OK.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/messages/count_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "messages",
+                "count_tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-4XX] anthropic/claude-haiku-4-5 POST /v1/messages/batches has no root alias (Anthropic root aliases) - PR #9717",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Root batch path is rejected by the router', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.be.oneOf([404, 405]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"requests\": [\n    {\n      \"custom_id\": \"example\",\n      \"params\": {\n        \"model\": \"anthropic/claude-haiku-4-5\",\n        \"max_tokens\": 16,\n        \"messages\": [\n          {\n            \"role\": \"user\",\n            \"content\": \"Reply with OK.\"\n          }\n        ]\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/messages/batches",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "messages",
+                "batches"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openrouter/auto GET /anthropic/v1/models reports the context length as max_input_tokens (Anthropic root aliases) - PR #9717",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Anthropic model listing reports the OpenRouter Auto context limit', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.data).to.be.an('array');",
+                  "  var model = body.data.filter(function (entry) { return entry.id === 'openrouter/auto'; })[0];",
+                  "  pm.expect(model, 'openrouter/auto missing from model list').to.be.an('object');",
+                  "  pm.expect(model.type).to.equal('model');",
+                  "  pm.expect(model.max_input_tokens).to.be.a('number').above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-model-provider",
+                "value": "openrouter"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "models"
+              ]
+            }
+          }
         }
       ]
     },

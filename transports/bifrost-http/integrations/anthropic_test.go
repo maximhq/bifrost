@@ -1237,9 +1237,8 @@ func (anthropicRootAliasAccount) GetConfigForMCPClientByName(string) (*schemas.M
 }
 
 // TestAnthropicRouterServesMessagesAtRootAndPrefix dispatches real requests through the registered
-// routes: a client whose base URL is the bare gateway (ANTHROPIC_BASE_URL=https://host) reaches
-// /v1/messages and /v1/messages/count_tokens exactly as it does under /anthropic, and the root
-// /v1/models is not claimed by the Anthropic router.
+// routes to check the root aliases for /v1/messages and /v1/messages/count_tokens.
+// The Anthropic router leaves the root batch and model-list paths unclaimed.
 func TestAnthropicRouterServesMessagesAtRootAndPrefix(t *testing.T) {
 	var mu sync.Mutex
 	var upstreamPaths []string
@@ -1266,28 +1265,34 @@ func TestAnthropicRouterServesMessagesAtRootAndPrefix(t *testing.T) {
 	identity := func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next }
 	NewAnthropicRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, identity)
 
-	post := func(uri string) (int, string) {
+	post := func(uri, body string) (int, string) {
 		var ctx fasthttp.RequestCtx
 		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
 		ctx.Request.SetRequestURI(uri)
 		ctx.Request.Header.SetContentType("application/json")
 		ctx.Request.Header.Set("x-api-key", "sk-ant-test")
 		ctx.Request.Header.Set("anthropic-version", "2023-06-01")
-		ctx.Request.SetBodyString(`{"model":"anthropic/claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+		ctx.Request.SetBodyString(body)
 		r.Handler(&ctx)
 		return ctx.Response.StatusCode(), string(ctx.Response.Body())
 	}
 
+	message := `{"model":"anthropic/claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`
 	for _, endpoint := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
 		t.Run(endpoint, func(t *testing.T) {
-			rootStatus, rootBody := post(endpoint)
-			prefixedStatus, prefixedBody := post("/anthropic" + endpoint)
+			rootStatus, rootBody := post(endpoint, message)
+			prefixedStatus, prefixedBody := post("/anthropic"+endpoint, message)
 			require.Equal(t, fasthttp.StatusOK, rootStatus, "body: %s", rootBody)
 			require.Equal(t, fasthttp.StatusOK, prefixedStatus, "body: %s", prefixedBody)
 			require.Equal(t, gjson.Get(prefixedBody, "type").String(), gjson.Get(rootBody, "type").String())
 			require.Equal(t, gjson.Get(prefixedBody, "input_tokens").Int(), gjson.Get(rootBody, "input_tokens").Int())
 		})
 	}
+	t.Run("/v1/messages/batches", func(t *testing.T) {
+		batch := `{"requests":[{"custom_id":"example","params":` + message + `}]}`
+		status, body := post("/v1/messages/batches", batch)
+		require.Equal(t, fasthttp.StatusNotFound, status, "body: %s", body)
+	})
 	mu.Lock()
 	require.Equal(t, []string{"/v1/messages", "/v1/messages", "/v1/messages/count_tokens", "/v1/messages/count_tokens"}, upstreamPaths)
 	mu.Unlock()

@@ -118,13 +118,14 @@ func anthropicRefuseThreadContinue(ctx *fasthttp.RequestCtx, bifrostCtx *schemas
 	return true, nil
 }
 
-// createAnthropicMessagesRouteConfig creates a route configuration for the `/v1/messages` endpoint.
+// createAnthropicMessagesRouteConfig creates the Messages route and adds a wildcard under integration prefixes.
 func createAnthropicMessagesRouteConfig(pathPrefix string, logger schemas.Logger) []RouteConfig {
+	paths := []string{"/v1/messages", "/v1/messages/{path:*}"}
+	if pathPrefix == "" {
+		paths = paths[:1]
+	}
 	var routes []RouteConfig
-	for _, path := range []string{
-		"/v1/messages",
-		"/v1/messages/{path:*}",
-	} {
+	for _, path := range paths {
 		routes = append(routes, RouteConfig{
 			Type:   RouteConfigTypeAnthropic,
 			Path:   pathPrefix + path,
@@ -1436,10 +1437,8 @@ func NewAnthropicRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, 
 	routes = append(routes, CreateAnthropicCountTokensRouteConfigs("/anthropic", handlerStore)...)
 	routes = append(routes, CreateAnthropicBatchRouteConfigs("/anthropic", handlerStore)...)
 	routes = append(routes, CreateAnthropicFilesRouteConfigs("/anthropic", handlerStore)...)
-	// Root aliases: Anthropic clients (Claude Code, the Anthropic SDKs) append /v1/messages to
-	// their base URL, and most gateways serve it there. Without these a client pointed at the
-	// bare gateway URL gets 405 and must be told to add /anthropic. Only the Messages API is
-	// aliased: /v1/models at the root is Bifrost's own listing and must stay as it is.
+	// Alias Messages and token counting so Anthropic clients can use the gateway root.
+	// Keep these paths exact so the Messages handler leaves batch requests unclaimed.
 	routes = append(routes, createAnthropicMessagesRouteConfig("", logger)...)
 	routes = append(routes, CreateAnthropicCountTokensRouteConfigs("", handlerStore)...)
 
