@@ -1,6 +1,7 @@
 package logstore
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -71,4 +72,69 @@ func TestSanitizeHiddenErrorCapsAtRuneBoundary(t *testing.T) {
 func TestSanitizeHiddenErrorDetailsRejectsMalformed(t *testing.T) {
 	assert.Empty(t, sanitizeHiddenErrorDetails(""))
 	assert.Empty(t, sanitizeHiddenErrorDetails("{not json"))
+}
+
+// A hidden row whose content is retained keeps a cut-down error in the DB row,
+// which reads serve, and the full error in the object.
+func TestHybrid_ContentHiddenRetainedKeepsSanitizedError(t *testing.T) {
+	hybrid, inner, objStore := newTestHybrid(t)
+	defer hybrid.Close(context.Background())
+	ctx := context.Background()
+
+	entry := newContentHiddenTestEntry("hidden-err")
+	entry.ContentHidden = true
+	entry.Status = "error"
+	entry.ErrorDetailsParsed = hiddenTestError("prompt too long")
+	entry.GuardrailDebug = `{"matched":"GUARDRAIL_MARKER"}`
+	entry.PluginLogs = `{"p":"PLUGIN_MARKER"}`
+	entry.RoutingEngineLogs = "ROUTING_MARKER"
+	require.NoError(t, entry.SerializeFields())
+
+	require.NoError(t, hybrid.CreateIfNotExists(ctx, entry))
+	waitForOffload(t, inner, "hidden-err")
+	require.Equal(t, 1, objStore.Len())
+
+	dbRow, err := inner.FindByID(ctx, "hidden-err")
+	require.NoError(t, err)
+	assert.Contains(t, dbRow.ErrorDetails, "prompt too long")
+	assert.NotContains(t, dbRow.ErrorDetails, "RAW_REQUEST_MARKER")
+	assert.NotContains(t, dbRow.ErrorDetails, "PARAM_MARKER")
+	assert.Empty(t, dbRow.GuardrailDebug)
+	assert.Empty(t, dbRow.PluginLogs)
+	assert.Empty(t, dbRow.RoutingEngineLogs)
+
+	found, err := hybrid.FindByID(ctx, "hidden-err")
+	require.NoError(t, err)
+	require.NotNil(t, found.ErrorDetailsParsed)
+	require.NotNil(t, found.ErrorDetailsParsed.Error)
+	assert.Equal(t, "prompt too long", found.ErrorDetailsParsed.Error.Message)
+	assert.Equal(t, 400, *found.ErrorDetailsParsed.StatusCode)
+
+	data, err := objStore.Get(ctx, ObjectKey("test", entry.Timestamp, "hidden-err"))
+	require.NoError(t, err)
+	var payload map[string]string
+	require.NoError(t, sonic.Unmarshal(data, &payload))
+	assert.Contains(t, payload["error_details"], "PARAM_MARKER", "the object keeps the full error")
+	assert.Contains(t, payload["plugin_logs"], "PLUGIN_MARKER")
+}
+
+// A hidden relay row keeps the cut-down error in the DB; with retention, the
+// full error goes to the object.
+func TestRelayHiddenErrorStaysInRow(t *testing.T) {
+	full := hiddenTestError("bad gateway")
+	sanitized := SanitizeHiddenError(full)
+
+	retained := &RelayLog{ID: "relay-retained", ContentHidden: true, ErrorDetailsParsed: sanitized, RetainedErrorDetails: full}
+	require.True(t, RelayLogHasPayload(retained))
+	data, err := MarshalRelayLogPayload(retained)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "PARAM_MARKER", "the object keeps the full error")
+
+	// A full error reaching the DB form is cut down there too.
+	row := &RelayLog{ID: "relay-row", ContentHidden: true, ErrorDetailsParsed: full}
+	PrepareRelayLogDBEntry(row, "key")
+	require.NotNil(t, row.ErrorDetailsParsed)
+	assert.Equal(t, "bad gateway", row.ErrorDetailsParsed.Error.Message)
+	assert.Nil(t, row.ErrorDetailsParsed.ExtraFields.RawRequest)
+	assert.Nil(t, row.ErrorDetailsParsed.Error.Param)
 }

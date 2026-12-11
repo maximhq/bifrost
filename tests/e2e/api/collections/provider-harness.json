@@ -379744,6 +379744,119 @@
           ]
         }
       ]
+    },
+    {
+      "name": "452. Content-hidden failed request keeps a trimmed error (PR #11071) (hidden-error)",
+      "description": "With content logging off, a failed request's log row keeps a trimmed error: error_details.error.message (capped at 2048 bytes), error.type, error.code, status_code and the provider, model and routing info. It drops error.param, the wrapped Go error (error.error) and extra_fields.raw_request / raw_response, which can quote the caller's input. Before PR #11071 a hidden row kept the param (and, with object storage, no error at all).\n\nProduction path: plugins/logging sanitizeErrorForLogging -> logstore.SanitizeHiddenError (framework/logstore/hiddenerror.go) -> error_details on the log row -> GET /api/logs/{id}.\n\nThe virtual key sk-bf-test-key-nocontent in tests/integrations/python/config.json turns content logging off for its requests. The request sets temperature 9, which OpenAI rejects with a 400 naming param 'temperature', and asks to store raw request/response (allow_per_request_raw_override is on), so the dropped fields exist on the full error.\n\n  452.1 the log row is content-hidden, has error_details with the message and status 400, no param, no wrapped error, no raw bodies, and the prompt marker appears nowhere in the log.\n\nRelay failures with hidden retention are covered by the hybrid suite of tests/e2e/api/runners/run-relay-matrix.mjs, not here.",
+      "item": [
+        {
+          "name": "openai gpt-4o-mini chat completions: content logging off keeps a trimmed error on the failed request's log [EXPECT-400] (hidden-error)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A fresh log id and prompt marker per run, so the log read back is this request's and the",
+                  "// marker check cannot match an older row.",
+                  "var suffix = Date.now() + '-' + Math.floor(Math.random() * 1e9);",
+                  "pm.variables.set('hiddenErrorRequestId', 'hidden-error-' + suffix);",
+                  "pm.variables.set('hiddenErrorMarker', 'hiddenerrmarker' + suffix);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('452.1: 400', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.equal(400);",
+                  "});",
+                  "if (pm.response.code !== 400) { return; }",
+                  "var reqId = pm.variables.get('hiddenErrorRequestId');",
+                  "var marker = pm.variables.get('hiddenErrorMarker');",
+                  "// The log row is written by the batching writer (logs_store.writer.batch_interval), so poll the",
+                  "// logs API for it, and for its error, instead of asserting on the first read. Bounded: thirty reads a second apart.",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + encodeURIComponent(reqId), method: 'GET' }, function (err, res) {",
+                  "    // Only a row that is not written yet (404) or not yet updated with its error is retried. A request",
+                  "    // error or any other status (auth, rate limit, 5xx) fails the case at once instead of being retried away.",
+                  "    if (err || (res.code !== 200 && res.code !== 404)) {",
+                  "      pm.test('452.1 the log read succeeds', function () { pm.expect.fail('GET /api/logs/' + reqId + ' failed: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 800)))); });",
+                  "      return;",
+                  "    }",
+                  "    var j = res.code === 200 ? res.json() : null;",
+                  "    if (j && j.error_details) {",
+                  "      var ed = j.error_details;",
+                  "      var ef = ed.error || {};",
+                  "      var x = ed.extra_fields || {};",
+                  "      pm.test('452.1 the log row is content-hidden', function () { pm.expect(j.content_hidden, JSON.stringify(j).slice(0, 800)).to.eql(true); });",
+                  "      pm.test('452.1 the log row is an error', function () { pm.expect(j.status, JSON.stringify(j).slice(0, 800)).to.eql('error'); });",
+                  "      pm.test('452.1 error_details keeps the provider message', function () {",
+                  "        pm.expect(ef.message, JSON.stringify(ed)).to.be.a('string').that.is.not.empty;",
+                  "        pm.expect(ef.message, JSON.stringify(ed)).to.include('temperature');",
+                  "      });",
+                  "      pm.test('452.1 error_details keeps the status code', function () { pm.expect(ed.status_code, JSON.stringify(ed)).to.eql(400); });",
+                  "      pm.test('452.1 error_details drops the param', function () { pm.expect(ef, JSON.stringify(ed)).to.not.have.property('param'); });",
+                  "      pm.test('452.1 error_details drops the wrapped error', function () { pm.expect(ef, JSON.stringify(ed)).to.not.have.property('error'); });",
+                  "      pm.test('452.1 error_details drops the raw request and response', function () {",
+                  "        pm.expect(x, JSON.stringify(ed)).to.not.have.property('raw_request');",
+                  "        pm.expect(x, JSON.stringify(ed)).to.not.have.property('raw_response');",
+                  "      });",
+                  "      pm.test('452.1 the log keeps no prompt content', function () {",
+                  "        pm.expect(j.input_history || [], JSON.stringify(j.input_history)).to.have.lengthOf(0);",
+                  "        pm.expect(JSON.stringify(j), 'log: ' + JSON.stringify(j).slice(0, 800)).to.not.include(marker);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('452.1 the log row appeared with its error', function () { pm.expect.fail('log ' + reqId + ' has no error_details after 30s: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 800)))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-test-key-nocontent"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{hiddenErrorRequestId}}"
+              },
+              {
+                "key": "x-bf-store-raw-request-response",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"max_tokens\": 16,\n  \"temperature\": 9,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word ok. {{hiddenErrorMarker}}\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
