@@ -106,6 +106,31 @@ func TestGenerateKeyHash_ServiceTier(t *testing.T) {
 	assert.NotEqual(t, baseHash, aliasTierHash, "an alias service_tier must change the hash")
 }
 
+// TestGenerateKeyHash_ForceFixedBudgetThinking pins that an alias
+// force_fixed_budget_thinking changes the key hash, true and false hash apart,
+// and an alias without it keeps its existing hash.
+func TestGenerateKeyHash_ForceFixedBudgetThinking(t *testing.T) {
+	keyWith := func(force *bool) schemas.Key {
+		return schemas.Key{Name: "k", Value: *schemas.NewSecretVar("sk"), Weight: 1.0, Aliases: schemas.KeyAliases{"x": {ModelID: "y", ForceFixedBudgetThinking: force}}}
+	}
+	legacy := schemas.Key{Name: "k", Value: *schemas.NewSecretVar("sk"), Weight: 1.0, Aliases: schemas.KeyAliases{"x": {ModelID: "y"}}}
+
+	legacyHash, err := GenerateKeyHash(legacy)
+	require.NoError(t, err)
+	unsetHash, err := GenerateKeyHash(keyWith(nil))
+	require.NoError(t, err)
+	assert.Equal(t, legacyHash, unsetHash, "an unset force_fixed_budget_thinking must keep the existing hash")
+
+	trueHash, err := GenerateKeyHash(keyWith(schemas.Ptr(true)))
+	require.NoError(t, err)
+	assert.NotEqual(t, unsetHash, trueHash, "force_fixed_budget_thinking true must change the hash")
+
+	falseHash, err := GenerateKeyHash(keyWith(schemas.Ptr(false)))
+	require.NoError(t, err)
+	assert.NotEqual(t, unsetHash, falseHash, "force_fixed_budget_thinking false must change the hash")
+	assert.NotEqual(t, trueHash, falseHash, "true and false must hash apart")
+}
+
 // TestGenerateKeyHash_VertexBatchGCSConfig pins that a Vertex key's bucket list changes the key
 // hash, so a config.json edit to the list is detected, while a key without one keeps its hash.
 func TestGenerateKeyHash_VertexBatchGCSConfig(t *testing.T) {
