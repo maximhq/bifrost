@@ -29930,6 +29930,23 @@ func TestNadirSupportsDecisionsNatively(t *testing.T) {
 	require.False(t, cfg.UsesDecisionClassifier(schemas.Nadir, "auto"))
 }
 
+// TestNadirNeverScoresSafeguardsFromDatasheet: a datasheet row marking a Nadir model
+// as a Decisions model must not make Nadir the safeguards score classifier, since
+// Nadir answers only the complexity-tier question.
+func TestNadirNeverScoresSafeguardsFromDatasheet(t *testing.T) {
+	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, _ string) *schemas.ModelCapabilities {
+		if provider == schemas.Nadir {
+			return &schemas.ModelCapabilities{SupportsDecisions: schemas.Ptr(true)}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+	cfg := safeguardLiveConfig(t, configstore.ClientConfig{}, nil)
+	require.False(t, cfg.UsesDecisionClassifier(schemas.Nadir, "auto"))
+	require.False(t, cfg.UsesDecisionClassifier(schemas.Nadir, "nadir-complexity"))
+	require.True(t, cfg.SupportsDecisions(schemas.Nadir, "auto"))
+}
+
 func TestSafeguardReviewerNeedsChat(t *testing.T) {
 	const custom = "embeddings-only"
 	cfg := safeguardLiveConfig(t, configstore.ClientConfig{}, map[schemas.ModelProvider]configstore.ProviderConfig{

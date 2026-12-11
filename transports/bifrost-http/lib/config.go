@@ -11759,6 +11759,12 @@ func (c *Config) UsesDecisionClassifier(provider schemas.ModelProvider, listed s
 			return false
 		}
 	}
+	// Nadir's Decision answers only the complexity-tier choice question, so a
+	// safeguards score question would come back as a 400 whatever a datasheet
+	// row says about the model.
+	if base == schemas.Nadir {
+		return false
+	}
 	if row := schemas.ResolveModelCaps(provider, model).Record(); row != nil && row.SupportsDecisions != nil {
 		return *row.SupportsDecisions
 	}
