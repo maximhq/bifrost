@@ -1568,6 +1568,62 @@ func TestListModels_ReturnsExactAccessibleByKeysAndSkipsDisabledKeys(t *testing.
 	}
 }
 
+func TestManagementModelListsRespectVLLMServedName(t *testing.T) {
+	SetLogger(&mockLogger{})
+	keys := []schemas.Key{
+		{ID: "key-a", Models: schemas.WhiteList{"*"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "served-a"},
+			Aliases: schemas.KeyAliases{"only-a": {ModelID: "served-a"}, "shared": {ModelID: "served-a"}}},
+		{ID: "key-b", Models: schemas.WhiteList{"*"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{ModelName: "served-b"},
+			Aliases: schemas.KeyAliases{"only-b": {ModelID: "served-b"}, "shared": {ModelID: "served-b"}}},
+		{ID: "key-unpinned", Models: schemas.WhiteList{"only-b"}, VLLMKeyConfig: &schemas.VLLMKeyConfig{}},
+	}
+	models := []string{"only-a", "only-b", "shared"}
+	h := providerHandlerForTest(t, schemas.VLLM, keys, models, models)
+	h.config.ModelCatalog = catalogForTest(t, nil)
+
+	for path, handler := range map[string]func(*fasthttp.RequestCtx){
+		"/api/models":         h.listModels,
+		"/api/models/details": h.listModelDetails,
+	} {
+		for _, tc := range []struct {
+			name string
+			keys string
+			want map[string][]string
+		}{
+			{"one key", "key-a", map[string][]string{"only-a": {"key-a"}, "shared": {"key-a"}}},
+			{"both keys", "key-a,key-b", map[string][]string{"only-a": {"key-a"}, "only-b": {"key-b"}, "shared": {"key-a", "key-b"}}},
+			{"unpinned key", "key-unpinned", map[string][]string{"only-b": {"key-unpinned"}}},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				ctx := newBareRequestCtx()
+				ctx.Request.Header.SetMethod("GET")
+				ctx.Request.SetRequestURI(path + "?provider=vllm&keys=" + tc.keys)
+				handler(ctx)
+				if ctx.Response.StatusCode() != fasthttp.StatusOK {
+					t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+				}
+
+				var response ListModelsResponse
+				if err := json.Unmarshal(ctx.Response.Body(), &response); err != nil {
+					t.Fatal(err)
+				}
+				got := make(map[string][]string, len(response.Models))
+				for _, model := range response.Models {
+					got[model.Name] = model.AccessibleByKeys
+				}
+				if response.Total != len(tc.want) || len(got) != len(tc.want) {
+					t.Errorf("got total %d and models %v, want %v", response.Total, got, tc.want)
+				}
+				for model, want := range tc.want {
+					if !slices.Equal(got[model], want) {
+						t.Errorf("%s accessible_by_keys = %v, want %v", model, got[model], want)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestListModels_AppliesQueryAndLimitAfterFiltering(t *testing.T) {
 	SetLogger(&mockLogger{})
 
