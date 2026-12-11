@@ -6719,3 +6719,56 @@ func assertNestedSchemasSurviveTheHooks(t *testing.T, store logstore.LogStore) {
 func TestNestedToolSchemasSurviveTheHooksIntoTheStore(t *testing.T) {
 	assertNestedSchemasSurviveTheHooks(t, newTestStore(t))
 }
+
+// TestReportedHighWaterIsNeverBelowTheReportedCharge: a reservation that
+// raised the charge but has not yet raised the high-water mark (the two are
+// separate atomics) still shows a high-water mark at least the charge one
+// response reports.
+func TestReportedHighWaterIsNeverBelowTheReportedCharge(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), 256<<20, 4)
+	p.chargedBytes.Store(5000) // the charge moved; noteHighWater has not run yet
+	p.admissionStats.chargedHighWater.Store(3000)
+	manager := &PluginLogManager{plugin: p}
+	got := manager.GetWriterCounters(context.Background())
+	if got["charged_bytes_high_water"] < got["charged_bytes"] {
+		t.Fatalf("high water %d below the charge %d in one response", got["charged_bytes_high_water"], got["charged_bytes"])
+	}
+	// The peak one report showed is never lower in a later one, after the
+	// charge it saw was released.
+	p.chargedBytes.Store(1000)
+	if later := manager.GetWriterCounters(context.Background()); later["charged_bytes_high_water"] < got["charged_bytes_high_water"] {
+		t.Fatalf("high water fell from %d to %d between two reports", got["charged_bytes_high_water"], later["charged_bytes_high_water"])
+	}
+}
+
+// TestWriterCountersReportedThroughLogManager: the log manager hands the
+// handler every counter under its response field name.
+func TestWriterCountersReportedThroughLogManager(t *testing.T) {
+	p := limitedPlugin(t, newTestStore(t), minWriterQueueMaxBytes, 16)
+	// A relay row whose plugin log lines alone, which no strip clears, pass the limit is refused.
+	relay := &logstore.RelayLog{ID: "counted-oversize", PluginLogs: bigText(int(minWriterQueueMaxBytes))}
+	oversize := int64(chargeOf(&writeQueueEntry{endpointLog: relay}))
+	p.enqueueEndpointLogEntry(relay)
+	manager := &PluginLogManager{plugin: p}
+	if got := manager.GetWriterCounters(context.Background()); got["charged_bytes"] != 0 || got["charged_bytes_high_water"] != 0 {
+		t.Fatalf("charged bytes %d, high water %d after a refused row, want 0", got["charged_bytes"], got["charged_bytes_high_water"])
+	}
+	admitted, charge := rowCharging(t, "counted-admitted", 4<<10)
+	p.enqueueLogEntry(admitted, nil)
+	if got := manager.GetWriterCounters(context.Background()); got["charged_bytes"] != charge || got["charged_bytes_high_water"] != charge {
+		t.Fatalf("charged bytes %d, high water %d with one row queued, want its charge %d", got["charged_bytes"], got["charged_bytes_high_water"], charge)
+	}
+	drainAndWrite(p)
+	got := manager.GetWriterCounters(context.Background())
+	if got["charged_bytes"] != 0 || got["charged_bytes_high_water"] != charge {
+		t.Fatalf("charged bytes %d, high water %d once the row was written, want 0 and %d", got["charged_bytes"], got["charged_bytes_high_water"], charge)
+	}
+	for _, field := range []string{"refused_capacity", "refused_capacity_bytes", "refused_oversize", "refused_oversize_bytes", "refused_unsizable", "refused_unsizable_bytes", "dropped_by_age", "shed_callbacks", "stripped_for_capacity", "charged_bytes", "charged_bytes_high_water"} {
+		if _, ok := got[field]; !ok {
+			t.Errorf("GetWriterCounters lacks %s", field)
+		}
+	}
+	if got["refused_oversize"] != 1 || got["refused_oversize_bytes"] != oversize {
+		t.Fatalf("refused_oversize = %d (%d bytes), want 1 (%d bytes)", got["refused_oversize"], got["refused_oversize_bytes"], oversize)
+	}
+}

@@ -2586,3 +2586,90 @@ func TestFilterDataCacheSingleFlightKeepsNothingIdle(t *testing.T) {
 	defer cache.mu.Unlock()
 	require.Len(t, cache.builds, 1, "only the key still held keeps a lock")
 }
+
+// TestGetDroppedRequestsIncludesWriterCounters pins the fields GET
+// /api/logs/dropped adds for a log manager that reports writer counters: each
+// refusal class with its bytes, rows dropped by age, shed callbacks and the
+// charged bytes now and at their high water, next to the existing fields,
+// which keep their values.
+func TestGetDroppedRequestsIncludesWriterCounters(t *testing.T) {
+	counters := map[string]int64{
+		"refused_capacity":         3,
+		"refused_capacity_bytes":   3 << 20,
+		"refused_oversize":         1,
+		"refused_oversize_bytes":   512 << 20,
+		"refused_unsizable":        1,
+		"refused_unsizable_bytes":  0,
+		"dropped_by_age":           2,
+		"shed_callbacks":           4,
+		"stripped_for_capacity":    5,
+		"charged_bytes":            64 << 20,
+		"charged_bytes_high_water": 256 << 20,
+	}
+	h := &LoggingHandler{logManager: &writerCountingManager{counters: counters}, config: loggingTestConfig(t)}
+	var req fasthttp.Request
+	req.Header.SetMethod(fasthttp.MethodGet)
+	req.SetRequestURI("/api/logs/dropped")
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init(&req, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, nil)
+	h.getDroppedRequests(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+	var body map[string]int64
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &body))
+	require.Equal(t, int64(7), body["dropped_requests"])
+	require.Equal(t, int64(2), body["dropped_during_maintenance"])
+	for field, want := range counters {
+		got, ok := body[field]
+		require.True(t, ok, "response lacks %s: %s", field, ctx.Response.Body())
+		require.Equal(t, want, got, field)
+	}
+}
+
+// plainDropManager reports the dropped totals and no writer counters.
+type plainDropManager struct {
+	dashboardLogManager
+}
+
+// GetDroppedRequests returns the total of lost rows.
+func (m *plainDropManager) GetDroppedRequests(context.Context) int64 { return 7 }
+
+// GetDroppedDuringMaintenance returns the maintenance subset of the total.
+func (m *plainDropManager) GetDroppedDuringMaintenance(context.Context) int64 { return 2 }
+
+// collidingCounterManager reports writer counters under the names of the two
+// dropped totals, with values the totals do not have.
+type collidingCounterManager struct {
+	plainDropManager
+}
+
+// GetWriterCounters returns counters keyed by the dropped totals' field names.
+func (m *collidingCounterManager) GetWriterCounters(context.Context) map[string]int64 {
+	return map[string]int64{"dropped_requests": 999, "dropped_during_maintenance": 999}
+}
+
+// TestGetDroppedRequestsKeepsItsFields guards the dropped totals of
+// GET /api/logs/dropped: a log manager without writer counters answers exactly
+// dropped_requests and dropped_during_maintenance, and writer counters never
+// replace either total.
+func TestGetDroppedRequestsKeepsItsFields(t *testing.T) {
+	for name, manager := range map[string]loggingplugin.LogManager{
+		"without writer counters":           &plainDropManager{},
+		"writer counters reusing the names": &collidingCounterManager{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := &LoggingHandler{logManager: manager, config: loggingTestConfig(t)}
+			var req fasthttp.Request
+			req.Header.SetMethod(fasthttp.MethodGet)
+			req.SetRequestURI("/api/logs/dropped")
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Init(&req, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, nil)
+			h.getDroppedRequests(ctx)
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+			var body map[string]int64
+			require.NoError(t, json.Unmarshal(ctx.Response.Body(), &body))
+			require.Equal(t, map[string]int64{"dropped_requests": 7, "dropped_during_maintenance": 2}, body)
+		})
+	}
+}

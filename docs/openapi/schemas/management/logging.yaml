@@ -864,11 +864,66 @@ LogStatsResponse:
 
 DroppedRequestsResponse:
   type: object
-  description: Dropped requests response
+  description: |
+    Dropped requests response. The counters are per node and reset when the
+    process restarts. Every row counted in a refused_* or dropped_by_age field is
+    also counted once in dropped_requests, except LLM rows, log updates and MCP
+    rows admitted without a value that could not be sized, which
+    refused_unsizable also counts.
   properties:
     dropped_requests:
       type: integer
       format: int64
+      description: Log rows lost on this node, for any reason.
+    dropped_during_maintenance:
+      type: integer
+      format: int64
+      description: Subset of dropped_requests lost while the writer was paused for a log store migration.
+    refused_capacity:
+      type: integer
+      format: int64
+      description: Rows refused because the writer held its byte limit (write_queue_max_bytes).
+    refused_capacity_bytes:
+      type: integer
+      format: int64
+      description: Charged bytes of the rows counted in refused_capacity.
+    refused_oversize:
+      type: integer
+      format: int64
+      description: Rows refused because a single row's charge is larger than the byte limit even without its content. LLM rows, log updates, MCP rows, relay rows and agent rows larger than the limit are stripped of their content or bodies instead and admitted as any other row, counted in stripped_for_capacity once accepted; a stripped row can still be refused for capacity.
+    refused_oversize_bytes:
+      type: integer
+      format: int64
+      description: Charged bytes of the rows counted in refused_oversize.
+    refused_unsizable:
+      type: integer
+      format: int64
+      description: Rows holding a value that could not be sized; LLM rows, log updates and MCP rows are stripped of that value and admitted as any other row, so they can still be refused for capacity; other rows are refused.
+    refused_unsizable_bytes:
+      type: integer
+      format: int64
+      description: Charged bytes of the rows counted in refused_unsizable.
+    dropped_by_age:
+      type: integer
+      format: int64
+      description: Rows dropped because the store kept failing for longer than the row retention.
+    shed_callbacks:
+      type: integer
+      format: int64
+      description: Completion callbacks shed because subscribers fell behind; the rows themselves were written.
+    stripped_for_capacity:
+      type: integer
+      format: int64
+      description: >-
+        Times a row was stripped because it did not fit under the byte limit (once per row): a row held for guardrail or safeguard verdicts whose verdicts added more than fits, or a row larger than the whole limit. The row keeps its identity, governance, status, routing, usage and cost columns and loses its content and what its verdicts added. This counts the strip, not the row's outcome; a stripped row can still be lost later (a full queue, its age, a failed write or shutdown), which dropped_requests counts.
+    charged_bytes:
+      type: integer
+      format: int64
+      description: Charged bytes the writer holds now.
+    charged_bytes_high_water:
+      type: integer
+      format: int64
+      description: The most charged bytes the writer has held since the process started.
 
 FilterKeyPair:
   type: object

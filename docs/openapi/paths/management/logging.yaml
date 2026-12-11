@@ -465,7 +465,9 @@ logs-dropped:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Get dropped requests count
     description: |
-      Returns the number of dropped requests.
+      Returns the number of dropped requests, and the log writer's counters on
+      this node: rows refused at its byte limit, rows dropped by age, shed
+      completion callbacks, and the charged bytes it holds.
     tags:
       - Logging
     security:
