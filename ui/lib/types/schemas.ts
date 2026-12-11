@@ -2217,6 +2217,27 @@ export type MCPOpenAPIConfigSchema = z.infer<typeof mcpOpenAPIConfigSchema>;
 // Mirrors the server's MaxMCPClientDescriptionLength: the description is one line of at most this many characters.
 export const MCP_CLIENT_DESCRIPTION_MAX_LENGTH = 200;
 
+// The whitespace the server trims from a description (Go's unicode.IsSpace), which differs from String.prototype.trim.
+const MCP_CLIENT_DESCRIPTION_SPACE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]$/;
+
+/** normalizeMCPClientDescription trims a description the way the server stores it; "" stays "", which clears it. */
+export function normalizeMCPClientDescription(value: string): string {
+	// Scanned inward from both ends, so a long run of spaces inside the text costs one pass.
+	let start = 0;
+	let end = value.length;
+	while (start < end && MCP_CLIENT_DESCRIPTION_SPACE.test(value[start])) start++;
+	while (end > start && MCP_CLIENT_DESCRIPTION_SPACE.test(value[end - 1])) end--;
+	return value.slice(start, end);
+}
+
+/** mcpClientDescriptionIssue is why the server would refuse a description, checked after the same trim, or null. */
+export function mcpClientDescriptionIssue(value: string): "tooLong" | "notOneLine" | null {
+	const normalized = normalizeMCPClientDescription(value);
+	if ([...normalized].length > MCP_CLIENT_DESCRIPTION_MAX_LENGTH) return "tooLong";
+	if (/[\p{Cc}\u2028\u2029]/u.test(normalized)) return "notOneLine";
+	return null;
+}
+
 export const mcpClientUpdateSchema = z
 	.object({
 		is_code_mode_client: z.boolean().optional(),
@@ -2242,11 +2263,11 @@ export const mcpClientUpdateSchema = z
 			}),
 		description: z
 			.string()
-			.trim()
-			.refine((val) => [...val].length <= MCP_CLIENT_DESCRIPTION_MAX_LENGTH, {
+			.overwrite(normalizeMCPClientDescription)
+			.refine((val) => mcpClientDescriptionIssue(val) !== "tooLong", {
 				error: () => i18n.t("validation.descriptionMustBe200CharactersOrFewer"),
 			})
-			.refine((val) => !/[\p{Cc}\u2028\u2029]/u.test(val), {
+			.refine((val) => mcpClientDescriptionIssue(val) !== "notOneLine", {
 				error: () => i18n.t("validation.descriptionMustBeASingleLine"),
 			})
 			.optional(), // "" clears it

@@ -514,3 +514,27 @@ func BenchmarkRelayGatewayHeaderFilter(b *testing.B) {
 		})
 	}
 }
+
+// TestRelayHeaderAllowed pins the nil-matcher fast path and the baseline exemption under a filter.
+func TestRelayHeaderAllowed(t *testing.T) {
+	allow := lib.NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"x-allowed"}})
+	deny := lib.NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Denylist: []string{"x-denied", "content-type"}})
+	for _, tc := range []struct {
+		name    string
+		matcher *lib.HeaderMatcher
+		header  string
+		want    bool
+	}{
+		{"nil matcher allows a custom header", nil, "x-custom", true},
+		{"nil matcher allows a baseline header", nil, "content-type", true},
+		{"allowlist keeps a listed header", allow, "x-allowed", true},
+		{"allowlist drops an unlisted header", allow, "x-custom", false},
+		{"allowlist keeps an unlisted baseline header", allow, "accept", true},
+		{"denylist drops a listed header", deny, "x-denied", false},
+		{"denylist never drops a baseline header", deny, "content-type", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, relayHeaderAllowed(tc.matcher, tc.header))
+		})
+	}
+}
