@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,10 +62,11 @@ type ClickHouseLogStore struct {
 	// behaviour. Set once at startup, before any such write, so it is read
 	// without synchronization.
 	locker                 DistributedLocker
-	idLookupIgnoredIndexes string      // non-id skip indexes on the id-read tables; see idLookupContext
-	idLookupSkipIndexes    bool        // false when that list could not be read, so id reads never use skip indexes under FINAL
-	rmwBudgetRefused       atomic.Bool // the server's settings constraints refused max_execution_time; see rmwRead
-	retentionCutoffs       sync.Map    // table -> cutoff of its last retention delete; see chRetentionDelete
+	idLookupIgnoredIndexes string                  // non-id skip indexes on the id-read tables; see idLookupContext
+	idLookupSkipIndexes    bool                    // false when that list could not be read, so id reads never use skip indexes under FINAL
+	rmwBudgetRefused       atomic.Bool             // the server's settings constraints refused max_execution_time; see rmwRead
+	markMonthly            [len(chMarkTables)]bool // the table is partitioned by toYYYYMM(timestamp), read at startup; see markPartition
+	retentionCutoffs       sync.Map                // table -> cutoff of its last retention delete; see chRetentionDelete
 }
 
 // warpHistoryLockKey is the shared lock for one owner's Warp history. Hashed
@@ -1068,7 +1070,7 @@ func chMarkTupleBytes(id, key string, matchKey bool) int {
 // has_object statement on table besides its tuples, with storeID bound twice.
 // O(len(storeID)).
 func chMarkHeaderBytes(table, storeID string) int {
-	header, _ := chMarkStatementHeader(table, storeID != "", table == "agent_logs")
+	header, _ := chMarkStatementHeader(table, storeID != "", table == "agent_logs", chMarkLargestPartition)
 	n := len(header) - strings.Count(header, "?") + len(")")
 	if storeID != "" {
 		n += 2 * (chEscapedLen(storeID) + 2)
@@ -1082,16 +1084,29 @@ func chEscapedLen(s string) int {
 	return len(s) + strings.Count(s, `\`) + strings.Count(s, "'") + strings.Count(s, "\x00")
 }
 
+// chMarkTables are the tables MarkHasObject accepts.
+var chMarkTables = [...]string{"logs", "mcp_tool_logs", "agent_logs", "relay_logs"}
+
+// chMarkLargestPartition is the widest partition value chMarkHeaderBytes counts.
+const chMarkLargestPartition = 999999
+
 // chMarkStatementHeader returns the text of a has_object statement on table
 // up to its first tuple, and the tuple's placeholder text. table comes from
-// MarkHasObject's fixed list. The statement binds, in order: the store id
-// twice (when withStore), the lowest and highest timestamp millis of its
-// marks, then each tuple's values.
-func chMarkStatementHeader(table string, withStore, matchKey bool) (header, tuple string) {
+// MarkHasObject's fixed list. A nonzero partition (a yyyymm value the caller
+// computed) scopes the statement with IN PARTITION, which accepts a literal
+// only. The statement binds, in order: the store id twice (when withStore),
+// the lowest and highest timestamp millis of its marks, then each tuple's values.
+func chMarkStatementHeader(table string, withStore, matchKey bool, partition int) (header, tuple string) {
 	var q strings.Builder
 	q.WriteString("ALTER TABLE `" + table + "` UPDATE has_object = 1")
 	if withStore {
-		q.WriteString(", object_store_id = ? WHERE (has_object = 0 OR ifNull(object_store_id, '') != ?)")
+		q.WriteString(", object_store_id = ?")
+	}
+	if partition != 0 {
+		q.WriteString(" IN PARTITION " + strconv.Itoa(partition))
+	}
+	if withStore {
+		q.WriteString(" WHERE (has_object = 0 OR ifNull(object_store_id, '') != ?)")
 	} else {
 		q.WriteString(" WHERE has_object = 0")
 	}
@@ -1111,7 +1126,8 @@ func chMarkStatementHeader(table string, withStore, matchKey bool) (header, tupl
 // is matched by its exact (timestamp, id), and on agent_logs also by the mark's
 // key, so a mark for an object the row no longer references matches nothing.
 // The statement also bounds timestamp by its marks' lowest and highest
-// millisecond, so the server skips partitions and parts outside that range.
+// millisecond, and names their month with IN PARTITION when markPartition can,
+// so a replicated table mutates that month's parts only.
 // A row already flagged with the same store id (or with none asked) is left as
 // it is; one flagged with another store id is rewritten. Marks with a zero
 // timestamp, agent marks without a key, and a mark too large for a statement
@@ -1167,6 +1183,9 @@ func (s *ClickHouseLogStore) MarkHasObject(ctx context.Context, table string, ma
 				if err := s.chExecMark(ctx, table, matchKey, batch); err != nil {
 					errs = append(errs, err)
 				}
+				if ctx.Err() != nil {
+					return expired()
+				}
 				batch, size = nil, header
 			}
 			batch = append(batch, m)
@@ -1205,11 +1224,11 @@ func chGroupMarksByStore(marks []HasObjectMark) [][]HasObjectMark {
 // list; every value is a bound parameter.
 func (s *ClickHouseLogStore) chExecMark(ctx context.Context, table string, matchKey bool, marks []HasObjectMark) error {
 	storeID := marks[0].StoreID
-	header, tuple := chMarkStatementHeader(table, storeID != "", matchKey)
 	lo, hi := marks[0].Timestamp.UnixMilli(), marks[0].Timestamp.UnixMilli()
 	for _, m := range marks[1:] {
 		lo, hi = min(lo, m.Timestamp.UnixMilli()), max(hi, m.Timestamp.UnixMilli())
 	}
+	header, tuple := chMarkStatementHeader(table, storeID != "", matchKey, s.markPartition(table, lo, hi))
 	args := make([]any, 0, 4+3*len(marks))
 	if storeID != "" {
 		args = append(args, storeID, storeID)
@@ -1244,6 +1263,51 @@ func (s *ClickHouseLogStore) chExecMark(ctx context.Context, table string, match
 		return fmt.Errorf("clickhouse: set has_object on %d %s rows: %w", len(marks), table, err)
 	}
 	return nil
+}
+
+// markPartition returns the yyyymm partition every row between lo and hi
+// (epoch millis) is in, or 0 to send the statement unscoped. On a replicated
+// table a mutation takes its partitions only from IN PARTITION, so without
+// it every part of the table is mutated; with it, only that month's. It
+// scopes only a table whose partition key was toYYYYMM(timestamp) at startup
+// (chMonthlyMarkTables) and only when lo-14h and hi+14h are in the same UTC
+// month: the column has no time zone, so the server's zone sets the
+// partition, and no zone is more than 14 hours from UTC.
+func (s *ClickHouseLogStore) markPartition(table string, lo, hi int64) int {
+	if i := slices.Index(chMarkTables[:], table); i < 0 || !s.markMonthly[i] {
+		return 0
+	}
+	return chMarkMonth(lo, hi)
+}
+
+// chMonthlyMarkTables reports, for each of chMarkTables, whether its
+// partition key is toYYYYMM(timestamp).
+func chMonthlyMarkTables(ctx context.Context, db *gorm.DB) ([len(chMarkTables)]bool, error) {
+	var monthly [len(chMarkTables)]bool
+	var rows []struct {
+		Name         string `gorm:"column:name"`
+		PartitionKey string `gorm:"column:partition_key"`
+	}
+	if err := db.WithContext(ctx).Raw("SELECT name, partition_key FROM system.tables WHERE database = currentDatabase() AND name IN ?", chMarkTables[:]).Scan(&rows).Error; err != nil {
+		return monthly, fmt.Errorf("clickhouse: read partition keys: %w", err)
+	}
+	for _, r := range rows {
+		if i := slices.Index(chMarkTables[:], r.Name); i >= 0 {
+			monthly[i] = r.PartitionKey == "toYYYYMM(timestamp)"
+		}
+	}
+	return monthly, nil
+}
+
+// chMarkMonth returns the yyyymm of the UTC month holding both lo-14h and
+// hi+14h (epoch millis), or 0 when they are in different months.
+func chMarkMonth(lo, hi int64) int {
+	first := time.UnixMilli(lo).Add(-14 * time.Hour).UTC()
+	last := time.UnixMilli(hi).Add(14 * time.Hour).UTC()
+	if first.Year() != last.Year() || first.Month() != last.Month() {
+		return 0
+	}
+	return first.Year()*100 + int(first.Month())
 }
 
 // isClickHouseAccessDenied reports whether err carries ClickHouse code 497.
