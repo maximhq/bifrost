@@ -67,7 +67,7 @@ func newTestDB(t testing.TB) *testDB {
 	for _, c := range []*schemas.MCPClientConfig{notesClient(), docsClient()} {
 		c.ConnectionType = schemas.MCPConnectionTypeHTTP
 		c.ConnectionString = schemas.NewSecretVar("http://upstream.invalid/mcp")
-		require.NoError(t, store.CreateMCPClientConfig(ctx, c))
+		require.NoError(t, store.CreateMCPClientConfig(ctx, c, nil))
 	}
 	return db
 }
@@ -298,8 +298,11 @@ func TestSetDiscovery_AChangedDiscoveryLeavesTheOldOneToItsOtherHolders(t *testi
 
 	require.NoError(t, store.SetDiscovery(userContext("alice"), notesClient(), notesDiscovery("search", "create_page")))
 
-	assert.Same(t, shared, store.GetDiscovery(userContext("bob"), notesClient()))
-	assert.Same(t, shared, store.GetDiscovery(userContext("carol"), notesClient()))
+	for _, caller := range []string{"bob", "carol"} {
+		assert.Equal(t, shared.Tools, store.GetDiscovery(userContext(caller), notesClient()).Tools, "%s is still served the old discovery", caller)
+		still, _ := held(store, schemas.MCPAuthModeUser, caller, "client-notes")
+		assert.Same(t, bob.Discovery, still.Discovery, "%s keeps the stored copy", caller)
+	}
 	assert.Contains(t, store.GetDiscovery(userContext("alice"), notesClient()).Tools, "notes-create_page")
 	alice, _ := held(store, schemas.MCPAuthModeUser, "alice", "client-notes")
 	assert.NotSame(t, bob.Discovery, alice.Discovery, "alice moved to a copy of her own")
@@ -426,7 +429,6 @@ func TestEvictDiscoveries_ReadOnlyTheMatchingBindingsAgain(t *testing.T) {
 		{name: "by virtual key", evict: func(s *PerUserStore) { s.EvictDiscoveriesByVirtualKey("vk-1") }, gone: []bool{false, true, false}},
 		{name: "by user", evict: func(s *PerUserStore) { s.EvictDiscoveriesByUser("alice") }, gone: []bool{true, false, true}},
 		{name: "one binding", evict: func(s *PerUserStore) { s.EvictDiscovery(schemas.MCPAuthModeVK, "vk-1", "client-notes") }, gone: []bool{false, true, false}},
-		{name: "flush", evict: func(s *PerUserStore) { s.FlushDiscoveryCache() }, gone: []bool{true, true, true}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -448,24 +450,6 @@ func TestEvictDiscoveries_ReadOnlyTheMatchingBindingsAgain(t *testing.T) {
 	}
 }
 
-// A flush reads every binding again by its own key: it finds one another process wrote that this
-// process was never told of, drops one whose row is gone, and keeps the rest.
-func TestFlushDiscoveryCache_ReadsEveryBindingAgain(t *testing.T) {
-	db := newTestDB(t)
-	local, elsewhere := db.process(t), db.process(t)
-	require.NoError(t, local.SetDiscovery(userContext("alice"), notesClient(), notesDiscovery("search")))
-	require.NoError(t, local.SetDiscovery(userContext("bob"), notesClient(), notesDiscovery("search")))
-	elsewhere.EvictDiscovery(schemas.MCPAuthModeUser, "bob", "client-notes")
-	require.NoError(t, elsewhere.SetDiscovery(userContext("carol"), notesClient(), notesDiscovery("create_page")))
-	require.NoError(t, elsewhere.DeleteDiscovery(userContext("bob"), notesClient()))
-	require.Nil(t, local.GetDiscovery(userContext("carol"), notesClient()), "until told, this process does not know of carol")
-
-	local.FlushDiscoveryCache()
-	assert.NotNil(t, local.GetDiscovery(userContext("alice"), notesClient()), "an unchanged binding stays")
-	assert.Nil(t, local.GetDiscovery(userContext("bob"), notesClient()), "a binding whose row is gone is dropped")
-	assert.Contains(t, local.GetDiscovery(userContext("carol"), notesClient()).Tools, "notes-create_page", "a binding written elsewhere is found")
-}
-
 // A client's removal removes its bindings with it, without reading them.
 func TestRemovingAClientRemovesItsBindings(t *testing.T) {
 	db := newTestDB(t)
@@ -476,6 +460,107 @@ func TestRemovingAClientRemovesItsBindings(t *testing.T) {
 	require.NoError(t, store.live.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindMCPClient, ID: "client-notes", Remove: true}}))
 	assert.Nil(t, store.GetDiscovery(userContext("alice"), notesClient()))
 	assert.NotNil(t, store.GetDiscovery(userContext("alice"), docsClient()), "another client's bindings stay")
+}
+
+// A virtual key's removal removes its vk-mode bindings with it, without reading them, and leaves
+// another key's bindings and every user-mode binding.
+func TestRemovingAVirtualKeyRemovesItsBindings(t *testing.T) {
+	db := newTestDB(t)
+	store := db.process(t)
+	require.NoError(t, store.SetDiscovery(modeContext(schemas.MCPAuthModeVK, "vk-1"), notesClient(), notesDiscovery("search")))
+	require.NoError(t, store.SetDiscovery(modeContext(schemas.MCPAuthModeVK, "vk-2"), notesClient(), notesDiscovery("search")))
+	require.NoError(t, store.SetDiscovery(userContext("vk-1"), notesClient(), notesDiscovery("search")))
+
+	require.NoError(t, store.live.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}))
+	assert.Nil(t, store.GetDiscovery(modeContext(schemas.MCPAuthModeVK, "vk-1"), notesClient()))
+	assert.NotNil(t, store.GetDiscovery(modeContext(schemas.MCPAuthModeVK, "vk-2"), notesClient()), "another key's bindings stay")
+	assert.NotNil(t, store.GetDiscovery(userContext("vk-1"), notesClient()), "a user binding is no key's")
+}
+
+// clientCopies lists the names a store holds prefixed copies of a client's discoveries under.
+func clientCopies(s *PerUserStore, mcpClientID string) []string {
+	var names []string
+	s.prefixed.Range(func(k prefixKey, _ *schemas.MCPDiscovery) bool {
+		if k.id == mcpClientID {
+			names = append(names, k.name)
+		}
+		return true
+	})
+	return names
+}
+
+// A client-level eviction drops every prefixed copy of the client's discoveries, under its current
+// name and any name it had before, and leaves other clients' copies; the next read builds a new one.
+func TestEvictDiscoveriesByMCPClient_DropsTheClientsCopiesUnderEveryName(t *testing.T) {
+	store := newTestDB(t).process(t)
+	require.NoError(t, store.SetDiscovery(userContext("alice"), notesClient(), notesDiscovery("search")))
+	require.NoError(t, store.SetDiscovery(userContext("alice"), docsClient(), discoveryFor(docsClient(), "export")))
+	require.NotNil(t, store.GetDiscovery(userContext("alice"), notesClient()))
+	renamed := notesClient()
+	renamed.Name = "handbook"
+	served := store.GetDiscovery(userContext("alice"), renamed)
+	require.NotNil(t, served)
+	docs := store.GetDiscovery(userContext("alice"), docsClient())
+	require.ElementsMatch(t, []string{"notes", "handbook"}, clientCopies(store, "client-notes"))
+
+	store.EvictDiscoveriesByMCPClient("client-notes")
+
+	assert.Empty(t, clientCopies(store, "client-notes"), "the copies under the old name and the new one are gone")
+	assert.NotSame(t, served, store.GetDiscovery(userContext("alice"), renamed), "the next read builds a new copy")
+	assert.Same(t, docs, store.GetDiscovery(userContext("alice"), docsClient()), "another client's copy stays")
+}
+
+// A binding leaving memory, whatever removes it, drops the prefixed copies of the content it held:
+// the caller's other holders build theirs again on their next read.
+func TestRemovedBindingDropsTheCopiesOfItsContent(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		remove func(t *testing.T, store *PerUserStore)
+	}{
+		{name: "the caller deletes its discovery", remove: func(t *testing.T, store *PerUserStore) {
+			require.NoError(t, store.DeleteDiscovery(vkContext("vk-1"), notesClient()))
+		}},
+		{name: "the caller's virtual key is removed", remove: func(t *testing.T, store *PerUserStore) {
+			require.NoError(t, store.live.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestDB(t).process(t)
+			require.NoError(t, store.SetDiscovery(vkContext("vk-1"), notesClient(), notesDiscovery("search")))
+			require.NoError(t, store.SetDiscovery(userContext("bob"), notesClient(), notesDiscovery("search")))
+			shared := store.GetDiscovery(userContext("bob"), notesClient())
+			require.Same(t, shared, store.GetDiscovery(vkContext("vk-1"), notesClient()))
+
+			tc.remove(t, store)
+
+			assert.Nil(t, store.GetDiscovery(vkContext("vk-1"), notesClient()), "the removed caller is served nothing")
+			again := store.GetDiscovery(userContext("bob"), notesClient())
+			require.NotNil(t, again, "the other holder keeps its discovery")
+			assert.NotSame(t, shared, again, "the copy the removed caller was served is gone")
+		})
+	}
+}
+
+// A binding moving to other content drops the prefixed copies of the content it left, as a removal
+// does, and the content's other holders build theirs again on their next read; a binding written
+// again with the same content keeps them.
+func TestAChangedBindingDropsTheCopiesOfTheContentItLeft(t *testing.T) {
+	store := newTestDB(t).process(t)
+	require.NoError(t, store.SetDiscovery(vkContext("vk-1"), notesClient(), notesDiscovery("search")))
+	require.NoError(t, store.SetDiscovery(userContext("bob"), notesClient(), notesDiscovery("search")))
+	shared := store.GetDiscovery(userContext("bob"), notesClient())
+	require.Same(t, shared, store.GetDiscovery(vkContext("vk-1"), notesClient()))
+
+	require.NoError(t, store.SetDiscovery(vkContext("vk-1"), notesClient(), notesDiscovery("search")))
+	require.Same(t, shared, store.GetDiscovery(userContext("bob"), notesClient()), "the same content keeps its copy")
+
+	require.NoError(t, store.SetDiscovery(vkContext("vk-1"), notesClient(), notesDiscovery("search", "create_page")))
+
+	again := store.GetDiscovery(userContext("bob"), notesClient())
+	require.NotNil(t, again, "bob keeps the discovery")
+	assert.NotSame(t, shared, again, "the copy of the content vk-1 left is gone")
+	assert.Equal(t, shared.Tools, again.Tools, "bob is served the same tools")
+	assert.Contains(t, store.GetDiscovery(vkContext("vk-1"), notesClient()).Tools, "notes-create_page")
 }
 
 func TestSetOnDiscoveryWritten_FiresForWritesAndDeletesOnly(t *testing.T) {
@@ -503,7 +588,6 @@ func TestStore_NilIsSafe(t *testing.T) {
 	store.EvictDiscoveriesByMCPClient("client-notes")
 	store.EvictDiscoveriesByVirtualKey("vk-1")
 	store.EvictDiscoveriesByUser("alice")
-	store.FlushDiscoveryCache()
 	store.SetOnDiscoveryWritten(nil)
 }
 

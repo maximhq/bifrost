@@ -488,6 +488,8 @@ func clearCtxForFallback(ctx *schemas.BifrostContext) {
 	// previous provider's headers would otherwise survive on the context and
 	// be forwarded with the fallback's error response (#6973).
 	ctx.ClearValue(schemas.BifrostContextKeyProviderResponseHeaders)
+	// Tools a provider dropped belong to the attempt that dropped them.
+	ctx.ClearValue(schemas.BifrostContextKeyDroppedUnsupportedTools)
 	// The Bedrock InvokeModel stream path installs an AWS event-stream reader
 	// here; a fallback to a plain-SSE provider on the same context must not
 	// inherit it. Cleared here, not when the invoke method returns, because the
@@ -688,6 +690,18 @@ func isBatchRequestType(reqType schemas.RequestType) bool {
 // isFileRequestType returns true if the given request type is a file API operation.
 func isFileRequestType(reqType schemas.RequestType) bool {
 	return reqType == schemas.FileUploadRequest || reqType == schemas.FileListRequest || reqType == schemas.FileRetrieveRequest || reqType == schemas.FileDeleteRequest || reqType == schemas.FileContentRequest
+}
+
+// passesKeyListToProvider reports whether the request type hands the whole key list to the provider,
+// which walks it itself: every batch, file, container and cached content operation except the ones
+// that create, which pick one key.
+func passesKeyListToProvider(reqType schemas.RequestType) bool {
+	switch reqType {
+	case schemas.BatchCreateRequest, schemas.FileUploadRequest, schemas.ContainerCreateRequest,
+		schemas.ContainerFileCreateRequest, schemas.CachedContentCreateRequest:
+		return false
+	}
+	return isBatchRequestType(reqType) || isFileRequestType(reqType) || isContainerRequestType(reqType) || isCachedContentRequestType(reqType)
 }
 
 // isKeyScopedLookupRequest reports whether the request addresses one stored object by id through a single-key provider call;

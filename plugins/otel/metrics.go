@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/network"
+	"github.com/maximhq/bifrost/core/schemas"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
@@ -771,6 +772,28 @@ func BuildBifrostAttributes(l BifrostMetricLabels) []attribute.KeyValue {
 		attribute.String("bifrost_instance_id", serviceInstanceID),
 	}
 }
+
+// reservedMetricLabels holds every label name Bifrost emits on some metric; a custom
+// label of the same name would shadow it.
+var reservedMetricLabels = func() []string {
+	reserved := []string{
+		"status_code", "error_type", "cache_type", "overhead_component",
+		// Resource attributes as a collector's resource_to_telemetry_conversion renders them.
+		"service_name", "service_instance_id",
+		schemas.AttrErrorTypeSpec, schemas.AttrNetworkTransport, schemas.AttrToolName,
+		schemas.AttrMCPMethodName,
+		schemas.AttrBifrostA2AOperationName, schemas.AttrA2AMethodName, schemas.AttrBifrostA2AUpstreamTransport,
+		schemas.AttrBifrostRelayName, schemas.AttrBifrostRelayRoutePath,
+		schemas.AttrHTTPRequestMethod, schemas.AttrHTTPResponseStatusCode,
+	}
+	for _, kv := range BuildBifrostAttributes(BifrostMetricLabels{}) {
+		reserved = append(reserved, string(kv.Key))
+	}
+	for _, kv := range BuildHTTPAttributes("", "", "") {
+		reserved = append(reserved, string(kv.Key))
+	}
+	return reserved
+}()
 
 // BuildHTTPAttributes builds common HTTP metric attributes
 func BuildHTTPAttributes(path, method, status string) []attribute.KeyValue {

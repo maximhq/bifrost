@@ -899,13 +899,40 @@ func TestAddMissingBetaHeadersToContext_PerProvider(t *testing.T) {
 			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
 		},
 		{
-			name:     "Vertex skips thinking binding controls header",
+			name:     "Azure gets thinking binding controls header",
+			provider: schemas.Azure,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-sonnet-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Vertex gets thinking binding controls header",
 			provider: schemas.Vertex,
 			req: &AnthropicMessageRequest{
 				Model:    "claude-opus-5-5",
 				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
 			},
-			unexpectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Bedrock Mantle gets thinking binding controls header",
+			provider: schemas.BedrockMantle,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Bedrock gets thinking binding controls header",
+			provider: schemas.Bedrock,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
 		},
 		{
 			name:     "Anthropic skips thinking binding controls header when thinking is disabled",
@@ -4051,6 +4078,47 @@ func TestDiagnostics_ResponseRoundTrip(t *testing.T) {
 	}
 }
 
+// input_transformations (thinking-binding-controls-2026-08-01) lists the thinking blocks the
+// API dropped or let through. It survives the typed round trip: entries as sent, an empty
+// array as an empty array (the API's "nothing dropped", which clients check for), and an
+// absent field stays absent.
+func TestInputTransformations_ResponseRoundTrip(t *testing.T) {
+	cases := map[string]string{
+		"entries": `[{"type":"thinking_dropped","path":"messages.3.content.0","reason":"prefix_binding_mismatch"}]`,
+		"empty":   `[]`,
+		"absent":  ``,
+	}
+	for name, field := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw := `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"hi"}]`
+			if field != "" {
+				raw += `,"input_transformations":` + field
+			}
+			raw += `}`
+			var resp AnthropicMessageResponse
+			if err := sonic.Unmarshal([]byte(raw), &resp); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			back := ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx))
+			out, err := sonic.Marshal(back)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			got := gjson.GetBytes(out, "input_transformations")
+			if field == "" {
+				if got.Exists() {
+					t.Fatalf("input_transformations = %s, want it absent; body=%s", got.Raw, out)
+				}
+				return
+			}
+			if got.Raw != field {
+				t.Fatalf("input_transformations = %q, want %q; body=%s", got.Raw, field, out)
+			}
+		})
+	}
+}
+
 func TestDiagnostics_ChatResponseRoundTrip(t *testing.T) {
 	// Chat path promotes the diagnostics opt-in on the request, so the response
 	// payload must round-trip too rather than be silently dropped.
@@ -5382,7 +5450,7 @@ func TestHandleAnthropicResponsesStream_PreservesEncodedPath(t *testing.T) {
 	}
 	requestURL := server.URL + "/model/" + url.PathEscape(encodedARNModel) + "/invoke-with-response-stream"
 
-	stream, bifrostErr := HandleAnthropicResponsesStream(ctx, &fasthttp.Client{DisablePathNormalizing: true}, requestURL, jsonData,
+	stream, bifrostErr := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{DisablePathNormalizing: true}), requestURL, jsonData,
 		map[string]string{}, nil, 30, nil, false, false, schemas.Bedrock,
 		truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 	if bifrostErr != nil {
@@ -5411,7 +5479,7 @@ func TestHandleAnthropicChatCompletionStreaming_PreservesEncodedPath(t *testing.
 	}
 	requestURL := server.URL + "/model/" + url.PathEscape(encodedARNModel) + "/invoke-with-response-stream"
 
-	stream, bifrostErr := HandleAnthropicChatCompletionStreaming(ctx, &fasthttp.Client{DisablePathNormalizing: true}, requestURL, jsonData,
+	stream, bifrostErr := HandleAnthropicChatCompletionStreaming(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{DisablePathNormalizing: true}), requestURL, jsonData,
 		map[string]string{}, nil, 30, nil, false, false, schemas.Bedrock,
 		truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 	if bifrostErr != nil {
@@ -5483,7 +5551,7 @@ func TestSafeguardsStreamHandler(t *testing.T) {
 		if buildErr != nil {
 			t.Fatal(buildErr)
 		}
-		stream, err := HandleAnthropicResponsesStream(ctx, &fasthttp.Client{}, server.URL, body, nil, nil, 30, nil, false, raw, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		stream, err := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL, body, nil, nil, 30, nil, false, raw, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -5513,6 +5581,154 @@ func TestSafeguardsStreamHandler(t *testing.T) {
 		if updates != 1 {
 			t.Fatalf("raw=%v: got %d updates", raw, updates)
 		}
+	}
+}
+
+// TestResponsesStreamRawKeepsEveryUpstreamEvent: with raw capture on, the raw record (each chunk's
+// raw in chunk order, a blank line apart, as the stream accumulator joins it for the log) holds every
+// upstream event. Off the Anthropic routes message_delta makes no chunk of its own, so its frame,
+// which carries stop_reason, usage and safeguard_results, rides ahead of message_stop; every held
+// frame here comes right before message_stop, so this record is in upstream order
+// (TestResponsesStreamRawHeldFrameOrder covers a held frame followed by a chunk with its own). On them
+// a chunk's raw is echoed to the client as one SSE event, so every chunk keeps exactly one frame and a
+// frame that makes no chunk (an event Bifrost does not know) stays out of the record.
+func TestResponsesStreamRawKeepsEveryUpstreamEvent(t *testing.T) {
+	const unknown = `{"type":"future_unknown_event"}`
+	frames := []string{
+		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":4,"output_tokens":1}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		unknown,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"safeguard_results":[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"toolu_1":{"type":"evaluated","outcome":"not_flagged"}}}}]},"usage":{"output_tokens":20}}`,
+		`{"type":"message_stop"}`,
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, frame := range frames {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", gjson.Get(frame, "type").String(), frame)
+		}
+	}))
+	defer server.Close()
+	body := []byte(`{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+
+	for _, tc := range []struct {
+		name, integration string
+		raw               bool
+	}{
+		{"go sdk", "", true},
+		{"bedrock route", "bedrock", true},
+		{"anthropic route", "anthropic", true},
+		{"capture off", "bedrock", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tc.integration != "" {
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, tc.integration)
+			}
+			stream, err := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL, body, nil, nil, 30, nil, false, tc.raw, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record []string
+			for _, chunk := range collectTruncationChunks(t, stream) {
+				if chunk.BifrostError != nil {
+					t.Fatal(chunk.BifrostError)
+				}
+				response := chunk.BifrostResponsesStreamResponse
+				if response == nil || response.ExtraFields.RawResponse == nil {
+					continue
+				}
+				raw, ok := response.ExtraFields.RawResponse.(string)
+				if !ok {
+					t.Fatalf("raw is %T, want string", response.ExtraFields.RawResponse)
+				}
+				// A single event declares its format; several in one chunk declare none.
+				several := strings.Contains(raw, "\n\n")
+				if several == (response.ExtraFields.RawResponseFormat != "") {
+					t.Fatalf("format %q on raw %s", response.ExtraFields.RawResponseFormat, raw)
+				}
+				if several && tc.integration == "anthropic" {
+					t.Fatalf("an Anthropic route chunk carries several frames: %s", raw)
+				}
+				record = append(record, raw)
+			}
+			if !tc.raw {
+				if len(record) != 0 {
+					t.Fatalf("raw captured with capture off: %v", record)
+				}
+				return
+			}
+			want := frames
+			if tc.integration == "anthropic" {
+				want = slices.DeleteFunc(slices.Clone(frames), func(f string) bool { return f == unknown })
+			}
+			if got, wantRecord := strings.Join(record, "\n\n"), strings.Join(want, "\n\n"); got != wantRecord {
+				t.Fatalf("raw record:\n%s\nwant:\n%s", got, wantRecord)
+			}
+		})
+	}
+}
+
+// TestResponsesStreamRawHeldFrameOrder pins where a held frame goes when a chunk with its own frame
+// arrives first. A chunk keeps exactly its own frame so raw text plugins can edit it, so off the
+// Anthropic routes an event Bifrost does not know is held past the ping that follows it and goes
+// out on the closing chunk. On the Anthropic routes nothing is held and the event stays out.
+func TestResponsesStreamRawHeldFrameOrder(t *testing.T) {
+	const (
+		start   = `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":4,"output_tokens":1}}}`
+		unknown = `{"type":"future_unknown_event"}`
+		ping    = `{"type":"ping"}`
+		delta   = `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}`
+		stop    = `{"type":"message_stop"}`
+	)
+	frames := []string{start, unknown, ping, delta, stop}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, frame := range frames {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", gjson.Get(frame, "type").String(), frame)
+		}
+	}))
+	defer server.Close()
+	body := []byte(`{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+
+	for _, tc := range []struct {
+		name, integration string
+		want              []string
+	}{
+		{"go sdk", "", []string{start, ping, unknown, delta, stop}},
+		{"bedrock route", "bedrock", []string{start, ping, unknown, delta, stop}},
+		{"anthropic route", "anthropic", []string{start, ping, delta, stop}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tc.integration != "" {
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, tc.integration)
+			}
+			stream, err := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL, body, nil, nil, 30, nil, false, true, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record []string
+			for _, chunk := range collectTruncationChunks(t, stream) {
+				if chunk.BifrostError != nil {
+					t.Fatal(chunk.BifrostError)
+				}
+				response := chunk.BifrostResponsesStreamResponse
+				if response == nil || response.ExtraFields.RawResponse == nil {
+					continue
+				}
+				raw := response.ExtraFields.RawResponse.(string)
+				// A chunk with its own frame keeps exactly that frame, so raw text plugins can edit it.
+				if raw == ping && response.ExtraFields.RawResponseFormat == "" {
+					t.Fatalf("the ping chunk lost its single-frame format")
+				}
+				record = append(record, raw)
+			}
+			if got, want := strings.Join(record, "\n\n"), strings.Join(tc.want, "\n\n"); got != want {
+				t.Fatalf("raw record:\n%s\nwant:\n%s", got, want)
+			}
+		})
 	}
 }
 
@@ -6225,7 +6441,7 @@ func TestHandleAnthropicResponsesStream_KeepsBedrockInvokeGuardrailOutcome(t *te
 		if bifrostErr != nil {
 			t.Fatalf("build: %s", bifrostErr.Error.Message)
 		}
-		stream, bifrostErr := HandleAnthropicResponsesStream(ctx, &fasthttp.Client{}, server.URL+"/model/m/invoke-with-response-stream"+plain, jsonData,
+		stream, bifrostErr := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL+"/model/m/invoke-with-response-stream"+plain, jsonData,
 			map[string]string{}, nil, 30, nil, false, false, schemas.Bedrock,
 			truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 		if bifrostErr != nil {

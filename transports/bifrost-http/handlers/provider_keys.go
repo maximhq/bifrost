@@ -399,6 +399,9 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, redactedKey)
 }
 
+// deleteProviderKey handles DELETE /api/providers/{provider}/keys/{key_id}: it deletes the key, drops
+// it from memory and re-reads the virtual keys whose grants the delete took away, then rebuilds the
+// provider and refreshes the catalog.
 func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 	provider, err := getProviderFromCtx(ctx)
 	if err != nil {
@@ -429,25 +432,28 @@ func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.config.RemoveProviderKey(ctx, provider, keyID); err != nil {
+	err = h.config.RemoveProviderKey(ctx, provider, keyID)
+	if err != nil && !lib.IsSavedNotApplied(err) {
 		logger.Warn("Failed to delete key %s for provider %s: %v", keyID, provider, err)
-		if lib.IsSavedNotApplied(err) {
-			lib.RecordAuditChange(ctx, "provider_key.deleted", "provider_key", redactedKey.ID, redactedKey.Name, redactedKey, nil)
-		}
 		if errors.Is(err, lib.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider key not found: %v", err))
 			return
 		}
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to delete provider key: %v", err))
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete provider key")
 		return
 	}
-
-	if err := h.manager.OnKeyDeleted(ctx, provider, keyID); err != nil {
-		logger.Warn("Catalog refresh failed for provider %s after key delete: %v", provider, err)
+	lib.RecordAuditChange(ctx, "provider_key.deleted", "provider_key", redactedKey.ID, redactedKey.Name, redactedKey, nil)
+	// The key's removal stands whatever the re-read of the keys that granted it returned, so the catalog
+	// follows it either way.
+	if keyErr := h.manager.OnKeyDeleted(ctx, provider, keyID); keyErr != nil {
+		logger.Warn("Catalog refresh failed for provider %s after key delete: %v", provider, keyErr)
 	}
 	h.rearmComplexitySemanticClassifier(provider)
-
-	lib.RecordAuditChange(ctx, "provider_key.deleted", "provider_key", redactedKey.ID, redactedKey.Name, redactedKey, nil)
+	if err != nil {
+		logger.Error("Key %s of provider %s deleted but memory did not follow: %v", keyID, provider, err)
+		SendReloadFailure(ctx, "Provider key deleted")
+		return
+	}
 	SendJSON(ctx, redactedKey)
 }
 
@@ -559,8 +565,8 @@ func (h *ProviderHandler) providerKeys(ctx context.Context, provider schemas.Mod
 
 // readBackKey reads a key back after its write committed, as redactedKeyOf does, retrying a failed
 // read within the request's deadline or the write budget, as a reload retries its re-read. A key
-// no longer found is not read again: it is returned as configstore.ErrNotFound, which
-// sendReadBackFailure answers with sendProviderKeyNotFound.
+// not found is read again as lib.RefreshRetry waits for a missing row, then returned as
+// configstore.ErrNotFound, which sendReadBackFailure answers with sendProviderKeyNotFound.
 func (h *ProviderHandler) readBackKey(ctx context.Context, provider schemas.ModelProvider, keyID string) (schemas.Key, error) {
 	return lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (schemas.Key, error) {
 		key, err := h.redactedKeyOf(readCtx, provider, keyID)

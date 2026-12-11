@@ -3107,7 +3107,7 @@ func EnrichError(
 		SetErrorLatency(bifrostErr, latency[0])
 	}
 
-	if ShouldSendBackRawRequest(ctx, sendBackRawRequest) && len(requestBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, sendBackRawRequest) && len(requestBody) > 0 {
 		// Store as json.RawMessage to preserve exact JSON bytes (including key ordering).
 		// Compact to remove insignificant whitespace that would break SSE framing.
 		bifrostErr.ExtraFields.RawRequest = compactRawJSON(requestBody)
@@ -3115,7 +3115,7 @@ func EnrichError(
 		bifrostErr.ExtraFields.RawRequest = nil
 	}
 
-	if ShouldSendBackRawResponse(ctx, sendBackRawResponse) {
+	if ShouldCaptureRawResponseOnError(ctx, sendBackRawResponse) {
 		if len(responseBody) > 0 {
 			bifrostErr.ExtraFields.RawResponse = compactRawJSON(responseBody)
 		}
@@ -3682,8 +3682,12 @@ func NewProviderAPIError(message string, err error, statusCode int, errorType *s
 // bifrost.go always writes BifrostContextKeyCaptureRawRequest before provider dispatch,
 // combining provider config, per-request overrides, and store_raw_request_response.
 // The default parameter is a fallback for callers outside the normal bifrost dispatch path.
+// Under raw_request_response_mode errors_only it captures only a side the request asked for.
 func ShouldSendBackRawRequest(ctx context.Context, defaultSendBackRawRequest bool) bool {
 	if capture, ok := ctx.Value(schemas.BifrostContextKeyCaptureRawRequest).(bool); ok {
+		if capture && rawErrorsOnly(ctx) {
+			return rawSideRequested(ctx, false)
+		}
 		return capture
 	}
 	return defaultSendBackRawRequest
@@ -3693,11 +3697,58 @@ func ShouldSendBackRawRequest(ctx context.Context, defaultSendBackRawRequest boo
 // bifrost.go always writes BifrostContextKeyCaptureRawResponse before provider dispatch,
 // combining provider config, per-request overrides, and store_raw_request_response.
 // The default parameter is a fallback for callers outside the normal bifrost dispatch path.
+// Under raw_request_response_mode errors_only it captures only a side the request asked for.
 func ShouldSendBackRawResponse(ctx context.Context, defaultSendBackRawResponse bool) bool {
+	if capture, ok := ctx.Value(schemas.BifrostContextKeyCaptureRawResponse).(bool); ok {
+		if capture && rawErrorsOnly(ctx) {
+			return rawSideRequested(ctx, true)
+		}
+		return capture
+	}
+	return defaultSendBackRawResponse
+}
+
+// ShouldCaptureRawRequestOnError is ShouldSendBackRawRequest for error paths: it ignores
+// raw_request_response_mode, so errors_only still captures on a failed attempt.
+func ShouldCaptureRawRequestOnError(ctx context.Context, defaultSendBackRawRequest bool) bool {
+	if capture, ok := ctx.Value(schemas.BifrostContextKeyCaptureRawRequest).(bool); ok {
+		return capture
+	}
+	return defaultSendBackRawRequest
+}
+
+// ShouldCaptureRawResponseOnError is ShouldSendBackRawResponse for error paths: it ignores
+// raw_request_response_mode, so errors_only still captures on a failed attempt.
+func ShouldCaptureRawResponseOnError(ctx context.Context, defaultSendBackRawResponse bool) bool {
 	if capture, ok := ctx.Value(schemas.BifrostContextKeyCaptureRawResponse).(bool); ok {
 		return capture
 	}
 	return defaultSendBackRawResponse
+}
+
+// rawErrorsOnly reports whether the serving provider's raw_request_response_mode is errors_only.
+func rawErrorsOnly(ctx context.Context) bool {
+	errorsOnly, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawErrorsOnly).(bool)
+	return errorsOnly
+}
+
+// rawSideRequested reports whether the request itself asked for a raw side, through a
+// per-request header or a passthrough route. Mirrors the override check in applyRawCaptureSignals.
+func rawSideRequested(ctx context.Context, response bool) bool {
+	allowed, _ := ctx.Value(schemas.BifrostContextKeyAllowPerRequestRawOverride).(bool)
+	if !allowed {
+		allowed, _ = ctx.Value(schemas.BifrostContextKeyPassthroughOverridesPresent).(bool)
+	}
+	if !allowed {
+		return false
+	}
+	// Constant keys: a key passed as a parameter allocates on every lookup.
+	if response {
+		requested, _ := ctx.Value(schemas.BifrostContextKeySendBackRawResponse).(bool)
+		return requested
+	}
+	requested, _ := ctx.Value(schemas.BifrostContextKeySendBackRawRequest).(bool)
+	return requested
 }
 
 // ResponsesStreamRawIndex picks the one response of a provider event's Responses expansion that carries the event's
@@ -3710,6 +3761,59 @@ func ResponsesStreamRawIndex(responses []*schemas.BifrostResponsesStreamResponse
 		}
 	}
 	return fallback
+}
+
+// HeldStreamRaw keeps the raw payloads of upstream stream events that produced no chunk of their
+// own (Converse messageStop and metadata, Anthropic message_delta off the /anthropic route), so each
+// rides on a later chunk instead of being dropped from the raw record. It lives in the stream
+// goroutine, is used only when raw responses are captured, and holds a few small events at most.
+//
+// A chunk that carries its own event takes held ones only as the stream's last chunk, ahead of its
+// own: raw text plugins edit a single-event payload in place, and a second event in it would leave
+// the chunk's text unsynced. A held event that meets no chunk without a payload before the stream
+// ends goes out on the stream's last chunk, so it can land after events that arrived later.
+type HeldStreamRaw struct {
+	Format   schemas.RawResponseFormat // Format of one held event riding alone on a chunk
+	payloads []string
+}
+
+// Hold keeps payload for a later chunk.
+func (h *HeldStreamRaw) Hold(payload string) {
+	if h.payloads == nil {
+		h.payloads = make([]string, 0, 4) // a stream's end holds about three
+	}
+	h.payloads = append(h.payloads, payload)
+}
+
+// Attach gives extra the oldest held payload; with last set it gives it every remaining one, a
+// blank line apart and ahead of any payload extra already carries. Several events in one chunk are
+// not a single stream event, so the chunk then declares no raw format and raw text plugins leave it
+// alone.
+func (h *HeldStreamRaw) Attach(extra *schemas.BifrostResponseExtraFields, last bool) {
+	if len(h.payloads) == 0 {
+		return
+	}
+	if extra.RawResponse != nil {
+		own, ok := extra.RawResponse.(string)
+		if !last || !ok {
+			return
+		}
+		extra.RawResponse = strings.Join(append(h.payloads, own), "\n\n")
+		extra.RawResponseFormat = ""
+		h.payloads = nil
+		return
+	}
+	n := 1
+	if last {
+		n = len(h.payloads)
+	}
+	if n == 1 {
+		extra.RawResponse = h.payloads[0]
+		extra.RawResponseFormat = h.Format
+	} else {
+		extra.RawResponse = strings.Join(h.payloads[:n], "\n\n")
+	}
+	h.payloads = h.payloads[n:]
 }
 
 // SendCreatedEventResponsesChunk sends a ResponsesStreamResponseTypeCreated event.
@@ -4304,23 +4408,24 @@ func closeBodyStream(bodyStream io.Reader, err error) {
 }
 
 // idleTimeoutReader wraps an io.Reader and closes the underlying body stream
-// if no data arrives within the configured timeout. This unblocks any pending
-// Read() call on the wrapped reader.
+// if a Read blocks beyond the configured timeout, unblocking that Read.
+// The timer is disarmed while the consumer processes returned data.
 type idleTimeoutReader struct {
-	ctx           *schemas.BifrostContext
-	reader        io.Reader
-	bodyStream    io.Reader // closed via type assertion to io.Closer on timeout
-	timeout       time.Duration
-	timer         *time.Timer
-	once          sync.Once
-	cleanupOnce   sync.Once
-	timerDoneOnce sync.Once
-	timerDone     chan struct{}
-	fired         atomic.Bool // set true when the idle timer fires
+	ctx        *schemas.BifrostContext
+	reader     io.Reader
+	bodyStream io.Reader
+	timeout    time.Duration
+	mu         sync.Mutex // serializes timer state and body closure with cleanup
+	timer      *time.Timer
+	deadline   time.Time
+	reading    bool
+	stopped    bool
+	fired      atomic.Bool
 }
 
-// NewIdleTimeoutReader wraps reader with idle detection. If reader.Read() returns
-// no data for the given timeout duration, bodyStream is closed to unblock the read.
+// NewIdleTimeoutReader wraps reader with idle detection. Only time spent waiting
+// in Read counts toward the timeout; processing between reads does not. A blocked
+// Read exceeding timeout closes bodyStream to unblock it. Reads must be sequential.
 // Supports both io.Closer and fasthttp's CloseWithError interface — the latter
 // closes the underlying TCP connection when called with a non-nil error, which is
 // required to interrupt a blocked Read on fasthttp streaming responses.
@@ -4352,53 +4457,67 @@ func NewIdleTimeoutReader(reader io.Reader, bodyStream io.Reader, timeout time.D
 		reader:     reader,
 		bodyStream: bodyStream,
 		timeout:    timeout,
-		timerDone:  make(chan struct{}),
 	}
-	r.timer = time.AfterFunc(timeout, func() {
-		defer r.timerDoneOnce.Do(func() { close(r.timerDone) })
-		r.once.Do(func() {
-			// Atomically claim the close before tearing anything down. If a
-			// cancellation/release owner already closed the stream, do nothing:
-			// a second closeBodyStream re-runs releaseRequestStream and
-			// double-Puts the pooled requestStream, poisoning another request.
-			// Setting r.fired only on the winning path keeps the Read recover's
-			// idle-timeout vs closed error classification accurate.
-			if ctx != nil {
-				if prev, _ := ctx.GetAndSetValue(schemas.BifrostContextKeyConnectionClosed, true).(bool); prev {
-					return
-				}
-			}
-			r.fired.Store(true)
-			// closeBodyStream may panic: an orphaned timer can fire after the
-			// stream's connection has already been released to / reused from
-			// the fasthttp pool, so CloseWithError nil-derefs in
-			// (*HostClient).CloseConn. Because this runs in the timer goroutine,
-			// that panic is unrecoverable by callers and crashes the whole
-			// process. Recover here so a stale idle timer can never take the
-			// process down (companion to the Read() recover added in #3677).
-			// Unlike the Read() path we cannot re-panic an unexpected value
-			// (that would crash the process — the very thing we are guarding
-			// against), so log the recovered value to leave a forensic trace
-			// for any future, unrelated panic introduced into this path.
-			defer func() {
-				if rec := recover(); rec != nil {
-					getLogger().Debug("recovered panic in idle-timeout timer closeBodyStream: %v", rec)
-				}
-			}()
-			closeBodyStream(r.bodyStream, ErrStreamIdleTimeout)
-		})
-	})
 	return r, r.cleanup
 }
 
-func (r *idleTimeoutReader) cleanup() {
-	r.cleanupOnce.Do(func() {
-		if r.timer.Stop() {
-			r.timerDoneOnce.Do(func() { close(r.timerDone) })
+func (r *idleTimeoutReader) startRead() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.connectionClosed() {
+		return false
+	}
+	r.reading = true
+	r.deadline = time.Now().Add(r.timeout)
+	if r.timer == nil {
+		r.timer = time.AfterFunc(r.timeout, r.onTimeout)
+	} else {
+		r.timer.Reset(r.timeout)
+	}
+	return true
+}
+
+func (r *idleTimeoutReader) finishRead() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reading = false
+	r.timer.Stop()
+}
+
+func (r *idleTimeoutReader) onTimeout() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Stop cannot retract a callback that is already queued. Ignore callbacks
+	// between reads and callbacks from an earlier read whose timer was reset.
+	if r.stopped || !r.reading || time.Now().Before(r.deadline) {
+		return
+	}
+	r.stopped = true
+	// Cancellation and response release share this atomic ownership claim.
+	// Only the winner may close the body or classify the error as idle timeout.
+	if r.ctx != nil {
+		if prev, _ := r.ctx.GetAndSetValue(schemas.BifrostContextKeyConnectionClosed, true).(bool); prev {
 			return
 		}
-		<-r.timerDone
-	})
+	}
+	r.fired.Store(true)
+	defer func() {
+		if rec := recover(); rec != nil {
+			getLogger().Debug("recovered panic in idle-timeout timer closeBodyStream: %v", rec)
+		}
+	}()
+	// Hold mu through close: cleanup must wait for the callback to finish
+	// touching the body before the caller can release/reuse the response.
+	closeBodyStream(r.bodyStream, ErrStreamIdleTimeout)
+}
+
+func (r *idleTimeoutReader) cleanup() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopped = true
+	if r.timer != nil {
+		r.timer.Stop()
+	}
 }
 
 func (r *idleTimeoutReader) connectionClosed() bool {
@@ -4417,32 +4536,30 @@ func (r *idleTimeoutReader) closedReadError() error {
 }
 
 func (r *idleTimeoutReader) Read(p []byte) (n int, err error) {
+	if !r.startRead() {
+		return 0, r.closedReadError()
+	}
+	readStart := time.Now()
 	defer func() {
+		elapsed := time.Since(readStart)
+		r.finishRead()
 		if recovered := recover(); recovered != nil {
 			if r.fired.Load() || r.connectionClosed() {
 				n = 0
 				err = r.closedReadError()
 				return
 			}
+			panic(recovered)
+		}
+		if r.ctx != nil {
+			schemas.AddUpstreamLatency(r.ctx, elapsed)
+		}
+		if err != nil && err != io.EOF && r.fired.Load() {
+			err = ErrStreamIdleTimeout
 		}
 	}()
 
-	// Checking if stream is already closed
-	if r.connectionClosed() {
-		return 0, r.closedReadError()
-	}
-	readStart := time.Now()
-	n, err = r.reader.Read(p)
-	if r.ctx != nil {
-		schemas.AddUpstreamLatency(r.ctx, time.Since(readStart))
-	}
-	if n > 0 {
-		r.timer.Reset(r.timeout)
-	}
-	if err != nil && err != io.EOF && r.fired.Load() {
-		return n, ErrStreamIdleTimeout
-	}
-	return n, err
+	return r.reader.Read(p)
 }
 
 // ErrStreamIdleTimeout is returned when no data is received within the configured
@@ -4488,7 +4605,7 @@ func HandleStreamCancellation(
 		},
 	}
 
-	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		cancelErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 
@@ -4503,16 +4620,19 @@ func HandleStreamCancellation(
 // attachBilledUsageFromContext copies a streaming provider's in-place
 // accumulated usage handle (BifrostContextKeyStreamAccumulatedUsage), if any,
 // onto the error's BilledUsage so downstream post-hooks (governance billing,
-// logging cost) can charge for tokens the provider already processed before the
-// stream was cancelled or timed out. No-op when nothing measurable was
-// accumulated, so failures that consumed no tokens bill nothing.
+// logging cost) can charge for tokens the provider already processed. It is
+// called only where Bifrost ended the stream (a client cancellation, the request
+// deadline, an idle timeout, a panic in the stream goroutine): the provider bills
+// a turn its caller walked away from. A turn the provider failed itself (a 5xx,
+// an exception frame, a truncated or dropped stream) is not billed by it, so
+// those paths call attachStoredRunFromContext instead. No-op when nothing
+// measurable was accumulated, so failures that consumed no tokens bill nothing.
 func attachBilledUsageFromContext(ctx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) {
 	if ctx == nil || bifrostErr == nil {
 		return
 	}
 	// A stored run the stream started goes on without it and is settled once, so nothing is billed here.
-	if job, ok := ctx.Value(schemas.BifrostContextKeyStreamProviderJob).(*schemas.BifrostPassthroughJob); ok && job != nil {
-		bifrostErr.ExtraFields.ProviderJob = job
+	if attachStoredRunFromContext(ctx, bifrostErr) {
 		return
 	}
 	usage, ok := ctx.Value(schemas.BifrostContextKeyStreamAccumulatedUsage).(*schemas.BifrostLLMUsage)
@@ -4551,6 +4671,31 @@ func attachBilledUsageFromContext(ctx *schemas.BifrostContext, bifrostErr *schem
 	bifrostErr.ExtraFields.BilledUsage = &usageCopy
 }
 
+// attachStoredRunFromContext hands the stored run a background create started
+// (BifrostContextKeyStreamProviderJob), if any, to the error that ends its stream.
+// The run goes on without the stream and job accounting settles it once, whoever
+// ended the stream, so every terminal error carries it. It reports whether a run
+// was attached.
+func attachStoredRunFromContext(ctx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) bool {
+	if ctx == nil || bifrostErr == nil {
+		return false
+	}
+	job, ok := ctx.Value(schemas.BifrostContextKeyStreamProviderJob).(*schemas.BifrostPassthroughJob)
+	if !ok || job == nil {
+		return false
+	}
+	bifrostErr.ExtraFields.ProviderJob = job
+	return true
+}
+
+// bifrostStoppedReading reports whether a stream read error means Bifrost stopped
+// reading a healthy stream: it went silent past the idle timeout, or sent a line
+// over the reader's size limit. The provider bills such a turn as one its caller
+// walked away from.
+func bifrostStoppedReading(err error) bool {
+	return errors.Is(err, ErrStreamIdleTimeout) || errors.Is(err, bufio.ErrTooLong)
+}
+
 // HandleStreamTimeout should be called when a streaming goroutine exits
 // due to context deadline exceeded. It ensures proper cleanup by:
 // 1. Checking if StreamEndIndicator was already set (to avoid duplicate handling)
@@ -4582,7 +4727,7 @@ func HandleStreamTimeout(
 		},
 	}
 
-	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		timeoutErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 
@@ -4619,10 +4764,16 @@ func ProcessAndSendNonSSEStreamError(
 			Error:   err,
 		},
 	}
-	if len(info.Sample) > 0 && ShouldSendBackRawResponse(ctx, false) {
+	if len(info.Sample) > 0 && ShouldCaptureRawResponseOnError(ctx, false) {
 		bifrostError.ExtraFields.RawResponse = string(info.Sample)
 	}
-	attachBilledUsageFromContext(ctx, bifrostError)
+	// A body that never became SSE is the provider failing the turn and bills
+	// nothing; a stream that stayed silent was ended by Bifrost and bills what was reported.
+	if bifrostStoppedReading(err) {
+		attachBilledUsageFromContext(ctx, bifrostError)
+	} else {
+		attachStoredRunFromContext(ctx, bifrostError)
+	}
 	ProcessAndSendBifrostError(ctx, postHookRunner, bifrostError, responseChan, logger, postHookSpanFinalizer)
 }
 
@@ -4653,10 +4804,11 @@ func ProcessAndSendError(
 	var carrier BifrostErrorCarrier
 	if errors.As(err, &carrier) {
 		if typed := carrier.BifrostError(); typed != nil {
-			// A classified reader error (a Bedrock InvokeModel exception frame) bills
-			// the reported usage too; usage it already carries is kept.
-			if typed.ExtraFields.BilledUsage == nil {
-				attachBilledUsageFromContext(ctx, typed)
+			// A classified reader error (a Bedrock InvokeModel exception frame) is the
+			// provider failing the turn, so the reported usage is not billed; usage
+			// the error already carries is kept, and a stored run is handed over.
+			if typed.ExtraFields.ProviderJob == nil {
+				attachStoredRunFromContext(ctx, typed)
 			}
 			ProcessAndSendBifrostError(ctx, postHookRunner, typed, responseChan, logger, postHookSpanFinalizer)
 			return
@@ -4670,9 +4822,14 @@ func ProcessAndSendError(
 			Error:   err,
 		},
 	}
-	// A read error (an idle timeout, a dropped connection) ends the stream like a
-	// cancel does, so it bills the usage the provider already reported.
-	attachBilledUsageFromContext(ctx, bifrostError)
+	// An idle timeout or a line over the reader's limit ends the stream like a cancel
+	// does, so it bills the usage the provider already reported. Any other read error
+	// (a dropped connection) is the provider failing the turn and bills nothing.
+	if bifrostStoppedReading(err) {
+		attachBilledUsageFromContext(ctx, bifrostError)
+	} else {
+		attachStoredRunFromContext(ctx, bifrostError)
+	}
 	// Completes the span as failed before CloseStream, whose safety net would end it OK.
 	ProcessAndSendBifrostError(ctx, postHookRunner, bifrostError, responseChan, logger, postHookSpanFinalizer)
 }
@@ -4704,13 +4861,12 @@ func SendStreamTruncatedError(
 
 	truncatedErr := NewBifrostUpstreamConnectionError(schemas.ErrProviderStreamTruncated, io.ErrUnexpectedEOF)
 
-	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		truncatedErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 
-	// Bill for tokens the provider already produced before the stream died.
-	attachBilledUsageFromContext(ctx, truncatedErr)
-
+	// The provider ended the turn early, so the usage it reported is not billed.
+	attachStoredRunFromContext(ctx, truncatedErr)
 	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 	ProcessAndSendBifrostError(ctx, postHookRunner, truncatedErr, responseChan, logger, postHookSpanFinalizer)
 }
@@ -4908,8 +5064,26 @@ func ReleaseStreamingResponse(ctx *schemas.BifrostContext, resp *fasthttp.Respon
 			closeBodyStream(bodyStream, errStreamParkedAfterFinish)
 			return
 		}
-		if _, err := io.Copy(io.Discard, bodyStream); err != nil {
-			getLogger().Warn("failed to drain streaming response body before release (may cause stale connection reuse): %v", err)
+		// Synchronous before CloseStream by design: on well-behaved upstreams 0\r\n\r\n
+		// drains immediately so the socket is back in HostClient's pool before the
+		// caller starts its next sequential stream, and before the caller's deferred
+		// ctx cancel runs on EOS. An upstream that sends [DONE]/message_stop without
+		// closing its chunked body pays at most min(250ms, stream_idle_timeout) here
+		// before the socket is closed and discarded.
+		drainTimeout := defaultStreamDrainTimeout
+		if idleTimeout := GetStreamIdleTimeout(ctx); idleTimeout > 0 && idleTimeout < drainTimeout {
+			drainTimeout = idleTimeout
+		}
+		var stdCtx context.Context = context.Background()
+		if ctx != nil {
+			stdCtx = ctx
+		}
+		abandoned, err := drainStreamingBody(stdCtx, drainTimeout, bodyStream)
+		if err != nil {
+			getLogger().Debug("failed to drain streaming response body before release (discarding connection): %v", err)
+		}
+		if abandoned {
+			return
 		}
 	}
 	// Close the body-stream wrapper exactly once HERE and detach it from resp
