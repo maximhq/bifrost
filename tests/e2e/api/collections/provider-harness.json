@@ -392358,6 +392358,77 @@
           ]
         }
       ]
+    },
+    {
+      "name": "451. Bedrock Responses tool_choice none reaches Claude with the tools kept (bedrock tool choice none mock) - #11064",
+      "description": "Bedrock Converse has no typed toolChoice \"none\", so a Responses request that asks for tool_choice none used to keep its tools and lose the instruction, leaving Claude on the default auto and free to call a tool again on a turn meant to summarize earlier results. The fix carries {\"type\":\"none\"} through additionalModelRequestFields for Anthropic models and leaves toolConfig.tools in place, since replaying earlier toolUse/toolResult blocks needs those definitions. The typed toolConfig.toolChoice has no \"none\" member and must stay unset. Local fixture only: run tests/e2e/api/runners/bedrock-endpoint-fixture.mjs --app-dir <dir>, start Bifrost against that directory, and set bedrockEndpointFixture=1; every case is skipped otherwise. The cases read the Converse body the gateway built from extra_fields.raw_request, so they need no live AWS call. Case 451.1 pins a plain tools plus tool_choice none request; case 451.2 pins the replay shape with an earlier function_call and function_call_output in the history.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('bedrockEndpointFixture') !== '1') { pm.execution.skipRequest(); }",
+              "pm.request.headers.upsert({key: 'Content-Type', value: 'application/json'});"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var txt = pm.response.text();",
+              "var sent = JSON.parse(pm.request.body.raw);",
+              "var response = pm.response.json();",
+              "var rr = (response.extra_fields || {}).raw_request;",
+              "if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+              "pm.test('Converse carries tool_choice none and keeps the tools', function () {",
+              "  pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200);",
+              "  pm.expect(rr, 'missing raw_request: ' + txt).to.be.an('object');",
+              "  var fields = rr.additionalModelRequestFields || {};",
+              "  var choice = fields.tool_choice;",
+              "  if (typeof choice === 'string') { choice = JSON.parse(choice); }",
+              "  pm.expect(choice, 'tool_choice not forwarded, outbound request: ' + JSON.stringify(rr)).to.be.an('object');",
+              "  pm.expect(choice.type, 'tool_choice not forwarded, outbound request: ' + JSON.stringify(rr)).to.equal('none');",
+              "  var tools = (rr.toolConfig || {}).tools || [];",
+              "  pm.expect(tools.some(function (t) { return t.toolSpec && t.toolSpec.name === 'get_weather'; }), 'tools dropped from toolConfig: ' + JSON.stringify(rr)).to.equal(true);",
+              "  pm.expect(rr.toolConfig || {}, 'typed toolChoice must stay unset: ' + JSON.stringify(rr)).not.to.have.property('toolChoice');",
+              "});",
+              "pm.test('mock completion returns through Bifrost', function () {",
+              "  var answered = (response.output || []).some(function (item) {",
+              "    return (item.content || []).some(function (block) { return block.text === 'OK'; });",
+              "  });",
+              "  pm.expect(answered, 'missing mock completion: ' + txt).to.equal(true);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "451.1 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool_choice none keeps the tool spec - #11064",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"input\":\"What is 2+2? Answer in one word.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":false}],\"tool_choice\":\"none\",\"max_output_tokens\":64}"
+            }
+          }
+        },
+        {
+          "name": "451.2 bedrock/global.anthropic.claude-sonnet-4-6 /v1/responses tool history replay with tool_choice none - #11064",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/v1/responses",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-4-6\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What is the weather in Paris?\"}]},{\"type\":\"function_call\",\"call_id\":\"call_weather_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_weather_1\",\"output\":\"{\\\"temperature_c\\\":18,\\\"sky\\\":\\\"clear\\\"}\"},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Summarize that result in one sentence. Do not call any tool.\"}]}],\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":false}],\"tool_choice\":\"none\",\"max_output_tokens\":256}"
+            }
+          }
+        }
+      ]
     }
   ]
 }
