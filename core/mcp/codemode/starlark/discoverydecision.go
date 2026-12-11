@@ -5,11 +5,13 @@ package starlark
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -52,11 +54,65 @@ type discoveryRanking struct {
 // request to a configured model: a choice over the candidates, whose
 // probabilities are the relevances, and a predicate on whether the candidates
 // cover the request. When a model fails or answers with something that cannot
-// be used, the next fallback model is asked.
+// be used, the next fallback model is asked. Usable answers are cached, so the
+// same query over the same candidates is not paid for twice.
 type decisionDiscoveryRanker struct {
 	models  []schemas.Fallback // the decision model, then its fallbacks
 	timeout time.Duration
 	decide  DecisionRequestFunc
+	cache   discoveryRankCache
+}
+
+// discoveryRankCacheSize bounds the cached rankings per ranker.
+const discoveryRankCacheSize = 256
+
+// discoveryRankCache holds the latest usable rankings, keyed by a hash of the
+// query and the exact choices offered (each candidate's path and the text the
+// model read), so a caller who sees other tools, or a tool whose description
+// changed, gets a new key. It evicts the oldest entry first.
+type discoveryRankCache struct {
+	mu      sync.Mutex
+	entries map[[sha256.Size]byte]discoveryRanking
+	order   [][sha256.Size]byte
+}
+
+func (c *discoveryRankCache) get(key [sha256.Size]byte) (discoveryRanking, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ranking, ok := c.entries[key]
+	return ranking, ok
+}
+
+func (c *discoveryRankCache) put(key [sha256.Size]byte, ranking discoveryRanking) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.entries[key]; ok {
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[[sha256.Size]byte]discoveryRanking, discoveryRankCacheSize)
+	}
+	if len(c.order) == discoveryRankCacheSize {
+		delete(c.entries, c.order[0])
+		c.order = append(c.order[:0], c.order[1:]...)
+	}
+	c.entries[key] = ranking
+	c.order = append(c.order, key)
+}
+
+// discoveryRankKey hashes the query and the choices of req.
+func discoveryRankKey(query string, req *schemas.BifrostDecisionRequest) [sha256.Size]byte {
+	h := sha256.New()
+	h.Write([]byte(query))
+	for _, choice := range req.Questions[0].Choices {
+		h.Write([]byte{0})
+		h.Write([]byte(*choice.Value.Str))
+		h.Write([]byte{0})
+		h.Write([]byte(*choice.Description.Text))
+	}
+	var key [sha256.Size]byte
+	h.Sum(key[:0])
+	return key
 }
 
 // newDecisionDiscoveryRanker builds the ranker from a validated config.
@@ -81,12 +137,17 @@ func newDecisionDiscoveryRanker(config schemas.MCPCodeModeDiscoveryRanker, decid
 // an answer that passes validation. The models are walked here rather than by
 // core, since core moves to a fallback only on an error, not on an answer the
 // ranker rejects. One deadline bounds the whole walk, and every call is
-// recorded on the tool call's context for the logging plugin.
+// recorded on the tool call's context for the logging plugin. A cached
+// ranking for the same query and choices is returned without a call.
 func (r *decisionDiscoveryRanker) rank(ctx context.Context, query string, candidates []discoveryTool) (discoveryRanking, error) {
+	base := decisionRequest(query, candidates)
+	key := discoveryRankKey(query, base)
+	if ranking, ok := r.cache.get(key); ok {
+		return ranking, nil
+	}
 	decisionCtx := schemas.NewBifrostContext(ctx, time.Now().Add(r.timeout))
 	defer decisionCtx.Cancel()
 	failures := make([]string, 0, len(r.models))
-	base := decisionRequest(query, candidates)
 	for _, model := range r.models {
 		// A copy per attempt with only the model set: core walks no fallbacks
 		// of its own, and the questions are shared, not rebuilt.
@@ -127,6 +188,7 @@ func (r *decisionDiscoveryRanker) rank(ctx context.Context, query string, candid
 				break
 			}
 		} else if rejected == nil {
+			r.cache.put(key, ranking)
 			return ranking, nil
 		} else {
 			failures = append(failures, fmt.Sprintf("decision answer from %s/%s was rejected: %v", model.Provider, model.Model, rejected))

@@ -612,3 +612,52 @@ func TestListToolFilesDecisionRankerUnusableAnswerTriesFallbacks(t *testing.T) {
 		}
 	})
 }
+
+// TestListToolFilesDecisionRankerCachesUsableAnswers pins the spend bound: the
+// same query over the same visible tools is answered from the cache without a
+// decision call, while another query, a changed tool description or a failed
+// ranking is asked again.
+func TestListToolFilesDecisionRankerCachesUsableAnswers(t *testing.T) {
+	fail := false
+	fake := &fakeDecisions{answer: func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+		if fail {
+			return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "boom"}}
+		}
+		return decisionAnswers(map[string]float64{"servers/jira/create_issue.pyi": 0.9}, nil), nil
+	}}
+	mode := newDiscoveryCodeMode(schemas.CodeModeBindingLevelTool)
+	useDecisionRanker(t, mode, schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-5-nano"}, fake)
+	first := listToolFiles(t, mode, `{"query":"open a ticket"}`)
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	msg, err := mode.handleListToolFiles(ctx, schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-1"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Arguments: `{"query":"open a ticket"}`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := *msg.Content.ContentStr; got != first || len(fake.calls()) != 1 {
+		t.Fatalf("a repeated query must be answered from the cache, %d calls:\n%s", len(fake.calls()), got)
+	}
+	if calls := schemas.TakeMCPDiscoveryRankerCallsFromContext(ctx); len(calls) != 0 {
+		t.Fatalf("a cached answer makes no decision call to log, got %+v", calls)
+	}
+
+	listToolFiles(t, mode, `{"query":"file a bug"}`)
+	if len(fake.calls()) != 2 {
+		t.Fatalf("another query must be asked, got %d calls", len(fake.calls()))
+	}
+	manager := mode.clientManager.(*testClientManager)
+	manager.tools["jira"] = []schemas.ChatTool{discoveryTestTool("create_issue", "Create a ticket in a project board", "project", "summary")}
+	listToolFiles(t, mode, `{"query":"open a ticket"}`)
+	if len(fake.calls()) != 3 {
+		t.Fatalf("a changed tool must be ranked again, got %d calls", len(fake.calls()))
+	}
+
+	fail = true
+	listToolFiles(t, mode, `{"query":"close a ticket"}`)
+	listToolFiles(t, mode, `{"query":"close a ticket"}`)
+	if len(fake.calls()) != 5 {
+		t.Fatalf("a failed ranking must not be cached, got %d calls", len(fake.calls()))
+	}
+}
