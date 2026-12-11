@@ -412,7 +412,7 @@ Optional. Caps the total time of the request, including every retry, the backoff
 
 A value that is not a positive duration or number of seconds is ignored.
 
-The header does not apply to async requests (`/v1/async/*`): it bounds only the submit call, and the job itself runs on a fresh background context without this deadline.
+The header does not limit async jobs (`/v1/async/*`): the job record is created, and the job runs, on a fresh background context without this deadline. On an async submit or poll the header is only the deadline of that call's own context; a poll whose deadline passes during the job lookup answers 404.
 
 <Tabs>
 <Tab title="Gateway (cURL)">
