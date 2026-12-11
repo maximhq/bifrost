@@ -25,6 +25,7 @@ import (
 	"github.com/maximhq/bifrost/framework/kvstore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/plugins/maxim"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,8 +33,11 @@ import (
 )
 
 type testWSHandlerStore struct {
-	matcher         *lib.HeaderMatcher
-	allowDirectKeys bool
+	matcher              *lib.HeaderMatcher
+	allowDirectKeys      bool
+	allowStorageOverride bool
+	allowRawOverride     bool
+	captureClientIP      bool
 }
 
 func (s testWSHandlerStore) GetHeaderMatcher() *lib.HeaderMatcher {
@@ -60,11 +64,13 @@ func (s testWSHandlerStore) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 	return nil
 }
 
-func (s testWSHandlerStore) ShouldAllowPerRequestStorageOverride() bool      { return false }
-func (s testWSHandlerStore) ShouldAllowPerRequestRawOverride() bool          { return false }
+func (s testWSHandlerStore) ShouldAllowPerRequestStorageOverride() bool {
+	return s.allowStorageOverride
+}
+func (s testWSHandlerStore) ShouldAllowPerRequestRawOverride() bool          { return s.allowRawOverride }
 func (s testWSHandlerStore) ShouldAllowDirectKeys() bool                     { return s.allowDirectKeys }
 func (s testWSHandlerStore) ShouldSendExtraFieldsInHeaders() bool            { return false }
-func (s testWSHandlerStore) ShouldCaptureClientIP() bool                     { return false }
+func (s testWSHandlerStore) ShouldCaptureClientIP() bool                     { return s.captureClientIP }
 func (s testWSHandlerStore) IsProviderConfigured(schemas.ModelProvider) bool { return false }
 func (s testWSHandlerStore) GetMCPExternalServerURL() string                 { return "" }
 func (s testWSHandlerStore) GetMCPExternalClientURL() string                 { return "" }
@@ -179,6 +185,101 @@ func TestCreateBifrostContextFromHeaders_XiAPIKey(t *testing.T) {
 			t.Errorf("xi-api-key %q: credential kind = %q, want %q", value, got.Kind, wantKind)
 		}
 	}
+}
+
+// The per-request content storage headers are honoured at upgrade the same way as on HTTP: the
+// connection context carries the server's allow_per_request_content_storage_override decision and
+// the caller's values, and every realtime turn inherits both from the session context.
+func TestCreateBifrostContextFromHeaders_PerRequestStorageOverride(t *testing.T) {
+	headers := map[string][]string{
+		"x-bf-disable-content-logging":    {"true"},
+		"x-bf-store-raw-request-response": {"false"},
+	}
+	cases := map[string]struct {
+		store     testWSHandlerStore
+		wantAllow bool
+	}{
+		"override allowed":     {store: testWSHandlerStore{allowStorageOverride: true}, wantAllow: true},
+		"override not allowed": {store: testWSHandlerStore{}, wantAllow: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := createBifrostContextFromHeaders(tc.store, &sessionHeaders{headers: headers})
+			defer cancel()
+			turnCtx := newRealtimeTurnContext(ctx, "", "session-1", "", realtimeTurnSourceEI, "", nil)
+
+			for label, c := range map[string]*schemas.BifrostContext{"session": ctx, "turn": turnCtx} {
+				allow, ok := c.Value(schemas.BifrostContextKeyAllowPerRequestStorageOverride).(bool)
+				require.True(t, ok, "%s context must carry the allow-override decision", label)
+				assert.Equal(t, tc.wantAllow, allow, label)
+				assert.Equal(t, true, c.Value(schemas.BifrostContextKeyDisableContentLogging), label)
+				assert.Equal(t, false, c.Value(schemas.BifrostContextKeyStoreRawRequestResponse), label)
+			}
+		})
+	}
+}
+
+// A WebSocket session must read the upgrade request's headers the way an HTTP request reads
+// its own: the same headers sent to ConvertToBifrostContext and to the WebSocket path must leave
+// the same values on the context, since every realtime turn inherits the session's values.
+func TestCreateBifrostContextFromHeaders_MatchesHTTPContext(t *testing.T) {
+	store := testWSHandlerStore{allowStorageOverride: true, allowRawOverride: true, captureClientIP: true}
+	requestCtx := &fasthttp.RequestCtx{}
+	requestCtx.Request.SetRequestURI("/v1/realtime?model=openai/gpt-realtime&Tenant=acme")
+	for name, value := range map[string]string{
+		"Authorization":                   "bearer SK-BF-mixed-case",
+		"User-Agent":                      "realtime-client/1.0",
+		"X-Forwarded-For":                 "203.0.113.7, 10.0.0.1",
+		"baggage":                         "session-id=rt-parent",
+		"x-bf-disable-content-logging":    "true",
+		"x-bf-store-raw-request-response": "true",
+		"x-bf-send-back-raw-request":      "true",
+		"x-bf-send-back-raw-response":     "false",
+		"x-bf-api-key":                    " primary ",
+		"x-bf-api-key-id":                 " key-123 ",
+		"x-bf-session-id":                 "sticky-1",
+		"x-bf-session-ttl":                "90",
+		"x-bf-session-affinity":           "off",
+		"x-bf-dim-env":                    "prod",
+		"x-bf-dim-path":                   "ignored",
+		"x-bf-maxim-trace-id":             "trace-1",
+		"x-bf-maxim-feature":              "voice",
+	} {
+		requestCtx.Request.Header.Set(name, value)
+	}
+
+	httpCtx, httpCancel := lib.ConvertToBifrostContext(requestCtx, store)
+	defer httpCancel()
+	wsCtx, wsCancel := createBifrostContextFromHeaders(store, captureSessionHeaders(requestCtx))
+	defer wsCancel()
+	turnCtx := newRealtimeTurnContext(wsCtx, "", "session-1", "", realtimeTurnSourceEI, "", nil)
+
+	for _, key := range []any{
+		schemas.BifrostContextKeyVirtualKey,
+		schemas.BifrostContextKeyParentRequestID,
+		schemas.BifrostContextKeyAllowPerRequestStorageOverride,
+		schemas.BifrostContextKeyAllowPerRequestRawOverride,
+		schemas.BifrostContextKeyDisableContentLogging,
+		schemas.BifrostContextKeyStoreRawRequestResponse,
+		schemas.BifrostContextKeySendBackRawRequest,
+		schemas.BifrostContextKeySendBackRawResponse,
+		schemas.BifrostContextKeyAPIKeyName,
+		schemas.BifrostContextKeyAPIKeyID,
+		schemas.BifrostContextKeySessionID,
+		schemas.BifrostContextKeySessionTTL,
+		schemas.BifrostContextKeySessionAffinity,
+		schemas.BifrostContextKeyDimensions,
+		schemas.BifrostContextKey(maxim.TraceIDKey),
+		schemas.BifrostContextKey(maxim.TagsKey),
+		schemas.BifrostContextKeyClientIP,
+		schemas.BifrostContextKeyRequestQuery,
+	} {
+		want := httpCtx.Value(key)
+		require.NotNil(t, want, "HTTP context should set %v for this request", key)
+		assert.Equal(t, want, wsCtx.Value(key), "session context differs from HTTP for %v", key)
+		assert.Equal(t, want, turnCtx.Value(key), "turn context differs from HTTP for %v", key)
+	}
+	assert.Equal(t, "realtime-client/1.0", turnCtx.Value(schemas.BifrostContextKeyUserAgent))
 }
 
 // A caller's own provider key is honoured at upgrade under the same gate as on HTTP: the server
