@@ -160,6 +160,7 @@ Budgets and rate limits support flexible reset durations:
 - `1M` - 1 month
 - `1Q` - 1 quarter (budgets only)
 - `1Y` - 1 year
+- `never` - never resets on its own (see [Never-resetting limits](#never-resetting-limits))
 
 **Common Patterns:**
 - **Rate Limits**: `1m`, `1h`, `1d` for request throttling
@@ -168,6 +169,16 @@ Budgets and rate limits support flexible reset durations:
 <Note>
 `1Q` is available on **budgets only**. Rate limits carry no quarter definition, so a quarterly token or request limit is not offered.
 </Note>
+
+### Never-resetting limits
+
+Set `reset_duration` (or `token_reset_duration` / `request_reset_duration`) to `"never"` for a lifetime cap: usage only grows and the limit stays enforced. It works on every budget and rate-limit owner, and the token and request counters can each be `never` on their own.
+
+Combine it with a periodic window for layered limits, for example a `1M` budget of \$500 plus a `never` budget of \$5,000 on the same virtual key.
+
+- **Calendar alignment** has no effect on a `never` window: there is no boundary to snap to.
+- **Overrides** on a `never` budget last until removed. No cycle ever ends, so a `cycles` override, including one already active when the window changes to `never`, never counts down.
+- **Changing the window later** follows the usual rules: switching a `never` budget to a periodic window clears its accumulated usage at the next window boundary, which is within seconds if a boundary has already passed since its last reset.
 
 ### Calendar-aligned budgets
 
