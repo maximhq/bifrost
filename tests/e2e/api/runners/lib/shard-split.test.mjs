@@ -14,7 +14,7 @@
 //
 // Run directly: `node shard-split.test.mjs`.
 import assert from "node:assert";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve, join } from "node:path";
@@ -828,19 +828,6 @@ test("Soniox rows run only in the soniox partition", () => {
   assert.deepEqual(runFilter(["--provider", "soniox"], { source }), ["soniox-speech-native", "soniox-speech-openai-route", "soniox-transcription-openai-route", "soniox-models"]);
 });
 
-test("Gnani folder and model take precedence over provider names in prompts", () => {
-  const source = join(WORK, "source-gnani.json");
-  const item = { name: "Evon", request: { method: "POST", url: "http://localhost/openai/v1/chat/completions",
-    body: { mode: "raw", raw: JSON.stringify({ model: "gnani/evon-v3.5", messages: [{ role: "user", content: "Explain OpenRouter." }] }) } } };
-  const list = { name: "List Evon", request: { method: "GET", url: "http://localhost/v1/models?provider=gnani" } };
-  const collection = { info: { name: "providers" }, item: [item, { name: "451. Gnani AI", item: [list] }] };
-  writeFileSync(source, JSON.stringify(collection));
-  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "List Evon"]);
-  for (const other of ["openai", "openrouter"]) {
-    assert.deepEqual(runFilter(["--provider", other], { source }), []);
-  }
-});
-
 // Alchemy rows can name upstream vendors inside model ids (such as alchemy/openai/whisper-large-v3-turbo)
 // and mention OpenAI shapes in folder descriptions. They call Alchemy, so the openai partition must
 // not claim them and the alchemy partition must own them all.
@@ -895,6 +882,28 @@ test("Alchemy rows run only in the alchemy partition and openai excludes alchemy
   );
   assert.deepEqual(runFilter(["--provider", "alchemy"], { source }), ["alchemy-chat", "alchemy-whisper-transcription"]);
   assert.deepEqual(runFilter(["--provider", "openai"], { source }), ["openai-chat", "openai-chat-prompt-names-another-vendor"]);
+});
+
+test("Gnani folder and model take precedence over provider names in prompts", () => {
+  const source = join(WORK, "source-gnani.json");
+  const item = { name: "Evon", request: { method: "POST", url: "http://localhost/openai/v1/chat/completions",
+    body: { mode: "raw", raw: JSON.stringify({ model: "gnani/evon-v3.5", messages: [{ role: "user", content: "Explain OpenRouter." }] }) } } };
+  const list = { name: "List Evon", request: { method: "GET", url: "http://localhost/v1/models?provider=gnani" } };
+  const collection = { info: { name: "providers" }, item: [item, { name: "451. Gnani AI", item: [list] }] };
+  writeFileSync(source, JSON.stringify(collection));
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }).sort(), ["Evon", "List Evon"]);
+  for (const other of ["openai", "openrouter"]) {
+    assert.deepEqual(runFilter(["--provider", other], { source }), []);
+  }
+});
+
+test("an explicit Gnani run requires a key or the configured-gateway override", () => {
+  const result = spawnSync("make", [
+    "-o", "install-newman", "run-provider-harness-test", "PROVIDER=gnani",
+    "GNANI_API_KEY=", "GNANI_CONFIGURED=", "EXPOSE_ENV=:", "USE_NODE=:",
+  ], { cwd: dirname(MAKEFILE), encoding: "utf8", timeout: 10000 });
+  assert.strictEqual(result.status, 2, result.stderr);
+  assert.match(result.stderr, /Gnani harness requires GNANI_API_KEY or GNANI_CONFIGURED=1/);
 });
 
 rmSync(WORK, { recursive: true, force: true });
