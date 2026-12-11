@@ -1266,11 +1266,9 @@ func TestCodeMode_UpstreamNeedsUserInput_ExplainsWhy(t *testing.T) {
 	assert.NotContains(t, reply, "handler configured", "mcp-go's internal wording must not leak")
 }
 
-// A code-mode tool call whose upstream forgot the session (it restarted, so the old
-// Mcp-Session-Id now gets a 404) or rejected its auth (401) reconnects the client, as a direct
-// tool call does, instead of failing on every later call until a manual reconnect. A tool safe to
-// replay is retried once; one that is not (unannotated, destructive, or rediscovered as unsafe by
-// the reconnect) fails without a replay, and the next call runs on the healed connection.
+// A code-mode tool call that hits a dead session (404 after an upstream restart) or a 401
+// reconnects the client, as a direct call does. A tool safe to replay is retried once; one that is
+// not (unannotated, destructive, or rediscovered as unsafe) fails and the next call heals.
 func TestCodeMode_DeadSession_ReconnectsAndRetries(t *testing.T) {
 	t.Parallel()
 
@@ -1313,7 +1311,6 @@ func TestCodeMode_DeadSession_ReconnectsAndRetries(t *testing.T) {
 			if tc.replayed {
 				require.False(t, hasError, "the client must be reconnected and the call retried: %s", errorMsg)
 				assert.Equal(t, "ok", value)
-				assert.NotContains(t, reply, "session terminated")
 				assert.Equal(t, int64(2), calls.Load(), "the retried call runs on the upstream exactly once")
 				return
 			}

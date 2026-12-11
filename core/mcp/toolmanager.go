@@ -1345,6 +1345,14 @@ func (m *ToolsManager) recoverCall(
 	}
 	defer release()
 
+	// Discovery may have changed while the connection was acquired: as on the
+	// shared branch, serves judges the replay by the tool as discovery
+	// describes it now, and binds the retry to it.
+	if serves != nil && !serves(state) {
+		m.logger.Debug("%s Skipping retry for %s: the client no longer offers it as it did", MCPLogPrefix, label)
+		return false, false
+	}
+
 	retryCtx, cancel := context.WithTimeout(ctx, toolExecutionTimeout)
 	defer cancel()
 
