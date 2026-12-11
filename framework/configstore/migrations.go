@@ -636,6 +636,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
 	{IDs: []string{"add_entity_tables"}, run: migrationAddEntityTables},
 	{IDs: []string{"add_owner_columns"}, run: migrationAddOwnerColumns},
+	{IDs: []string{"drop_entity_type_plural_name"}, run: migrationDropEntityTypePluralName},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18713,22 +18714,7 @@ func migrationAddEntityTables(ctx context.Context, db *gorm.DB, logger schemas.L
 			if err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_link_primary ON governance_entity_links (child_type, child_id, parent_type) WHERE is_primary`).Error; err != nil {
 				return fmt.Errorf("create primary link index: %w", err)
 			}
-			seeds := []tables.TableEntityType{
-				{Slug: tables.EntityTypeTeam, Name: "Team", PluralName: "Teams", Icon: "building", Attachment: tables.EntityAttachmentUsers, BuiltIn: true, DisplayOrder: 0},
-				{Slug: tables.EntityTypeCustomer, Name: "Customer", PluralName: "Customers", Icon: "wallet-cards", Attachment: tables.EntityAttachmentEntities, ParsedMemberTypes: []string{tables.EntityTypeTeam}, BuiltIn: true, DisplayOrder: 100},
-			}
-			for i := range seeds {
-				var count int64
-				if err := tx.Model(&tables.TableEntityType{}).Where("slug = ?", seeds[i].Slug).Count(&count).Error; err != nil {
-					return err
-				}
-				if count == 0 {
-					if err := tx.Create(&seeds[i]).Error; err != nil {
-						return fmt.Errorf("seed entity type %s: %w", seeds[i].Slug, err)
-					}
-				}
-			}
-			return nil
+			return tables.EnsureBuiltInEntityTypes(tx, tables.EntityTypeTeam, tables.EntityTypeCustomer)
 		},
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
@@ -18789,5 +18775,20 @@ func migrationAddOwnerColumns(ctx context.Context, db *gorm.DB, logger schemas.L
 			}
 			return nil
 		},
+	})
+}
+
+// migrationDropEntityTypePluralName drops the entity type plural name: labels are pluralized when shown.
+// The column was NOT NULL with no default, so leaving it would refuse every new type.
+func migrationDropEntityTypePluralName(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "drop_entity_type_plural_name"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableEntityType{}, "plural_name")
+		},
+		Rollback: func(tx *gorm.DB) error { return nil },
 	})
 }

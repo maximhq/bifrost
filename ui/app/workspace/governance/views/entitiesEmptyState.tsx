@@ -4,6 +4,7 @@ import { DisabledReason } from "@/components/ui/disabledReason";
 import type { EntityType } from "@/lib/types/entities";
 import { entityTestIdPrefix } from "@/lib/utils/entityRbac";
 import { useTranslation } from "react-i18next";
+import { typePlural } from "@/lib/utils/entityTypeName";
 
 interface Props {
 	type: EntityType | undefined;
@@ -16,7 +17,7 @@ interface Props {
 export function EntitiesEmptyState({ type, entityType, canCreate, onAddClick }: Props) {
 	const { t } = useTranslation("governance");
 	const name = type?.name ?? entityType;
-	const plural = type?.plural_name || name;
+	const plural = typePlural(type, name);
 	const prefix = entityTestIdPrefix(entityType);
 	return (
 		<div
