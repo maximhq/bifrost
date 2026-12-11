@@ -376335,6 +376335,204 @@
           ]
         }
       ]
+    },
+    {
+      "name": "439. Retrieval grounding citations and file search forwarding (retrieval grounding)",
+      "description": "PR #9732 forwards the native Gemini fileSearch tool on /genai and keeps retrieval grounding (retrievedContext chunks and retrievalQueries) intact on every route.\n\n439.1 sends a fileSearch tool naming a store that does not exist: before the fix the tool was dropped and the call answered 200 ungrounded, now Google rejects the store with a 4xx. 439.2-439.4 are [PREVIEW] cases that need a real Vertex RAG corpus in the vertexRagCorpus collection variable (the same fixture as 155.11) and run only with include_preview=1. 439.2 pins url_citation annotations on /v1/chat/completions, 439.3 pins url_citation annotations on /v1/responses whose index is the position in the web_search_call sources, 439.4 pins retrievedContext.text and retrievalQueries on /genai. The native tool reaches the chat and responses routes through the top-level gemini_native_tools field, which the gateway collects as an extra param.",
+      "item": [
+        {
+          "name": "439.1 [EXPECT-4XX] gemini/gemini-2.5-flash fileSearch store that does not exist reaches Google (file search) - PR #9732",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"What does the store say?\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"fileSearch\": {\n        \"fileSearchStoreNames\": [\n          \"fileSearchStores/h439-does-not-exist\"\n        ]\n      }\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 64\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-2.5-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "gemini-2.5-flash:generateContent"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Google rejects the unknown file search store', function () { var t = pm.response.text(); pm.expect(t, 'rejection does not mention the store/file search: ' + t).to.match(/file.?search|store|not found|permission|retrieval/i); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "439.2 [PREVIEW] vertex/gemini-2.5-flash chat completions vertexRagStore over a real corpus returns url_citation annotations (rag corpora) - PR #9732",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What does the corpus say? Answer in two sentences from the corpus only.\"\n    }\n  ],\n  \"gemini_native_tools\": [\n    {\n      \"retrieval\": {\n        \"vertexRagStore\": {\n          \"ragResources\": [\n            {\n              \"ragCorpus\": \"{{vertexRagCorpus}}\"\n            }\n          ]\n        }\n      }\n    }\n  ],\n  \"max_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('chat vertexRagStore: 2xx', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400); });",
+                  "if (pm.response.code >= 400) { return; }",
+                  "var msg = pm.response.json().choices[0].message;",
+                  "pm.test('chat vertexRagStore: retrievedContext chunks surface as url_citation annotations', function () {",
+                  "  pm.expect(msg.annotations, 'no annotations: ' + pm.response.text().slice(0, 1200)).to.be.an('array').and.not.empty;",
+                  "  msg.annotations.forEach(function (a) {",
+                  "    pm.expect(a.type).to.eql('url_citation');",
+                  "    pm.expect(a.url_citation && a.url_citation.url, 'annotation missing url: ' + JSON.stringify(a)).to.be.a('string').and.not.empty;",
+                  "    pm.expect(a.url_citation.start_index, 'start_index').to.be.a('number');",
+                  "    pm.expect(a.url_citation.end_index, 'end_index').to.be.at.least(a.url_citation.start_index);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "439.3 [PREVIEW] vertex/gemini-2.5-flash responses vertexRagStore over a real corpus returns url_citation annotations indexed into the web_search_call sources (rag corpora) - PR #9732",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": \"What does the corpus say? Answer in two sentences from the corpus only.\",\n  \"gemini_native_tools\": [\n    {\n      \"retrieval\": {\n        \"vertexRagStore\": {\n          \"ragResources\": [\n            {\n              \"ragCorpus\": \"{{vertexRagCorpus}}\"\n            }\n          ]\n        }\n      }\n    }\n  ],\n  \"max_output_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses vertexRagStore: 2xx', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400); });",
+                  "if (pm.response.code >= 400) { return; }",
+                  "var output = pm.response.json().output || [];",
+                  "var search = output.filter(function (i) { return i.type === 'web_search_call'; })[0];",
+                  "var annotations = [];",
+                  "output.forEach(function (item) { (item.content || []).forEach(function (b) { (b.annotations || []).forEach(function (a) { annotations.push(a); }); }); });",
+                  "pm.test('responses vertexRagStore: retrieval surfaces as a web_search_call with sources', function () {",
+                  "  pm.expect(search, 'no web_search_call: ' + pm.response.text().slice(0, 1200)).to.be.an('object');",
+                  "  pm.expect(search.action.sources, 'no sources').to.be.an('array').and.not.empty;",
+                  "});",
+                  "pm.test('responses vertexRagStore: every url_citation index points at its source in the web_search_call', function () {",
+                  "  pm.expect(annotations, 'no annotations: ' + pm.response.text().slice(0, 1200)).to.not.be.empty;",
+                  "  annotations.forEach(function (a) {",
+                  "    pm.expect(a.type).to.eql('url_citation');",
+                  "    pm.expect(a.index, 'annotation index: ' + JSON.stringify(a)).to.be.a('number');",
+                  "    pm.expect(search.action.sources[a.index], 'index out of range: ' + JSON.stringify(a)).to.be.an('object');",
+                  "    pm.expect(a.url, 'url differs from sources[index]').to.eql(search.action.sources[a.index].url);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "439.4 [PREVIEW] vertex/gemini-2.5-flash genai vertexRagStore over a real corpus returns retrievedContext text and retrievalQueries (rag corpora) - PR #9732",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"What does the corpus say?\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"retrieval\": {\n        \"vertexRagStore\": {\n          \"ragResources\": [\n            {\n              \"ragCorpus\": \"{{vertexRagCorpus}}\"\n            }\n          ]\n        }\n      }\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 512\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-2.5-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "gemini-2.5-flash:generateContent"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('genai vertexRagStore: 2xx', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400); });",
+                  "if (pm.response.code >= 400) { return; }",
+                  "var gm = ((pm.response.json().candidates || [])[0] || {}).groundingMetadata;",
+                  "pm.test('genai vertexRagStore: groundingMetadata survives the round trip', function () { pm.expect(gm, 'no groundingMetadata: ' + pm.response.text().slice(0, 1200)).to.be.an('object'); });",
+                  "pm.test('genai vertexRagStore: retrievedContext chunks keep their text', function () {",
+                  "  var chunks = (gm.groundingChunks || []).filter(function (c) { return c.retrievedContext; });",
+                  "  pm.expect(chunks, 'no retrievedContext chunks: ' + JSON.stringify(gm).slice(0, 1200)).to.not.be.empty;",
+                  "  pm.expect(chunks.some(function (c) { return typeof c.retrievedContext.text === 'string' && c.retrievedContext.text.length > 0; }), 'no retrievedContext.text: ' + JSON.stringify(chunks).slice(0, 1200)).to.eql(true);",
+                  "});",
+                  "pm.test('genai vertexRagStore: retrievalQueries are returned', function () { pm.expect(gm.retrievalQueries, 'no retrievalQueries: ' + JSON.stringify(gm).slice(0, 1200)).to.be.an('array').and.not.empty; });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
