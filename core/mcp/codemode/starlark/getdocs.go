@@ -71,6 +71,7 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	// every server the caller sees, and code mode is checked only for the server they name.
 	var matchedClientName string
 	var matchedTool *schemas.ChatTool
+	toolNames := toolNameCache{}
 	requestedServer := serverName
 	match := func(servers []string) *schemas.ChatMessage {
 		var toolCandidates []string
@@ -89,8 +90,9 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 		}
 		matchedClientName = clientName
 		tools := availableToolsPerClient[clientName]
+		server := toolNames.of(clientName, tools)
 		for _, candidate := range toolCandidates {
-			if i := findToolReference(tools, candidate, clientName); i >= 0 {
+			if i := findToolReference(tools, server, candidate, clientName); i >= 0 {
 				matchedTool = &tools[i]
 				break
 			}
@@ -124,7 +126,7 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	// Handle tool not found
 	if matchedTool == nil {
 		tools := availableToolsPerClient[matchedClientName]
-		names := callableChatToolNames(matchedClientName, tools)
+		names := toolNames.of(matchedClientName, tools).names
 		var availableTools []string
 		for _, tool := range tools {
 			if tool.Function != nil {
@@ -139,7 +141,7 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	}
 
 	// Generate detailed documentation using generateTypeDefinitions
-	docContent := generateTypeDefinitions(matchedClientName, []schemas.ChatTool{*matchedTool}, callableChatToolNames(matchedClientName, availableToolsPerClient[matchedClientName]), true, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
+	docContent := generateTypeDefinitions(matchedClientName, []schemas.ChatTool{*matchedTool}, toolNames.of(matchedClientName, availableToolsPerClient[matchedClientName]).names, true, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
 
 	return createToolResponseMessage(toolCall, docContent, false), nil
 }
@@ -192,7 +194,7 @@ func stripServerPrefix(tool, server string) string {
 // generateTypeDefinitions generates Python documentation with docstrings from ChatTool schemas.
 // jsonModuleAvailable says whether the sandbox's json module is reachable, so the docs only point at
 // json.decode when a script can call it.
-// names maps each raw tool name to its callable name (see callableToolNames).
+// names maps each raw tool name to its callable name (see callableChatToolNames).
 func generateTypeDefinitions(clientName string, tools []schemas.ChatTool, names map[string]string, isToolLevel bool, instructions string, jsonModuleAvailable bool) string {
 	var sb strings.Builder
 

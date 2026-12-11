@@ -831,7 +831,7 @@ func TestAutoExecuteAllowListResolvesCollidingCallableNames(t *testing.T) {
 		{allowed: []string{"get_user"}, allow: []string{"get_user"}, block: []string{"get_user_2"}},
 		{allowed: []string{"get-user", "get_user"}, allow: []string{"get_user", "get_user_2"}},
 	} {
-		clientNames, allowed := buildAllowedAutoExecutionTools(ctx, &collidingCodeModeClientManager{autoExecute: tc.allowed})
+		clientNames, allowed := buildAllowedAutoExecutionTools(ctx, &collidingCodeModeClientManager{autoExecute: tc.allowed}, map[string]bool{"crm": true})
 		for _, name := range tc.allow {
 			if !isToolCallAllowedForCodeMode("crm", name, clientNames, allowed) {
 				t.Errorf("tools_to_auto_execute %v: crm.%s was not auto-executable (allowed: %v)", tc.allowed, name, allowed)
@@ -884,6 +884,64 @@ func TestAutoExecuteAllowListResolvesCollidingCallableNames(t *testing.T) {
 		}
 		if executed != tc.runs {
 			t.Errorf("%s with tools_to_auto_execute [get-user]: executed = %v, want %v", tc.code, executed, tc.runs)
+		}
+	}
+}
+
+// manyCodeModeClients serves 8 code mode servers of 100 tools each, every one with a
+// restricted tools_to_auto_execute list.
+type manyCodeModeClients struct {
+	MockClientManager
+	tools map[string][]schemas.ChatTool
+}
+
+func newManyCodeModeClients() *manyCodeModeClients {
+	m := &manyCodeModeClients{tools: map[string][]schemas.ChatTool{}}
+	for s := range 8 {
+		server := fmt.Sprintf("server%d", s)
+		for i := range 100 {
+			m.tools[server] = append(m.tools[server], schemas.ChatTool{Function: &schemas.ChatToolFunction{Name: fmt.Sprintf("%s-tool-%d", server, i)}})
+		}
+	}
+	return m
+}
+
+func (m *manyCodeModeClients) GetToolPerClient(context.Context) map[string][]schemas.ChatTool {
+	return m.tools
+}
+
+func (m *manyCodeModeClients) GetClientByName(name string) *schemas.MCPClientState {
+	if _, ok := m.tools[name]; !ok {
+		return nil
+	}
+	return &schemas.MCPClientState{Name: name, ExecutionConfig: &schemas.MCPClientConfig{
+		Name: name, IsCodeModeClient: true, ToolsToExecute: []string{"*"}, ToolsToAutoExecute: []string{"tool-0"},
+	}}
+}
+
+// BenchmarkExecuteAgentForChatRequest_ExecuteToolCodeCheck measures the auto-execute check of an
+// executeToolCode call that touches one of 8 servers with 800 tools between them. The call is not
+// auto-executable, so the turn is handed back for approval and nothing runs.
+func BenchmarkExecuteAgentForChatRequest_ExecuteToolCodeCheck(b *testing.B) {
+	arguments, _ := json.Marshal(map[string]string{"code": "result = server3.tool_1()"})
+	response := &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+		FinishReason: schemas.Ptr("tool_calls"),
+		ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{
+			Role: schemas.ChatMessageRoleAssistant,
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+				ID:       schemas.Ptr("call_code"),
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(ToolTypeExecuteToolCode), Arguments: string(arguments)},
+			}}},
+		}},
+	}}}
+	req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4"}
+	executor := &AgentModeExecutor{logger: &MockLogger{}}
+	clients := newManyCodeModeClients()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, response, nil, nil, nil, clients); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

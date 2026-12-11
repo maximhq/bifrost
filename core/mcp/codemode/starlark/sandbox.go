@@ -110,7 +110,7 @@ func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code stri
 		members := starlark.StringDict{}
 		// The same bindings the agent's auto-execute check reads: each tool's
 		// callable name, plus compatibility aliases no callable name takes.
-		names := callableToolNames(client, tools)
+		names, toolBindings := codemcp.CodeModeToolNames(client, tools)
 		builtins := make(map[string]*starlark.Builtin, len(tools))
 		for _, tool := range tools {
 			if _, done := builtins[tool]; done {
@@ -159,7 +159,7 @@ func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code stri
 				})
 			builtins[tool] = fn
 		}
-		for identifier, tool := range codemcp.CodeModeBindings(client, tools) {
+		for identifier, tool := range toolBindings {
 			members[identifier] = builtins[tool]
 		}
 		predeclared[client] = starlarkstruct.FromStringDict(starlark.String(client), members)

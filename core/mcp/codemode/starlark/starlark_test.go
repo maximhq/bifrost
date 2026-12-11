@@ -1556,6 +1556,26 @@ func BenchmarkCodeModeExecution(b *testing.B) {
 	}
 }
 
+// BenchmarkCodeModeExecutionManyTools runs one tool call on a server with 800 bound tools, so
+// it measures what binding every tool's callable name costs per run.
+func BenchmarkCodeModeExecutionManyTools(b *testing.B) {
+	tools := make([]string, 800)
+	for i := range tools {
+		tools[i] = "server-tool_" + strconv.Itoa(i)
+	}
+	bindings := map[string][]string{"server": tools}
+	call := func(_ context.Context, _, _ string, args map[string]interface{}, _ func(string)) (interface{}, error) {
+		return args, nil
+	}
+	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
+	b.ReportAllocs()
+	for b.Loop() {
+		if result := runSandbox(context.Background(), limits, "result = server.tool_7(value=7)", bindings, call); result.Errors != nil {
+			b.Fatal(result.Errors.Message)
+		}
+	}
+}
+
 func mustStarlarkToGo(t *testing.T, v starlark.Value) interface{} {
 	t.Helper()
 	thread := newSandboxThread(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults())

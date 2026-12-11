@@ -85,9 +85,10 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 	var matchedTools []schemas.ChatTool
 	var serverName string
 	var isToolLevel bool
+	toolNames := toolNameCache{}
 	match := func(servers []string) *schemas.ChatMessage {
 		var toolName string
-		serverName, toolName, isToolLevel = resolveVFSFilePath(fileName, servers, availableToolsPerClient)
+		serverName, toolName, isToolLevel = resolveVFSFilePath(fileName, servers, availableToolsPerClient, toolNames)
 		clientName, candidates := s.matchCodeModeServer(ctx, availableToolsPerClient, serverName)
 		if len(candidates) > 1 {
 			errorMsg := fmt.Sprintf("Multiple servers match filename '%s':\n", fileName)
@@ -105,9 +106,10 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 
 		if isToolLevel {
 			// Tool-level: filter to specific tool
-			i := findToolReference(tools, toolName, clientName)
+			server := toolNames.of(clientName, tools)
+			i := findToolReference(tools, server, toolName, clientName)
 			if i < 0 {
-				names := callableChatToolNames(clientName, tools)
+				names := server.names
 				errorMsg := fmt.Sprintf("Tool '%s' not found in server '%s'. Available tools in this server are:\n", toolName, clientName)
 				for _, tool := range tools {
 					if tool.Function != nil {
@@ -151,7 +153,7 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 	}
 
 	// Generate compact Python signatures
-	fileContent := generateCompactSignatures(matchedClientName, matchedTools, callableChatToolNames(matchedClientName, availableToolsPerClient[matchedClientName]), isToolLevel, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
+	fileContent := generateCompactSignatures(matchedClientName, matchedTools, toolNames.of(matchedClientName, availableToolsPerClient[matchedClientName]).names, isToolLevel, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
 	lines := strings.Split(fileContent, "\n")
 	totalLines := len(lines)
 
@@ -315,16 +317,17 @@ func trimVFSPath(p string, servers []string) (trimmed string, hadStubExtension b
 
 // resolveVFSFilePath parses fileName like parseVFSFilePath, but first tries it with a ".py"
 // suffix kept, so "codey.report.py()" reads tool "report.py" when codey has one and falls
-// back to tool "report" otherwise. toolsPerClient holds the connected servers' tools. Only a
-// path that still ends in ".py" needs that tool scan; any other path parses directly.
-func resolveVFSFilePath(fileName string, servers []string, toolsPerClient map[string][]schemas.ChatTool) (serverName, toolName string, isToolLevel bool) {
+// back to tool "report" otherwise. toolsPerClient holds the connected servers' tools, and
+// toolNames the call's names of their tools. Only a path that still ends in ".py" needs that
+// tool scan; any other path parses directly.
+func resolveVFSFilePath(fileName string, servers []string, toolsPerClient map[string][]schemas.ChatTool, toolNames toolNameCache) (serverName, toolName string, isToolLevel bool) {
 	trimmed, hadStubExtension := trimVFSPath(fileName, servers)
 	if !strings.HasSuffix(trimmed, ".py") {
 		return parseVFSBasePath(trimmed, servers)
 	}
 	if server, tool, toolLevel := parseVFSBasePath(trimmed, servers); toolLevel {
 		for clientName, tools := range toolsPerClient {
-			if strings.EqualFold(clientName, server) && isKnownServer(clientName, servers) && findToolReference(tools, tool, clientName) >= 0 {
+			if strings.EqualFold(clientName, server) && isKnownServer(clientName, servers) && findToolReference(tools, toolNames.of(clientName, tools), tool, clientName) >= 0 {
 				return server, tool, true
 			}
 		}
@@ -395,7 +398,7 @@ func parseVFSBasePath(basePath string, servers []string) (serverName, toolName s
 }
 
 // generateCompactSignatures generates compact Python function signatures for tools.
-// names maps each raw tool name to its callable name (see callableToolNames).
+// names maps each raw tool name to its callable name (see callableChatToolNames).
 // jsonModuleAvailable says whether the sandbox's json module is reachable (see generateTypeDefinitions).
 func generateCompactSignatures(clientName string, tools []schemas.ChatTool, names map[string]string, isToolLevel bool, instructions string, jsonModuleAvailable bool) string {
 	var sb strings.Builder
