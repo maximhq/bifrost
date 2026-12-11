@@ -1534,6 +1534,7 @@ func (brr *BifrostResponsesRequest) ToChatRequest() *BifrostChatRequest {
 	if brr == nil {
 		return &BifrostChatRequest{}
 	}
+	brr = brr.HoistPerMessageEffort()
 
 	bcr := &BifrostChatRequest{
 		Provider:  brr.Provider,

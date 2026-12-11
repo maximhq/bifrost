@@ -119,6 +119,107 @@ func TestAnthropicBillingHeaderAfterEffortOnlyItems(t *testing.T) {
 	})
 }
 
+// TestPerMessageEffortInEffect pins Anthropic's position rules for per-message effort
+// (https://platform.claude.com/docs/en/build-with-claude/effort-per-message), in the shapes
+// Pi sends: a marker before every assistant turn plus a trailing one with the active level.
+func TestPerMessageEffortInEffect(t *testing.T) {
+	user := func(text string) ResponsesMessage {
+		return ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr(text)}}
+	}
+	marker := func(effort string) ResponsesMessage {
+		return ResponsesMessage{
+			Type:         Ptr(ResponsesMessageTypeMessage),
+			Role:         Ptr(ResponsesInputMessageRoleSystem),
+			Content:      &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{}},
+			OutputConfig: &ResponsesMessageOutputConfig{Effort: Ptr(effort)},
+		}
+	}
+	assistant := ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleAssistant), Content: &ResponsesMessageContent{ContentStr: Ptr("ok")}}
+	call := ResponsesMessage{Type: Ptr(ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &ResponsesToolMessage{CallID: Ptr("c1"), Name: Ptr("read")}}
+	result := ResponsesMessage{Type: Ptr(ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &ResponsesToolMessage{CallID: Ptr("c1")}}
+	reminder := ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleSystem), Content: &ResponsesMessageContent{ContentStr: Ptr("be terse")}}
+
+	for _, tc := range []struct {
+		name  string
+		input []ResponsesMessage
+		want  string
+	}{
+		{"no marker", []ResponsesMessage{user("hi")}, ""},
+		{"trailing marker after a new user turn sets this reply", []ResponsesMessage{user("hi"), marker("xhigh")}, "xhigh"},
+		{"leading marker applies from the first user turn", []ResponsesMessage{marker("low"), user("hi")}, "low"},
+		{"marker after an assistant turn waits", []ResponsesMessage{user("hi"), assistant, marker("xhigh")}, ""},
+		{"waiting marker applies at the next user turn", []ResponsesMessage{user("hi"), assistant, marker("xhigh"), user("again")}, "xhigh"},
+		{"level holds across a tool loop", []ResponsesMessage{user("hi"), marker("high"), call, result, marker("high"), call, result}, "high"},
+		{"change after a tool result waits for new input", []ResponsesMessage{user("hi"), marker("high"), call, result, marker("xhigh")}, "high"},
+		{"tool result plus new text is new input", []ResponsesMessage{user("hi"), marker("high"), call, result, user("also tests"), marker("xhigh")}, "xhigh"},
+		{"system text between user turn and marker is transparent", []ResponsesMessage{user("hi"), reminder, marker("max")}, "max"},
+		{"later marker on the same turn wins", []ResponsesMessage{user("hi"), marker("low"), marker("medium")}, "medium"},
+		{"text-bearing system message can carry the change", []ResponsesMessage{user("hi"), {Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleDeveloper), Content: &ResponsesMessageContent{ContentStr: Ptr("r")}, OutputConfig: &ResponsesMessageOutputConfig{Effort: Ptr("low")}}}, "low"},
+		{"empty user message is not new input", []ResponsesMessage{user("hi"), assistant, marker("xhigh"), {Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr("")}}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, PerMessageEffortInEffect(tc.input))
+		})
+	}
+}
+
+// TestHoistPerMessageEffort covers the wire-neutral fallback every provider without per-message
+// effort uses: the marker is dropped and the reply runs at the level in effect.
+func TestHoistPerMessageEffort(t *testing.T) {
+	newReq := func(reasoning *ResponsesParametersReasoning) *BifrostResponsesRequest {
+		var input []ResponsesMessage
+		require.NoError(t, json.Unmarshal([]byte(`[
+			{"type":"message","role":"user","content":"Review this diff."},
+			{"type":"message","role":"system","content":"reminder","output_config":{"effort":"medium"}},
+			{"type":"message","role":"system","content":[],"output_config":{"effort":"xhigh"}}
+		]`), &input))
+		r := &BifrostResponsesRequest{Provider: OpenAI, Model: "m", Input: input}
+		if reasoning != nil {
+			r.Params = &ResponsesParameters{Reasoning: reasoning}
+		}
+		return r
+	}
+
+	t.Run("drops markers and sets the level in effect without touching the caller", func(t *testing.T) {
+		r := newReq(&ResponsesParametersReasoning{Effort: Ptr("low"), Summary: Ptr("auto")})
+		before, err := MarshalSorted(r)
+		require.NoError(t, err)
+
+		out := r.HoistPerMessageEffort()
+		require.Len(t, out.Input, 2)
+		assert.Nil(t, out.Input[1].OutputConfig, "text-bearing system item keeps its text, sheds the override")
+		assert.Equal(t, "reminder", *out.Input[1].Content.ContentStr)
+		assert.Equal(t, "xhigh", *out.Params.Reasoning.Effort)
+		assert.Equal(t, "auto", *out.Params.Reasoning.Summary)
+
+		after, err := MarshalSorted(r)
+		require.NoError(t, err)
+		assert.JSONEq(t, string(before), string(after), "caller's request was modified")
+	})
+
+	t.Run("creates reasoning when the request has none", func(t *testing.T) {
+		out := newReq(nil).HoistPerMessageEffort()
+		require.NotNil(t, out.Params)
+		assert.Equal(t, "xhigh", *out.Params.Reasoning.Effort)
+	})
+
+	for _, off := range []*ResponsesParametersReasoning{{Effort: Ptr("none")}, {Type: Ptr("between_tools"), Effort: Ptr("high")}} {
+		t.Run("thinking off keeps the request-level effort", func(t *testing.T) {
+			r := newReq(off)
+			out := r.HoistPerMessageEffort()
+			require.Len(t, out.Input, 2)
+			assert.Same(t, r.Params, out.Params)
+		})
+	}
+
+	t.Run("no marker returns the request itself", func(t *testing.T) {
+		r := &BifrostResponsesRequest{Input: []ResponsesMessage{{Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr("hi")}}}}
+		assert.Same(t, r, r.HoistPerMessageEffort())
+		var nilReq *BifrostResponsesRequest
+		assert.Nil(t, nilReq.HoistPerMessageEffort())
+	})
+}
+
 func TestAnthropicBillingHeaderRestoresPositionsAndCacheMarkers(t *testing.T) {
 	header := "x-anthropic-billing-header: cc_version=2.1.270.42c;"
 	block := func(text string) ResponsesMessageContentBlock {
@@ -353,6 +454,37 @@ func TestBifrostResponsesStreamResponseSignatureOnlyReasoningDeltaHasDelta(t *te
 			assert.False(t, gjson.GetBytes(encoded, "delta").Exists(), "%s: %s", typ, encoded)
 		}
 	})
+}
+
+// BenchmarkHoistPerMessageEffort measures the per-request cost the converters without per-message
+// effort now pay: a scan with no allocation when no item carries OutputConfig (the common case),
+// and one input copy when a client such as Pi sends markers.
+func BenchmarkHoistPerMessageEffort(b *testing.B) {
+	conversation := func(markers bool) *BifrostResponsesRequest {
+		var input []ResponsesMessage
+		for i := range 100 {
+			if markers {
+				input = append(input, ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleSystem), Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{}}, OutputConfig: &ResponsesMessageOutputConfig{Effort: Ptr("high")}})
+			}
+			input = append(input,
+				ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleAssistant), Content: &ResponsesMessageContent{ContentStr: Ptr(fmt.Sprintf("reply %d", i))}},
+				ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr(fmt.Sprintf("turn %d", i))}},
+			)
+		}
+		return &BifrostResponsesRequest{Input: input, Params: &ResponsesParameters{Reasoning: &ResponsesParametersReasoning{Effort: Ptr("low")}}}
+	}
+	for _, tc := range []struct {
+		name    string
+		markers bool
+	}{{"no_marker_200_items", false}, {"pi_markers_300_items", true}} {
+		r := conversation(tc.markers)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = r.HoistPerMessageEffort()
+			}
+		})
+	}
 }
 
 func BenchmarkBifrostResponsesStreamResponseMarshalReasoningDelta(b *testing.B) {

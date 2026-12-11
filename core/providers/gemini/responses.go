@@ -148,6 +148,7 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 	}
 
 	bifrostReq.Model = NormalizeModelName(bifrostReq.Model)
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
 	// Create the base Gemini generation request
 	geminiReq := &GeminiGenerationRequest{

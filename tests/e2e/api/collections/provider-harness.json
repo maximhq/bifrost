@@ -185646,7 +185646,7 @@
           }
         },
         {
-          "name": "anthropic/claude-opus-4-8 /anthropic/v1/messages per-message effort override dropped fail-soft on a model without per-turn effort - per-message-effort",
+          "name": "anthropic/claude-opus-4-8 /anthropic/v1/messages per-message effort override dropped and its level moved to the top level on a model without per-turn effort - per-message-effort",
           "event": [
             {
               "listen": "test",
@@ -185662,11 +185662,11 @@
                   "",
                   "// Opus 4.8 accepts mid-conversation system messages but not per-turn effort (Anthropic 400s",
                   "// \"output_config.effort requires a model that supports per-turn effort\"), so the override is",
-                  "// dropped instead of forwarded into a guaranteed rejection; the top-level effort still applies.",
-                  "pm.test('anthropic claude-opus-4-8 per-message effort override is dropped fail-soft (200, override not forwarded)', function () {",
+                  "// dropped instead of forwarded into a guaranteed rejection, and the reply runs at its level (low).",
+                  "pm.test('anthropic claude-opus-4-8 per-message effort override is dropped and runs the reply at its level (200, top-level low)', function () {",
                   "  pm.expect(pm.response.code, 'want 200; a 400 means the per-message override was forwarded to a model without per-turn effort support: ' + txt.slice(0, 400)).to.eql(200);",
                   "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
-                  "  pm.expect(rr.output_config && rr.output_config.effort, 'top-level output_config.effort must stay high: ' + wire.slice(0, 400)).to.eql('high');",
+                  "  pm.expect(rr.output_config && rr.output_config.effort, 'top-level output_config.effort must carry the per-message level: ' + wire.slice(0, 400)).to.eql('low');",
                   "  var msgs = Array.isArray(rr.messages) ? rr.messages : [];",
                   "  var forwarded = msgs.filter(function (m) { return m && m.role === 'system'; });",
                   "  pm.expect(forwarded.length, 'effort-only system message must not be forwarded to a model without per-turn effort support: ' + wire.slice(0, 600)).to.eql(0);",
@@ -186094,7 +186094,7 @@
           }
         },
         {
-          "name": "vertex/claude-opus-5-5 Claude Code passthrough text-bearing system item with output_config (Claude Code 2.1.285 shape) - per-message effort stripped for Vertex - per-message-effort",
+          "name": "vertex/claude-opus-5-5 Claude Code passthrough text-bearing system item with output_config (Claude Code 2.1.285 shape) - per-message effort forwarded natively to Vertex - per-message-effort",
           "event": [
             {
               "listen": "test",
@@ -186105,10 +186105,11 @@
                   "var body = {};",
                   "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
                   "",
-                  "// Claude Code (claude-cli UA) takes the raw-body passthrough. Vertex has no per-message effort",
-                  "// and rejected the nested field with 'messages.1.output_config: Extra inputs are not permitted'.",
-                  "// Bifrost now strips messages[].output_config off Anthropic direct (StripUnsupportedFieldsFromRawBody),",
-                  "// keeping the system text and the top-level output_config.effort; effort-only system items are dropped.",
+                  "// Claude Code (claude-cli UA) takes the raw-body passthrough. Vertex takes per-message effort",
+                  "// natively with the mid-conversation-output-config beta (verified live 2026-12-09), so",
+                  "// messages[].output_config is forwarded and the gateway injects the beta. Before, Bifrost",
+                  "// stripped the field. The passthrough echoes Vertex's body verbatim, so the wire is pinned by the",
+                  "// [EXPECT-400] bad-level case in folder 450 instead.",
                   "pm.test('vertex/claude-opus-5-5 Claude Code passthrough text-bearing system item with output_config (Claude Code 2.1.285 shape): accepted (200 with text)', function () {",
                   "  pm.expect(txt, 'per-message output_config reached Vertex: ' + txt.slice(0, 400)).to.not.include('Extra inputs are not permitted');",
                   "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
@@ -186157,7 +186158,7 @@
           }
         },
         {
-          "name": "vertex/claude-sonnet-5-5 Claude Code passthrough text-bearing system item with output_config (Claude Code 2.1.285 shape) - per-message effort stripped for Vertex - per-message-effort",
+          "name": "vertex/claude-sonnet-5-5 Claude Code passthrough text-bearing system item with output_config (Claude Code 2.1.285 shape) - per-message effort forwarded natively to Vertex - per-message-effort",
           "event": [
             {
               "listen": "test",
@@ -186168,10 +186169,11 @@
                   "var body = {};",
                   "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
                   "",
-                  "// Claude Code (claude-cli UA) takes the raw-body passthrough. Vertex has no per-message effort",
-                  "// and rejected the nested field with 'messages.1.output_config: Extra inputs are not permitted'.",
-                  "// Bifrost now strips messages[].output_config off Anthropic direct (StripUnsupportedFieldsFromRawBody),",
-                  "// keeping the system text and the top-level output_config.effort; effort-only system items are dropped.",
+                  "// Claude Code (claude-cli UA) takes the raw-body passthrough. Vertex takes per-message effort",
+                  "// natively with the mid-conversation-output-config beta (verified live 2026-12-09), so",
+                  "// messages[].output_config is forwarded and the gateway injects the beta. Before, Bifrost",
+                  "// stripped the field. The passthrough echoes Vertex's body verbatim, so the wire is pinned by the",
+                  "// [EXPECT-400] bad-level case in folder 450 instead.",
                   "pm.test('vertex/claude-sonnet-5-5 Claude Code passthrough text-bearing system item with output_config (Claude Code 2.1.285 shape): accepted (200 with text)', function () {",
                   "  pm.expect(txt, 'per-message output_config reached Vertex: ' + txt.slice(0, 400)).to.not.include('Extra inputs are not permitted');",
                   "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
@@ -186220,7 +186222,7 @@
           }
         },
         {
-          "name": "vertex/claude-fable-5-1 Claude Code passthrough effort-only system item - per-message effort stripped for Vertex - per-message-effort",
+          "name": "vertex/claude-fable-5-1 Claude Code passthrough effort-only system item - per-message effort forwarded natively to Vertex - per-message-effort",
           "event": [
             {
               "listen": "test",
@@ -186231,10 +186233,11 @@
                   "var body = {};",
                   "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
                   "",
-                  "// Claude Code (claude-cli UA) takes the raw-body passthrough. Vertex has no per-message effort",
-                  "// and rejected the nested field with 'messages.1.output_config: Extra inputs are not permitted'.",
-                  "// Bifrost now strips messages[].output_config off Anthropic direct (StripUnsupportedFieldsFromRawBody),",
-                  "// keeping the system text and the top-level output_config.effort; effort-only system items are dropped.",
+                  "// Claude Code (claude-cli UA) takes the raw-body passthrough. Vertex takes per-message effort",
+                  "// natively with the mid-conversation-output-config beta (verified live 2026-12-09), so",
+                  "// messages[].output_config is forwarded and the gateway injects the beta. Before, Bifrost",
+                  "// stripped the field. The passthrough echoes Vertex's body verbatim, so the wire is pinned by the",
+                  "// [EXPECT-400] bad-level case in folder 450 instead.",
                   "pm.test('vertex/claude-fable-5-1 Claude Code passthrough effort-only system item: accepted (200 with text)', function () {",
                   "  pm.expect(txt, 'per-message output_config reached Vertex: ' + txt.slice(0, 400)).to.not.include('Extra inputs are not permitted');",
                   "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
@@ -380879,6 +380882,618 @@
                 "model",
                 "global.anthropic.claude-sonnet-5-5",
                 "invoke-with-response-stream"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "450. Per-message effort runs the reply at the requested level on every host (per-message effort level)",
+      "description": "Pi (supportsMidConvoEffort, ai >= 1.5.0) pins the top-level output_config.effort to \"low\" for prompt caching and puts the active level in a trailing effort-only system message ({\"role\":\"system\",\"content\":[],\"output_config\":{\"effort\":\"xhigh\"}}) under beta mid-conversation-output-config-2026-07-01. Where per-message effort was unsupported, Bifrost dropped the message without moving its level up, so Bedrock, Azure and Vertex ran every request at \"low\" with a 200 and no warning. Per-message effort was also gated to Anthropic direct only and missed Haiku 5.5 (#9729), Fable 5.2 and Mythos 5.2.\n\nThe fix (1) forwards the marker natively wherever the docs' availability table lists the pair and a live probe accepted it (Claude API, Vertex, Foundry, Bedrock InvokeModel, Bedrock Mantle) and (2) everywhere else drops it and runs the reply at the level in effect, chosen by Anthropic's position rule: a change directly after a user turn with new input sets that reply's level, anywhere else it waits for the next such turn. That covers Bedrock Converse, unsupported Claude pairs on the Anthropic wire, and the OpenAI, Gemini and chat-fallback converters.\n\nCases: native forwarding with the top level kept on Anthropic Haiku 5.5, Vertex Opus 5.5 and Foundry Sonnet 5.5; the level moved to the top level on Bedrock Converse Opus 5.5 and on Mantle Opus 5 (Bedrock rejects the per-message form on Opus 5); /v1/responses routed to OpenAI carries the level as reasoning.effort; two streaming variants complete; a Claude Code passthrough to Vertex with a bad level gets Vertex's own 400 on messages.N.output_config.effort, which proves the field and its beta reach Vertex (the passthrough echoes the upstream body, so raw_request is not visible there).",
+      "item": [
+        {
+          "name": "anthropic/claude-haiku-5-5 /anthropic/v1/messages Pi shape (top-level low, trailing xhigh) forwards the marker natively and keeps the pinned top level (#9729) - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// A pair that takes per-message effort gets Pi's request as sent: the trailing effort-only",
+                  "// message carries the level, and the top level stays pinned so the cached prefix still matches.",
+                  "pm.test('anthropic/claude-haiku-5-5 per-message effort: 200 with text', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var hasText = Array.isArray(body.content) && body.content.some(function (b) { return b.type === 'text' && b.text; });",
+                  "  pm.expect(hasText, 'expected a text content block: ' + txt.slice(0, 300)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('anthropic/claude-haiku-5-5 per-message effort: the marker reaches the provider and the top level stays low', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.output_config && rr.output_config.effort, 'top-level effort must stay low (pinned for caching): ' + wire.slice(0, 400)).to.eql('low');",
+                  "  var msgs = Array.isArray(rr.messages) ? rr.messages : [];",
+                  "  var markers = msgs.filter(function (m) { return m && m.role === 'system' && m.output_config && m.output_config.effort === 'xhigh'; });",
+                  "  pm.expect(markers.length, 'expected exactly one effort-only system message with xhigh on the wire: ' + wire.slice(0, 600)).to.eql(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "mid-conversation-output-config-2026-07-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-5-5\",\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"xhigh\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/claude-opus-5-5 /anthropic/v1/messages Pi shape (top-level low, trailing xhigh) forwards the marker natively and keeps the pinned top level - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// A pair that takes per-message effort gets Pi's request as sent: the trailing effort-only",
+                  "// message carries the level, and the top level stays pinned so the cached prefix still matches.",
+                  "pm.test('vertex/claude-opus-5-5 per-message effort: 200 with text', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var hasText = Array.isArray(body.content) && body.content.some(function (b) { return b.type === 'text' && b.text; });",
+                  "  pm.expect(hasText, 'expected a text content block: ' + txt.slice(0, 300)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('vertex/claude-opus-5-5 per-message effort: the marker reaches the provider and the top level stays low', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.output_config && rr.output_config.effort, 'top-level effort must stay low (pinned for caching): ' + wire.slice(0, 400)).to.eql('low');",
+                  "  var msgs = Array.isArray(rr.messages) ? rr.messages : [];",
+                  "  var markers = msgs.filter(function (m) { return m && m.role === 'system' && m.output_config && m.output_config.effort === 'xhigh'; });",
+                  "  pm.expect(markers.length, 'expected exactly one effort-only system message with xhigh on the wire: ' + wire.slice(0, 600)).to.eql(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "mid-conversation-output-config-2026-07-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-opus-5-5\",\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"xhigh\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "azure/claude-sonnet-5-5 /anthropic/v1/messages Pi shape (top-level low, trailing xhigh) forwards the marker natively and keeps the pinned top level - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// A pair that takes per-message effort gets Pi's request as sent: the trailing effort-only",
+                  "// message carries the level, and the top level stays pinned so the cached prefix still matches.",
+                  "pm.test('azure/claude-sonnet-5-5 per-message effort: 200 with text', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var hasText = Array.isArray(body.content) && body.content.some(function (b) { return b.type === 'text' && b.text; });",
+                  "  pm.expect(hasText, 'expected a text content block: ' + txt.slice(0, 300)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('azure/claude-sonnet-5-5 per-message effort: the marker reaches the provider and the top level stays low', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.output_config && rr.output_config.effort, 'top-level effort must stay low (pinned for caching): ' + wire.slice(0, 400)).to.eql('low');",
+                  "  var msgs = Array.isArray(rr.messages) ? rr.messages : [];",
+                  "  var markers = msgs.filter(function (m) { return m && m.role === 'system' && m.output_config && m.output_config.effort === 'xhigh'; });",
+                  "  pm.expect(markers.length, 'expected exactly one effort-only system message with xhigh on the wire: ' + wire.slice(0, 600)).to.eql(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "mid-conversation-output-config-2026-07-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-sonnet-5-5\",\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"xhigh\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/us.anthropic.claude-opus-5-5 /anthropic/v1/messages Pi shape via Converse runs the reply at xhigh, not the pinned low - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// Converse has no per-message form: the marker is dropped and its level must reach",
+                  "// additionalModelRequestFields.output_config.effort. Before the fix Bedrock ran at \"low\".",
+                  "pm.test('bedrock us.anthropic.claude-opus-5-5 per-message effort: 200 with text', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var hasText = Array.isArray(body.content) && body.content.some(function (b) { return b.type === 'text' && b.text; });",
+                  "  pm.expect(hasText, 'expected a text content block: ' + txt.slice(0, 300)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('bedrock us.anthropic.claude-opus-5-5 per-message effort: Converse runs at xhigh and gets no system message', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var fields = rr.additionalModelRequestFields || {};",
+                  "  pm.expect(fields.output_config && fields.output_config.effort, 'additionalModelRequestFields.output_config.effort must carry the per-message level: ' + wire.slice(0, 600)).to.eql('xhigh');",
+                  "  var msgs = Array.isArray(rr.messages) ? rr.messages : [];",
+                  "  pm.expect(msgs.filter(function (m) { return m && m.role !== 'user' && m.role !== 'assistant'; }).length, 'Converse received a non user/assistant message: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "mid-conversation-output-config-2026-07-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/us.anthropic.claude-opus-5-5\",\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"xhigh\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock_mantle/anthropic.claude-opus-5 /anthropic/v1/messages Pi shape runs the reply at xhigh (Bedrock rejects the per-message form on Opus 5) - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// Mantle returns 400 'messages.1.output_config: Extra inputs are not permitted' for the marker on",
+                  "// Opus 5, so it is dropped and the reply runs at its level via the top-level output_config.effort.",
+                  "pm.test('bedrock_mantle anthropic.claude-opus-5 per-message effort: 200 with text', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  var hasText = Array.isArray(body.content) && body.content.some(function (b) { return b.type === 'text' && b.text; });",
+                  "  pm.expect(hasText, 'expected a text content block: ' + txt.slice(0, 300)).to.be.true;",
+                  "});",
+                  "",
+                  "pm.test('bedrock_mantle anthropic.claude-opus-5 per-message effort: top level carries xhigh and no marker is sent', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.output_config && rr.output_config.effort, 'top-level effort must carry the per-message level: ' + wire.slice(0, 400)).to.eql('xhigh');",
+                  "  var msgs = Array.isArray(rr.messages) ? rr.messages : [];",
+                  "  pm.expect(msgs.filter(function (m) { return m && m.output_config; }).length, 'per-message output_config reached a pair that rejects it: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "mid-conversation-output-config-2026-07-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock_mantle/anthropic.claude-opus-5\",\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"xhigh\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai/gpt-5-mini /v1/responses effort-only system item becomes reasoning.effort - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "",
+                  "// OpenAI has no per-message effort: the effort-only item is dropped (an empty-content system",
+                  "// item is rejected) and the reply runs at its level instead of the request-level reasoning.effort.",
+                  "pm.test('openai gpt-5-mini per-message effort: 200 completed', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(body.status, 'response not completed: ' + txt.slice(0, 400)).to.eql('completed');",
+                  "});",
+                  "",
+                  "pm.test('openai gpt-5-mini per-message effort: reasoning.effort is high and no effort-only item is sent', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning && rr.reasoning.effort, 'reasoning.effort must carry the per-message level: ' + wire.slice(0, 400)).to.eql('high');",
+                  "  var input = Array.isArray(rr.input) ? rr.input : [];",
+                  "  pm.expect(input.filter(function (m) { return m && (m.output_config || m.role === 'system'); }).length, 'effort-only item reached OpenAI: ' + wire.slice(0, 600)).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-5-mini\",\n  \"max_output_tokens\": 2048,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"high\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/claude-opus-5-5 /anthropic/v1/messages Pi shape streaming completes - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('vertex/claude-opus-5-5 per-message effort streams a complete reply (200, SSE)', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(txt, 'expected an SSE message_start event: ' + txt.slice(0, 300)).to.include('message_start');",
+                  "  pm.expect(txt, 'expected the stream to close with message_stop: ' + txt.slice(-300)).to.include('message_stop');",
+                  "  pm.expect(txt, 'stream carried an error event: ' + txt.slice(0, 400)).to.not.include('\"type\":\"error\"');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "mid-conversation-output-config-2026-07-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-opus-5-5\",\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"xhigh\"\n      }\n    }\n  ],\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/us.anthropic.claude-opus-5-5 /anthropic/v1/messages Pi shape streaming completes - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock/us.anthropic.claude-opus-5-5 per-message effort streams a complete reply (200, SSE)', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "  pm.expect(txt, 'expected an SSE message_start event: ' + txt.slice(0, 300)).to.include('message_start');",
+                  "  pm.expect(txt, 'expected the stream to close with message_stop: ' + txt.slice(-300)).to.include('message_stop');",
+                  "  pm.expect(txt, 'stream carried an error event: ' + txt.slice(0, 400)).to.not.include('\"type\":\"error\"');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "mid-conversation-output-config-2026-07-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/us.anthropic.claude-opus-5-5\",\n  \"max_tokens\": 1024,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"low\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [],\n      \"output_config\": {\n        \"effort\": \"xhigh\"\n      }\n    }\n  ],\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/claude-opus-5-5 Claude Code passthrough forwards messages[].output_config natively (a bad level is Vertex's own 400) [EXPECT-400] - per-message effort level",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "",
+                  "// Claude Code (claude-cli UA) takes the raw-body passthrough, whose response is Vertex's body",
+                  "// verbatim, so raw_request is not visible. An invalid per-message level makes the wire visible:",
+                  "// Vertex validates messages.N.output_config.effort only when the field AND the beta reach it.",
+                  "// Before the fix Bifrost stripped the field for Vertex and this request returned 200.",
+                  "pm.test('vertex claude-opus-5-5 Claude Code passthrough: Vertex itself rejects the bad per-message level (400)', function () {",
+                  "  pm.expect(pm.response.code, 'want 400 from Vertex; 200 means messages[].output_config was stripped before Vertex: ' + txt.slice(0, 400)).to.eql(400);",
+                  "  pm.expect(txt, 'want the error to name the per-message effort field (messages.1.output_config.effort): ' + txt.slice(0, 400)).to.include('messages.1.output_config.effort');",
+                  "  pm.expect(txt, 'the field reached Vertex without its beta header: ' + txt.slice(0, 400)).to.not.include('Extra inputs are not permitted');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-api-key",
+                "value": "{{anthropicKey}}"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.285 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-opus-5-5\",\n  \"max_tokens\": 512,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": \"medium\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"Reply with the single word: ok\"\n        }\n      ]\n    },\n    {\n      \"role\": \"system\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"Answer in lowercase.\"\n        }\n      ],\n      \"output_config\": {\n        \"effort\": \"bogus\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
               ]
             }
           }

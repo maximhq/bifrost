@@ -886,3 +886,23 @@ func TestToPerplexityChatCompletionRequest_FlattensToolResultMedia(t *testing.T)
 		t.Fatalf("the tool message must be text naming the image; got %+v", req.Messages[1].Content)
 	}
 }
+
+// Perplexity has no per-message effort: the reply runs at the level in effect and the
+// effort-only system item is not sent as an empty system message.
+func TestToPerplexityResponsesRequest_PerMessageEffortInEffect(t *testing.T) {
+	out := perplexity.ToPerplexityResponsesRequest(&schemas.BifrostResponsesRequest{
+		Model: "sonar-reasoning-pro",
+		Input: []schemas.ResponsesMessage{
+			{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Review this diff.")}},
+			{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleSystem), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{}}, OutputConfig: &schemas.ResponsesMessageOutputConfig{Effort: schemas.Ptr("high")}},
+		},
+		Params: &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("low")}},
+	})
+	if out == nil || out.ReasoningEffort == nil || *out.ReasoningEffort != "high" {
+		t.Fatalf("reasoning_effort = %+v, want high", out)
+	}
+	if len(out.Messages) != 1 || out.Messages[0].Role != schemas.ChatMessageRoleUser {
+		raw, _ := json.Marshal(out.Messages)
+		t.Fatalf("messages = %s, want only the user turn", raw)
+	}
+}
