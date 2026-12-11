@@ -3030,13 +3030,21 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	// Ensure tool config is present when tool content exists (similar to Chat Completions)
 	ensureResponsesToolConfigForConversation(ctx, bifrostReq, bedrockReq)
 
+	// Bedrock Converse has no typed toolChoice "none", and dropping toolConfig outright
+	// would also drop the tool definitions that replaying earlier toolUse/toolResult
+	// blocks needs. Claude on Converse reads Anthropic's native tool_choice through
+	// additionalModelRequestFields, so carry the explicit "none" there and leave the
+	// typed field unset. A synthetic structured-output tool is a forced choice of its
+	// own, so that path is left alone.
+	if bifrostReq.Params != nil && responsesStructuredOutputTool == nil &&
+		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) && toolChoiceIsNone(bifrostReq.Params.ToolChoice) {
+		applyBedrockToolChoiceNone(bedrockReq)
+	}
+
 	// After the history rebuild, so the flag also covers tools rebuilt from it.
 	if bifrostReq.Params != nil && bifrostReq.Params.ParallelToolCalls != nil && !*bifrostReq.Params.ParallelToolCalls &&
 		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
-		tc := bifrostReq.Params.ToolChoice
-		none := tc != nil && ((tc.ResponsesToolChoiceStr != nil && *tc.ResponsesToolChoiceStr == string(schemas.ResponsesToolChoiceTypeNone)) ||
-			(tc.ResponsesToolChoiceStruct != nil && tc.ResponsesToolChoiceStruct.Type == schemas.ResponsesToolChoiceTypeNone))
-		if !none {
+		if !toolChoiceIsNone(bifrostReq.Params.ToolChoice) {
 			applyBedrockParallelToolUse(bedrockReq)
 		}
 	}
