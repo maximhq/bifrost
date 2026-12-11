@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -637,6 +638,49 @@ func TestResponsesWSKeepsEveryTurnOnTheSessionKey(t *testing.T) {
 		seen[auth] = true
 	}
 	assert.Len(t, seen, 1, "a WS session's turns must stay on one key, saw %v", fake.wsAuth)
+}
+
+// TestResponsesWSDropsAPinnedConnectionToAnotherEndpoint pins that a session's pinned upstream
+// serves a turn only while it still points at the endpoint the provider is configured for. A
+// connection dialed before a base URL change keeps the old endpoint, so reusing it would send the
+// turn to a host the provider no longer names, and price it for the new host's region.
+func TestResponsesWSDropsAPinnedConnectionToAnotherEndpoint(t *testing.T) {
+	fake := &fakeOpenAIResponses{}
+	h, session, relayed := newTwoKeyWSResponsesHarness(t, fake)
+
+	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
+	require.Contains(t, awaitTerminalWSMessage(t, relayed), `"response.completed"`)
+	pinned := session.Upstream()
+	require.NotNil(t, pinned, "the first turn pins an upstream")
+
+	var staleTurns atomic.Int32
+	staleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := newWSTestUpgrader()
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+			staleTurns.Add(1)
+			_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_stale","object":"response","status":"completed","output":[]}}`))
+		}
+	}))
+	defer staleSrv.Close()
+	stale, err := h.pool.Get(bfws.PoolKey{Provider: schemas.OpenAI, KeyID: pinned.KeyID(), Endpoint: "ws" + strings.TrimPrefix(staleSrv.URL, "http")}, nil, nil)
+	require.NoError(t, err)
+	h.pool.Discard(pinned)
+	session.SetUpstream(stale)
+
+	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello again"}`))
+	require.Contains(t, awaitTerminalWSMessage(t, relayed), `"response.completed"`)
+	assert.Zero(t, staleTurns.Load(), "the turn went to the connection dialed for another endpoint")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	assert.Len(t, fake.wsAuth, 2, "both turns should reach the configured endpoint")
 }
 
 // TestResponsesWSHealsUnverifiableEncryptedReasoning covers a turn that replays reasoning another

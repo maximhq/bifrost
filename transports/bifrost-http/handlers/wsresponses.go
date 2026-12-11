@@ -325,10 +325,11 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		proxyConfig = providerCfg.ProxyConfig
 	}
 
-	// Validate the pinned upstream matches the current request's provider/key.
+	// Validate the pinned upstream matches the current request's provider, key and endpoint: a
+	// connection dialed before a base URL change still points at the old host.
 	hasForwardedHeaders := hasWebSocketForwardedHeaders(ctx)
 	if upstream != nil && !upstream.IsClosed() &&
-		(upstream.Provider() != req.Provider || upstream.KeyID() != key.ID || hasForwardedHeaders) {
+		(upstream.Provider() != req.Provider || upstream.KeyID() != key.ID || upstream.Endpoint() != wsURL || hasForwardedHeaders) {
 		h.pool.Discard(upstream)
 		session.SetUpstream(nil)
 		upstream = nil
@@ -377,6 +378,8 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 		ResponsesRequest: req,
 	}
 
+	// The upstream was dialed to wsURL, which wsProvider built.
+	recordUpstreamProcessingRegion(ctx, wsProvider)
 	hooks, preErr := h.client.RunStreamPreHooks(ctx, bifrostReq)
 	if preErr != nil {
 		writeWSBifrostError(session, preErr)
@@ -531,7 +534,8 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 			var terminalErr *schemas.BifrostError
 			if isTerminal {
 				terminalErr = buildWSTurnSpanError(streamResp)
-				endLLMSpan(buildWSTurnSpanResponse(streamResp, req), terminalErr)
+				region, _ := schemas.ProcessingRegionFromContext(ctx)
+				endLLMSpan(buildWSTurnSpanResponse(streamResp, req, region), terminalErr)
 			}
 
 			_, postErr := hooks.PostHookRunner(ctx, resp, terminalErr)
@@ -669,13 +673,17 @@ func parseUpstreamWSEvent(data []byte, provider schemas.ModelProvider, model str
 // usage/model/cost attributes from a terminal upstream event. The response.completed
 // event carries the final usage on streamResp.Response. Returns nil if the terminal
 // event has no response payload, in which case the span keeps only its request attributes.
-func buildWSTurnSpanResponse(streamResp *schemas.BifrostResponsesStreamResponse, req *schemas.BifrostResponsesRequest) *schemas.BifrostResponse {
+// region is the processing region of the upstream connection the turn was sent to.
+func buildWSTurnSpanResponse(streamResp *schemas.BifrostResponsesStreamResponse, req *schemas.BifrostResponsesRequest, region schemas.ProcessingRegion) *schemas.BifrostResponse {
 	if streamResp == nil || streamResp.Response == nil {
 		return nil
 	}
 	resp := &schemas.BifrostResponse{ResponsesResponse: streamResp.Response}
 	// Populate ExtraFields so cost calculation and alias resolution have provider/model.
 	resp.PopulateExtraFields(schemas.WebSocketResponsesRequest, req.Provider, req.Model, req.Model)
+	// The span is ended before the post-hooks stamp the turn's region, and it is priced from this
+	// response alone, so it carries the region of the upstream connection itself.
+	resp.ApplyProcessingRegion(region)
 	return resp
 }
 
@@ -1176,4 +1184,12 @@ type simpleError struct {
 
 func (e *simpleError) Error() string {
 	return e.msg
+}
+
+// recordUpstreamProcessingRegion records on ctx the processing region of the upstream connection a
+// WebSocket or realtime turn is sent to, read from the provider instance that built the URL the
+// connection was dialed to. Turns are priced for that region even if the provider's configuration
+// changes while the connection stays open.
+func recordUpstreamProcessingRegion(ctx *schemas.BifrostContext, provider any) {
+	ctx.SetValue(schemas.BifrostContextKeyProcessingRegion, schemas.ProviderProcessingRegion(provider))
 }

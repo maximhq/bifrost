@@ -1427,3 +1427,15 @@ func BenchmarkPeekCodexEvent(b *testing.B) {
 		_ = peekCodexEvent(frames[i%len(frames)])
 	}
 }
+
+// TestCodexTurnsCarryNoProcessingRegion pins that a Codex turn, which goes to chatgpt.com, is
+// priced with no regional uplift even when the OpenAI provider points at a data residency endpoint.
+func TestCodexTurnsCarryNoProcessingRegion(t *testing.T) {
+	r := &codexRelay{handler: &WSCodexPassthroughHandler{}, sessionID: "codex-session"}
+	turnCtx, cancel, ok := r.newTurnContext()
+	require.True(t, ok)
+	defer cancel()
+	region, recorded := schemas.ProcessingRegionFromContext(turnCtx)
+	require.True(t, recorded, "the Codex turn records its upstream's region")
+	require.Equal(t, schemas.ProcessingRegionNone, region)
+}

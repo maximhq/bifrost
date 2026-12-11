@@ -1220,6 +1220,42 @@ func TestCalculateCost_RegionalProcessingFromResponse(t *testing.T) {
 	assert.InDelta(t, 0.00336, s.CalculateCost(chatResult(bifrost.Ptr("eu")), nil), 1e-12)
 }
 
+// TestCalculateCost_RegionalProcessingFromRoutingInfo verifies a response priced
+// through CalculateCost bills the uplift of the region its attempt's provider
+// configuration sent it to, and that a region the response reports itself wins.
+func TestCalculateCost_RegionalProcessingFromRoutingInfo(t *testing.T) {
+	s := regionalUpliftStore(t)
+	const base = 1000*0.000002 + 100*0.000008
+	chatResult := func(routingRegion schemas.ProcessingRegion, responseGeo *string) *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+			Model:        "gpt-regional",
+			InferenceGeo: responseGeo,
+			Usage:        &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 100, TotalTokens: 1100},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.ChatCompletionRequest,
+				RoutingInfo: schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-regional", ProcessingRegion: routingRegion},
+			},
+		}}
+	}
+	responsesResult := func(routingRegion schemas.ProcessingRegion) *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+			Model: "gpt-regional",
+			Usage: &schemas.ResponsesResponseUsage{InputTokens: 1000, OutputTokens: 100, TotalTokens: 1100},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.ResponsesRequest,
+				RoutingInfo: schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "gpt-regional", ProcessingRegion: routingRegion},
+			},
+		}}
+	}
+
+	assert.InDelta(t, base*1.1, s.CalculateCost(chatResult(schemas.ProcessingRegionUS, nil), nil), 1e-12)
+	assert.InDelta(t, base*1.2, s.CalculateCost(chatResult(schemas.ProcessingRegionEU, nil), nil), 1e-12)
+	assert.InDelta(t, base, s.CalculateCost(chatResult(schemas.ProcessingRegionNone, nil), nil), 1e-12)
+	assert.InDelta(t, base*1.1, s.CalculateCost(responsesResult(schemas.ProcessingRegionUS), nil), 1e-12)
+	// The provider's own report of where it served the request wins.
+	assert.InDelta(t, base*1.2, s.CalculateCost(chatResult(schemas.ProcessingRegionUS, bifrost.Ptr("eu")), nil), 1e-12)
+}
+
 // TestCalculateCostForUsage_RegionalProcessing verifies usage priced on its own
 // (billed usage on a failed request, batch results) applies the uplift of the
 // region it carries.

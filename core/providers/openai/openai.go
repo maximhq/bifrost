@@ -36,6 +36,25 @@ type OpenAIProvider struct {
 	disableStore         bool                          // Whether to force store=false on outgoing requests
 	authHTTPClient       *http.Client                  // Client for oauth_key_config token exchanges, routed through proxy_config
 	tokens               *tokencache.Cache[string]     // Tokens minted from oauth_key_config, one slot per credential
+	processingRegion     schemas.ProcessingRegion      // Processing region the base URL serves from; none for the global endpoint
+}
+
+// regionalProcessingHosts maps OpenAI's data residency endpoints to the processing
+// region they serve requests from. A request sent to one of them bills the model's
+// regional processing uplift.
+var regionalProcessingHosts = map[string]schemas.ProcessingRegion{
+	"us.api.openai.com": schemas.ProcessingRegionUS,
+	"eu.api.openai.com": schemas.ProcessingRegionEU,
+}
+
+// processingRegionFromBaseURL returns the processing region baseURL's host serves
+// requests from, or none when it is not one of OpenAI's data residency endpoints.
+func processingRegionFromBaseURL(baseURL string) schemas.ProcessingRegion {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return schemas.ProcessingRegionNone
+	}
+	return regionalProcessingHosts[strings.ToLower(parsed.Hostname())]
 }
 
 // NewOpenAIProvider creates a new OpenAI provider instance.
@@ -82,7 +101,14 @@ func NewOpenAIProvider(config *schemas.ProviderConfig, logger schemas.Logger) *O
 		disableStore:         config.OpenAIConfig != nil && config.OpenAIConfig.DisableStore,
 		authHTTPClient:       providerUtils.NewProviderHTTPClient(config.ProxyConfig, config.NetworkConfig, logger),
 		tokens:               tokencache.New[string](tokencache.Options{}),
+		processingRegion:     processingRegionFromBaseURL(config.NetworkConfig.BaseURL),
 	}
+}
+
+// ProcessingRegion returns the processing region the provider's base URL sends
+// requests to, so pricing can apply the model's regional processing uplift.
+func (provider *OpenAIProvider) ProcessingRegion() schemas.ProcessingRegion {
+	return provider.processingRegion
 }
 
 // resolveKey returns key unchanged when it carries a value or no oauth_key_config, otherwise a
