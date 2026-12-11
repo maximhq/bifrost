@@ -392407,7 +392407,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
                   "pm.test('Evon is listed', () => pm.expect(pm.response.json().data.map(m => m.id)).to.include('gnani/evon-v3.5'));"
                 ]
               }
@@ -392447,7 +392447,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
                   "pm.test('Assistant text', () => pm.expect(pm.response.json().choices[0].message.content).to.be.a('string').and.not.empty);"
                 ]
               }
@@ -392486,7 +392486,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
                   "pm.test('Chat stream ends', () => pm.expect(pm.response.text()).to.include('data: [DONE]'));"
                 ]
               }
@@ -392525,7 +392525,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
                   "pm.test('Response completed', () => pm.expect(pm.response.json().status).to.equal('completed'));"
                 ]
               }
@@ -392568,7 +392568,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
                   "const evon = pm.response.json();",
                   "const value = evon.extra_fields && evon.extra_fields.raw_request;",
                   "const wire = typeof value === 'string' ? JSON.parse(value) : value;",
@@ -392618,7 +392618,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
                   "const evon = pm.response.json();",
                   "const value = evon.extra_fields && evon.extra_fields.raw_request;",
                   "const wire = typeof value === 'string' ? JSON.parse(value) : value;",
@@ -392667,7 +392667,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
                   "const evon = pm.response.json();",
                   "const value = evon.extra_fields && evon.extra_fields.raw_request;",
                   "const wire = typeof value === 'string' ? JSON.parse(value) : value;",
@@ -392712,7 +392712,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
                   "const events = pm.response.text().split(/\\r?\\n/).filter(l => l.startsWith('data:') && l.slice(5).trim() !== '[DONE]').map(l => JSON.parse(l.slice(5)));",
                   "const text = e => (e.choices || []).some(c => c.delta && c.delta.content);",
                   "const sources = events.findIndex(e => e.citations && e.citations.length && e.search_results && e.search_results.length && !text(e));",
@@ -392760,7 +392760,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
                   "const evon = pm.response.json();",
                   "const value = evon.extra_fields && evon.extra_fields.raw_request;",
                   "const wire = typeof value === 'string' ? JSON.parse(value) : value;",
@@ -392809,7 +392809,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
                   "const evon = pm.response.json();",
                   "const value = evon.extra_fields && evon.extra_fields.raw_request;",
                   "const wire = typeof value === 'string' ? JSON.parse(value) : value;",
@@ -392857,7 +392857,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
                   "const evon = pm.response.json();",
                   "const value = evon.extra_fields && evon.extra_fields.raw_request;",
                   "const wire = typeof value === 'string' ? JSON.parse(value) : value;",
@@ -392901,7 +392901,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
                   "const events = pm.response.text().split(/\\r?\\n/).filter(l => l.startsWith('data:') && l.slice(5).trim() !== '[DONE]').map(l => JSON.parse(l.slice(5)));",
                   "const sources = events.findIndex(e => e.type !== 'response.completed' && e.citations && e.search_results && e.search_results.length);",
                   "const text = events.findIndex(e => e.type === 'response.output_text.delta' && e.delta);",
@@ -392949,7 +392949,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+                  "pm.test('HTTP 400', () => pm.expect(pm.response.code, pm.response.text()).to.equal(400));",
                   "pm.test('Evon rejects search options', () => pm.expect(pm.response.json().error.message).to.include('web_search accepts only the tool type'));"
                 ]
               }
