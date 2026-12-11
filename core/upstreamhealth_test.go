@@ -37,7 +37,7 @@ func TestUpstreamHealthRateLimitCoolsDownUntilRetryAfter(t *testing.T) {
 	b.recordUpstreamOutcome(nil, schemas.Anthropic, "claude-x", upstreamError(429, "rate_limit_error", 20_000), 0)
 
 	now := time.Now()
-	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(now), schemas.Anthropic, "claude-x")
+	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(now, nil), schemas.Anthropic, "claude-x")
 	if h.Available || h.Status != schemas.UpstreamHealthCoolingDown {
 		t.Fatalf("expected cooling_down, got %+v", h)
 	}
@@ -48,7 +48,7 @@ func TestUpstreamHealthRateLimitCoolsDownUntilRetryAfter(t *testing.T) {
 		t.Fatalf("unexpected cooldown accounting: %+v", h)
 	}
 
-	later := findUpstreamHealth(t, b.UpstreamHealthSnapshot(now.Add(25*time.Second)), schemas.Anthropic, "claude-x")
+	later := findUpstreamHealth(t, b.UpstreamHealthSnapshot(now.Add(25*time.Second), nil), schemas.Anthropic, "claude-x")
 	if !later.Available || later.Status != schemas.UpstreamHealthDegraded || later.EffectiveRemainingFraction != 1 {
 		t.Fatalf("expected degraded but available after the hint, got %+v", later)
 	}
@@ -59,7 +59,7 @@ func TestUpstreamHealthSuccessClearsCooldown(t *testing.T) {
 	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", upstreamError(429, "insufficient_quota", 0), 0)
 	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", nil, 0)
 
-	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now()), schemas.OpenAI, "gpt-x")
+	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-x")
 	if !h.Available || h.Status != schemas.UpstreamHealthAvailable || h.ConsecutiveFailures != 0 || h.LastSuccessAt == nil {
 		t.Fatalf("expected available after success, got %+v", h)
 	}
@@ -69,7 +69,7 @@ func TestUpstreamHealthIgnoresCallerFaultsAndUntrackedSuccesses(t *testing.T) {
 	b := &Bifrost{}
 	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-x", upstreamError(400, "invalid_request_error", 0), 0)
 	b.recordUpstreamOutcome(nil, schemas.OpenAI, "gpt-y", nil, 0)
-	if snap := b.UpstreamHealthSnapshot(time.Now()); len(snap) != 0 {
+	if snap := b.UpstreamHealthSnapshot(time.Now(), nil); len(snap) != 0 {
 		t.Fatalf("expected no tracked pairs, got %+v", snap)
 	}
 }
@@ -89,7 +89,7 @@ func TestUpstreamHealthCredentialsExhaustedUsesAttemptTrail(t *testing.T) {
 	}
 	b.recordUpstreamOutcome(ctx, schemas.Gemini, "gemini-x", exhausted, 2)
 
-	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now()), schemas.Gemini, "gemini-x")
+	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now(), nil), schemas.Gemini, "gemini-x")
 	if h.Available || h.FailureClass != schemas.FailureClassRateLimit || h.StatusCode == nil || *h.StatusCode != 429 {
 		t.Fatalf("expected the trail's rate limit to stand for the exhausted pool, got %+v", h)
 	}
@@ -123,10 +123,10 @@ func TestUpstreamHealthTrailHintCountsFromAnswer(t *testing.T) {
 
 	var tracker upstreamHealthTracker
 	tracker.recordFailure(schemas.Gemini, "gemini-x", class, status, d.Milliseconds(), cooldownStart, end)
-	if h := findUpstreamHealth(t, tracker.snapshot(t0.Add(20*time.Second-time.Millisecond)), schemas.Gemini, "gemini-x"); h.Available {
+	if h := findUpstreamHealth(t, tracker.snapshot(t0.Add(20*time.Second-time.Millisecond), nil), schemas.Gemini, "gemini-x"); h.Available {
 		t.Fatalf("expected cooling down before the first answer plus its hint, got %+v", h)
 	}
-	if h := findUpstreamHealth(t, tracker.snapshot(t0.Add(20*time.Second)), schemas.Gemini, "gemini-x"); !h.Available {
+	if h := findUpstreamHealth(t, tracker.snapshot(t0.Add(20*time.Second), nil), schemas.Gemini, "gemini-x"); !h.Available {
 		t.Fatalf("expected available at the first answer plus its hint, got %+v", h)
 	}
 
@@ -150,7 +150,7 @@ func TestUpstreamHealthMixedRefusalsCoolDownUntilSoonestKey(t *testing.T) {
 	})
 	b.recordUpstreamOutcome(ctx, schemas.OpenAI, "gpt-x", upstreamError(401, "invalid_api_key", 0), 2)
 
-	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now()), schemas.OpenAI, "gpt-x")
+	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-x")
 	if h.Available || h.FailureClass != schemas.FailureClassCredential || h.StatusCode == nil || *h.StatusCode != 401 {
 		t.Fatalf("expected the refused pool to cool down and report the last key's credential failure, got %+v", h)
 	}
@@ -166,7 +166,7 @@ func TestUpstreamHealthMixedRefusalsCoolDownUntilSoonestKey(t *testing.T) {
 		{Attempt: 1, KeyID: "key-b", FailureClass: schemas.FailureClassCredential, StatusCode: schemas.Ptr(401), AnsweredAt: now},
 	})
 	other.recordUpstreamOutcome(ctx, schemas.OpenAI, "gpt-x", upstreamError(401, "invalid_api_key", 0), 2)
-	h = findUpstreamHealth(t, other.UpstreamHealthSnapshot(time.Now()), schemas.OpenAI, "gpt-x")
+	h = findUpstreamHealth(t, other.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-x")
 	if h.CooldownUntil == nil || h.CooldownUntil.Before(now.Add(upstreamRefusalCooldown)) {
 		t.Fatalf("expected the refusal cooldown when every key's credential was rejected, got %+v", h)
 	}
@@ -184,13 +184,13 @@ func TestUpstreamHealthKeylessChainIgnoresEarlierTrail(t *testing.T) {
 	start := time.Now()
 	b.recordUpstreamOutcome(ctx, schemas.ModelProvider("my-local"), "local-x", upstreamError(429, "rate_limit_error", 5_000), 0)
 
-	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now()), schemas.ModelProvider("my-local"), "local-x")
+	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now(), nil), schemas.ModelProvider("my-local"), "local-x")
 	if h.Available || h.CooldownUntil == nil || h.CooldownUntil.After(time.Now().Add(5*time.Second)) || h.CooldownUntil.Before(start.Add(5*time.Second)) {
 		t.Fatalf("expected the keyless pair to cool down by its own 5s hint, got %+v", h)
 	}
 }
 
-// A failure on a tracked pair keeps the tracker locked until it holds the pair: pruneLocked takes
+// A failure on a tracked pair keeps the tracker locked until it holds the pair: makeRoomLocked takes
 // the tracker's write lock, so it must not be able to drop the pair between the lookup and the
 // update, or the update lands on a pair no snapshot reports.
 func TestUpstreamHealthFailureHoldsTrackerUntilPairLocked(t *testing.T) {
@@ -223,7 +223,7 @@ func TestUpstreamHealthFailureHoldsTrackerUntilPairLocked(t *testing.T) {
 	if misses < 2 {
 		t.Fatal("recordFailure released the tracker lock before locking the pair; pruning could drop the pair in between")
 	}
-	if h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now()), schemas.OpenAI, "gpt-x"); h.ConsecutiveFailures != 2 {
+	if h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-x"); h.ConsecutiveFailures != 2 {
 		t.Fatalf("expected both failures on the tracked pair, got %+v", h)
 	}
 }
@@ -238,14 +238,14 @@ func TestUpstreamHealthCountsEveryFailureInWindow(t *testing.T) {
 	}
 
 	now := time.Now()
-	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(now), schemas.Anthropic, "claude-x")
+	h := findUpstreamHealth(t, b.UpstreamHealthSnapshot(now, nil), schemas.Anthropic, "claude-x")
 	if h.RecentFailures != failures || h.RecentRateLimits != failures || h.ConsecutiveFailures != failures {
 		t.Fatalf("expected all %d failures counted, got recent=%d rate_limits=%d consecutive=%d", failures, h.RecentFailures, h.RecentRateLimits, h.ConsecutiveFailures)
 	}
-	if later := findUpstreamHealth(t, b.UpstreamHealthSnapshot(now.Add(schemas.UpstreamHealthWindow-10*time.Second)), schemas.Anthropic, "claude-x"); later.RecentFailures != failures {
+	if later := findUpstreamHealth(t, b.UpstreamHealthSnapshot(now.Add(schemas.UpstreamHealthWindow-2*upstreamFailureBucketWidth), nil), schemas.Anthropic, "claude-x"); later.RecentFailures != failures {
 		t.Fatalf("expected all %d failures still inside the window, got %d", failures, later.RecentFailures)
 	}
-	if past := findUpstreamHealth(t, b.UpstreamHealthSnapshot(now.Add(schemas.UpstreamHealthWindow+2*time.Second)), schemas.Anthropic, "claude-x"); past.RecentFailures != 0 || past.RecentRateLimits != 0 {
+	if past := findUpstreamHealth(t, b.UpstreamHealthSnapshot(now.Add(schemas.UpstreamHealthWindow+2*time.Second), nil), schemas.Anthropic, "claude-x"); past.RecentFailures != 0 || past.RecentRateLimits != 0 {
 		t.Fatalf("expected no failures once the window has passed, got %+v", past)
 	}
 }
@@ -253,6 +253,22 @@ func TestUpstreamHealthCountsEveryFailureInWindow(t *testing.T) {
 // The tracker runs once per provider attempt chain on the request path: a success on a pair never
 // seen failing (the common case) takes a read lock and one map lookup, a success on a tracked pair
 // also takes the pair's lock, and a failure updates the pair.
+// A quota read on a full tracker for a key that reaches one provider of many: only that
+// provider's pairs are read.
+func BenchmarkUpstreamHealthSnapshotFiltered(b *testing.B) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	providers := []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic, schemas.Gemini, schemas.Bedrock, schemas.Azure, schemas.Vertex, schemas.Mistral, schemas.Groq}
+	var tracker upstreamHealthTracker
+	for i := range upstreamHealthMaxEntries {
+		tracker.recordFailure(providers[i%len(providers)], fmt.Sprintf("model-%d", i), schemas.FailureClassRateLimit, schemas.Ptr(429), 0, cooldownStart, now)
+	}
+	include := func(p schemas.ModelProvider) bool { return p == schemas.Anthropic }
+	b.ReportAllocs()
+	for b.Loop() {
+		tracker.snapshot(now, include)
+	}
+}
+
 func BenchmarkUpstreamHealthRecordOutcome(b *testing.B) {
 	failure := upstreamError(429, "rate_limit_error", 0)
 	b.Run("success_untracked", func(b *testing.B) {
@@ -405,7 +421,7 @@ func TestUpstreamHealthRecordsOnlySharedPoolChains(t *testing.T) {
 			if got, _ := firstAuth.Load().(string); got != tc.auth {
 				t.Fatalf("expected the first attempt to use %q, it used %q", tc.auth, got)
 			}
-			if snap := client.UpstreamHealthSnapshot(time.Now()); len(snap) != 0 {
+			if snap := client.UpstreamHealthSnapshot(time.Now(), nil); len(snap) != 0 {
 				t.Fatalf("a request-scoped pool's refusal must not be recorded for every reader, got %+v", snap)
 			}
 		})
@@ -417,7 +433,7 @@ func TestUpstreamHealthRecordsOnlySharedPoolChains(t *testing.T) {
 		if _, err := client.ChatCompletionRequest(ctx, upstreamHealthChatRequest()); err == nil {
 			t.Fatal("expected the rate-limited upstream to fail the request")
 		}
-		h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now()), schemas.OpenAI, "gpt-4o-mini")
+		h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini")
 		if h.Available || h.Status != schemas.UpstreamHealthCoolingDown || h.FailureClass != schemas.FailureClassRateLimit {
 			t.Fatalf("expected the shared pool's refusal to cool the pair down, got %+v", h)
 		}
@@ -452,14 +468,14 @@ func TestUpstreamHealthRefusedPoolCoolsDownUntilSoonestKey(t *testing.T) {
 	if len(trail) != 2 || trail[0].AnsweredAt.IsZero() {
 		t.Fatalf("expected two answered trail records, got %+v", trail)
 	}
-	h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now()), schemas.OpenAI, "gpt-4o-mini")
+	h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini")
 	if h.Available || h.CooldownUntil == nil {
 		t.Fatalf("expected the refused pool to cool down, got %+v", h)
 	}
 	if soonest := trail[0].AnsweredAt.Add(20 * time.Second); h.CooldownUntil.After(soonest) {
 		t.Fatalf("expected the cooldown to end by the first key's answer plus 20s (%s), got %s", soonest, h.CooldownUntil)
 	}
-	if !findUpstreamHealth(t, client.UpstreamHealthSnapshot(trail[0].AnsweredAt.Add(20*time.Second)), schemas.OpenAI, "gpt-4o-mini").Available {
+	if !findUpstreamHealth(t, client.UpstreamHealthSnapshot(trail[0].AnsweredAt.Add(20*time.Second), nil), schemas.OpenAI, "gpt-4o-mini").Available {
 		t.Fatal("expected the pair usable once the soonest key's hint has passed")
 	}
 }
@@ -471,11 +487,11 @@ func TestUpstreamHealthRefusedWalkReplacesRunningCooldown(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	tracker.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassRateLimit, schemas.Ptr(429), 60_000, cooldownStart, t0)
 	tracker.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassRateLimit, schemas.Ptr(429), 10_000, cooldownStart, t0.Add(5*time.Second))
-	h := findUpstreamHealth(t, tracker.snapshot(t0.Add(6*time.Second)), schemas.OpenAI, "gpt-x")
+	h := findUpstreamHealth(t, tracker.snapshot(t0.Add(6*time.Second), nil), schemas.OpenAI, "gpt-x")
 	if h.CooldownUntil == nil || !h.CooldownUntil.Equal(t0.Add(15*time.Second)) {
 		t.Fatalf("expected the newer walk's t0+15s to replace the t0+60s cooldown, got %+v", h)
 	}
-	if !findUpstreamHealth(t, tracker.snapshot(t0.Add(15*time.Second)), schemas.OpenAI, "gpt-x").Available {
+	if !findUpstreamHealth(t, tracker.snapshot(t0.Add(15*time.Second), nil), schemas.OpenAI, "gpt-x").Available {
 		t.Fatal("expected the pair usable at the newer walk's deadline")
 	}
 }
@@ -491,7 +507,7 @@ func TestUpstreamHealthFailureOlderThanSuccessKeepsPairAvailable(t *testing.T) {
 	tracker.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassRateLimit, schemas.Ptr(429), 60_000, cooldownStart, t0)
 	tracker.recordSuccess(schemas.OpenAI, "gpt-x", t0.Add(2*time.Second))
 	tracker.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassRateLimit, schemas.Ptr(429), 60_000, cooldownStart, t0.Add(time.Second))
-	h := findUpstreamHealth(t, tracker.snapshot(t0.Add(3*time.Second)), schemas.OpenAI, "gpt-x")
+	h := findUpstreamHealth(t, tracker.snapshot(t0.Add(3*time.Second), nil), schemas.OpenAI, "gpt-x")
 	if !h.Available || h.CooldownUntil != nil {
 		t.Fatalf("expected the newer success to keep the pair available, got %+v", h)
 	}
@@ -508,7 +524,7 @@ func TestUpstreamHealthOlderSuccessDoesNotRewindPair(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	tracker.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassRateLimit, schemas.Ptr(429), 60_000, cooldownStart, t0.Add(time.Second))
 	tracker.recordSuccess(schemas.OpenAI, "gpt-x", t0)
-	h := findUpstreamHealth(t, tracker.snapshot(t0.Add(2*time.Second)), schemas.OpenAI, "gpt-x")
+	h := findUpstreamHealth(t, tracker.snapshot(t0.Add(2*time.Second), nil), schemas.OpenAI, "gpt-x")
 	if h.Available || h.CooldownUntil == nil || !h.CooldownUntil.Equal(t0.Add(61*time.Second)) || h.ConsecutiveFailures != 1 || h.LastSuccessAt != nil {
 		t.Fatalf("expected the newer failure's cooldown to survive an older success, got %+v", h)
 	}
@@ -518,7 +534,7 @@ func TestUpstreamHealthOlderSuccessDoesNotRewindPair(t *testing.T) {
 	other.recordSuccess(schemas.OpenAI, "gpt-x", t0.Add(3*time.Second))
 	other.recordSuccess(schemas.OpenAI, "gpt-x", t0.Add(time.Second))
 	other.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassRateLimit, schemas.Ptr(429), 60_000, cooldownStart, t0.Add(2*time.Second))
-	h = findUpstreamHealth(t, other.snapshot(t0.Add(4*time.Second)), schemas.OpenAI, "gpt-x")
+	h = findUpstreamHealth(t, other.snapshot(t0.Add(4*time.Second), nil), schemas.OpenAI, "gpt-x")
 	if !h.Available || h.CooldownUntil != nil || h.LastSuccessAt == nil || !h.LastSuccessAt.Equal(t0.Add(3*time.Second)) {
 		t.Fatalf("expected the newest success to keep the pair available, got %+v", h)
 	}
@@ -529,7 +545,7 @@ func TestUpstreamHealthOlderWalkDoesNotReplaceNewerCooldown(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	tracker.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassRateLimit, schemas.Ptr(429), 60_000, cooldownStart, t0.Add(time.Second))
 	tracker.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassQuota, schemas.Ptr(403), 1_000, cooldownStart, t0)
-	h := findUpstreamHealth(t, tracker.snapshot(t0.Add(2*time.Second)), schemas.OpenAI, "gpt-x")
+	h := findUpstreamHealth(t, tracker.snapshot(t0.Add(2*time.Second), nil), schemas.OpenAI, "gpt-x")
 	if h.CooldownUntil == nil || !h.CooldownUntil.Equal(t0.Add(61*time.Second)) {
 		t.Fatalf("expected the newer walk's t0+61s cooldown to stand, got %+v", h)
 	}
@@ -574,7 +590,7 @@ func TestUpstreamHealthRetriedKeyUsesItsLatestHint(t *testing.T) {
 	if n := calls.Load(); n != 2 || len(trail) != 2 || trail[1].AnsweredAt.IsZero() {
 		t.Fatalf("expected two answered attempts on the one key, got %d calls and trail %+v", n, trail)
 	}
-	h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now()), schemas.OpenAI, "gpt-4o-mini")
+	h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini")
 	if h.CooldownUntil == nil || h.CooldownUntil.Before(trail[1].AnsweredAt.Add(59*time.Second)) {
 		t.Fatalf("expected the cooldown to follow the key's latest 60s hint, got %+v", h)
 	}
@@ -596,7 +612,7 @@ func TestUpstreamHealthPartialKeyWalkStartsNoCooldown(t *testing.T) {
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("expected MaxRetries 0 to stop after the first key, got %d upstream calls", n)
 	}
-	h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now()), schemas.OpenAI, "gpt-4o-mini")
+	h := findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini")
 	if !h.Available || h.Status != schemas.UpstreamHealthDegraded || h.FailureClass != schemas.FailureClassRateLimit || h.ConsecutiveFailures != 1 {
 		t.Fatalf("expected a pair with an untried key to stay available and degraded, got %+v", h)
 	}
@@ -623,7 +639,7 @@ func TestUpstreamPoolRefusedCountsDistinctRefusedKeys(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	tracker.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassRateLimit, schemas.Ptr(429), 20_000, cooldownStart, t0)
 	tracker.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassRateLimit, schemas.Ptr(429), 0, cooldownKeep, t0.Add(time.Second))
-	h := findUpstreamHealth(t, tracker.snapshot(t0.Add(2*time.Second)), schemas.OpenAI, "gpt-x")
+	h := findUpstreamHealth(t, tracker.snapshot(t0.Add(2*time.Second), nil), schemas.OpenAI, "gpt-x")
 	if h.Available || h.CooldownUntil == nil || !h.CooldownUntil.Equal(t0.Add(20*time.Second)) || h.ConsecutiveFailures != 2 {
 		t.Fatalf("expected the partial walk to count but keep the running cooldown, got %+v", h)
 	}
@@ -665,7 +681,7 @@ func TestUpstreamHealthRecordsStreamOutcome(t *testing.T) {
 		return content, errs, err
 	}
 	pair := func() schemas.UpstreamHealth {
-		return findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now()), schemas.OpenAI, "gpt-4o-mini")
+		return findUpstreamHealth(t, client.UpstreamHealthSnapshot(time.Now(), nil), schemas.OpenAI, "gpt-4o-mini")
 	}
 
 	phase.Store(midStreamFailure)
@@ -742,21 +758,89 @@ func TestUpstreamPoolSharedExcludesVertexLocationPools(t *testing.T) {
 	}
 }
 
-// A full tracker whose pairs are all recent drops a new pair without scanning them again until
-// the soonest one can be idle, and admits a new pair once one is.
-func TestUpstreamHealthFullTrackerAdmitsOnceAPairIsIdle(t *testing.T) {
+// A full tracker makes room for a new pair by dropping the pair not cooling down whose last
+// failure is oldest, and drops the new pair only while every tracked pair is cooling down, without
+// scanning them again until the soonest cooldown ends.
+func TestUpstreamHealthFullTrackerEvictsOldestPairNotCoolingDown(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	var tracker upstreamHealthTracker
 	for i := range upstreamHealthMaxEntries {
-		tracker.recordFailure(schemas.OpenAI, fmt.Sprintf("model-%d", i), schemas.FailureClassTransient, nil, 0, cooldownKeep, t0)
+		tracker.recordFailure(schemas.OpenAI, fmt.Sprintf("model-%d", i), schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(time.Duration(i)*time.Millisecond))
 	}
-	tracker.recordFailure(schemas.OpenAI, "late-a", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(time.Second))
-	if len(tracker.entries) != upstreamHealthMaxEntries || tracker.nextPruneAt.Before(t0.Add(upstreamHealthIdleTTL)) {
-		t.Fatalf("expected the new pair dropped and no prune before %s, got %d entries and next prune %s", t0.Add(upstreamHealthIdleTTL), len(tracker.entries), tracker.nextPruneAt)
+	tracker.recordFailure(schemas.OpenAI, "late-a", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(time.Minute))
+	if len(tracker.entries) != upstreamHealthMaxEntries {
+		t.Fatalf("expected the tracker to stay at %d pairs, got %d", upstreamHealthMaxEntries, len(tracker.entries))
 	}
-	tracker.recordFailure(schemas.OpenAI, "late-b", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(upstreamHealthIdleTTL+time.Second))
-	if _, ok := tracker.entries[upstreamHealthKey{schemas.OpenAI, "late-b"}]; !ok {
-		t.Fatal("expected a new pair admitted once the old pairs went idle")
+	if _, ok := tracker.entries[upstreamHealthKey{schemas.OpenAI, "late-a"}]; !ok {
+		t.Fatal("expected the new pair admitted in place of an older one")
+	}
+	if _, ok := tracker.entries[upstreamHealthKey{schemas.OpenAI, "model-0"}]; ok {
+		t.Fatal("expected the pair with the oldest failure dropped")
+	}
+
+	var cooling upstreamHealthTracker
+	for i := range upstreamHealthMaxEntries {
+		cooling.recordFailure(schemas.OpenAI, fmt.Sprintf("model-%d", i), schemas.FailureClassRateLimit, schemas.Ptr(429), 60_000, cooldownStart, t0)
+	}
+	cooling.recordFailure(schemas.OpenAI, "late-b", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(time.Second))
+	if _, ok := cooling.entries[upstreamHealthKey{schemas.OpenAI, "late-b"}]; ok || !cooling.nextPruneAt.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("expected the new pair dropped while every pair cools down and no scan before %s, got next scan %s", t0.Add(time.Minute), cooling.nextPruneAt)
+	}
+	cooling.recordFailure(schemas.OpenAI, "late-c", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(time.Minute+time.Second))
+	if _, ok := cooling.entries[upstreamHealthKey{schemas.OpenAI, "late-c"}]; !ok {
+		t.Fatal("expected a new pair admitted once the cooldowns ended")
+	}
+}
+
+// A refusal saying the model does not exist or is not served starts tracking a pair only for a
+// model the catalog knows: the model is the name the client sent, so made-up names must not fill
+// the tracker and push out real pairs. A pair already tracked still records such a refusal.
+func TestUpstreamHealthModelRefusalTracksOnlyKnownModels(t *testing.T) {
+	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if provider == schemas.OpenAI && model == "gpt-4o" {
+			return &schemas.ModelCapabilities{}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var tracker upstreamHealthTracker
+	for i := range upstreamHealthMaxEntries {
+		class := schemas.FailureClassModelAccess
+		if i%2 == 1 {
+			class = schemas.FailureClassModelGone
+		}
+		tracker.recordFailure(schemas.OpenAI, fmt.Sprintf("junk-%d", i), class, schemas.Ptr(404), 0, cooldownStart, t0)
+	}
+	if len(tracker.entries) != 0 {
+		t.Fatalf("expected no pairs for models the catalog does not know, got %d", len(tracker.entries))
+	}
+	tracker.recordFailure(schemas.OpenAI, "gpt-4o", schemas.FailureClassRateLimit, schemas.Ptr(429), 0, cooldownStart, t0.Add(30*time.Minute))
+	if h := findUpstreamHealth(t, tracker.snapshot(t0.Add(30*time.Minute), nil), schemas.OpenAI, "gpt-4o"); h.Available {
+		t.Fatalf("expected the real pair cooling down, got %+v", h)
+	}
+
+	tracker.recordFailure(schemas.OpenAI, "gpt-4o", schemas.FailureClassModelAccess, schemas.Ptr(404), 0, cooldownStart, t0.Add(31*time.Minute))
+	tracker.recordFailure(schemas.OpenAI, "gpt-4o-mini", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(31*time.Minute))
+	tracker.recordFailure(schemas.OpenAI, "gpt-4o-mini", schemas.FailureClassModelAccess, schemas.Ptr(404), 0, cooldownStart, t0.Add(32*time.Minute))
+	if h := findUpstreamHealth(t, tracker.snapshot(t0.Add(32*time.Minute), nil), schemas.OpenAI, "gpt-4o"); h.FailureClass != schemas.FailureClassModelAccess {
+		t.Fatalf("expected a model refusal on a known model recorded, got %+v", h)
+	}
+	if h := findUpstreamHealth(t, tracker.snapshot(t0.Add(32*time.Minute), nil), schemas.OpenAI, "gpt-4o-mini"); h.FailureClass != schemas.FailureClassModelAccess || h.Available {
+		t.Fatalf("expected a model refusal on a tracked pair recorded, got %+v", h)
+	}
+}
+
+// The snapshot reads only the pairs of providers the reader asks for.
+func TestUpstreamHealthSnapshotKeepsOnlyIncludedProviders(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var tracker upstreamHealthTracker
+	tracker.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassTransient, nil, 0, cooldownKeep, now)
+	tracker.recordFailure(schemas.Anthropic, "claude-x", schemas.FailureClassTransient, nil, 0, cooldownKeep, now)
+	snap := tracker.snapshot(now, func(p schemas.ModelProvider) bool { return p == schemas.Anthropic })
+	if len(snap) != 1 || snap[0].Provider != schemas.Anthropic {
+		t.Fatalf("expected only the anthropic pair, got %+v", snap)
 	}
 }
 
@@ -766,7 +850,7 @@ func TestUpstreamHealthSnapshotReadsAPairAtItsLatestOutcome(t *testing.T) {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	var tracker upstreamHealthTracker
 	tracker.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassRateLimit, schemas.Ptr(429), 20_000, cooldownStart, now.Add(time.Second))
-	h := findUpstreamHealth(t, tracker.snapshot(now), schemas.OpenAI, "gpt-x")
+	h := findUpstreamHealth(t, tracker.snapshot(now, nil), schemas.OpenAI, "gpt-x")
 	if h.RetryAfterMs != 20_000 || h.RecentFailures != 1 || h.RecentRateLimits != 1 {
 		t.Fatalf("expected a 20s wait and the refusal counted, got %+v", h)
 	}
@@ -780,13 +864,13 @@ func TestUpstreamHealthRemoveProviderDropsItsPairs(t *testing.T) {
 	if _, err := client.ChatCompletionRequest(ctx, upstreamHealthChatRequest()); err == nil {
 		t.Fatal("expected the rate-limited upstream to fail the request")
 	}
-	if len(client.UpstreamHealthSnapshot(time.Now())) == 0 {
+	if len(client.UpstreamHealthSnapshot(time.Now(), nil)) == 0 {
 		t.Fatal("expected the refusal recorded before the provider is removed")
 	}
 	if err := client.RemoveProvider(schemas.OpenAI); err != nil {
 		t.Fatalf("remove provider: %v", err)
 	}
-	if snap := client.UpstreamHealthSnapshot(time.Now()); len(snap) != 0 {
+	if snap := client.UpstreamHealthSnapshot(time.Now(), nil); len(snap) != 0 {
 		t.Fatalf("expected no pairs of a removed provider, got %+v", snap)
 	}
 }
@@ -834,7 +918,7 @@ func TestUpstreamHealthStreamEndingAfterRemoveProviderRecordsNothing(t *testing.
 	if len(errs) != 1 {
 		t.Fatalf("expected the stream to fail after its first chunk, got errs=%v", errs)
 	}
-	if snap := client.UpstreamHealthSnapshot(time.Now()); len(snap) != 0 {
+	if snap := client.UpstreamHealthSnapshot(time.Now(), nil); len(snap) != 0 {
 		t.Fatalf("expected no pairs of a removed provider, got %+v", snap)
 	}
 }

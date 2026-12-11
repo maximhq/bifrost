@@ -2534,8 +2534,8 @@ func TestGetVirtualKeyQuota_UpstreamHealthFoldsAllProviderModelLimits(t *testing
 			Budgets: []configstoreTables.TableBudget{{ID: "b-gpt4o", MaxLimit: 10, CurrentUsage: 10, ResetDuration: "1d", CreatedAt: time.Now(), LastReset: time.Now()}},
 		}},
 	}
-	h := &GovernanceHandler{configStore: store}
-	h.SetUpstreamHealthSource(func(time.Time) []schemas.UpstreamHealth {
+	h := &GovernanceHandler{configStore: store, manager: &mockGovernanceManagerForVK{}}
+	h.SetUpstreamHealthSource(func(time.Time, func(schemas.ModelProvider) bool) []schemas.UpstreamHealth {
 		return []schemas.UpstreamHealth{
 			{Provider: schemas.OpenAI, Model: "gpt-4o", Status: schemas.UpstreamHealthDegraded, Available: true, EffectiveRemainingFraction: 1},
 			{Provider: schemas.OpenAI, Model: "gpt-4o-mini", Status: schemas.UpstreamHealthDegraded, Available: true, EffectiveRemainingFraction: 1},
@@ -2569,6 +2569,99 @@ func TestGetVirtualKeyQuota_UpstreamHealthFoldsAllProviderModelLimits(t *testing
 	}
 }
 
+// quotaLiveUsageManager stands in for a governance store whose in-memory usage is ahead of the
+// rows: it gives each budget and rate limit the usage it holds for the ID.
+type quotaLiveUsageManager struct {
+	GovernanceManager
+	budgetUsage  map[string]float64
+	requestUsage map[string]int64
+}
+
+func (m *quotaLiveUsageManager) OverlayLiveUsage(_ context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit) bool {
+	for _, group := range budgets {
+		for i := range group {
+			if usage, ok := m.budgetUsage[group[i].ID]; ok {
+				group[i].CurrentUsage = usage
+			}
+		}
+	}
+	for _, rl := range rateLimits {
+		if rl == nil {
+			continue
+		}
+		if usage, ok := m.requestUsage[rl.ID]; ok {
+			rl.RequestCurrentUsage = usage
+		}
+	}
+	return true
+}
+
+// effective_remaining_fraction reads the usage inference checks, the governance store's in-memory
+// counts, not the rows' stored usage, which trails them until the next flush: a provider request
+// limit and a per-model budget stored unused but used up in memory both bound their pairs to 0.
+func TestGetVirtualKeyQuota_UpstreamHealthReadsLiveUsage(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	active := true
+	maxRequests := int64(100)
+	now := time.Now()
+	store := &mockQuotaConfigStore{
+		vk: &configstoreTables.TableVirtualKey{
+			ID:       "vk-1",
+			Name:     "Production",
+			IsActive: &active,
+			ProviderConfigs: []configstoreTables.TableVirtualKeyProviderConfig{{
+				ID: 7, VirtualKeyID: "vk-1", Provider: "openai", AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true,
+				RateLimit: &configstoreTables.TableRateLimit{ID: "rl-openai", RequestMaxLimit: &maxRequests, RequestResetDuration: schemas.Ptr("1d"), CreatedAt: now, RequestLastReset: now},
+			}, {
+				ID: 8, VirtualKeyID: "vk-1", Provider: "anthropic", AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true,
+			}},
+		},
+		modelConfigs: []configstoreTables.TableModelConfig{{
+			ID:        "mc-claude-all-providers",
+			Scope:     configstoreTables.ModelConfigScopeVirtualKey,
+			ScopeID:   schemas.Ptr("vk-1"),
+			ModelName: "claude-x",
+			Budgets:   []configstoreTables.TableBudget{{ID: "b-claude", MaxLimit: 10, CurrentUsage: 0, ResetDuration: "1d", CreatedAt: now, LastReset: now}},
+		}},
+	}
+	manager := &quotaLiveUsageManager{
+		budgetUsage:  map[string]float64{"b-claude": 10},
+		requestUsage: map[string]int64{"rl-openai": 100},
+	}
+	h := &GovernanceHandler{configStore: store, manager: manager}
+	h.SetUpstreamHealthSource(func(time.Time, func(schemas.ModelProvider) bool) []schemas.UpstreamHealth {
+		return []schemas.UpstreamHealth{
+			{Provider: schemas.Anthropic, Model: "claude-x", Status: schemas.UpstreamHealthDegraded, Available: true, EffectiveRemainingFraction: 1},
+			{Provider: schemas.Anthropic, Model: "claude-y", Status: schemas.UpstreamHealthDegraded, Available: true, EffectiveRemainingFraction: 1},
+			{Provider: schemas.OpenAI, Model: "gpt-4o", Status: schemas.UpstreamHealthDegraded, Available: true, EffectiveRemainingFraction: 1},
+		}
+	})
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Set("x-bf-vk", "sk-bf-secret")
+	h.getVirtualKeyQuota(ctx)
+
+	if ctx.Response.StatusCode() != 200 {
+		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	var resp struct {
+		UpstreamHealth []schemas.UpstreamHealth `json:"upstream_health"`
+	}
+	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+		t.Fatalf("failed to parse response: %v", err)
+	}
+	want := map[string]float64{"claude-x": 0, "claude-y": 1, "gpt-4o": 0}
+	if len(resp.UpstreamHealth) != len(want) {
+		t.Fatalf("expected %d pairs, got %+v", len(want), resp.UpstreamHealth)
+	}
+	for _, entry := range resp.UpstreamHealth {
+		if entry.EffectiveRemainingFraction != want[entry.Model] {
+			t.Fatalf("expected %s effective_remaining_fraction %v from the live usage, got %v", entry.Model, want[entry.Model], entry.EffectiveRemainingFraction)
+		}
+	}
+}
+
 // TestGetVirtualKeyQuota_UpstreamHealthAllowAllProviders: a key that allows all providers can send
 // to providers it has no config for, so their pairs are reported, not dropped as unreachable.
 func TestGetVirtualKeyQuota_UpstreamHealthAllowAllProviders(t *testing.T) {
@@ -2583,8 +2676,8 @@ func TestGetVirtualKeyQuota_UpstreamHealthAllowAllProviders(t *testing.T) {
 			AllowAllProviders: true,
 		},
 	}
-	h := &GovernanceHandler{configStore: store}
-	h.SetUpstreamHealthSource(func(time.Time) []schemas.UpstreamHealth {
+	h := &GovernanceHandler{configStore: store, manager: &mockGovernanceManagerForVK{}}
+	h.SetUpstreamHealthSource(func(time.Time, func(schemas.ModelProvider) bool) []schemas.UpstreamHealth {
 		return []schemas.UpstreamHealth{{Provider: schemas.Anthropic, Model: "claude-x", Status: schemas.UpstreamHealthCoolingDown}}
 	})
 

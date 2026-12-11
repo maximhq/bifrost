@@ -2390,8 +2390,35 @@ func TestGovernanceStore_ModelAccessAllowsKeyAliases(t *testing.T) {
 	assert.False(t, store.ModelAccessAllows(schemas.OpenAI, "friendly", schemas.WhiteList{"gpt-4o"}, nil, schemas.WhiteList{"key-2"}))
 	assert.False(t, store.ModelAccessAllows(schemas.OpenAI, "friendly", schemas.WhiteList{"gpt-4o-mini"}, nil, all))
 	assert.False(t, store.ModelAccessAllows(schemas.OpenAI, "friendly", schemas.WhiteList{"gpt-4o", "friendly"}, schemas.BlackList{"gpt-4o"}, all))
-	assert.True(t, store.ModelAccessAllows(schemas.OpenAI, "friendly", schemas.WhiteList{"gpt-4o", "friendly"}, schemas.BlackList{"gpt-4o"}, schemas.WhiteList{"key-2"}))
 	assert.False(t, store.ModelAccessAllows(schemas.OpenAI, "gpt-4o", schemas.WhiteList{"gpt-4o"}, schemas.BlackList{"gpt-4o"}, all))
+
+	// A key that does not map the alias serves the name as written, so the target's blacklisting
+	// does not reach it.
+	h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{ID: "key-1", Models: all, Aliases: schemas.KeyAliases{"friendly": {ModelID: "gpt-4o"}}}, {ID: "key-2", Models: all}},
+	})
+	assert.True(t, store.ModelAccessAllows(schemas.OpenAI, "friendly", schemas.WhiteList{"gpt-4o", "friendly"}, schemas.BlackList{"gpt-4o"}, schemas.WhiteList{"key-2"}))
+}
+
+// ModelAccessAllows needs one of the keys the config allows to be enabled and to serve the model,
+// as core's key selection does: with every model allowed, a config limited to a key that serves
+// only gpt-4o does not reach gpt-4o-mini, though another key of the provider serves it.
+func TestGovernanceStore_ModelAccessAllowsNeedsAnAllowedKeyServingTheModel(t *testing.T) {
+	store, h := modelKeyStore(t)
+	all := schemas.WhiteList{"*"}
+	disabled := false
+	h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {
+			{ID: "key-a", Models: schemas.WhiteList{"gpt-4o"}},
+			{ID: "key-b", Models: schemas.WhiteList{"gpt-4o-mini"}},
+			{ID: "key-off", Models: all, Enabled: &disabled},
+		},
+	})
+	allowed := schemas.WhiteList{"gpt-4o", "gpt-4o-mini"}
+	assert.True(t, store.ModelAccessAllows(schemas.OpenAI, "gpt-4o", allowed, nil, schemas.WhiteList{"key-a"}))
+	assert.False(t, store.ModelAccessAllows(schemas.OpenAI, "gpt-4o-mini", allowed, nil, schemas.WhiteList{"key-a"}))
+	assert.False(t, store.ModelAccessAllows(schemas.OpenAI, "gpt-4o-mini", allowed, nil, schemas.WhiteList{"key-a", "key-off"}))
+	assert.True(t, store.ModelAccessAllows(schemas.OpenAI, "gpt-4o-mini", allowed, nil, all))
 }
 
 // The spelling an operator stores a provider-scoped config under is canonicalised the same way a

@@ -6327,8 +6327,21 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 		if access == nil {
 			access = literalModelAccess
 		}
+		// The limit rows come from the database, but inference checks the usage the governance
+		// store counts in memory, which reaches the rows only on the next flush: fold the live
+		// usage, as inference reads it.
+		h.overlayVirtualKeyUsage(ctx, vk)
+		modelBudgets := make([][]configstoreTables.TableBudget, 0, len(models)+len(providerWide))
+		modelRateLimits := make([]*configstoreTables.TableRateLimit, 0, len(models)+len(providerWide))
+		for _, group := range [][]quotaModelUsage{models, providerWide} {
+			for i := range group {
+				modelBudgets = append(modelBudgets, group[i].Budgets)
+				modelRateLimits = append(modelRateLimits, group[i].RateLimit)
+			}
+		}
+		h.manager.OverlayLiveUsage(ctx, modelBudgets, modelRateLimits)
 		now := time.Now()
-		upstreamHealth = vkUpstreamHealth(now, source(now), vk.ProviderConfigs, vk.AllowAllProviders, models, providerWide, match, access, h.keylessProvider)
+		upstreamHealth = vkUpstreamHealth(now, source(now, vkReachableProviders(vk.ProviderConfigs, vk.AllowAllProviders)), vk.ProviderConfigs, vk.AllowAllProviders, models, providerWide, match, access, h.keylessProvider)
 	}
 	// The provider configs' keys are loaded only to resolve key aliases above; the response has
 	// never carried them, and a self-service caller has no use for provider key IDs.

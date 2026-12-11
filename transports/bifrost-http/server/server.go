@@ -3076,11 +3076,11 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 			if s.SidekiqRunner != nil && s.Config != nil && s.Config.ConfigStore != nil {
 				h.SetExpiryCleanupBackend(s.SidekiqRunner, s.notificationPublisher())
 			}
-			h.SetUpstreamHealthSource(func(now time.Time) []schemas.UpstreamHealth {
+			h.SetUpstreamHealthSource(func(now time.Time, include func(schemas.ModelProvider) bool) []schemas.UpstreamHealth {
 				if s.Client == nil {
 					return nil
 				}
-				return s.Client.UpstreamHealthSnapshot(now)
+				return s.Client.UpstreamHealthSnapshot(now, include)
 			})
 			h.SetModelConfigMatcher(s.modelConfigGoverns)
 			h.SetModelAccessCheck(s.modelAccessAllows)

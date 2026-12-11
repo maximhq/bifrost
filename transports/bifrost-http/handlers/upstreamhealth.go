@@ -8,9 +8,10 @@ import (
 	"github.com/maximhq/bifrost/plugins/governance"
 )
 
-// UpstreamHealthSource returns the gateway's current per provider/model upstream health
+// UpstreamHealthSource returns the gateway's current per provider/model upstream health of the
+// providers include accepts, every provider for a nil include
 // (bifrost.Bifrost.UpstreamHealthSnapshot).
-type UpstreamHealthSource func(now time.Time) []schemas.UpstreamHealth
+type UpstreamHealthSource func(now time.Time, include func(schemas.ModelProvider) bool) []schemas.UpstreamHealth
 
 // ModelConfigMatcher reports whether a model config for (configModel, configProvider) governs a
 // request for model on provider sent through the keys keyIDs allows, the way inference resolves a
@@ -62,6 +63,23 @@ func canonicalModelConfigMatch(configModel string, configProvider *string, _ sch
 // model by the name it was dispatched under.
 func literalModelAccess(_ schemas.ModelProvider, model string, allowed schemas.WhiteList, blacklisted schemas.BlackList, _ schemas.WhiteList) bool {
 	return allowed.IsAllowed(model) && !blacklisted.IsBlocked(model)
+}
+
+// vkReachableProviders returns the snapshot filter for a key: nil (every provider) when it allows
+// all providers, otherwise the providers it has a config for. vkUpstreamHealth decides the rest;
+// this only spares reading pairs no config can reach.
+func vkReachableProviders(providerConfigs []configstoreTables.TableVirtualKeyProviderConfig, allowAllProviders bool) func(schemas.ModelProvider) bool {
+	if allowAllProviders {
+		return nil
+	}
+	return func(provider schemas.ModelProvider) bool {
+		for i := range providerConfigs {
+			if schemas.ModelProvider(providerConfigs[i].Provider) == provider {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // allProviderKeys is the key restriction on a provider granted by allow_all_providers: none.

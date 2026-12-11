@@ -32,14 +32,20 @@ const (
 	// model). It is a re-probe interval: the next request after it either clears the pair or
 	// starts a new cooldown.
 	upstreamRefusalCooldown = 10 * time.Minute
-	// upstreamHealthMaxEntries bounds the tracked pairs; idle pairs are dropped beyond it.
+	// upstreamHealthMaxEntries bounds the tracked pairs. A new pair beyond it replaces the pair
+	// whose last failure is oldest among those not cooling down, and is dropped only while every
+	// tracked pair is cooling down.
 	upstreamHealthMaxEntries = 4096
 	// upstreamHealthIdleTTL is how long a pair with no new failure is kept once its cooldown
 	// has passed.
 	upstreamHealthIdleTTL = time.Hour
-	// upstreamFailureBuckets is the number of one-second failure counters kept per pair, one for
-	// each second of the reporting window, so every failure inside the window is counted.
-	upstreamFailureBuckets = int64(schemas.UpstreamHealthWindow / time.Second)
+	// upstreamFailureBucketWidth is the span one failure counter covers. The window is counted in
+	// steps of it: a failure leaves the counts between UpstreamHealthWindow minus one step and
+	// UpstreamHealthWindow after it.
+	upstreamFailureBucketWidth = 10 * time.Second
+	// upstreamFailureBuckets is the number of failure counters kept per pair, one per step of the
+	// reporting window.
+	upstreamFailureBuckets = int64(schemas.UpstreamHealthWindow / upstreamFailureBucketWidth)
 )
 
 type upstreamHealthKey struct {
@@ -47,9 +53,9 @@ type upstreamHealthKey struct {
 	model    string
 }
 
-// upstreamFailureBucket counts the failures a pair saw in one second.
+// upstreamFailureBucket counts the failures a pair saw in one step of upstreamFailureBucketWidth.
 type upstreamFailureBucket struct {
-	second     int64 // Unix second the counts belong to
+	step       int64 // Unix time divided by upstreamFailureBucketWidth the counts belong to
 	failures   int32
 	rateLimits int32
 }
@@ -69,8 +75,9 @@ type upstreamHealthState struct {
 type upstreamHealthTracker struct {
 	mu      sync.RWMutex
 	entries map[upstreamHealthKey]*upstreamHealthState
-	// nextPruneAt is the earliest time a full tracker can free an entry: no tracked pair is idle
-	// before it, so a new pair arriving earlier is dropped without scanning every entry.
+	// nextPruneAt is the earliest time a full tracker can free an entry: every tracked pair is
+	// cooling down until at least then, so a new pair arriving earlier is dropped without
+	// scanning every entry.
 	nextPruneAt time.Time
 	// generations counts each provider's removals. A stream outlives the worker that started it,
 	// so it records only while its provider is still in the generation the stream started in.
@@ -265,8 +272,8 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 		return
 	}
 	key := upstreamHealthKey{provider, model}
-	// t.mu stays held until the pair is locked: pruneLocked takes t.mu for writing, so it cannot
-	// drop the pair between the lookup and this update.
+	// t.mu stays held until the pair is locked: makeRoomLocked takes t.mu for writing, so it
+	// cannot drop the pair between the lookup and this update.
 	t.mu.RLock()
 	if !t.inGenerationLocked(provider, gen) {
 		t.mu.RUnlock()
@@ -278,6 +285,9 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 		t.mu.RUnlock()
 	} else {
 		t.mu.RUnlock()
+		if !admitsNewPair(provider, model, class) {
+			return
+		}
 		t.mu.Lock()
 		if t.entries == nil {
 			t.entries = make(map[upstreamHealthKey]*upstreamHealthState)
@@ -288,7 +298,7 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 		}
 		if st = t.entries[key]; st == nil {
 			if len(t.entries) >= upstreamHealthMaxEntries && !now.Before(t.nextPruneAt) {
-				t.pruneLocked(now)
+				t.makeRoomLocked(now)
 			}
 			if len(t.entries) >= upstreamHealthMaxEntries {
 				t.mu.Unlock()
@@ -320,10 +330,10 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 		}
 		st.lastFailureAt = now
 	}
-	sec := now.Unix()
-	bucket := &st.recent[sec%upstreamFailureBuckets]
-	if bucket.second != sec {
-		*bucket = upstreamFailureBucket{second: sec}
+	step := upstreamFailureStep(now)
+	bucket := &st.recent[step%upstreamFailureBuckets]
+	if bucket.step != step {
+		*bucket = upstreamFailureBucket{step: step}
 	}
 	bucket.failures++
 	if class == schemas.FailureClassRateLimit || class == schemas.FailureClassQuota {
@@ -344,27 +354,61 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 	}
 }
 
-// pruneLocked drops pairs whose cooldown has passed and that saw no failure within the idle
-// TTL, and sets nextPruneAt to when the soonest remaining pair can become idle (a later failure
-// only moves that further out). Callers hold t.mu for writing.
-func (t *upstreamHealthTracker) pruneLocked(now time.Time) {
-	var next time.Time
+// admitsNewPair reports whether a failure may start tracking a pair not tracked yet. The model is
+// the name the client sent, so a refusal that says the model does not exist or is not served
+// (model access, retired model) would let any caller fill the tracker with names it made up. Such
+// a refusal starts tracking only a model the model catalog knows; one already tracked is updated
+// whatever its class.
+func admitsNewPair(provider schemas.ModelProvider, model string, class schemas.FailureClass) bool {
+	if class != schemas.FailureClassModelAccess && class != schemas.FailureClassModelGone {
+		return true
+	}
+	return schemas.CapabilitiesFor(provider, model) != nil
+}
+
+// upstreamFailureStep is the failure counter step now falls in.
+func upstreamFailureStep(now time.Time) int64 {
+	return now.UnixNano() / int64(upstreamFailureBucketWidth)
+}
+
+// makeRoomLocked frees an entry for a new pair in a full tracker. It drops every pair whose
+// cooldown has passed and that saw no failure within the idle TTL; when none is idle it drops the
+// pair not cooling down whose last failure is oldest. A pair cooling down is never dropped for a
+// new one: it is what the tracker reports, and a pair that stops cooling down becomes eligible.
+// When every pair is cooling down, nextPruneAt is set to the soonest cooldown end, and a new pair
+// arriving earlier is dropped without scanning again. Callers hold t.mu for writing.
+func (t *upstreamHealthTracker) makeRoomLocked(now time.Time) {
+	var (
+		oldestKey    upstreamHealthKey
+		oldestAt     time.Time
+		found, freed bool
+		nextFree     time.Time
+	)
 	for key, st := range t.entries {
 		st.mu.Lock()
-		idleAt := st.lastFailureAt.Add(upstreamHealthIdleTTL)
-		if st.cooldownUntil.After(idleAt) {
-			idleAt = st.cooldownUntil
-		}
-		idle := now.After(st.cooldownUntil) && now.Sub(st.lastFailureAt) > upstreamHealthIdleTTL
+		cooling := now.Before(st.cooldownUntil)
+		cooldownUntil, lastFailureAt := st.cooldownUntil, st.lastFailureAt
 		st.mu.Unlock()
-		if idle {
+		switch {
+		case cooling:
+			if nextFree.IsZero() || cooldownUntil.Before(nextFree) {
+				nextFree = cooldownUntil
+			}
+		case now.Sub(lastFailureAt) > upstreamHealthIdleTTL:
 			delete(t.entries, key)
-		} else if next.IsZero() || idleAt.Before(next) {
-			next = idleAt
+			freed = true
+		case !found || lastFailureAt.Before(oldestAt):
+			oldestKey, oldestAt, found = key, lastFailureAt, true
 		}
 	}
-	// Both idle conditions are strict, so the pair frees just after idleAt.
-	t.nextPruneAt = next.Add(time.Nanosecond)
+	if !freed && found {
+		delete(t.entries, oldestKey)
+		freed = true
+	}
+	t.nextPruneAt = time.Time{}
+	if !freed {
+		t.nextPruneAt = nextFree
+	}
 }
 
 // removeProvider drops every tracked pair of provider and starts its next generation, so a
@@ -397,15 +441,31 @@ func (t *upstreamHealthTracker) inGenerationLocked(provider schemas.ModelProvide
 	return gen == nil || t.generations[provider] == *gen
 }
 
-// snapshot returns every tracked pair, sorted by provider then model. EffectiveRemainingFraction
+// snapshot returns every tracked pair whose provider include accepts (every pair for a nil
+// include), sorted by provider then model. EffectiveRemainingFraction
 // reflects only the upstream state (0 or 1); callers fold their own static limits into it. Each
 // pair is read at now, or at its latest recorded outcome when one was recorded after now (a
 // chain that finished while the caller was about to read), so its counts, remaining cooldown and
 // last outcome come from one observation.
-func (t *upstreamHealthTracker) snapshot(now time.Time) []schemas.UpstreamHealth {
+func (t *upstreamHealthTracker) snapshot(now time.Time, include func(schemas.ModelProvider) bool) []schemas.UpstreamHealth {
+	type tracked struct {
+		key upstreamHealthKey
+		st  *upstreamHealthState
+	}
+	// The tracker lock covers only picking the pairs: each is read under its own lock afterwards,
+	// so a reader does not hold up new pairs while it builds the entries. A pair dropped meanwhile
+	// is still reported as it was when picked.
 	t.mu.RLock()
-	out := make([]schemas.UpstreamHealth, 0, len(t.entries))
+	picked := make([]tracked, 0, len(t.entries))
 	for key, st := range t.entries {
+		if include == nil || include(key.provider) {
+			picked = append(picked, tracked{key, st})
+		}
+	}
+	t.mu.RUnlock()
+	out := make([]schemas.UpstreamHealth, 0, len(picked))
+	for _, p := range picked {
+		key, st := p.key, p.st
 		st.mu.Lock()
 		obs := now
 		if st.lastFailureAt.After(obs) {
@@ -414,7 +474,7 @@ func (t *upstreamHealthTracker) snapshot(now time.Time) []schemas.UpstreamHealth
 		if st.lastSuccessAt.After(obs) {
 			obs = st.lastSuccessAt
 		}
-		nowSec := obs.Unix()
+		nowStep := upstreamFailureStep(obs)
 		h := schemas.UpstreamHealth{
 			Provider:            key.provider,
 			Model:               key.model,
@@ -436,7 +496,7 @@ func (t *upstreamHealthTracker) snapshot(now time.Time) []schemas.UpstreamHealth
 			h.LastSuccessAt = &at
 		}
 		for i := range st.recent {
-			if bucket := &st.recent[i]; bucket.second <= nowSec && nowSec-bucket.second < upstreamFailureBuckets {
+			if bucket := &st.recent[i]; bucket.step <= nowStep && nowStep-bucket.step < upstreamFailureBuckets {
 				h.RecentFailures += int(bucket.failures)
 				h.RecentRateLimits += int(bucket.rateLimits)
 			}
@@ -457,7 +517,6 @@ func (t *upstreamHealthTracker) snapshot(now time.Time) []schemas.UpstreamHealth
 		st.mu.Unlock()
 		out = append(out, h)
 	}
-	t.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Provider != out[j].Provider {
 			return out[i].Provider < out[j].Provider
@@ -470,9 +529,10 @@ func (t *upstreamHealthTracker) snapshot(now time.Time) []schemas.UpstreamHealth
 // UpstreamHealthSnapshot reports what this Bifrost instance has recently observed from each
 // upstream provider/model pair it dispatched to: which pairs are cooling down after their
 // whole key pool was refused, until when, and recent failure counts. Pairs that have only
-// ever succeeded are omitted; an absent pair is available.
-func (bifrost *Bifrost) UpstreamHealthSnapshot(now time.Time) []schemas.UpstreamHealth {
-	return bifrost.upstreamHealth.snapshot(now)
+// ever succeeded are omitted, and so are pairs of a provider include rejects (a nil include
+// keeps every provider); an absent pair is available.
+func (bifrost *Bifrost) UpstreamHealthSnapshot(now time.Time, include func(schemas.ModelProvider) bool) []schemas.UpstreamHealth {
+	return bifrost.upstreamHealth.snapshot(now, include)
 }
 
 // upstreamPoolShared reports whether a provider attempt chain runs on the provider's shared key

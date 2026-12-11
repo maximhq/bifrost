@@ -2278,8 +2278,9 @@ func (gs *LocalGovernanceStore) ModelConfigGoverns(configModel string, configPro
 // lets a request for model on provider through, sent through the keys keyIDs allows, as inference's
 // model check decides it (GovernancePlugin.modelMatcher, then the access's alias-target blacklist):
 // by name through the model catalog, or as a key alias those keys map to an allowed model, and
-// refused when the name, or a model those keys' aliases map it to, is blacklisted. Without a
-// catalog names match as written, as they do for inference.
+// refused when the name, or a model those keys' aliases map it to, is blacklisted, or when none of
+// those keys that is enabled lists the model. Without a catalog names match as written, as they do
+// for inference.
 func (gs *LocalGovernanceStore) ModelAccessAllows(provider schemas.ModelProvider, model string, allowed schemas.WhiteList, blacklisted schemas.BlackList, keyIDs schemas.WhiteList) bool {
 	if blacklisted.IsBlocked(model) {
 		return false
@@ -2302,6 +2303,9 @@ func (gs *LocalGovernanceStore) ModelAccessAllows(provider schemas.ModelProvider
 			return false
 		}
 	}
+	if !keysServeModel(keys, keyIDs, model) {
+		return false
+	}
 	if blacklisted.IsEmpty() || !modelcatalog.HasKeyAliases(keys) || !modelcatalog.MayBeKeyAlias(provider, model, keys) {
 		return true
 	}
@@ -2310,6 +2314,29 @@ func (gs *LocalGovernanceStore) ModelAccessAllows(provider schemas.ModelProvider
 		ok = ok && !blacklisted.IsBlocked(target)
 	})
 	return ok
+}
+
+// keysServeModel reports whether one of the provider's keys that keyIDs allows is enabled and
+// lists model, as core's key selection requires before it sends the request: a config whose
+// usable keys all leave the model out cannot serve it, whatever its own lists allow. A provider
+// with no keys (a keyless provider) skips key selection, so nothing narrows it here.
+func keysServeModel(keys []schemas.Key, keyIDs schemas.WhiteList, model string) bool {
+	if len(keys) == 0 {
+		return true
+	}
+	for i := range keys {
+		key := &keys[i]
+		if key.Enabled != nil && !*key.Enabled {
+			continue
+		}
+		if !keyIDs.IsAllowed(key.ID) {
+			continue
+		}
+		if key.Models.IsAllowed(model) && !key.BlacklistedModels.IsBlocked(model) {
+			return true
+		}
+	}
+	return false
 }
 
 // modelConfigIndexKey is the key a model config is indexed under: its scope, then the model name

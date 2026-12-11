@@ -22,7 +22,9 @@ const (
 	// UpstreamHealthCoolingDown: every key Bifrost tried for this pair was refused for a
 	// reason that waiting is needed for (rate limit, exhausted quota, rejected credential,
 	// no model access, region block, retired model). Requests sent before CooldownUntil are
-	// expected to fail the same way; a request to the pair that succeeds ends it early.
+	// expected to fail the same way; a request to the pair that succeeds ends it early, and so
+	// does a stream on the pair that fails after reaching its client (the pair then reads
+	// degraded).
 	UpstreamHealthCoolingDown UpstreamHealthStatus = "cooling_down"
 )
 
