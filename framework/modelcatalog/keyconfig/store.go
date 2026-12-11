@@ -224,7 +224,7 @@ func (s *Store) AllowedFor(provider schemas.ModelProvider) schemas.WhiteList {
 
 // HasProvider reports whether the store holds state for the provider: it has a
 // key that can be routed to, or it is a keyless custom provider. A provider
-// whose keys are absent, all disabled or all block-all has none.
+// whose keys are absent, or each disabled or block-all, has none.
 func (s *Store) HasProvider(provider schemas.ModelProvider) bool {
 	return s.load(provider) != nil
 }

@@ -53,10 +53,14 @@ type Access struct {
 	keyMatcher   KeyScopedModelMatcher // optional; replaces matcher when set
 	aliasTargets AliasTargets          // optional; what a requested name can become through key aliases
 
-	// candidateMatcher, when set, replaces keyMatcher while ProvidersForModel chooses which
-	// providers may be offered a bare model name. See WithCandidateMatcher.
-	candidateMatcher KeyScopedModelMatcher
+	// admission, when set, can admit a model the matchers refuse, for a request already bound for
+	// its provider. ProvidersForModel never reads it. See WithAdmissionMatcher.
+	admission AdmissionMatcher
 }
+
+// AdmissionMatcher reports whether a provider permit's allowed-models list admits every model on
+// provider, for a request that is already bound for that provider.
+type AdmissionMatcher func(provider string, allowed []string) bool
 
 // KeyScopedModelMatcher is a ModelMatcher that is also told which of the provider's keys the
 // provider permit lets serve the request (["*"] for every key, empty for none). A name that only a
@@ -73,15 +77,17 @@ func (a *Access) WithKeyScopedMatcher(f KeyScopedModelMatcher) *Access {
 	return a
 }
 
-// WithCandidateMatcher sets the matcher ProvidersForModel uses in place of the key-scoped matcher,
-// and returns the access. A nil access is left alone.
+// WithAdmissionMatcher sets a matcher asked when the model matchers refuse a model, and returns the
+// access. A nil access is left alone.
 //
 // Admitting a request on a provider it already names and offering that provider for a bare model
 // name are different questions. A deployment whose admission is wider than its routing (a provider
-// without keys that admits any model, but must not claim one) gives the narrower answer here.
-func (a *Access) WithCandidateMatcher(f KeyScopedModelMatcher) *Access {
+// without keys that admits any model, but must not claim one) gives the wider answer here:
+// ProvidersForModel does not ask it. It reads nothing of the request, so one value serves every
+// access.
+func (a *Access) WithAdmissionMatcher(f AdmissionMatcher) *Access {
 	if a != nil {
-		a.candidateMatcher = f
+		a.admission = f
 	}
 	return a
 }
@@ -96,7 +102,7 @@ func (a *Access) WithModelMatcher(matcher ModelMatcher) *Access {
 	literal := *a
 	literal.matcher = matcher
 	literal.keyMatcher = nil
-	literal.candidateMatcher = nil
+	literal.admission = nil
 	literal.aliasTargets = nil
 	return &literal
 }
@@ -494,11 +500,10 @@ func (a *Access) ProvidersForModel(model string) []schemas.ProviderCandidate {
 	if a == nil || model == "" {
 		return nil
 	}
-	// Candidacy is decided by the candidate matcher when there is one, over the same permits.
-	if a.candidateMatcher != nil {
+	// Candidacy is decided by the model matchers alone, over the same permits.
+	if a.admission != nil {
 		routing := *a
-		routing.keyMatcher = a.candidateMatcher
-		routing.candidateMatcher = nil
+		routing.admission = nil
 		return routing.ProvidersForModel(model)
 	}
 
@@ -1109,10 +1114,14 @@ func keyIDsServing(pps []schemas.ProviderPermit, provider string) schemas.WhiteL
 
 // permitsModel applies one provider permit's allowed-models rule, through the key-scoped matcher or
 // the matcher when there is one and by name otherwise. keyIDs is the key restriction the request is
-// served under; only the key-scoped matcher reads it.
+// served under; only the key-scoped matcher reads it. The admission matcher is asked only when the
+// key-scoped matcher refuses.
 func (a *Access) permitsModel(pp *schemas.ProviderPermit, model string, keyIDs schemas.WhiteList) bool {
 	if a.keyMatcher != nil {
-		return a.keyMatcher(pp.Provider, model, pp.AllowedModels, keyIDs)
+		if a.keyMatcher(pp.Provider, model, pp.AllowedModels, keyIDs) {
+			return true
+		}
+		return a.admission != nil && a.admission(pp.Provider, pp.AllowedModels)
 	}
 	if a.matcher == nil {
 		return pp.AllowedModels.IsAllowed(model)

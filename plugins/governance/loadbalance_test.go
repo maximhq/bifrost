@@ -751,11 +751,12 @@ func TestLoadBalanceProvider_WildcardOnProvidersWithoutKeys(t *testing.T) {
 		mc.SetKeyConfigForProvider(schemas.Anthropic, nil)
 		mc.SetKeyConfigForProvider(schemas.OpenAI, nil)
 		return &GovernancePlugin{
-			logger:       logger,
-			store:        store,
-			live:         store.live,
-			resolver:     budgetResolverForTest(t, store, nil, logger),
-			modelCatalog: mc,
+			logger:            logger,
+			store:             store,
+			live:              store.live,
+			resolver:          budgetResolverForTest(t, store, nil, logger),
+			modelCatalog:      mc,
+			admitsWithoutKeys: keylessAdmission(mc, store.live),
 		}
 	}
 	const picks = 200
@@ -803,6 +804,25 @@ func TestLoadBalanceProvider_WildcardOnProvidersWithoutKeys(t *testing.T) {
 		assert.True(t, access.IsModelAllowed("anthropic", "claude-sonnet-4-6"))
 		assert.False(t, access.IsModelAllowed("anthropic", "gpt-4o"))
 		assert.False(t, access.IsModelAllowed("openai", "claude-sonnet-4-6"))
+	})
+
+	t.Run("keys that are switched off count as none, a key that blocks every model does not", func(t *testing.T) {
+		off := false
+		keyed := &liveFixture{
+			configuredProviders: configured.configuredProviders,
+			providerKeys: map[schemas.ModelProvider][]schemas.Key{
+				schemas.Anthropic: {{ID: "ka", Name: "ka", Models: schemas.WhiteList{"*"}, Enabled: &off}},
+				schemas.OpenAI:    {{ID: "ko", Name: "ko", Models: schemas.WhiteList{"*"}, BlacklistedModels: schemas.BlackList{"*"}}},
+			},
+		}
+		p := newPlugin(t, keyed, []string{"*"}, []string{"*"})
+		access, err := p.ResolveAccess(presentCtx("sk-bf-lb"))
+		require.NoError(t, err)
+		assert.True(t, access.IsModelAllowed("anthropic", "claude-sonnet-4-6"))
+		assert.False(t, access.IsModelAllowed("openai", "gpt-4o"))
+		literal := literalAccessFor(access, p.modelCatalog, p.live)
+		assert.True(t, literal.IsModelAllowed("anthropic", "claude-sonnet-4-6"))
+		assert.False(t, literal.IsModelAllowed("openai", "gpt-4o"))
 	})
 
 	t.Run("a wildcard on a provider that is not configured admits nothing", func(t *testing.T) {

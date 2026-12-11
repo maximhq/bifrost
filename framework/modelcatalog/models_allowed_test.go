@@ -383,11 +383,17 @@ func TestAdmitsAnyModelWithoutKeys(t *testing.T) {
 	off := false
 	configured := &configstore.ProviderConfig{}
 
-	// OpenAI is configured with no keys. Anthropic has one key limited to a single model, and
-	// Gemini has a key that is switched off.
-	mc.SetKeyConfigForProvider(schemas.OpenAI, nil)
-	mc.SetKeyConfigForProvider(schemas.Anthropic, []schemas.Key{{ID: "k1", Models: schemas.WhiteList{"claude-sonnet-4-6"}}})
-	mc.SetKeyConfigForProvider(schemas.Gemini, []schemas.Key{{ID: "k2", Models: anyModel, Enabled: &off}})
+	// OpenAI is configured with no keys. Anthropic has one key limited to a single model, Gemini
+	// has a key that is switched off, and Mistral has a key that is on and blacklists every model.
+	keys := map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI:    nil,
+		schemas.Anthropic: {{ID: "k1", Models: schemas.WhiteList{"claude-sonnet-4-6"}}},
+		schemas.Gemini:    {{ID: "k2", Models: anyModel, Enabled: &off}},
+		schemas.Mistral:   {{ID: "k3", Models: anyModel, BlacklistedModels: schemas.BlackList{"*"}}},
+	}
+	for provider, list := range keys {
+		mc.SetKeyConfigForProvider(provider, list)
+	}
 
 	for _, tc := range []struct {
 		name        string
@@ -405,12 +411,13 @@ func TestAdmitsAnyModelWithoutKeys(t *testing.T) {
 		{"a provider with a key keeps that key's model list", schemas.Anthropic, "claude-other", configured, anyModel, false, false},
 		{"a provider with a key allows what the key allows", schemas.Anthropic, "claude-sonnet-4-6", configured, anyModel, true, false},
 		{"a provider whose keys are all off has no key to serve with either", schemas.Gemini, "gemini-new", configured, anyModel, false, true},
+		{"a provider whose key blocks every model stays blocked", schemas.Mistral, "mistral-new", configured, anyModel, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := mc.IsModelAllowedForProvider(tc.provider, tc.model, tc.cfg, nil, tc.allowed); got != tc.wantAllowed {
 				t.Errorf("IsModelAllowedForProvider(%s, %q, %v) = %v, want %v", tc.provider, tc.model, tc.allowed, got, tc.wantAllowed)
 			}
-			if got := mc.AdmitsAnyModelWithoutKeys(tc.provider, tc.cfg, tc.allowed); got != tc.wantAdmits {
+			if got := mc.AdmitsAnyModelWithoutKeys(tc.provider, tc.cfg, keys[tc.provider], tc.allowed); got != tc.wantAdmits {
 				t.Errorf("AdmitsAnyModelWithoutKeys(%s, %v) = %v, want %v", tc.provider, tc.allowed, got, tc.wantAdmits)
 			}
 		})

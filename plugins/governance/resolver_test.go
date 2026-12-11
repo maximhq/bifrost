@@ -1484,7 +1484,7 @@ func TestModelMatcherReadsOnlyTheProviderItChecks(t *testing.T) {
 	}})
 	plugin := &GovernancePlugin{modelCatalog: catalogForTest(t, nil), live: h.live}
 
-	matcher := plugin.modelMatcher(emptyCtx(), true)
+	matcher := plugin.modelMatcher(emptyCtx())
 	require.NotNil(t, matcher)
 	assert.True(t, matcher("openai", "gpt-4o", []string{"gpt-4o"}, []string{"*"}))
 

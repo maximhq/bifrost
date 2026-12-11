@@ -1,4 +1,4 @@
-- fix: a virtual key whose allowed models are `["*"]` admits any model on a configured provider that has no keys, for a request already bound for that provider (OAuth passthrough); the provider is still not offered when a bare model name is routed
+- fix: a virtual key whose allowed models are `["*"]` admits any model on a configured provider that has no keys, for a request already bound for that provider (OAuth passthrough); the provider is still not offered when a bare model name is routed. A provider whose keys are all disabled counts as having no keys, so disabling every key does not stop a `["*"]` virtual key from reaching it with a credential the caller forwards; a provider with an enabled key that blacklists every model stays blocked
 - feat: a request whose access settles on a resolved virtual key is marked so providers can limit the storage locations its caller names to the ones a key allows
 - feat: the Codex passthrough model list is filtered to the caller's allowed models
 - feat: virtual keys are read from the `xi-api-key` header for ElevenLabs clients
