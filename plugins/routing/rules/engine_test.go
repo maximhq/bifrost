@@ -2888,8 +2888,20 @@ func TestCurrentTimeGoTimeIsCELTimestamp(t *testing.T) {
 	assert.Equal(t, true, out.Value())
 }
 
-// benchLogger drops log lines. Recording loggers grow a slice per call and hide
-// the allocation difference this benchmark exists to measure.
+// noopLogger drops log lines. MockLogger records every line in slices that grow for the life of the
+// logger, which would hide the allocation difference this benchmark exists to measure.
+type noopLogger struct{}
+
+func (noopLogger) Debug(string, ...any)                   {}
+func (noopLogger) Info(string, ...any)                    {}
+func (noopLogger) Warn(string, ...any)                    {}
+func (noopLogger) Error(string, ...any)                   {}
+func (noopLogger) Fatal(string, ...any)                   {}
+func (noopLogger) SetLevel(schemas.LogLevel)              {}
+func (noopLogger) SetOutputType(schemas.LoggerOutputType) {}
+func (noopLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuilder {
+	return schemas.NoopLogEvent
+}
 
 // BenchmarkEvaluateRoutingRulesCurrentTime compares evaluating a rule that never reads the clock with
 // one that does. The first is the baseline that must not allocate more now that current_time exists;
@@ -2906,7 +2918,9 @@ func BenchmarkEvaluateRoutingRulesCurrentTime(b *testing.B) {
 		{"current_time", `model == "gpt-4o" && current_time.getHours("UTC") >= 0 && current_time.getHours("UTC") < 24`},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			store, engine, err := newTestEngine(b)
+			store, err := newTestRuleStore(b)
+			require.NoError(b, err)
+			engine, err := NewEngine(store.Store, NewMockGovernanceStore(), noopLogger{})
 			require.NoError(b, err)
 			require.NoError(b, store.Put(context.Background(), &configstoreTables.TableRoutingRule{
 				ID: "bench", Name: "bench", CelExpression: tc.expr, Scope: "global", Enabled: bifrost.Ptr(true),

@@ -180,6 +180,17 @@ func BenchmarkModelRouterMatcher(b *testing.B) {
 			}
 		}
 	})
+	b.Run("global router with a current_time condition matches", func(b *testing.B) {
+		matcher := newTestModelRouterMatcher(b)
+		// True for every hour, so the bench does not depend on when it runs.
+		require.NoError(b, matcher.Set("timed", "Timed", routerRouting("global", "", 0, `current_time.getHours("UTC") >= 0 && current_time.getHours("UTC") < 24`)))
+		b.ReportAllocs()
+		for b.Loop() {
+			if id, _ := matcher.Match(ctx, evaluation); id != "timed" {
+				b.Fatalf("matched %q", id)
+			}
+		}
+	})
 	b.Run("three scopes, none matches", func(b *testing.B) {
 		matcher := newTestModelRouterMatcher(b)
 		require.NoError(b, matcher.Set("vk", "VK", routerRouting("virtual_key", "vk-1", 0, `model == "never"`)))
