@@ -853,6 +853,134 @@ func TestContextTransport_InterimResponsesSkipped(t *testing.T) {
 	}
 }
 
+// oversizedHeaderResponse returns a 200 whose header block is larger than
+// fasthttp's 4096-byte default read buffer, optionally preceded by a 103 whose
+// own header block is also over 4 KB.
+func oversizedHeaderResponse(cookieBytes int, interim bool, body string) string {
+	var b strings.Builder
+	if interim {
+		b.WriteString("HTTP/1.1 103 Early Hints\r\nLink: </" + strings.Repeat("l", 5*1024) + ">; rel=preload\r\n\r\n")
+	}
+	b.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n")
+	b.WriteString("Set-Cookie: edge=" + strings.Repeat("c", cookieBytes) + "; Path=/; Secure\r\n")
+	b.WriteString(fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(body), body))
+	return b.String()
+}
+
+// TestContextTransport_HeadersLargerThanReadBuffer verifies a response whose
+// header block does not fit the pooled read buffer is parsed, on the buffered
+// and streamed paths and behind an oversized 103, that each request reaches
+// the upstream exactly once, and that the connection is reused afterwards.
+func TestContextTransport_HeadersLargerThanReadBuffer(t *testing.T) {
+	const body = "data: ok\n\n"
+	for _, tc := range []struct {
+		name     string
+		streamed bool
+		interim  bool
+	}{
+		{"buffered", false, false},
+		{"streamed", true, false},
+		{"buffered behind 103", false, true},
+		{"streamed behind 103", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := newScriptedServer(t, func(conn net.Conn, br *bufio.Reader) {
+				for readRequest(br) {
+					requests.Add(1)
+					writeAll(t, conn, oversizedHeaderResponse(5*1024, tc.interim, body))
+				}
+			})
+			client := srv.client(5 * time.Second)
+			if tc.streamed {
+				client = BuildStreamingClient(client)
+			}
+
+			for i := 1; i <= 2; i++ {
+				req := fasthttp.AcquireRequest()
+				resp := fasthttp.AcquireResponse()
+				req.SetRequestURI("http://scripted/v1/messages")
+				req.Header.SetMethod(http.MethodPost)
+
+				var got []byte
+				if tc.streamed {
+					if err := DoStreamingRequest(context.Background(), client, req, resp); err != nil {
+						t.Fatalf("request %d: %v", i, err)
+					}
+					var err error
+					if got, err = io.ReadAll(resp.BodyStream()); err != nil {
+						t.Fatalf("request %d: read stream: %v", i, err)
+					}
+					if err := resp.CloseBodyStream(); err != nil {
+						t.Fatalf("request %d: close stream: %v", i, err)
+					}
+				} else {
+					_, bifrostErr, wait := MakeRequestWithContext(context.Background(), client, req, resp)
+					wait()
+					if bifrostErr != nil {
+						t.Fatalf("request %d: %s: %v", i, bifrostErr.Error.Message, bifrostErr.Error.Error)
+					}
+					got = append([]byte(nil), resp.Body()...)
+				}
+
+				if resp.StatusCode() != fasthttp.StatusOK {
+					t.Fatalf("request %d: status %d, want 200", i, resp.StatusCode())
+				}
+				if n := len(resp.Header.PeekCookie("edge")); n == 0 {
+					t.Fatalf("request %d: oversized cookie missing from parsed headers", i)
+				}
+				if string(got) != body {
+					t.Fatalf("request %d: body = %q, want %q", i, got, body)
+				}
+				fasthttp.ReleaseRequest(req)
+				fasthttp.ReleaseResponse(resp)
+			}
+
+			if got := requests.Load(); got != 2 {
+				t.Fatalf("upstream saw %d requests, want 2 (each request sent once)", got)
+			}
+			if got := srv.accepted.Load(); got != 1 {
+				t.Fatalf("connections accepted = %d, want 1 (connection reused after an oversized header block)", got)
+			}
+		})
+	}
+}
+
+// TestContextTransport_HeadersBeyondMaxStillFail pins the upper bound: a
+// header block larger than maxResponseHeaderBufferSize still fails with
+// ErrSmallBuffer, and the request is not sent again.
+func TestContextTransport_HeadersBeyondMaxStillFail(t *testing.T) {
+	var requests atomic.Int32
+	srv := newScriptedServer(t, func(conn net.Conn, br *bufio.Reader) {
+		for readRequest(br) {
+			requests.Add(1)
+			// The client closes the connection mid-write, so the write error is expected.
+			_, _ = io.WriteString(conn, oversizedHeaderResponse(maxResponseHeaderBufferSize+1024, false, "x"))
+		}
+	})
+	client := srv.client(5 * time.Second)
+
+	req := fasthttp.AcquireRequest()
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+	req.SetRequestURI("http://scripted/v1/messages")
+	req.Header.SetMethod(http.MethodPost)
+
+	_, bifrostErr, wait := MakeRequestWithContext(context.Background(), client, req, resp)
+	wait()
+	if bifrostErr == nil {
+		t.Fatal("request succeeded, want a small read buffer error")
+	}
+	var small *fasthttp.ErrSmallBuffer
+	if bifrostErr.Error == nil || !errors.As(bifrostErr.Error.Error, &small) {
+		t.Fatalf("error = %+v, want *fasthttp.ErrSmallBuffer", bifrostErr.Error)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("upstream saw %d requests, want 1 (not retried)", got)
+	}
+}
+
 // TestContextTransport_CloseWithErrorInterruptsBlockedRead verifies the idle
 // timeout and cancellation contract: CloseWithError with a non-nil error
 // unblocks a Read parked on a stalled upstream and discards the connection.
@@ -1057,6 +1185,90 @@ func BenchmarkTransport_Streamed_Default(b *testing.B) {
 	benchmarkStreamed(b, fasthttp.DefaultTransport)
 }
 func BenchmarkTransport_Streamed_Context(b *testing.B) { benchmarkStreamed(b, NewContextTransport()) }
+
+// benchHeaderServer serves the same bodies as benchServer with a Set-Cookie of
+// cookieBytes, so a large value pushes the header block past the 4 KB read buffer.
+func benchHeaderServer(b *testing.B, streamed bool, cookieBytes int) *fasthttputil.InmemoryListener {
+	b.Helper()
+	ln := fasthttputil.NewInmemoryListener()
+	cookie := "edge=" + strings.Repeat("c", cookieBytes) + "; Path=/; Secure"
+	server := &fasthttp.Server{
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Add("Set-Cookie", cookie)
+			if !streamed {
+				ctx.SetContentType("application/json")
+				ctx.SetBodyString(`{"id":"chatcmpl-1","choices":[{"message":{"content":"hello"}}]}`)
+				return
+			}
+			ctx.SetContentType("text/event-stream")
+			ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+				for i := 0; i < 20; i++ {
+					fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"tok%d\"}}]}\n\n", i)
+				}
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			})
+		},
+	}
+	go server.Serve(ln) //nolint:errcheck
+	b.Cleanup(func() { ln.Close() })
+	return ln
+}
+
+// BenchmarkTransport_ResponseHeaders measures the context transport with a
+// normal header block and with one larger than the client's 4 KB read buffer.
+func BenchmarkTransport_ResponseHeaders(b *testing.B) {
+	for _, size := range []struct {
+		name  string
+		bytes int
+	}{{"200B", 200}, {"5KB", 5000}} {
+		for _, streamed := range []bool{false, true} {
+			mode := "buffered"
+			if streamed {
+				mode = "streamed"
+			}
+			b.Run(size.name+"/"+mode, func(b *testing.B) {
+				ln := benchHeaderServer(b, streamed, size.bytes)
+				client := benchClient(ln, NewContextTransport(), streamed)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				buf := make([]byte, 4096)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					req := fasthttp.AcquireRequest()
+					resp := fasthttp.AcquireResponse()
+					req.SetRequestURI("http://bench/")
+					req.Header.SetMethod("POST")
+					if streamed {
+						req.SetBodyString(`{"model":"m","messages":[],"stream":true}`)
+						if err := DoStreamingRequest(ctx, client, req, resp); err != nil {
+							b.Fatalf("DoStreamingRequest: %v", err)
+						}
+						stream := resp.BodyStream()
+						for {
+							if _, err := stream.Read(buf); err != nil {
+								if !errors.Is(err, io.EOF) {
+									b.Fatalf("read: %v", err)
+								}
+								break
+							}
+						}
+						resp.CloseBodyStream() //nolint:errcheck
+					} else {
+						req.SetBodyString(`{"model":"m","messages":[]}`)
+						_, bifrostErr, wait := MakeRequestWithContext(ctx, client, req, resp)
+						wait()
+						if bifrostErr != nil || resp.StatusCode() != 200 {
+							b.Fatalf("request failed: %v", bifrostErr)
+						}
+					}
+					fasthttp.ReleaseRequest(req)
+					fasthttp.ReleaseResponse(resp)
+				}
+			})
+		}
+	}
+}
 
 // TestContextTransport_BufferedLateCancelDoesNotPoisonPool guards the ownership
 // rule on the buffered path: the cancel watcher must be stopped before the

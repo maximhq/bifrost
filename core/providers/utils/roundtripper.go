@@ -97,6 +97,11 @@ type contextTransport struct{}
 // before the final status line.
 const maxInterimResponses = 10
 
+// maxResponseHeaderBufferSize caps the reader readResponseHeaders grows to for a
+// response header block larger than the client's ReadBufferSize; it matches the
+// gateway server's own 64 KB read buffer.
+const maxResponseHeaderBufferSize = 64 * 1024
+
 var errTooManyInterimResponses = errors.New("too many 1xx interim responses")
 
 // testHookBeforeConnRelease runs on the buffered path right before the
@@ -192,12 +197,13 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 		// upstream has processed the request, so the POST surfaces as an error
 		// and is never replayed on a new socket.
 		resp.ResetBody()
-		if err = readResponseHeaders(resp, br); err != nil {
+		var rd *bufio.Reader
+		if rd, err = readResponseHeaders(resp, br); err != nil {
 			hc.ReleaseReader(br)
 			hc.CloseConn(cc)
 			return retryOn(err), watcher.classify(err)
 		}
-		err = readBufferedBody(resp, br, hc.MaxResponseBodySize)
+		err = readBufferedBody(resp, rd, hc.MaxResponseBodySize)
 		hc.ReleaseReader(br)
 		if err != nil {
 			hc.CloseConn(cc)
@@ -224,7 +230,8 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 
 	// Streamed body: parse headers only, then hand the socket to the body.
 	resp.ResetBody()
-	if err = readResponseHeaders(resp, br); err != nil {
+	rd, err := readResponseHeaders(resp, br)
+	if err != nil {
 		hc.ReleaseReader(br)
 		hc.CloseConn(cc)
 		return retryOn(err), watcher.classify(err)
@@ -253,7 +260,7 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 	// does, since a consumer may mark the connection unusable mid-body.
 	closeConn := resetConnection || req.ConnectionClose() || resp.ConnectionClose()
 	body := &streamBody{
-		reader: newStreamBodyReader(resp, br),
+		reader: newStreamBodyReader(resp, rd),
 		conn:   conn,
 		release: func(discard bool) {
 			hc.ReleaseReader(br)
@@ -282,21 +289,40 @@ func deadlineFor(timeout time.Duration, ctx context.Context) time.Time {
 }
 
 // readResponseHeaders parses the status line and headers, skipping 1xx interim
-// responses the way Response.ReadLimitBody does.
-func readResponseHeaders(resp *fasthttp.Response, br *bufio.Reader) error {
-	if err := resp.Header.Read(br); err != nil {
-		return err
+// responses the way Response.ReadLimitBody does. It returns the reader the body
+// must be read from. When a header block does not fit br's buffer
+// (ErrSmallBuffer), it re-reads the same response through a reader twice the
+// size, doubling up to maxResponseHeaderBufferSize; the bytes already received
+// carry over, so the request is not sent again. br stays owned by the caller and
+// must not be released before the body has been read from the returned reader.
+func readResponseHeaders(resp *fasthttp.Response, br *bufio.Reader) (*bufio.Reader, error) {
+	rd := br
+	read := func() error {
+		for {
+			err := resp.Header.Read(rd)
+			if err == nil || rd.Size() >= maxResponseHeaderBufferSize {
+				return err
+			}
+			var small *fasthttp.ErrSmallBuffer
+			if !errors.As(err, &small) {
+				return err
+			}
+			rd = bufio.NewReaderSize(rd, min(2*rd.Size(), maxResponseHeaderBufferSize))
+		}
+	}
+	if err := read(); err != nil {
+		return rd, err
 	}
 	for n := 0; ; n++ {
 		status := resp.Header.StatusCode()
 		if status < 100 || status > 199 || status == fasthttp.StatusSwitchingProtocols {
-			return nil
+			return rd, nil
 		}
 		if n >= maxInterimResponses {
-			return errTooManyInterimResponses
+			return rd, errTooManyInterimResponses
 		}
-		if err := resp.Header.Read(br); err != nil {
-			return err
+		if err := read(); err != nil {
+			return rd, err
 		}
 	}
 }
