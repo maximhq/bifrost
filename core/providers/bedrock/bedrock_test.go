@@ -4217,6 +4217,69 @@ func TestAnthropicForceFixedBudgetThinkingOverride(t *testing.T) {
 	}
 }
 
+// TestAnthropicForceFixedBudgetThinkingResponsesSummaryDisplay verifies that
+// with ForceFixedBudgetThinking on, the Responses budget_tokens branch still
+// maps reasoning.summary to thinking.display, as the adaptive branch does.
+func TestAnthropicForceFixedBudgetThinkingResponsesSummaryDisplay(t *testing.T) {
+	tests := []struct {
+		name            string
+		summary         *string
+		expectedDisplay any // nil means display must be absent
+	}{
+		{name: "SummaryNone_Omitted", summary: schemas.Ptr("none"), expectedDisplay: "omitted"},
+		{name: "SummaryAuto_Summarized", summary: schemas.Ptr("auto"), expectedDisplay: "summarized"},
+		{name: "SummaryUnset_NoDisplay", summary: nil, expectedDisplay: nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const wireModelID = "a1b2c3d4e5f6"
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+				Key: "best-claude",
+				Config: &schemas.AliasConfig{
+					ModelID:                  wireModelID,
+					ModelName:                schemas.Ptr("claude-sonnet-4-6"),
+					ForceFixedBudgetThinking: schemas.Ptr(true),
+				},
+			})
+
+			responsesReq := &schemas.BifrostResponsesRequest{
+				Model: wireModelID,
+				Input: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+				}},
+				Params: &schemas.ResponsesParameters{
+					Reasoning: &schemas.ResponsesParametersReasoning{
+						Effort:  schemas.Ptr("high"),
+						Summary: tt.summary,
+					},
+				},
+			}
+			result, err := bedrock.ToBedrockResponsesRequest(ctx, responsesReq)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.NotNil(t, result.AdditionalModelRequestFields)
+
+			thinking, ok := result.AdditionalModelRequestFields.Get("thinking")
+			require.True(t, ok, "expected thinking field in AdditionalModelRequestFields")
+			thinkingMap, ok := thinking.(map[string]any)
+			require.True(t, ok, "thinking config should be map[string]any, got %T", thinking)
+			assert.Equal(t, "enabled", thinkingMap["type"])
+			_, hasBudget := thinkingMap["budget_tokens"]
+			assert.True(t, hasBudget, "expected budget_tokens on the forced budget path")
+
+			display, hasDisplay := thinkingMap["display"]
+			if tt.expectedDisplay == nil {
+				assert.False(t, hasDisplay, "display must stay unset when summary is nil")
+			} else {
+				assert.Equal(t, tt.expectedDisplay, display)
+			}
+		})
+	}
+}
+
 func TestAnthropicOrderedOutputConfigRoundTripsReasoning(t *testing.T) {
 	request := &bedrock.BedrockConverseRequest{
 		ModelID: "anthropic.claude-opus-4-6-v1",

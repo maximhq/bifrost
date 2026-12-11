@@ -2778,10 +2778,20 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 							if err != nil {
 								return nil, err
 							}
-							bedrockReq.AdditionalModelRequestFields.Set("thinking", map[string]any{
+							thinkingConfig := map[string]any{
 								"type":          "enabled",
 								"budget_tokens": budgetTokens,
-							})
+							}
+							// Keep the caller's summary choice on the budget path too (an alias
+							// can force it for models that also support adaptive thinking).
+							if bifrostReq.Params.Reasoning.Summary != nil {
+								if *bifrostReq.Params.Reasoning.Summary == "none" {
+									thinkingConfig["display"] = "omitted"
+								} else {
+									thinkingConfig["display"] = "summarized"
+								}
+							}
+							bedrockReq.AdditionalModelRequestFields.Set("thinking", thinkingConfig)
 						}
 					} else if config := resolveConverseReasoningEffort(ctx, caps); config.field != "" {
 						config.set(bedrockReq.AdditionalModelRequestFields, caps, bifrostReq.Params.Reasoning.Effort)
