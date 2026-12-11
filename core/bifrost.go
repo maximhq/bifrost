@@ -635,9 +635,10 @@ type listModelsContextKey string
 // whose failed poll may be answered from the model catalog.
 const listAllModelsFallbackKey listModelsContextKey = "list-all-models-catalog-fallback"
 
-// listAllModelsLastKnownKey carries the last-known listing ListAllModels serves for a provider
-// whose first-page poll it gave up on before the worker could answer. tryRequest returns it as a
-// short-circuit after the pre-hooks, so the post-hooks narrow it and no provider call is made.
+// listAllModelsLastKnownKey carries the failed poll's error for the last-known pass ListAllModels
+// runs for a provider whose first-page poll it gave up on before the worker could answer.
+// tryRequest answers that pass after the pre-hooks from the catalog listing of the provider the
+// hooks selected, so the post-hooks narrow it and no provider call is made.
 const listAllModelsLastKnownKey listModelsContextKey = "list-all-models-last-known"
 
 // isExpectedListModelsError reports whether a per-provider list failure is one the aggregate
@@ -721,16 +722,23 @@ func keyStatusesWithoutRaw(statuses []schemas.KeyStatus, dropReq, dropResp bool)
 }
 
 // lastKnownListModelsShortCircuit answers a list-models request carrying listAllModelsLastKnownKey
-// with that listing in place of a provider call.
-func lastKnownListModelsShortCircuit(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.LLMPluginShortCircuit {
-	if req.RequestType != schemas.ListModelsRequest {
+// in place of a provider call: with the catalog's last-known listing of the provider the request
+// names after the pre-hooks, or with the failed poll's error when the catalog has none for it.
+func (bifrost *Bifrost) lastKnownListModelsShortCircuit(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.LLMPluginShortCircuit {
+	if req.RequestType != schemas.ListModelsRequest || req.ListModelsRequest == nil {
 		return nil
 	}
-	lastKnown, ok := ctx.Value(listAllModelsLastKnownKey).(*schemas.BifrostListModelsResponse)
-	if !ok || lastKnown == nil {
+	pollErr, ok := ctx.Value(listAllModelsLastKnownKey).(*schemas.BifrostError)
+	if !ok || pollErr == nil {
 		return nil
 	}
-	return &schemas.LLMPluginShortCircuit{Response: &schemas.BifrostResponse{ListModelsResponse: lastKnown}}
+	listReq := req.ListModelsRequest
+	models := bifrost.lastKnownModelsFromCatalog(listReq.Provider, listReq.Unfiltered)
+	if len(models) == 0 {
+		errCopy := *pollErr
+		return &schemas.LLMPluginShortCircuit{Error: &errCopy}
+	}
+	return &schemas.LLMPluginShortCircuit{Response: &schemas.BifrostResponse{ListModelsResponse: lastKnownListModels(listReq.Provider, models, pollErr)}}
 }
 
 // stripClientRawFields removes the raw request/response bytes that were captured only for
@@ -792,13 +800,16 @@ func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, pollReq
 	defer lastKnownCtx.Cancel()
 	lastKnownCtx.SetValue(schemas.BifrostContextKeyRequestID, passRequestID)
 	lastKnownCtx.SetValue(schemas.BifrostContextKeyParentRequestID, pollRequestID)
-	lastKnownCtx.SetValue(listAllModelsLastKnownKey, lastKnownListModels(req.Provider, models, pollErr))
+	lastKnownCtx.SetValue(listAllModelsLastKnownKey, pollErr)
 	resp, err := bifrost.ListModelsRequest(lastKnownCtx, req)
 	if err != nil {
 		bifrost.logger.Warn("last-known pass %s for provider %s (poll %s) failed: %s", passRequestID, req.Provider, pollRequestID, err.GetErrorString())
 		return nil
 	}
-	bifrost.logger.Warn("last-known pass %s serving %d catalog models for provider %s after its live poll %s failed: %s", passRequestID, len(models), req.Provider, pollRequestID, pollErr.GetErrorString())
+	if resp == nil {
+		return nil
+	}
+	bifrost.logger.Warn("last-known pass %s serving %d catalog models for provider %s after its live poll %s failed: %s", passRequestID, len(resp.Data), req.Provider, pollRequestID, pollErr.GetErrorString())
 	return resp
 }
 
@@ -6759,7 +6770,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	// A plugin's own short-circuit wins; past the pre-hooks, a ListAllModels last-known pass is
 	// answered here without a provider call.
 	if shortCircuit == nil && preReq != nil {
-		shortCircuit = lastKnownListModelsShortCircuit(ctx, preReq)
+		shortCircuit = bifrost.lastKnownListModelsShortCircuit(ctx, preReq)
 	}
 	if shortCircuit != nil {
 		// Handle short-circuit with response (success case)

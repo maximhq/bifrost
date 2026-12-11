@@ -494,12 +494,13 @@ func TestListAllModelsAllFilteredLastKnownKeepsFailedStatus(t *testing.T) {
 func BenchmarkLastKnownListModelsShortCircuit(b *testing.B) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	defer ctx.Cancel()
+	bifrost := &Bifrost{}
 	chat := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest}
-	list := &schemas.BifrostRequest{RequestType: schemas.ListModelsRequest}
+	list := &schemas.BifrostRequest{RequestType: schemas.ListModelsRequest, ListModelsRequest: &schemas.BifrostListModelsRequest{Provider: schemas.Groq}}
 	b.Run("chat", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if lastKnownListModelsShortCircuit(ctx, chat) != nil {
+			if bifrost.lastKnownListModelsShortCircuit(ctx, chat) != nil {
 				b.Fatal("chat request short-circuited")
 			}
 		}
@@ -507,7 +508,7 @@ func BenchmarkLastKnownListModelsShortCircuit(b *testing.B) {
 	b.Run("list_models", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if lastKnownListModelsShortCircuit(ctx, list) != nil {
+			if bifrost.lastKnownListModelsShortCircuit(ctx, list) != nil {
 				b.Fatal("live list-models request short-circuited")
 			}
 		}
@@ -766,6 +767,16 @@ func TestListAllModelsLastKnownPassHasItsOwnLabelledRequestID(t *testing.T) {
 	if initErr != nil {
 		t.Fatalf("Init failed: %v", initErr)
 	}
+	// Release the hung provider before shutting down, also when an assertion below fails, so
+	// Shutdown never waits on the abandoned worker.
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			releaseOnce.Do(func() { close(release) })
+			client.Shutdown()
+		})
+	}
+	t.Cleanup(shutdown)
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	defer ctx.Cancel()
@@ -779,8 +790,7 @@ func TestListAllModelsLastKnownPassHasItsOwnLabelledRequestID(t *testing.T) {
 	}
 
 	// The provider answers the abandoned poll now; Shutdown waits for its worker to settle it.
-	releaseOnce.Do(func() { close(release) })
-	client.Shutdown()
+	shutdown()
 
 	recorder.mu.Lock()
 	ids := append([]string(nil), recorder.ids[schemas.Groq]...)
@@ -971,6 +981,99 @@ func TestListAllModelsLastKnownPassDoesNotShareThePollRequest(t *testing.T) {
 		t.Fatalf("last-known models for the timed-out provider missing from aggregate; got %v", modelIDs(resp))
 	}
 	// Let the abandoned worker finish reading its request before the race detector's verdict.
+	shutdown()
+}
+
+// passProviderRouter is a PreRequestHook that sends the last-known pass (the list call that names
+// a parent request) to another provider, handing the pipeline a fresh request as routing plugins do.
+type passProviderRouter struct{ to schemas.ModelProvider }
+
+func (p *passProviderRouter) GetName() string { return "pass-provider-router" }
+func (p *passProviderRouter) Cleanup() error  { return nil }
+func (p *passProviderRouter) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	if parent, _ := ctx.Value(schemas.BifrostContextKeyParentRequestID).(string); parent != "" && req.ListModelsRequest != nil {
+		routed := *req.ListModelsRequest
+		routed.Provider = p.to
+		req.ListModelsRequest = &routed
+	}
+	return nil
+}
+func (p *passProviderRouter) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *passProviderRouter) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// When a hook routes the last-known pass to another provider, the pass answers from that
+// provider's catalog listing, the provider the request is admitted for, not from the listing of
+// the provider the timed-out poll named.
+func TestListAllModelsLastKnownPassAnswersForTheProviderTheHooksSelect(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		hangingSrv.Close()
+	})
+
+	healthySrv := httptest.NewServer(openAIStyleModelsHandler("gpt-4o"))
+	t.Cleanup(healthySrv.Close)
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, hangingSrv.URL)
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, healthySrv.URL)
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
+	tuneProviderForTest(t, account, schemas.Groq)
+	tuneProviderForTest(t, account, schemas.OpenAI)
+
+	oldTimeout := listAllModelsProviderTimeout
+	listAllModelsProviderTimeout = 400 * time.Millisecond
+	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account: account,
+		Logger:  NewNoOpLogger(),
+		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{
+			schemas.Groq:   {"llama-3.3-70b-versatile"},
+			schemas.OpenAI: {"gpt-4o-catalog"},
+		}},
+		LLMPlugins: []schemas.LLMPlugin{&passProviderRouter{to: schemas.OpenAI}},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			releaseOnce.Do(func() { close(release) })
+			client.Shutdown()
+		})
+	}
+	t.Cleanup(shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	if containsModelID(resp, "groq/llama-3.3-70b-versatile") {
+		t.Fatalf("the pass the hook routed to openai answered with groq's catalog listing; got %v", modelIDs(resp))
+	}
+	if !containsModelID(resp, "openai/gpt-4o-catalog") {
+		t.Fatalf("the pass the hook routed to openai is missing openai's catalog listing; got %v", modelIDs(resp))
+	}
+	failed := false
+	for _, ks := range resp.KeyStatuses {
+		failed = failed || ks.Status == schemas.KeyStatusListModelsFailed
+	}
+	if !failed {
+		t.Fatalf("the last-known listing lost the failed poll's status; got %+v", resp.KeyStatuses)
+	}
 	shutdown()
 }
 
