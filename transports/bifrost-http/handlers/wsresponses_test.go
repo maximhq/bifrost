@@ -274,6 +274,19 @@ func TestCreateBifrostContextFromHeaders_EmptyBaggageSessionIDIgnored(t *testing
 	}
 }
 
+// A WebSocket session resolves its session id from the setup headers as an HTTP request does:
+// x-bf-session-id first, so session stickiness keeps the session on one key.
+func TestCreateBifrostContextFromHeaders_ResolvesSessionID(t *testing.T) {
+	ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, &sessionHeaders{
+		headers: map[string][]string{"x-bf-session-id": {"ws-session-1"}},
+	})
+	defer cancel()
+
+	if got, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string); got != "ws-session-1" {
+		t.Fatalf("session id = %q, want %q", got, "ws-session-1")
+	}
+}
+
 func TestCreateBifrostContextFromHeaders_ForwardsPrefixedHeaders(t *testing.T) {
 	ctx, cancel := createBifrostContextFromHeaders(testWSHandlerStore{}, &sessionHeaders{
 		headers: map[string][]string{

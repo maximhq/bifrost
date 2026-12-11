@@ -1,4 +1,5 @@
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
+- fix: WebSocket Responses, Realtime, Live and speech sessions resolve the session id from their setup headers (`x-bf-session-id`, then a harness session header) as HTTP requests do, so they get session-based key stickiness and the session id in logs. Existing WebSocket clients that already send `x-bf-session-id` are now pinned to one key per session (thanks [@Xytronix](https://github.com/Xytronix)!)
 
 ## 🔒 Security
 
