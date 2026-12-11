@@ -135,6 +135,13 @@ type writeQueueEntry struct {
 	endpointLogUpdate *relayLogUpdate
 	callback          func(entry *logstore.Log)
 	mcpCallback       func(entry *logstore.MCPToolLog)
+	charge            int // bytes the entry keeps alive, computed once when it is queued (chargeWriteQueueEntry)
+}
+
+// charged computes entry's charge once, before it is queued, and returns it.
+func charged(entry *writeQueueEntry) *writeQueueEntry {
+	entry.charge, _ = chargeWriteQueueEntry(entry)
+	return entry
 }
 
 // batchWriter is the single writer goroutine that drains the write queue
@@ -1022,7 +1029,7 @@ func (p *LoggerPlugin) writeHeldRow(entry *logstore.Log, callback func(entry *lo
 			}
 		}()
 		select {
-		case p.writeQueue <- &writeQueueEntry{log: entry, callback: callback}:
+		case p.writeQueue <- charged(&writeQueueEntry{log: entry, callback: callback}):
 			return true
 		default:
 			return false
@@ -1048,7 +1055,7 @@ func (p *LoggerPlugin) tryEnqueueLogEntry(entry *logstore.Log, callback func(ent
 		}
 	}()
 	select {
-	case p.writeQueue <- &writeQueueEntry{log: entry, callback: callback}:
+	case p.writeQueue <- charged(&writeQueueEntry{log: entry, callback: callback}):
 		return true
 	default:
 		return false
@@ -1078,7 +1085,7 @@ func (p *LoggerPlugin) enqueueLogUpdate(entry *logstore.Log, callback func(entry
 		}
 	}()
 	select {
-	case p.writeQueue <- &writeQueueEntry{logUpdate: entry, callback: callback}:
+	case p.writeQueue <- charged(&writeQueueEntry{logUpdate: entry, callback: callback}):
 		// enqueued successfully
 	default:
 		p.countDrop()
@@ -1107,7 +1114,7 @@ func (p *LoggerPlugin) enqueueMCPToolLogEntry(entry *logstore.MCPToolLog, callba
 		}
 	}()
 	select {
-	case p.writeQueue <- &writeQueueEntry{mcpLog: entry, mcpCallback: callback}:
+	case p.writeQueue <- charged(&writeQueueEntry{mcpLog: entry, mcpCallback: callback}):
 	default:
 		p.countDrop()
 		p.logger.Warn("log write queue full, dropping MCP tool log entry %s", entry.ID)
@@ -1124,7 +1131,7 @@ func (p *LoggerPlugin) enqueueAgentLogEntry(entry *logstore.AgentLog) {
 		}
 	}()
 	select {
-	case p.writeQueue <- &writeQueueEntry{agentLog: entry}:
+	case p.writeQueue <- charged(&writeQueueEntry{agentLog: entry}):
 	default:
 		p.countDrop()
 		p.logger.Warn("log write queue full, dropping A2A log entry %s", entry.ID)
@@ -1141,7 +1148,7 @@ func (p *LoggerPlugin) enqueueEndpointLogEntry(entry *logstore.RelayLog) {
 		}
 	}()
 	select {
-	case p.writeQueue <- &writeQueueEntry{endpointLog: entry}:
+	case p.writeQueue <- charged(&writeQueueEntry{endpointLog: entry}):
 	default:
 		p.countDrop()
 		p.logger.Warn("log write queue full, dropping relay log entry %s", entry.ID)
@@ -1161,7 +1168,7 @@ func (p *LoggerPlugin) tryEnqueueEndpointLogEntry(entry *logstore.RelayLog) (que
 		}
 	}()
 	select {
-	case p.writeQueue <- &writeQueueEntry{endpointLog: entry}:
+	case p.writeQueue <- charged(&writeQueueEntry{endpointLog: entry}):
 		return true
 	default:
 		return false
@@ -1180,16 +1187,31 @@ func (p *LoggerPlugin) enqueueEndpointLogUpdate(update *relayLogUpdate) {
 		}
 	}()
 	select {
-	case p.writeQueue <- &writeQueueEntry{endpointLogUpdate: update}:
+	case p.writeQueue <- charged(&writeQueueEntry{endpointLogUpdate: update}):
 	default:
 		p.countDrop()
 		p.logger.Warn("log write queue full, dropping relay log update %s", update.id)
 	}
 }
 
-// estimateWriteQueueEntrySize returns the estimated serialized payload size for
-// the log entry carried by a write queue item.
+// estimateWriteQueueEntrySize returns the bytes entry is charged: the charge
+// cached when it was queued, or the charge computed now for an entry built
+// without one. Batches are cut by these bytes (MaxBatchBytes).
 func estimateWriteQueueEntrySize(entry *writeQueueEntry) int {
+	if entry == nil {
+		return 0
+	}
+	if entry.charge > 0 {
+		return entry.charge
+	}
+	charge, _ := chargeWriteQueueEntry(entry)
+	return charge
+}
+
+// estimateSerializedEntrySize returns the estimated serialized payload size of
+// an entry kind the charge does not walk yet: realtime corrections, agent rows,
+// relay rows and relay updates.
+func estimateSerializedEntrySize(entry *writeQueueEntry) int {
 	if entry == nil {
 		return 0
 	}
@@ -1247,78 +1269,7 @@ func estimateWriteQueueEntrySize(entry *writeQueueEntry) int {
 		}
 		return size
 	}
-	if entry.mcpLog != nil {
-		return estimateMCPToolLogEntrySize(entry.mcpLog)
-	}
-	if entry.log != nil {
-		return estimateLogEntrySize(entry.log)
-	}
-	return estimateLogEntrySize(entry.logUpdate)
-}
-
-// estimateLogEntrySize returns a rough byte-size estimate for a log entry
-// based on its serialized text fields. This is intentionally cheap — no
-// marshaling, just string lengths — and is used to cap batch memory.
-//
-// NOTE: At enqueue time the string fields may still be empty (data lives in the
-// Parsed struct fields until GORM's BeforeCreate hook serializes them), so this
-// can undercount significantly. That is acceptable — the byte limit is a
-// coarse safety valve, not a precise memory cap. Overshooting by 2× is fine;
-// maxBatchSize is the primary batching control.
-func estimateLogEntrySize(log *logstore.Log) int {
-	if log == nil {
-		return 0
-	}
-	// Sum the dominant text/blob fields. Fixed-width columns (IDs, timestamps,
-	// ints, bools) are negligible compared to these and covered by the 512-byte
-	// baseline below.
-	n := len(log.InputHistory) +
-		len(log.ResponsesInputHistory) +
-		len(log.EmbeddingInput) +
-		len(log.OutputMessage) +
-		len(log.ResponsesOutput) +
-		len(log.EmbeddingOutput) +
-		len(log.RerankOutput) +
-		len(log.OCROutput) +
-		len(log.Params) +
-		len(log.Tools) +
-		len(log.ToolCalls) +
-		len(log.SpeechInput) +
-		len(log.SpeechOutput) +
-		len(log.TranscriptionInput) +
-		len(log.TranscriptionOutput) +
-		len(log.ImageGenerationInput) +
-		len(log.ImageGenerationOutput) +
-		len(log.VideoGenerationInput) +
-		len(log.VideoEditInput) +
-		len(log.VideoGenerationOutput) +
-		len(log.VideoRetrieveOutput) +
-		len(log.VideoDownloadOutput) +
-		len(log.VideoListOutput) +
-		len(log.VideoDeleteOutput) +
-		len(log.ListModelsOutput) +
-		len(log.TokenUsage) +
-		len(log.ErrorDetails) +
-		len(log.RawRequest) +
-		len(log.RawResponse) +
-		len(log.PassthroughRequestBody) +
-		len(log.PassthroughResponseBody) +
-		len(log.ContentSummary) +
-		len(log.CacheDebug) +
-		len(log.GuardrailDebug) +
-		len(log.RoutingMetadata) +
-		len(log.RoutingEngineLogs)
-	// Baseline for fixed-width columns and struct overhead
-	return n + 512
-}
-
-// estimateMCPToolLogEntrySize returns a rough byte-size estimate for an MCP
-// tool log entry based on its serialized text fields.
-func estimateMCPToolLogEntrySize(log *logstore.MCPToolLog) int {
-	if log == nil {
-		return 0
-	}
-	return len(log.Arguments) + len(log.Result) + len(log.ErrorDetails) + len(log.Metadata) + len(log.PluginLogs) + 512
+	return 0
 }
 
 // buildStaleMCPToolLogEntry converts a pending MCP processing row into a

@@ -214,7 +214,7 @@ func (p *LoggerPlugin) enqueueRealtimeInputUpdate(update *realtimeInputUpdate) {
 		}
 	}()
 	select {
-	case p.writeQueue <- &writeQueueEntry{realtimeInput: update}:
+	case p.writeQueue <- charged(&writeQueueEntry{realtimeInput: update}):
 	default:
 		p.countDrop()
 	}
