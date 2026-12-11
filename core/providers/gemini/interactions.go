@@ -535,6 +535,13 @@ func ToGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest) (*Gem
 	return toGeminiInteractionsRequest(request, geminiInteractionsAgent(nil, request))
 }
 
+// interactionsKeepsOnlyText reports whether Interactions folds msg into the system
+// instruction, which keeps its text and drops every other block.
+func interactionsKeepsOnlyText(msg *schemas.ResponsesMessage) bool {
+	return msg.Role != nil && (*msg.Role == schemas.ResponsesInputMessageRoleSystem || *msg.Role == schemas.ResponsesInputMessageRoleDeveloper) &&
+		(msg.Type == nil || *msg.Type == schemas.ResponsesMessageTypeMessage)
+}
+
 // toGeminiInteractionsRequest is ToGeminiInteractionsRequest with the agent already resolved ("" for a
 // model).
 func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent string) (*GeminiInteractionsRequest, error) {
@@ -556,8 +563,7 @@ func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent
 
 	conversational := make([]schemas.ResponsesMessage, 0, len(request.Input))
 	for _, msg := range request.Input {
-		if msg.Role != nil && (*msg.Role == schemas.ResponsesInputMessageRoleSystem || *msg.Role == schemas.ResponsesInputMessageRoleDeveloper) &&
-			(msg.Type == nil || *msg.Type == schemas.ResponsesMessageTypeMessage) {
+		if interactionsKeepsOnlyText(&msg) {
 			if text := responsesMessageText(msg.Content); text != "" {
 				systemParts = append(systemParts, text)
 			}
@@ -1092,6 +1098,8 @@ func functionCallStepID(msg schemas.ResponsesMessage) *string {
 
 // toGeminiInteractionsFunctionResult renders a function output as the content list the
 // Interactions API takes: a text block for a string output, the converted blocks otherwise.
+// Audio in a tool output becomes a text placeholder naming it, the same as on generateContent,
+// so URL-only audio is never fetched and named and unnamed results behave alike.
 func toGeminiInteractionsFunctionResult(output *schemas.ResponsesToolMessageOutputStruct) (json.RawMessage, error) {
 	var blocks []GeminiInteractionsItem
 	if output != nil {
@@ -1100,7 +1108,18 @@ func toGeminiInteractionsFunctionResult(output *schemas.ResponsesToolMessageOutp
 			text := *output.ResponsesToolCallOutputStr
 			blocks = []GeminiInteractionsItem{{Type: GeminiContentTypeText, Text: &text}}
 		case len(output.ResponsesFunctionToolCallOutputBlocks) > 0:
-			converted, err := toGeminiInteractionsContentBlocks(&schemas.ResponsesMessageContent{ContentBlocks: output.ResponsesFunctionToolCallOutputBlocks})
+			outputBlocks := output.ResponsesFunctionToolCallOutputBlocks
+			if slices.ContainsFunc(outputBlocks, func(b schemas.ResponsesMessageContentBlock) bool { return b.Audio != nil }) {
+				outputBlocks = slices.Clone(outputBlocks)
+				for i := range outputBlocks {
+					if outputBlocks[i].Audio == nil {
+						continue
+					}
+					placeholder, _ := schemas.ResponsesToolResultMediaPlaceholder(outputBlocks[i])
+					outputBlocks[i] = schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: &placeholder}
+				}
+			}
+			converted, err := toGeminiInteractionsContentBlocks(&schemas.ResponsesMessageContent{ContentBlocks: outputBlocks})
 			if err != nil {
 				return nil, err
 			}

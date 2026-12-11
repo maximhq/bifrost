@@ -35,6 +35,7 @@ func TestMimeTypeFromURI_DerivesOnlyFromAKnownExtension(t *testing.T) {
 		{"https://example.com/img.png", "image/png", ""},
 		{"https://example.com/img.jpg", "image/jpeg", ""},
 		{"https://example.com/clip.mp3", "audio/mpeg", ""},
+		{"gs://bucket/audio/clip.m4a", "audio/m4a", "Vertex lists audio/m4a as a supported audio type"},
 		{"https://example.com/data.csv", "text/csv", "no charset parameter on the wire"},
 		{"https://example.com/notes.txt", "text/plain", ""},
 		{"https://example.com/movie.mp4", "video/mp4", ""},
