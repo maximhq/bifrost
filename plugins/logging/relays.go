@@ -445,7 +445,7 @@ func (p *LoggerPlugin) persistEvictedRelayPartial(key any, pending *pendingRelay
 		partial.Path = stripQuery(partial.Path)
 	}
 	partial.ContentHidden = !policy.visible()
-	if !p.tryEnqueueEndpointLogEntry(partial) {
+	if row, outcome := p.tryAdmitEndpointLogEntry(partial); outcome != admitQueued {
 		// Nothing persisted: keep the entry so its request side survives. The next sweep retries,
 		// or a completion takes the entry and writes the full row.
 		pending.evictionAttempts++
@@ -453,7 +453,7 @@ func (p *LoggerPlugin) persistEvictedRelayPartial(key any, pending *pendingRelay
 			p.pendingEndpointLogs.Store(key, pending)
 			return
 		}
-		p.countDrop()
+		p.countRefusal(outcome, row, "evicted relay log entry", id)
 		p.logger.Warn("log write queue full, dropping evicted relay request %s after %d attempts to persist its partial row", id, pending.evictionAttempts)
 		return
 	}

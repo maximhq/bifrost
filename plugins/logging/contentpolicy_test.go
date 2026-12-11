@@ -2,14 +2,19 @@ package logging
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // policyTestPlugin returns a logging plugin over client settings with disableContentLogging and
@@ -372,4 +377,159 @@ func TestResolveContentPolicyRetainOffKeepsCurrentBehaviour(t *testing.T) {
 	}))
 	assert.False(t, policy.storeContent)
 	assert.False(t, policy.hidden)
+}
+
+// contentRoundTripText returns size bytes of distinct words, so a stored copy
+// that loses or reorders any part of it does not compare equal.
+func contentRoundTripText(label string, size int) string {
+	var b strings.Builder
+	for i := 0; b.Len() < size; i++ {
+		fmt.Fprintf(&b, "%s-%d ", label, i)
+	}
+	return b.String()
+}
+
+// logChatRoundTrip runs one chat completion through PreLLMHook and PostLLMHook
+// with the given input, tool description and output.
+func logChatRoundTrip(t *testing.T, plugin *LoggerPlugin, id, input, toolDescription, output string) {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, id)
+	temperature, maxTokens := 0.25, 512
+	if _, _, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &input}}},
+			Params: &schemas.ChatParameters{
+				Temperature:         &temperature,
+				MaxCompletionTokens: &maxTokens,
+				Tools:               []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "lookup", Description: &toolDescription}}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PreLLMHook() error = %v", err)
+	}
+	if _, _, err := plugin.PostLLMHook(ctx, evictionChatResult(output), nil); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+}
+
+// TestContentLoggingStoresANormalRowUnchanged guards an ordinary chat row with
+// content logging on and the default writer settings: its input, tool
+// definition, output, parameters and token usage are stored in full and read
+// back exactly as sent, and nothing is counted as dropped.
+func TestContentLoggingStoresANormalRowUnchanged(t *testing.T) {
+	store := newTestStore(t)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	require.NoError(t, err)
+
+	input := contentRoundTripText("input", 48<<10)
+	toolDescription := contentRoundTripText("tool", 8<<10)
+	output := contentRoundTripText("output", 48<<10)
+	logChatRoundTrip(t, plugin, "req-normal-row", input, toolDescription, output)
+	require.NoError(t, plugin.Cleanup())
+
+	row, err := store.FindByID(context.Background(), "req-normal-row")
+	require.NoError(t, err)
+	assert.Equal(t, "success", row.Status)
+	require.Len(t, row.InputHistoryParsed, 1)
+	require.NotNil(t, row.InputHistoryParsed[0].Content)
+	require.NotNil(t, row.InputHistoryParsed[0].Content.ContentStr)
+	assert.True(t, *row.InputHistoryParsed[0].Content.ContentStr == input, "stored input differs from the request")
+	require.NotNil(t, row.OutputMessageParsed)
+	require.NotNil(t, row.OutputMessageParsed.Content)
+	require.NotNil(t, row.OutputMessageParsed.Content.ContentStr)
+	assert.True(t, *row.OutputMessageParsed.Content.ContentStr == output, "stored output differs from the response")
+	require.Len(t, row.ToolsParsed, 1)
+	require.NotNil(t, row.ToolsParsed[0].Function)
+	require.NotNil(t, row.ToolsParsed[0].Function.Description)
+	assert.True(t, *row.ToolsParsed[0].Function.Description == toolDescription, "stored tool description differs from the request")
+	params, err := json.Marshal(row.ParamsParsed)
+	require.NoError(t, err)
+	assert.Contains(t, string(params), `"temperature":0.25`)
+	assert.Contains(t, string(params), `"max_completion_tokens":512`)
+	require.NotNil(t, row.TokenUsageParsed)
+	assert.Equal(t, 10, row.TokenUsageParsed.PromptTokens)
+	assert.Equal(t, 5, row.TokenUsageParsed.CompletionTokens)
+	assert.True(t, strings.Contains(row.ContentSummary, "input-0 "), "summary %q is not built from the input", row.ContentSummary)
+	assert.Zero(t, plugin.droppedRequests.Load())
+}
+
+// TestContentLoggingStoresAnMCPRowUnchanged guards an ordinary MCP tool call
+// with content logging on and the default writer settings: its arguments and
+// its result are stored in full and read back as sent.
+func TestContentLoggingStoresAnMCPRowUnchanged(t *testing.T) {
+	store := newTestStore(t)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	require.NoError(t, err)
+
+	query := contentRoundTripText("query", 16<<10)
+	arguments, err := json.Marshal(map[string]string{"query": query})
+	require.NoError(t, err)
+	result := contentRoundTripText("result", 48<<10)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-mcp-normal-row")
+	ctx.SetValue(schemas.BifrostContextKeyMCPLogID, "mcp-normal-row")
+	toolName := "search-lookup"
+	_, _, err = plugin.PreMCPHook(ctx, &schemas.BifrostMCPRequest{
+		RequestType: schemas.MCPRequestTypeChatToolCall,
+		ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
+			Function: schemas.ChatAssistantMessageToolCallFunction{Name: &toolName, Arguments: string(arguments)},
+		},
+	})
+	require.NoError(t, err)
+	message := &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: &result}, ChatToolMessage: &schemas.ChatToolMessage{}}
+	message.ChatToolMessage.SetMCPResult(mcpgo.NewToolResultText(result), message.Content)
+	_, _, err = plugin.PostMCPHook(ctx, &schemas.BifrostMCPResponse{
+		ChatMessage: message,
+		ExtraFields: schemas.BifrostMCPResponseExtraFields{MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "search", ToolName: "lookup"},
+	}, nil)
+	require.NoError(t, err)
+	require.NoError(t, plugin.Cleanup())
+
+	row := findMCPToolLog(t, store, "mcp-normal-row")
+	assert.Equal(t, "success", row.Status)
+	storedArguments, ok := row.ArgumentsParsed.(string)
+	if !ok {
+		encoded, err := json.Marshal(row.ArgumentsParsed)
+		require.NoError(t, err)
+		storedArguments = string(encoded)
+	}
+	assert.JSONEq(t, string(arguments), storedArguments)
+	storedResult, err := json.Marshal(row.ResultParsed)
+	require.NoError(t, err)
+	assert.True(t, strings.Contains(string(storedResult), result), "stored result does not hold the full tool output")
+	assert.Zero(t, plugin.droppedRequests.Load())
+}
+
+// TestOrdinaryRowsBelowTheDefaultLimitAreAllStored guards a burst of ordinary
+// rows that together stay far below the writer's default limits: every row is
+// stored with its full content and none is counted as dropped.
+func TestOrdinaryRowsBelowTheDefaultLimitAreAllStored(t *testing.T) {
+	store := newTestStore(t)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+	require.NoError(t, err)
+
+	const rows = 200
+	for i := 0; i < rows; i++ {
+		id := fmt.Sprintf("req-burst-%d", i)
+		logChatRoundTrip(t, plugin, id, contentRoundTripText(id+"-in", 8<<10), "lookup a record", contentRoundTripText(id+"-out", 8<<10))
+	}
+	require.NoError(t, plugin.Cleanup())
+
+	for i := 0; i < rows; i++ {
+		id := fmt.Sprintf("req-burst-%d", i)
+		row, err := store.FindByID(context.Background(), id)
+		require.NoError(t, err, id)
+		require.Len(t, row.InputHistoryParsed, 1, id)
+		require.NotNil(t, row.OutputMessageParsed, id)
+		assert.True(t, *row.InputHistoryParsed[0].Content.ContentStr == contentRoundTripText(id+"-in", 8<<10), "%s input differs", id)
+		assert.True(t, *row.OutputMessageParsed.Content.ContentStr == contentRoundTripText(id+"-out", 8<<10), "%s output differs", id)
+	}
+	assert.Zero(t, plugin.droppedRequests.Load())
 }

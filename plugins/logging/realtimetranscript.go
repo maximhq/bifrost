@@ -208,8 +208,11 @@ func (p *LoggerPlugin) enqueueRealtimeInputUpdate(update *realtimeInputUpdate) {
 	if p.closed.Load() {
 		return
 	}
-	if outcome := p.admit(&writeQueueEntry{realtimeInput: update}, admitNew); outcome == admitFull || outcome == admitSendFailed {
-		p.countDrop()
+	row := &writeQueueEntry{realtimeInput: update}
+	if outcome := p.admit(row, admitNew); outcome == admitSendFailed {
+		p.countDrop() // as before: a send racing the channel close is attributed like a full queue
+	} else {
+		p.countRefusal(outcome, row, "realtime transcript correction", update.connectionID)
 	}
 }
 
