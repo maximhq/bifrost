@@ -392960,6 +392960,55 @@
         }
       ],
       "description": "Run Evon requests sequentially for accounts with a single concurrent request. The wire assertions use the integration config's raw request visibility. Streaming search cases require a search-enabled key or a gateway pointed at a fixture that emits Evon source frames."
+    },
+    {
+      "name": "452. OpenAI-compatible streaming citations (provider error fixture)",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.environment.get('providerErrorFixture') !== '1') { pm.execution.skipRequest(); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "OpenAI-compatible stream with citations on its finish frame",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-finish-citations\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Hello\"\n    }\n  ],\n  \"stream\": true\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code, pm.response.text()).to.equal(200));",
+                  "const data = pm.response.text().split(/\\r?\\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim());",
+                  "pm.test('Stream completes', () => pm.expect(data.at(-1)).to.equal('[DONE]'));",
+                  "const frames = data.filter(line => line && line !== '[DONE]').map(line => JSON.parse(line));",
+                  "pm.test('One finish reason', () => pm.expect(frames.flatMap(f => f.choices || []).map(c => c.finish_reason).filter(Boolean)).to.eql(['stop']));",
+                  "pm.test('One citation', () => pm.expect(frames.flatMap(f => f.citations || [])).to.eql(['https://example.org/source']));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
