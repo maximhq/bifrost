@@ -1,4 +1,1 @@
-- feat: logs record safeguard requests, per-tool outcomes and classifier stages, and hold the parent row until the verdicts arrive
-- feat: honor the provider's `raw_request_response_mode` when storing raw payloads
-- chore: upgraded core to v1.19.0 and framework to v1.16.0
 - feat: code mode - each decision call the discovery ranker makes for `listToolFiles` is written as its own `decision` row with the serving model, tokens, latency and cost, without the caller's virtual key (thanks [@Xytronix](https://github.com/Xytronix)!)

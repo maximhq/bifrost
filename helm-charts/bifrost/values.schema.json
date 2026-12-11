@@ -1674,58 +1674,6 @@
                     "type": "string"
                   },
                   "description": "Hostnames, IP addresses, or CIDR ranges (no scheme or port) the MCP OAuth chain (discovery, dynamic client registration, token requests) may reach when they resolve to a loopback or private address. Applies only to MCP servers added by an authenticated admin or declared in config. Link-local and cloud metadata addresses are always refused and cannot be listed. Renders into mcp.tool_manager_config.oauth_private_allowlist."
-                },
-                "codeModeDiscoveryRanker": {
-                  "type": "object",
-                  "description": "Optional ranker for listToolFiles(query=...): an external HTTP ranker (url) or a decision model asked through Bifrost's decision API (decisionModel), not both. Bifrost falls back to its built-in lexical ranking on any failure. Read at startup only. Renders into mcp.tool_manager_config.code_mode_discovery_ranker.",
-                  "additionalProperties": false,
-                  "properties": {
-                    "url": {
-                      "type": "string",
-                      "description": "http or https endpoint that receives the ranking request. Empty disables the external ranker."
-                    },
-                    "tokenFile": {
-                      "type": "string",
-                      "description": "Optional file inside the pod holding a bearer token for the ranker, read on every request. Requires an https url unless the url is loopback."
-                    },
-                    "decisionModel": {
-                      "type": "string",
-                      "pattern": "^$|^[^/\\s]+/\\S.*$",
-                      "description": "Decision model that ranks the tools instead of an external URL, as provider/model (e.g. openai/gpt-5-nano). Empty disables it. Cannot be combined with url or tokenFile."
-                    },
-                    "fallbacks": {
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "pattern": "^[^/\\s]+/(?:\\S|\\S.*\\S)$"
-                      },
-                      "description": "Fallback decision models, as provider/model, tried in order when decisionModel fails or its answer does not pass validation. Requires decisionModel."
-                    },
-                    "timeoutSeconds": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 30,
-                      "description": "Bound on one ranking call in seconds. 0 uses the default of 5.",
-                      "default": 0
-                    }
-                  },
-                  "allOf": [
-                    {
-                      "if": { "required": ["decisionModel"], "properties": { "decisionModel": { "minLength": 1 } } },
-                      "then": {
-                        "not": {
-                          "anyOf": [
-                            { "required": ["url"], "properties": { "url": { "minLength": 1 } } },
-                            { "required": ["tokenFile"], "properties": { "tokenFile": { "minLength": 1 } } }
-                          ]
-                        }
-                      }
-                    },
-                    {
-                      "if": { "required": ["fallbacks"], "properties": { "fallbacks": { "minItems": 1 } } },
-                      "then": { "required": ["decisionModel"], "properties": { "decisionModel": { "minLength": 1 } } }
-                    }
-                  ]
                 }
               }
             },
@@ -10212,7 +10160,7 @@
         },
         "description": {
           "type": "string",
-          "pattern": "^\\s*[^\u0000-\u001f\u007f-\u009f\u2028\u2029]{0,200}\\s*$",
+          "pattern": "^[\\t\\n\\v\\f\\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*[^\u0000-\u001f\u007f-\u009f\u2028\u2029]{0,200}[\\t\\n\\v\\f\\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$",
           "description": "One-line summary of what this MCP server is for (e.g. 'Dashboards, alerts, Prometheus and Loki queries'). Models see it in the code mode catalogue. Surrounding whitespace is trimmed; what remains is at most 200 characters, with no newlines, tabs or other control characters. Omit or leave empty for none. Renders into description."
         },
         "isCodeModeClient": {

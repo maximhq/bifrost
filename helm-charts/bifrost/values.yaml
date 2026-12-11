@@ -983,18 +983,6 @@ bifrost:
       # chain (discovery, client registration, token requests) may reach on loopback or private addresses, for MCP
       # servers added by an authenticated admin or declared here. Link-local and cloud metadata are always refused.
       # oauthPrivateAllowlist: ["localhost", "127.0.0.1"]
-      # bifrost.mcp.toolManagerConfig.codeModeDiscoveryRanker -- optional ranker for code mode's listToolFiles(query=...):
-      # an external HTTP ranker (url) or a decision model asked through Bifrost's decision API (decisionModel), not both.
-      # Bifrost falls back to its lexical ranking on any failure. Read at startup only.
-      # tokenFile is a path inside the pod (mount a Secret through volumes/volumeMounts); with it set the url must be
-      # https unless it is loopback.
-      # codeModeDiscoveryRanker:
-      #   url: "https://ranker.example.com/rank"
-      #   tokenFile: "/etc/bifrost/ranker/token"
-      #   # or, instead of url and tokenFile:
-      #   # decisionModel: "openai/gpt-5-nano"
-      #   # fallbacks: ["anthropic/claude-haiku-4-5"]
-      #   timeoutSeconds: 5          # 0 = default (5), at most 30
 
   # Plugins configuration
   plugins:

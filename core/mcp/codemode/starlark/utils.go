@@ -481,27 +481,50 @@ func parseToolName(toolName string) string {
 }
 
 // getCanonicalToolName returns the identifier a raw tool name normalizes to. Two
-// raw names on one server can share it; callableToolNames gives each its own.
+// raw names on one server can share it; callableChatToolNames gives each its own.
 func getCanonicalToolName(clientName, originalToolName string) string {
 	return parseToolName(stripClientPrefix(originalToolName, clientName))
 }
 
-// callableToolNames maps each raw tool name of one server to the exact
-// identifier it is called by in executeToolCode, which is also its file name
-// and its def name (see codemcp.CodeModeCallableNames).
-func callableToolNames(clientName string, rawNames []string) map[string]string {
-	return codemcp.CodeModeCallableNames(clientName, rawNames)
+// serverToolNames holds what one server's tools are called by: names maps each
+// raw tool name to its callable name, bindings every identifier executeToolCode
+// binds to the raw name it calls (see codemcp.CodeModeToolNames).
+type serverToolNames struct {
+	names    map[string]string
+	bindings map[string]string
 }
 
-// callableChatToolNames is callableToolNames for a server's tool definitions.
+// toolNameCache computes each server's serverToolNames once per tool call, so
+// the lookups, stubs and docs one call renders share them.
+type toolNameCache map[string]serverToolNames
+
+// of returns the names of clientName's tools, computing them on first use.
+func (c toolNameCache) of(clientName string, tools []schemas.ChatTool) serverToolNames {
+	if cached, ok := c[clientName]; ok {
+		return cached
+	}
+	var computed serverToolNames
+	computed.names, computed.bindings = codemcp.CodeModeToolNames(clientName, rawToolNames(tools))
+	c[clientName] = computed
+	return computed
+}
+
+// callableChatToolNames maps each raw tool name of one server to the exact
+// identifier it is called by in executeToolCode, which is also its file name
+// and its def name (see codemcp.CodeModeCallableNames).
 func callableChatToolNames(clientName string, tools []schemas.ChatTool) map[string]string {
+	return codemcp.CodeModeCallableNames(clientName, rawToolNames(tools))
+}
+
+// rawToolNames returns the raw names of tools.
+func rawToolNames(tools []schemas.ChatTool) []string {
 	rawNames := make([]string, 0, len(tools))
 	for _, tool := range tools {
 		if tool.Function != nil && tool.Function.Name != "" {
 			rawNames = append(rawNames, tool.Function.Name)
 		}
 	}
-	return callableToolNames(clientName, rawNames)
+	return rawNames
 }
 
 // getCompatibilityToolAlias returns the case-preserving alias derived from the raw tool name.
@@ -535,51 +558,42 @@ func matchesToolReference(requestedToolName, clientName, originalToolName string
 
 // findToolReference returns the index of the tool requestedToolName names, or
 // -1. Two raw names such as get-user and get_user share one canonical name, so
-// an identifier executeToolCode binds (see codemcp.CodeModeBindings) wins,
+// an identifier executeToolCode binds (see codemcp.CodeModeToolNames) wins,
 // then an exact raw name, then a callable name matched case-insensitively,
 // then the first loose match: a listed file or a stub's name resolves to the
 // tool it was shown for, in any case, and a bound alias to the tool it calls.
 // Callable names are lowercase and unique per server, so comparing them with
 // the lowercased request names at most one tool, including a suffixed one such
 // as get_user_2. EqualFold would not: it folds ſ (U+017F) to s, so crm-ſearch
-// could answer a request for SEARCH ahead of crm-search.
-func findToolReference(tools []schemas.ChatTool, requestedToolName, clientName string) int {
-	rawNames := make([]string, 0, len(tools))
-	for _, tool := range tools {
-		if tool.Function != nil && tool.Function.Name != "" {
-			rawNames = append(rawNames, tool.Function.Name)
+// could answer a request for SEARCH ahead of crm-search. server holds the
+// names of tools, the server's tools.
+func findToolReference(tools []schemas.ChatTool, server serverToolNames, requestedToolName, clientName string) int {
+	if bound, ok := server.bindings[requestedToolName]; ok {
+		for i, tool := range tools {
+			if tool.Function != nil && tool.Function.Name == bound {
+				return i
+			}
 		}
 	}
-	bound := codemcp.CodeModeBindings(clientName, rawNames)[requestedToolName]
-	match, raw, loose := -1, -1, -1
 	for i, tool := range tools {
-		if tool.Function == nil {
-			continue
-		}
-		if match < 0 && bound != "" && tool.Function.Name == bound {
-			match = i
-		}
-		if raw < 0 && stripClientPrefix(tool.Function.Name, clientName) == requestedToolName {
-			raw = i
-		}
-		if loose < 0 && matchesToolReference(requestedToolName, clientName, tool.Function.Name) {
-			loose = i
-		}
-	}
-	switch {
-	case match >= 0:
-		return match
-	case raw >= 0:
-		return raw
-	}
-	names := codemcp.CodeModeCallableNames(clientName, rawNames)
-	lowered := strings.ToLower(requestedToolName)
-	for i, tool := range tools {
-		if tool.Function != nil && names[tool.Function.Name] == lowered {
+		if tool.Function != nil && stripClientPrefix(tool.Function.Name, clientName) == requestedToolName {
 			return i
 		}
 	}
-	return loose
+	lowered := strings.ToLower(requestedToolName)
+	for i, tool := range tools {
+		if tool.Function != nil && server.names[tool.Function.Name] == lowered {
+			return i
+		}
+	}
+	// The loose forms normalize every name, so they are tried only when
+	// nothing above matched.
+	for i, tool := range tools {
+		if tool.Function != nil && matchesToolReference(requestedToolName, clientName, tool.Function.Name) {
+			return i
+		}
+	}
+	return -1
 }
 
 // validateNormalizedToolName validates a normalized tool name to prevent path traversal.

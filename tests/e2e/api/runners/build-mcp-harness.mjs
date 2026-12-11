@@ -6074,7 +6074,7 @@ const shortlistIs = (header, files) => A.custom(`the shortlist starts ${lit(head
   `pm.expect(text.indexOf(${lit(header)}), 'body: ' + pm.response.text()).to.equal(0);`,
   `pm.expect(files).to.eql(${lit(files)});`,
 ]);
-const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_message "Post a message to a chat channel", search_messages "Search past chat messages", create_issue "Open an issue in the tracker") and dsb (send_message "Send a message") registered as code-mode clients dsa and dsb, auth none, per call, tools_to_execute ["*"]; mcp_code_mode_binding_level "tool", then "server". The boot config's decision ranker (INF-91) has no scenario for these queries, so each falls back to the built-in lexical ranking.`, [
+const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_message "Post a message to a chat channel", search_messages "Search past chat messages", create_issue "Open an issue in the tracker") and dsb (send_message "Send a message") registered as code-mode clients dsa and dsb, auth none, per call, tools_to_execute ["*"]; mcp_code_mode_binding_level "tool", then "server".`, [
   ...serveTools("INF-89", "dsa", INF89_DSA, "send_message, search_messages and create_issue"),
   ...serveTools("INF-89", "dsb", [{ name: "send_message", description: "Send a message" }], "send_message"),
   createClient("INF-89", httpClient("inf-89-dsa", "dsa", "dsa", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register dsa as a code-mode client"),
@@ -6083,7 +6083,7 @@ const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_
   putConfig("INF-89", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
   listQuery("INF-89", "a query ranks the matching tools first, at most limit files", { query: "post a message to a chat channel", limit: 2 }, [A.custom("a lexical shortlist of exactly dsa's then dsb's send_message", [
     SHORTLIST,
-    "pm.expect(text, 'body: ' + pm.response.text()).to.match(/^# Ranked shortlist for this query \\(lexical match\\): \\d+ of \\d+ tools visible to this caller matched\\.\\n# The discovery ranker was not used \\(it did not return a usable answer\\)\\./);",
+    "pm.expect(text, 'body: ' + pm.response.text()).to.match(/^# Ranked shortlist for this query \\(lexical match\\): \\d+ of \\d+ tools visible to this caller matched\\./);",
     "pm.expect(text).to.include('# Not exhaustive: call listToolFiles without query for the complete listing.');",
     "pm.expect(files).to.eql(['servers/dsa/send_message.pyi', 'servers/dsb/send_message.pyi']);",
   ])]),
@@ -6106,148 +6106,6 @@ const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_
   restoreConfig("INF-89"),
   deleteClient("INF-89", "inf-89-dsa"),
   deleteClient("INF-89", "inf-89-dsb"),
-]);
-
-// INF-91: the boot config's decision-model discovery ranker (decision_model openai/mock-model, fallback
-// anthropic/mock-model). The mock LLM has no native decisions endpoint, so each call is emulated through the
-// provider's Responses API and answered by the scenario the query's marker names. Every call is logged as its own
-// decision row tagged with the tool call's request ID.
-const DR_TOOLS = [
-  { name: "send_message", description: "Post a message to a chat channel" },
-  { name: "search_messages", description: "Search past chat messages" },
-  { name: "create_issue", description: "Open an issue in the tracker" },
-];
-const DR_PATHS = ["servers/dr/create_issue.pyi", "servers/dr/search_messages.pyi", "servers/dr/send_message.pyi"];
-// drAnswer is one emit_decision call choosing choice, with probabilities over the three candidates.
-const drAnswer = (choice, probabilities) => ({ tool_calls: [{ id: "d1", name: "emit_decision", arguments: {
-  relevant_tool: { choice, confidence: 0.8, probabilities },
-  tools_cover_request: { value: 0.9, confidence: 0.9 },
-} }] });
-const DR_GOOD = drAnswer("servers/dr/search_messages.pyi", { "servers/dr/search_messages.pyi": 0.8, "servers/dr/send_message.pyi": 0.15, "servers/dr/create_issue.pyi": 0.05 });
-const DR_BAD = drAnswer("servers/dr/unknown.pyi", { "servers/dr/search_messages.pyi": 1, "servers/dr/send_message.pyi": 0, "servers/dr/create_issue.pyi": 0 });
-const DR_FAIL = { error: { status: 500, message: "mock outage" } };
-const drQuery = (id, title, key, R, asserts) => execBody(id, title, toolCall("listToolFiles", { query: `${marker(key)} find old chat messages` }),
-  [A.status(200), ...asserts], { headers: [inc("clients", "dr"), reqId(R)] });
-const DR_LISTING = "var text = pm.response.json().content; var lines = text.split('\\n').filter(function (l) { return l.indexOf('servers/') === 0; });";
-// DR_NARROW is the answer for the narrowed candidates search_messages and send_message; INF91_VK grants exactly those
-// two of dr's tools; drQueryWith is drQuery with extra headers on top of the dr include-clients filter.
-const DR_NARROW = drAnswer("servers/dr/search_messages.pyi", { "servers/dr/search_messages.pyi": 0.8, "servers/dr/send_message.pyi": 0.2 });
-const DR_NARROW_LINES = ["servers/dr/search_messages.pyi  # relevance=0.80", "servers/dr/send_message.pyi  # relevance=0.20"];
-const INF91_VK = { key: "x-bf-vk", value: "{{inf91_vk}}" };
-const drQueryWith = (id, title, key, R, headers, asserts) => execBody(id, title, toolCall("listToolFiles", { query: `${marker(key)} find old chat messages` }),
-  [A.status(200), ...asserts], { headers: [inc("clients", "dr"), reqId(R), ...headers] });
-// drNarrowed asserts a ranker shortlist of exactly search_messages and send_message, from the listing text (ES5).
-const drNarrowed = (textExpr) => A.custom("a ranker shortlist of exactly search_messages and send_message", [
-  `var text = ${textExpr}; var lines = text.split('\\n').filter(function (l) { return l.indexOf('servers/') === 0; });`,
-  "pm.expect(text.indexOf('# Ranked shortlist for this query (discovery ranker): 2 of 2 tools visible to this caller were ranked.'), 'body: ' + pm.response.text()).to.equal(0);",
-  `pm.expect(lines).to.eql(${lit(DR_NARROW_LINES)});`,
-]);
-// drOffered asserts the one decision request offered search_messages and send_message and never create_issue.
-const drOffered = A.custom("one openai.responses decision request naming search_messages and send_message, and not create_issue", [REQS,
-  "pm.expect(reqs[0].format, 'body: ' + pm.response.text()).to.equal('openai.responses');",
-  "var body = JSON.stringify(reqs[0].json);",
-  "pm.expect(body).to.include('servers/dr/search_messages.pyi');",
-  "pm.expect(body).to.include('servers/dr/send_message.pyi');",
-  "pm.expect(body).to.not.include('create_issue');",
-]);
-// rankerRowUnattributed asserts the decision row carries no trace of the caller's virtual key.
-const rankerRowUnattributed = [
-  "pm.expect(rows[0].status).to.equal('success');",
-  "pm.expect(rows[0].metadata.internal_request).to.equal('code_mode_discovery_ranker');",
-  "pm.expect(rows[0].virtual_key_id || null).to.equal(null);",
-  "pm.expect(rows[0].virtual_key_name || null).to.equal(null);",
-  "var row = JSON.stringify(rows[0]);",
-  "pm.expect(row).to.not.include(pm.collectionVariables.get('inf91_vk_id'));",
-  "pm.expect(row).to.not.include('INF-91 narrowed key');",
-];
-// rankerRows polls GET /api/logs for the decision rows of tool call R, then asserts on them (oldest first) as `rows`.
-const rankerRows = (id, title, R, n, asserts) => request(id, title, "GET", `/api/logs?objects=decisions&metadata_mcp_request_id=${R}`, {
-  pre: [
-    "var left = 30;",
-    "function poll() {",
-    `  pm.sendRequest({ url: pm.variables.get('base_url') + '/api/logs?objects=decisions&metadata_mcp_request_id=${R}', method: 'GET', header: { Authorization: pm.variables.get('admin_auth_header') } }, function (err, res) {`,
-    `    if ((!err && res.code === 200 && (res.json().logs || []).length >= ${n}) || --left <= 0) { return; }`,
-    "    setTimeout(poll, 500);",
-    "  });",
-    "}",
-    "poll();",
-  ],
-  asserts: [A.status(200), A.custom(`${n} decision row${n === 1 ? "" : "s"}`, [
-    "var rows = (pm.response.json().logs || []).slice().sort(function (a, b) { return a.timestamp < b.timestamp ? -1 : 1; });",
-    `pm.expect(rows.length, 'body: ' + pm.response.text()).to.equal(${n});`,
-    ...asserts,
-  ])],
-});
-const INF91 = folder("INF-91 Decision-model discovery ranker", `Setup: the runner's config.json sets mcp.tool_manager_config.code_mode_discovery_ranker {decision_model "openai/mock-model", fallbacks ["anthropic/mock-model"]}; ${LLM_TEXT}; dr (send_message, search_messages, create_issue) and dr2 (send_message) registered as code-mode clients, auth none, per call, tools_to_execute ["*"]; mcp_code_mode_binding_level "tool"; every query is sent with x-bf-mcp-include-clients dr.`, [
-  ...serveTools("INF-91", "dr", DR_TOOLS, "send_message, search_messages and create_issue"),
-  ...serveTools("INF-91", "dr2", [{ name: "send_message", description: "Post a message to a chat channel" }], "send_message"),
-  createClient("INF-91", httpClient("inf-91-dr", "dr", "dr", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register dr as a code-mode client"),
-  createClient("INF-91", httpClient("inf-91-dr2", "dr2", "dr2", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register dr2 as a code-mode client"),
-  readConfig("INF-91"),
-  putConfig("INF-91", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
-  // The decision model ranks the shortlist.
-  llmScript("INF-91", "inf91a", { turns: [DR_GOOD] }),
-  drQuery("INF-91", "the decision model's probabilities rank the shortlist", "inf91a", "inf91-a", [A.custom("a ranker shortlist with search_messages first at 0.80", [DR_LISTING,
-    "pm.expect(text.indexOf('# Ranked shortlist for this query (discovery ranker): 3 of 3 tools visible to this caller were ranked.'), 'body: ' + pm.response.text()).to.equal(0);",
-    "pm.expect(text).to.not.include('may not cover the request');",
-    "pm.expect(lines).to.eql(['servers/dr/search_messages.pyi  # relevance=0.80', 'servers/dr/send_message.pyi  # relevance=0.15', 'servers/dr/create_issue.pyi  # relevance=0.05']);",
-  ])]),
-  llmCaptured("INF-91", "one emulated decision request on openai, offering only dr's tools", "inf91a", [reqCount(1), A.custom("an openai.responses request declaring emit_decision, naming dr's three tools and no dr2 tool", [REQS,
-    "pm.expect(reqs[0].format, 'body: ' + pm.response.text()).to.equal('openai.responses');",
-    "pm.expect(reqs[0].tools).to.eql(['emit_decision']);",
-    "var body = JSON.stringify(reqs[0].json);",
-    `${lit(DR_PATHS)}.forEach(function (p) { pm.expect(body).to.include(p); });`,
-    "pm.expect(body).to.not.include('servers/dr2/');",
-  ])]),
-  rankerRows("INF-91", "one successful decision row on openai/mock-model", "inf91-a", 1, [
-    "pm.expect(rows[0].status).to.equal('success');",
-    "pm.expect(rows[0].provider + '/' + rows[0].model).to.equal('openai/mock-model');",
-    "pm.expect(rows[0].metadata.internal_request).to.equal('code_mode_discovery_ranker');",
-    "pm.expect(rows[0].virtual_key_id || null).to.equal(null);",
-  ]),
-  // Per-tool filters narrow what the decision model ranks: an include-tools filter, a VK grant, and both together
-  // each leave dr's search_messages and send_message, and create_issue is never offered to the model.
-  vkCreate("INF-91", "setup: create a VK granting dr's search_messages and send_message", { name: "INF-91 narrowed key", mcp_configs: [{ mcp_client_name: "dr", tools_to_execute: ["search_messages", "send_message"] }] }, "inf91_vk"),
-  llmScript("INF-91", "inf91t", { turns: [DR_NARROW] }),
-  drQueryWith("INF-91", "include-tools dr-search_messages,dr-send_message: the shortlist ranks only those two", "inf91t", "inf91-t", [inc("tools", "dr-search_messages,dr-send_message")], [drNarrowed("pm.response.json().content")]),
-  llmCaptured("INF-91", "include-tools: the decision model is offered only those two", "inf91t", [reqCount(1), drOffered]),
-  llmScript("INF-91", "inf91v", { turns: [DR_NARROW] }),
-  drQueryWith("INF-91", "the VK's grant: the shortlist ranks only search_messages and send_message", "inf91v", "inf91-v", [INF91_VK], [drNarrowed("pm.response.json().content")]),
-  llmCaptured("INF-91", "the VK's grant: the decision model is offered only those two", "inf91v", [reqCount(1), drOffered]),
-  rankerRows("INF-91", "the VK-attributed query's decision row names no virtual key", "inf91-v", 1, rankerRowUnattributed),
-  llmScript("INF-91", "inf91w", { turns: [DR_NARROW] }),
-  drQueryWith("INF-91", "the VK's grant with include-tools naming create_issue too: create_issue stays out", "inf91w", "inf91-w", [INF91_VK, inc("tools", "dr-search_messages,dr-send_message,dr-create_issue")], [drNarrowed("pm.response.json().content")]),
-  llmCaptured("INF-91", "the VK's grant with include-tools: the decision model is offered only those two", "inf91w", [reqCount(1), drOffered]),
-  llmScript("INF-91", "inf91m", { turns: [DR_NARROW] }),
-  rpc("INF-91", "/mcp with the VK: the shortlist ranks only search_messages and send_message", call("listToolFiles", { query: `${marker("inf91m")} find old chat messages` }), { headers: [MCP_ACCEPT, INF91_VK, inc("clients", "dr"), reqId("inf91-m")], asserts: [A.status(200), drNarrowed("pm.response.json().result.content[0].text")] }),
-  llmCaptured("INF-91", "/mcp with the VK: the decision model is offered only those two", "inf91m", [reqCount(1), drOffered]),
-  rankerRows("INF-91", "/mcp with the VK: the decision row names no virtual key", "inf91-m", 1, rankerRowUnattributed),
-  vkDelete("INF-91", "teardown: delete the narrowed VK", "inf91_vk"),
-  // An answer that does not fit the questions is rejected and the fallback model is asked.
-  llmScript("INF-91", "inf91b", { turns: [DR_BAD, DR_GOOD] }),
-  drQuery("INF-91", "a rejected answer moves to the fallback model, whose answer ranks the shortlist", "inf91b", "inf91-b", [A.custom("a ranker shortlist with search_messages first", [DR_LISTING,
-    "pm.expect(text.indexOf('# Ranked shortlist for this query (discovery ranker):'), 'body: ' + pm.response.text()).to.equal(0);",
-    "pm.expect(lines[0]).to.equal('servers/dr/search_messages.pyi  # relevance=0.80');",
-  ])]),
-  llmCaptured("INF-91", "openai was asked, then anthropic", "inf91b", [reqCount(2), A.custom("formats openai.responses then anthropic.messages", [REQS,
-    "pm.expect(reqs.map(function (r) { return r.format; }), 'body: ' + pm.response.text()).to.eql(['openai.responses', 'anthropic.messages']);",
-  ])]),
-  rankerRows("INF-91", "an error row for the rejected answer, then a success row on the fallback", "inf91-b", 2, [
-    "pm.expect(rows.map(function (r) { return r.provider + ':' + r.status; })).to.eql(['openai:error', 'anthropic:success']);",
-    "pm.expect(JSON.stringify(rows[0])).to.not.include('servers/dr/unknown.pyi');",
-  ]),
-  // Every model failing falls back to the built-in lexical ranking.
-  llmScript("INF-91", "inf91c", { turns: [DR_FAIL, DR_FAIL] }),
-  drQuery("INF-91", "when every decision model fails the lexical ranking answers", "inf91c", "inf91-c", [A.custom("a lexical shortlist saying the ranker was not used", [DR_LISTING,
-    "pm.expect(text, 'body: ' + pm.response.text()).to.match(/^# Ranked shortlist for this query \\(lexical match\\): \\d+ of 3 tools visible to this caller matched\\.\\n# The discovery ranker was not used \\(it did not return a usable answer\\)\\./);",
-    "pm.expect(lines[0]).to.equal('servers/dr/search_messages.pyi');",
-  ])]),
-  rankerRows("INF-91", "two error rows, openai then anthropic", "inf91-c", 2, [
-    "pm.expect(rows.map(function (r) { return r.provider + ':' + r.status; })).to.eql(['openai:error', 'anthropic:error']);",
-  ]),
-  restoreConfig("INF-91"),
-  deleteClient("INF-91", "inf-91-dr"),
-  deleteClient("INF-91", "inf-91-dr2"),
 ]);
 
 // ================================================================ provider-injected tools on the mock LLM
@@ -7223,6 +7081,53 @@ const AUTH10 = folder("AUTH-10 A wildcard lets the caller's credential through",
   execTool("AUTH-10", "execute with Authorization: Bearer CALLER", "auth10_c-echo_tool", [A.status(200)], { headers: [{ key: "Authorization", value: "Bearer CALLER" }] }),
   mockGet("AUTH-10", "alpha", "the call is counted under the caller's identity", [identityCallsAre({ caller: 1 })]),
   deleteClient("AUTH-10", "auth10-c"),
+]);
+
+// AUTH-77's callers send both headers; each mock counts calls under one header's value at a time, and the mock LLM
+// logs the headers of every model request.
+const AUTH77_CALLER = [{ key: "X-Agent-Token", value: "agent-1" }, { key: "X-Other", value: "other-1" }];
+const AUTH77_FILTER = (denylist, allowlist = ["*"]) => [`cc.header_filter_config = { allowlist: ${lit(allowlist)}, denylist: ${lit(denylist)} };`];
+const auth77Counts = (id, header) => ["alpha", "beta"].map((s) => mockAuth(id, s, `setup: ${s} counts calls under ${header}`, { identity_header: header }));
+const AUTH77 = folder("AUTH-77 allowed_extra_headers under a global header allowlist", `Setup: header_filter_config allowlist ["*"]; alpha and beta (echo_tool, add_tool); the naming client (auth77_a) on alpha with allowed_extra_headers ["x-agent-token"] and tools_to_auto_execute ["*"], the wildcard client (auth77_b) on beta with allowed_extra_headers ["*"]; both HTTP, auth none, per call, tools_to_execute ["*"]; ${LLM_TEXT}. Callers send X-Agent-Token: agent-1 and X-Other: other-1.`, [
+  readConfig("AUTH-77"),
+  putConfig("AUTH-77", "setup: header_filter_config allowlist [\"*\"]", AUTH77_FILTER([]), [A.status(200)]),
+  ...freshServer("AUTH-77", "alpha", ["echo_tool", "add_tool"]),
+  ...freshServer("AUTH-77", "beta", ["echo_tool", "add_tool"]),
+  createClient("AUTH-77", httpClient("auth77-a", "auth77_a", "alpha", { allowed_extra_headers: ["x-agent-token"], tools_to_execute: ["*"], tools_to_auto_execute: ["*"] }), "setup: create the naming client, allowing x-agent-token"),
+  createClient("AUTH-77", httpClient("auth77-b", "auth77_b", "beta", { allowed_extra_headers: ["*"], tools_to_execute: ["*"] }), "setup: create the wildcard client"),
+  ...auth77Counts("AUTH-77", "X-Agent-Token"),
+  execTool("AUTH-77", "execute the naming client with X-Agent-Token and X-Other", "auth77_a-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "alpha", "the naming client forwarded X-Agent-Token", [identityCallsAre({ "agent-1": 1 })]),
+  gwCall("AUTH-77", "/mcp tools/call on the naming client with X-Agent-Token and X-Other", "auth77_a-echo_tool", [], AUTH77_CALLER),
+  mockGet("AUTH-77", "alpha", "the /mcp call forwarded X-Agent-Token", [identityCallsAre({ "agent-1": 2 })]),
+  execTool("AUTH-77", "execute the wildcard client with X-Agent-Token and X-Other", "auth77_b-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "beta", "the wildcard client forwarded X-Agent-Token", [identityCallsAre({ "agent-1": 1 })]),
+  llmScript("AUTH-77", "auth77", { turns: [{ tool_calls: [llmCall("t1", "auth77_a-echo_tool")] }, { text: "done" }] }),
+  infChat("AUTH-77", "chat with X-Agent-Token and X-Other, the model calls the naming client's tool", "auth77", [A.status(200), chatContent("done")], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "alpha", "the tool call the chat ran forwarded X-Agent-Token", [identityCallsAre({ "agent-1": 3 })]),
+  llmCaptured("AUTH-77", "both model requests carry X-Other and neither carries X-Agent-Token", "auth77", [reqCount(2), A.custom("X-Other is other-1 and X-Agent-Token is absent on each", [REQS,
+    "reqs.forEach(function (r) {",
+    "  pm.expect(r.headers['X-Other'], 'headers: ' + JSON.stringify(r.headers)).to.equal('other-1');",
+    "  pm.expect(r.headers, 'headers: ' + JSON.stringify(r.headers)).to.not.have.property('X-Agent-Token');",
+    "});",
+  ])]),
+  putConfig("AUTH-77", "header_filter_config denylist [\"x-agent-token\"] beside allowlist [\"*\"]", AUTH77_FILTER(["x-agent-token"]), [A.status(200)]),
+  execTool("AUTH-77", "execute the naming client with the header on the global denylist", "auth77_a-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "alpha", "the naming client still forwarded X-Agent-Token", [identityCallsAre({ "agent-1": 4 })]),
+  execTool("AUTH-77", "execute the wildcard client with the header on the global denylist", "auth77_b-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "beta", "the wildcard client forwarded X-Agent-Token, which the naming client names", [identityCallsAre({ "agent-1": 2 })]),
+  putConfig("AUTH-77", "header_filter_config allowlist and denylist both [\"x-agent-token\"]", AUTH77_FILTER(["x-agent-token"], ["x-agent-token"]), [A.status(200)]),
+  execTool("AUTH-77", "execute the naming client with the header on the global allowlist and denylist", "auth77_a-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "alpha", "the naming client forwarded X-Agent-Token once more", [identityCallsAre({ "agent-1": 5 })]),
+  putConfig("AUTH-77", "header_filter_config back to allowlist [\"*\"] alone", AUTH77_FILTER([]), [A.status(200)]),
+  ...auth77Counts("AUTH-77", "X-Other"),
+  execTool("AUTH-77", "execute the naming client with X-Agent-Token and X-Other (X-Other check)", "auth77_a-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "alpha", "the naming client never sent X-Other", [noIdentity("other-1")]),
+  execTool("AUTH-77", "execute the wildcard client with X-Agent-Token and X-Other (X-Other check)", "auth77_b-echo_tool", [A.status(200)], { headers: AUTH77_CALLER }),
+  mockGet("AUTH-77", "beta", "the wildcard client forwarded X-Other", [identityCalls("other-1", 1)]),
+  deleteClient("AUTH-77", "auth77-a"),
+  deleteClient("AUTH-77", "auth77-b"),
+  restoreConfig("AUTH-77"),
 ]);
 
 const AUTH40 = folder("AUTH-40 Auth-required with extra fields in headers", `Setup: ${KEY_A_TEXT}; a per_user_headers client on alpha with per_user_header_keys ["x-api-key"], sample key-a, tools_to_execute ["*"]; extra_fields_placement "headers". The caller sends x-bf-mcp-session-id auth40-sess1 and has no credential.`, [
@@ -15394,13 +15299,13 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF89, INF91]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF89]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
