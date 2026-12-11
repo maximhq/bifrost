@@ -358,6 +358,85 @@ func (p *requestTypePricing) CalculateVideoCostDetails(dims modelcatalog.VideoPr
 	return modelcatalog.VideoCostDetails{}
 }
 
+// geoPricing prices a batch row at one per prompt token and records the
+// processing region each row's usage carried.
+type geoPricing struct {
+	requestTypePricing
+	geos []string
+}
+
+func (p *geoPricing) CalculateBatchCostDetailsForUsage(usage *schemas.BifrostLLMUsage, provider schemas.ModelProvider, model string, requestType schemas.RequestType, scopes *modelcatalog.PricingLookupScopes) modelcatalog.BatchCostDetails {
+	geo := ""
+	if usage.InferenceGeo != nil {
+		geo = *usage.InferenceGeo
+	}
+	p.geos = append(p.geos, geo)
+	return modelcatalog.BatchCostDetails{Cost: float64(usage.PromptTokens), Priced: true}
+}
+
+// A batch sent to a regional processing endpoint prices every result with that
+// region, records it on the aggregate row, and repricing that row applies it again.
+func TestAccountBatchResults_CarriesInferenceGeo(t *testing.T) {
+	store := newFakeAccountingStore()
+	pricing := &geoPricing{}
+	summary, err := AccountBatchResults(context.Background(), store, store, pricing, JobRequest{
+		Provider:      schemas.OpenAI,
+		ProviderJobID: "batch_us",
+		FallbackModel: "gpt-4o-mini",
+		ClaimedBy:     "test-node",
+		Payload: BatchPayload{
+			Endpoint:     schemas.BatchEndpointChatCompletions,
+			Results:      []schemas.BatchResultItem{openAIResult(200, "gpt-4o-mini", 18, 9), openAIResult(200, "gpt-4o", 20, 5)},
+			InferenceGeo: schemas.InferenceGeoUS,
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, summary)
+	assert.True(t, summary.Accounted)
+	assert.Equal(t, []string{schemas.InferenceGeoUS, schemas.InferenceGeoUS}, pricing.geos)
+
+	logged := store.logs[AccountingLogID(ProviderJobKindBatch, schemas.OpenAI, "batch_us")]
+	require.NotNil(t, logged)
+	require.NotNil(t, logged.InferenceGeo)
+	assert.Equal(t, schemas.InferenceGeoUS, *logged.InferenceGeo)
+
+	repricing := &geoPricing{}
+	repriced, err := RepriceLog(logged, repricing)
+	require.NoError(t, err)
+	require.NotNil(t, repriced)
+	assert.Equal(t, []string{schemas.InferenceGeoUS, schemas.InferenceGeoUS}, repricing.geos)
+}
+
+// A batch on the global endpoint carries no region, so nothing is uplifted.
+func TestAccountBatchResults_NoInferenceGeo(t *testing.T) {
+	store := newFakeAccountingStore()
+	pricing := &geoPricing{}
+	_, err := AccountBatchResults(context.Background(), store, store, pricing, JobRequest{
+		Provider:      schemas.OpenAI,
+		ProviderJobID: "batch_global",
+		FallbackModel: "gpt-4o-mini",
+		ClaimedBy:     "test-node",
+		Payload:       BatchPayload{Results: []schemas.BatchResultItem{openAIResult(200, "gpt-4o-mini", 18, 9)}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{""}, pricing.geos)
+	logged := store.logs[AccountingLogID(ProviderJobKindBatch, schemas.OpenAI, "batch_global")]
+	require.NotNil(t, logged)
+	assert.Nil(t, logged.InferenceGeo)
+}
+
+// The sweeper's settlement payload takes the region from the results fetch's routing info.
+func TestSettleablePoll_CarriesInferenceGeo(t *testing.T) {
+	results := &schemas.BifrostBatchResultsResponse{
+		Results:     []schemas.BatchResultItem{openAIResult(200, "gpt-4o-mini", 18, 9)},
+		ExtraFields: schemas.BifrostResponseExtraFields{RoutingInfo: schemas.RoutingInfo{ProcessingRegion: schemas.ProcessingRegionEU}},
+	}
+	poll := settleablePoll(&cstables.TableProviderJob{Endpoint: string(schemas.BatchEndpointChatCompletions)}, &schemas.BifrostBatchRetrieveResponse{}, results)
+	payload, ok := poll.Payload.(BatchPayload)
+	require.True(t, ok)
+	assert.Equal(t, schemas.InferenceGeoEU, payload.InferenceGeo)
+}
+
 func (r *fakeUsageReporter) ReportUsage(ctx context.Context, report UsageReport) error {
 	r.reports = append(r.reports, report)
 	return nil

@@ -551,5 +551,8 @@ func (p *ProcessedStreamResponse) ToBifrostResponse() *schemas.BifrostResponse {
 		}
 
 	}
+	// The stream's llm.call span is priced from this response, so it keeps the region the
+	// attempt was sent to for the regional processing uplift.
+	resp.ApplyProcessingRegion(p.RoutingInfo.ProcessingRegion)
 	return resp
 }
