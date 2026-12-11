@@ -1,6 +1,7 @@
 package modelcatalog
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -136,6 +137,38 @@ func TestGetModelCapabilities_FlushDropsRecordsAndAbsences(t *testing.T) {
 	}
 }
 
+// The core resolution memo (schemas.ResolveModelCapsForRequest) validates a hit
+// by record-pointer identity: it assumes every sheet apply or datasheet override
+// change re-mints the record, so a matching pointer proves the layered answer is
+// unchanged. Pin that re-mint through the override-change flush path — a future
+// per-provider invalidation that reused the pointer would quietly serve stale
+// layered caps in core.
+func TestGetModelCapabilities_ApplyRemintsRecordPointer(t *testing.T) {
+	yes := true
+	mc, _ := capabilityTestCatalog(t, func(schemas.ModelProvider, string) *schemas.ModelCapabilities {
+		return &schemas.ModelCapabilities{SupportsFastMode: &yes}
+	})
+	first := mc.GetModelCapabilities(schemas.OpenAI, "gpt-5.1")
+	if first == nil {
+		t.Fatal("expected a record")
+	}
+	// Between applies the cached record keeps its pointer — that identity is what
+	// a core memo hit matches.
+	if again := mc.GetModelCapabilities(schemas.OpenAI, "gpt-5.1"); again != first {
+		t.Fatal("expected the cached record to keep its pointer between applies")
+	}
+	// A datasheet override change flushes the cache; the next lookup must load a
+	// fresh record, not reuse the pointer.
+	mc.notifyDatasheetChanged(context.Background())
+	after := mc.GetModelCapabilities(schemas.OpenAI, "gpt-5.1")
+	if after == nil {
+		t.Fatal("expected a record after the apply")
+	}
+	if after == first {
+		t.Error("apply must re-mint the record pointer; core's memo validates by identity")
+	}
+}
+
 func TestGetModelCapabilities_NilCatalogAndEmptyModel(t *testing.T) {
 	var nilCatalog *ModelCatalog
 	if got := nilCatalog.GetModelCapabilities(schemas.OpenAI, "gpt-4o"); got != nil {
@@ -225,4 +258,62 @@ func withTestCaches(t testing.TB, mc *ModelCatalog) *ModelCatalog {
 		t.Fatalf("catalog caches: %v", err)
 	}
 	return mc
+}
+
+// The presence hook is process-global and closes over the catalog, exactly like
+// the capability resolver it belongs to. Cleanup must drop it, or core would keep
+// skipping own lookups on the word of a datasheet nobody serves anymore.
+//
+// The check reads the hook's own state rather than asking through the setters:
+// both setters clear the hook as a side effect, so a probe taken after one of them
+// could not tell a cleared hook from a retained one.
+func TestCleanup_ClearsGlobalCapabilityRowsResolver(t *testing.T) {
+	t.Cleanup(func() {
+		providerUtils.SetCapabilityResolver(nil)
+		providerUtils.SetCapabilityRowsResolver(nil)
+	})
+	yes := true
+	mc := catalogForTest(t, nil)
+	mc.datasheet.SetCapabilityProvidersForTest([]schemas.ModelProvider{schemas.OpenAI})
+	var asked []schemas.ModelProvider
+	mc.loadCapabilities = func(p schemas.ModelProvider, _ string) (*schemas.ModelCapabilities, error) {
+		asked = append(asked, p)
+		if p == schemas.OpenAI {
+			return &schemas.ModelCapabilities{SupportsFastMode: &yes}, nil
+		}
+		return nil, nil
+	}
+	providerUtils.SetCapabilityResolver(mc.GetModelCapabilities)
+	providerUtils.SetCapabilityRowsResolver(mc.datasheet.HasCapabilityRows)
+
+	if !schemas.CapabilityRowsResolverInstalled() {
+		t.Fatal("the presence hook is not installed, so this test could not detect it being retained")
+	}
+
+	// While the catalog is live, the presence hook reports the rowless provider
+	// absent, so its own lookup never runs — but the base family's still does, and
+	// the request answers from it. Without the base lookup assertion an empty `asked`
+	// would pass an implementation that skipped resolution altogether.
+	ctx := schemas.NewBifrostContextWithValue(context.Background(), schemas.NoDeadline, schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
+	caps := schemas.ResolveModelCapsForRequest(ctx, "rowless-custom", "gpt-5.1")
+	if caps.Record() == nil || !caps.SupportsFastMode(false) {
+		t.Fatal("the request must answer from the base family's row, not an empty resolution")
+	}
+	count := map[schemas.ModelProvider]int{}
+	for _, provider := range asked {
+		count[provider]++
+	}
+	if count[schemas.OpenAI] != 1 || len(count) != 1 {
+		t.Fatalf("the installed hook must skip only the custom lookup, leaving the base lookup to run once: %v", asked)
+	}
+
+	if err := mc.Cleanup(); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+
+	// Read the hook's state before any setter runs: SetCapabilityResolver clears it
+	// as a side effect, which would mask a Cleanup that forgot to.
+	if schemas.CapabilityRowsResolverInstalled() {
+		t.Fatal("Cleanup left the presence hook installed; core would keep skipping own lookups")
+	}
 }
