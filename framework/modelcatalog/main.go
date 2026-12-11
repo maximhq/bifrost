@@ -56,6 +56,10 @@ type ModelCatalog struct {
 	// sheet pays the full-table capability scan once per generation, not per request.
 	maxOutputTokens *livestore.Table[string, int]
 
+	// scores holds the Artificial Analysis capability scores the sync worker
+	// refreshes and EnrichListModelsResponse attaches.
+	scores *capabilityScores
+
 	// MCP library sync configuration (protected by syncMu)
 	mcpLibraryURL string
 	// mcpLibraryURLPublicOnly is true when mcpLibraryURL was saved through the
@@ -181,6 +185,8 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 	})
 	mc.applyPricingOverrides()
 	mc.syncCtx, mc.syncCancel = context.WithCancel(ctx)
+	scoresKey, scoresInterval := resolveCapabilityScoresConfig(config)
+	mc.scores.configure(scoresKey, scoresInterval)
 
 	// Core providers reach capabilities through this hook — they cannot import
 	// framework, and the catalog owns the datasheet. Every sync that applies a
@@ -335,6 +341,9 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 	mc.datasheet.MarkSynced(time.Now())
 
 	mc.startSyncWorker(mc.syncCtx)
+	// The scores are fetched right away rather than on the first tick, off the
+	// boot path: a list call made before they land lists no scores.
+	mc.startCapabilityScoresRefresh(mc.syncCtx)
 	initSucceeded = true
 	return mc, nil
 }
@@ -416,6 +425,9 @@ func (mc *ModelCatalog) UpdateSyncConfig(ctx context.Context, config *Config) er
 	})
 
 	mc.syncCtx, mc.syncCancel = context.WithCancel(ctx)
+	if mc.scores.configure(resolveCapabilityScoresConfig(config)) {
+		mc.startCapabilityScoresRefresh(mc.syncCtx)
+	}
 
 	// The capability hooks are NOT re-registered here. Init already installed
 	// them, this path keeps the same datasheet store and cache, and the writes
@@ -529,6 +541,19 @@ func (mc *ModelCatalog) startSyncWorker(ctx context.Context) {
 	go mc.syncWorker(ctx, ticker)
 }
 
+// startCapabilityScoresRefresh refreshes the capability scores in the
+// background when a key is set, tracked by mc.wg so Cleanup waits for it.
+func (mc *ModelCatalog) startCapabilityScoresRefresh(ctx context.Context) {
+	if !mc.scores.due(time.Now()) {
+		return
+	}
+	mc.wg.Add(1)
+	go func() {
+		defer mc.wg.Done()
+		mc.scores.refresh(ctx)
+	}()
+}
+
 // syncWorker receives its ticker from the caller rather than reading
 // mc.syncTicker, which UpdateSyncConfig overwrites while an earlier worker
 // may still be starting or draining after mc.syncCancel().
@@ -550,6 +575,9 @@ func (mc *ModelCatalog) syncWorker(ctx context.Context, ticker *time.Ticker) {
 func (mc *ModelCatalog) syncTick(ctx context.Context) {
 	pricingDue := time.Since(mc.datasheet.LastSyncedAt()) >= mc.datasheet.SyncInterval()
 	mcpLibraryDue := mc.isMCPLibrarySyncDue()
+	// Each node keeps its own scores in memory, so this refresh takes no lock
+	// and no gate. It runs beside the syncs below rather than ahead of them.
+	mc.startCapabilityScoresRefresh(ctx)
 	if !pricingDue && !mcpLibraryDue {
 		return
 	}

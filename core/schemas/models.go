@@ -213,11 +213,10 @@ type Architecture struct {
 // comparable across publishers or index revisions, and because the publisher
 // requires attribution.
 type ModelBenchmarks struct {
-	Intelligence          *float64 `json:"intelligence,omitempty"`
-	Coding                *float64 `json:"coding,omitempty"`
-	Agentic               *float64 `json:"agentic,omitempty"`
-	OutputTokensPerSecond *float64 `json:"output_tokens_per_second,omitempty"`
-	Source                string   `json:"source,omitempty"`
+	Intelligence *float64 `json:"intelligence,omitempty"`
+	Coding       *float64 `json:"coding,omitempty"`
+	Agentic      *float64 `json:"agentic,omitempty"`
+	Source       string   `json:"source,omitempty"`
 }
 
 type Pricing struct {

@@ -67,7 +67,7 @@ Model:
 
 ModelBenchmarks:
   type: object
-  description: Independent capability scores, present only when the gateway has an Artificial Analysis API key configured and the model has a score row. Scores are on the publisher's own scale; an unmeasured index is omitted.
+  description: Independent capability scores from Artificial Analysis, present only when the gateway has an Artificial Analysis API key configured (framework config artificial_analysis_api_key) and the model has a score row. Scores are per model, on the publisher's own scale; an unmeasured index is omitted.
   properties:
     intelligence:
       type: number
@@ -78,9 +78,6 @@ ModelBenchmarks:
     agentic:
       type: number
       description: Artificial Analysis agentic index
-    output_tokens_per_second:
-      type: number
-      description: Output speed in tokens per second, the Performance v3 mean, or the older median when the model has no Performance v3 measurements
     source:
       type: string
       description: Publisher of the scores (artificialanalysis.ai)

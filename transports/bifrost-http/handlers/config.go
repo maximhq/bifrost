@@ -189,11 +189,11 @@ func (h *ConfigHandler) getConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		normalizedFrameworkConfig, _, _ := lib.ResolveFrameworkPricingConfig(fc, nil)
-		mapConfig["framework_config"] = *normalizedFrameworkConfig
+		mapConfig["framework_config"] = redactedFrameworkConfig(normalizedFrameworkConfig)
 	} else {
 		mapConfig["client_config"] = h.store.ClientSettings().Redacted()
 		normalizedFrameworkConfig, _, _ := lib.ResolveFrameworkPricingConfig(nil, h.store.FrameworkSettings())
-		mapConfig["framework_config"] = *normalizedFrameworkConfig
+		mapConfig["framework_config"] = redactedFrameworkConfig(normalizedFrameworkConfig)
 	}
 	if h.store.ConfigStore != nil {
 		// Fetching governance config
@@ -535,6 +535,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("live models sync interval must be 0 (disabled) or at least %d seconds", modelcatalog.MinimumLiveModelsSyncIntervalSec))
 			return
 		}
+	}
+
+	if v := payload.FrameworkConfig.CapabilityScoresSyncInterval; v != nil && *v < modelcatalog.MinimumCapabilityScoresSyncIntervalSec {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("capability scores sync interval must be at least %d seconds", modelcatalog.MinimumCapabilityScoresSyncIntervalSec))
+		return
 	}
 
 	// The stored config, not the live one, is what the update merges onto: a field the request
@@ -1280,6 +1285,25 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			frameworkConfig.OpenAPIURL = next
 			shouldReloadFrameworkConfig = true
 		}
+	}
+	// The Artificial Analysis key: omitted or sent back redacted keeps the stored
+	// one, an empty value removes it, anything else replaces it.
+	if key := payload.FrameworkConfig.ArtificialAnalysisAPIKey; key != nil && !key.IsMaskedPlaceholder() {
+		var next *schemas.SecretVar
+		if key.IsSet() {
+			next = key
+		}
+		// Compared as stored: a reference by its name, a literal by its value.
+		if next.IsSet() != frameworkConfig.ArtificialAnalysisAPIKey.IsSet() ||
+			schemas.SecretVarAsString(next) != schemas.SecretVarAsString(frameworkConfig.ArtificialAnalysisAPIKey) {
+			frameworkConfig.ArtificialAnalysisAPIKey = next
+			shouldReloadFrameworkConfig = true
+		}
+	}
+	if v := payload.FrameworkConfig.CapabilityScoresSyncInterval; v != nil &&
+		(frameworkConfig.CapabilityScoresSyncInterval == nil || *v != *frameworkConfig.CapabilityScoresSyncInterval) {
+		frameworkConfig.CapabilityScoresSyncInterval = v
+		shouldReloadFrameworkConfig = true
 	}
 	// Reload config if required
 	if shouldReloadFrameworkConfig {
@@ -2091,4 +2115,12 @@ func clientGatewayTelemetryDestinations(c *configstoreTables.OAuth2ServerConfig)
 		return nil
 	}
 	return cc.Telemetry.Destinations
+}
+
+// redactedFrameworkConfig is the framework config as the API returns it: the
+// Artificial Analysis key redacted (an env or vault reference stays readable).
+func redactedFrameworkConfig(cfg *configstoreTables.TableFrameworkConfig) configstoreTables.TableFrameworkConfig {
+	out := *cfg
+	out.ArtificialAnalysisAPIKey = cfg.ArtificialAnalysisAPIKey.Redacted()
+	return out
 }

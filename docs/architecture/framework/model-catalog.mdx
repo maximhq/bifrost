@@ -58,10 +58,17 @@ The Model Catalog maintains a pool of available models for each provider, popula
 
 #### Capability scores on list models
 
-The HTTP gateway can add independent capability scores from [Artificial Analysis](https://artificialanalysis.ai) to every model returned by `GET /v1/models` and `GET /v1/models/{model}`. The feature is off by default: set the `BIFROST_ARTIFICIAL_ANALYSIS_API_KEY` environment variable on the Bifrost process to turn it on. The variable is read at startup, so restart Bifrost after setting or changing it.
+The model catalog can add independent capability scores from [Artificial Analysis](https://artificialanalysis.ai) to every model returned by `GET /v1/models` and `GET /v1/models/{model}`. The feature is off by default. Turn it on by setting an Artificial Analysis API key in the framework settings: in config.json, through the config API, or under **Model Settings** in the UI. A key saved through the API or UI applies without a restart.
 
-```bash
-export BIFROST_ARTIFICIAL_ANALYSIS_API_KEY="aa_..."
+```json
+{
+  "framework": {
+    "pricing": {
+      "artificial_analysis_api_key": "env.ARTIFICIAL_ANALYSIS_API_KEY",
+      "capability_scores_sync_interval": 21600
+    }
+  }
+}
 ```
 
 Scored models then carry a `benchmarks` object:
@@ -73,18 +80,19 @@ Scored models then carry a `benchmarks` object:
     "intelligence": 41.2,
     "coding": 33.0,
     "agentic": 28.4,
-    "output_tokens_per_second": 120.5,
     "source": "artificialanalysis.ai"
   }
 }
 ```
 
 - Scores are on the publisher's own scale and always name their `source`; compare them only with scores from the same source.
+- The indices are per model, so every provider serving a model reports the same values. Output speed is not reported: the publisher measures it on one provider endpoint, and it would be wrong for the other providers serving the model.
 - An index the publisher has not measured is omitted, never reported as `0`. Models without a score row have no `benchmarks` field.
-- `output_tokens_per_second` is the publisher's Performance v3 mean output speed. For a model without Performance v3 measurements it falls back to the older median output speed, which the publisher stops reporting on December 10, 2026.
-- The gateway refreshes the score catalog in the background every six hours (a few requests per refresh, well inside the daily quota), so a list-models request never waits on it. The first request after startup returns no scores yet.
-- If the key's tier does not cover the full endpoint, the gateway falls back to the free endpoint, which serves the headline indices.
-- Without the key, no request is sent to Artificial Analysis and the field is absent.
+- The catalog's sync worker fetches the scores when the gateway starts, then every `capability_scores_sync_interval` seconds (default 6 hours, minimum 1 hour). The fetch runs in the background, so a list-models request never waits on it; a list call made before the first fetch lands has no scores yet. A failed or partial fetch keeps the scores already stored and is retried after an hour.
+- One fetch reads every page of the score catalog, a handful of requests, and each gateway node fetches on its own. On the Free tier (100 requests per 24 hours, shared by all keys of the user or organization), keep the interval long enough for the number of nodes you run.
+- If the key's tier does not cover the full endpoint, the catalog falls back to the free endpoint, which serves the same indices.
+- The key goes only to `artificialanalysis.ai`: a redirect to another host is refused. A literal key is encrypted at rest when encryption is on, and the config API returns it redacted.
+- Without the key, no request is sent to Artificial Analysis and the field is absent. Removing the key drops the stored scores.
 
 ### **4. Intelligent Cache Cost Handling**
 

@@ -103419,6 +103419,28 @@
             "items": {
               "type": "string"
             }
+          },
+          "benchmarks": {
+            "type": "object",
+            "description": "Independent capability scores from Artificial Analysis, present only when the gateway has an Artificial Analysis API key configured (framework config artificial_analysis_api_key) and the model has a score row. Scores are per model, on the publisher's own scale; an unmeasured index is omitted.",
+            "properties": {
+              "intelligence": {
+                "type": "number",
+                "description": "Artificial Analysis intelligence index"
+              },
+              "coding": {
+                "type": "number",
+                "description": "Artificial Analysis coding index"
+              },
+              "agentic": {
+                "type": "number",
+                "description": "Artificial Analysis agentic index"
+              },
+              "source": {
+                "type": "string",
+                "description": "Publisher of the scores (artificialanalysis.ai)"
+              }
+            }
           }
         }
       },
@@ -118087,6 +118109,44 @@
                 "type": "string",
                 "maxLength": 2048,
                 "description": "OpenAPI spec /v1/mcp builds its tools from: an http(s) URL, or a path relative to the app directory (for air-gapped installs). Empty reads the default spec, https://getbifrost.ai/openapi-oss.json. Saving a new value rebuilds /v1/mcp from it. If the new spec cannot be loaded, the previous tools stay in service and the new spec is tried again on a later settings save or on restart. A save that also turns off client_config.bifrost_mcp_allow_writes or clears client_config.bifrost_url never leaves the previous, broader tools in service: /v1/mcp either serves within the new settings or answers 503 and retries in the background. Omit the field to keep the stored value.\n"
+              },
+              "artificial_analysis_api_key": {
+                "description": "Artificial Analysis API key. While it is set, the model catalog fetches Artificial Analysis capability scores and GET /v1/models reports them under benchmarks. Accepts an env var or vault reference. Redacted in responses; sending the redacted value back, or omitting the field, keeps the stored key, and an empty value removes it.\n",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "Bare input form — plain text, `env.VAR_NAME`, or `vault.path/to/secret`"
+                  },
+                  {
+                    "type": "object",
+                    "description": "Resolved form, as returned by GET responses",
+                    "properties": {
+                      "value": {
+                        "type": "string",
+                        "description": "Resolved value (redacted in GET responses for secret fields)"
+                      },
+                      "ref": {
+                        "type": "string",
+                        "description": "Source reference (`env.VAR_NAME` or `vault.path`); empty for plain-text values"
+                      },
+                      "type": {
+                        "type": "string",
+                        "enum": [
+                          "plain_text",
+                          "env",
+                          "vault"
+                        ],
+                        "description": "Source type of the value"
+                      }
+                    }
+                  }
+                ]
+              },
+              "capability_scores_sync_interval": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 3600,
+                "description": "How often the capability scores are refreshed while a key is set, in seconds. Unset uses 21600 (6 hours)."
               }
             }
           },
@@ -119653,6 +119713,44 @@
                 "type": "string",
                 "maxLength": 2048,
                 "description": "OpenAPI spec /v1/mcp builds its tools from: an http(s) URL, or a path relative to the app directory (for air-gapped installs). Empty reads the default spec, https://getbifrost.ai/openapi-oss.json. Saving a new value rebuilds /v1/mcp from it. If the new spec cannot be loaded, the previous tools stay in service and the new spec is tried again on a later settings save or on restart. A save that also turns off client_config.bifrost_mcp_allow_writes or clears client_config.bifrost_url never leaves the previous, broader tools in service: /v1/mcp either serves within the new settings or answers 503 and retries in the background. Omit the field to keep the stored value.\n"
+              },
+              "artificial_analysis_api_key": {
+                "description": "Artificial Analysis API key. While it is set, the model catalog fetches Artificial Analysis capability scores and GET /v1/models reports them under benchmarks. Accepts an env var or vault reference. Redacted in responses; sending the redacted value back, or omitting the field, keeps the stored key, and an empty value removes it.\n",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "Bare input form — plain text, `env.VAR_NAME`, or `vault.path/to/secret`"
+                  },
+                  {
+                    "type": "object",
+                    "description": "Resolved form, as returned by GET responses",
+                    "properties": {
+                      "value": {
+                        "type": "string",
+                        "description": "Resolved value (redacted in GET responses for secret fields)"
+                      },
+                      "ref": {
+                        "type": "string",
+                        "description": "Source reference (`env.VAR_NAME` or `vault.path`); empty for plain-text values"
+                      },
+                      "type": {
+                        "type": "string",
+                        "enum": [
+                          "plain_text",
+                          "env",
+                          "vault"
+                        ],
+                        "description": "Source type of the value"
+                      }
+                    }
+                  }
+                ]
+              },
+              "capability_scores_sync_interval": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 3600,
+                "description": "How often the capability scores are refreshed while a key is set, in seconds. Unset uses 21600 (6 hours)."
               }
             }
           },

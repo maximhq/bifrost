@@ -42,8 +42,6 @@ type CompletionHandler struct {
 	accessResolver AccessResolver
 	client         *bifrost.Bifrost
 	config         *lib.Config
-	// scores attaches capability scores to listed models; nil when off.
-	scores *modelScoreIndex
 }
 
 // NewInferenceHandler creates a new completion handler instance. client and config are required;
@@ -55,15 +53,10 @@ func NewInferenceHandler(accessResolver AccessResolver, client *bifrost.Bifrost,
 	if config == nil {
 		return nil, MissingDependency("inference", "config")
 	}
-	scores, err := newModelScoreIndex(config.LiveStore)
-	if err != nil {
-		logger.Warn("model capability scores disabled: %v", err)
-	}
 	return &CompletionHandler{
 		accessResolver: accessResolver,
 		client:         client,
 		config:         config,
-		scores:         scores,
 	}, nil
 }
 
@@ -1059,7 +1052,6 @@ func (h *CompletionHandler) listModels(ctx *fasthttp.RequestCtx) {
 	}
 
 	h.config.ModelCatalog.EnrichListModelsResponse(resp)
-	h.scores.attachList(resp)
 	if resp != nil {
 		lib.ApplyBifrostResponseHeaders(ctx, bifrostCtx, resp.ExtraFields)
 	}
@@ -1094,7 +1086,6 @@ func (h *CompletionHandler) modelRetrieve(ctx *fasthttp.RequestCtx) {
 
 	h.config.ModelCatalog.EnrichModelRetrieveResponse(resp)
 	if resp != nil {
-		h.scores.attach(&resp.Model)
 		lib.ApplyBifrostResponseHeaders(ctx, bifrostCtx, resp.ExtraFields)
 	}
 	SendJSON(ctx, resp)

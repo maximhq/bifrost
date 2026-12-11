@@ -2465,3 +2465,55 @@ func TestUpdateConfig_SafeguardsClassifier(t *testing.T) {
 		}
 	}
 }
+
+// The Artificial Analysis key is a framework setting the config API saves:
+// GET returns it redacted, sending the redacted value back keeps the stored key,
+// and an empty value removes it.
+func TestUpdateConfig_ArtificialAnalysisAPIKeyRoundTrip(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	const key = "aa-secret-key-0123456789"
+
+	stored := func() *configtables.TableFrameworkConfig {
+		fc, err := store.GetFrameworkConfig(bgCtx())
+		require.NoError(t, err)
+		require.NotNil(t, fc)
+		return fc
+	}
+	put := func(framework string) {
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"framework_config":` + framework + `}`)
+		h.updateConfig(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+
+	put(`{"artificial_analysis_api_key":"` + key + `","capability_scores_sync_interval":7200}`)
+	require.Equal(t, key, stored().ArtificialAnalysisAPIKey.GetValue())
+	require.EqualValues(t, 7200, *stored().CapabilityScoresSyncInterval)
+
+	get := bgCtx()
+	get.QueryArgs().Set("from_db", "true")
+	h.getConfig(get)
+	require.Equal(t, fasthttp.StatusOK, get.Response.StatusCode(), string(get.Response.Body()))
+	require.NotContains(t, string(get.Response.Body()), key, "GET /api/config must not return the key")
+	var response struct {
+		FrameworkConfig struct {
+			Key *schemas.SecretVar `json:"artificial_analysis_api_key"`
+		} `json:"framework_config"`
+	}
+	require.NoError(t, json.Unmarshal(get.Response.Body(), &response))
+	require.NotNil(t, response.FrameworkConfig.Key)
+	redacted, err := json.Marshal(response.FrameworkConfig.Key)
+	require.NoError(t, err)
+
+	put(`{"artificial_analysis_api_key":` + string(redacted) + `}`)
+	require.Equal(t, key, stored().ArtificialAnalysisAPIKey.GetValue(), "sending the redacted key back must keep the stored one")
+
+	put(`{"artificial_analysis_api_key":""}`)
+	require.False(t, stored().ArtificialAnalysisAPIKey.IsSet(), "an empty value must remove the key")
+
+	bad := putConfigCtx(`{"client_config":{"log_retention_days":7},"framework_config":{"capability_scores_sync_interval":60}}`)
+	h.updateConfig(bad)
+	require.Equal(t, fasthttp.StatusBadRequest, bad.Response.StatusCode())
+}
