@@ -37,6 +37,7 @@ import (
 	"github.com/maximhq/bifrost/core/streamusage"
 	"github.com/maximhq/bifrost/framework"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/entitycutover"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/envutils"
@@ -1497,6 +1498,11 @@ func initStores(ctx context.Context, config *Config, configData *ConfigData, con
 		logger.Info("config store initialized (default SQLite)")
 	}
 	// else: ConfigStoreConfig is present but Enabled == false — leave ConfigStore nil
+	if config.ConfigStore != nil {
+		if err := runEntityCutover(ctx, config.ConfigStore, logger); err != nil {
+			return err
+		}
+	}
 	runConfigStoreReadyHook(ctx, config.ConfigStore)
 
 	// Clear restart required flag on server startup
@@ -11852,4 +11858,26 @@ func (c *Config) SupportsClassifierText(provider schemas.ModelProvider, model st
 	default:
 		return false
 	}
+}
+
+// runEntityCutover copies teams and customers into the entity tables and gives keys, budgets and rate
+// limits their owners, once, before anything from config.json is written. It stops startup with the
+// report when its check finds a difference. Afterwards writes to teams and customers are mirrored
+// into the entity tables.
+func runEntityCutover(ctx context.Context, store configstore.ConfigStore, logger schemas.Logger) error {
+	db := store.DB()
+	if db == nil {
+		return nil
+	}
+	report, err := entitycutover.Run(ctx, db, logger, entitycutover.Core{})
+	if err != nil {
+		if report != nil {
+			for _, f := range report.Findings {
+				logger.Error("entity cutover: %s %s: %s", f.Severity, f.Code, f.Message)
+			}
+		}
+		return fmt.Errorf("entity cutover: %w", err)
+	}
+	configstoreTables.EnableEntitySync()
+	return nil
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // teamRef names a team record in these tests.
@@ -185,4 +186,19 @@ func TestKeyChainFollowsTheGraphForAnyType(t *testing.T) {
 
 	budgets, _ = store.organizationLimitsForVirtualKey(ctx(), &registry.VirtualKey{ID: "vk-none"})
 	assert.Empty(t, budgets, "a key no record owns answers to no organization")
+}
+
+// Stored links reach the graph through the live store: a link row is read with the team it places,
+// and the team's removal takes its links with it.
+func TestEntityGraphReadsStoredLinks(t *testing.T) {
+	h, store := newGraphHarness(t)
+	link := configstoreTables.TableEntityLink{ChildType: schemas.EntityTypeTeam, ChildID: "search", ParentType: schemas.EntityTypeCustomer, ParentID: "globex", Source: configstoreTables.EntityLinkSourceManual}
+	require.NoError(t, h.db.Create(&link).Error)
+	h.refresh(livestore.Ref{Kind: livestore.KindTeam, ID: "search"})
+	assert.Equal(t, []entitygraph.Ref{customerRef("globex")}, store.EntityGraph().Ancestors(teamRef("search")))
+
+	h.deleteTeam("search")
+	_, held := h.live.Collections.EntityLinks.Get(registry.NumericID(link.ID))
+	assert.False(t, held, "a team's links go with it")
+	assert.Empty(t, store.EntityGraph().Children(customerRef("globex")))
 }

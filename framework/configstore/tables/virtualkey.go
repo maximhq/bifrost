@@ -510,6 +510,16 @@ func (vk *TableVirtualKey) BeforeSave(tx *gorm.DB) error {
 	if owners > 1 {
 		return fmt.Errorf("virtual key cannot belong to more than one of team, customer or business unit")
 	}
+	// The owner pair follows the owner columns while writers still set them. A key owned by a user
+	// keeps that owner when no column names one; a key whose columns were all cleared loses an entity
+	// owner.
+	if ownerType, ownerID := ownerFromColumns(
+		ownerColumn(EntityTypeTeam, vk.TeamID), ownerColumn(EntityTypeCustomer, vk.CustomerID), ownerColumn("business_unit", vk.BusinessUnitID),
+	); ownerType != nil {
+		vk.OwnerType, vk.OwnerID = ownerType, ownerID
+	} else if vk.OwnerType != nil && *vk.OwnerType != "user" {
+		vk.OwnerType, vk.OwnerID = nil, nil
+	}
 
 	if err := ValidateVirtualKeyMetadata(vk.Metadata); err != nil {
 		return err

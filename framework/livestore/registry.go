@@ -47,6 +47,13 @@ const (
 	KindVirtualMCP  Kind = "virtual_mcp"
 )
 
+// Organization kinds: the entity types a deployment knows and the links placing one record inside
+// another. The entity graph view is derived from them.
+const (
+	KindEntityType Kind = "entity_type"
+	KindEntityLink Kind = "entity_link"
+)
+
 // KindAgent names the agent-gateway registration collection.
 const KindAgent Kind = "agent"
 
@@ -97,13 +104,17 @@ type Collections struct {
 	VirtualKeys        *Collection[registry.VirtualKey]
 	Teams              *Collection[registry.Team]
 	Customers          *Collection[registry.Customer]
-	Budgets            *Collection[registry.Budget]
-	RateLimits         *Collection[registry.RateLimit]
-	ModelConfigs       *Collection[registry.ModelConfig]
-	VirtualMCPs        *Collection[registry.VirtualMCP]
-	Agents             *Collection[registry.Agent]
-	RoutingRules       *Collection[registry.RoutingRule]
-	ModelRouters       *Collection[registry.ModelRouter]
+	// EntityTypes holds every entity type by slug; EntityLinks every link between two records, in
+	// creation order, re-read with the team it places and removed with it or the customer it names.
+	EntityTypes  *Collection[registry.EntityType]
+	EntityLinks  *Collection[registry.EntityLink]
+	Budgets      *Collection[registry.Budget]
+	RateLimits   *Collection[registry.RateLimit]
+	ModelConfigs *Collection[registry.ModelConfig]
+	VirtualMCPs  *Collection[registry.VirtualMCP]
+	Agents       *Collection[registry.Agent]
+	RoutingRules *Collection[registry.RoutingRule]
+	ModelRouters *Collection[registry.ModelRouter]
 	// Folders holds every prompt folder; removing one removes the prompts in it.
 	Folders *Collection[registry.Folder]
 	Prompts *Collection[registry.Prompt]
@@ -219,6 +230,8 @@ func New(opts ...StoreOption) (*Store, error) {
 	s.Views = &Views{ProviderKeyLists: lists, entityGraph: graph}
 	cols.ProviderKeys.Subscribe(s.rebuildProviderKeyLists)
 	cols.Teams.Subscribe(s.rebuildEntityGraphOnTeams)
+	cols.EntityTypes.Subscribe(func(context.Context, []Change[registry.EntityType]) { s.RebuildEntityGraph() })
+	cols.EntityLinks.Subscribe(func(context.Context, []Change[registry.EntityLink]) { s.RebuildEntityGraph() })
 	s.RebuildEntityGraph()
 	return s, nil
 }
@@ -571,6 +584,23 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		Page: registry.VirtualMCPsPage,
 		ByID: registry.VirtualMCPsByID,
 	}); err != nil {
+		return err
+	}
+	if c.EntityTypes, err = s.Register(KindEntityType, nil, Loader[registry.EntityType]{
+		ID:   registry.EntityTypeSlug,
+		Page: registry.EntityTypesPage,
+		ByID: registry.EntityTypesBySlug,
+	}); err != nil {
+		return err
+	}
+	if c.EntityLinks, err = s.Register(KindEntityLink, []Kind{KindEntityType, KindTeam, KindCustomer}, Loader[registry.EntityLink]{
+		ID:   registry.EntityLinkID,
+		Page: registry.EntityLinksPage,
+		ByID: registry.EntityLinksByID,
+	},
+		ChildOf(KindTeam, registry.EntityLinkChildTeam, registry.EntityLinksByChildTeams, Cascade),
+		ChildOf(KindCustomer, registry.EntityLinkParentCustomer, registry.EntityLinksByParentCustomers, Cascade),
+	); err != nil {
 		return err
 	}
 	return nil
