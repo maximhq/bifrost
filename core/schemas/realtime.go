@@ -415,6 +415,15 @@ type RealtimeTranslator interface {
 	Close(code int, reason string) RealtimeTranslation
 }
 
+// RealtimePacedInputTranslator is a translator whose upstream writes can wait for audio
+// playback. Its ToClient step never emits provider frames, and its translated payloads
+// remain valid after the next step. This lets the relay deliver transcripts while its
+// sole client-event processor is waiting to write, without reordering provider frames.
+type RealtimePacedInputTranslator interface {
+	RealtimeTranslator
+	PacesRealtimeInput() bool
+}
+
 // RealtimeTranslatorProvider is an optional interface for providers whose realtime protocol needs a
 // RealtimeTranslator. Checked via type assertion: provider.(RealtimeTranslatorProvider).
 //

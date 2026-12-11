@@ -633,7 +633,7 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 
 	relaysEnd := &realtimeRelaysEnd{now: time.Now}
 	defer endRealtimeAvatar(bifrostCtx, session, providerKey, model, &key, relaysEnd.time)
-	logErr := runRealtimeRelays(clientConn.conn,
+	logErr := clientConn.runRelays(translator,
 		func() error {
 			return h.relayClientToRealtimeProvider(clientConn, session, upstream, protocol, bifrostCtx, providerKey, model, key, intent == "transcription", buffered)
 		},
@@ -734,20 +734,39 @@ func (h *WSRealtimeHandler) openRealtimeUpstream(
 // A panic inside a relay ends the session the same way (see runWebSocketRelay). The result is
 // the error worth logging, if any (see selectRealtimeRelayError).
 func runRealtimeRelays(conn *ws.Conn, toProvider, toClient func() error, closeBoth func()) error {
-	clientDone := make(chan error, 1) // the relay reading the client
-	upstreamDone := make(chan error, 1)
-	go func() { clientDone <- runWebSocketRelay(conn, toProvider) }()
-	go func() { upstreamDone <- runWebSocketRelay(conn, toClient) }()
+	return runRealtimeRelayWorkers(conn, toProvider, toClient, nil, closeBoth)
+}
 
-	select {
-	case clientErr := <-clientDone:
-		closeBoth() // closing the upstream releases its relay
-		sendRealtimeSessionEnded(conn)
-		return selectRealtimeRelayError(clientErr, <-upstreamDone)
-	case upstreamErr := <-upstreamDone:
-		closeBoth()
-		return selectRealtimeRelayError(upstreamErr, releaseRealtimeClient(conn, clientDone))
+// A paced input has one additional worker: the socket reader handles control frames while
+// the client-event processor waits for the upstream. The first exit tears down all workers.
+func runRealtimeRelayWorkers(conn *ws.Conn, readClient, toClient, processClient func() error, closeBoth func()) error {
+	clientDone := make(chan error, 1)
+	upstreamDone := make(chan error, 1)
+	go func() { clientDone <- runWebSocketRelay(conn, readClient) }()
+	go func() { upstreamDone <- runWebSocketRelay(conn, toClient) }()
+	var processorDone chan error
+	if processClient != nil {
+		processorDone = make(chan error, 1)
+		go func() { processorDone <- runWebSocketRelay(conn, processClient) }()
 	}
+
+	var first, second error
+	select {
+	case first = <-clientDone:
+		closeBoth()
+		sendRealtimeSessionEnded(conn)
+		second = <-upstreamDone
+	case first = <-upstreamDone:
+		closeBoth()
+		second = releaseRealtimeClient(conn, clientDone)
+	case first = <-processorDone:
+		closeBoth()
+		return selectRealtimeRelayError(first, releaseRealtimeClient(conn, clientDone), <-upstreamDone)
+	}
+	if processorDone != nil {
+		return selectRealtimeRelayError(first, second, <-processorDone)
+	}
+	return selectRealtimeRelayError(first, second)
 }
 
 // realtimeCloseHandshakeGrace bounds the wait for the client's close reply before its read is cut off.
@@ -806,7 +825,7 @@ func (h *WSRealtimeHandler) relayClientToRealtimeProvider(
 		}
 	}
 	for {
-		messageType, message, err := clientConn.ReadMessage()
+		messageType, message, err := clientConn.readRelayMessage()
 		if err != nil {
 			finalizeRealtimeTurnHooksOnTransportError(
 				h.client,
@@ -895,9 +914,14 @@ func (h *WSRealtimeHandler) processRealtimeClientMessage(
 	var providerEvent json.RawMessage
 	var translation schemas.RealtimeTranslation
 	translator := session.RealtimeTranslator()
-	if translator != nil {
+	translatorLocked := translator != nil
+	if translatorLocked {
 		session.LockRealtimeTranslator()
-		defer session.UnlockRealtimeTranslator()
+		defer func() {
+			if translatorLocked {
+				session.UnlockRealtimeTranslator()
+			}
+		}()
 		translation, err = translator.ToProvider(event)
 	} else {
 		providerEvent, err = provider.ToProviderRealtimeEvent(event)
@@ -943,11 +967,21 @@ func (h *WSRealtimeHandler) processRealtimeClientMessage(
 		if stop, replyErr := h.forwardTranslatedRealtimeFrames(clientConn, session, provider, bifrostCtx, providerKey, model, key, transcriptionSession, translation.Client, nil); stop {
 			return true, replyErr
 		}
+		if clientConn.pacedInput != nil {
+			// Only this relay produces provider frames for a paced translator.
+			// Keep immediate client replies ordered, then release the translator
+			// before waiting for audio capacity.
+			session.UnlockRealtimeTranslator()
+			translatorLocked = false
+		}
 		writeErr = writeRealtimeProviderFrames(upstream, translation)
 	} else {
 		writeErr = upstream.WriteMessage(messageType, providerEvent)
 	}
 	if writeErr != nil {
+		if clientConn.pacedInput != nil && clientConn.closing() && errors.Is(writeErr, context.Canceled) {
+			return true, nil // Closing the session interrupted a pending audio write.
+		}
 		finalizeRealtimeTurnHooksWithError(
 			h.client,
 			bifrostCtx,
@@ -1375,11 +1409,12 @@ type nativeUpstream struct {
 }
 
 type realtimeClientConn struct {
-	conn      *ws.Conn
-	writeMu   sync.Mutex
-	closeOnce sync.Once
-	done      chan struct{}
-	native    *nativeProtocol // set when the client speaks the provider's own protocol, which reports every failure by closing
+	pacedInput *pacedRealtimeInput
+	conn       *ws.Conn
+	writeMu    sync.Mutex
+	closeOnce  sync.Once
+	done       chan struct{}
+	native     *nativeProtocol // set when the client speaks the provider's own protocol, which reports every failure by closing
 	// nativeQuery is the raw query of the URL a native client called, which a route addressed by it forwards.
 	nativeQuery string
 
