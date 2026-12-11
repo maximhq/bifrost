@@ -572,6 +572,28 @@ func TestNaceCatalogAliasRetargeting(t *testing.T) {
 	}
 }
 
+func TestNaceConflictingListingTargets(t *testing.T) {
+	for models, want := range map[string]*string{
+		`[{"name":"latest","alias_for":"v2"},{"name":"other","alias_for":"v1"}]`: nil,
+		`[{"name":"other","alias_for":"v1"},{"name":"latest","alias_for":"v2"}]`: nil,
+		`[{"name":"latest","alias_for":"v1"},{"name":"other","alias_for":"v1"}]`: schemas.Ptr("v1"),
+		`[{"name":"latest","alias_for":"v2"}]`:                                   nil,
+	} {
+		provider := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"models":%s}`, models)
+		})
+		credential := key()
+		credential.Models = []string{"latest"}
+		credential.Aliases = schemas.KeyAliases{"latest": {ModelID: "other"}}
+		resp, err := provider.ListModels(ctx(), []schemas.Key{credential}, &schemas.BifrostListModelsRequest{})
+		require.Nil(t, err)
+		require.Len(t, resp.Data, 1)
+		require.Equal(t, "nace/latest", resp.Data[0].ID)
+		require.Equal(t, schemas.Ptr("other"), resp.Data[0].Alias)
+		require.Equal(t, want, resp.Data[0].CanonicalSlug)
+	}
+}
+
 func TestNaceBackfilledModels(t *testing.T) {
 	provider := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, `{"models":[{"name":"drex-max"}]}`)

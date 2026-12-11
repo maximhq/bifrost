@@ -145,16 +145,25 @@ func extractLiveEntry(resp *schemas.BifrostListModelsResponse, provider schemas.
 			}
 			entry.Created[parsedModel] = *m.Created
 		}
+		target := ""
+		if m.CanonicalSlug != nil && *m.CanonicalSlug != parsedModel {
+			target = *m.CanonicalSlug
+		}
 		if _, ok := seen[parsedModel]; ok {
+			// A collision cannot identify one serving model. Once removed,
+			// later rows must not restore the first (or last) target.
+			if entry.CanonicalSlugs[parsedModel] != target {
+				delete(entry.CanonicalSlugs, parsedModel)
+			}
 			continue
 		}
 		seen[parsedModel] = struct{}{}
 		entry.Models = append(entry.Models, parsedModel)
-		if m.CanonicalSlug != nil && *m.CanonicalSlug != "" && *m.CanonicalSlug != parsedModel {
+		if target != "" {
 			if entry.CanonicalSlugs == nil {
 				entry.CanonicalSlugs = make(map[string]string)
 			}
-			entry.CanonicalSlugs[parsedModel] = *m.CanonicalSlug
+			entry.CanonicalSlugs[parsedModel] = target
 		}
 	}
 	return entry

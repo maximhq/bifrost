@@ -70,7 +70,11 @@ func (mc *ModelCatalog) enrichModel(model *schemas.Model) {
 	// alias may add another name in front of it; retain both names for routing.
 	var entry *PricingEntry
 	if model.CanonicalSlug != nil {
-		entry = mc.GetPricingEntryForModel(*model.CanonicalSlug, provider)
+		entry = mc.GetLiveAliasPricing(modelName, provider, *model.CanonicalSlug)
+	} else if provider == schemas.Nace && model.Alias != nil {
+		// The key can shadow a native name. With no agreed native target,
+		// price the configured wire ID before the stale row for that name.
+		entry = mc.GetLiveAliasPricing(modelName, provider, *model.Alias)
 	}
 	if entry == nil {
 		entry = mc.GetPricingEntryForModel(modelName, provider)

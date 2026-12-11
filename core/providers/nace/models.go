@@ -50,14 +50,33 @@ func (provider *NaceProvider) listModelsByKey(ctx *schemas.BifrostContext, key s
 	if decodeErr := sonic.Unmarshal(body, &native); decodeErr != nil {
 		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, decodeErr)
 	}
+	var nativeByName map[string]NaceModel
+	if len(key.Aliases) > 0 {
+		nativeByName = make(map[string]NaceModel, len(native.Models))
+		for _, model := range native.Models {
+			nativeByName[model.Name] = model
+		}
+	}
 	included := make(map[string]bool, len(native.Models))
 	for _, model := range native.Models {
 		for _, result := range pipeline.FilterModel(model.Name) {
 			entry := ToBifrostModel(model, provider.GetProviderKey())
-			entry.ID = string(provider.GetProviderKey()) + "/" + result.ResolvedID
 			if result.AliasValue != "" {
 				entry.Alias = schemas.Ptr(result.AliasValue)
+			} else if wire := key.Aliases.Resolve(result.ResolvedID); wire != model.Name {
+				// This native name is shadowed by a key alias. Its upstream
+				// metadata does not describe the model the key will call.
+				served, ok := nativeByName[wire]
+				if !ok {
+					served = NaceModel{Name: wire}
+				}
+				entry = ToBifrostModel(served, provider.GetProviderKey())
+				if entry.CanonicalSlug != nil && (model.AliasFor == nil || *model.AliasFor != *entry.CanonicalSlug) {
+					entry.CanonicalSlug = nil
+				}
+				entry.Alias = schemas.Ptr(wire)
 			}
+			entry.ID = string(provider.GetProviderKey()) + "/" + result.ResolvedID
 			response.Data = append(response.Data, entry)
 			included[strings.ToLower(result.ResolvedID)] = true
 		}

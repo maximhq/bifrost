@@ -40,6 +40,17 @@ func (mc *ModelCatalog) GetModelCapabilityEntryForModel(model string, provider s
 	return mc.datasheet.GetCapabilityEntry(model, provider)
 }
 
+// GetLiveAliasPricing resolves a listing with a known native target. An
+// explicitly configured pricing name takes precedence, as it does for billing.
+func (mc *ModelCatalog) GetLiveAliasPricing(model string, provider schemas.ModelProvider, target string) *PricingEntry {
+	if alias, ok := mc.ResolveAlias(provider, model); ok && alias.Config.ModelName != nil && *alias.Config.ModelName != "" {
+		if entry := mc.GetPricingEntryForModel(*alias.Config.ModelName, provider); entry != nil {
+			return entry
+		}
+	}
+	return mc.GetPricingEntryForModel(target, provider)
+}
+
 // GetMaxOutputTokens returns the datasheet max_output_tokens for a
 // (model, provider) pair, or 0 when the catalog has none. Memoized per catalog
 // generation, misses included: on a miss the capability lookup scans the whole

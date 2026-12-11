@@ -2705,6 +2705,42 @@ func TestListModelDetails_IncludesPricing(t *testing.T) {
 	}
 }
 
+func TestListModelDetails_NativeAliasPricing(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, tt := range []struct {
+		pricingName string
+		keyFilter   string
+		want        float64
+	}{
+		{"contract", "key-a", 3},
+		{"unknown-price", "key-a", 2},
+		{"", "missing", 2},
+		{"", "missing,key-a", 2},
+	} {
+		t.Run(tt.pricingName+"/"+tt.keyFilter, func(t *testing.T) {
+			key := schemas.Key{ID: "key-a", Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{
+				"my-drex": {ModelID: "drex-latest", ModelName: schemas.Ptr(tt.pricingName)},
+			}}
+			catalog := modelCatalogForPricingJSON(t, []byte(`{
+				"nace/drex-latest":{"provider":"nace","mode":"decisions","input_cost_per_token":1},
+				"nace/drex-max-v2":{"provider":"nace","mode":"decisions","input_cost_per_token":2},
+				"nace/contract":{"provider":"nace","mode":"decisions","input_cost_per_token":3}
+			}`))
+			catalog.SetKeyConfigForProvider(schemas.Nace, []schemas.Key{key})
+			live := &schemas.BifrostListModelsResponse{Data: []schemas.Model{
+				{ID: "nace/my-drex", Alias: schemas.Ptr("drex-latest"), CanonicalSlug: schemas.Ptr("drex-max-v2")},
+			}}
+			catalog.UpsertLiveFromResponse(schemas.Nace, key.ID, false, live)
+			h := providerHandlerForTest(t, schemas.Nace, []schemas.Key{key}, []string{"my-drex"}, []string{"my-drex"})
+			h.config.ModelCatalog = catalog
+			resp, _ := listModelDetailsForTest(t, h, "/api/models/details?provider=nace&keys="+tt.keyFilter)
+			if len(resp.Models) != 1 || resp.Models[0].Name != "my-drex" || resp.Models[0].InputCostPerToken == nil || *resp.Models[0].InputCostPerToken != tt.want {
+				t.Fatalf("details = %+v, want my-drex with input price %g", resp.Models, tt.want)
+			}
+		})
+	}
+}
+
 func TestListModelDetails_ResolvesCatalogPricing(t *testing.T) {
 	SetLogger(&mockLogger{})
 

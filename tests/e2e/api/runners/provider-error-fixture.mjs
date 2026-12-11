@@ -128,9 +128,12 @@ const server = http.createServer((req, res) => {
 	const catalogRun = /^Bearer nace-catalog-([a-zA-Z0-9._-]+)$/.exec(req.headers.authorization || "")?.[1];
 	const canonical = "drex-max-v2-" + catalogRun;
 	const nativeAlias = "drex-latest-" + catalogRun;
+	const alternateWire = "alternate-" + catalogRun;
+	const alternateCanonical = "alternate-version-" + catalogRun;
 	if (req.method === "GET" && path === "/v1/models" && (catalogRun || req.headers.authorization === "Bearer nace-fixture")) {
 		const models = [{ name: "drex-max-v2" }, { name: "drex-latest", alias_for: "drex-max-v2" }];
-		if (catalogRun) models.push({ name: canonical }, { name: nativeAlias, alias_for: canonical });
+		if (catalogRun) models.push({ name: canonical }, { name: nativeAlias, alias_for: canonical },
+			{ name: alternateCanonical }, { name: alternateWire, alias_for: alternateCanonical });
 		return send(200, {}, JSON.stringify({ models }));
 	}
 	// A fresh gateway downloads a pricing datasheet and a model-parameters datasheet on first start, and the model
@@ -227,8 +230,8 @@ const server = http.createServer((req, res) => {
 		const model = typeof parsed.model === "string" ? parsed.model : "";
 		hits[model] = (hits[model] || 0) + 1;
 		if (path === "/v1/systemone") {
-			if (catalogRun && model === nativeAlias && parsed.questions?.greeting?.type === "noul") {
-				return send(200, {}, JSON.stringify({ model: canonical, answers: { greeting: { type: "noul", noul: 0.9 } } }));
+			if (catalogRun && [nativeAlias, alternateWire].includes(model) && parsed.questions?.greeting?.type === "noul") {
+				return send(200, {}, JSON.stringify({ model: model === nativeAlias ? canonical : alternateCanonical, answers: { greeting: { type: "noul", noul: 0.9 } } }));
 			}
 			if (req.headers.authorization !== "Bearer nace-fixture" || model !== "drex-max-v2" || parsed.questions?.complexity_tier?.type !== "choice") {
 				return send(400, {}, errorBody("unexpected Nace classification request", "invalid_request_error", "bad_request"));

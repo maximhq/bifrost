@@ -813,3 +813,24 @@ func TestLiveCanonicalSlugsFollowKeyListings(t *testing.T) {
 	}
 	expect(nil, false, maxV2)
 }
+
+func TestDuplicateCanonicalTargets(t *testing.T) {
+	for _, targets := range [][]string{{"a", "b", "a"}, {"b", "a", "b"}, {"", "a"}, {"a", ""}, {"a", "a"}} {
+		resp := &schemas.BifrostListModelsResponse{}
+		for _, target := range targets {
+			row := schemas.Model{ID: "nace/my-drex"}
+			if target != "" {
+				row.CanonicalSlug = schemas.Ptr(target)
+			}
+			resp.Data = append(resp.Data, row)
+		}
+		entry := extractLiveEntry(resp, schemas.Nace)
+		want := ""
+		if slices.Equal(targets, []string{"a", "a"}) {
+			want = "a"
+		}
+		if len(entry.Models) != 1 || entry.CanonicalSlugs["my-drex"] != want {
+			t.Errorf("targets %v: got %v, want %q", targets, entry, want)
+		}
+	}
+}
